@@ -753,3 +753,275 @@ fn fast_recurrence_on_the_device() {
         println!("{arch:?}: both forms give the fused model's bits; the reversed lanes do not");
     }
 }
+
+/// The retained short recurrence and its production forms see the same inputs, including
+/// every store before, within and after a run. Compare complete output allocations so
+/// untouched positions, unaligned state prefixes and column tails are checked too.
+fn retained_case(
+    gpu: &Gpu,
+    (rec, reference): (&Qwen4DnRec, &eidola_engine_cuda::Kernel),
+    inp: &Inputs,
+    counts: &[usize],
+    drafted: bool,
+    folds: Option<&[usize]>,
+    (off, input_pad, in_place): (usize, usize, bool),
+) {
+    use std::ffi::c_void;
+
+    let stream = gpu.stream();
+    let padded = |v: &[f32]| {
+        let mut values = vec![0.0; input_pad];
+        values.extend_from_slice(v);
+        values
+    };
+    let q = stream.clone_htod(&padded(&inp.q)).unwrap();
+    let k = stream.clone_htod(&padded(&inp.k)).unwrap();
+    let v = stream.clone_htod(&inp.v).unwrap();
+    let alpha = stream.clone_htod(&inp.alpha).unwrap();
+    let beta = stream.clone_htod(&inp.beta).unwrap();
+    let mut g = Lcg(0x5a7e);
+    let state_bytes = off + inp.state_len() * 4 + 16;
+    let source: Vec<u8> = (0..counts.len())
+        .flat_map(|_| {
+            let mut b = vec![0x91; off];
+            b.extend(le_f32(&g.bf16s(inp.state_len(), 0.25)));
+            b.extend([0x91; 16]);
+            b
+        })
+        .collect();
+    let mut sentinel = vec![0x6bu8; (5 * counts.len() * state_bytes).max(16)];
+    if in_place {
+        for i in 0..counts.len() {
+            sentinel[i * 5 * state_bytes..(i * 5 + 1) * state_bytes]
+                .copy_from_slice(&source[i * state_bytes..(i + 1) * state_bytes]);
+        }
+    }
+    let source = stream.clone_htod(&source).unwrap();
+    let output = vec![0x39u8; (inp.positions * inp.v_heads * inp.v_dim * 4).max(16)];
+    let mut result = Vec::new();
+    for old in [true, false] {
+        let state = stream.clone_htod(&sentinel).unwrap();
+        let out = stream.clone_htod(&output).unwrap();
+        let base = dptr(&state, stream);
+        let mut first = 0;
+        let seqs: Vec<DnSeq> = counts
+            .iter()
+            .enumerate()
+            .map(|(i, &count)| {
+                let dst = base + (i * 5 * state_bytes) as u64;
+                let fold = folds.map_or_else(
+                    || if drafted { count.saturating_sub(4) } else { 0 },
+                    |folds| folds[i],
+                );
+                let s = DnSeq {
+                    src: if i % 3 == 0 {
+                        0
+                    } else if in_place {
+                        dst
+                    } else {
+                        dptr(&source, stream) + (i * state_bytes) as u64
+                    },
+                    live: dst,
+                    write_dst: std::array::from_fn(|w| dst + ((w + 1) * state_bytes) as u64),
+                    first: u32_of(first),
+                    count: u32_of(count),
+                    out_from: u32_of(fold),
+                    live_after: u32_of(if drafted {
+                        (fold + 1).min(count)
+                    } else {
+                        count
+                    }),
+                    write_after: [
+                        0,
+                        u32_of(count / 2),
+                        u32_of(count.saturating_sub(1)),
+                        u32_of(count),
+                    ],
+                    writes: 4,
+                    ..DnSeq::default()
+                };
+                first += count;
+                s
+            })
+            .collect();
+        assert!(first <= inp.positions);
+        // SAFETY: DnSeq is plain repr(C) data without uninitialized padding.
+        let seq_bytes = unsafe {
+            std::slice::from_raw_parts(
+                seqs.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(seqs.as_slice()),
+            )
+        };
+        let seqs = stream
+            .clone_htod(if seq_bytes.is_empty() {
+                &[0u8; 96][..]
+            } else {
+                seq_bytes
+            })
+            .unwrap();
+        let p = DnRecParams {
+            seqs: dptr(&seqs, stream),
+            q: dptr(&q, stream) + (input_pad * 4) as u64,
+            k: dptr(&k, stream) + (input_pad * 4) as u64,
+            v: dptr(&v, stream),
+            beta: dptr(&beta, stream),
+            alpha: dptr(&alpha, stream),
+            out: dptr(&out, stream),
+            state_offset: off as u64,
+            seq_count: u32_of(counts.len()),
+            k_heads: u32_of(inp.k_heads),
+            v_heads: u32_of(inp.v_heads),
+            k_dim: KEY_DIM,
+            v_dim: u32_of(inp.v_dim),
+            reserved: 0,
+        };
+        // SAFETY: all descriptors refer to these live allocations. Readback drains
+        // the stream before any allocation is dropped. Empty grids are wrapper no-ops.
+        unsafe {
+            if old {
+                if !counts.is_empty() {
+                    reference
+                        .launch_dependent(
+                            stream,
+                            dn_rec_grid(&p).unwrap(),
+                            &mut [std::ptr::from_ref(&p).cast_mut().cast::<c_void>()],
+                        )
+                        .unwrap();
+                }
+            } else {
+                rec.rec_short(gpu, &p).unwrap();
+            }
+        }
+        result.push((
+            stream.clone_dtoh(&out).unwrap(),
+            stream.clone_dtoh(&state).unwrap(),
+        ));
+    }
+    for (label, before, after) in [
+        ("outputs", &result[0].0, &result[1].0),
+        ("states", &result[0].1, &result[1].1),
+    ] {
+        if let Some(i) = before.iter().zip(after).position(|(a, b)| a != b) {
+            panic!(
+                "{label} byte {i}, counts {counts:?}, drafted {drafted}, width {}, offset {off}",
+                inp.v_dim
+            );
+        }
+    }
+}
+
+#[test]
+fn coalesced_recurrence_matches_retained_bits() {
+    let Some(su) = setup("coalesced_recurrence_matches_retained_bits") else {
+        return;
+    };
+    for &arch in &su.archs {
+        let module = KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            Qwen4DnRec::IMAGE,
+            ImageSource::Cubin(arch),
+        )
+        .unwrap();
+        let short_reference = module
+            .kernel("eidola_qwen4_dn_rec_short_reference")
+            .unwrap();
+        let rec = Qwen4DnRec::from_module(module).unwrap();
+        let reference = &short_reference;
+        // Every serving row count, partitioned across up to 128 independent runs.
+        // Both profiles retain their own arithmetic; this image is the fused one.
+        for drafted in [false, true] {
+            for rows in 0usize..=2048 {
+                let mut left = rows;
+                let mut counts = Vec::new();
+                let mut folds = Vec::new();
+                let decode = if drafted { 4 } else { 1 };
+                while left > 0 {
+                    let slots = 128 - counts.len();
+                    let n = if left > slots * decode {
+                        (left - (slots - 1) * decode).min(512)
+                    } else {
+                        left.min(decode)
+                    };
+                    let fold = if drafted && n <= 4 { 3 } else { 0 };
+                    counts.push(n + fold);
+                    folds.push(fold);
+                    left -= n;
+                }
+                let inp = Inputs::new(0xa4, 1, 1, 32, counts.iter().sum::<usize>().max(1));
+                retained_case(
+                    &su.gpu,
+                    (&rec, reference),
+                    &inp,
+                    &counts,
+                    drafted,
+                    Some(&folds),
+                    (0, 0, false),
+                );
+            }
+        }
+        // Released heads and width at decode, drafted decode and prefill shapes.
+        for count in [0, 1, 4, 7, 13, 16] {
+            let inp = Inputs::new(0x41, 16, 32, 128, (128 * count).max(1));
+            for drafted in [false, true] {
+                retained_case(
+                    &su.gpu,
+                    (&rec, reference),
+                    &inp,
+                    &vec![count; 128],
+                    drafted,
+                    None,
+                    (0, 0, false),
+                );
+            }
+        }
+        // A full prefill-containing serving step with the released state prefix.
+        let mut counts = vec![512, 512, 512, 16];
+        counts.extend([7; 124]);
+        let inp = Inputs::new(0x53, 16, 32, 128, counts.iter().sum());
+        for drafted in [false, true] {
+            retained_case(
+                &su.gpu,
+                (&rec, reference),
+                &inp,
+                &counts,
+                drafted,
+                Some(&[vec![0; 4], vec![if drafted { 3 } else { 0 }; 124]].concat()),
+                (3 * (2 * 16 * 128 + 32 * 128) * 4, 0, false),
+            );
+        }
+        for (width, off, input_pad, in_place) in [
+            (1, 0, 0, false),
+            (31, 4, 0, false),
+            (33, 0, 0, false),
+            (46, 4, 0, false),
+            (48, 0, 0, false),
+            (127, 4, 0, false),
+            (128, 4, 0, false),
+            (32, 8, 1, false),
+            (128, 8, 1, false),
+            (128, 12, 0, true),
+        ] {
+            let counts = [0, 1, 4, 7, 8, 9, 13, 16, 17, 31, 127, 512, 1024].repeat(3);
+            let mut inp = Inputs::new(0x47, 2, 4, width, counts.iter().sum());
+            inp.q[0] = -0.0;
+            inp.k[1] = f32::from_bits(1);
+            inp.v[2] = f32::INFINITY;
+            inp.v[3] = f32::from_bits(0x7fc0_1234);
+            for drafted in [false, true] {
+                retained_case(
+                    &su.gpu,
+                    (&rec, reference),
+                    &inp,
+                    &counts,
+                    drafted,
+                    None,
+                    (off, input_pad, in_place),
+                );
+            }
+        }
+        println!(
+            "{arch:?}: retained recurrence bits match all row counts 0..=2048, drafted and undrafted, released and edge shapes"
+        );
+    }
+}

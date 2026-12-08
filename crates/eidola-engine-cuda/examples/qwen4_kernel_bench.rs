@@ -1,7 +1,7 @@
 //! Qwen4 kernel timings on a GPU (dev-only), one JSON line each, for the kernels Qwen4
 //! shares with Qwen3.8 at Qwen4's released shapes:
 //!
-//!     qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--memory]
+//!     qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--memory]
 //!
 //! - `copy`: device-to-device bandwidth (the streaming roofline every estimate assumes);
 //! - `dn_rec`: one DeltaNet layer's recurrence (16 key heads, 32 value heads of 128) in
@@ -55,6 +55,11 @@
 //!   `--dn-serving` runs only this case. The chain's wall time is per layer; individual
 //!   kernel intervals in a profiler include the wait for their predecessor and must
 //!   not be added ([`dn_serving`]);
+//! - `q4_dn_rows`: 128 seats with production state-image strides at 128 undrafted,
+//!   512 drafted and 2,048 prefill-containing target rows. `--dn-rows` isolates these;
+//!   `--dn-entry SYMBOL` selects a recurrence entry for direct layout comparisons.
+//! - `q4_swiglu_quant`: exact/fast expert activation and quantisation at every serving
+//!   rung through 2,048 rows, eight pairs per row; isolated by `--moe-quant`.
 //! - `q4_mixer_up`: a mixer's activations, up projection and block input at 1, 2, 4 and
 //!   8 rows, as the one fused launch and as its three launches ([`mixer_up`]).
 //!
@@ -92,7 +97,7 @@ use eidola_engine_cuda::qwen4::abi::{
 };
 use eidola_engine_cuda::qwen4::abi::{
     DnWidenParams, GatherGroupsParams, IndexScoreParams, IndexSelectParams, MIX_PARTS, MixInParams,
-    MoeFinalizeParams, QuantGatherParams, RouteParams, SkinnyRouteParams,
+    MoeFinalizeParams, QuantGatherParams, RouteParams, SkinnyRouteParams, SwigluQuantParams,
 };
 use eidola_engine_cuda::qwen4::cuda::{BF16_IMAGE, BF16_UNPREFETCHED_ENTRY};
 use eidola_engine_cuda::qwen4::cutlass::{
@@ -170,10 +175,38 @@ fn bytes_of<T: Copy>(v: &[T]) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = args.get(1).unwrap_or_else(|| {
-        fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--memory]")
+        fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--memory]")
     });
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
+    if args.iter().any(|a| a == "--dn-rows") {
+        let entry = args
+            .windows(2)
+            .find(|a| a[0] == "--dn-entry")
+            .map(|a| a[1].as_str());
+        dn_rows(&dir, if quick { 3 } else { 20 }, entry);
+        return;
+    }
+    if args.iter().any(|a| a == "--moe-quant") {
+        moe_quant(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if args.iter().any(|a| a == "--dn-recurrence") {
+        let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
+        let ops = KernelModule::load(&gpu, &dir, OPS_IMAGE).unwrap_or_else(|e| fail(e));
+        let rec = KernelModule::load(&gpu, &dir, REC_IMAGE).unwrap_or_else(|e| fail(e));
+        let dn = DeltaNetKernels::bind(&ops, &rec).unwrap_or_else(|e| fail(e));
+        let fused = Qwen4DnRec::load(&gpu, &dir).unwrap_or_else(|e| fail(e));
+        let mem = GpuMemory::new(gpu, &dir).unwrap_or_else(|e| fail(e));
+        dn_rec(
+            &mem,
+            &dn,
+            &fused,
+            if quick { 3 } else { 20 },
+            &mut Vec::new(),
+        );
+        return;
+    }
     if args.iter().any(|a| a == "--dn-serving") {
         dn_serving(&dir, if quick { 3 } else { 20 });
         return;
@@ -280,6 +313,10 @@ fn dn_rec(
         (256, 0, 1),
         (1, 0, 4),
         (1, 9, 4),
+        (128, 0, 4),
+        (128, 3, 4),
+        (128, 9, 4),
+        (128, 0, 16),
         (64, 3, 4),
         (64, 9, 4),
         (1, 0, 256),
@@ -1968,6 +2005,160 @@ fn gemm_chain(dir: &KernelDir, it: u32) {
                     "{{\"bench\":\"gemm_chain\",\"shape\":\"{name}\",\"n\":{n},\"k\":{k},\"pdl\":{pdl},\"prefetch\":{prefetch},\"between\":\"{between}\",\"us_per_gemm\":{us:.2}}}"
                 );
             }
+        }
+    }
+}
+
+/// The MoE activation and quantisation at the released intermediate width and top
+/// eight routing, with every launch replayed as it is in a serving step.
+fn moe_quant(dir: &KernelDir, it: u32) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let moe = Qwen4Moe::load(gpu, dir).unwrap_or_else(|e| fail(e));
+    let mut a = Arena {
+        d: &q4,
+        keep: Vec::new(),
+    };
+    let status = a.zeroed(4);
+    for rows in FORM_ROWS {
+        let pairs = rows * 8;
+        let m_pad = pairs.next_multiple_of(128);
+        let row_of: Vec<i32> = (0..pairs)
+            .map(|i| i32::try_from((i * 7) % pairs).unwrap())
+            .collect();
+        let p = SwigluQuantParams {
+            gu: a.noise((m_pad * 1024) as usize * 2, 63),
+            row_of: a.put(&bytes_of(&row_of)),
+            codes: a.zeroed((m_pad * 512) as usize),
+            scales: a.zeroed((m_pad * 4) as usize * 4),
+            status,
+            pairs,
+            inter: 512,
+            gu_stride: 1024,
+            m_pad,
+        };
+        for fast in [false, true] {
+            // SAFETY: every pair, input row, code and scale is allocated above.
+            let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                (if fast {
+                    moe.swiglu_quant_fast(gpu, &p)
+                } else {
+                    moe.swiglu_quant(gpu, &p)
+                })
+                .unwrap_or_else(|e| fail(e));
+            });
+            println!(
+                "{{\"bench\":\"q4_swiglu_quant\",\"rows\":{rows},\"pairs\":{pairs},\"fast\":{fast},\"us\":{us:.2}}}"
+            );
+        }
+    }
+}
+
+/// Recurrence launches at 128 seats with the production state-image stride. The
+/// prefill-containing shape fills 2,048 target rows beside decode verification runs;
+/// fold positions are staged before their four outputs, without extra state reloads.
+fn dn_rows(dir: &KernelDir, it: u32, entry: Option<&str>) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let rec = Qwen4DnRec::load(gpu, dir).unwrap_or_else(|e| fail(e));
+    let mut a = Arena {
+        d: &q4,
+        keep: Vec::new(),
+    };
+    let module = KernelModule::load(gpu, dir, Qwen4DnRec::IMAGE).unwrap_or_else(|e| fail(e));
+    let selected = entry.map(|name| module.kernel(name).unwrap_or_else(|e| fail(e)));
+    let (kh, vh) = DN_HEADS;
+    let layer_bytes = (3 * CONV_DIM + (vh * KEY_DIM * KEY_DIM) as usize) * 4;
+    let stride = (DN_LAYERS * layer_bytes + 9 * 8192 * 4 + 4).next_multiple_of(CONV_DIM * 4);
+    let source = a.zeroed(128 * stride);
+    let live = a.zeroed(128 * stride);
+    let positions = 2432usize;
+    let q = a.zeroed(positions * (kh * KEY_DIM) as usize * 4);
+    let k = a.zeroed(positions * (kh * KEY_DIM) as usize * 4);
+    let v = a.zeroed(positions * (vh * KEY_DIM) as usize * 4);
+    let alpha = a.put(&bytes_of(&vec![0.99f32; positions * vh as usize]));
+    let beta = a.put(&bytes_of(&vec![0.5f32; positions * vh as usize]));
+    let out = a.zeroed(positions * (vh * KEY_DIM) as usize * 4);
+    for (rows, drafted, prefill) in [
+        (128usize, false, false),
+        (512, true, false),
+        (2048, true, true),
+    ] {
+        let mut first = 0usize;
+        let seqs: Vec<DnSeq> = (0..128usize)
+            .map(|r| {
+                let n = if prefill && r < 3 {
+                    512
+                } else if prefill && r == 3 {
+                    16
+                } else if drafted {
+                    4
+                } else {
+                    1
+                };
+                let fold = if drafted && !(prefill && r < 4) { 3 } else { 0 };
+                let s = DnSeq {
+                    src: source + (r * stride) as u64,
+                    live: live + (r * stride) as u64,
+                    first: w32(first),
+                    count: w32(fold + n),
+                    out_from: w32(fold),
+                    live_after: w32(if fold > 0 { fold + 1 } else { n }),
+                    ..DnSeq::default()
+                };
+                first += fold + n;
+                s
+            })
+            .collect();
+        assert!(first <= positions);
+        let p = DnRecParams {
+            seqs: a.put(&bytes_of(&seqs)),
+            q,
+            k,
+            v,
+            alpha,
+            beta,
+            out,
+            state_offset: (3 * CONV_DIM * 4) as u64,
+            seq_count: 128,
+            k_heads: kh,
+            v_heads: vh,
+            k_dim: KEY_DIM,
+            v_dim: KEY_DIM,
+            reserved: 0,
+        };
+        if let Some(kernel) = &selected {
+            let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                // SAFETY: this entry uses the recurrence ABI and the allocated arrays.
+                kernel
+                    .launch_dependent(
+                        gpu.stream(),
+                        eidola_engine_cuda::deltanet::dn_rec_grid(&p).unwrap_or_else(|e| fail(e)),
+                        &mut [std::ptr::from_ref(&p).cast_mut().cast::<std::ffi::c_void>()],
+                    )
+                    .unwrap_or_else(|e| fail(e));
+            });
+            println!(
+                "{{\"bench\":\"q4_dn_rows\",\"rows\":{rows},\"positions\":{first},\"entry\":\"{}\",\"us\":{us:.2}}}",
+                entry.unwrap_or_default()
+            );
+            continue;
+        }
+        for short in [false, true] {
+            // SAFETY: all rows and state images named by the descriptors are allocated.
+            let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                (if short {
+                    rec.rec_short(gpu, &p)
+                } else {
+                    rec.rec(gpu, &p)
+                })
+                .unwrap_or_else(|e| fail(e));
+            });
+            println!(
+                "{{\"bench\":\"q4_dn_rows\",\"rows\":{rows},\"positions\":{first},\"drafted\":{drafted},\"short\":{short},\"us\":{us:.2}}}"
+            );
         }
     }
 }

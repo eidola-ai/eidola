@@ -289,6 +289,7 @@ fn retained_bytes(
             ),
             Call::MixIn(p) => (p as *const _ as *mut c_void, call.grid()),
             Call::MoeFinalize(p) => (p as *const _ as *mut c_void, call.grid()),
+            Call::SwigluQuant(p) => (p as *const _ as *mut c_void, call.grid()),
             _ => {
                 // SAFETY: the relocated arrays are in the live arena.
                 unsafe { ops.launch(&su.gpu, &call) };
@@ -340,6 +341,7 @@ fn retained_row_sweep(su: &Setup, ops: &Ops, job: &Job, reference: &eidola_engin
         Call::MixAct(p) => p.rows,
         Call::MixOut(p) => p.rows,
         Call::MoeFinalize(p) => p.rows,
+        Call::SwigluQuant(p) => p.pairs / 8,
         _ => unreachable!(),
     };
     for rows in 0..=limit {
@@ -351,6 +353,7 @@ fn retained_row_sweep(su: &Setup, ops: &Ops, job: &Job, reference: &eidola_engin
             Call::MixAct(p) => p.rows = rows,
             Call::MixOut(p) => p.rows = rows,
             Call::MoeFinalize(p) => p.rows = rows,
+            Call::SwigluQuant(p) => p.pairs = rows * 8,
             _ => panic!("not a row kernel"),
         }
         su.gpu.context().bind_to_thread().unwrap();
@@ -377,6 +380,7 @@ fn retained_row_sweep(su: &Setup, ops: &Ops, job: &Job, reference: &eidola_engin
                 [p.hidden.div_ceil(256), p.rows, 1],
             ),
             Call::MoeFinalize(p) => (p as *const _ as *mut c_void, old.grid()),
+            Call::SwigluQuant(p) => (p as *const _ as *mut c_void, old.grid()),
             _ => unreachable!(),
         };
         // SAFETY: the arenas hold the maximum shape; shrinking the row count leaves
@@ -903,5 +907,101 @@ fn padded_deltanet_output_matches_retained_bits() {
             }
             retained_row_sweep(&su, &ops, &sweep, &reference);
         }
+    }
+}
+
+/// A standalone activation/quantisation case with permuted pairs, padded scales,
+/// arbitrary BF16 payloads and optionally misaligned source rows.
+fn swiglu_retained_job(pairs: usize, inter: usize, extra: usize, invalid: bool) -> Job {
+    use eidola_engine_cuda::qwen4::abi::SwigluQuantParams;
+
+    let mut g = Lcg(0x5a19);
+    let m_pad = pairs.max(1) + 3;
+    let stride = 2 * inter + extra;
+    let mut gu: Vec<u16> = (0..m_pad * stride)
+        .map(|_| u16::try_from(g.bf16(8.0).to_bits() >> 16).unwrap())
+        .collect();
+    // Include the entire BF16 space as well as ordinary activation values.
+    for (i, value) in gu.iter_mut().take(65_536).enumerate() {
+        *value = u16::try_from(i).unwrap();
+    }
+    let row_of: Vec<i32> = (0..pairs)
+        .map(|i| {
+            if invalid && i % 17 == 0 {
+                -1
+            } else {
+                i32::try_from(pairs - 1 - i).unwrap()
+            }
+        })
+        .collect();
+    let mut a = Arena::default();
+    let gu = a.put(&gu);
+    let row_of = a.put(&row_of);
+    let codes = a.space(m_pad * inter, 0x67);
+    let scales = a.space(m_pad * (inter / 128) * 4, 0x49);
+    let status = a.put(&[0u32]);
+    let mut job = Job::new(
+        format!("swiglu {pairs} pairs, width {inter}, padding {extra}, invalid {invalid}"),
+        a,
+    );
+    job.calls.push(Call::SwigluQuant(SwigluQuantParams {
+        gu,
+        row_of,
+        codes,
+        scales,
+        status,
+        pairs: u32::try_from(pairs).unwrap(),
+        inter: u32::try_from(inter).unwrap(),
+        gu_stride: u32::try_from(stride).unwrap(),
+        m_pad: u32::try_from(m_pad).unwrap(),
+    }));
+    job.expect("codes", codes, &vec![0u8; m_pad * inter]);
+    job.expect("scales", scales, &vec![0u8; m_pad * (inter / 128) * 4]);
+    job.expect("status", status, &[0u32]);
+    job
+}
+
+#[test]
+fn register_swiglu_quantisation_matches_retained_bits() {
+    let Some(su) = setup("register_swiglu_quantisation_matches_retained_bits") else {
+        return;
+    };
+    for &arch in &su.archs {
+        let module = eidola_engine_cuda::KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            eidola_engine_cuda::qwen4::kernels::Qwen4Moe::IMAGE,
+            eidola_engine_cuda::ImageSource::Cubin(arch),
+        )
+        .unwrap();
+        let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+        for fast in [false, true] {
+            ops.fast = fast;
+            let reference = module
+                .kernel(if fast {
+                    "eidola_qwen4_swiglu_quant_fast_reference"
+                } else {
+                    "eidola_qwen4_swiglu_quant_reference"
+                })
+                .unwrap();
+            for (pairs, width, extra, invalid) in [
+                (0, 128, 0, false),
+                (1, 128, 1, false),
+                (7, 384, 3, true),
+                (129, 512, 4, true),
+                (1024, 512, 0, false),
+                (4096, 512, 0, false),
+                (16_384, 512, 0, false),
+                (513, 768, 1, false),
+            ] {
+                let job = swiglu_retained_job(pairs, width, extra, invalid);
+                same_retained(&su, &ops, &job, &reference);
+            }
+            let sweep = swiglu_retained_job(16_384, 512, 0, false);
+            retained_row_sweep(&su, &ops, &sweep, &reference);
+        }
+        println!(
+            "{arch:?}: exact/fast activation and quantisation match retained bytes at every token row count through 2048, top eight pairs"
+        );
     }
 }

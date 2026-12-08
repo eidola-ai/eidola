@@ -1,7 +1,8 @@
 // The Qwen4 mixture of experts' kernels: the router, the quantisers of the
 // experts' inputs, the exact profile's expert GEMM, and the block output fused
-// into the residual combine and the next norm. Each entry is its body in
-// `qwen4_moe.cuh` placed on a grid; the permutation between the router and the
+// into the residual combine and the next norm. The arithmetic is defined by
+// `qwen4_moe.cuh`; activation and quantisation retain their lane values in
+// registers through encoding. The permutation between the router and the
 // quantiser is `eidola_moe_permute` (`engine_ops.cu`). The router divides and
 // takes exponentials, and the norm a square root, so the fused multiply-adds
 // in this image's SASS are ptxas's expansions of those; its PTX holds none
@@ -96,7 +97,51 @@ EIDOLA_KERNEL_META(eidola_qwen4_quant_gather_groups, q4k::kBlockThreads, 1, 1, 0
                    sizeof(Qw4GatherGroupsParams));
 
 namespace {
+// Integer magnitude maxima are order independent, including the zero and NaN
+// cases handled by quant_lane_amax. Values stay in registers through encoding.
+__device__ __forceinline__ qwk::QuantScale warp_scale(const qwk::QuantLane& v) {
+  uint32_t m = qwk::quant_lane_amax(v);
+  for (uint32_t off = 16; off > 0; off >>= 1)
+    m = max(m, __shfl_xor_sync(0xffffffffu, m, off));
+  return qwk::quant_block_scale(m);
+}
+
 template <bool kFast>
+__device__ __forceinline__ void swiglu_quant_registers(const Qw4SwigluQuantParams& p,
+                                                       uint32_t i, uint32_t b) {
+  const uint32_t l = threadIdx.x % q4k::kWarp;
+  const uint32_t row = static_cast<uint32_t>(p.row_of[i]);
+  if (row >= p.m_pad) {
+    ds::status_or(p.status, QW4_STATUS_BAD_PAIR);
+    return;
+  }
+  const uint16_t* gu = p.gu + static_cast<uint64_t>(row) * p.gu_stride;
+  const uint32_t e = b * QW_BLOCK + l * qwk::kQuantLane;
+  qwk::QuantLane gate, up;
+  if (reinterpret_cast<uint64_t>(gu) % 8 == 0) {
+    gate = q4k::lane_load(gu + e);
+    up = q4k::lane_load(gu + p.inter + e);
+  } else {
+    gate.w[0] = gu[e] | (static_cast<uint32_t>(gu[e + 1]) << 16);
+    gate.w[1] = gu[e + 2] | (static_cast<uint32_t>(gu[e + 3]) << 16);
+    up.w[0] = gu[p.inter + e] | (static_cast<uint32_t>(gu[p.inter + e + 1]) << 16);
+    up.w[1] = gu[p.inter + e + 2] | (static_cast<uint32_t>(gu[p.inter + e + 3]) << 16);
+  }
+  qwk::QuantLane v = {{0, 0}};
+  QW_UNROLL
+  for (uint32_t j = 0; j < qwk::kQuantLane; ++j) {
+    const float g = q4k::value(static_cast<uint16_t>(gate.w[j / 2] >> (16 * (j % 2))));
+    const float u = q4k::value(static_cast<uint16_t>(up.w[j / 2] >> (16 * (j % 2))));
+    const uint32_t h = q4k::store(ds::bf16_round(q4k::silu_r<kFast>(g) * u));
+    v.w[j / 2] |= h << (16 * (j % 2));
+  }
+  const qwk::QuantScale sc = warp_scale(v);
+  q4k::store_word(p.codes + static_cast<uint64_t>(row) * p.inter + e,
+                   qwk::quant_lane_word(v, sc));
+  if (l == 0) p.scales[static_cast<uint64_t>(b) * p.m_pad + row] = sc.s;
+}
+
+template <bool kFast, bool kRegisters = true>
 __device__ __forceinline__ void swiglu_quant_entry(const Qw4SwigluQuantParams& p) {
   __shared__ q4k::QuantShared sh[kWarps];
   const uint32_t w = threadIdx.x / q4k::kWarp;
@@ -104,8 +149,13 @@ __device__ __forceinline__ void swiglu_quant_entry(const Qw4SwigluQuantParams& p
   const uint32_t kb = p.inter / QW_BLOCK;
   // Uniform across the warp: the item is the warp's.
   if (item >= static_cast<uint64_t>(p.pairs) * kb) return;
-  q4k::swiglu_quant_item<kFast>(p, static_cast<uint32_t>(item / kb),
-                                static_cast<uint32_t>(item % kb), qwk::WarpPar{}, sh[w]);
+  if constexpr (kRegisters) {
+    swiglu_quant_registers<kFast>(p, static_cast<uint32_t>(item / kb),
+                                  static_cast<uint32_t>(item % kb));
+  } else {
+    q4k::swiglu_quant_item<kFast>(p, static_cast<uint32_t>(item / kb),
+                                  static_cast<uint32_t>(item % kb), qwk::WarpPar{}, sh[w]);
+  }
 }
 }  // namespace
 
@@ -209,3 +259,20 @@ extern "C" __global__ void __launch_bounds__(128)
 }
 EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize_model_large, 128, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MoeFinalizeParams));
+
+// The shared-lane forms retain the arithmetic and memory contract for device checks.
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_swiglu_quant_reference(const __grid_constant__ Qw4SwigluQuantParams p) {
+  q4k::pdl_enter();
+  swiglu_quant_entry<false, false>(p);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_swiglu_quant_reference, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4SwigluQuantParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_swiglu_quant_fast_reference(const __grid_constant__ Qw4SwigluQuantParams p) {
+  q4k::pdl_enter();
+  swiglu_quant_entry<true, false>(p);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_swiglu_quant_fast_reference, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4SwigluQuantParams));

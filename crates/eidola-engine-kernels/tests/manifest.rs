@@ -581,6 +581,8 @@ fn qwen4_kernels_fuse_nothing() {
                 "eidola_qwen4_route",
                 "eidola_qwen4_swiglu_quant",
                 "eidola_qwen4_swiglu_quant_fast",
+                "eidola_qwen4_swiglu_quant_fast_reference",
+                "eidola_qwen4_swiglu_quant_reference",
             ],
         ),
         (
@@ -642,7 +644,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 21 + 13 + 8 + 3 + 16);
+    assert_eq!(waiting, 21 + 15 + 8 + 5 + 16);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -813,8 +815,10 @@ fn the_fast_recurrence_fuses_what_it_writes() {
             symbols,
             [
                 "eidola_qwen4_dn_rec",
+                "eidola_qwen4_dn_rec_columns",
                 "eidola_qwen4_dn_rec_reversed",
-                "eidola_qwen4_dn_rec_short"
+                "eidola_qwen4_dn_rec_short",
+                "eidola_qwen4_dn_rec_short_reference"
             ],
             "{arch}"
         );

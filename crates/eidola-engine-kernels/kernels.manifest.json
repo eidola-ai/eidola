@@ -262,7 +262,7 @@
     },
     {
       "path": "csrc/qwen4_dn_rec.cu",
-      "sha256": "baa6c8eec6f421a7cc6aadca93c67d20ead2e3b82e9de024f0b16c682d92da88"
+      "sha256": "7e0f6ebb4b9afbeebade5d4288ca07b5903ff312d9b956b918bd9d7b262d9671"
     },
     {
       "path": "csrc/qwen4_dn_rec.cuh",
@@ -290,7 +290,7 @@
     },
     {
       "path": "csrc/qwen4_moe.cu",
-      "sha256": "69be3060e03ad95910aaa334281c28817233ed3f585337e372d4188d3c6c7cbe"
+      "sha256": "75778dc3d129293e43c2dacc0ff9f16a6643d2441375cab0b2cbd08f0f343550"
     },
     {
       "path": "csrc/qwen4_moe.cuh",
@@ -3838,13 +3838,18 @@
       "source": "csrc/qwen4_dn_rec.cu",
       "profile": "exact",
       "file": "cubin/qwen4_dn_rec.sm_100a.cubin",
-      "sha256": "680f4668fb4d846998c23b4461d176853e2a7dcf4883eae63a52a5ef7b2aca44",
-      "size": 177992,
+      "sha256": "04fa7c4f0245fa38eb85fad88e438814b679c631179bff0ee3c4173433b618b4",
+      "size": 297552,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_rec",
           "demangled": "eidola_qwen4_dn_rec",
           "meta": "eidola_qwen4_dn_rec_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_rec_columns",
+          "demangled": "eidola_qwen4_dn_rec_columns",
+          "meta": "eidola_qwen4_dn_rec_columns_meta"
         },
         {
           "symbol": "eidola_qwen4_dn_rec_reversed",
@@ -3855,23 +3860,30 @@
           "symbol": "eidola_qwen4_dn_rec_short",
           "demangled": "eidola_qwen4_dn_rec_short",
           "meta": "eidola_qwen4_dn_rec_short_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_rec_short_reference",
+          "demangled": "eidola_qwen4_dn_rec_short_reference",
+          "meta": "eidola_qwen4_dn_rec_short_reference_meta"
         }
       ],
       "meta": [
+        "eidola_qwen4_dn_rec_columns_meta",
         "eidola_qwen4_dn_rec_meta",
         "eidola_qwen4_dn_rec_reversed_meta",
-        "eidola_qwen4_dn_rec_short_meta"
+        "eidola_qwen4_dn_rec_short_meta",
+        "eidola_qwen4_dn_rec_short_reference_meta"
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 3,
-        "PREEXIT": 3
+        "ACQBULK": 5,
+        "PREEXIT": 5
       },
       "float_ops": {
-        "ptx_fma": 416,
+        "ptx_fma": 896,
         "ptx_unrounded": 0,
-        "ptx_rounded": 224,
-        "sass_fma": 416
+        "ptx_rounded": 434,
+        "sass_fma": 896
       }
     },
     {
@@ -3880,13 +3892,18 @@
       "source": "csrc/qwen4_dn_rec.cu",
       "profile": "exact",
       "file": "cubin/qwen4_dn_rec.sm_100f.cubin",
-      "sha256": "e334edae7ed897ca45873651632d59cdccb001fcec483ab38717ceb4415a7180",
-      "size": 177864,
+      "sha256": "65d731abebc3457bb3972431ef9a42b759b90073bfdc1c3f76de37c40f8a807c",
+      "size": 297552,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_rec",
           "demangled": "eidola_qwen4_dn_rec",
           "meta": "eidola_qwen4_dn_rec_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_rec_columns",
+          "demangled": "eidola_qwen4_dn_rec_columns",
+          "meta": "eidola_qwen4_dn_rec_columns_meta"
         },
         {
           "symbol": "eidola_qwen4_dn_rec_reversed",
@@ -3897,23 +3914,30 @@
           "symbol": "eidola_qwen4_dn_rec_short",
           "demangled": "eidola_qwen4_dn_rec_short",
           "meta": "eidola_qwen4_dn_rec_short_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_rec_short_reference",
+          "demangled": "eidola_qwen4_dn_rec_short_reference",
+          "meta": "eidola_qwen4_dn_rec_short_reference_meta"
         }
       ],
       "meta": [
+        "eidola_qwen4_dn_rec_columns_meta",
         "eidola_qwen4_dn_rec_meta",
         "eidola_qwen4_dn_rec_reversed_meta",
-        "eidola_qwen4_dn_rec_short_meta"
+        "eidola_qwen4_dn_rec_short_meta",
+        "eidola_qwen4_dn_rec_short_reference_meta"
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 3,
-        "PREEXIT": 3
+        "ACQBULK": 5,
+        "PREEXIT": 5
       },
       "float_ops": {
-        "ptx_fma": 416,
+        "ptx_fma": 896,
         "ptx_unrounded": 0,
-        "ptx_rounded": 224,
-        "sass_fma": 416
+        "ptx_rounded": 434,
+        "sass_fma": 896
       }
     },
     {
@@ -3922,13 +3946,18 @@
       "source": "csrc/qwen4_dn_rec.cu",
       "profile": "exact",
       "file": "cubin/qwen4_dn_rec.sm_103a.cubin",
-      "sha256": "0c8c77d68ddc836c1802bb594cf893b76a747819fc7b64a23f27a7cd4a8547ae",
-      "size": 177864,
+      "sha256": "305ec9cabdcbbac9b237631ea849608d55d6d18916143be8fd305ead1d61973e",
+      "size": 297552,
       "entries": [
         {
           "symbol": "eidola_qwen4_dn_rec",
           "demangled": "eidola_qwen4_dn_rec",
           "meta": "eidola_qwen4_dn_rec_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_rec_columns",
+          "demangled": "eidola_qwen4_dn_rec_columns",
+          "meta": "eidola_qwen4_dn_rec_columns_meta"
         },
         {
           "symbol": "eidola_qwen4_dn_rec_reversed",
@@ -3939,23 +3968,30 @@
           "symbol": "eidola_qwen4_dn_rec_short",
           "demangled": "eidola_qwen4_dn_rec_short",
           "meta": "eidola_qwen4_dn_rec_short_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_dn_rec_short_reference",
+          "demangled": "eidola_qwen4_dn_rec_short_reference",
+          "meta": "eidola_qwen4_dn_rec_short_reference_meta"
         }
       ],
       "meta": [
+        "eidola_qwen4_dn_rec_columns_meta",
         "eidola_qwen4_dn_rec_meta",
         "eidola_qwen4_dn_rec_reversed_meta",
-        "eidola_qwen4_dn_rec_short_meta"
+        "eidola_qwen4_dn_rec_short_meta",
+        "eidola_qwen4_dn_rec_short_reference_meta"
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 3,
-        "PREEXIT": 3
+        "ACQBULK": 5,
+        "PREEXIT": 5
       },
       "float_ops": {
-        "ptx_fma": 416,
+        "ptx_fma": 896,
         "ptx_unrounded": 0,
-        "ptx_rounded": 224,
-        "sass_fma": 416
+        "ptx_rounded": 434,
+        "sass_fma": 896
       }
     },
     {
@@ -4648,8 +4684,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100a.cubin",
-      "sha256": "8a5441208263f49b26c54a1dac0d4ee340e2682b83c116da47b86e3b8c7f8a2f",
-      "size": 625176,
+      "sha256": "16762bf5068d103549356875895b5d785c4ad97ff4d5c80163ab254fe7ee5e12",
+      "size": 684920,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -4715,6 +4751,16 @@
           "symbol": "eidola_qwen4_swiglu_quant_fast",
           "demangled": "eidola_qwen4_swiglu_quant_fast",
           "meta": "eidola_qwen4_swiglu_quant_fast_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_swiglu_quant_fast_reference",
+          "demangled": "eidola_qwen4_swiglu_quant_fast_reference",
+          "meta": "eidola_qwen4_swiglu_quant_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_swiglu_quant_reference",
+          "demangled": "eidola_qwen4_swiglu_quant_reference",
+          "meta": "eidola_qwen4_swiglu_quant_reference_meta"
         }
       ],
       "meta": [
@@ -4730,18 +4776,20 @@
         "eidola_qwen4_quant_gather_meta",
         "eidola_qwen4_route_meta",
         "eidola_qwen4_swiglu_quant_fast_meta",
-        "eidola_qwen4_swiglu_quant_meta"
+        "eidola_qwen4_swiglu_quant_fast_reference_meta",
+        "eidola_qwen4_swiglu_quant_meta",
+        "eidola_qwen4_swiglu_quant_reference_meta"
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 13,
-        "PREEXIT": 13
+        "ACQBULK": 15,
+        "PREEXIT": 15
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 3680,
-        "sass_fma": 577
+        "ptx_rounded": 4024,
+        "sass_fma": 753
       }
     },
     {
@@ -4750,8 +4798,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_100f.cubin",
-      "sha256": "d728a1ce8b2b42a64eaa0191142e6d78bb94269052d2eadf3d7e55517901098e",
-      "size": 625176,
+      "sha256": "1ee9295e5ec72860b348e6dcd373632ba758955cb5b66e9ef302ed3253850f9b",
+      "size": 684920,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -4817,6 +4865,16 @@
           "symbol": "eidola_qwen4_swiglu_quant_fast",
           "demangled": "eidola_qwen4_swiglu_quant_fast",
           "meta": "eidola_qwen4_swiglu_quant_fast_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_swiglu_quant_fast_reference",
+          "demangled": "eidola_qwen4_swiglu_quant_fast_reference",
+          "meta": "eidola_qwen4_swiglu_quant_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_swiglu_quant_reference",
+          "demangled": "eidola_qwen4_swiglu_quant_reference",
+          "meta": "eidola_qwen4_swiglu_quant_reference_meta"
         }
       ],
       "meta": [
@@ -4832,18 +4890,20 @@
         "eidola_qwen4_quant_gather_meta",
         "eidola_qwen4_route_meta",
         "eidola_qwen4_swiglu_quant_fast_meta",
-        "eidola_qwen4_swiglu_quant_meta"
+        "eidola_qwen4_swiglu_quant_fast_reference_meta",
+        "eidola_qwen4_swiglu_quant_meta",
+        "eidola_qwen4_swiglu_quant_reference_meta"
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 13,
-        "PREEXIT": 13
+        "ACQBULK": 15,
+        "PREEXIT": 15
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 3680,
-        "sass_fma": 577
+        "ptx_rounded": 4024,
+        "sass_fma": 753
       }
     },
     {
@@ -4852,8 +4912,8 @@
       "source": "csrc/qwen4_moe.cu",
       "profile": "exact",
       "file": "cubin/qwen4_moe.sm_103a.cubin",
-      "sha256": "a990eac9ba8ead38eab5fbab2cccf77fe8cffbbe48da2a4f4395b41e56354787",
-      "size": 679448,
+      "sha256": "b369e572f9afc722b4bba4451dfd6b07a750a6e154cbe5405ffebcc821ed5cbb",
+      "size": 766872,
       "entries": [
         {
           "symbol": "eidola_qwen4_lin8_expert",
@@ -4919,6 +4979,16 @@
           "symbol": "eidola_qwen4_swiglu_quant_fast",
           "demangled": "eidola_qwen4_swiglu_quant_fast",
           "meta": "eidola_qwen4_swiglu_quant_fast_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_swiglu_quant_fast_reference",
+          "demangled": "eidola_qwen4_swiglu_quant_fast_reference",
+          "meta": "eidola_qwen4_swiglu_quant_fast_reference_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_swiglu_quant_reference",
+          "demangled": "eidola_qwen4_swiglu_quant_reference",
+          "meta": "eidola_qwen4_swiglu_quant_reference_meta"
         }
       ],
       "meta": [
@@ -4934,18 +5004,20 @@
         "eidola_qwen4_quant_gather_meta",
         "eidola_qwen4_route_meta",
         "eidola_qwen4_swiglu_quant_fast_meta",
-        "eidola_qwen4_swiglu_quant_meta"
+        "eidola_qwen4_swiglu_quant_fast_reference_meta",
+        "eidola_qwen4_swiglu_quant_meta",
+        "eidola_qwen4_swiglu_quant_reference_meta"
       ],
       "mma_sass": {},
       "grid_sass": {
-        "ACQBULK": 13,
-        "PREEXIT": 13
+        "ACQBULK": 15,
+        "PREEXIT": 15
       },
       "float_ops": {
         "ptx_fma": 0,
         "ptx_unrounded": 0,
-        "ptx_rounded": 3680,
-        "sass_fma": 577
+        "ptx_rounded": 4024,
+        "sass_fma": 753
       }
     },
     {
@@ -6948,8 +7020,8 @@
     {
       "name": "qwen4_dn_rec",
       "file": "fatbin/qwen4_dn_rec.fatbin",
-      "sha256": "0afd4c436ba19d4a276f11f0b40e98745250f9acc70abd3a16f6519748c89a3d",
-      "size": 356088,
+      "sha256": "6884cf4f6e12cc76f7c1d945f548a2421390624cbb25d85c26931f88a3011c4a",
+      "size": 595336,
       "archs": [
         "sm_100a",
         "sm_103a"
@@ -6988,8 +7060,8 @@
     {
       "name": "qwen4_moe",
       "file": "fatbin/qwen4_moe.fatbin",
-      "sha256": "385a40486e5afb42fa12206841323507fd00881097847c783fb23cbb7fec2fab",
-      "size": 1304856,
+      "sha256": "64c0d3880db17d7893bd2f329196f4b4d7780a1699d684098186e34bafee0eb7",
+      "size": 1452024,
       "archs": [
         "sm_100a",
         "sm_103a"

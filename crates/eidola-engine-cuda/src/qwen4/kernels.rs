@@ -1381,6 +1381,7 @@ pub struct Qwen4DnRec {
     _module: KernelModule,
     rec: Kernel,
     rec_short: Kernel,
+    rec_columns: Kernel,
     rec_reversed: Kernel,
 }
 
@@ -1399,6 +1400,7 @@ impl Qwen4DnRec {
         Ok(Qwen4DnRec {
             rec: entry("eidola_qwen4_dn_rec")?,
             rec_short: entry("eidola_qwen4_dn_rec_short")?,
+            rec_columns: bound::<DnRecParams>(&m, i, "eidola_qwen4_dn_rec_columns", 32)?,
             rec_reversed: entry("eidola_qwen4_dn_rec_reversed")?,
             _module: m,
         })
@@ -1410,11 +1412,25 @@ impl Qwen4DnRec {
         /// The fast recurrence over each of `p.seqs`' runs, staging its next positions by
         /// asynchronous copies while it runs these.
         rec, rec, DnRecParams, dn_rec_grid, |p| p.seq_count);
-    launcher!(
-        /// [`Qwen4DnRec::rec`]'s bits, each chunk staged before it runs and the state
-        /// moved as a tile of 16-byte copies, at twice the blocks an SM: the form for runs
-        /// of a few positions.
-        rec_short, rec_short, DnRecParams, dn_rec_grid, |p| p.seq_count);
+    /// The fast recurrence with columns kept in registers across positions.
+    ///
+    /// # Safety
+    /// Every array and state image named by `p` must be a live allocation of this
+    /// context with the layout and size documented by `csrc/qwen_abi.cuh`, until
+    /// the launch completes. Every descriptor's positions and writes must be in range.
+    pub unsafe fn rec_short(&self, gpu: &Gpu, p: &DnRecParams) -> Result<()> {
+        let grid = dn_rec_grid(p)?;
+        if empty(grid, p.seq_count) {
+            return Ok(());
+        }
+        let kernel = if p.seq_count >= 32 && p.q.is_multiple_of(16) && p.k.is_multiple_of(16) {
+            &self.rec_columns
+        } else {
+            &self.rec_short
+        };
+        // SAFETY: the caller owns all arrays described by the validated parameters.
+        unsafe { launch_q4(gpu, kernel, grid, p) }
+    }
     launcher!(
         /// [`Qwen4DnRec::rec`] with each lane's terms fused in descending order: not the
         /// recurrence's arithmetic, for the device test alone.

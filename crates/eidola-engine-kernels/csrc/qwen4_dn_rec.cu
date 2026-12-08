@@ -1,17 +1,12 @@
-// The Qwen4 fast profile's DeltaNet recurrence (`qwen4_dn_rec.cuh`): the
-// token recurrence, left to right, per sequence and value head, in the grid,
-// thread layout and staging of the recurrence Qwen4 shares with Qwen3.8
-// (`qwen_deltanet.cu`), each product fused into the sum it joins. Block `x`
-// owns sequence `x / slices` and value columns `32 · (x % slices) ..` of value
-// head `y`; four threads share a column, each holding 32 of its state values
-// across tokens. One kernel serves a prefill, a decode, a draft check and a
-// fold (`QwDnSeq`).
+// The Qwen4 fast profile's DeltaNet recurrence (`qwen4_dn_rec.cuh`). Every
+// state element stays resident across a sequence's fold and output positions,
+// with the same fused terms, rounded decay and sixteen-part reduction tree.
+// Block x owns sequence x / slices and 32 adjacent value columns of head y.
 //
-// Its inputs reach shared memory by asynchronous copies (`cp.async`), in the
-// layout `qwen_ops.cuh`'s `dn_rec_put` gives them, bit for bit: the general
-// form stages the next chunk while it runs this one, three chunks' buffers
-// deep, and the short form reads and writes its block's state as a tile of
-// 16-byte copies.
+// The general form shares each column across four threads and overlaps input
+// chunks. The short forms coalesce state movement across columns: four warps own the four
+// partials, or one warp owns complete columns for many concurrent sequences.
+// Original entries remain available for direct bit comparisons on the device.
 //
 // Built without contraction: its SASS's fused multiply-adds are the ones
 // `qwen4_dn_rec.cuh` writes (`tests/manifest.rs`).
@@ -307,7 +302,7 @@ __device__ __forceinline__ void tile_stores(const QwDnRecParams& p, const QwDnSe
 
 }  // namespace
 
-// Four blocks a multiprocessor (at most 128 registers a thread).
+// The general form stages the sequence record and overlaps adjacent chunks.
 extern "C" __global__ void __launch_bounds__(qwk::kDnThreads, 4)
     eidola_qwen4_dn_rec(const __grid_constant__ QwDnRecParams p) {
   q4k::pdl_enter();
@@ -322,7 +317,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_dn_rec, qwk::kDnThreads, 1, 1, 0, 1, 1, 1,
 // through a tile of 16-byte copies. Every value is the general form's, bit for
 // bit.
 extern "C" __global__ void __launch_bounds__(qwk::kDnThreads, 6)
-    eidola_qwen4_dn_rec_short(const __grid_constant__ QwDnRecParams p) {
+    eidola_qwen4_dn_rec_short_reference(const __grid_constant__ QwDnRecParams p) {
   q4k::pdl_enter();
   __shared__ RecShort sh;
   const uint32_t t = threadIdx.x;
@@ -369,7 +364,7 @@ extern "C" __global__ void __launch_bounds__(qwk::kDnThreads, 6)
   }
   if (s.count > 0) tile_stores(p, s, s.count, h, slice, t, l, c, st, sh);
 }
-EIDOLA_KERNEL_META(eidola_qwen4_dn_rec_short, qwk::kDnThreads, 1, 1, 0, 1, 1, 1,
+EIDOLA_KERNEL_META(eidola_qwen4_dn_rec_short_reference, qwk::kDnThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(QwDnRecParams));
 
 // The general form with each lane's terms fused in descending order: not the
@@ -381,3 +376,160 @@ extern "C" __global__ void __launch_bounds__(qwk::kDnThreads, 4)
 }
 EIDOLA_KERNEL_META(eidola_qwen4_dn_rec_reversed, qwk::kDnThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(QwDnRecParams));
+
+// Each warp owns one of a column's four partials across 32 adjacent columns.
+// State reads and writes are contiguous across the warp; shared partials retain
+// the same (0 + 2) + (1 + 3) tree across its four warps.
+extern "C" __global__ void __launch_bounds__(qwk::kDnThreads, 5)
+    eidola_qwen4_dn_rec_short(const __grid_constant__ QwDnRecParams p) {
+  q4k::pdl_enter();
+  __shared__ RecStage<1> sh;
+  __shared__ float sums[2][4][32];
+  const uint32_t t = threadIdx.x;
+  const uint32_t slices = qwk::dn_rec_slices(p.v_dim);
+  const uint32_t slice = blockIdx.x % slices;
+  const uint32_t h = blockIdx.y;
+  const QwDnSeq& s = p.seqs[blockIdx.x / slices];
+  const uint32_t l = t / 32;
+  const uint32_t c = t % 32;
+  const uint32_t j = slice * qwk::kDnCols + c;
+  float st[qwk::kDnPer];
+  qwk::dn_rec_load(p, s, h, j, l, st);
+  qwk::dn_rec_stores(p, s, 0, h, j, l, st);
+  for (uint32_t base = 0; base < s.count; base += qwk::kDnChunk) {
+    if (base > 0) __syncthreads();
+    stage_chunk(p, s, h, slice, base, t, sh, 0);
+    copies_commit();
+    copies_wait();
+    __syncthreads();
+    const uint32_t n = s.count - base < qwk::kDnChunk ? s.count - base : qwk::kDnChunk;
+    for (uint32_t u = 0; u < n; ++u) {
+      const uint32_t i = base + u;
+      sums[0][l][c] = q4k::dn_fma_decay(st, sh.k[0][u][l], sh.alpha[0][u]);
+      __syncthreads();
+      const float r = ((sums[0][0][c] + sums[0][2][c]) + (sums[0][1][c] + sums[0][3][c])) + 0.0f;
+      q4k::dn_fma_update(st, sh.k[0][u][l], sh.v[0][u][c], sh.beta[0][u], r);
+      if (i >= s.out_from) {
+        sums[1][l][c] = q4k::dn_fma_partial(st, sh.q[0][u][l]);
+        __syncthreads();
+        const float o = ((sums[1][0][c] + sums[1][2][c]) + (sums[1][1][c] + sums[1][3][c])) + 0.0f;
+        if (l == 0 && j < p.v_dim) qwk::dn_rec_out(p, s.first + i, h, j, o);
+      } else {
+        __syncthreads();
+      }
+      qwk::dn_rec_stores(p, s, i + 1, h, j, l, st);
+    }
+  }
+}
+EIDOLA_KERNEL_META(eidola_qwen4_dn_rec_short, qwk::kDnThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(QwDnRecParams));
+
+namespace {
+// A column's sixteen partials in the recurrence's original lane order.
+__device__ __forceinline__ float column_dot(const float* st, const float* x) {
+  float a[4][4] = {};
+  QW_UNROLL
+  for (uint32_t m = 0; m < 8; ++m) {
+    QW_UNROLL
+    for (uint32_t l = 0; l < 4; ++l) {
+      QW_UNROLL
+      for (uint32_t j = 0; j < 4; ++j) {
+        const uint32_t i = l + 16 * m + 4 * j;
+        a[l][j] = q4k::dn_fma(st[i], x[i], a[l][j]);
+      }
+    }
+  }
+  float t[4];
+  QW_UNROLL
+  for (uint32_t l = 0; l < 4; ++l) t[l] = (a[l][0] + a[l][2]) + (a[l][1] + a[l][3]);
+  return ((t[0] + t[2]) + (t[1] + t[3])) + 0.0f;
+}
+
+struct QW_ALIGN16 ColumnStage {
+  float k[8][128];
+  float q[8][128];
+  float v[8][32];
+  float alpha[8];
+  float beta[8];
+};
+
+__device__ __forceinline__ void column_store(const QwDnRecParams& p, uint64_t dst,
+                                             uint32_t h, uint32_t j, const float* st) {
+  float* to = reinterpret_cast<float*>(qwk::dn_opaque(
+      dst + p.state_offset + qwk::dn_state_index(h, 0, j, p.v_dim) * sizeof(float)));
+  const uint64_t stride = qwk::dn_opaque(p.v_dim);
+  QW_UNROLL
+  for (uint32_t i = 0; i < 128; ++i) {
+    *to = st[i];
+    to += stride;
+  }
+}
+
+__device__ __forceinline__ void column_stores(const QwDnRecParams& p, const QwDnSeq& s,
+                                              uint32_t done, uint32_t h, uint32_t j,
+                                              const float* st) {
+  if (j >= p.v_dim) return;
+  if (s.live != 0 && s.live_after == done) column_store(p, s.live, h, j, st);
+  for (uint32_t w = 0; w < s.writes && w < 4; ++w)
+    if (s.write_after[w] == done) column_store(p, s.write_dst[w], h, j, st);
+}
+}  // namespace
+
+// One warp owns 32 complete columns. The sixteen partial sums of each column
+// stay in its thread, preserving their original folds and tree without shuffles.
+extern "C" __global__ void __launch_bounds__(32, 8)
+    eidola_qwen4_dn_rec_columns(const __grid_constant__ QwDnRecParams p) {
+  q4k::pdl_enter();
+  __shared__ ColumnStage sh;
+  const uint32_t t = threadIdx.x;
+  const uint32_t slices = qwk::dn_rec_slices(p.v_dim);
+  const uint32_t slice = blockIdx.x % slices;
+  const uint32_t h = blockIdx.y;
+  const QwDnSeq& s = p.seqs[blockIdx.x / slices];
+  const uint32_t j = slice * 32 + t;
+  const uint32_t kh = h / (p.v_heads / p.k_heads);
+  float st[128];
+  if (s.src != 0 && j < p.v_dim) {
+    const float* from = qwk::dn_state_at(s.src, p.state_offset) + qwk::dn_state_index(h, 0, j, p.v_dim);
+    QW_UNROLL
+    for (uint32_t i = 0; i < 128; ++i) st[i] = from[static_cast<uint64_t>(i) * p.v_dim];
+  } else {
+    QW_UNROLL
+    for (uint32_t i = 0; i < 128; ++i) st[i] = 0.0f;
+  }
+  column_stores(p, s, 0, h, j, st);
+  for (uint32_t base = 0; base < s.count; base += 8) {
+    if (base > 0) __syncthreads();
+    const uint32_t n = s.count - base < 8 ? s.count - base : 8;
+    for (uint32_t u = 0; u < n; ++u) {
+      const uint64_t at = (static_cast<uint64_t>(s.first + base + u) * p.k_heads + kh) * 128 + 4 * t;
+      copy16(&sh.k[u][4 * t], p.k + at, true);
+      copy16(&sh.q[u][4 * t], p.q + at, true);
+      const uint64_t vi = (static_cast<uint64_t>(s.first + base + u) * p.v_heads + h) * p.v_dim + j;
+      copy4(&sh.v[u][t], j < p.v_dim ? p.v + vi : p.k, j < p.v_dim);
+    }
+    if (t < n) {
+      const uint64_t at = static_cast<uint64_t>(s.first + base + t) * p.v_heads + h;
+      copy4(&sh.alpha[t], p.alpha + at, true);
+      copy4(&sh.beta[t], p.beta + at, true);
+    }
+    copies_commit();
+    copies_wait();
+    __syncthreads();
+    for (uint32_t u = 0; u < n; ++u) {
+      const uint32_t i = base + u;
+      QW_UNROLL
+      for (uint32_t x = 0; x < 128; ++x) st[x] = st[x] * sh.alpha[u];
+      const float r = column_dot(st, sh.k[u]);
+      const float delta = (sh.v[u][t] - r) * sh.beta[u];
+      QW_UNROLL
+      for (uint32_t x = 0; x < 128; ++x) st[x] = q4k::dn_fma(sh.k[u][x], delta, st[x]);
+      if (i >= s.out_from) {
+        const float o = column_dot(st, sh.q[u]);
+        if (j < p.v_dim) qwk::dn_rec_out(p, s.first + i, h, j, o);
+      }
+      column_stores(p, s, i + 1, h, j, st);
+    }
+  }
+}
+EIDOLA_KERNEL_META(eidola_qwen4_dn_rec_columns, 32, 1, 1, 0, 1, 1, 1, sizeof(QwDnRecParams));
