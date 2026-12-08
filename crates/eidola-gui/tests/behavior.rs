@@ -3092,6 +3092,7 @@ fn inspector_participants_render_with_scroll_indicator(cx: &mut TestAppContext) 
                 max_output_tokens: None,
                 output_budget_class: None,
                 capabilities: eidola_app_core::ModelCapabilities::default(),
+                prompt_tiers: Vec::new(),
                 prompt_credits_per_token: 1.0,
                 completion_credits_per_token: 2.0,
                 request_credits: None,

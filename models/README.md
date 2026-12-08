@@ -49,3 +49,21 @@ The build refuses: a hash listed twice; a tag on two files; a tag outside `[A-Za
 - **retired**: not served and not pinned. The file stays so a request naming it is refused as retired rather than unknown; its tags may be moved to another file.
 
 Moving a tag is editing two files in one change: removing it from the old row and adding it to the new one. Every quantization served is its own set of standard-format (safetensors) files with its own hash and its own file here, never a transform applied at load time.
+
+## Prompt-length tiers
+
+A per-token price may include up to two `[[price.prompt_tiers]]` tables. No model in the current catalog declares tiers. For example, a tier has this shape:
+
+```toml
+[[price.prompt_tiers]]
+prompt_tokens_gte = 262145
+input_per_m = 3.60
+cached_input_per_m = 0.90
+output_per_m = 11.50
+```
+
+Thresholds are in real prompt tokens, as counted by the engine. They are inclusive, positive, strictly increasing and no greater than `capabilities.context_length`. Rates are finite and non-negative USD per million tokens. Each tier supplies its own input and output rates; it must supply a cached-input rate exactly when the base price does, and that rate cannot exceed the tier's input rate. Tiers are refused beside `per_request`. Unknown fields, missing rates, repeated or unordered thresholds, and more than two tiers are refused at build time. Rates need not increase across tiers.
+
+Settlement uses the engine's reported prompt count, capped at the shared byte contract's bound or the sum of declared cached tokens and the new-token budget. The last threshold reached replaces all rates for the whole request. The hold is fixed up front: compute a full-bound hold at the base rates and at every tier whose threshold is at or below the bound, including the entire maximum output at each candidate's completion rate, then take the maximum. Each term rounds up separately within its candidate; rates from different candidates are never mixed. Client and gateway share this arithmetic. Engine cache-hit counts affect neither holds nor settlement. See [anonymous-credit pricing](../docs/anonymous-credits.md#prompt-length-tiers) for early endings and missing usage.
+
+`/v1/models` publishes the tables as `pricing.prompt_tiers`, with `prompt_tokens_gte` and scaled integer `per_prompt_token`, `per_cached_prompt_token` and `per_completion_token` prices. An empty table list is omitted. `PRICING_OVERRIDES` replaces base rates only; the catalog's tier rates remain intact. An override cannot add cached pricing to a tiered model whose tiers have none.

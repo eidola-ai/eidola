@@ -16,7 +16,7 @@ use crate::models::{self, CatalogRow, Lifecycle, MODEL_CATALOG, ModelRefError, R
 use crate::types::{
     Capability, ChatCompletionChunk, EngineDeploymentPin, LifecycleStatus, Model,
     ModelCapabilities, ModelLifecycle, ModelPricing, ModelsResponse, PinnedWeightsCapability,
-    PromptCacheCapability, ScaledPrice, WeightsFileEntry, WeightsProvenance,
+    PromptCacheCapability, PromptPriceTier, ScaledPrice, WeightsFileEntry, WeightsProvenance,
 };
 
 // ---------------------------------------------------------------------------
@@ -195,9 +195,18 @@ pub fn parse_pricing_overrides(
         if let RowPrice::PerToken {
             input_per_m,
             cached_input_per_m,
+            prompt_tiers,
             ..
         } = row.price
         {
+            if !prompt_tiers.is_empty()
+                && ovr.cached_input.is_some()
+                && cached_input_per_m.is_none()
+            {
+                return Err(format!(
+                    "PRICING_OVERRIDES[{key:?}]: cached pricing must be available in every prompt tier"
+                ));
+            }
             let input = ovr.input.unwrap_or(input_per_m);
             if let Some(cached) = ovr.cached_input.or(cached_input_per_m)
                 && cached > input
@@ -339,6 +348,7 @@ fn published(
                     scale_factor: PRICING_SCALE_FACTOR,
                 },
                 per_cached_prompt_token: None,
+                prompt_tiers: Vec::new(),
                 per_request: Some(ScaledPrice {
                     value: usd_per_req_to_scaled_credits(per_req),
                     scale_factor: PRICING_SCALE_FACTOR,
@@ -349,6 +359,7 @@ fn published(
             input_per_m,
             output_per_m,
             cached_input_per_m,
+            prompt_tiers,
         } => {
             let input = ovr.and_then(|o| o.input).unwrap_or(input_per_m);
             let output = ovr.and_then(|o| o.output).unwrap_or(output_per_m);
@@ -367,6 +378,21 @@ fn published(
                     scale_factor: PRICING_SCALE_FACTOR,
                 }),
                 per_request: None,
+                prompt_tiers: prompt_tiers
+                    .iter()
+                    .map(|tier| {
+                        let scaled = |usd| ScaledPrice {
+                            value: usd_per_m_to_scaled_credits(usd),
+                            scale_factor: PRICING_SCALE_FACTOR,
+                        };
+                        PromptPriceTier {
+                            prompt_tokens_gte: tier.prompt_tokens_gte,
+                            per_prompt_token: scaled(tier.input_per_m),
+                            per_cached_prompt_token: tier.cached_input_per_m.map(scaled),
+                            per_completion_token: scaled(tier.output_per_m),
+                        }
+                    })
+                    .collect(),
             }
         }
     };
@@ -456,6 +482,88 @@ pub(crate) mod tests {
     use crate::types::{Modality, OutputBudgetClass};
 
     #[test]
+    fn published_tiers_round_trip_and_base_overrides_leave_them_intact() {
+        const ROWS: &[CatalogRow] = &[CatalogRow {
+            price: RowPrice::PerToken {
+                input_per_m: 1.0,
+                cached_input_per_m: Some(0.25),
+                output_per_m: 1.0,
+                prompt_tiers: &[
+                    models::PromptTier {
+                        prompt_tokens_gte: 2001,
+                        input_per_m: 2.0,
+                        cached_input_per_m: Some(0.5),
+                        output_per_m: 8.0,
+                    },
+                    models::PromptTier {
+                        prompt_tokens_gte: 4001,
+                        input_per_m: 4.0,
+                        cached_input_per_m: Some(1.0),
+                        output_per_m: 0.25,
+                    },
+                ],
+            },
+            ..FIXTURE_CATALOG[0]
+        }];
+        let catalog = Catalog::from_parts(ROWS, FIXTURE_PINS, None).unwrap();
+        let model = catalog
+            .resolve(&format!("sha256:{ENGINE_SHA}"))
+            .unwrap()
+            .model;
+        let expected: serde_json::Value = serde_json::from_str(include_str!(
+            "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
+        ))
+        .unwrap();
+        assert_eq!(serde_json::to_value(&model.pricing).unwrap(), expected);
+        let decoded: ModelPricing = serde_json::from_value(expected.clone()).unwrap();
+        assert_eq!(decoded.token_pricing(), model.pricing.token_pricing());
+        let overrides =
+            format!(r#"{{"{ENGINE_SHA}":{{"input":3.0,"cached_input":0.75,"output":2.0}}}}"#);
+        let overridden = Catalog::from_parts(ROWS, FIXTURE_PINS, Some(&overrides))
+            .unwrap()
+            .resolve(&format!("sha256:{ENGINE_SHA}"))
+            .unwrap()
+            .model;
+        assert_eq!(overridden.pricing.per_prompt_token.value, 3_000_000);
+        assert_eq!(
+            serde_json::to_value(overridden.pricing.prompt_tiers).unwrap(),
+            expected["prompt_tiers"]
+        );
+        assert!(
+            Catalog::new(None)
+                .unwrap()
+                .list()
+                .data
+                .iter()
+                .all(|m| m.pricing.prompt_tiers.is_empty())
+        );
+    }
+
+    #[test]
+    fn a_base_override_cannot_sell_cached_pricing_missing_from_tiers() {
+        const ROWS: &[CatalogRow] = &[CatalogRow {
+            price: RowPrice::PerToken {
+                input_per_m: 1.0,
+                cached_input_per_m: None,
+                output_per_m: 1.0,
+                prompt_tiers: &[models::PromptTier {
+                    prompt_tokens_gte: 2001,
+                    input_per_m: 2.0,
+                    cached_input_per_m: None,
+                    output_per_m: 4.0,
+                }],
+            },
+            ..FIXTURE_CATALOG[0]
+        }];
+        let overrides = format!(r#"{{"{ENGINE_SHA}":{{"cached_input":0.25}}}}"#);
+        assert!(
+            parse_pricing_overrides(&overrides, ROWS, FIXTURE_PINS)
+                .unwrap_err()
+                .contains("every prompt tier")
+        );
+    }
+
+    #[test]
     fn test_usd_per_m_to_scaled_credits() {
         // The 1e6 factors (USD→µ$ and /M→/token) cancel:
         // scaled = 2.7 * 1_000_000 = 2_700_000
@@ -541,6 +649,7 @@ pub(crate) mod tests {
                 input_per_m: 1.0,
                 output_per_m: 2.0,
                 cached_input_per_m: None,
+                prompt_tiers: &[],
             },
             lifecycle: Lifecycle::Current,
         }
@@ -560,6 +669,7 @@ pub(crate) mod tests {
                 input_per_m: 1.80,
                 output_per_m: 5.75,
                 cached_input_per_m: Some(0.45),
+                prompt_tiers: &[],
             },
             ..row(ENGINE_SHA, &["engine-fixture", "engine-latest"])
         },
@@ -574,6 +684,7 @@ pub(crate) mod tests {
                 input_per_m: 0.20,
                 output_per_m: 0.60,
                 cached_input_per_m: None,
+                prompt_tiers: &[],
             },
             lifecycle: Lifecycle::Deprecated {
                 retire_after: "2027-01-01",
@@ -676,6 +787,7 @@ pub(crate) mod tests {
                         input_per_m,
                         output_per_m,
                         cached_input_per_m,
+                        ..
                     } => {
                         assert!(model.pricing.per_request.is_none(), "{id} request price");
                         assert_eq!(

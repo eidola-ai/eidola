@@ -1,0 +1,46 @@
+{
+  "per_prompt_token": {
+    "value": 1000000,
+    "scale_factor": 1000000
+  },
+  "per_cached_prompt_token": {
+    "value": 250000,
+    "scale_factor": 1000000
+  },
+  "per_completion_token": {
+    "value": 1000000,
+    "scale_factor": 1000000
+  },
+  "prompt_tiers": [
+    {
+      "prompt_tokens_gte": 2001,
+      "per_prompt_token": {
+        "value": 2000000,
+        "scale_factor": 1000000
+      },
+      "per_cached_prompt_token": {
+        "value": 500000,
+        "scale_factor": 1000000
+      },
+      "per_completion_token": {
+        "value": 8000000,
+        "scale_factor": 1000000
+      }
+    },
+    {
+      "prompt_tokens_gte": 4001,
+      "per_prompt_token": {
+        "value": 4000000,
+        "scale_factor": 1000000
+      },
+      "per_cached_prompt_token": {
+        "value": 1000000,
+        "scale_factor": 1000000
+      },
+      "per_completion_token": {
+        "value": 250000,
+        "scale_factor": 1000000
+      }
+    }
+  ]
+}

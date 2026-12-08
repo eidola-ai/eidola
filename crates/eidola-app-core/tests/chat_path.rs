@@ -17530,3 +17530,75 @@ fn only_stripes_hosted_payment_pages_are_handed_back() {
         }
     });
 }
+
+/// Every request holds the maximum across its reachable schedules, including
+/// an undeclared resend. Both chat entry points present the exact hold.
+#[test]
+fn tiered_turns_and_refused_prefix_retries_hold_the_public_request_price() {
+    for streaming in [false, true] {
+        run(move || {
+            let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+                "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
+            ))
+            .unwrap();
+            // A declaration must lower the hold to be offered by the client.
+            fixture["prompt_tiers"][1]["per_completion_token"]["value"] = 16_000_000.into();
+            let config = MockConfig {
+                prompt_tiers: fixture["prompt_tiers"].as_array().unwrap().clone(),
+                context_length: Some(32768),
+                declared_max_output: Some(32768),
+                ..declaring_config(ChatBehavior::StreamingWithMetadataRefund)
+            };
+            let (mock, core, _dir) = setup(config);
+            with_account(&core);
+            let first = turn(&core, &"x".repeat(7000), None, None);
+            let issuances = mock.issuance_requests();
+            mock.refuse_next_declared("cached_prefix_missing");
+            let mut rx = core.subscribe_changes();
+            if streaming {
+                turn(&core, "Why?", Some(first.space_id.clone()), None);
+            } else {
+                core.runtime()
+                    .block_on(core.chat("Why?".into(), MODEL.into(), Some(first.space_id.clone())))
+                    .unwrap();
+            }
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 3);
+            assert!(contract_prompt_tokens(&bodies[0]) >= 4001);
+            let (cached, new) = declared_prefix(&bodies[1]).unwrap();
+            assert!(
+                cached + new < 4001,
+                "the declaration excludes the highest tier from its hold"
+            );
+            assert!(contract_prompt_tokens(&bodies[2]) >= 4001);
+            assert_eq!(declared_prefix(&bodies[2]), None);
+            let charges = mock.chat_charges();
+            for index in [0, 2] {
+                let bound = u128::from(contract_prompt_tokens(&bodies[index]));
+                let output = u128::from(bodies[index]["max_completion_tokens"].as_u64().unwrap());
+                assert_eq!(
+                    charges[index],
+                    Some(chat_harness::REQUEST_FEE + bound * 4 + output * 16)
+                );
+            }
+            assert_declarations_exact(&mock);
+            assert_eq!(mock.issuance_requests(), issuances);
+            assert!(spending_credentials(&core).is_empty());
+            let changes = drain(&mut rx);
+            for change in [
+                Change::Space(first.space_id),
+                Change::Record,
+                Change::Wallet("eidola".into()),
+            ] {
+                assert!(changes.contains(&change));
+            }
+            let models = core
+                .runtime()
+                .block_on(core.available_models("eidola"))
+                .unwrap();
+            let model = models.iter().find(|m| m.id == MODEL).unwrap();
+            assert_eq!(model.prompt_tiers.len(), 2);
+            assert_eq!(model.prompt_tiers[1].completion_credits_per_token, 16.0);
+        });
+    }
+}

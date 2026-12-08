@@ -120,9 +120,10 @@ pub struct ChatCompletionRequest {
     /// The prompt's declared cached prefix (`eidola_common::engine_protocol::
     /// CachedPrefix`): its first `cached_tokens` tokens are in the engine's
     /// prefix cache under this request's `cache_key`, and it has at most
-    /// `new_tokens` after them. The request is held and charged by exactly
-    /// these numbers, the cached part at `per_cached_prompt_token`, and the
-    /// engine refuses it before computing anything unless both hold (`409`,
+    /// `new_tokens` after them. The cached part is priced by this declaration;
+    /// new tokens are held at the budget and charged at reported usage within
+    /// it. Tier selection uses the reported total capped at cached plus new.
+    /// The engine refuses it before computing anything unless both hold (`409`,
     /// `cached_prefix_missing` or `prompt_budget_exceeded`). It needs a
     /// `cache_key`, at least one cached token, and a model that sells a
     /// cached rate.
@@ -854,6 +855,50 @@ pub struct ModelPricing {
     /// are zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_request: Option<ScaledPrice>,
+    /// At most two whole-request rate replacements, in increasing inclusive
+    /// real-prompt-token order, as counted by the engine. Holds cover the
+    /// base and all tiers reachable within the request's prompt bound;
+    /// settlement selects by the reported count capped at that bound.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schema(max_items = 2)]
+    pub prompt_tiers: Vec<PromptPriceTier>,
+}
+
+/// Whole-request rates at an inclusive real-prompt-token threshold. Cached
+/// pricing is present exactly when the base price sells it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PromptPriceTier {
+    #[schema(minimum = 1)]
+    pub prompt_tokens_gte: u64,
+    pub per_prompt_token: ScaledPrice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_cached_prompt_token: Option<ScaledPrice>,
+    pub per_completion_token: ScaledPrice,
+}
+
+impl ModelPricing {
+    /// The published integer prices in the shared request-pricing contract.
+    pub(crate) fn token_pricing(&self) -> Option<eidola_common::pricing::TokenPricing> {
+        use eidola_common::pricing::{PromptTier, TokenPricing, TokenRates};
+        let base = TokenRates {
+            prompt: self.per_prompt_token.value,
+            cached_prompt: self.per_cached_prompt_token.as_ref().map(|p| p.value),
+            completion: self.per_completion_token.value,
+        };
+        let tiers: Vec<_> = self
+            .prompt_tiers
+            .iter()
+            .map(|tier| PromptTier {
+                prompt_tokens_gte: tier.prompt_tokens_gte,
+                rates: TokenRates {
+                    prompt: tier.per_prompt_token.value,
+                    cached_prompt: tier.per_cached_prompt_token.as_ref().map(|p| p.value),
+                    completion: tier.per_completion_token.value,
+                },
+            })
+            .collect();
+        TokenPricing::new(base, &tiers)
+    }
 }
 
 /// A price expressed as an integer value with a fixed scale factor.
