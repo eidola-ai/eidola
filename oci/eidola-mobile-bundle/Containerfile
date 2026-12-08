@@ -96,8 +96,11 @@ EOF
 # `wasm-bindgen-test-runner`'s downloads, and the binding tool uses none of it.
 FROM toolchain AS wasm-bindgen
 
+# Empty, the inputs below are fetched from their hosts; CI points it at the
+# build-input mirror (docs/build-input-mirror.md). The checksums hold either way.
+ARG FETCH=""
 ADD --checksum=sha256:2e29140c04e81832902b70e5d37b9ce1bfa811c8fe4563bea08f76df8388cf20 \
-    https://static.crates.io/crates/wasm-bindgen-cli/wasm-bindgen-cli-0.2.128.crate /build/wasm-bindgen-cli.tar.gz
+    ${FETCH}https://static.crates.io/crates/wasm-bindgen-cli/wasm-bindgen-cli-0.2.128.crate /build/wasm-bindgen-cli.tar.gz
 
 WORKDIR /build
 RUN <<-'EOF'

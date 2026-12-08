@@ -142,8 +142,11 @@ FROM toolchain AS openssl
 COPY --from=perl / /
 COPY --from=make / /
 
+# Empty, the inputs below are fetched from their hosts; CI points it at the
+# build-input mirror (docs/build-input-mirror.md). The checksums hold either way.
+ARG FETCH=""
 ADD --checksum=sha256:9bffaa1ad1e07b354c21bd3324ec02fa15579f45a7d0494b3e74bc449b7333ef \
-    https://www.openssl.org/source/openssl-3.6.4.tar.gz /build/
+    ${FETCH}https://www.openssl.org/source/openssl-3.6.4.tar.gz /build/
 
 WORKDIR /build
 RUN --network=none <<-'EOF'
