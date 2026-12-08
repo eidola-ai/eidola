@@ -246,6 +246,8 @@ pub(super) enum B {
     /// The pass table and the attention's gather table.
     Tb,
     Tl,
+    /// The bounded chunked-forward arena, reused across tiles and layers.
+    Gdn,
     /// The rows a padded list's inert copies copy onto themselves ([`Item::pad`]).
     Pad,
 }
@@ -266,6 +268,7 @@ pub(super) const ATTN_CHUNK: usize = 32;
 /// What a pass needs of the scratch.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Need {
+    pub gdn_bytes: usize,
     pub rows: usize,
     pub staged: usize,
     pub conv_rows: usize,
@@ -281,7 +284,8 @@ pub(super) struct Need {
 impl Need {
     /// Whether every field is at most `bound`'s.
     pub(super) fn within(&self, bound: &Need) -> bool {
-        self.rows <= bound.rows
+        self.gdn_bytes <= bound.gdn_bytes
+            && self.rows <= bound.rows
             && self.staged <= bound.staged
             && self.conv_rows <= bound.conv_rows
             && self.ng_rows <= bound.ng_rows
@@ -295,6 +299,7 @@ impl Need {
     /// Each field the larger of the two.
     pub(super) fn max(self, o: Need) -> Need {
         Need {
+            gdn_bytes: self.gdn_bytes.max(o.gdn_bytes),
             rows: self.rows.max(o.rows),
             staged: self.staged.max(o.staged),
             conv_rows: self.conv_rows.max(o.conv_rows),
@@ -405,6 +410,7 @@ pub(super) fn buffer_bytes(d: &Dims, p: &ScratchParams, n: &Need) -> [(B, usize)
     let vdim = d.value_dim() as usize;
     let depth = p.depth;
     [
+        (B::Gdn, n.gdn_bytes),
         (B::H, r * sw * 2),
         (B::Hn, r * sw * 2),
         (B::Mx, r * (d.rank + d.streams) as usize * 2),
@@ -733,9 +739,18 @@ pub(super) struct Fa2ListAt {
     pub counts: Arr,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct GdnAt {
+    pub runs: Arr,
+    pub sequences: u32,
+    pub start: u32,
+    pub tokens: u32,
+}
+
 /// A target pass's arrays.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TargetAt {
+    pub gdn: Vec<GdnAt>,
     pub rows: usize,
     pub tokens: Arr,
     pub contexts: Arr,
@@ -1763,11 +1778,31 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         unsafe {
             self.dev.q4_dn_in(&dn_in)?;
             let short = at.staged <= DN_SHORT_RUN * at.runs;
-            match (self.fast, short) {
-                (false, true) => self.dev.dn_rec_short(&rec)?,
-                (false, false) => self.dev.dn_rec(&rec)?,
-                (true, true) => self.dev.q4_dn_rec_short(&rec)?,
-                (true, false) => self.dev.q4_dn_rec(&rec)?,
+            if self.chunked() {
+                let mut carry = 0;
+                for batch in &at.gdn {
+                    let (dense, _) =
+                        crate::qwen4::gdn::arena(self.s(B::Gdn), batch.sequences, batch.tokens);
+                    self.dev.q4_gdn(&crate::qwen4::gdn::IoParams {
+                        rec,
+                        dense,
+                        ab: self.s(B::AbS),
+                        exp_a_log: w.exp_a_log,
+                        dt_bias: w.dt_bias,
+                        runs: a(batch.runs),
+                        carry: if batch.start == 0 { 0 } else { carry },
+                        start: batch.start,
+                        reserved: 0,
+                    })?;
+                    carry = dense.final_state;
+                }
+            } else {
+                match (self.fast, short) {
+                    (false, true) => self.dev.dn_rec_short(&rec)?,
+                    (false, false) => self.dev.dn_rec(&rec)?,
+                    (true, true) => self.dev.q4_dn_rec_short(&rec)?,
+                    (true, false) => self.dev.q4_dn_rec(&rec)?,
+                }
             }
             self.dev.q4_dn_out(&out)?;
         }

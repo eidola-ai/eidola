@@ -3,7 +3,7 @@
 //!
 //!     qwen4_serve_bench <kernel dir> <checkpoint dir> <out.jsonl> <B|C|L|X|XH|XS|XB>
 //!         [--executor cuda|cpu] [--concurrency 1,8,32,64] [--draft K]
-//!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
+//!         [--profile fast|exact] [--chunked-prefill on|off] [--graphs on|off] [--path eager|direct|replay]
 //!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
 //!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
 //!         [--host-state-buffers N] [--layers N] [--output-spread S] [--overlap on|off]
@@ -320,6 +320,7 @@ struct Bench {
     conc: Vec<usize>,
     draft: u32,
     profile: QwenProfile,
+    chunked_prefill: bool,
     graphs: CudaGraphs,
     path: DecodePath,
     prefill_chunk: u32,
@@ -521,6 +522,7 @@ fn serve<E: Executor>(
             .collect();
         let mut line = json!({
             "workload": b.workload, "executor": b.executor, "profile": b.profile.name(),
+            "chunked_prefill": b.executor == "cuda" && b.profile == QwenProfile::Fast && b.chunked_prefill,
             "graphs": b.graphs.as_str(), "prefill_chunk": b.prefill_chunk,
             "step_tokens": b.step_tokens, "max_model_len": b.max_model_len, "layers": b.layers,
             "draft": b.draft, "concurrency": c, "requests": done.len(),
@@ -626,7 +628,7 @@ fn main() {
     if args.len() < 5 {
         fail(
             "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C|L|X|XH|XS|XB> \
-             [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
+             [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] [--chunked-prefill on|off] \
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
              [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N] \
@@ -663,6 +665,11 @@ fn main() {
         .unwrap_or_else(|_| fail("draft"));
     let profile = QwenProfile::parse(opt.get("profile").map_or("fast", String::as_str))
         .unwrap_or_else(|| fail("profile: fast or exact"));
+    let chunked_prefill = match opt.get("chunked-prefill").map_or("on", String::as_str) {
+        "on" => true,
+        "off" => false,
+        _ => fail("chunked-prefill: on or off"),
+    };
     let graphs = CudaGraphs::parse(opt.get("graphs").map_or("on", String::as_str))
         .unwrap_or_else(|e| fail(e));
     let overlap = match opt.get("overlap").map_or("on", String::as_str) {
@@ -755,7 +762,11 @@ fn main() {
     if (max_model_len as usize) < longest {
         fail("max-model-len below the workload's longest sequence");
     }
-    let block_size = 16u32;
+    let block_size = if executor == "cuda" && profile == QwenProfile::Fast {
+        64u32
+    } else {
+        16
+    };
     let conversation = wl.turns > 1;
     let state_buffers = match opt.get("state-buffers") {
         Some(n) => n.parse().unwrap_or_else(|_| fail("state-buffers")),
@@ -776,6 +787,7 @@ fn main() {
         conc,
         draft,
         profile,
+        chunked_prefill,
         graphs,
         path,
         prefill_chunk,
@@ -794,6 +806,7 @@ fn main() {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let num_blocks = kv_blocks.unwrap_or((blocks as u32).max(2));
         let cfg = Qwen4CudaExecutorConfig {
+            chunked_prefill,
             block_size,
             num_blocks,
             host_blocks,
@@ -807,7 +820,11 @@ fn main() {
             }],
             draft_tokens: draft,
             sampleable_vocab_size: vocab,
-            strategy: StateStrategy::Live,
+            strategy: if profile == QwenProfile::Fast {
+                StateStrategy::Lagging
+            } else {
+                StateStrategy::Live
+            },
             bf16_splits: BF16_SPLITS.to_vec(),
             graphs: CudaGraphs::Off,
             record: false,

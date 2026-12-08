@@ -1581,6 +1581,7 @@ async fn real_qwen4_serves_what_the_executor_computes() {
     );
     map.insert(env::KV_DEVICE_BYTES, (32u64 << 30).to_string());
     map.insert(env::MAX_MODEL_LEN, "8192".into());
+    map.insert(env::KV_BLOCK_SIZE, "64".into());
     map.insert(env::MAX_SEQS, "8".into());
     map.insert(env::MAX_BATCHED_TOKENS, "512".into());
     map.insert(env::MAX_PREFILL_CHUNK, "256".into());

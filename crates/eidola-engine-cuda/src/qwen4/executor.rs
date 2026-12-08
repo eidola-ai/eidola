@@ -127,6 +127,8 @@ pub struct Qwen4CudaExecutorConfig {
     pub draft_tokens: u32,
     pub sampleable_vocab_size: u32,
     pub strategy: StateStrategy,
+    /// Use the chunked DeltaNet in the fast profile. Disable only for serial benchmarks.
+    pub chunked_prefill: bool,
     /// The fast profile's split BF16 projections by weight shape `(n, k)`
     /// ([`super::cutlass::bf16_kind_in`]); the model's are
     /// [`super::cutlass::BF16_SPLITS`].
@@ -138,6 +140,25 @@ pub struct Qwen4CudaExecutorConfig {
     /// ([`Qwen4CudaExecutor::take_records`]), for the tests against the reference
     /// executor's records.
     pub record: bool,
+}
+
+impl Qwen4CudaExecutorConfig {
+    /// Validate before allocating weights or scratch; the chunked form requires boundary-aligned
+    /// block geometry and lagging replay.
+    pub fn configure_profile(&mut self, profile: QwenProfile) -> Result<()> {
+        if profile == QwenProfile::Exact {
+            self.chunked_prefill = false;
+        }
+        if profile == QwenProfile::Fast && self.chunked_prefill {
+            if self.block_size == 0 || !self.block_size.is_multiple_of(super::gdn::CHUNK) {
+                return Err(CudaError::new(
+                    "Qwen4 fast profile requires a block size that is a multiple of 64",
+                ));
+            }
+            self.strategy = StateStrategy::Lagging;
+        }
+        Ok(())
+    }
 }
 
 /// One drafting row of one step (with [`Qwen4CudaExecutorConfig::record`]).
@@ -603,6 +624,11 @@ fn rung_need_of(d: &Dims, cfg: &Qwen4CudaExecutorConfig, rows: u32, w: u32, c: &
     let (r, wu) = (rows as usize, w as usize);
     let drafting = cfg.draft_tokens > 0;
     Need {
+        gdn_bytes: if cfg.chunked_prefill {
+            super::gdn::bytes_for(&vec![n32(c.a.staged / r); r])
+        } else {
+            0
+        },
         rows: r * (1 + wu),
         staged: c.a.staged,
         conv_rows: c.a.stage_conv,
@@ -638,8 +664,17 @@ fn lcm(a: usize, b: usize) -> usize {
 
 impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// An executor over `model` on `dev`. Refuses a configuration the kernels cannot run.
-    pub fn new(dev: D, model: &Qwen4Model, cfg: Qwen4CudaExecutorConfig) -> Result<Self> {
+    pub fn new(dev: D, model: &Qwen4Model, mut cfg: Qwen4CudaExecutorConfig) -> Result<Self> {
+        cfg.configure_profile(dev.profile())?;
         let c = model.config();
+        if dev.profile() == QwenProfile::Fast
+            && cfg.chunked_prefill
+            && (c.deltanet.num_k_heads > 16 || c.deltanet.num_v_heads != 2 * c.deltanet.num_k_heads)
+        {
+            return Err(CudaError::new(
+                "chunked DeltaNet requires at most 16 key heads and two value heads per key head",
+            ));
+        }
         let (a, d, ix, m, ng) = (&c.attention, &c.deltanet, &c.indexer, &c.moe, &c.ngram);
         if d.k_head_dim != KEY_DIM as usize || d.v_head_dim > 128 || d.conv_kernel != 4 {
             return Err(CudaError::new(
@@ -890,6 +925,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     pub fn device(&self) -> &D {
         &self.dev
+    }
+
+    pub(super) fn chunked(&self) -> bool {
+        self.fast && self.cfg.chunked_prefill
     }
 
     pub fn config(&self) -> &Qwen4CudaExecutorConfig {
@@ -1249,7 +1288,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 src: Src::Zero,
                 src_pos: 0,
                 writes: writes.iter().map(|w| (w.len, w.buffer)).collect(),
-                live_store: true,
+                live_store: !self.chunked(),
                 drafts: 0,
                 tail_from: 0,
                 kv: true,
@@ -1575,7 +1614,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 host: vec![PAD_TOKEN],
                 contexts: contexts_of(&context, &[PAD_TOKEN]),
                 src: Src::Zero,
-                src_pos: k,
+                src_pos: if self.chunked() { 0 } else { k },
                 writes: Vec::new(),
                 live_store: false,
                 drafts: 0,

@@ -23,12 +23,12 @@
 # --schema 1 <repo>@<revision>`, the packer image of modelwrap v0.3.0).
 #
 # The sizing is the whole 1,048,576-position context at 128 seats, steps of
-# 2,048 tokens of prefill chunks of 512, three drafts, blocks of 16
-# positions, in the fast profile with decode graphs on: a 96 GiB KV budget
+# 2,048 tokens of prefill chunks of 512, three drafts, blocks of 64
+# positions, in the fast profile with decode graphs on: an 88 GiB KV budget
 # beside the weights and the CUDA executor's reserve (its step scratch at
-# most what the executor's own bound gives), 457 state buffers (a base a
+# most what the executor's own bound gives), 434 state buffers (a base a
 # seat and a margin the seats share for snapshots, growing with the KV) and
-# about 2,690,000 positions of KV (eidola-common's
+# about 2,500,000 positions of KV (eidola-common's
 # `qwen4_fits_one_b200_at_128_seats`). The seats are past the point where
 # drafted chat stops gaining, so a node near saturation queues on its seats
 # rather than refusing. A request slot holds 1 GiB of host memory, so 128 of
@@ -77,8 +77,8 @@ containers:
       - ENGINE_WEIGHTS_STORAGE: "verified-readonly"
       - ENGINE_EXECUTOR: "cuda"
       - ENGINE_BIND_ADDR: "0.0.0.0:8080"
-      - ENGINE_KV_BLOCK_SIZE: "16"
-      - ENGINE_KV_DEVICE_BYTES: "103079215104"
+      - ENGINE_KV_BLOCK_SIZE: "64"
+      - ENGINE_KV_DEVICE_BYTES: "94489280512"
       - ENGINE_KERNELS_DIR: "/opt/eidola/kernels"
       - ENGINE_CUDA_GRAPHS: "on"
       - ENGINE_GPU_CC: "required"

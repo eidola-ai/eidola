@@ -55,6 +55,9 @@ pub fn scratch_bound(
     profile: QwenProfile,
     grouped_workspace: usize,
 ) -> Result<ScratchBound> {
+    let mut cfg = cfg.clone();
+    cfg.configure_profile(profile)?;
+    let cfg = &cfg;
     let dims = dims_of(config, cfg)?;
     let fast = profile == QwenProfile::Fast;
     let drafting = cfg.draft_tokens > 0;
@@ -125,6 +128,11 @@ pub(super) fn need_bound(d: &Dims, cfg: &Qwen4CudaExecutorConfig, fast: bool) ->
     let drafting = k > 0;
     let staged = n + s * fold;
     let mut need = Need {
+        gdn_bytes: if fast && cfg.chunked_prefill {
+            crate::qwen4::gdn::bound(staged.max(s), s)
+        } else {
+            0
+        },
         rows: n.max(s),
         staged,
         conv_rows: staged + 3 * s,

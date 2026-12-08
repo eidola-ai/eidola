@@ -823,9 +823,9 @@ const SPARSE_MOE_DELTANET_KEY_DIM: u64 = 128;
 ///   fast one's a block more an expert of
 ///   [`SPARSE_MOE_PLACEMENT_EXPERTS`]), the
 ///   fast profile's split products and attention partials;
-/// - the DeltaNet's staged positions, `N + Sk` (a live image runs at most
-///   `k` positions behind, the node's state strategy), and three convolution
-///   rows (or the injection's history) a seat more;
+/// - the DeltaNet's staged positions, `N + ST` (lagging replay from the last
+///   block boundary), and three convolution rows (or the injection's history)
+///   a seat more; the chunked forward's bounded arena, reused by every layer;
 /// - the exact profile's gather of [`SPARSE_ATTENTION_CHUNK`] rows of a
 ///   whole selection, its scores and its gather table;
 /// - the head's `S(k + 1)` rows of input and f32 logits, the drafter's f32
@@ -865,7 +865,8 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         d.vocab,
     );
     let r = n.max(s).max(1);
-    let staged = n.saturating_add(s.saturating_mul(k)).max(1);
+    let fold = b - 1 + k;
+    let staged = n.saturating_add(s.saturating_mul(fold)).max(1);
     let conv_rows = staged.saturating_add(3 * s).max(4);
     let ng_rows = staged.saturating_add(d.ngram_history * s);
     let head = (s * (k + 1)).max(1);
@@ -892,14 +893,14 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
         .max()
         .unwrap_or(1);
     // A rung's most copies a row: its staging and keeping of the folded
-    // positions (at most `k`, a state write a block) and of its drafts, its
+    // positions (at most `T`, a state write a block) and of its drafts, its
     // taps and closes.
-    let writes = (k + 1) / b + 1;
+    let writes = ((fold + 1) / b + 1).min(4);
     let hn = d.ngram_history;
     let pad_per_row = [
-        3 + k + 1 + k,
+        3 + fold + 1 + k,
         3 * writes + 4 + k,
-        hn + k,
+        hn + fold,
         hn * writes + hn + 1 + k,
         3 + k,
         hn,
@@ -963,6 +964,22 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
     add(staged.saturating_mul(d.v_heads * 4));
     add(staged.saturating_mul(d.v_heads * 4));
     add(staged.saturating_mul(vd * 4));
+    // The chunked DeltaNet arena, bounded to 2,048 padded positions. Inputs and
+    // both outputs take 65,792 bytes/position, two state images 4 MiB/run;
+    // compact/batch records take 139,392/106,624 bytes/position. The adaptive
+    // boundary is eight runs. Only Qwen4 uses this sparse-MoE sizing rule.
+    let padded = staged.saturating_add(s.saturating_mul(63)).min(2048);
+    let mut gdn = 0;
+    for runs in 1..=s.min(32) {
+        for tokens in (64..=2048).step_by(64) {
+            let positions = runs * tokens;
+            if positions <= padded {
+                let record = if runs < 8 { 139_392 } else { 106_624 };
+                gdn = gdn.max(positions * (65_792 + record) + runs * 4_194_304);
+            }
+        }
+    }
+    add(gdn);
     // The injection's staged convolution rows.
     add(ng_rows.saturating_mul(sw * 4));
     // The exact gather and its scores, the drafter's compression staging.
@@ -2982,25 +2999,16 @@ mod tests {
         assert_eq!(kv / 10_000, 14, "{kv}");
     }
 
-    /// Qwen4-35B-A3B on one B200 at 128 seats and the whole 1,048,576-position
-    /// context, steps of 2,048 tokens of prefill chunks of 512, three drafts,
-    /// blocks of 16. Beside the KV budget is the fixed 4 GiB, 129 seats of
-    /// about 84.7 MB (a 66.2 MB live image, 18 positions of tail, four kept
-    /// rows), the RoPE tables and the step scratch of either profile (about
-    /// 10.0 GB); a 96 GiB budget then holds 168,138 blocks of 433,152 bytes
-    /// (about 2,690,000 positions) and 457 state buffers: a base a seat and a
-    /// pooled margin of 328, one per 8,192 positions. The margin's floor of 32
-    /// alone would leave a cache of about 3,410,000 positions 32 snapshots to
-    /// continue conversations from. Host memory is 35.2 GiB (128 live
-    /// requests of 184 MiB, eight preparation slots, the block tables and the
-    /// headroom); with a 112 GiB host tier that is 147.2 GiB.
+    /// The 64-token-block Qwen4 deployment fits a B200 at 128 seats, retaining
+    /// the full live-image allocation and accounting for the larger lagging tails
+    /// and chunked-forward scratch. Both device and host pools fit their budgets.
     #[test]
     fn qwen4_fits_one_b200_at_128_seats() {
         use crate::architecture::Architecture;
         let shape = Architecture::Qwen4Moe35BA3B.shape();
         let dims = shape.sparse_moe.unwrap();
         let sizing = Sizing {
-            kv_block_size: 16,
+            kv_block_size: 64,
             max_model_len: 1_048_576,
             max_seqs: 128,
             max_batched_tokens: 2048,
@@ -3009,25 +3017,25 @@ mod tests {
             max_requests: 128,
         };
         let block = sparse_moe_kv_block_bytes(&dims, &sizing);
-        assert_eq!(block, 433_152);
-        assert_eq!(sparse_moe_seat_bytes(&dims, &sizing), 84_679_680);
+        assert_eq!(block, 1_683_456);
+        assert_eq!(sparse_moe_seat_bytes(&dims, &sizing), 133_807_104);
         assert_eq!(sparse_moe_pad_blocks(&sizing), 1);
         let reserve = cuda_device_reserve_bytes(shape, &sizing);
-        assert_eq!(reserve / 100_000_000, 257, "{reserve}");
+        assert_eq!(reserve / 100_000_000, 343, "{reserve}");
         let scratch = sparse_moe_step_scratch_bytes(&dims, &sizing);
-        assert_eq!(scratch / 100_000_000, 99, "{scratch}");
+        assert_eq!(scratch / 100_000_000, 122, "{scratch}");
         // The modelwrap schema 1 pack's data size (hashOffset).
         let pack = 60_201_803_776;
-        let budget = 96u64 << 30;
+        let budget = 88u64 << 30;
         let (blocks, states) = sparse_moe_device_pools(&dims, &sizing, budget).unwrap();
-        assert_eq!((blocks, states), (168_138, 457));
-        assert_eq!(states, 1 + 128 + blocks * 16 / 8192);
+        assert_eq!((blocks, states), (39_062, 434));
+        assert_eq!(states, 1 + 128 + blocks * 64 / 8192);
         assert!(sparse_moe_pools_bytes(&dims, &sizing, blocks) <= budget);
         assert!(sparse_moe_pools_bytes(&dims, &sizing, blocks + 1) > budget);
-        // The seats' floor alone: 161 buffers beside about 3.4 M positions.
+        // The seats' floor alone: 161 buffers beside about 3.2 M positions.
         assert_eq!(sparse_moe_state_buffers(&sizing, 0), 161);
         let floor = (budget - 161 * dims.state_image_bytes()) / block - 1;
-        assert_eq!(floor * 16 / 100_000, 34, "{floor}");
+        assert_eq!(floor * 64 / 100_000, 31, "{floor}");
         assert!(budget >= cuda_kv_min_bytes(shape, &sizing, &DS_CACHE));
         let check = |budget: u64, host: u64, memory: u64, gpu: &SupportedGpu| {
             check_resources(
@@ -3043,15 +3051,15 @@ mod tests {
             )
         };
         assert_eq!(live_request_bytes(shape, &sizing), 184 << 20);
-        assert_eq!(host_memory_bytes(shape, &sizing), 36_000 << 20);
+        assert_eq!(host_memory_bytes(shape, &sizing), 35_928 << 20);
         let tier = 112u64 << 30;
         check(budget, tier, 262_144, &SupportedGpu::B200).unwrap();
-        check(budget, tier, 150_688, &SupportedGpu::B200).unwrap();
-        let err = check(budget, tier, 150_687, &SupportedGpu::B200).unwrap_err();
+        check(budget, tier, 150_616, &SupportedGpu::B200).unwrap();
+        let err = check(budget, tier, 150_615, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("(memory)"), "{err}");
-        // What the B200 leaves is under 3.3 GB more.
+        // The remaining room is bounded after reserving every allocation.
         let room = SupportedGpu::B200.memory_bytes - pack - reserve;
-        assert!(room - budget < 3_300_000_000, "{room}");
+        assert!(room - budget < 5_000_000_000, "{room}");
         let err = check(room + 1, 0, 262_144, &SupportedGpu::B200).unwrap_err();
         assert!(err.contains("NVIDIA B200"), "{err}");
         check(room + 1, 0, 262_144, &SupportedGpu::B300).unwrap();

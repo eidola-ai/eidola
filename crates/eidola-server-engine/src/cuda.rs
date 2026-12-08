@@ -1106,10 +1106,10 @@ pub fn derive_qwen4_host_pools(
 /// The Qwen4 CUDA executor's configuration from the node's measured one, with no device:
 /// one step shape (`MAX_SEQS` × `MAX_BATCHED_TOKENS`), as on the CPU executor; the pools
 /// from the device budget ([`derive_qwen4_pools`]) and the host tier's
-/// ([`derive_qwen4_host_pools`]); `DRAFT_TOKENS` drafts from the model's MTP layer; the live
+/// ([`derive_qwen4_host_pools`]); `DRAFT_TOKENS` drafts from the model's MTP layer; the lagging
 /// state strategy; the model's split BF16 projections; decode graphs as `graphs` says (the
-/// device must capture them, which the executor checks). A block size that is not a whole
-/// number of the indexer's groups is refused here, as the executor would.
+/// device must capture them, which the executor checks). Blocks must be whole
+/// 64-position chunks and whole indexer groups, as the executor requires.
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_config(
     qwen4: &Qwen4Config,
@@ -1126,6 +1126,11 @@ pub fn qwen4_config(
             sizing.draft_tokens
         )));
     }
+    if !sizing.kv_block_size.is_multiple_of(64) || sizing.kv_block_size == 0 {
+        return Err(BootError(
+            "Qwen4 fast profile requires a block size that is a multiple of 64".into(),
+        ));
+    }
     let group = qwen4.indexer.group as u32;
     if !sizing.kv_block_size.is_multiple_of(group) {
         return Err(BootError(format!(
@@ -1138,6 +1143,7 @@ pub fn qwen4_config(
     let pools = derive_qwen4_pools(&dims, kv_device_bytes, sizing)?;
     let host = derive_qwen4_host_pools(&dims, kv_host_bytes, sizing)?;
     Ok(Qwen4CudaExecutorConfig {
+        chunked_prefill: true,
         block_size: sizing.kv_block_size,
         num_blocks: pools.kv_blocks,
         host_blocks: host.kv_blocks,
@@ -1151,7 +1157,7 @@ pub fn qwen4_config(
         }],
         draft_tokens: sizing.draft_tokens,
         sampleable_vocab_size,
-        strategy: StateStrategy::Live,
+        strategy: StateStrategy::Lagging,
         bf16_splits: BF16_SPLITS.to_vec(),
         graphs,
         record: false,
@@ -2602,7 +2608,7 @@ mod tests {
         let ws = |sms| eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(sms) as usize;
         for config in [qwen4_released(), qwen4_tiny()] {
             let dims = qwen4_dims(&config);
-            for block in [4u32, 16, 64] {
+            for block in [64u32, 128, 256] {
                 for len in [4096u32, 262_144, 1_048_576] {
                     for (seats, step) in [
                         (1, 64),
@@ -2658,7 +2664,7 @@ mod tests {
         }
         let config = qwen4_released();
         let sizing = Sizing {
-            kv_block_size: 16,
+            kv_block_size: 64,
             max_model_len: 1_048_576,
             max_seqs: 128,
             max_batched_tokens: 2048,
@@ -2669,7 +2675,7 @@ mod tests {
         let cfg = qwen4_config(
             &config,
             &sizing,
-            96 << 30,
+            88 << 30,
             112 << 30,
             CudaGraphs::On,
             248_320,
@@ -2692,7 +2698,7 @@ mod tests {
         let ws = eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(148) as usize;
         let bound = |step: u32, draft: u32, profile: QwenProfile| {
             let sizing = Sizing {
-                kv_block_size: 16,
+                kv_block_size: 64,
                 max_model_len: 262_144,
                 max_seqs: 256,
                 max_batched_tokens: step,
@@ -2720,7 +2726,7 @@ mod tests {
     fn the_qwen4_kv_budget_leaves_room_for_the_scratch() {
         let config = qwen4_released();
         let sizing = Sizing {
-            kv_block_size: 16,
+            kv_block_size: 64,
             max_model_len: 1_048_576,
             max_seqs: 128,
             max_batched_tokens: 2048,
@@ -2768,6 +2774,7 @@ mod tests {
         let qwen4 = qwen4_tiny();
         let sizing = Sizing {
             draft_tokens: 2,
+            kv_block_size: 64,
             ..sizing()
         };
         let config =
@@ -2780,7 +2787,7 @@ mod tests {
                 c.max_model_len,
                 c.draft_tokens
             ),
-            (16, 8, 4096, 2)
+            (64, 8, 4096, 2)
         );
         assert_eq!(
             c.buckets,
@@ -2789,10 +2796,11 @@ mod tests {
                 max_tokens: 512
             }]
         );
-        assert_eq!(c.strategy, StateStrategy::Live);
+        assert_eq!(c.strategy, StateStrategy::Lagging);
+        assert!(c.chunked_prefill);
         assert_eq!((c.host_blocks, c.host_state_buffers), (0, 0));
         // A margin past the seats' 16: one buffer per 8,192 positions of the KV.
-        assert_eq!(c.state_buffers, 1 + 8 + c.num_blocks * 16 / 8192);
+        assert_eq!(c.state_buffers, 1 + 8 + c.num_blocks * 64 / 8192);
         assert!(c.state_buffers > 1 + 8 + 16, "{}", c.state_buffers);
         // The CPU executor's pool over as many blocks is the same.
         let cpu = crate::qwen4_cpu_config(&qwen4, &sizing, c.num_blocks, 0, 512).unwrap();
@@ -2810,7 +2818,7 @@ mod tests {
             ..sizing
         };
         let e = config(&qwen4, &odd, CudaGraphs::Off).unwrap_err();
-        assert!(e.0.contains("indexer's group"), "{e}");
+        assert!(e.0.contains("multiple of 64"), "{e}");
         assert_eq!(QWEN4_PROFILE, QWEN_PROFILE);
         assert_eq!(QWEN4_PROFILE, QwenProfile::Fast);
     }

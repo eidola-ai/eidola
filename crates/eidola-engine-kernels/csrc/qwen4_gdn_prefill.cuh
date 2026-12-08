@@ -1,4 +1,4 @@
-// Standalone whole-chunk DeltaNet benchmark ABI. No executor uses these entries.
+// Whole-chunk DeltaNet forward ABI; the serving adapter packs ragged runs into it.
 #pragma once
 
 #include <cstddef>

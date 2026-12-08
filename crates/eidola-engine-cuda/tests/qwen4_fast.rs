@@ -54,6 +54,10 @@ fn qwen4_fast_invariance_on_the_device() {
         fast::wide_steps(&make);
         eprintln!("ok      wide_steps");
     }
+    if part("boundary_lifecycle") {
+        fast::boundary_lifecycle(&make);
+        eprintln!("ok      boundary_lifecycle");
+    }
     if !part("rungs") {
         return;
     }

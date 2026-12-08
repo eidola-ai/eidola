@@ -35,6 +35,39 @@ use crate::qwen::kernels::linear_grid;
 use crate::{CudaError, Result};
 
 impl Qwen4Kernels for HostDevice {
+    unsafe fn q4_gdn(&self, p: &super::gdn::IoParams) -> Result<()> {
+        super::gdn::grid(p)?;
+        if self.record(p, |d, p| unsafe { d.q4_gdn(p) }) {
+            return Ok(());
+        }
+        // This device checks plans with exact arithmetic, as it does for fast GEMMs.
+        // Chunk arithmetic and the adapter bodies have separate numerical tests.
+        if p.start != 0 {
+            return Ok(());
+        }
+        let mut seqs = Vec::new();
+        for i in 0..p.dense.sequences as usize {
+            // SAFETY: the planned host device arrays satisfy the method's contract.
+            let s = unsafe {
+                *((p.rec.seqs as *const crate::deltanet::DnSeq)
+                    .add(*((p.runs as *const u32).add(i)) as usize))
+            };
+            assert_eq!(s.live, 0);
+            assert!(
+                s.write_after[..s.writes as usize]
+                    .iter()
+                    .all(|w| w.is_multiple_of(super::gdn::CHUNK))
+            );
+            seqs.push(s);
+        }
+        let rec = DnRecParams {
+            seqs: seqs.as_ptr() as u64,
+            seq_count: p.dense.sequences,
+            ..p.rec
+        };
+        self.run("dn_rec", &rec, dn_rec_grid(&rec))
+    }
+
     unsafe fn q4_ngram_gather(&self, p: &NgramGatherParams) -> Result<()> {
         if p.rows == 0 {
             return Ok(());

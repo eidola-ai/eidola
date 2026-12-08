@@ -31,6 +31,8 @@ impl<D: Qwen4Device> Solo<D> {
     pub fn new(model: &Arc<Qwen4Model>, dev: D, k: u32, sched: SchedulerConfig) -> Self {
         let mut cfg = cuda_config_for(&Geometry::plain(k), model);
         cfg.record = false;
+        cfg.chunked_prefill = true;
+        cfg.block_size = 64;
         let mut ex = Qwen4CudaExecutor::new(dev, model, cfg).expect("the executor");
         on_thread_path(&mut ex);
         Solo {
@@ -69,7 +71,7 @@ impl<D: Qwen4Device> Solo<D> {
 
 /// The probe: past the indexer's budget, so its sparse rows read a strict selection.
 const PROBE: u64 = 1000;
-const PROBE_LEN: usize = 61;
+const PROBE_LEN: usize = 125;
 const PROBE_TOKENS: u32 = 12;
 
 fn probe_prompt() -> Vec<u32> {
@@ -181,9 +183,9 @@ pub fn hits_and_scrubs<D: Qwen4Device>(make: &dyn Fn() -> D) {
     let want = alone(&model, make);
     for k in [0u32, 3] {
         let mut s = Solo::new(&model, make(), k, sched(256, k > 0));
-        // A request sharing the probe's first 40 positions, in the probe's cache scope.
+        // A request sharing the probe's first 104 positions, in the probe's cache scope.
         let mut prefix = probe_prompt();
-        prefix.truncate(40);
+        prefix.truncate(104);
         prefix.push(7);
         s.submit(request(1, prefix, SamplingParams::greedy(), 3, keyed(9)));
         s.run();
@@ -191,7 +193,7 @@ pub fn hits_and_scrubs<D: Qwen4Device>(make: &dyn Fn() -> D) {
         s.submit(probe(PROBE, keyed(9)));
         s.run();
         assert!(
-            s.eng.stats().prefix_hit_tokens >= hits + 32,
+            s.eng.stats().prefix_hit_tokens >= hits + 64,
             "width {k}: the probe missed the cache"
         );
         assert_eq!(s.outputs[&PROBE], want, "width {k}: after a cache hit");
@@ -303,6 +305,8 @@ pub fn wide_steps<D: Qwen4Device>(make: &dyn Fn() -> D) {
             };
             let mut cfg = cuda_config_for(&g, &model);
             cfg.record = false;
+            cfg.chunked_prefill = true;
+            cfg.block_size = 64;
             cfg.buckets.push(Bucket {
                 max_seqs: 32,
                 max_tokens: 4096,
@@ -379,4 +383,150 @@ pub fn wide_steps<D: Qwen4Device>(make: &dyn Fn() -> D) {
             );
         }
     }
+}
+
+/// A continuation restores a demoted boundary image and replays its open chunk.
+/// The observer checks the actual maintenance stream, including SaveState before
+/// releasing a slot, while the ordinary memory scan checks ciphertext and scrubs.
+pub fn boundary_lifecycle<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    use eidola_engine::executor::Maintenance;
+    struct Observed<D: Qwen4Device> {
+        inner: Qwen4CudaExecutor<D>,
+        saves: usize,
+        demotes: usize,
+        promotes: usize,
+        logits: Vec<(u32, Vec<u32>)>,
+    }
+    impl<D: Qwen4Device> Executor for Observed<D> {
+        fn spec(&self) -> &ModelSpec {
+            self.inner.spec()
+        }
+        fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
+            let pool = self.inner.state_pool_index();
+            for (i, op) in step.maintenance.iter().enumerate() {
+                match op {
+                    Maintenance::SaveState { slot, len, .. } => {
+                        assert_eq!(len % 64, 0);
+                        assert!(
+                            !step.maintenance[..i].iter().any(
+                                |m| matches!(m, Maintenance::ResetSlot { slot: s } if s == slot)
+                            )
+                        );
+                        self.saves += 1;
+                    }
+                    Maintenance::Demote { group, .. } if *group == pool => self.demotes += 1,
+                    Maintenance::Promote { group, .. } if *group == pool => self.promotes += 1,
+                    _ => {}
+                }
+            }
+            let mut s = step.clone();
+            s.return_logits = true;
+            let mut out = self.inner.execute(&s)?;
+            for (e, rows) in step.seqs.iter().zip(out.logits.as_ref().unwrap()) {
+                let last = e.context_len + e.num_tokens - 1;
+                for (j, row) in (0u32..).zip(rows) {
+                    let bits: Vec<_> = row.iter().map(|v| v.to_bits()).collect();
+                    self.logits.push((last + j, bits));
+                }
+            }
+            if !step.return_logits {
+                out.logits = None;
+            }
+            Ok(out)
+        }
+    }
+    let _guard = super::memlock_guard();
+    let model = fixture_d256();
+    let mut cfg = cuda_config_for(&Geometry::plain(3), &model);
+    cfg.chunked_prefill = true;
+    cfg.block_size = 64;
+    // One sampleable token guarantees accepted drafts. The actual logit's bits,
+    // rather than the forced token IDs, check the restored and recomputed state.
+    cfg.sampleable_vocab_size = 1;
+    cfg.num_state_slots = 1;
+    cfg.num_blocks = 32;
+    cfg.host_blocks = 64;
+    cfg.state_buffers = 3;
+    cfg.host_state_buffers = 16;
+    cfg.buckets = vec![Bucket {
+        max_seqs: 1,
+        max_tokens: 256,
+    }];
+    let inner = Qwen4CudaExecutor::new(make(), &model, cfg).unwrap();
+    let mut eng = Engine::new(
+        Observed {
+            inner,
+            saves: 0,
+            demotes: 0,
+            promotes: 0,
+            logits: Vec::new(),
+        },
+        SchedulerConfig {
+            max_seqs: 1,
+            ..sched(7, true)
+        },
+    )
+    .unwrap();
+    let mut now = 0;
+    let mut run = |eng: &mut Engine<Observed<D>>, id, prompt: Vec<u32>, scope| {
+        let first = u32::try_from(prompt.len()).unwrap() - 1;
+        let begin = eng.executor().logits.len();
+        eng.submit(request(id, prompt, SamplingParams::greedy(), 4, scope))
+            .unwrap();
+        let mut out = Vec::new();
+        while eng.unfinished() > 0 {
+            for e in eng.step(now).unwrap() {
+                if e.id == id {
+                    out.extend(e.tokens);
+                }
+            }
+            now += 1;
+            scan(eng.kv(), &eng.executor().inner);
+            assert!(now < 10_000);
+        }
+        eng.flush().unwrap();
+        scan(eng.kv(), &eng.executor().inner);
+        let mut logits = BTreeMap::new();
+        for (pos, bits) in &eng.executor().logits[begin..] {
+            if *pos >= first
+                && *pos < first + 4
+                && let Some(old) = logits.insert(*pos, bits.clone())
+            {
+                assert_eq!(old, *bits, "accepted position {pos} recomputed");
+            }
+        }
+        assert_eq!(logits.len(), 4, "every emitted token's logit");
+        (out, logits)
+    };
+    let prompt = vec![0; PROBE_LEN];
+    let first = run(&mut eng, 1, prompt.clone(), keyed(70));
+    let mut continuation = prompt;
+    continuation.extend(first.0);
+    continuation.extend([0; 3]);
+    for i in 0..4u8 {
+        run(
+            &mut eng,
+            2 + u64::from(i),
+            vec![0; PROBE_LEN],
+            keyed(80 + i),
+        );
+    }
+    assert!(eng.executor().demotes > 0, "no boundary image demoted");
+    let hits = eng.stats().prefix_hit_tokens;
+    let promotes = eng.executor().promotes;
+    let warm = run(&mut eng, 10, continuation.clone(), keyed(70));
+    assert!(
+        eng.stats().prefix_hit_tokens >= hits + 128,
+        "continuation missed its boundary snapshot"
+    );
+    assert!(
+        eng.executor().promotes > promotes,
+        "continuation did not restore the host image"
+    );
+    let cold = run(&mut eng, 11, continuation, CacheScope::Private);
+    assert_eq!(warm, cold, "host-tier continuation changed the output");
+    assert!(
+        eng.executor().saves > 0,
+        "no released slot saved an accepted-draft boundary"
+    );
 }

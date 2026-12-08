@@ -1,4 +1,5 @@
-//! Standalone whole-chunk GDN experiment; no executor calls this module.
+//! Whole-chunk GDN forward and comparison variants. The fast executor uses
+//! `UmmaAdaptive` through the bounded adapter in `gdn`.
 //!
 //! The ABI is `qwen4_gdn_prefill.cuh`. Comparison variants retain full chunk
 //! records; compact variants omit raw W and reuse inverse storage for entering
@@ -480,6 +481,11 @@ pub struct Prefill {
 impl Prefill {
     pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Self> {
         let module = KernelModule::load(gpu, dir, IMAGE)?;
+        Self::from_module(&module)
+    }
+
+    /// Bind one explicitly selected image, including the family image in device tests.
+    pub fn from_module(module: &KernelModule) -> Result<Self> {
         let mut variants = Vec::new();
         for variant in VARIANTS {
             if variant == Variant::UmmaAdaptive {

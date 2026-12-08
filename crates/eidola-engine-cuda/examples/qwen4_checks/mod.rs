@@ -332,6 +332,7 @@ impl<D: Qwen4Device> Setup<'_, D> {
     pub fn cuda_config(&self, k: u32, record: bool) -> Qwen4CudaExecutorConfig {
         let g = &self.geometry;
         Qwen4CudaExecutorConfig {
+            chunked_prefill: true,
             block_size: g.block_size,
             num_blocks: g.num_blocks,
             host_blocks: 0,
@@ -387,8 +388,11 @@ impl<D: Qwen4Device> Setup<'_, D> {
     ) -> Res<Qwen4CudaExecutor<D>> {
         let t = Instant::now();
         let dev = (self.open)(profile)?;
-        let mut ex = Qwen4CudaExecutor::new(dev, &self.model, self.cuda_config(k, record))
-            .map_err(|e| e.to_string())?;
+        let mut cfg = self.cuda_config(k, record);
+        if profile == QwenProfile::Fast {
+            cfg.block_size = 64;
+        }
+        let mut ex = Qwen4CudaExecutor::new(dev, &self.model, cfg).map_err(|e| e.to_string())?;
         ex.set_decode_path(self.path).map_err(|e| e.to_string())?;
         eprintln!(
             "{} executor, draft {k}: loaded in {:.0} s",

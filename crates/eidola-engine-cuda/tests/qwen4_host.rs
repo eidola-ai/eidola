@@ -764,3 +764,10 @@ fn the_idle_clock_times_only_what_queues_nothing() {
         }
     }
 }
+
+#[test]
+fn chunked_boundary_lifecycle_on_the_host() {
+    if let Some(lib) = qwen4_common::library() {
+        qwen4_common::fast::boundary_lifecycle(&|| pair::host_device_fast(lib.clone()));
+    }
+}

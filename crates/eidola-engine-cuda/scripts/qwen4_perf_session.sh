@@ -23,7 +23,8 @@
 #   on this one the model crate's session skips it by its own marker;
 # - `device_suites`: the exact profile's scenarios against the reference
 #   executor (`tests/qwen4_tiny.rs`) and the fast profile's invariance
-#   (`tests/qwen4_fast.rs`), each eagerly and with uniform decode steps on
+#   (`tests/qwen4_fast.rs`), plus the chunked boundary replay checks
+#   (`tests/qwen4_gdn.rs`), eagerly and with uniform decode steps on
 #   their rungs, launched directly and replayed from graphs;
 # - `device_kernels` (named only): Qwen4's kernel families and its CUTLASS
 #   GEMMs against their references (`tests/qwen4_ops.rs`,
@@ -76,12 +77,13 @@
 #   $OUT/node_serve.json, the node's log in $OUT/logs/node_serve.server.log.
 #
 # MAX_MODEL_LEN, when set, is the serving and profile steps' context (the
-# deployment's is 262144; by default each workload's longest sequence), which
+# deployment's is 1048576; by default each workload's longest sequence), which
 # sizes the tables every step builds. SERVE_ARGS, when set, are more bench
-# options for those steps (the deployment's drafting sizing: `--kv-blocks 156694
-# --state-buffers 321`, and its host tier `--host-blocks 120825
-# --host-state-buffers 247`; undrafted, `--kv-blocks 179140 --state-buffers
-# 321` and `--host-blocks 138132 --host-state-buffers 247`).
+# options for those steps. `--chunked-prefill on|off` compares the two fast
+# forwards on the same build, with 64-token blocks and lagging replay in both.
+# The deployment's drafting device pools are `--kv-blocks 39062
+# --state-buffers 434` at 128 seats, and its host tier is `--host-blocks 54607
+# --host-state-buffers 428`.
 #
 # PROMPTS, when set, names the reference runs' tokenised prompts (`{"b": [...],
 # "conversations": [...]}`); without it the prompts are seeded random ids, on
@@ -127,7 +129,7 @@ fetch() { golden setup fetch; }
 tokens() { golden setup tokens; }
 pinned() { golden setup pinned; }
 
-device_suites() { device_tests qwen4_tiny qwen4_fast; }
+device_suites() { device_tests qwen4_tiny qwen4_fast qwen4_gdn; }
 device_kernels() { device_tests qwen4_ops qwen4_cutlass; }
 device_regressions() {
     device_tests qwen_ops qwen_tiny qwen_fast smoke sampler kv_cipher mimo_gemm mimo_moe_gemm \

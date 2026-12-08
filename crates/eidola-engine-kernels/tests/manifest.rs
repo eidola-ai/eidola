@@ -813,6 +813,25 @@ fn the_narrow_expert_gemm_is_tcgen05() {
 /// Qwen4's fast DeltaNet recurrence.
 const FUSED_RECURRENCE: &str = "qwen4_dn_rec";
 
+/// The serving adapter is stream ordered and does not alter the chunk forward's
+/// floating-point operations. Both entries carry the complete mirrored ABI.
+#[test]
+fn qwen4_chunked_adapter_has_both_entries() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest
+            .cubin("qwen4_gdn_io", arch)
+            .expect("qwen4_gdn_io cubin");
+        assert_eq!(cubin.profile, "exact");
+        let mut entries: Vec<_> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        entries.sort_unstable();
+        assert_eq!(
+            entries,
+            ["eidola_qwen4_gdn_pack", "eidola_qwen4_gdn_unpack"]
+        );
+    }
+}
+
 /// Qwen4's fast DeltaNet recurrence (`qwen4_dn_rec`): built without contraction, its
 /// fused multiply-adds the ones its source writes (`__fmaf_rn`, in its PTX and SASS),
 /// no multiply, add or subtract left to fuse, no tensor cores, each entry a programmatic

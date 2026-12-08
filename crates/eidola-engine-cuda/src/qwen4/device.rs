@@ -24,6 +24,8 @@ use crate::qwen::abi::LinearParams;
 /// what the kernel's header documents for the counts given, until the launch completes.
 #[allow(clippy::missing_safety_doc)]
 pub trait Qwen4Kernels {
+    /// A bounded tile of the chunked forward, including packing and publication.
+    unsafe fn q4_gdn(&self, p: &super::gdn::IoParams) -> Result<()>;
     /// The hashed n-gram embedding.
     unsafe fn q4_ngram_gather(&self, p: &NgramGatherParams) -> Result<()>;
     /// The n-gram injection's gate.

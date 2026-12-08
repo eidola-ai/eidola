@@ -41,7 +41,7 @@ check "it would fetch through the model crate's session" \
     grep -q "would run: env WORK=$T/work-perf/golden-work CKPT=$T/work-perf/checkpoint .*golden/qwen4/full_session.sh setup fetch" "$T/log-perf"
 check "it would write the health check's tokens" grep -q "golden/qwen4/full_session.sh setup tokens" "$T/log-perf"
 check "it would run --test qwen4_tiny --test qwen4_fast on the device" \
-    grep -q -- "-p eidola-engine-cuda --test qwen4_tiny --test qwen4_fast -- --nocapture --test-threads 1" "$T/log-perf"
+    grep -q -- "-p eidola-engine-cuda --test qwen4_tiny --test qwen4_fast --test qwen4_gdn -- --nocapture --test-threads 1" "$T/log-perf"
 for phase in compare health generate; do
     check "it would run the whole model's $phase" grep -q -- "--example qwen4_whole -- $phase $T/kernels $T/work-perf/checkpoint $T/work-perf/out/whole --hashes .*golden/qwen4/upstream-sha256.json --path replay" "$T/log-perf"
 done
@@ -85,8 +85,8 @@ dry node qwen4_perf_session.sh node_equal node_serve || rc=$?
 check "the node steps dry-run" [ "$rc" -eq 0 ]
 check "it would run the node's device test on the checkpoint" grep -q -- "EIDOLA_TEST_QWEN4_WEIGHTS=$T/work-node/checkpoint EIDOLA_TEST_QWEN4_WEIGHTS_SHA256=[0-9a-f]\{64\} EIDOLA_ENGINE_CUDA_GRAPHS=on cargo test --release --locked -p eidola-server-engine --features cuda --test cuda real_qwen4_serves_what_the_executor_computes" "$T/log-node"
 check "it would build the node" grep -q -- "cargo build --release --locked -p eidola-server-engine --features cuda --bin eidola-server-engine" "$T/log-node"
-for v in EIDOLA_ENV_PREFIX=ENGINE_ ENGINE_EXECUTOR=cuda ENGINE_CUDA_GRAPHS=on ENGINE_MAX_SEQS=256 \
-    ENGINE_MAX_MODEL_LEN=262144 ENGINE_KV_BLOCK_SIZE=16 ENGINE_DRAFT_TOKENS=3 \
+for v in EIDOLA_ENV_PREFIX=ENGINE_ ENGINE_EXECUTOR=cuda ENGINE_CUDA_GRAPHS=on ENGINE_MAX_SEQS=128 \
+    ENGINE_MAX_MODEL_LEN=1048576 ENGINE_KV_BLOCK_SIZE=64 ENGINE_DRAFT_TOKENS=3 \
     "ENGINE_KV_DEVICE_BYTES=$(sed -n 's/^ *- ENGINE_KV_DEVICE_BYTES: "\([0-9]*\)"$/\1/p' "$HERE/../../../deploy/engine/qwen4-35b-a3b/b200x1/tinfoil-config.yml")" \
     "ENGINE_WEIGHTS_DIR=$T/work-node/checkpoint" "ENGINE_KERNELS_DIR=$T/kernels" \
     ENGINE_WEIGHTS_STORAGE=dev-writable ENGINE_GPU_CC=not-required ENGINE_BIND_ADDR=127.0.0.1:8091; do
@@ -114,6 +114,9 @@ check "MAX_MODEL_LEN reaches the profile" grep -q -- "serve_c_d3_c64.jsonl C .* 
 SERVE_ARGS="--kv-blocks 144300 --state-buffers 321" dry sizing qwen4_perf_session.sh serve_b serve_profile || true
 check "SERVE_ARGS reach the bench" grep -q -- "serve_b.jsonl B --executor cuda .* --kv-blocks 144300 --state-buffers 321$" "$T/log-sizing"
 check "SERVE_ARGS reach the profile" grep -q -- "serve_b_d0_c256.jsonl B .* --kv-blocks 144300 --state-buffers 321$" "$T/log-sizing"
+
+SERVE_ARGS="--chunked-prefill off" dry serial qwen4_perf_session.sh serve_c || true
+check "the serial comparison reaches the bench" grep -q -- "--chunked-prefill off$" "$T/log-serial"
 
 # The node check's client: it asks for the stream with its usage (the only answer the node
 # gives) and joins it back, padding and all; an error event or a cut stream is a failure.

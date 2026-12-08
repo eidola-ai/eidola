@@ -14,6 +14,7 @@
 #include "qwen4_dn.cuh"
 #include "qwen4_dn_rec.cuh"
 #include "qwen4_gdn_prefill.cuh"
+#include "qwen4_gdn_io.cuh"
 #include "qwen4_index.cuh"
 #include "qwen4_moe.cuh"
 #include "qwen4_ops.cuh"
@@ -496,3 +497,10 @@ void qwen4_host_dn_rec_reversed(const QwDnRecParams* p, uint32_t gx, uint32_t gy
 }
 
 }  // extern "C"
+
+extern "C" void qwen4_gdn_pack(const Qw4GdnIoParams* p, uint32_t gx, uint32_t gy) {
+  element_grid(gx, gy, 256, [&](uint32_t x, uint32_t, uint32_t t) { q4g::pack(*p, x, t); });
+}
+extern "C" void qwen4_gdn_unpack(const Qw4GdnIoParams* p, uint32_t gx, uint32_t gy) {
+  element_grid(gx, gy, 256, [&](uint32_t x, uint32_t, uint32_t t) { q4g::unpack(*p, x, t); });
+}

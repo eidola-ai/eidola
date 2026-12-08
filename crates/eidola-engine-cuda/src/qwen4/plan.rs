@@ -218,6 +218,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let rows: usize = runs.iter().map(|r| r.host.len()).sum();
         let staged: usize = runs.iter().map(|r| (r.fold() + r.n()) as usize).sum();
         Need {
+            gdn_bytes: if self.chunked() {
+                crate::qwen4::gdn::bytes_for(
+                    &runs.iter().map(|r| r.fold() + r.n()).collect::<Vec<_>>(),
+                )
+            } else {
+                0
+            },
             rows: rows.max(rows_b).max(drafter),
             staged,
             conv_rows: staged + 3 * runs.len(),
@@ -266,6 +273,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         a.tx = self.seat_tables.pages(TARGET);
         a.ts = a.tx;
         for r in runs {
+            if self.chunked() {
+                assert!(
+                    r.src_pos.is_multiple_of(bs)
+                        && r.src_pos.is_multiple_of(crate::qwen4::gdn::CHUNK)
+                );
+                assert!(!r.live_store && !matches!(r.src, Src::Live(_)));
+                assert!(r.writes.iter().all(|&(len, _)| len.is_multiple_of(bs)
+                    && len.is_multiple_of(crate::qwen4::gdn::CHUNK)
+                    && len <= r.host_end()));
+            }
             let (f, n) = (r.fold(), r.n());
             let table = r.slot;
             assert!(
@@ -397,7 +414,25 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let (contexts, more) = lane_tokens(&mut w, &contexts);
         lanes.extend(more);
         let lanes = w.items(&lanes);
+        let gdn = if self.chunked() {
+            let counts: Vec<u32> = runs
+                .iter()
+                .map(|r| caps.map_or(r.fold() + r.n(), |c| n32(c.staged / runs.len())))
+                .collect();
+            crate::qwen4::gdn::batches(&counts)
+                .into_iter()
+                .map(|b| super::program::GdnAt {
+                    sequences: n32(b.runs.len()),
+                    runs: w.pod(&b.runs),
+                    start: b.start,
+                    tokens: b.tokens,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut at = TargetAt {
+            gdn,
             rows,
             tokens,
             contexts,

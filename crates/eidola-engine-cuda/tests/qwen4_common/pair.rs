@@ -366,6 +366,7 @@ pub fn cuda_config(g: &Geometry) -> Qwen4CudaExecutorConfig {
 /// [`cuda_config`] for `model`'s widths.
 pub fn cuda_config_for(g: &Geometry, model: &Qwen4Model) -> Qwen4CudaExecutorConfig {
     Qwen4CudaExecutorConfig {
+        chunked_prefill: false,
         block_size: 4,
         num_blocks: g.blocks,
         host_blocks: g.host,

@@ -48,6 +48,7 @@ struct Fast {
     narrow: Qwen4Narrow,
     permute: EngineOps,
     dn_rec: Qwen4DnRec,
+    gdn: super::gdn::Forward,
     _modules: Vec<KernelModule>,
 }
 
@@ -124,6 +125,7 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 narrow: Qwen4Narrow::load(gpu, dir)?,
                 permute: EngineOps::load(gpu, dir)?,
                 dn_rec: Qwen4DnRec::load(gpu, dir)?,
+                gdn: super::gdn::Forward::load(gpu, dir)?,
                 _modules: vec![f32_out, bf16_out, swap, grouped],
             })
         }
@@ -153,6 +155,10 @@ fn fast(dev: &CudaDevice) -> Result<&Fast> {
 }
 
 impl Qwen4Kernels for CudaDevice {
+    unsafe fn q4_gdn(&self, p: &super::gdn::IoParams) -> Result<()> {
+        // SAFETY: the caller supplies the planned adapter buffers.
+        unsafe { fast(self)?.gdn.run(self.gpu(), p) }
+    }
     unsafe fn q4_ngram_gather(&self, p: &NgramGatherParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { images(self)?.ops.ngram_gather(self.gpu(), p) }
