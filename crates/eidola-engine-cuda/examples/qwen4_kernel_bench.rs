@@ -5,7 +5,10 @@
 //!
 //! `--gdn-chunk` runs only the standalone 64-token chunk forward experiment:
 //! 1×512, 1×2048, 8×2048 and 1×16384, device-event graph timings per stage and
-//! total, and output/state checks against the fused serial recurrence. It needs
+//! total, every launch variant, roofline operation/traffic models, and raw
+//! bit equality to the baseline plus serial/reference/batch/split checks.
+//! `--gdn-tf32-one` also runs the single-TF32 diagnostic; default is three.
+//! Timings cap samples and replay counts to bound the complete matrix. It needs
 //! a rebuilt, manifest-pinned `qwen4_gdn_prefill` image.
 //!
 //! - `copy`: device-to-device bandwidth (the streaming roofline every estimate assumes);
@@ -182,7 +185,11 @@ fn main() {
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
     if args.iter().any(|a| a == "--gdn-chunk") {
-        qwen4_gdn_bench::run(&dir, if quick { 3 } else { 20 });
+        qwen4_gdn_bench::run(
+            &dir,
+            if quick { 3 } else { 9 },
+            args.iter().any(|a| a == "--gdn-tf32-one"),
+        );
         return;
     }
     if args.iter().any(|a| a == "--dn-serving") {

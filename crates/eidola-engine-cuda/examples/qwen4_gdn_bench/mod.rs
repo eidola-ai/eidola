@@ -6,7 +6,7 @@ use super::{
 };
 use cudarc::driver::sys;
 use eidola_engine_cuda::memory::DeviceMemory;
-use eidola_engine_cuda::qwen4::gdn_prefill::{self as gdn, DIM, Input, Params, Prefill};
+use eidola_engine_cuda::qwen4::gdn_prefill::{self as gdn, DIM, Input, Params, Prefill, Variant};
 
 fn random(seed: &mut u32) -> f32 {
     *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -124,6 +124,10 @@ fn download(mem: &GpuMemory, ptr: u64, count: usize) -> Vec<f32> {
         .collect()
 }
 
+fn bits_equal(a: &[f32], b: &[f32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
 fn errors(a: &[f32], b: &[f32]) -> (f32, f64) {
     assert_eq!(a.len(), b.len());
     let (mut max, mut squared, mut norm) = (0.0f32, 0.0f64, 0.0f64);
@@ -138,14 +142,16 @@ fn errors(a: &[f32], b: &[f32]) -> (f32, f64) {
     (max, (squared / norm.max(1e-30)).sqrt())
 }
 
-/// Events bracket one replay of a graph containing eight identical forwards.
+/// Events bracket a graph of identical forwards (two for the largest shapes,
+/// eight otherwise). At most nine samples and about 200 ms per timing keep the
+/// full variant matrix bounded; at least three samples are always collected.
 /// Median and minimum are device microseconds per forward; no uploads or
 /// allocations are captured. This also avoids host enqueue gaps in stage timings.
-fn timing(mem: &GpuMemory, iters: u32, f: &mut dyn FnMut()) -> (f64, f64) {
+fn timing(mem: &GpuMemory, iters: u32, repeats: u32, f: &mut dyn FnMut()) -> (f64, f64) {
     f();
     mem.synchronize().unwrap_or_else(|e| fail(e));
     let mut chain = || {
-        for _ in 0..8 {
+        for _ in 0..repeats {
             f();
         }
         Ok(())
@@ -162,25 +168,36 @@ fn timing(mem: &GpuMemory, iters: u32, f: &mut dyn FnMut()) -> (f64, f64) {
         .new_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))
         .unwrap_or_else(|e| fail(e));
     let mut samples = Vec::new();
-    for _ in 0..iters {
+    let started = std::time::Instant::now();
+    for sample in 0..iters.clamp(3, 9) {
         start.record(gpu.stream()).unwrap_or_else(|e| fail(e));
         mem.replay(graph.as_ref()).unwrap_or_else(|e| fail(e));
         end.record(gpu.stream()).unwrap_or_else(|e| fail(e));
         mem.synchronize().unwrap_or_else(|e| fail(e));
-        samples.push(f64::from(start.elapsed_ms(&end).unwrap_or_else(|e| fail(e))) * 1000.0 / 8.0);
+        samples.push(
+            f64::from(start.elapsed_ms(&end).unwrap_or_else(|e| fail(e))) * 1000.0
+                / f64::from(repeats),
+        );
+        if sample >= 2 && started.elapsed().as_millis() >= 200 {
+            break;
+        }
     }
     samples.sort_by(f64::total_cmp);
     (samples[samples.len() / 2], samples[0])
 }
 
-pub fn run(dir: &KernelDir, iters: u32) {
+pub fn run(dir: &KernelDir, iters: u32, diagnostic: bool) {
+    let started = std::time::Instant::now();
     let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
     let chunk = Prefill::load(&gpu, dir).unwrap_or_else(|e| fail(e));
     let serial = Qwen4DnRec::load(&gpu, dir).unwrap_or_else(|e| fail(e));
     let mem = GpuMemory::new(gpu, dir).unwrap_or_else(|e| fail(e));
     let mut alone = std::collections::BTreeMap::new();
     let mut valid = true;
+    let mut results = Vec::new();
+    let mut eligible_variants = std::collections::BTreeMap::new();
     for (sequences, tokens) in [(1, 512), (1, 2048), (8, 2048), (1, 16384)] {
+        let repeats = if sequences * tokens >= 16384 { 2 } else { 8 };
         let input = Inputs::new(sequences, tokens);
         let count = sequences * tokens * 32 * DIM;
         let state_count = sequences * 32 * DIM * DIM;
@@ -203,7 +220,7 @@ pub fn run(dir: &KernelDir, iters: u32) {
             sequences: w32(sequences),
             tokens: w32(tokens),
             tf32_products: 3,
-            reserved: 0,
+            variant: Variant::Baseline as u32,
         };
         let serial_out = arena.zeroed(count * 4);
         let serial_state = arena.zeroed(state_count * 4);
@@ -236,136 +253,216 @@ pub fn run(dir: &KernelDir, iters: u32) {
             v_dim: 128,
             reserved: 0,
         };
-        let serial_time = timing(&mem, iters, &mut || {
+        let serial_time = timing(&mem, iters, repeats, &mut || {
             // SAFETY: each descriptor reads immutable initial state and writes its own outputs.
             unsafe { serial.rec(mem.gpu(), &serial_params) }.unwrap_or_else(|e| fail(e));
         });
         let expected_out = download(&mem, serial_out, count);
         let expected_state = download(&mem, serial_state, state_count);
-        for products in [3, 1] {
+        // Compute the expensive CPU oracle once, then check every candidate.
+        let oracle = (tokens == 512).then(|| {
+            let HeadInputs { q, k, v, beta, g } = input.head(tokens, 3);
+            gdn::reference(
+                &Input {
+                    dim: DIM,
+                    q: &q,
+                    k: &k,
+                    v: &v,
+                    beta: &beta,
+                    g: &g,
+                },
+                &input.initial[3 * DIM * DIM..4 * DIM * DIM],
+                3,
+            )
+        });
+        let precisions: &[u32] = if diagnostic { &[3, 1] } else { &[3] };
+        for &products in precisions {
             p.tf32_products = products;
-            let total = timing(&mem, iters, &mut || {
-                // SAFETY: all four stages share disjoint, correctly sized benchmark arrays.
-                unsafe { chunk.run(mem.gpu(), &p) }.unwrap_or_else(|e| fail(e));
-            });
-            let out = download(&mem, p.output, count);
-            let state = download(&mem, p.final_state, state_count);
-            let (out_max, out_rel) = errors(&out, &expected_out);
-            let (state_max, state_rel) = errors(&state, &expected_state);
-            let pass = out_max <= 0.004 && state_max <= 0.0005 && state_rel <= 0.0001;
-            if products == 3 {
-                valid &= pass;
-            }
-            println!(
-                "{{\"bench\":\"gdn_chunk\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"scratch_bytes\":{scratch},\"device_median_us\":{},\"device_min_us\":{},\"serial_us\":{},\"speedup\":{},\"output_max_abs\":{out_max},\"output_relative_l2\":{out_rel},\"state_max_abs\":{state_max},\"state_relative_l2\":{state_rel},\"accuracy_pass\":{pass}}}",
-                total.0,
-                total.1,
-                serial_time.0,
-                serial_time.0 / total.0
-            );
-            if tokens == 2048 {
-                if sequences == 1 {
-                    alone.insert(products, (out.clone(), state.clone()));
+            let mut baseline: Option<(Vec<f32>, Vec<f32>)> = None;
+            let mut candidates = Vec::new();
+            for variant in gdn::VARIANTS {
+                p.variant = variant as u32;
+                let name = variant.name();
+                let mut eligible = true;
+                let total = timing(&mem, iters, repeats, &mut || {
+                    // SAFETY: all four stages share disjoint, correctly sized benchmark arrays.
+                    unsafe { chunk.run(mem.gpu(), &p) }.unwrap_or_else(|e| fail(e));
+                });
+                let out = download(&mem, p.output, count);
+                let state = download(&mem, p.final_state, state_count);
+                let raw = download(&mem, p.raw_output, count);
+                let same = if let Some((base_raw, base_state)) = &baseline {
+                    bits_equal(&raw, base_raw) && bits_equal(&state, base_state)
                 } else {
-                    let (o, s) = &alone[&products];
-                    let same = out[..o.len()]
-                        .iter()
-                        .zip(o)
-                        .all(|(a, b)| a.to_bits() == b.to_bits())
-                        && state[..s.len()]
+                    baseline = Some((raw.clone(), state.clone()));
+                    true
+                };
+                let rounding_equal = out
+                    .iter()
+                    .zip(&raw)
+                    .all(|(o, r)| r.is_finite() && o.to_bits() == bf16(*r).to_bits());
+                valid &= same && rounding_equal;
+                eligible &= same && rounding_equal;
+                println!(
+                    "{{\"bench\":\"gdn_chunk_variant_equal\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"raw_and_state_equal\":{same},\"bf16_rounding_equal\":{rounding_equal}}}"
+                );
+                let (out_max, out_rel) = errors(&out, &expected_out);
+                let (state_max, state_rel) = errors(&state, &expected_state);
+                let pass = out_max <= 0.004 && state_max <= 0.0005 && state_rel <= 0.0001;
+                if products == 3 {
+                    valid &= pass;
+                }
+                eligible &= pass;
+                println!(
+                    "{{\"bench\":\"gdn_chunk\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"scratch_bytes\":{scratch},\"device_median_us\":{},\"device_min_us\":{},\"serial_us\":{},\"speedup\":{},\"output_max_abs\":{out_max},\"output_relative_l2\":{out_rel},\"state_max_abs\":{state_max},\"state_relative_l2\":{state_rel},\"accuracy_pass\":{pass}}}",
+                    total.0,
+                    total.1,
+                    serial_time.0,
+                    serial_time.0 / total.0
+                );
+                if tokens == 2048 {
+                    if sequences == 1 {
+                        alone.insert((products, variant), (raw.clone(), state.clone()));
+                    } else {
+                        let (o, s) = &alone[&(products, variant)];
+                        let same = raw[..o.len()]
                             .iter()
-                            .zip(s)
-                            .all(|(a, b)| a.to_bits() == b.to_bits());
-                    valid &= same;
+                            .zip(o)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                            && state[..s.len()]
+                                .iter()
+                                .zip(s)
+                                .all(|(a, b)| a.to_bits() == b.to_bits());
+                        valid &= same;
+                        eligible &= same;
+                        println!(
+                            "{{\"bench\":\"gdn_chunk_batch_equal\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"equal\":{same}}}"
+                        );
+                    }
+                }
+                if let Some((o, s)) = oracle.as_ref().filter(|_| products == 3) {
+                    let actual: Vec<_> = (0..tokens)
+                        .flat_map(|r| raw[(r * 32 + 3) * DIM..(r * 32 + 4) * DIM].iter().copied())
+                        .collect();
+                    let oe = errors(&actual, o);
+                    let se = errors(&state[3 * DIM * DIM..4 * DIM * DIM], s);
+                    let pass = oe.0 < 5e-5 && se.0 < 5e-5;
+                    valid &= pass;
+                    eligible &= pass;
                     println!(
-                        "{{\"bench\":\"gdn_chunk_batch_equal\",\"tf32_products\":{products},\"equal\":{same}}}"
+                        "{{\"bench\":\"gdn_chunk_cpu_reference\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"output_max_abs\":{},\"state_max_abs\":{},\"pass\":{pass}}}",
+                        oe.0, se.0
                     );
                 }
-            }
-            if tokens == 512 && products == 3 {
-                let HeadInputs { q, k, v, beta, g } = input.head(tokens, 3);
-                let head_initial = &input.initial[3 * DIM * DIM..4 * DIM * DIM];
-                let (o, s) = gdn::reference(
-                    &Input {
-                        dim: DIM,
-                        q: &q,
-                        k: &k,
-                        v: &v,
-                        beta: &beta,
-                        g: &g,
-                    },
-                    head_initial,
-                    products,
-                );
-                let raw = download(&mem, p.raw_output, count);
-                let actual: Vec<_> = (0..tokens)
-                    .flat_map(|r| raw[(r * 32 + 3) * DIM..(r * 32 + 4) * DIM].iter().copied())
-                    .collect();
-                let oe = errors(&actual, &o);
-                let se = errors(&state[3 * DIM * DIM..4 * DIM * DIM], &s);
-                let pass = oe.0 < 5e-5 && se.0 < 5e-5;
-                valid &= pass;
-                println!(
-                    "{{\"bench\":\"gdn_chunk_cpu_reference\",\"output_max_abs\":{},\"state_max_abs\":{},\"pass\":{pass}}}",
-                    oe.0, se.0
-                );
-            }
-            for (stage, name) in gdn::STAGES.into_iter().enumerate() {
-                let t = timing(&mem, iters, &mut || {
-                    // SAFETY: a full forward populated predecessor scratch; replaying this
-                    // stage is idempotent and the scan always reads immutable initial state.
-                    unsafe { chunk.stage(mem.gpu(), &p, stage) }.unwrap_or_else(|e| fail(e));
-                });
-                println!(
-                    "{{\"bench\":\"gdn_chunk_stage\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"stage\":\"{name}\",\"device_median_us\":{},\"device_min_us\":{}}}",
-                    t.0, t.1
-                );
-            }
-            if sequences == 1 && tokens == 2048 {
-                let split_out = arena.zeroed(count * 4);
-                let split_raw = arena.zeroed(count * 4);
-                let states = [arena.zeroed(state_count * 4), arena.zeroed(state_count * 4)];
-                let mut source = p.initial;
-                for part in 0..4 {
-                    let first = part * 512;
-                    let q_offset = (first * 16 * DIM * 4) as u64;
-                    let v_offset = (first * 32 * DIM * 4) as u64;
-                    let gate_offset = (first * 32 * 4) as u64;
-                    let piece = Params {
-                        q: p.q + q_offset,
-                        k: p.k + q_offset,
-                        v: p.v + v_offset,
-                        beta: p.beta + gate_offset,
-                        log_decay: p.log_decay + gate_offset,
-                        initial: source,
-                        final_state: states[part % 2],
-                        output: split_out + v_offset,
-                        raw_output: split_raw + v_offset,
-                        tokens: 512,
-                        ..p
-                    };
-                    // SAFETY: aligned slices of the same sequence and alternating state
-                    // destinations; each launch completes before the next on this stream.
-                    unsafe { chunk.run(mem.gpu(), &piece) }.unwrap_or_else(|e| fail(e));
-                    source = piece.final_state;
+                let work = gdn::stage_work(&p).unwrap_or_else(|e| fail(e));
+                let mut times = [0.0; 5];
+                times[0] = total.0;
+                for (stage, stage_name) in gdn::STAGES.into_iter().enumerate() {
+                    let t = timing(&mem, iters, repeats, &mut || {
+                        // SAFETY: a full forward populated predecessor scratch; replaying this
+                        // stage is idempotent and the scan always reads immutable initial state.
+                        unsafe { chunk.stage(mem.gpu(), &p, stage) }.unwrap_or_else(|e| fail(e));
+                    });
+                    times[stage + 1] = t.0;
+                    let w = work[stage];
+                    let bytes = w.global_read_bytes + w.global_write_bytes;
+                    let flops = w.issued_tensor_flops + w.scalar_flops + w.tf32_residual_flops;
+                    let gbps = bytes as f64 / (t.0 * 1e3);
+                    let tflops = flops as f64 / (t.0 * 1e6);
+                    let tensor_tflops = w.issued_tensor_flops as f64 / (t.0 * 1e6);
+                    println!(
+                        "{{\"bench\":\"gdn_chunk_stage\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"stage\":\"{stage_name}\",\"device_median_us\":{},\"device_min_us\":{},\"global_bytes_model\":\"distinct_words_per_cta_chunk\",\"dram_bytes\":null,\"global_read_bytes\":{},\"global_write_bytes\":{},\"global_bytes\":{bytes},\"effective_global_gbps\":{gbps},\"logical_tensor_flops\":{},\"issued_tensor_flops\":{},\"scalar_flops\":{},\"tf32_residual_flops\":{},\"modeled_tflops\":{tflops},\"issued_tensor_tflops\":{tensor_tflops}}}",
+                        t.0,
+                        t.1,
+                        w.global_read_bytes,
+                        w.global_write_bytes,
+                        w.logical_tensor_flops,
+                        w.issued_tensor_flops,
+                        w.scalar_flops,
+                        w.tf32_residual_flops
+                    );
                 }
-                let split_o = download(&mem, split_out, count);
-                let split_s = download(&mem, source, state_count);
-                let same = split_o
-                    .iter()
-                    .zip(&out)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-                    && split_s
-                        .iter()
-                        .zip(&state)
-                        .all(|(a, b)| a.to_bits() == b.to_bits());
-                valid &= same;
+                if sequences == 1 && tokens == 2048 {
+                    let split_out = arena.zeroed(count * 4);
+                    let split_raw = arena.zeroed(count * 4);
+                    let states = [arena.zeroed(state_count * 4), arena.zeroed(state_count * 4)];
+                    let mut source = p.initial;
+                    for part in 0..4 {
+                        let first = part * 512;
+                        let q_offset = (first * 16 * DIM * 4) as u64;
+                        let v_offset = (first * 32 * DIM * 4) as u64;
+                        let gate_offset = (first * 32 * 4) as u64;
+                        let piece = Params {
+                            q: p.q + q_offset,
+                            k: p.k + q_offset,
+                            v: p.v + v_offset,
+                            beta: p.beta + gate_offset,
+                            log_decay: p.log_decay + gate_offset,
+                            initial: source,
+                            final_state: states[part % 2],
+                            output: split_out + v_offset,
+                            raw_output: split_raw + v_offset,
+                            tokens: 512,
+                            ..p
+                        };
+                        // SAFETY: aligned slices of the same sequence and alternating state
+                        // destinations; each launch completes before the next on this stream.
+                        unsafe { chunk.run(mem.gpu(), &piece) }.unwrap_or_else(|e| fail(e));
+                        source = piece.final_state;
+                    }
+                    let split_o = download(&mem, split_raw, count);
+                    let split_rounded = download(&mem, split_out, count);
+                    let split_s = download(&mem, source, state_count);
+                    let same = bits_equal(&split_rounded, &out)
+                        && split_o
+                            .iter()
+                            .zip(&raw)
+                            .all(|(a, b)| a.to_bits() == b.to_bits())
+                        && split_s
+                            .iter()
+                            .zip(&state)
+                            .all(|(a, b)| a.to_bits() == b.to_bits());
+                    valid &= same;
+                    eligible &= same;
+                    println!(
+                        "{{\"bench\":\"gdn_chunk_split_equal\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"equal\":{same}}}"
+                    );
+                }
+                eligible_variants
+                    .entry((products, variant))
+                    .and_modify(|ok| *ok &= eligible)
+                    .or_insert(eligible);
+                candidates.push((variant, times));
+            }
+            results.push((sequences, tokens, products, candidates));
+        }
+    }
+    for (sequences, tokens, products, candidates) in results {
+        for (i, stage) in ["total", "factors", "wu", "scan", "output"]
+            .into_iter()
+            .enumerate()
+        {
+            if let Some((variant, times)) = candidates
+                .iter()
+                .filter(|c| eligible_variants[&(products, c.0)])
+                .min_by(|a, b| a.1[i].total_cmp(&b.1[i]))
+            {
                 println!(
-                    "{{\"bench\":\"gdn_chunk_split_equal\",\"tf32_products\":{products},\"equal\":{same}}}"
+                    "{{\"bench\":\"gdn_chunk_winner\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"stage\":\"{stage}\",\"variant\":\"{}\",\"device_median_us\":{}}}",
+                    variant.name(),
+                    times[i]
+                );
+            } else {
+                println!(
+                    "{{\"bench\":\"gdn_chunk_winner\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"stage\":\"{stage}\",\"variant\":null}}"
                 );
             }
         }
     }
+    println!(
+        "{{\"bench\":\"gdn_chunk_complete\",\"elapsed_seconds\":{},\"pass\":{valid}}}",
+        started.elapsed().as_secs_f64()
+    );
     if !valid {
         fail("GDN accuracy or batch-invariance check failed (3-product accuracy is required)");
     }

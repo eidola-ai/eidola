@@ -27,13 +27,14 @@ pub struct Params {
     pub sequences: u32,
     pub tokens: u32,
     pub tf32_products: u32,
-    pub reserved: u32,
+    pub variant: u32,
 }
 const _: () = {
     assert!(std::mem::size_of::<Params>() == 96);
     assert!(std::mem::align_of::<Params>() == 8);
     assert!(std::mem::offset_of!(Params, scratch) == 72);
     assert!(std::mem::offset_of!(Params, sequences) == 80);
+    assert!(std::mem::offset_of!(Params, variant) == 92);
     assert!(CHUNK_BYTES == (64 + 2 * 64 * 64 + 3 * 64 * 128 + 128 * 128) * 4);
 };
 
@@ -47,16 +48,87 @@ pub fn scratch_bytes(sequences: u32, tokens: u32) -> Option<usize> {
         .checked_mul(32 * CHUNK_BYTES)
 }
 
+/// Launch geometry is independent of shape and precision. All forms use the
+/// same scalar operations and the same per-element MMA instruction sequence.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Variant {
+    Baseline = 0,
+    Wide256 = 1,
+    Sliced128 = 2,
+    Prefetch256 = 3,
+}
+
+pub const VARIANTS: [Variant; 4] = [
+    Variant::Baseline,
+    Variant::Wide256,
+    Variant::Sliced128,
+    Variant::Prefetch256,
+];
+
+impl Variant {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Wide256 => "wide256",
+            Self::Sliced128 => "sliced128",
+            Self::Prefetch256 => "prefetch256",
+        }
+    }
+
+    pub fn from_id(id: u32) -> Result<Self> {
+        VARIANTS
+            .into_iter()
+            .find(|v| *v as u32 == id)
+            .ok_or_else(|| CudaError::new("GDN prefill: unknown variant"))
+    }
+
+    pub fn threads(self) -> u32 {
+        match self {
+            Self::Baseline | Self::Sliced128 => 128,
+            Self::Wide256 | Self::Prefetch256 => 256,
+        }
+    }
+
+    /// Entry order is factors, optional solve, W/U, scan, output. The factor
+    /// stage includes both launches; its temporary A occupies the W allocation.
+    pub fn shared_bytes(self) -> &'static [u32] {
+        match self {
+            Self::Baseline => &[102_912, 51_200, 87_040, 81_920],
+            Self::Wide256 => &[42_752, 16_640, 28_160, 52_480, 37_504],
+            Self::Sliced128 => &[42_752, 16_640, 24_064, 46_336, 29_312],
+            Self::Prefetch256 => &[42_752, 16_640, 28_160, 46_336, 37_504],
+        }
+    }
+
+    fn slices(self) -> (u32, u32, u32, u32) {
+        // W/U columns, scan columns, output rows, output columns.
+        match self {
+            Self::Baseline => (128, 16, 64, 32),
+            Self::Wide256 => (32, 16, 32, 32),
+            Self::Sliced128 => (16, 8, 32, 16),
+            Self::Prefetch256 => (32, 8, 32, 32),
+        }
+    }
+}
+
 pub fn grids(p: &Params) -> Result<[[u32; 3]; 4]> {
     let bad = || CudaError::new("GDN prefill: invalid whole-chunk shape or pointers");
     scratch_bytes(p.sequences, p.tokens).ok_or_else(bad)?;
+    let variant = Variant::from_id(p.variant)?;
+    let (wu, scan, rows, cols) = variant.slices();
     let chunks = p.sequences.checked_mul(p.tokens / 64).ok_or_else(bad)?;
-    let scan = p.sequences.checked_mul(8).ok_or_else(bad)?;
-    let output = chunks.checked_mul(4).ok_or_else(bad)?;
+    let factors = chunks
+        .checked_mul(if variant == Variant::Baseline { 1 } else { 4 })
+        .ok_or_else(bad)?;
+    let wu = chunks.checked_mul(128 / wu).ok_or_else(bad)?;
+    let scan = p.sequences.checked_mul(128 / scan).ok_or_else(bad)?;
+    let output = chunks
+        .checked_mul((64 / rows) * (128 / cols))
+        .ok_or_else(bad)?;
     if scan > 0x7fff_ffff
         || output > 0x7fff_ffff
         || !matches!(p.tf32_products, 1 | 3)
-        || p.reserved != 0
         || [
             p.q,
             p.k,
@@ -76,39 +148,145 @@ pub fn grids(p: &Params) -> Result<[[u32; 3]; 4]> {
         return Err(bad());
     }
     Ok([
-        [chunks, 32, 1],
-        [chunks, 32, 1],
+        [factors, 32, 1],
+        [wu, 32, 1],
         [scan, 32, 1],
         [output, 32, 1],
     ])
 }
 
+/// Counts per forward, including duplicate operand reads by different CTAs.
+/// Bytes count distinct addressed global words within each CTA/chunk, not
+/// hardware sectors or DRAM traffic: cache hits, scalar load reuse and compiler
+/// transformations need profiler counters. FLOPs count FMA as two; exponentials,
+/// TF32 casts, address arithmetic and predicate operations are excluded.
+/// The f32 subtractions used to form TF32 residuals are counted separately.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StageWork {
+    pub global_read_bytes: u64,
+    pub global_write_bytes: u64,
+    pub logical_tensor_flops: u64,
+    pub issued_tensor_flops: u64,
+    pub scalar_flops: u64,
+    pub tf32_residual_flops: u64,
+}
+
+pub fn stage_work(p: &Params) -> Result<[StageWork; 4]> {
+    grids(p)?;
+    let variant = Variant::from_id(p.variant)?;
+    let (wu, scan, rows, cols) = variant.slices();
+    let (wu, scan, rows, cols) = (
+        u64::from(wu),
+        u64::from(scan),
+        u64::from(rows),
+        u64::from(cols),
+    );
+    let heads = u64::from(p.sequences) * 32;
+    let chunks = heads * u64::from(p.tokens / 64);
+    let (c, d) = (64u64, 128u64);
+    let solve_ctas = c / u64::from(variant.threads() / 32);
+    let (factor_read, factor_write) = if variant == Variant::Baseline {
+        (2 * c * d + 2 * c, 2 * c * c + c)
+    } else {
+        // Four dot CTAs and a separately sliced solve; A is stored in W.
+        (5 * c * d + 8 * c + solve_ctas * c * c, 3 * c * c + c)
+    };
+    let read = [
+        chunks * factor_read,
+        chunks * ((d / wu) * (c * c + 2 * c) + 2 * c * d),
+        chunks * ((d / scan) * (2 * c * d + c) + c * d) + heads * d * d,
+        chunks * (c / rows) * (d / cols) * (rows * d + rows * c + d * cols + c * cols + rows),
+    ];
+    let write = [
+        chunks * factor_write,
+        chunks * 2 * c * d,
+        chunks * (d * d + c * d) + heads * d * d,
+        chunks * 2 * c * d,
+    ];
+    let tensor = [
+        4 * c * c * d,
+        4 * c * c * d,
+        4 * c * d * d,
+        2 * c * d * (d + c),
+    ];
+    let triangle = c * (c - 1) / 2;
+    // Gate differences are counted once per row when reused within a CTA.
+    let scalar = [
+        // The solve has C choose 3 FMAs; masked KK/QK gates retain their order.
+        (if variant == Variant::Baseline {
+            c
+        } else {
+            4 * c
+        }) + 2 * c * (c - 1) * (c - 2) / 6
+            + 2 * triangle
+            + c * (c + 1),
+        // beta*gamma and element scales.
+        3 * c * d,
+        (d / scan)
+            * (c * d
+                + if variant == Variant::Baseline {
+                    c * d
+                } else {
+                    c
+                })
+            + c * d
+            + 2 * d * d,
+        (d / cols) * c * d + c * d,
+    ];
+    Ok(std::array::from_fn(|i| StageWork {
+        global_read_bytes: read[i] * 4,
+        global_write_bytes: write[i] * 4,
+        logical_tensor_flops: chunks * tensor[i],
+        issued_tensor_flops: chunks * tensor[i] * u64::from(p.tf32_products),
+        scalar_flops: chunks * scalar[i],
+        // Each m16n8k8 instruction group converts 128 A and 64 B operands.
+        tf32_residual_flops: if p.tf32_products == 3 {
+            chunks * tensor[i] / 2048 * 192
+        } else {
+            0
+        },
+    }))
+}
+
 pub struct Prefill {
-    kernels: [Kernel; 4],
+    kernels: Vec<Vec<Kernel>>,
 }
 
 impl Prefill {
     pub fn load(gpu: &Gpu, dir: &KernelDir) -> Result<Self> {
         let module = KernelModule::load(gpu, dir, IMAGE)?;
-        let mut kernels = Vec::new();
-        for (stage, smem) in STAGES.into_iter().zip([102_912, 51_200, 87_040, 81_920]) {
-            let k = module.bound_kernel(IMAGE, &format!("eidola_qwen4_gdn_{stage}"))?;
-            let meta = k.meta();
-            if meta.params_bytes != 96
-                || meta.block != [128, 1, 1]
-                || meta.cluster != [1, 1, 1]
-                || meta.dynamic_smem_bytes != smem
-            {
-                return Err(CudaError::new("GDN prefill: launch contract mismatch"));
+        let mut variants = Vec::new();
+        for variant in VARIANTS {
+            let stages: &[&str] = if variant == Variant::Baseline {
+                &STAGES
+            } else {
+                &["factors", "solve", "wu", "scan", "output"]
+            };
+            let prefix = if variant == Variant::Baseline {
+                String::new()
+            } else {
+                format!("{}_", variant.name())
+            };
+            let mut kernels = Vec::new();
+            for (stage, &smem) in stages.iter().zip(variant.shared_bytes()) {
+                let k = module.bound_kernel(IMAGE, &format!("eidola_qwen4_gdn_{prefix}{stage}"))?;
+                let meta = k.meta();
+                if meta.params_bytes != 96
+                    || meta.block != [variant.threads(), 1, 1]
+                    || meta.cluster != [1, 1, 1]
+                    || meta.dynamic_smem_bytes != smem
+                {
+                    return Err(CudaError::new("GDN prefill: launch contract mismatch"));
+                }
+                kernels.push(k);
             }
-            kernels.push(k);
+            variants.push(kernels);
         }
-        Ok(Self {
-            kernels: kernels.try_into().ok().expect("four stages"),
-        })
+        Ok(Self { kernels: variants })
     }
 
     /// Launch a stage on the ordered stream. Stages run in `STAGES` order.
+    /// Factors includes the solve launch for the tiled forms and overwrites W.
     ///
     /// # Safety
     /// All pointers name disjoint allocations of the sizes in the C++ ABI;
@@ -117,12 +295,28 @@ impl Prefill {
     /// on this stream. Initial state is immutable across replays.
     pub unsafe fn stage(&self, gpu: &Gpu, p: &Params, stage: usize) -> Result<()> {
         let grid = grids(p)?;
-        let k = self
-            .kernels
-            .get(stage)
+        let variant = Variant::from_id(p.variant)?;
+        if stage >= STAGES.len() {
+            return Err(CudaError::new("GDN prefill: stage"));
+        }
+        let extra = usize::from(variant != Variant::Baseline);
+        let index = stage + if stage == 0 { 0 } else { extra };
+        let kernels = &self.kernels[variant as usize];
+        let k = kernels
+            .get(index)
             .ok_or_else(|| CudaError::new("GDN prefill: stage"))?;
         // SAFETY: the caller supplies the ABI's allocations and stage order.
-        unsafe { by_value(gpu, k, p, grid[stage]) }
+        unsafe { by_value(gpu, k, p, grid[stage])? };
+        if stage == 0 && extra == 1 {
+            let solve = [
+                p.sequences * (p.tokens / 64) * (64 / (variant.threads() / 32)),
+                32,
+                1,
+            ];
+            // SAFETY: factor CTAs populated A in W on this same stream.
+            unsafe { by_value(gpu, &kernels[1], p, solve)? };
+        }
+        Ok(())
     }
 
     /// # Safety
@@ -477,6 +671,46 @@ mod tests {
     }
 
     #[test]
+    fn cooperative_inverse_preserves_each_fma_chain() {
+        let mut seed = 321;
+        for scale in [0.0, 0.01, 0.5, 1.0] {
+            let mut a = noise(CHUNK * CHUNK, &mut seed);
+            for r in 0..CHUNK {
+                for j in 0..CHUNK {
+                    a[r * CHUNK + j] *= if j < r { scale } else { 0.0 };
+                }
+            }
+            for column in 0..CHUNK {
+                let mut serial = [0.0f32; CHUNK];
+                serial[column] = 1.0;
+                for r in column + 1..CHUNK {
+                    let mut value = -a[r * CHUNK + column];
+                    for j in column + 1..r {
+                        value = (-a[r * CHUNK + j]).mul_add(serial[j], value);
+                    }
+                    serial[r] = value;
+                }
+                let mut cooperative = std::array::from_fn::<_, CHUNK, _>(|r| {
+                    if r > column {
+                        -a[r * CHUNK + column]
+                    } else if r == column {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                });
+                for j in column + 1..CHUNK {
+                    let solved = cooperative[j];
+                    for r in j + 1..CHUNK {
+                        cooperative[r] = (-a[r * CHUNK + j]).mul_add(solved, cooperative[r]);
+                    }
+                }
+                assert_eq!(serial.map(f32::to_bits), cooperative.map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
     fn rejects_partial_chunks_overflow_and_bad_precision() {
         let mut p = Params {
             q: 16,
@@ -492,13 +726,45 @@ mod tests {
             sequences: 1,
             tokens: 2048,
             tf32_products: 3,
-            reserved: 0,
+            variant: 0,
         };
         assert_eq!(
             grids(&p).unwrap(),
             [[32, 32, 1], [32, 32, 1], [8, 32, 1], [128, 32, 1]]
         );
         assert_eq!(scratch_bytes(1, 2048), Some(201_588_736));
+        for variant in VARIANTS {
+            p.variant = variant as u32;
+            let grid = grids(&p).unwrap();
+            let counts = grid.map(|g| g[0] * g[1]);
+            assert_eq!(
+                counts,
+                match variant {
+                    Variant::Baseline => [1024, 1024, 256, 4096],
+                    Variant::Wide256 => [4096, 4096, 256, 8192],
+                    Variant::Sliced128 => [4096, 8192, 512, 16384],
+                    Variant::Prefetch256 => [4096, 4096, 512, 8192],
+                }
+            );
+            let work = stage_work(&p).unwrap();
+            assert_eq!(
+                work.iter().map(|w| w.logical_tensor_flops).sum::<u64>(),
+                11_811_160_064
+            );
+            for w in work {
+                assert_eq!(w.issued_tensor_flops, 3 * w.logical_tensor_flops);
+                assert!(w.global_read_bytes > 0 && w.global_write_bytes > 0);
+            }
+            let doubled = stage_work(&Params { sequences: 2, ..p }).unwrap();
+            assert_eq!(doubled[2].global_read_bytes, 2 * work[2].global_read_bytes);
+        }
+        p.variant = 4;
+        assert!(grids(&p).is_err());
+        p.variant = Variant::Prefetch256 as u32;
+        p.tokens = 64;
+        p.sequences = 0x7fff_ffff / 16 + 1;
+        assert!(grids(&p).is_err());
+        p.sequences = 1;
         p.tokens = 63;
         assert!(grids(&p).is_err());
         p.tokens = 64;

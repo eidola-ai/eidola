@@ -217,15 +217,16 @@ fn exact_profiles_fuse_no_multiply_add() {
             assert!(cubin.mma_sass.get("HMMA").copied().unwrap_or(0) > 0);
             let mut entries: Vec<_> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
             entries.sort_unstable();
-            assert_eq!(
-                entries,
-                [
-                    "eidola_qwen4_gdn_factors",
-                    "eidola_qwen4_gdn_output",
-                    "eidola_qwen4_gdn_scan",
-                    "eidola_qwen4_gdn_wu"
-                ]
-            );
+            let mut expected: Vec<String> = ["factors", "wu", "scan", "output"]
+                .map(|stage| format!("eidola_qwen4_gdn_{stage}"))
+                .into();
+            for variant in ["wide256", "sliced128", "prefetch256"] {
+                for stage in ["factors", "solve", "wu", "scan", "output"] {
+                    expected.push(format!("eidola_qwen4_gdn_{variant}_{stage}"));
+                }
+            }
+            expected.sort_unstable();
+            assert_eq!(entries, expected);
         }
         exact += 1;
     }

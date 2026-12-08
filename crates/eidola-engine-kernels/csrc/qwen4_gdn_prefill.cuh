@@ -11,16 +11,19 @@
 // Scratch is [sequences, tokens/64, 32, Qw4GdnChunk]. No pointers may alias.
 // Output holds BF16-rounded values widened to f32; raw_output is unrounded.
 // tf32_products is 3 (hi/lo expansion) or 1 (precision experiment).
+// variant: 0 baseline, 1 wide256, 2 sliced128, 3 prefetch256. The host binds
+// matching entry points. Factors temporarily use w[:, :64] for the KK factor.
 struct Qw4GdnPrefillParams {
   const float *q, *k, *v, *beta, *log_decay, *initial;
   float *final_state, *output, *raw_output;
   void* scratch;
-  uint32_t sequences, tokens, tf32_products, reserved;
+  uint32_t sequences, tokens, tf32_products, variant;
 };
 static_assert(sizeof(Qw4GdnPrefillParams) == 96);
 static_assert(alignof(Qw4GdnPrefillParams) == 8);
 static_assert(offsetof(Qw4GdnPrefillParams, scratch) == 72);
 static_assert(offsetof(Qw4GdnPrefillParams, sequences) == 80);
+static_assert(offsetof(Qw4GdnPrefillParams, variant) == 92);
 
 struct Qw4GdnChunk {
   float g[64];
