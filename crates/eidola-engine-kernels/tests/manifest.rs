@@ -207,12 +207,48 @@ fn exact_profiles_fuse_no_multiply_add() {
             continue;
         };
         assert!(unfused, "{} {}", cubin.name, cubin.arch);
-        if cubin.name == FUSED_RECURRENCE {
+        if cubin.name == FUSED_RECURRENCE || cubin.name == "qwen4_gdn_prefill" {
             assert!(ops.ptx_fma > 0, "{}", cubin.arch);
         } else {
             assert_eq!(ops.ptx_fma, 0, "{} {}", cubin.name, cubin.arch);
         }
         assert_eq!(ops.ptx_unrounded, 0, "{} {}", cubin.name, cubin.arch);
+        if cubin.name == "qwen4_gdn_prefill" {
+            assert!(cubin.mma_sass.get("HMMA").copied().unwrap_or(0) > 0);
+            assert!(cubin.mma_sass.get("UTCHMMA").copied().unwrap_or(0) > 0);
+            let mut entries: Vec<_> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+            entries.sort_unstable();
+            let mut expected: Vec<String> = ["factors", "wu", "scan", "output"]
+                .map(|stage| format!("eidola_qwen4_gdn_{stage}"))
+                .into();
+            for variant in ["wide256", "sliced128", "prefetch256", "presplit256"] {
+                for stage in ["factors", "solve", "wu", "scan", "output"] {
+                    expected.push(format!("eidola_qwen4_gdn_{variant}_{stage}"));
+                }
+            }
+            for stage in ["wu", "scan"] {
+                expected.push(format!("eidola_qwen4_gdn_cached256_{stage}"));
+            }
+            for stage in ["factors", "solve", "wu", "scan", "output"] {
+                expected.push(format!("eidola_qwen4_gdn_compact256_{stage}"));
+            }
+            expected.push("eidola_qwen4_gdn_umma_cached_scan".to_owned());
+            expected.push("eidola_qwen4_gdn_umma_cached_wu".to_owned());
+            for stage in ["factors", "wu", "scan", "output"] {
+                expected.push(format!("eidola_qwen4_gdn_umma_compact_{stage}"));
+            }
+            for stage in ["wu", "scan"] {
+                expected.push(format!("eidola_qwen4_gdn_umma_batch_{stage}"));
+            }
+
+            for variant in ["umma", "umma_bf16"] {
+                for stage in ["factors", "wu", "scan", "output"] {
+                    expected.push(format!("eidola_qwen4_gdn_{variant}_{stage}"));
+                }
+            }
+            expected.sort_unstable();
+            assert_eq!(entries, expected);
+        }
         exact += 1;
     }
     assert!(exact > 0);
