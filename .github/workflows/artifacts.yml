@@ -156,8 +156,8 @@ jobs:
         # above) goes through it (docs/build-input-mirror.md).
         id: input_mirror
         env:
-          MIRROR_S3_ENDPOINT: ${{ secrets.MIRROR_S3_ENDPOINT }}
-          MIRROR_S3_BUCKET: ${{ secrets.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
           MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
@@ -530,8 +530,8 @@ jobs:
         # above) goes through it (docs/build-input-mirror.md).
         id: input_mirror
         env:
-          MIRROR_S3_ENDPOINT: ${{ secrets.MIRROR_S3_ENDPOINT }}
-          MIRROR_S3_BUCKET: ${{ secrets.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
           MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
@@ -735,8 +735,8 @@ jobs:
         # above) goes through it (docs/build-input-mirror.md).
         id: input_mirror
         env:
-          MIRROR_S3_ENDPOINT: ${{ secrets.MIRROR_S3_ENDPOINT }}
-          MIRROR_S3_BUCKET: ${{ secrets.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
           MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
@@ -1436,8 +1436,8 @@ jobs:
         # above) goes through it (docs/build-input-mirror.md).
         id: input_mirror
         env:
-          MIRROR_S3_ENDPOINT: ${{ secrets.MIRROR_S3_ENDPOINT }}
-          MIRROR_S3_BUCKET: ${{ secrets.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
           MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start

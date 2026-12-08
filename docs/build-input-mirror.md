@@ -6,7 +6,7 @@ A release is built from a clean slate: tag builds use no layer cache and no bina
 
 The mirror is an availability store, not a trusted one. Every input a release image is built from is already pinned in the source tree by its hash: a Containerfile `ADD` carries `--checksum=sha256:…`, and every base image is named `FROM …@sha256:…`. BuildKit verifies those hashes itself, whatever server the bytes came from. A mirror that served the wrong bytes could make a build fail, but it could not change what a successful build produces.
 
-The proxy in front of the mirror (`crates/eidola-input-mirror`) adds two checks of its own. It never serves or uploads digest-addressed content (an image manifest or layer) whose bytes do not hash to the digest it was asked for, and it never serves mirrored content that does not match the key it is stored under. Everything it uploads it has fetched itself, from the upstream named in the request.
+The proxy in front of the mirror (`crates/eidola-input-mirror`) adds two checks of its own. It never serves or uploads digest-addressed content (an image manifest or layer) whose bytes do not hash to the digest it was asked for, and it never serves mirrored content that does not match the key it is stored under. In read-write mode it overwrites such an object with the verified copy it fetched upstream. Everything it uploads it has fetched itself, from the upstream named in the request.
 
 ## Layout
 
@@ -40,7 +40,7 @@ Every request's outcome is appended to a JSON-lines record: what was served and 
 Every job of `artifacts.yml` that builds images, and the mobile bundle's reproducibility workflows, builds the proxy, starts it before BuildKit, routes `docker.io` pulls and Containerfile `ADD`s through it, and afterwards checks and uploads its record. The proxy is a build tool, not a release input: it is compiled in the job from its crates on crates.io, as `Cargo.lock` pins them, and nothing it does can change an artifact's bytes.
 
 - **Tags (`v*`) run mirror-only.** A release build fetches no image input from upstream, and the job fails if it tried.
-- **Pushes to `main` run read-write**, holding the write credentials of the `mirror-write` environment, which only `main` may use. They also build without any layer cache, exactly as a tag does. A push to `main` is therefore a full rehearsal of the release that may follow it: it fetches every input the tag will need, and so fills the mirror before the tag replays it.
+- **Pushes to `main` run read-write**, holding the write credentials of the `mirror-write` environment, which only `main` may use. The environment names the bucket in two variables, `MIRROR_S3_ENDPOINT` and `MIRROR_S3_BUCKET`, and holds its access key pair in two secrets, `MIRROR_S3_ACCESS_KEY_ID` and `MIRROR_S3_SECRET_ACCESS_KEY`. They also build without any layer cache, exactly as a tag does. A push to `main` is therefore a full rehearsal of the release that may follow it: it fetches every input the tag will need, and so fills the mirror before the tag replays it.
 - **Everything else** (pull requests, forks, the scheduled checks) runs read-through: the mirror is a fallback, never written.
 
 ## What is mirrored

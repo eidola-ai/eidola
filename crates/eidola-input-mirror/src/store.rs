@@ -20,9 +20,6 @@ use crate::spool::{Spool, Spooled};
 
 /// A key-value object store.
 pub trait Store: Send + Sync + 'static {
-    /// Whether `key` is present.
-    fn exists(&self, key: &str) -> impl Future<Output = anyhow::Result<bool>> + Send;
-
     /// The object at `key`, spooled to local disk, or `None` when absent.
     fn fetch(
         &self,
@@ -96,15 +93,6 @@ impl HttpStore {
 }
 
 impl Store for HttpStore {
-    async fn exists(&self, key: &str) -> anyhow::Result<bool> {
-        let response = self.request(reqwest::Method::HEAD, key).await?;
-        match response.status() {
-            StatusCode::OK => Ok(true),
-            StatusCode::NOT_FOUND => Ok(false),
-            status => bail!("HEAD {key} from the mirror: {status}"),
-        }
-    }
-
     async fn fetch(&self, key: &str, spool: &Spool) -> anyhow::Result<Option<Spooled>> {
         let response = self.request(reqwest::Method::GET, key).await?;
         match response.status() {
@@ -244,10 +232,6 @@ impl DirStore {
 }
 
 impl Store for DirStore {
-    async fn exists(&self, key: &str) -> anyhow::Result<bool> {
-        Ok(tokio::fs::try_exists(self.path(key)?).await?)
-    }
-
     async fn fetch(&self, key: &str, spool: &Spool) -> anyhow::Result<Option<Spooled>> {
         let path = self.path(key)?;
         if !tokio::fs::try_exists(&path).await? {

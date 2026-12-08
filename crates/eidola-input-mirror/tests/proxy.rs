@@ -709,6 +709,78 @@ async fn oci_corrupt_mirror_content_falls_back_upstream_or_misses() {
 }
 
 #[tokio::test]
+async fn oci_read_write_replaces_corrupt_mirror_content() {
+    let (registry, registry_url) = registry_server().await;
+    let img = image(&registry, "nixos/nix");
+    let mirror = tempfile::tempdir().unwrap();
+    let hex = img.layer_digest.trim_start_matches("sha256:");
+    let key = format!("cache/sha256/{hex}");
+    std::fs::create_dir_all(mirror.path().join("cache/sha256")).unwrap();
+    std::fs::write(mirror.path().join(&key), b"rot").unwrap();
+    let path = format!("/v2/nixos/nix/blobs/{}", img.layer_digest);
+
+    let rw = start(Mode::ReadWrite, DirStore::new(mirror.path()), registry_url).await;
+    assert_eq!(rw.get(&path).await.bytes().await.unwrap(), img.layer);
+    rw.proxy.drain().await;
+    assert_eq!(read_key(mirror.path(), &key).unwrap(), img.layer);
+    assert!(
+        rw.events()
+            .iter()
+            .any(|e| matches!(e, Event::Uploaded { key: k } if *k == key))
+    );
+
+    let mo = start(
+        Mode::MirrorOnly,
+        DirStore::new(mirror.path()),
+        dead_registry(),
+    )
+    .await;
+    let response = mo.get(&path).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap(), img.layer);
+    mo.check().unwrap();
+}
+
+#[tokio::test]
+async fn http_read_write_replaces_corrupt_mirror_content() {
+    let (files, addr) = file_server().await;
+    files.set("/musl.tar.gz", b"musl source");
+    let url = format!("http://{addr}/musl.tar.gz");
+    let hex = sha256_hex(b"musl source");
+    let key = format!("cache/sha256/{hex}");
+    let mirror = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(mirror.path().join("cache/sha256")).unwrap();
+    std::fs::write(mirror.path().join(&key), b"rot").unwrap();
+
+    let rw = start(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        dead_registry(),
+    )
+    .await;
+    let response = rw.get(&format!("/http/{url}")).await;
+    assert_eq!(response.bytes().await.unwrap(), &b"musl source"[..]);
+    rw.proxy.drain().await;
+    assert_eq!(read_key(mirror.path(), &key).unwrap(), b"musl source");
+    assert_eq!(
+        read_key(mirror.path(), &url_pointer(&url)).unwrap(),
+        hex.as_bytes()
+    );
+
+    files.down.store(true, Ordering::SeqCst);
+    let mo = start(
+        Mode::MirrorOnly,
+        DirStore::new(mirror.path()),
+        dead_registry(),
+    )
+    .await;
+    let response = mo.get(&format!("/http/{url}")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap(), &b"musl source"[..]);
+    mo.check().unwrap();
+}
+
+#[tokio::test]
 async fn oci_tags_pass_through_unstored_except_in_mirror_only() {
     let (registry, registry_url) = registry_server().await;
     let img = image(&registry, "library/rust");

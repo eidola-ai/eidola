@@ -66,7 +66,7 @@ struct ServeArgs {
 /// The mirror's S3 write endpoint and credentials. Read-write mode needs all
 /// four of endpoint, bucket and key pair; without them it runs read-through.
 /// An empty value counts as absent: CI passes every one of them, empty where
-/// the job is not granted the mirror's write credentials.
+/// the job does not hold the `mirror-write` environment.
 #[derive(Args)]
 struct S3Args {
     #[arg(long, env = "MIRROR_S3_ENDPOINT")]

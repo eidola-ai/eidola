@@ -276,20 +276,23 @@ impl<S: Store> Proxy<S> {
     }
 
     /// Uploads verified `content` under its digest unless a tier already
-    /// holds it; whether the mirror holds it afterwards.
+    /// holds it intact; whether the mirror holds it afterwards.
+    ///
+    /// "Holds it" is decided by the same lookup that serves content, so an
+    /// object whose bytes do not match its digest counts as absent and the
+    /// cache tier's copy is overwritten with `content`. The check downloads
+    /// the existing object rather than trusting its presence.
     async fn store_blob(&self, hex: &str, content: Spooled) -> bool {
         debug_assert_eq!(content.sha256, hex);
         let key = blob_key("cache", hex);
         if !self.uploads.claim(&key) {
             return true;
         }
-        for tier in TIERS {
-            match self.store.exists(&blob_key(tier, hex)).await {
-                Ok(true) => return true,
-                Ok(false) => {}
-                Err(error) => {
-                    tracing::warn!(%key, error = format!("{error:#}"), "checking the mirror");
-                }
+        match self.mirror_blob(hex).await {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%key, error = format!("{error:#}"), "checking the mirror");
             }
         }
         self.put(key, content).await
