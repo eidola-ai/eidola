@@ -51,9 +51,7 @@ fn chunked_case(chunks: &[u32]) {
         }
         for (outs, work) in &results[1..] {
             for (i, out) in outs.iter().enumerate() {
-                if !spec_on || params(i as u64).is_greedy() {
-                    assert_eq!(out, &results[0].0[i], "request {i}");
-                }
+                assert_eq!(out, &results[0].0[i], "request {i}");
             }
             if !spec_on {
                 assert_eq!(*work, results[0].1, "the chain's work depends on chunking");

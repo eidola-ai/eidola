@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::executor::Executor;
 use eidola_engine::kv::CachePolicy;
-use eidola_engine::sampling::{self, Logits, SamplingParams, Stream, mix64};
+use eidola_engine::sampling::{self, Logits, SamplingParams, mix64};
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cpu::deepseek::oracle::ds_check_generation;
@@ -314,7 +314,6 @@ pub fn check_record(
         let k = r.drafts.len();
         let core = oracle.draft(&dense, p).unwrap();
         let mut previous = r.tokens[p as usize];
-        let mut q_rows = Vec::new();
         for (i, &drafted) in r.drafts.iter().enumerate() {
             let row = oracle.model.draft_logits(&core, i, previous);
             assert_eq!(
@@ -324,27 +323,14 @@ pub fn check_record(
             );
             sum.draft_rows += 1;
             let view = logits(&row, sampleable);
-            let pos = p as u64 + 1 + i as u64;
-            let (d, q) = if params.is_greedy() {
-                let d = sampling::argmax(view);
-                let mut q = vec![0.0; view.len()];
-                q[d as usize] = 1.0;
-                (d, q)
-            } else {
-                let q = sampling::processed_probs(view, params);
-                (
-                    sampling::sample_from(&q, sampling::uniform(params.seed(), pos, Stream::Draft)),
-                    q,
-                )
-            };
+            let d = sampling::argmax(view);
             assert_eq!(d, drafted, "{ctx}: draft {i}");
-            q_rows.push(q);
             previous = d;
         }
         let p_rows: Vec<Vec<f64>> = (0..=k as u32)
             .map(|i| sampling::processed_probs(logits(dense.target(p + i), sampleable), params))
             .collect();
-        let out = sampling::chain_accept(&p_rows, &q_rows, &r.drafts, params, p as u64 + 1);
+        let out = sampling::chain_accept(&p_rows, &r.drafts, params, p as u64 + 1);
         sum.drafted += k;
         sum.accepted += out.len() - 1;
         out
@@ -524,10 +510,9 @@ impl Harness {
         cached
     }
 
-    /// Checks every finished output against dense generation (exactly when speculation
-    /// is off or the request is greedy), seeding the cache with every full transcript,
+    /// Checks every finished output against dense generation, seeding the cache with every full transcript,
     /// then every recorded row against the dense oracle, bit for bit.
-    pub fn check_all(&mut self, spec_on: bool) -> Checked {
+    pub fn check_all(&mut self, _spec_on: bool) -> Checked {
         let mut cache = DenseCache::default();
         let records = std::mem::take(&mut self.records);
         let oracle = self.oracle();
@@ -539,10 +524,8 @@ impl Harness {
             let mut all = prompt.clone();
             all.extend(out);
             let dense = cache.get(&oracle, &all);
-            let exact = !spec_on || p.is_greedy();
-            if exact
-                && let Err(pos) =
-                    ds_check_generation(&dense, oracle.sampleable_vocab_size, prompt.len(), out, p)
+            if let Err(pos) =
+                ds_check_generation(&dense, oracle.sampleable_vocab_size, prompt.len(), out, p)
             {
                 panic!("request {id}: output diverges from dense generation at {pos}");
             }

@@ -116,9 +116,6 @@ fn requests_match_the_reference_at_every_chunking() {
                 let mut seq = prompt.clone();
                 seq.extend(&h.outputs[&id]);
                 sequences.push(seq);
-                if speculative && !p.is_greedy() {
-                    continue; // equal in distribution only
-                }
                 assert_eq!(
                     h.outputs[&id],
                     h.expected(&prompt, &p, max, &[]),
@@ -786,7 +783,7 @@ fn a_randomized_workload_keeps_every_invariant() {
         h.run();
         h.flush();
         for (id, prompt, p, max) in prompts {
-            if h.finished[&id] == FinishReason::Cancelled || (seed % 3 != 0 && !p.is_greedy()) {
+            if h.finished[&id] == FinishReason::Cancelled {
                 continue;
             }
             assert_eq!(

@@ -77,7 +77,6 @@ pub const STATUS_BAD_TOKEN: u32 = 2;
 #[derive(Clone, Copy, Debug)]
 pub struct AcceptLaunch {
     pub target: u64,
-    pub draft: u64,
     pub n: u32,
     pub rows: u64,
     pub target_row: u64,
@@ -86,6 +85,7 @@ pub struct AcceptLaunch {
     pub num_drafts: u64,
     pub drafts: u64,
     pub stride: u32,
+    /// Qwen fast acceptance work; unused by the shared sampler.
     pub scratch: u64,
     pub out: u64,
     pub counts: u64,
@@ -218,7 +218,7 @@ impl Sampler {
     /// Chain speculative acceptance, one sequence per entry of `plan`: row
     /// `r` has `plan[r].drafts`, target distributions
     /// `target[(plan[r].target_row + i) * n ..]` for `i` in `0..=k`, draft
-    /// distributions `draft[(plan[r].draft_row + i) * n ..]` for `i` in `0..k`,
+    /// ids starting at `plan[r].draft_row`,
     /// and `rows[r].position` set to its first drafted position. Writes the
     /// tokens to `out[r * stride ..]` and their count to `counts[r]`.
     ///
@@ -233,12 +233,10 @@ impl Sampler {
         &self,
         gpu: &Gpu,
         target: &CudaSlice<f64>,
-        draft: &CudaSlice<f64>,
         n: u32,
         rows: &CudaSlice<SampleRow>,
         plan: &[AcceptRow<'_>],
         inputs: &mut AcceptInputs,
-        scratch: &mut CudaSlice<f64>,
         out: &mut CudaSlice<u32>,
         counts: &mut CudaSlice<u32>,
         status: &mut CudaSlice<u32>,
@@ -255,15 +253,11 @@ impl Sampler {
         if n == 0 || n > 1 << 20 {
             return Err(CudaError::new(format!("chain_accept: vocabulary {n}")));
         }
-        if !target.len().is_multiple_of(n as usize) || !draft.len().is_multiple_of(n as usize) {
+        if !target.len().is_multiple_of(n as usize) {
             return Err(CudaError::new("chain_accept: distributions not whole rows"));
         }
-        let (target_rows, draft_rows) = (target.len() / n as usize, draft.len() / n as usize);
-        if r > inputs.rows
-            || scratch.len() < r * n as usize
-            || out.len() < r * stride as usize
-            || counts.len() < r
-            || rows.len() < r
+        let target_rows = target.len() / n as usize;
+        if r > inputs.rows || out.len() < r * stride as usize || counts.len() < r || rows.len() < r
         {
             return Err(CudaError::new("chain_accept: buffer too small"));
         }
@@ -272,11 +266,8 @@ impl Sampler {
             draft_row,
             num_drafts,
             ids,
-        } = AcceptPlan::new(plan, n, stride, target_rows, draft_rows)?;
+        } = AcceptPlan::new(plan, n, stride, target_rows, inputs.drafts.len())?;
         let s = gpu.stream();
-        if inputs.drafts.len() < ids.len() {
-            inputs.drafts = s.alloc_zeros(ids.len())?;
-        }
         s.memcpy_htod(&target_row, &mut inputs.target_row.slice_mut(..r))?;
         s.memcpy_htod(&draft_row, &mut inputs.draft_row.slice_mut(..r))?;
         s.memcpy_htod(&num_drafts, &mut inputs.num_drafts.slice_mut(..r))?;
@@ -289,7 +280,6 @@ impl Sampler {
                 gpu,
                 AcceptLaunch {
                     target: dptr(target, s),
-                    draft: dptr(draft, s),
                     n,
                     rows: dptr(rows, s),
                     target_row: dptr(&inputs.target_row, s),
@@ -298,7 +288,7 @@ impl Sampler {
                     num_drafts: dptr(&inputs.num_drafts, s),
                     drafts: dptr(&inputs.drafts, s),
                     stride,
-                    scratch: dptr(scratch, s),
+                    scratch: 0,
                     out: dptr(out, s),
                     counts: dptr(counts, s),
                     status: dptr(status, s),
@@ -316,9 +306,9 @@ impl Sampler {
     /// For each of `a.num_rows` rows `r`: `a.rows[r]` and `a.num_drafts[r] =
     /// k` must be readable; the target rows `a.target_row[r] ..= + k` and the
     /// draft rows `a.draft_row[r] + i * a.draft_step` (`i < k`) must lie
-    /// inside `a.target` and `a.draft` (rows of `a.n` f64), the latter also
-    /// inside `a.drafts`; `a.out` must hold `r * a.stride + k + 1` words,
-    /// `a.counts` and `a.scratch` (rows of `a.n`) `a.num_rows` rows, and
+    /// inside `a.target` (rows of `a.n` f64) and `a.drafts` respectively;
+    /// `a.out` must hold `r * a.stride + k + 1` words,
+    /// `a.counts` must hold `a.num_rows` words, and
     /// `a.status` one word. Draft ids are bounded by the kernel.
     pub unsafe fn launch_accept(&self, gpu: &Gpu, a: AcceptLaunch) -> Result<()> {
         if a.num_rows == 0 {
@@ -335,7 +325,6 @@ impl Sampler {
                 self.accept,
                 [a.num_rows, 1, 1],
                 a.target,
-                a.draft,
                 a.n,
                 a.rows,
                 a.target_row,
@@ -344,7 +333,6 @@ impl Sampler {
                 a.num_drafts,
                 a.drafts,
                 a.stride,
-                a.scratch,
                 a.out,
                 a.counts,
                 a.status,
@@ -354,13 +342,8 @@ impl Sampler {
 }
 
 /// A host-scheduled chain acceptance, checked and laid out as the kernel
-/// reads it: per row its target row, draft row and draft count, and the
-/// draft ids. The kernel reads draft `i` of a row at the index of its
-/// distribution (`draft_row + i`), so an id row belongs to a distribution
-/// row: a draft is the token drawn from that distribution. Rows may share
-/// distribution rows only with the same ids there; rows that name different
-/// ids for one distribution row are refused, since one of them would be
-/// accepted against the other's drafts.
+/// reads it: per row its target row, draft-id offset and draft count.
+/// Shared draft-id offsets must name the same ids.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AcceptPlan {
     pub target_row: Vec<u32>,
@@ -370,8 +353,8 @@ pub struct AcceptPlan {
 }
 
 impl AcceptPlan {
-    /// Checks `plan` against distributions of `target_rows` and `draft_rows`
-    /// rows over a vocabulary of `n`, and outputs of `stride` tokens a row:
+    /// Checks `plan` against `target_rows` distributions over a vocabulary of `n`,
+    /// and outputs of `stride` tokens a row:
     /// every index the kernel derives in bounds, every draft id below `n`,
     /// and no id row given two different ids. Needs no device.
     pub fn new(
@@ -379,7 +362,7 @@ impl AcceptPlan {
         n: u32,
         stride: u32,
         target_rows: usize,
-        draft_rows: usize,
+        draft_ids: usize,
     ) -> Result<AcceptPlan> {
         let r = plan.len();
         let (mut target_row, mut draft_row, mut num_drafts) = (
@@ -408,9 +391,9 @@ impl AcceptPlan {
                 )));
             }
             let draft_end = row.draft_row.checked_add(k32);
-            if k > 0 && draft_end.is_none_or(|e| e as usize > draft_rows) {
+            if k > 0 && draft_end.is_none_or(|e| e as usize > draft_ids) {
                 return Err(CudaError::new(format!(
-                    "chain_accept: row {i}'s draft rows {}+{k} beyond {draft_rows}",
+                    "chain_accept: row {i}'s draft rows {}+{k} beyond {draft_ids}",
                     row.draft_row
                 )));
             }
@@ -426,8 +409,7 @@ impl AcceptPlan {
             draft_row.push(row.draft_row);
             num_drafts.push(k32);
         }
-        // Draft ids sit where their distributions do: draft `i` of row `r`
-        // at id row `draft_row + i` (the kernel's `draft_step` of 1).
+        // Draft `i` of row `r` is at `draft_row + i` (a step of 1).
         let mut ids: Vec<Option<(usize, u32)>> = vec![None; id_rows.max(1)];
         for (i, row) in plan.iter().enumerate() {
             for (j, &d) in row.drafts.iter().enumerate() {
@@ -436,7 +418,7 @@ impl AcceptPlan {
                     Some((other, e)) if e != d => {
                         return Err(CudaError::new(format!(
                             "chain_accept: rows {other} and {i} draft {e} and {d} from \
-                             distribution row {at}"
+                             draft-id offset {at}"
                         )));
                     }
                     _ => ids[at] = Some((i, d)),
@@ -453,7 +435,7 @@ impl AcceptPlan {
 }
 
 /// One sequence's chain acceptance, as the host scheduled it: its drafts and
-/// where its target and draft distributions start.
+/// where its target distributions and draft ids start.
 #[derive(Clone, Copy, Debug)]
 pub struct AcceptRow<'a> {
     pub target_row: u32,
@@ -508,26 +490,24 @@ mod tests {
         }
     }
 
-    /// Each row's ids land at its distribution rows; rows may share
-    /// distribution rows with the same ids, never with different ones (the
-    /// kernel reads an id at its distribution's index, so the later row's
-    /// ids would replace the earlier's).
+    /// Each row's ids land at its draft-id offsets; rows may share
+    /// draft-id offsets with the same ids, never with different ones.
     #[test]
-    fn draft_ids_belong_to_their_distribution_rows() {
+    fn draft_id_offsets_cannot_conflict() {
         let plan = AcceptPlan::new(&[row(0, 0, &[3, 4]), row(3, 2, &[5])], 8, 3, 6, 3).unwrap();
         assert_eq!(plan.ids, [3, 4, 5]);
         assert_eq!(plan.draft_row, [0, 2]);
         assert_eq!(plan.num_drafts, [2, 1]);
         // Shared rows, same ids: one layout serves both.
-        let plan = AcceptPlan::new(&[row(0, 0, &[3, 4]), row(3, 1, &[4])], 8, 3, 6, 2).unwrap();
+        let plan = AcceptPlan::new(&[row(0, 0, &[3, 4]), row(3, 1, &[4])], 8, 3, 6, 3).unwrap();
         assert_eq!(plan.ids, [3, 4]);
         // Shared rows, different ids: refused, naming both rows.
-        let e = AcceptPlan::new(&[row(0, 0, &[3, 4]), row(3, 1, &[6])], 8, 3, 6, 2).unwrap_err();
+        let e = AcceptPlan::new(&[row(0, 0, &[3, 4]), row(3, 1, &[6])], 8, 3, 6, 3).unwrap_err();
         assert!(e.to_string().contains("rows 0 and 1"), "{e}");
-        let e = AcceptPlan::new(&[row(0, 0, &[3]), row(3, 0, &[6])], 8, 3, 6, 2).unwrap_err();
-        assert!(e.to_string().contains("distribution row 0"), "{e}");
+        let e = AcceptPlan::new(&[row(0, 0, &[3]), row(3, 0, &[6])], 8, 3, 6, 3).unwrap_err();
+        assert!(e.to_string().contains("draft-id offset 0"), "{e}");
         // A row without drafts names no id rows, wherever its draft row.
-        let plan = AcceptPlan::new(&[row(0, u32::MAX, &[])], 8, 3, 6, 2).unwrap();
+        let plan = AcceptPlan::new(&[row(0, u32::MAX, &[])], 8, 3, 6, 3).unwrap();
         assert_eq!(plan.ids, [0]);
     }
 }

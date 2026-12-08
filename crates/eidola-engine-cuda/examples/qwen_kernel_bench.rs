@@ -34,7 +34,7 @@
 //!   workload's); the shared sampler at 1 and 64 rows of the last, for comparison;
 //! - `accept`: Qwen's chain acceptance of 3 drafts a sequence at 1, 8, 64 and 256
 //!   sequences, every draft accepted (the bonus draw) and the first rejected (the
-//!   residual's draw);
+//!   target draw);
 //! - `copy_rows`: a DeltaNet layer's staging copies at decode sizes (four conv rows and
 //!   four `a`/`b` rows a sequence) for 1, 8, 64 and 256 sequences: the two groups in one
 //!   launch, with as many self-copies again (a rung's padding), one launch a group, and
@@ -933,7 +933,8 @@ fn sampler(fast: &CudaDevice, dir: &KernelDir, it: u32, keep: &mut Vec<Box<dyn s
         }
     }
     // Chain acceptance over the conversation workload's distributions: 64 rows sampled
-    // above, read as target rows (k + 1 a sequence) and draft rows, modulo 64.
+    // above, read as target rows (k + 1 a sequence). Matching proposals use
+    // the same absolute positions as those draws.
     upload_rows(&conversation, 64);
     let a = SampleArgs {
         logits,
@@ -941,7 +942,7 @@ fn sampler(fast: &CudaDevice, dir: &KernelDir, it: u32, keep: &mut Vec<Box<dyn s
         n,
         rows: rows_buf,
         num_rows: 64,
-        draw: Some(Stream::Draft),
+        draw: Some(Stream::Sample),
         probs,
         tokens,
         status,
@@ -968,19 +969,22 @@ fn sampler(fast: &CudaDevice, dir: &KernelDir, it: u32, keep: &mut Vec<Box<dyn s
     );
     let out = alloc(fast, 256 * (width + 1) * 4, keep);
     let counts = alloc(fast, 256 * 4, keep);
-    let awork = alloc(fast, accept_work_bytes(256), keep);
-    // SAFETY: the arrays just allocated.
-    unsafe { fast.upload(ids, &bytes_of(&by_row)) }.unwrap_or_else(|e| fail(e));
-    for (form, rejecting) in [("bonus", false), ("residual", true)] {
+    let awork = alloc(fast, accept_work_bytes(256, width + 1), keep);
+    for (form, rejecting) in [("bonus", false), ("mismatch", true)] {
+        let proposals: Vec<u32> = by_row
+            .iter()
+            .map(|&id| if rejecting { (id + 1) % n } else { id })
+            .collect();
+        // SAFETY: the ids buffer holds every proposal.
+        unsafe { fast.upload(ids, &bytes_of(&proposals)) }.unwrap_or_else(|e| fail(e));
         for seqs in [1u32, 8, 64, 256] {
             let sr = seqs as usize;
-            // Target rows t ..= t + 3; the drafts drawn from those rows (every one
-            // accepted) or from the next ones (rejected unless among the target's top 20).
+            // The matching ids accept the entire chain; offset ids mismatch first.
             let t: Vec<u32> = (0..sr).map(|r| w32((r * 4) % 60)).collect();
-            let d: Vec<u32> = t.iter().map(|&x| x + u32::from(rejecting)).collect();
+            let d = t.clone();
             let k: Vec<u32> = vec![w32(width); sr];
             let rr: Vec<SampleRow> = (0..sr)
-                .map(|r| SampleRow::new(&conversation, 1000 + w32(r), 0))
+                .map(|r| SampleRow::new(&conversation, 1000 + t[r], 0))
                 .collect();
             // SAFETY: each buffer holds 256 sequences.
             unsafe {
@@ -992,7 +996,6 @@ fn sampler(fast: &CudaDevice, dir: &KernelDir, it: u32, keep: &mut Vec<Box<dyn s
             }
             let a = AcceptLaunch {
                 target: probs,
-                draft: probs,
                 n,
                 rows: acc_rows,
                 target_row: trow,

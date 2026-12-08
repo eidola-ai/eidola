@@ -93,7 +93,7 @@ impl DenseOracle<'_> {
 }
 
 /// Non-speculative generation from dense logits: what every engine run must reproduce
-/// exactly when speculation is off or greedy. One dense forward per generated token, so
+/// exactly, with or without drafting. One dense forward per generated token, so
 /// keep it to short checks; [`check_generation`] verifies a finished output with one.
 pub fn dense_generate(
     model: &ReferenceModel,

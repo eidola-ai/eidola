@@ -16,7 +16,7 @@ use eidola_engine::executor::{
     Executor, ExecutorError, Maintenance, SeqEntry, Slot, StateRow, StateWrite, StepInput,
     StepOutput,
 };
-use eidola_engine::sampling::{self, Logits, SamplingParams, Stream};
+use eidola_engine::sampling::{self, Logits, SamplingParams};
 use eidola_engine::spec::{
     AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK, NULL_STATE,
     StateGroupSpec, StateSpec,
@@ -222,7 +222,6 @@ struct Row {
     base: StateRow,
     writes: Vec<StateWrite>,
     drafts: Vec<u32>,
-    q_rows: Vec<Vec<f64>>,
     produced: Vec<u32>,
     target_logits: BTreeMap<u32, Vec<f32>>,
     drafter_logits: Vec<(u32, Vec<f32>)>,
@@ -1097,7 +1096,7 @@ impl QwenCpuExecutor {
                         )
                     })
                     .collect();
-                sampling::chain_accept(&p_rows, &row.q_rows, &row.drafts, &params, row.p as u64 + 1)
+                sampling::chain_accept(&p_rows, &row.drafts, &params, row.p as u64 + 1)
             };
         }
         let accepted = row.produced.len().saturating_sub(1) as u32;
@@ -1154,23 +1153,11 @@ impl QwenCpuExecutor {
         Ok(row)
     }
 
-    /// Draws the next draft from the drafter's `logits`.
+    /// Takes the next draft from the drafter's argmax.
     fn draw(&self, row: &mut Row, logits: &[f32]) {
         let logits = Logits::new(logits, self.spec.sampleable_vocab_size);
-        let pos = row.p as u64 + 1 + row.drafts.len() as u64;
-        let (d, q) = if row.params.is_greedy() {
-            let d = sampling::argmax(logits);
-            let mut q = vec![0.0; logits.len()];
-            q[d as usize] = 1.0;
-            (d, q)
-        } else {
-            let q = sampling::processed_probs(logits, &row.params);
-            let d =
-                sampling::sample_from(&q, sampling::uniform(row.params.seed(), pos, Stream::Draft));
-            (d, q)
-        };
+        let d = sampling::argmax(logits);
         row.drafts.push(d);
-        row.q_rows.push(q);
     }
 
     fn maintain(&mut self, step: &StepInput) {
@@ -1476,7 +1463,6 @@ impl QwenCpuExecutor {
             base: step.aux.state_rows[i],
             writes,
             drafts: Vec::new(),
-            q_rows: Vec::new(),
             produced: Vec::new(),
             target_logits: BTreeMap::new(),
             drafter_logits: Vec::new(),

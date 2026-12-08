@@ -37,9 +37,13 @@
 //! 4. If `sample` is set, the executor samples at the last host token
 //!    (position `p = context_len + num_tokens - 1`, choosing the token at `p + 1`), on
 //!    the device, with the [`crate::sampling`] semantics. If `num_drafts = k > 0` as well,
-//!    it first lets its drafter propose `k` tokens for positions `p + 1 ..= p + k`, runs the
+//!    it first lets its drafter greedily propose `k` tokens for positions `p + 1 ..= p + k`, runs the
 //!    target over them in the same pass (writing their KV to the slots the host reserved),
-//!    and applies [`crate::sampling::chain_accept`]. The result is `1..=k + 1` tokens.
+//!    and applies [`crate::sampling::chain_accept`]. Each draft is accepted exactly when
+//!    it equals the ordinary target sample at its absolute position. The first mismatch
+//!    emits that sample and ends acceptance; matching all drafts adds a bonus sample.
+//!    The result is `1..=k + 1` tokens, identical to undrafted decoding for the same
+//!    request, seed and parameters, regardless of batch, draft width or step boundaries.
 //!
 //!    **No drafts at position 0.** A drafter's first proposal continues from the state at
 //!    `p - 1` (MTP depth 0's row at `p` consumes the target's hidden state there), so a
@@ -48,8 +52,8 @@
 //!    rather than quietly sampling plainly: KV reserved for drafts that cannot exist would
 //!    be wasted, and the draft counts would lie.
 //!
-//!    **Only sampleable ids.** Target sampling, the drafter's proposals, acceptance and the
-//!    residual all run over the first [`ModelSpec::sampleable_vocab_size`] entries of each
+//!    **Only sampleable ids.** Target sampling, the drafter's proposals and acceptance
+//!    all run over the first [`ModelSpec::sampleable_vocab_size`] entries of each
 //!    logit row ([`ModelSpec::logits`]); the padded rows past the tokenizer's last token
 //!    take no part in any distribution, so no step can return, draft or feed back a padded
 //!    id. A device sampler applies the same limit (it is part of the `sampling` semantics,
@@ -298,10 +302,9 @@
 //! fits the same indexing: it continues from the taps at `p - 1`, reads its context KV
 //! at positions before `p` (its group's window counts `p` itself, which it does not
 //! read), and proposes `p + 1 ..= p + k`. Where a slot's distribution depends on the
-//! token drafted for the slot before (a Markov term), the executor samples the slots
-//! left to right on the draft stream and hands [`crate::sampling::chain_accept`], as
-//! each slot's distribution, the conditional it sampled from; that is what its residual
-//! assumes. Context KV is written from the taps of every position the pass computes,
+//! token drafted for the slot before (a Markov term), the executor takes each slot's argmax
+//! left to right and hands those ids to [`crate::sampling::chain_accept`]. Context KV is
+//! written from the taps of every position the pass computes,
 //! drafts included, and a rejected position's is rewritten by the next step before
 //! anything reads it. A drafter whose pass reads nothing of the target but that context
 //! KV (DeepSeek-V4.1's: its slots start from token embeddings) has no taps to continue

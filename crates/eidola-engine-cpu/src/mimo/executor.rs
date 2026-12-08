@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use eidola_engine::executor::{
     Executor, ExecutorError, Maintenance, SeqEntry, Slot, StepInput, StepOutput,
 };
-use eidola_engine::sampling::{self, Logits, SamplingParams, Stream};
+use eidola_engine::sampling::{self, Logits, SamplingParams};
 use eidola_engine::spec::{AttentionKind, Bucket, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK};
 use eidola_engine_model::mimo::ReferenceModel;
 use eidola_engine_model::mimo::attention::{apply_rope, attend, rope_cos_sin};
@@ -186,8 +186,7 @@ struct Row {
     target_logits: HashMap<u32, Vec<f32>>,
     /// Drafter logits by `(depth, slot)`.
     drafter_logits: Vec<(usize, u32, Vec<f32>)>,
-    /// Draft distributions.
-    q_rows: Vec<Vec<f64>>,
+    /// Greedy draft ids.
     drafts: Vec<u32>,
     produced: Vec<u32>,
 }
@@ -1077,7 +1076,6 @@ impl Executor for CpuExecutor {
                 state: self.load_state(e),
                 target_logits: HashMap::new(),
                 drafter_logits: Vec::new(),
-                q_rows: Vec::new(),
                 drafts: Vec::new(),
                 produced: Vec::new(),
             });
@@ -1131,23 +1129,9 @@ impl Executor for CpuExecutor {
                 "a drafter logit row is a full row"
             );
             let logits = Logits::new(logits, sampleable);
-            let pos = row.p as u64 + 1 + row.drafts.len() as u64;
-            let (d, q) = if row.params.is_greedy() {
-                let d = sampling::argmax(logits);
-                let mut q = vec![0.0; logits.len()];
-                q[d as usize] = 1.0;
-                (d, q)
-            } else {
-                let q = sampling::processed_probs(logits, &row.params);
-                let d = sampling::sample_from(
-                    &q,
-                    sampling::uniform(row.params.seed(), pos, Stream::Draft),
-                );
-                (d, q)
-            };
+            let d = sampling::argmax(logits);
             row.drafts.push(d);
             row.toks.push(d);
-            row.q_rows.push(q);
         };
         for (ri, row) in rows.iter_mut().enumerate() {
             if row.k > 0 {
@@ -1204,7 +1188,7 @@ impl Executor for CpuExecutor {
                         )
                     })
                     .collect();
-                sampling::chain_accept(&p_rows, &row.q_rows, &row.drafts, &params, row.p as u64 + 1)
+                sampling::chain_accept(&p_rows, &row.drafts, &params, row.p as u64 + 1)
             };
         }
 

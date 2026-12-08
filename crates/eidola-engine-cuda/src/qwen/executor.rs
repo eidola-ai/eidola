@@ -1323,7 +1323,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 let (hb, hr) = r.hidden_before.expect("a hidden state before the row");
                 pass.hidden_copies.push(Item::new(hb, hr, buf::H_DST, m));
                 pass.head.push(Item::new(buf::H_DRAFT, m, buf::H_DST, m));
-                pass.draws.push(SampleRow::new(&r.params, r.p() + 1, m));
+                pass.draws
+                    .push(SampleRow::new(&SamplingParams::greedy(), r.p() + 1, m));
                 at.push((r.slot, r.p()));
             }
             pass.attn = self.drafter_attn(&at, pass.kv_only);
@@ -1355,8 +1356,11 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 for (d, &i) in draft_rows.iter().enumerate() {
                     let r = &rows[i];
                     let row = if r.k > j { now[d] } else { 0 };
-                    pass.draws
-                        .push(SampleRow::new(&r.params, r.p() + 1 + j, row));
+                    pass.draws.push(SampleRow::new(
+                        &SamplingParams::greedy(),
+                        r.p() + 1 + j,
+                        row,
+                    ));
                 }
                 prev = now;
                 p.lead.push(pass);

@@ -442,8 +442,6 @@ pub struct DraftScratch {
     pub target_row: Buffer,
     pub draft_row: Buffer,
     pub num_drafts: Buffer,
-    /// f64 `[drafting rows, sampleable]`.
-    pub residual: Buffer,
     /// `[drafting rows, width + 1]` produced tokens, and their counts.
     pub out: Buffer,
     pub counts: Buffer,
@@ -486,7 +484,6 @@ impl DraftScratch {
             target_row: a("accept target", seqs * 4)?,
             draft_row: a("accept draft", seqs * 4)?,
             num_drafts: a("accept counts in", seqs * 4)?,
-            residual: a("accept residual", seqs * n * 8)?,
             out: a("accept out", seqs * u(draft.width + 1) * 4)?,
             counts: a("accept counts", seqs * 4)?,
         })
@@ -511,7 +508,6 @@ impl DraftScratch {
             &self.target_row,
             &self.draft_row,
             &self.num_drafts,
-            &self.residual,
             &self.out,
             &self.counts,
         ]

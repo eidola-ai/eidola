@@ -7,7 +7,7 @@
 //! 0. **Sampleable vocabulary**: `l` is the row's first `sampleable_vocab_size` entries
 //!    ([`Logits`]). A model's head can be wider than its tokenizer (MiMo's is padded to
 //!    152,576 rows for 151,675 tokens); padded ids have no token and are outside every
-//!    distribution below, so no sample, draft, acceptance or residual draw can return
+//!    distribution below, so no sample, draft or accepted token can return
 //!    one. Every function here takes [`Logits`] or rows derived from it, so the limit is
 //!    applied by construction rather than by each caller remembering to mask.
 //! 1. **Greedy** (`temperature == 0`): the distribution is one-hot at `argmax l`, ties to
@@ -54,11 +54,12 @@
 //!
 //! # Speculative acceptance
 //!
-//! [`chain_accept`] is chain speculative sampling over `k` drafts: draft `d_i` drawn from
-//! the drafter's processed distribution `q_i` is accepted iff `u_i * q_i(d_i) < p_i(d_i)`
-//! (i.e. with probability `min(1, p/q)`); on the first rejection the replacement is drawn
-//! from `normalize(max(0, p_i - q_i))`; if all `k` are accepted a bonus token is drawn
-//! from `p_k`. Output tokens are distributed exactly as non-speculative sampling from `p`.
+//! [`chain_accept`] samples each target row with the same `Stream::Sample` draw as
+//! undrafted decoding at that absolute position. Drafts are greedy proposals from the
+//! draft head. A draft is accepted exactly when it equals that target sample; the first
+//! mismatch emits the target sample and ends the chain. If every draft matches, the
+//! next target row supplies a bonus sample. Draft width and scheduling therefore change
+//! only how much work is reused, never the request's tokens (greedy or sampled).
 
 /// Per-sequence sampling parameters (device-side arrays carry the same five fields).
 ///
@@ -178,18 +179,12 @@ impl SamplingParams {
     }
 }
 
-/// Random streams; each consumer of randomness at a position uses its own.
+/// Target sampling stream; its numeric tag is part of the seeded draw.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum Stream {
-    /// Ordinary sampling and the speculative bonus token.
+    /// Every target token, including draft verification and the bonus token.
     Sample = 0,
-    /// Speculative acceptance test.
-    Accept = 1,
-    /// Speculative replacement draw from the residual.
-    Residual = 2,
-    /// The drafter's own proposal draw.
-    Draft = 3,
 }
 
 /// Ids per chunk of a [`pinned_sum`].
@@ -574,71 +569,47 @@ pub fn sample(logits: Logits<'_>, params: &SamplingParams, position: u64) -> u32
     sample_from(&p, uniform(params.seed(), position, Stream::Sample))
 }
 
-/// Chain speculative acceptance.
+/// Coupled acceptance of greedy draft proposals.
 ///
-/// * `target[i]` is the processed target distribution for the token at
-///   `first_position + i` (`k + 1` rows; row `k` serves the bonus token).
-/// * `draft[i]` is the processed drafter distribution the draft `drafts[i]` was drawn from.
+/// `target[i]` is the processed target distribution for `first_position + i`
+/// (`k + 1` rows; row `k` supplies the bonus). Every row comes from
+/// [`processed_probs`] over the same sampleable vocabulary.
 ///
-/// Every row comes from [`processed_probs`] over the same sampleable vocabulary, so every
-/// accepted draft, residual draw and bonus token is a sampleable id.
-///
-/// Returns the accepted drafts followed by exactly one replacement or bonus token
-/// (`1..=k+1` tokens).
+/// Returns the matching drafts followed by exactly one ordinary target sample
+/// at the first mismatch or the bonus position (`1..=k+1` tokens). No draft
+/// distribution or additional random stream is needed.
 pub fn chain_accept(
     target: &[Vec<f64>],
-    draft: &[Vec<f64>],
     drafts: &[u32],
     params: &SamplingParams,
     first_position: u64,
 ) -> Vec<u32> {
     let k = drafts.len();
     assert_eq!(target.len(), k + 1, "target rows must be k + 1");
-    assert_eq!(draft.len(), k, "draft rows must be k");
     let n = target[0].len();
     assert!(
-        target.iter().chain(draft).all(|r| r.len() == n),
-        "target and draft rows must cover the same sampleable vocabulary"
+        target.iter().all(|r| r.len() == n),
+        "target rows must cover the same sampleable vocabulary"
     );
     assert!(
         drafts.iter().all(|&d| (d as usize) < n),
         "draft outside the vocabulary"
     );
     let mut out = Vec::with_capacity(k + 1);
-    for i in 0..k {
-        let pos = first_position + i as u64;
-        let d = drafts[i] as usize;
-        let (p, q) = (&target[i], &draft[i]);
-        let accepted = if params.is_greedy() {
-            p[d] > 0.0
-        } else {
-            uniform(params.seed(), pos, Stream::Accept) * q[d] < p[d]
-        };
-        if accepted {
-            out.push(drafts[i]);
-            continue;
-        }
+    for (i, p) in target.iter().enumerate() {
         let token = if params.is_greedy() {
             argmax_f64(p)
         } else {
-            let residual: Vec<f64> = p.iter().zip(q).map(|(a, b)| (a - b).max(0.0)).collect();
-            let row = if pinned_sum(&residual) > 0.0 {
-                &residual
-            } else {
-                p
-            };
-            sample_from(row, uniform(params.seed(), pos, Stream::Residual))
+            sample_from(
+                p,
+                uniform(params.seed(), first_position + i as u64, Stream::Sample),
+            )
         };
         out.push(token);
-        return out;
+        if drafts.get(i) != Some(&token) {
+            break;
+        }
     }
-    let pos = first_position + k as u64;
-    let bonus = if params.is_greedy() {
-        argmax_f64(&target[k])
-    } else {
-        sample_from(&target[k], uniform(params.seed(), pos, Stream::Sample))
-    };
-    out.push(bonus);
     out
 }
 
@@ -907,15 +878,8 @@ mod tests {
         for pos in 0..2000 {
             assert!(sample(logits, &params, pos) < 3);
         }
-        let draft = processed_probs(Logits::new(&[3.0, 0.0, 0.0, 9.0], 3), &params);
         for pos in 0..500 {
-            let out = chain_accept(
-                &[probs.clone(), probs.clone()],
-                std::slice::from_ref(&draft),
-                &[0],
-                &params,
-                pos,
-            );
+            let out = chain_accept(&[probs.clone(), probs.clone()], &[0], &params, pos);
             assert!(out.iter().all(|&t| t < 3), "{out:?}");
         }
     }
@@ -1020,7 +984,6 @@ mod tests {
             let u = uniform(42, pos, Stream::Sample);
             assert!((0.0..1.0).contains(&u));
             assert_eq!(u, uniform(42, pos, Stream::Sample));
-            assert_ne!(u, uniform(42, pos, Stream::Accept));
         }
     }
 
@@ -1067,36 +1030,9 @@ mod tests {
             v
         };
         let target = vec![one_hot(1), one_hot(2), one_hot(3)];
-        let draft = vec![one_hot(1), one_hot(0)];
-        let out = chain_accept(&target, &draft, &[1, 0], &SamplingParams::greedy(), 10);
+        let out = chain_accept(&target, &[1, 0], &SamplingParams::greedy(), 10);
         assert_eq!(out, vec![1, 2]);
-        let draft = vec![one_hot(1), one_hot(2)];
-        let out = chain_accept(&target, &draft, &[1, 2], &SamplingParams::greedy(), 10);
+        let out = chain_accept(&target, &[1, 2], &SamplingParams::greedy(), 10);
         assert_eq!(out, vec![1, 2, 3]);
-    }
-
-    /// Exact check of the acceptance rule's marginal for one step: P(token) under chain
-    /// acceptance equals p, computed analytically from the rule (no sampling noise).
-    #[test]
-    fn one_step_acceptance_marginal_is_exact() {
-        let p = [0.1, 0.4, 0.3, 0.2];
-        let q = [0.4, 0.1, 0.3, 0.2];
-        let mut marginal = [0.0f64; 4];
-        let residual: Vec<f64> = p
-            .iter()
-            .zip(&q)
-            .map(|(a, b): (&f64, &f64)| (a - b).max(0.0))
-            .collect();
-        let rsum: f64 = residual.iter().sum();
-        for d in 0..4 {
-            let acc = (p[d] / q[d]).min(1.0);
-            marginal[d] += q[d] * acc;
-            for t in 0..4 {
-                marginal[t] += q[d] * (1.0 - acc) * residual[t] / rsum;
-            }
-        }
-        for t in 0..4 {
-            assert!((marginal[t] - p[t]).abs() < 1e-12);
-        }
     }
 }

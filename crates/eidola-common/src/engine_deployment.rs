@@ -272,12 +272,12 @@ pub const DEVICE_FIXED_RESERVE_BYTES: u64 = 4 << 30;
 
 /// Sampler rows per seat (`MAX_SEQS`): one without drafting; with `k`
 /// drafts, a step keeps `k` draft distributions, `k + 1` target
-/// distributions and acceptance's residual per row (`draft::probs_rows`).
+/// distributions (`draft::probs_rows`).
 pub fn sampler_rows(draft_tokens: u32) -> u64 {
     if draft_tokens == 0 {
         1
     } else {
-        2 * u64::from(draft_tokens) + 2
+        2 * u64::from(draft_tokens) + 1
     }
 }
 
@@ -520,8 +520,8 @@ pub const RECURRENT_PARTIAL_KEYS: u64 = 1024;
 /// - the head's input, its f32 output (or the drafter's and the stacked
 ///   `a`/`b` projections', the largest), the target's logit rows, max(`S`,
 ///   64) and `Sk` more, and the drafter's (`H`), f32 over the head's rows, and the
-///   sampler's f64 distributions: `S` plain, `S(k + 1)` target, `Sk` draft and
-///   `S` acceptance rows;
+///   sampler's f64 distributions: `S` plain, `S(k + 1)` target and `Sk` draft,
+///   plus an allowance of `S` vocabulary rows for sampler work;
 /// - the padding rows of the row copies, the draft lanes and the read-back;
 /// - the step tables: the rungs' fixed table and the eager table, which grows
 ///   to a power of two, together at most three times
@@ -2467,7 +2467,7 @@ mod tests {
     /// scratch grows with its rows times the context (the indexer scores every
     /// visible entry: 2.1 MB a row on device 1, 1.06 MB on device 0), so the
     /// step size decides: undrafted at 8,192-token steps device 1 keeps
-    /// 10.2 GB of KV room, drafting three at 4,096-token steps 10.7 GB (the
+    /// 10.2 GB of KV room, drafting three at 4,096-token steps 10.8 GB (the
     /// least KV is about 2.0 and 2.2 GB, and the room holds about 21 whole
     /// sequences of banks), and drafting three at 8,192-token steps device 1's
     /// weights and reserve alone pass its memory, so that is refused at any
@@ -2495,7 +2495,7 @@ mod tests {
                 &SupportedGpu::B300,
             )
         };
-        for (draft_tokens, step, room1) in [(0, 8192, 10_233_054_144), (3, 4096, 10_713_172_224)] {
+        for (draft_tokens, step, room1) in [(0, 8192, 10_233_054_144), (3, 4096, 10_779_355_392)] {
             let sizing = Sizing {
                 draft_tokens,
                 max_batched_tokens: step,
@@ -2538,7 +2538,7 @@ mod tests {
             max_batched_tokens: 8192,
             ..ds_sizing()
         };
-        assert_eq!(room(d1, &crowded), -384_161_536);
+        assert_eq!(room(d1, &crowded), -317_978_368);
         let min = [d0, d1].map(|d| cuda_kv_min_bytes(d, &crowded, &DS_CACHE));
         let err = check(&crowded, &min).unwrap_err();
         assert!(
@@ -2590,7 +2590,7 @@ mod tests {
         let reserve1 = cuda_device_reserve_bytes(d1, &sizing);
         // The step's scratch: device 0's indexers score a bank of half the
         // positions, device 1's holds the head's and the drafter's rows.
-        assert_eq!((reserve0, reserve1), (10_383_024_128, 12_400_461_696));
+        assert_eq!((reserve0, reserve1), (10_383_024_128, 12_334_278_528));
         let room0 = SUPPORTED_GPU_MEMORY_BYTES - d0.weights_bytes.unwrap() - reserve0;
         let room1 = SUPPORTED_GPU_MEMORY_BYTES - d1.weights_bytes.unwrap() - reserve1;
         // About 26 GB of KV on device 0 and 15 GB on device 1.
@@ -3109,7 +3109,7 @@ mod tests {
         assert_eq!(reserve, 16_968_056_832);
         // A sampler row holds an f64 distribution over every id of the head.
         const { assert!(crate::architecture::MIMO_V26_FLASH.sampler_row_device_bytes >= 152_576 * 8) };
-        // Drafting three tokens: per seat 8 sampler rows, 39 rows of 16 KiB
+        // Drafting three tokens: per seat 7 sampler rows, 39 rows of 16 KiB
         // (12 of drafter state, 3 + 24 level rows), 32 KiB of step tables,
         // four global page lists of 8,192 entries and 48 bytes of work items
         // per chunk; a third group's block tables; and the partial rows of
@@ -3118,7 +3118,7 @@ mod tests {
             draft_tokens: 3,
             ..sizing
         };
-        assert_eq!(sampler_rows(3), 8);
+        assert_eq!(sampler_rows(3), 7);
         assert_eq!(drafter_seat_rows(3), 39);
         assert_eq!(split_partial_rows(&drafting), 256 * 128);
         assert_eq!(
@@ -3126,7 +3126,7 @@ mod tests {
             (4 << 30)
                 + 8192 * (5 << 18)
                 + 65_536 * (24 << 10)
-                + 64 * (8 * (5 << 18) + 39 * (16 << 10) + (32 << 10) + 8192 * 16 + 128 * 48)
+                + 64 * (7 * (5 << 18) + 39 * (16 << 10) + (32 << 10) + 8192 * 16 + 128 * 48)
                 + 64 * 8192 * 12
                 + 256 * 128 * 16_640
                 + 131_072 * 768
