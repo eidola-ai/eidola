@@ -86,12 +86,31 @@ jobs:
             artifact: mobile-bundle-release-b
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
+    env:
+      # The bundle's Containerfile ADD is fetched through the input mirror
+      # proxy (docs/build-input-mirror.md).
+      FETCH: http://127.0.0.1:5055/http/
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Build the input mirror proxy
+        # A tool, not an input of the bundle: its crates come from crates.io
+        # as Cargo.lock pins them.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Read-through: the mirror is a fallback here, never written (the
+        # artifact chain's main push fills it).
+        id: input_mirror
+        env:
+          INPUT_MIRROR_MODE: read-through
+        run: .github/scripts/input-mirror.sh start
 
       - name: Set up Docker Buildx
         # The pinned buildx and BuildKit the artifact chain builds with, for
@@ -106,6 +125,14 @@ jobs:
           cache-binary: false
           driver-opts: |
             image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first; the Docker
+          # engine's own builder fetches the ADD through it alone.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
 
       - name: Build the release bundle
         env:
@@ -127,6 +154,21 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ runner.temp }}/bundle
           if-no-files-found: error
+          overwrite: true
+
+      - name: Stop the input mirror proxy
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ matrix.artifact }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
           overwrite: true
 
   compare:

@@ -495,7 +495,12 @@ check_workflow() {
         PERMITTED_ENV[1] = "${{ (github.event_name == " SQ "push" SQ \
           " && github.ref == " SQ "refs/heads/main" SQ ") && " \
           SQ "cachix-write" SQ " || " SQ SQ " }}"
-        N_PERMITTED_ENV = 1
+        # Write credentials for the build-input mirror (an object store, not
+        # a signing key), for main pushes only.
+        PERMITTED_ENV[2] = "${{ (github.event_name == " SQ "push" SQ \
+          " && github.ref == " SQ "refs/heads/main" SQ ") && " \
+          SQ "mirror-write" SQ " || " SQ SQ " }}"
+        N_PERMITTED_ENV = 2
       }
 
       function normalize_ws(s) {

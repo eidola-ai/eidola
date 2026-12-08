@@ -22,6 +22,14 @@ variable "CACHE_REGISTRY" {
   default = ""
 }
 
+# The prefix of every Containerfile URL `ADD` (`${FETCH}https://…`). Empty
+# (the default) fetches each from its host; CI sets it to the build-input
+# mirror proxy's `http://127.0.0.1:<port>/http/` (docs/build-input-mirror.md).
+# The ADDs' checksums hold either way, and the images do not depend on it.
+variable "FETCH" {
+  default = ""
+}
+
 # Where the `mobile-bundle` target writes the bundle's files.
 variable "MOBILE_BUNDLE_OUT" {
   default = "mobile/build/bundle-release"
@@ -39,6 +47,7 @@ target "_common" {
   args = {
     SOURCE_DATE_EPOCH = "${SOURCE_DATE_EPOCH}"
     CARGO_PROFILE     = "${CARGO_PROFILE}"
+    FETCH             = "${FETCH}"
   }
   # Disable default inline provenance (contains non-deterministic metadata
   # like builder ID and timestamps that break cross-environment reproducibility).
