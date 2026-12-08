@@ -251,11 +251,18 @@ fn run_impl(dir: &KernelDir, iters: u32, diagnostic: bool, bf16_operands: bool) 
     let chunk = Prefill::load(&gpu, dir).unwrap_or_else(|e| fail(e));
     let serial = Qwen4DnRec::load(&gpu, dir).unwrap_or_else(|e| fail(e));
     let mem = GpuMemory::new(gpu, dir).unwrap_or_else(|e| fail(e));
-    let mut alone = std::collections::BTreeMap::new();
     let mut valid = true;
     let mut results = Vec::new();
     let mut eligible_variants = std::collections::BTreeMap::new();
-    for (sequences, tokens) in [(1, 512), (1, 2048), (8, 2048), (1, 16384)] {
+    for (sequences, tokens) in [
+        (1, 512),
+        (1, 2048),
+        (8, 2048),
+        (1, 16384),
+        (16, 512),
+        (32, 1024),
+        (64, 256),
+    ] {
         let repeats = if sequences * tokens >= 16384 { 2 } else { 8 };
         let input = Inputs::new(sequences, tokens);
         let count = sequences * tokens * 32 * DIM;
@@ -323,7 +330,7 @@ fn run_impl(dir: &KernelDir, iters: u32, diagnostic: bool, bf16_operands: bool) 
         let expected_out = download(&mem, serial_out, count);
         let expected_state = download(&mem, serial_state, state_count);
         // Compute the expensive CPU oracle once, then check every candidate.
-        let oracle = (!bf16_operands && tokens == 512).then(|| {
+        let oracle = (!bf16_operands && sequences == 1 && tokens == 512).then(|| {
             let HeadInputs { q, k, v, beta, g } = input.head(tokens, 3);
             gdn::reference(
                 &Input {
@@ -390,31 +397,28 @@ fn run_impl(dir: &KernelDir, iters: u32, diagnostic: bool, bf16_operands: bool) 
                 }
                 eligible &= pass;
                 println!(
-                    "{{\"bench\":\"gdn_chunk\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"scratch_bytes\":{scratch},\"device_median_us\":{},\"device_min_us\":{},\"serial_us\":{},\"speedup\":{},\"output_max_abs\":{out_max},\"output_relative_l2\":{out_rel},\"state_max_abs\":{state_max},\"state_relative_l2\":{state_rel},\"accuracy_pass\":{pass}}}",
+                    "{{\"bench\":\"gdn_chunk\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"scratch_bytes\":{scratch},\"scratch_bytes_per_token\":{},\"tokens_per_us\":{},\"device_median_us\":{},\"device_min_us\":{},\"serial_us\":{},\"speedup\":{},\"output_max_abs\":{out_max},\"output_relative_l2\":{out_rel},\"state_max_abs\":{state_max},\"state_relative_l2\":{state_rel},\"accuracy_pass\":{pass}}}",
+                    scratch as f64 / (sequences * tokens) as f64,
+                    (sequences * tokens) as f64 / total.0,
                     total.0,
                     total.1,
                     serial_time.0,
                     serial_time.0 / total.0
                 );
-                if tokens == 2048 {
-                    if sequences == 1 {
-                        alone.insert((products, variant), (raw.clone(), state.clone()));
-                    } else {
-                        let (o, s) = &alone[&(products, variant)];
-                        let same = raw[..o.len()]
-                            .iter()
-                            .zip(o)
-                            .all(|(a, b)| a.to_bits() == b.to_bits())
-                            && state[..s.len()]
-                                .iter()
-                                .zip(s)
-                                .all(|(a, b)| a.to_bits() == b.to_bits());
-                        valid &= same;
-                        eligible &= same;
-                        println!(
-                            "{{\"bench\":\"gdn_chunk_batch_equal\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"equal\":{same}}}"
-                        );
-                    }
+                if sequences > 1 {
+                    let single = Params { sequences: 1, ..p };
+                    // SAFETY: the first sequence uses aligned prefixes of the same allocations.
+                    unsafe { chunk.run(mem.gpu(), &single) }.unwrap_or_else(|e| fail(e));
+                    let o = download(&mem, p.raw_output, count / sequences);
+                    let s = download(&mem, p.final_state, state_count / sequences);
+                    let same = bits_equal(&raw[..o.len()], &o) && bits_equal(&state[..s.len()], &s);
+                    valid &= same;
+                    eligible &= same;
+                    println!(
+                        "{{\"bench\":\"gdn_chunk_batch_equal\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"equal\":{same}}}"
+                    );
+                    // SAFETY: restore the full scratch layout before measuring individual stages.
+                    unsafe { chunk.run(mem.gpu(), &p) }.unwrap_or_else(|e| fail(e));
                 }
                 if let Some((o, s)) = oracle.as_ref().filter(|_| products == 3) {
                     let actual: Vec<_> = (0..tokens)

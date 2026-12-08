@@ -234,6 +234,13 @@ fn exact_profiles_fuse_no_multiply_add() {
             }
             expected.push("eidola_qwen4_gdn_umma_cached_scan".to_owned());
             expected.push("eidola_qwen4_gdn_umma_cached_wu".to_owned());
+            for stage in ["factors", "wu", "scan", "output"] {
+                expected.push(format!("eidola_qwen4_gdn_umma_compact_{stage}"));
+            }
+            for stage in ["wu", "scan"] {
+                expected.push(format!("eidola_qwen4_gdn_umma_batch_{stage}"));
+            }
+
             for variant in ["umma", "umma_bf16"] {
                 for stage in ["factors", "wu", "scan", "output"] {
                     expected.push(format!("eidola_qwen4_gdn_{variant}_{stage}"));
