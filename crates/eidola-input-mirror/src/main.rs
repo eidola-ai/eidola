@@ -65,14 +65,17 @@ struct ServeArgs {
 
 /// The mirror's S3 write endpoint and credentials. Read-write mode needs all
 /// four of endpoint, bucket and key pair; without them it runs read-through.
+/// An empty value counts as absent: CI passes every one of them, empty where
+/// the job is not granted the mirror's write credentials.
 #[derive(Args)]
 struct S3Args {
     #[arg(long, env = "MIRROR_S3_ENDPOINT")]
-    s3_endpoint: Option<Url>,
+    s3_endpoint: Option<String>,
     #[arg(long, env = "MIRROR_S3_BUCKET")]
     s3_bucket: Option<String>,
-    #[arg(long, env = "MIRROR_S3_REGION", default_value = "auto")]
-    s3_region: String,
+    /// Default `auto` (R2's).
+    #[arg(long, env = "MIRROR_S3_REGION")]
+    s3_region: Option<String>,
     #[arg(long, env = "MIRROR_S3_ACCESS_KEY_ID", hide_env_values = true)]
     s3_access_key_id: Option<String>,
     #[arg(long, env = "MIRROR_S3_SECRET_ACCESS_KEY", hide_env_values = true)]
@@ -80,17 +83,25 @@ struct S3Args {
 }
 
 impl S3Args {
-    fn writer(self) -> Option<S3Writer> {
-        let nonempty = |v: Option<String>| v.filter(|v| !v.is_empty());
-        Some(S3Writer {
-            endpoint: self.s3_endpoint?,
-            bucket: nonempty(self.s3_bucket)?,
-            region: self.s3_region,
+    fn writer(self) -> anyhow::Result<Option<S3Writer>> {
+        let nonempty = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
+        let (Some(endpoint), Some(bucket), Some(access_key_id), Some(secret_access_key)) = (
+            nonempty(self.s3_endpoint),
+            nonempty(self.s3_bucket),
+            nonempty(self.s3_access_key_id),
+            nonempty(self.s3_secret_access_key),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(S3Writer {
+            endpoint: Url::parse(endpoint.trim()).context("MIRROR_S3_ENDPOINT is not a URL")?,
+            bucket,
+            region: nonempty(self.s3_region).unwrap_or_else(|| "auto".into()),
             credentials: Credentials {
-                access_key_id: nonempty(self.s3_access_key_id)?,
-                secret_access_key: nonempty(self.s3_secret_access_key)?,
+                access_key_id,
+                secret_access_key,
             },
-        })
+        }))
     }
 }
 
@@ -109,6 +120,9 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn serve(args: ServeArgs) -> anyhow::Result<()> {
+    // Before anything is recorded, so a SIGTERM never finds the default
+    // action (an exit without the record's clean-shutdown event).
+    let shutdown = shutdown_signal()?;
     let client = eidola_input_mirror::http_client()?;
     let work_dir = args.work_dir.unwrap_or_else(|| {
         std::env::temp_dir().join(format!("eidola-input-mirror-{}", std::process::id()))
@@ -133,11 +147,12 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
                 recorder,
                 listener,
                 addr,
+                shutdown,
             )
             .await
         }
         None => {
-            let writer = args.s3.writer();
+            let writer = args.s3.writer()?;
             let store = HttpStore::new(args.mirror_url, client.clone(), writer);
             run(
                 args.mode,
@@ -148,6 +163,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
                 recorder,
                 listener,
                 addr,
+                shutdown,
             )
             .await
         }
@@ -166,23 +182,30 @@ async fn run<S: Store>(
     recorder: Recorder,
     listener: tokio::net::TcpListener,
     addr: SocketAddr,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
     let proxy = Arc::new(Proxy::new(mode, store, spool, client, registry, recorder));
     tracing::info!(%addr, mode = %proxy.mode(), "listening");
     axum::serve(listener, proxy.clone().router())
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await?;
     tracing::info!("finishing uploads");
     proxy.drain().await;
+    proxy.stopped();
     tracing::info!("stopped");
     Ok(())
 }
 
-async fn shutdown_signal() {
-    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("installing the SIGTERM handler");
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        _ = term.recv() => {}
-    }
+/// Resolves on SIGINT or SIGTERM; the handlers are installed when this is
+/// called, not when the future is first polled.
+fn shutdown_signal() -> anyhow::Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {}
+            _ = terminate.recv() => {}
+        }
+    })
 }
