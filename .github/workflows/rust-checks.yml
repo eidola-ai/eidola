@@ -164,6 +164,15 @@ jobs:
           ./scripts/check-rust-toolchain.sh
           ./scripts/test-check-rust-toolchain.sh
 
+      - name: Check every Containerfile ADD can go through the input mirror
+        # A URL ADD without a checksum is unpinned, and one without the
+        # ${FETCH} prefix bypasses the mirror that release builds read from
+        # (docs/build-input-mirror.md). The self-test runs the check's own
+        # bad fixtures, so a check that stopped catching anything fails here.
+        run: |
+          python3 -I scripts/check-containerfile-fetch.py
+          python3 -I scripts/check-containerfile-fetch.py --self-test
+
       - name: Check no server image links the release version
         # A server crate inheriting the workspace version moves every
         # server pin on each client

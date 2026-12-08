@@ -349,6 +349,8 @@ check:
     ./scripts/check-server-crate-versions.py
     ./scripts/check-rust-toolchain.sh
     ./scripts/test-check-rust-toolchain.sh
+    python3 -I scripts/check-containerfile-fetch.py
+    python3 -I scripts/check-containerfile-fetch.py --self-test
     ./scripts/test-require-needs-success.sh
     ./scripts/artifact-manifest.sh check-complete
     ./scripts/test-release-assets.sh
