@@ -1,35 +1,20 @@
 //! Real-bytes fixture test for the human-attestation verifier.
 //!
 //! The fixture under `tests/fixtures/human_attestation/` was produced
-//! with a *throwaway* `cosign generate-key-pair` keypair (no
+//! with a *throwaway* ECDSA P-256 `cosign generate-key-pair` keypair (no
 //! passphrase, immediately discarded), then `cosign sign-blob
-//! --bundle …` against a synthetic `attestation.json`. The cosign-
-//! produced Sigstore Bundle v0.3 is what `release-tool attest`
-//! uploads to the GitHub release.
+//! --bundle …` against a synthetic `attestation.json`, and logged in the
+//! public Rekor.
 //!
-//! The throwaway key's fingerprint is intentionally *not* in
-//! `TRUSTED_ATTESTANT_FINGERPRINTS`, so the verifier rejects it at
-//! the identity-pinning step. That rejection is what this test
-//! asserts — it proves every step *before* the rejection succeeded
-//! (bundle parse, body parse, hash binding, sig binding, pubkey
-//! extraction, fingerprint computation), without requiring us to
-//! ship a real attestant key into the test trust root.
-//!
-//! When a real engineer-signed attestation lands on a tagged
-//! release, capture its files into `tests/fixtures/v0.0.X/` and add a
-//! parallel test that asserts full `Ok`, mirroring
-//! `ci_sigstore_fixture.rs`.
-
+//! The updater accepts only ECDSA P-384 attestant keys in a bundle, so it
+//! refuses this one by its algorithm. That rejection is what this test
+//! asserts: every step before it (bundle parse, body parse, public key
+//! extraction from cosign's real output) succeeded, and a P-256 signature,
+//! however well formed and logged, never counts.
 use eidola_app_core::updater::{self, ReleaseIndex, trust};
 
 const ATTESTATION: &[u8] = include_bytes!("fixtures/human_attestation/attestation.json");
 const BUNDLE: &[u8] = include_bytes!("fixtures/human_attestation/bundle.json");
-
-/// Fingerprint (sha256 of PKIX SubjectPublicKeyInfo DER) of the
-/// throwaway key the fixture was signed with. Regenerate this
-/// constant when refreshing the fixture.
-const EXPECTED_FINGERPRINT_HEX: &str =
-    "579b5ebe6cab42779fa288c2a1dd8afdd7a0082c28ba45b91aaea5be7a075183";
 
 fn synthetic_release() -> ReleaseIndex {
     // Mirrors the synthetic attestation prose under
@@ -61,29 +46,26 @@ fn synthetic_release() -> ReleaseIndex {
 }
 
 #[test]
-fn cosign_bundle_parses_and_pubkey_derived_but_fingerprint_rejected() {
+fn a_logged_p256_attestation_is_refused_by_its_algorithm() {
     let release = synthetic_release();
     let trust = trust::load().expect("loading embedded sigstore trust root");
 
-    let err =
-        updater::human_attestation::verify_human_attestation(ATTESTATION, BUNDLE, &release, &trust)
-            .expect_err(
-                "throwaway key is not in TRUSTED_ATTESTANT_FINGERPRINTS — verify must reject",
-            );
+    let err = updater::human_attestation::verify_human_attestation(
+        ATTESTATION,
+        BUNDLE,
+        &[],
+        &release,
+        &trust,
+    )
+    .expect_err("a P-256 attestant key must be refused");
 
     let msg = format!("{err}");
-    // Identity rejection is the expected failure mode. If we see any
-    // earlier-stage error (bundle parse, body parse, hash binding, sig
-    // binding, pubkey extraction), the verifier broke for cosign output.
+    // The algorithm refusal is the expected failure mode. Any earlier-stage
+    // error (bundle parse, body parse, public key extraction) means the
+    // verifier broke for cosign output.
     assert!(
-        msg.contains("TRUSTED_ATTESTANT_FINGERPRINTS"),
-        "expected fingerprint-rejection error, got: {msg}"
-    );
-    // And it must surface *the right fingerprint* — proving the SPKI
-    // extraction + sha256 fingerprint computation walked all the way
-    // to the correct key.
-    assert!(
-        msg.contains(EXPECTED_FINGERPRINT_HEX),
-        "expected error to surface fingerprint {EXPECTED_FINGERPRINT_HEX}, got: {msg}"
+        msg.contains("attestant key is ECDSA-P256")
+            && msg.contains("accepts only ECDSA-P384 (SHA-384) and ML-DSA-87"),
+        "expected the P-256 key to be refused by its algorithm, got: {msg}"
     );
 }

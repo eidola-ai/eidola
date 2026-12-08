@@ -31,6 +31,23 @@ pub fn server_pin() -> AllowedMeasurement {
     }
 }
 
+/// The attestants this build pins: each an ECDSA P-384 and an ML-DSA-87
+/// key, both of which must sign anything an attestant signs.
+pub fn trusted_attestants() -> Vec<eidola_attestation::attestant_keys::AttestantKeys> {
+    TRUSTED_ATTESTANTS
+        .iter()
+        .map(|(ecdsa_p384_spki, ml_dsa_87_spki)| {
+            eidola_attestation::attestant_keys::AttestantKeys::from_entry(
+                &eidola_attestation::TrustedAttestant {
+                    ecdsa_p384_spki: (*ecdsa_p384_spki).to_string(),
+                    ml_dsa_87_spki: (*ml_dsa_87_spki).to_string(),
+                },
+            )
+            .expect("build.rs checked every pinned attestant key")
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

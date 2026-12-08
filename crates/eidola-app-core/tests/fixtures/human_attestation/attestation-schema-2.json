@@ -65,7 +65,7 @@
       }
     },
     "signing_freely": {
-      "statement": "I am signing this attestation of my own volition, using a signing key whose private component exists only on hardware under my exclusive physical control."
+      "statement": "I am signing this attestation of my own volition, using signing keys whose private components exist only on devices under my exclusive physical control."
     }
   }
 }

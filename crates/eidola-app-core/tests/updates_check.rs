@@ -16,21 +16,21 @@
 //!
 //! The cryptographic stages run **for real** in every test. The release is
 //! the captured `v0.0.8`: its manifest, and a human attestation over that
-//! same manifest signed by a throwaway key and logged in the public Rekor
-//! (`tests/fixtures/v0.0.8/`), verified against the *embedded* Sigstore
-//! trust root. v0.0.8's own CI signature is a P-256 leaf, which this build
-//! refuses (`ci_sigstore_fixture.rs`), so the manifest's CI signature is
-//! made locally the way the signing workflow now makes it: an ECDSA P-384
-//! Fulcio leaf from a local CA, signing SHA-384, logged in a local log.
-//! Release transitions use deterministic local signing and log keys too
-//! (`support/release_chain.rs`). The real chain, signature, digest, SET,
-//! and inclusion checks run over all of it; what only a release run proves
-//! is that Fulcio and Rekor issue and log such a signature. A test context
-//! moves two pins by default: the trusted attestant keys, to the throwaway
-//! key's fingerprint, and the CI identity, to the workflow that signed
-//! v0.0.8 (the embedded pin names the workflow that signs releases since).
-//! Rows that need a different pin (wrong identity, changed expected
-//! claims, a higher threshold) move that pin in
+//! same manifest (`tests/fixtures/v0.0.8/`), verified against the
+//! *embedded* Sigstore trust root. v0.0.8's own CI signature is a P-256
+//! leaf, which this build refuses (`ci_sigstore_fixture.rs`), so the
+//! manifest's CI signature is made locally the way the signing workflow now
+//! makes it: an ECDSA P-384 Fulcio leaf from a local CA, signing SHA-384.
+//! The attestation and the release transition are signed by a
+//! deterministic local attestant (P-384 and ML-DSA-87). All of them are
+//! logged in a local log (`support/release_chain.rs`), and the real chain,
+//! signature, digest, SET, and inclusion checks run over them; what only a
+//! release run proves is that Fulcio and Rekor issue and log such
+//! signatures. A test context moves two pins by default: the trusted
+//! attestants, to the local attestant, and the CI identity, to the workflow
+//! that signed v0.0.8 (the embedded pin names the workflow that signs
+//! releases since). Rows that need a different pin (wrong identity, changed
+//! expected claims, a higher threshold) move that pin in
 //! `CheckContext`, never the crypto.
 
 #[path = "support/release_chain.rs"]
@@ -46,14 +46,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const FIXTURE_MANIFEST: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json");
 /// A schema-2 attestation of the v0.0.8 release, naming the sha256 of
-/// `FIXTURE_MANIFEST`, signed by a throwaway key (`attestation-throwaway.pub`)
-/// and logged in the public Rekor.
+/// `FIXTURE_MANIFEST` and the local attestant's P-384 key.
 const FIXTURE_ATTESTATION: &[u8] = include_bytes!("fixtures/v0.0.8/attestation-throwaway.json");
-const FIXTURE_ATTESTATION_BUNDLE: &[u8] =
-    include_bytes!("fixtures/v0.0.8/attestation-throwaway.bundle.json");
-/// `sha256(SPKI DER)` of the throwaway key.
-const THROWAWAY_FINGERPRINT: &str =
-    "9f2103792a8007816eb963d1b284d139ac3cf69f3d6ab7cb93878bb654d70915";
 
 /// The CI signature over `FIXTURE_MANIFEST`: a P-384 leaf from the local
 /// Fulcio CA for the workflow identity below, signing SHA-384, logged in
@@ -100,15 +94,18 @@ struct Files {
     bundle: Option<Vec<u8>>,
     attestation: Option<Vec<u8>>,
     attestation_bundle: Option<Vec<u8>>,
+    attestation_ml_dsa: Option<Vec<u8>>,
 }
 
 impl Files {
     fn genuine() -> Self {
+        let signed = release_chain::attest(FIXTURE_ATTESTATION);
         Self {
             manifest: Some(FIXTURE_MANIFEST.to_vec()),
             bundle: Some(fixture_bundle()),
             attestation: Some(FIXTURE_ATTESTATION.to_vec()),
-            attestation_bundle: Some(FIXTURE_ATTESTATION_BUNDLE.to_vec()),
+            attestation_bundle: Some(signed.bundle),
+            attestation_ml_dsa: Some(signed.ml_dsa),
         }
     }
 }
@@ -139,6 +136,7 @@ fn release_json(server_uri: &str, tag: &str) -> serde_json::Value {
         &mut index,
         FIXTURE_MANIFEST,
         format!("{base}/release.bundle.json"),
+        format!("{base}/release.ml-dsa-87.sig"),
     );
     index
 }
@@ -154,11 +152,16 @@ async fn mount_release_with(
 ) {
     // Always sign the genuine index, before the caller's tampering.
     let signature = release_chain::sign(&release_json(&server.uri(), tag));
-    Mock::given(method("GET"))
-        .and(path(format!("/download/{tag}/release.bundle.json")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(signature))
-        .mount(server)
-        .await;
+    for (name, bytes) in [
+        ("release.bundle.json", signature.bundle),
+        ("release.ml-dsa-87.sig", signature.ml_dsa),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/download/{tag}/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .mount(server)
+            .await;
+    }
     let mut response = ResponseTemplate::new(200).set_body_json(index);
     if let Some(delay) = delay {
         response = response.set_delay(delay);
@@ -175,6 +178,10 @@ async fn mount_release_with(
         (
             "attestation-throwaway.bundle.json",
             files.attestation_bundle,
+        ),
+        (
+            "attestation-throwaway.ml-dsa-87.sig",
+            files.attestation_ml_dsa,
         ),
     ] {
         if let Some(bytes) = bytes {
@@ -252,7 +259,7 @@ fn fixture_expected_claims() -> Vec<Claim> {
 fn ctx(server: &MockServer, installed: &str) -> CheckContext {
     let mut ctx = CheckContext::new(server.uri(), installed);
     ctx.expected_claims = fixture_expected_claims();
-    ctx.pins.trusted_attestant_fingerprints = vec![THROWAWAY_FINGERPRINT.to_string()];
+    ctx.pins.trusted_attestants = vec![];
     ctx.pins.ci_identity_pattern = FIXTURE_CI_IDENTITY_PATTERN.into();
     release_chain::pin(&mut ctx.pins);
     ctx
@@ -301,10 +308,10 @@ async fn verified_update_available() {
         &ReleaseAttestant {
             name: "Throwaway Test Key".into(),
             jurisdiction: "the Test Jurisdiction".into(),
-            rekor_log_index: attestant.rekor_log_index,
+            // The local log's one entry.
+            rekor_log_index: 0,
         }
     );
-    assert!(attestant.rekor_log_index > 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +345,7 @@ async fn a_release_that_is_not_newer_is_not_judged() {
         bundle: None,
         attestation: None,
         attestation_bundle: None,
+        attestation_ml_dsa: None,
     };
     mount_release_with(&server, FIXTURE_TAG, index, nothing, None).await;
 
@@ -440,6 +448,7 @@ async fn a_server_error_on_any_file_is_check_failed() {
         "artifact-manifest.json.sigstore",
         "attestation-throwaway.json",
         "attestation-throwaway.bundle.json",
+        "attestation-throwaway.ml-dsa-87.sig",
     ] {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
@@ -514,6 +523,13 @@ async fn a_missing_file_is_unverifiable() {
             "attestation-throwaway.bundle.json",
             Files {
                 attestation_bundle: None,
+                ..Files::genuine()
+            },
+        ),
+        (
+            "attestation-throwaway.ml-dsa-87.sig",
+            Files {
+                attestation_ml_dsa: None,
                 ..Files::genuine()
             },
         ),
@@ -698,13 +714,13 @@ async fn an_attestation_by_a_key_this_build_does_not_trust_is_unverifiable() {
     let server = MockServer::start().await;
     mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
 
-    // The embedded set, which does not hold the throwaway key.
+    // The embedded set, which does not hold the local attestant.
     let mut ctx = ctx(&server, OLD_INSTALLED);
-    ctx.pins.trusted_attestant_fingerprints =
-        eidola_app_core::updater::ReleasePins::embedded().trusted_attestant_fingerprints;
+    ctx.pins.trusted_attestants =
+        eidola_app_core::updater::ReleasePins::embedded().trusted_attestants;
 
     let result = check_for_update(&http_client(), &ctx, None).await;
-    assert_unverifiable(&result, THROWAWAY_FINGERPRINT);
+    assert_unverifiable(&result, &release_chain::fingerprint());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -760,6 +776,151 @@ async fn fewer_attestations_than_the_threshold_is_unverifiable() {
     ctx.pins.min_human_attestations = 2;
     let result = check_for_update(&http_client(), &ctx, None).await;
     assert_unverifiable(&result, "requires ≥2");
+}
+
+// ---------------------------------------------------------------------------
+// Rows: an attestant signs with both keys, P-384 over SHA-384
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signature_without_its_ml_dsa_87_half_is_unverifiable() {
+    // The index names no ML-DSA-87 signature, for an attestation or for the
+    // release statement.
+    for list in ["human_attestations", "release_signatures"] {
+        let server = MockServer::start().await;
+        let mut index = release_json(&server.uri(), FIXTURE_TAG);
+        index[list][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("ml_dsa_87_signature_url");
+        mount_release_with(&server, FIXTURE_TAG, index, Files::genuine(), None).await;
+        assert_unverifiable(
+            &check(&server).await,
+            "carries an ML-DSA-87 signature exactly from schema",
+        );
+    }
+    // The index names one, and it is empty.
+    let result = check_files(Files {
+        attestation_ml_dsa: Some(vec![]),
+        ..Files::genuine()
+    })
+    .await;
+    assert_unverifiable(&result, "ML-DSA-87 signature is 0 bytes");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ml_dsa_87_signature_must_be_the_pinned_keys_over_this_document() {
+    use eidola_attestation::attestant_keys::{ATTESTATION_CONTEXT, RELEASE_STATEMENT_CONTEXT};
+    for (what, signature) in [
+        (
+            "under the release statement's context",
+            release_chain::signed_blob(
+                release_chain::ATTESTANT,
+                FIXTURE_ATTESTATION,
+                RELEASE_STATEMENT_CONTEXT,
+            )
+            .ml_dsa,
+        ),
+        (
+            "by another attestant's ML-DSA-87 key",
+            release_chain::signed_blob(
+                release_chain::OTHER,
+                FIXTURE_ATTESTATION,
+                ATTESTATION_CONTEXT,
+            )
+            .ml_dsa,
+        ),
+        (
+            "over other bytes",
+            release_chain::signed_blob(
+                release_chain::ATTESTANT,
+                b"another document",
+                ATTESTATION_CONTEXT,
+            )
+            .ml_dsa,
+        ),
+    ] {
+        let result = check_files(Files {
+            attestation_ml_dsa: Some(signature),
+            ..Files::genuine()
+        })
+        .await;
+        let UpdateCheckResult::Unverifiable { reason, .. } = &result else {
+            panic!("{what}: expected Unverifiable, got: {result:#?}");
+        };
+        assert!(
+            reason.contains("ML-DSA-87 signature does not verify"),
+            "{what}: {reason}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_p384_signature_over_sha256_is_unverifiable() {
+    use sha2::{Digest, Sha256, Sha384};
+    let spki = release_chain::ecdsa_p384_spki(release_chain::ATTESTANT);
+    let sha256 = Sha256::digest(FIXTURE_ATTESTATION);
+    let over_sha256 = release_chain::ecdsa_p384_sign_prehash(release_chain::ATTESTANT, &sha256);
+    // Declared as what it is, in a log this client trusts.
+    let declared = release_chain::logged_bundle("sha256", "SHA2_256", &sha256, &over_sha256, &spki);
+    // Declared as SHA-384, with the right SHA-384 digest, but the signature
+    // is over the SHA-256 prehash.
+    let disguised = release_chain::logged_bundle(
+        "sha384",
+        "SHA2_384",
+        &Sha384::digest(FIXTURE_ATTESTATION),
+        &over_sha256,
+        &spki,
+    );
+    for (bundle, expected) in [
+        (declared, "messageDigest.algorithm is `SHA2_256`"),
+        (disguised, "ECDSA P-384 (SHA-384) signature does not verify"),
+    ] {
+        let result = check_files(Files {
+            attestation_bundle: Some(bundle),
+            ..Files::genuine()
+        })
+        .await;
+        assert_unverifiable(&result, expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_logged_p256_or_ed25519_signature_is_unverifiable() {
+    use p256::ecdsa::signature::hazmat::PrehashSigner as _;
+    use p256::pkcs8::EncodePublicKey as _;
+    use sha2::{Digest, Sha256};
+    let sha256 = Sha256::digest(FIXTURE_ATTESTATION);
+    let p256_key = p256::ecdsa::SigningKey::from_slice(&[17; 32]).unwrap();
+    let p256_sig: p256::ecdsa::Signature = p256_key.sign_prehash(&sha256).unwrap();
+    let p256_spki = p256_key.verifying_key().to_public_key_der().unwrap();
+    let p256_bundle = release_chain::logged_bundle(
+        "sha256",
+        "SHA2_256",
+        &sha256,
+        p256_sig.to_der().as_bytes(),
+        p256_spki.as_bytes(),
+    );
+    let ed25519_key = ed25519_dalek::SigningKey::from_bytes(&[17; 32]);
+    let ed25519_spki = {
+        use ed25519_dalek::pkcs8::EncodePublicKey as _;
+        ed25519_key.verifying_key().to_public_key_der().unwrap()
+    };
+    let ed25519_bundle = release_chain::logged_bundle(
+        "sha256",
+        "SHA2_256",
+        &sha256,
+        &ed25519_dalek::Signer::sign(&ed25519_key, FIXTURE_ATTESTATION).to_bytes(),
+        ed25519_spki.as_bytes(),
+    );
+    for (bundle, algorithm) in [(p256_bundle, "ECDSA-P256"), (ed25519_bundle, "Ed25519")] {
+        let result = check_files(Files {
+            attestation_bundle: Some(bundle),
+            ..Files::genuine()
+        })
+        .await;
+        assert_unverifiable(&result, &format!("attestant key is {algorithm}"));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1477,11 +1638,16 @@ async fn mount_fixture_release_under_its_tag(server: &MockServer, files: Files) 
     let mut index = release_json(&server.uri(), FIXTURE_TAG);
     index["transition"]["installed_policy_sha256"] = "a".repeat(64).into();
     let signature = release_chain::sign(&index);
-    Mock::given(method("GET"))
-        .and(path(format!("/download/{FIXTURE_TAG}/release.bundle.json")))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(signature))
-        .mount(server)
-        .await;
+    for (name, bytes) in [
+        ("release.bundle.json", signature.bundle),
+        ("release.ml-dsa-87.sig", signature.ml_dsa),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/download/{FIXTURE_TAG}/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .mount(server)
+            .await;
+    }
     Mock::given(method("GET"))
         .and(path(format!("/download/{FIXTURE_TAG}/release.json")))
         .respond_with(ResponseTemplate::new(200).set_body_json(index))
@@ -1494,6 +1660,10 @@ async fn mount_fixture_release_under_its_tag(server: &MockServer, files: Files) 
         (
             "attestation-throwaway.bundle.json",
             files.attestation_bundle,
+        ),
+        (
+            "attestation-throwaway.ml-dsa-87.sig",
+            files.attestation_ml_dsa,
         ),
     ] {
         if let Some(bytes) = bytes {
@@ -1705,10 +1875,25 @@ async fn release_signatures_are_mandatory_independent_and_pinned() {
         mount_release_with(&server, FIXTURE_TAG, index, Files::genuine(), None).await;
         assert_unverifiable(&check(&server).await, expected);
     }
+    // The attestation is by the pinned attestant; the release statement is
+    // signed by an attestant this client does not pin.
     let server = MockServer::start().await;
+    let other = release_chain::sign_as(
+        release_chain::OTHER,
+        &release_json(&server.uri(), FIXTURE_TAG),
+    );
+    for (name, bytes) in [
+        ("release.bundle.json", other.bundle),
+        ("release.ml-dsa-87.sig", other.ml_dsa),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/download/{FIXTURE_TAG}/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
     mount_release(&server, FIXTURE_TAG, FIXTURE_MANIFEST, &fixture_bundle()).await;
-    let mut context = ctx(&server, OLD_INSTALLED);
-    context.pins.trusted_attestant_fingerprints = vec![THROWAWAY_FINGERPRINT.into()];
-    let result = check_for_update(&http_client(), &context, None).await;
+    let result = check(&server).await;
     assert_unverifiable(&result, "signer is not authorized");
 }

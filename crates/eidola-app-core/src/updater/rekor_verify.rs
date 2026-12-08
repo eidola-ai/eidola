@@ -141,62 +141,56 @@ fn verify_rekor_set_signature(
 }
 
 // ---------------------------------------------------------------------------
-// Blob-signature verification — used by the human-attestation path to
-// verify the messageSignature against the extracted pubkey. The key type
-// is detected from the SPKI's AlgorithmIdentifier OID.
-//
-// ECDSA paths verify against the prehashed sha256 (cosign sign-blob
-// signs sha256(blob)); Ed25519 verifies against the raw message bytes
-// (pure Ed25519, not Ed25519ph).
+// Attestant key classification. The verifier checks signatures against the
+// pinned keys themselves (`eidola_attestation::attestant_keys`); this names a
+// candidate key's algorithm so a refusal says what the key is.
 // ---------------------------------------------------------------------------
 
-/// The set of attestant-key algorithms the updater knows how to verify.
-/// Anything else (RSA, ECDSA-P521, …) is rejected by
-/// [`classify_attestant_spki_algorithm`]; the release-tool calls that
-/// classifier at sign time so a release cannot be published in a shape
-/// the updater would later refuse.
+/// The attestant-key algorithms the updater verifies. Every attestant holds
+/// one of each: the ECDSA P-384 key signs through cosign (SHA-384, logged in
+/// Rekor) and the ML-DSA-87 key signs detached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttestantKeyAlgorithm {
-    EcdsaP256,
     EcdsaP384,
-    Ed25519,
+    MlDsa87,
 }
 
 impl AttestantKeyAlgorithm {
     /// Short canonical name suitable for log lines and error messages.
     pub fn name(self) -> &'static str {
         match self {
-            AttestantKeyAlgorithm::EcdsaP256 => "ECDSA-P256",
             AttestantKeyAlgorithm::EcdsaP384 => "ECDSA-P384",
-            AttestantKeyAlgorithm::Ed25519 => "Ed25519",
+            AttestantKeyAlgorithm::MlDsa87 => "ML-DSA-87",
         }
     }
 }
 
+const ACCEPTED: &str = "the updater accepts only ECDSA-P384 (SHA-384) and ML-DSA-87 attestant keys";
+
 /// Inspect a PKIX SubjectPublicKeyInfo DER blob and classify it into one
-/// of the [`AttestantKeyAlgorithm`] variants the updater can verify.
-/// Dispatches on the SPKI's AlgorithmIdentifier OID:
+/// of the [`AttestantKeyAlgorithm`] variants. Dispatches on the SPKI's
+/// AlgorithmIdentifier OID:
 ///
-/// - `1.2.840.10045.2.1` (id-ecPublicKey) with P-256 curve params →
-///   [`AttestantKeyAlgorithm::EcdsaP256`].
-/// - `1.2.840.10045.2.1` with P-384 curve params →
+/// - `1.2.840.10045.2.1` (id-ecPublicKey) with P-384 curve params →
 ///   [`AttestantKeyAlgorithm::EcdsaP384`].
-/// - `1.3.101.112` (id-Ed25519) → [`AttestantKeyAlgorithm::Ed25519`].
-/// - Anything else → `Err` — the updater would refuse the resulting
-///   attestation at verify time, so a caller that signs with such a key
-///   would publish a broken release.
+/// - `2.16.840.1.101.3.4.3.19` (id-ml-dsa-87) →
+///   [`AttestantKeyAlgorithm::MlDsa87`].
+/// - Anything else (ECDSA P-256 or P-521, Ed25519, RSA, …) → `Err` naming
+///   the algorithm where it is a common one.
 pub fn classify_attestant_spki_algorithm(
     spki_der: &[u8],
 ) -> Result<AttestantKeyAlgorithm, AppError> {
     use der::Decode;
+    let refuse = |what: &str| AppError::Update {
+        message: format!("attestant key is {what}; {ACCEPTED}"),
+    };
     let spki = spki::SubjectPublicKeyInfo::<spki::der::Any, spki::der::asn1::BitString>::from_der(
         spki_der,
     )
     .map_err(|e| AppError::Update {
         message: format!("parsing SPKI DER for attestant key classification: {e}"),
     })?;
-    let alg_oid = spki.algorithm.oid;
-    match alg_oid.as_bytes() {
+    match spki.algorithm.oid.as_bytes() {
         // id-ecPublicKey  (1.2.840.10045.2.1)
         [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01] => {
             let curve_oid_any = spki.algorithm.parameters.ok_or_else(|| AppError::Update {
@@ -208,120 +202,26 @@ pub fn classify_attestant_spki_algorithm(
                     message: format!("parsing ec curve OID: {e}"),
                 })?;
             match curve_oid.as_bytes() {
-                // prime256v1 (P-256) — 1.2.840.10045.3.1.7
-                [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07] => {
-                    Ok(AttestantKeyAlgorithm::EcdsaP256)
-                }
                 // secp384r1 (P-384) — 1.3.132.0.34
                 [0x2b, 0x81, 0x04, 0x00, 0x22] => Ok(AttestantKeyAlgorithm::EcdsaP384),
-                other => Err(AppError::Update {
-                    message: format!(
-                        "unsupported ECDSA curve OID bytes {other:?}; \
-                         updater only accepts ECDSA-P256 or ECDSA-P384"
-                    ),
-                }),
+                // prime256v1 (P-256) — 1.2.840.10045.3.1.7
+                [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07] => Err(refuse("ECDSA-P256")),
+                // secp521r1 (P-521) — 1.3.132.0.35
+                [0x2b, 0x81, 0x04, 0x00, 0x23] => Err(refuse("ECDSA-P521")),
+                other => Err(refuse(&format!("ECDSA on curve OID bytes {other:?}"))),
             }
         }
-        // id-Ed25519 (1.3.101.112)
-        [0x2b, 0x65, 0x70] => Ok(AttestantKeyAlgorithm::Ed25519),
-        // id-rsaEncryption (1.2.840.113549.1.1.1) — common cosign /
-        // PIV failure mode; called out explicitly so the error tells
-        // the operator the actual algorithm, not just "unsupported".
-        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01] => Err(AppError::Update {
-            message: "attestant key is RSA, but the updater only accepts ECDSA-P256, \
-                      ECDSA-P384, or Ed25519. Re-issue the cosign / KMS / PKCS#11 key as \
-                      ECDSA-P256, ECDSA-P384, or Ed25519 before signing the release."
-                .into(),
-        }),
-        other => Err(AppError::Update {
-            message: format!(
-                "unsupported attestant key algorithm OID bytes {other:?}; \
-                 updater only accepts ECDSA-P256, ECDSA-P384, or Ed25519"
-            ),
-        }),
-    }
-}
-
-/// Verify a blob signature against the message using the public key
-/// encoded as PKIX SubjectPublicKeyInfo DER. Dispatches on
-/// [`classify_attestant_spki_algorithm`]; ECDSA paths verify against the
-/// prehashed sha256 (cosign sign-blob signs sha256(blob)); Ed25519
-/// verifies against the raw message bytes (pure Ed25519, not Ed25519ph).
-pub(super) fn verify_blob_signature_with_spki(
-    spki_der: &[u8],
-    message: &[u8],
-    signature: &[u8],
-) -> Result<(), AppError> {
-    match classify_attestant_spki_algorithm(spki_der)? {
-        AttestantKeyAlgorithm::EcdsaP256 => verify_ecdsa_p256_blob(spki_der, message, signature),
-        AttestantKeyAlgorithm::EcdsaP384 => verify_ecdsa_p384_blob(spki_der, message, signature),
-        AttestantKeyAlgorithm::Ed25519 => verify_ed25519_blob(spki_der, message, signature),
-    }
-}
-
-fn verify_ecdsa_p256_blob(
-    spki_der: &[u8],
-    message: &[u8],
-    signature_der: &[u8],
-) -> Result<(), AppError> {
-    use spki::DecodePublicKey;
-    let key =
-        p256::ecdsa::VerifyingKey::from_public_key_der(spki_der).map_err(|e| AppError::Update {
-            message: format!("parsing attestant P-256 pubkey: {e}"),
-        })?;
-    let sig = p256::ecdsa::Signature::from_der(signature_der).map_err(|e| AppError::Update {
-        message: format!("parsing attestant blob signature DER (P-256): {e}"),
-    })?;
-    let prehash = Sha256::digest(message);
-    key.verify_prehash(&prehash, &sig)
-        .map_err(|e| AppError::Update {
-            message: format!("attestant ECDSA P-256 signature verification failed: {e}"),
-        })
-}
-
-fn verify_ecdsa_p384_blob(
-    spki_der: &[u8],
-    message: &[u8],
-    signature_der: &[u8],
-) -> Result<(), AppError> {
-    use spki::DecodePublicKey;
-    let key =
-        p384::ecdsa::VerifyingKey::from_public_key_der(spki_der).map_err(|e| AppError::Update {
-            message: format!("parsing attestant P-384 pubkey: {e}"),
-        })?;
-    let sig = p384::ecdsa::Signature::from_der(signature_der).map_err(|e| AppError::Update {
-        message: format!("parsing attestant blob signature DER (P-384): {e}"),
-    })?;
-    // cosign's P-384 sign-blob still hashes with sha256, matching the CI side.
-    let prehash = Sha256::digest(message);
-    key.verify_prehash(&prehash, &sig)
-        .map_err(|e| AppError::Update {
-            message: format!("attestant ECDSA P-384 signature verification failed: {e}"),
-        })
-}
-
-fn verify_ed25519_blob(spki_der: &[u8], message: &[u8], signature: &[u8]) -> Result<(), AppError> {
-    use ed25519_dalek::pkcs8::DecodePublicKey;
-    let key = ed25519_dalek::VerifyingKey::from_public_key_der(spki_der).map_err(|e| {
-        AppError::Update {
-            message: format!("parsing attestant Ed25519 pubkey: {e}"),
+        // id-ml-dsa-87 (2.16.840.1.101.3.4.3.19)
+        [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13] => {
+            Ok(AttestantKeyAlgorithm::MlDsa87)
         }
-    })?;
-    if signature.len() != 64 {
-        return Err(AppError::Update {
-            message: format!(
-                "Ed25519 blob signature must be 64 bytes, got {}",
-                signature.len()
-            ),
-        });
+        // id-Ed25519 (1.3.101.112)
+        [0x2b, 0x65, 0x70] => Err(refuse("Ed25519")),
+        // id-rsaEncryption (1.2.840.113549.1.1.1) — common cosign / PIV
+        // failure mode, named so the operator learns the actual algorithm.
+        [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01] => Err(refuse("RSA")),
+        other => Err(refuse(&format!("of algorithm OID bytes {other:?}"))),
     }
-    let mut sig_bytes = [0u8; 64];
-    sig_bytes.copy_from_slice(signature);
-    let sig = ed25519_dalek::Signature::from_bytes(&sig_bytes);
-    key.verify_strict(message, &sig)
-        .map_err(|e| AppError::Update {
-            message: format!("attestant Ed25519 signature verification failed: {e}"),
-        })
 }
 
 // ---------------------------------------------------------------------------
@@ -365,16 +265,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_accepts_p256() {
-        // id-ecPublicKey + prime256v1
-        let der = synthetic_spki("1.2.840.10045.2.1", Some("1.2.840.10045.3.1.7"));
-        assert_eq!(
-            classify_attestant_spki_algorithm(&der).unwrap(),
-            AttestantKeyAlgorithm::EcdsaP256
-        );
-    }
-
-    #[test]
     fn classify_accepts_p384() {
         // id-ecPublicKey + secp384r1
         let der = synthetic_spki("1.2.840.10045.2.1", Some("1.3.132.0.34"));
@@ -385,37 +275,36 @@ mod tests {
     }
 
     #[test]
-    fn classify_accepts_ed25519() {
-        // id-Ed25519 — no curve params
-        let der = synthetic_spki("1.3.101.112", None);
+    fn classify_accepts_ml_dsa_87() {
+        let der = synthetic_spki("2.16.840.1.101.3.4.3.19", None);
         assert_eq!(
             classify_attestant_spki_algorithm(&der).unwrap(),
-            AttestantKeyAlgorithm::Ed25519
+            AttestantKeyAlgorithm::MlDsa87
         );
+        // ML-DSA-65 is not an attestant key.
+        let der = synthetic_spki("2.16.840.1.101.3.4.3.18", None);
+        assert!(classify_attestant_spki_algorithm(&der).is_err());
     }
 
     #[test]
-    fn classify_rejects_rsa_with_explicit_diagnostic() {
-        // id-rsaEncryption — common cosign / PIV failure mode the
-        // updater would reject at verify time; rejected here at sign
-        // time with a message that names RSA explicitly.
-        let der = synthetic_spki("1.2.840.113549.1.1.1", None);
-        let err = classify_attestant_spki_algorithm(&der).unwrap_err();
-        let msg = format!("{err}");
-        assert!(msg.contains("RSA"), "expected RSA in error, got: {msg}");
-    }
-
-    #[test]
-    fn classify_rejects_p521() {
-        // id-ecPublicKey + secp521r1 (1.3.132.0.35) — cosign supports
-        // it, the updater does not.
-        let der = synthetic_spki("1.2.840.10045.2.1", Some("1.3.132.0.35"));
-        let err = classify_attestant_spki_algorithm(&der).unwrap_err();
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("ECDSA-P256") && msg.contains("ECDSA-P384"),
-            "expected allowlist in error, got: {msg}"
-        );
+    fn classify_names_the_refused_algorithm() {
+        for (alg, curve, name) in [
+            (
+                "1.2.840.10045.2.1",
+                Some("1.2.840.10045.3.1.7"),
+                "ECDSA-P256",
+            ),
+            ("1.2.840.10045.2.1", Some("1.3.132.0.35"), "ECDSA-P521"),
+            ("1.3.101.112", None, "Ed25519"),
+            ("1.2.840.113549.1.1.1", None, "RSA"),
+        ] {
+            let err = classify_attestant_spki_algorithm(&synthetic_spki(alg, curve)).unwrap_err();
+            let msg = format!("{err}");
+            assert!(
+                msg.contains(name) && msg.contains("ECDSA-P384") && msg.contains("ML-DSA-87"),
+                "{name}: {msg}"
+            );
+        }
     }
 
     #[test]

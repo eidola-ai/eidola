@@ -164,6 +164,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-uti
 wiremock = "0.6"
 anonymous-credits = { path = "../anonymous-credits" }
 hex = "0.4"
+# The release tests' local attestant (`tests/support/release_chain.rs`).
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
 eidola-tls = { path = "../eidola-tls" }
 

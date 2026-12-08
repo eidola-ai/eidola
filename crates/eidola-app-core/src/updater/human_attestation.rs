@@ -1,67 +1,62 @@
 //! Verify a human-signed release attestation.
 //!
-//! Engineers sign the attestation JSON file with their hardware-backed
-//! key via `cosign sign-blob --key …`; cosign posts the result to
-//! Sigstore Rekor as a `hashedrekord` v0.0.1 entry and writes a
-//! **Sigstore Bundle v0.3** companion file alongside the signature.
-//! This module reads that bundle, walks every cryptographic binding,
-//! and returns the verified facts.
+//! An attestant holds two keys (`eidola_attestation::attestant_keys`) and
+//! signs every statement with both:
+//!
+//! - an ECDSA P-384 hardware key, through `cosign sign-blob --key …`, which
+//!   signs `sha384(statement)`, posts a `hashedrekord` v0.0.1 entry to
+//!   Sigstore Rekor and writes a **Sigstore Bundle v0.3** beside it;
+//! - an ML-DSA-87 key, in process, as a detached signature over the
+//!   statement under a context naming the statement's kind. Rekor cannot
+//!   log it, so only the P-384 signature is publicly logged.
+//!
+//! This module reads both, walks every cryptographic binding, and returns
+//! the verified facts.
 //!
 //! The bundle is structurally identical to the CI bundle (cosign
 //! produces both) with one difference: the human path carries
 //! `verificationMaterial.publicKey` (a hint plus the actual PEM PKIX
 //! pubkey embedded in the rekor body) instead of
 //! `verificationMaterial.certificate` (a Fulcio leaf cert). Trust is
-//! anchored by pinned key fingerprints rather than by a Fulcio chain +
+//! anchored by the pinned attestant keys rather than by a Fulcio chain +
 //! OIDC identity match.
 //!
-//! Pipeline (one attestation):
+//! Pipeline (one signed statement):
 //!
 //! 1. **Bundle parse.** Deserialize as
 //!    [`super::sigstore_bundle::CosignBundle`]; require `mediaType` to
 //!    start with `application/vnd.dev.sigstore.bundle` and exactly one
 //!    tlog entry; require the `publicKey` arm of `verificationMaterial`
 //!    (not `certificate`).
-//! 2. **messageSignature extraction.** Base64-decode
-//!    `messageSignature.signature` to the raw signature bytes (ECDSA
-//!    DER for ECDSA-P256/P384 keys, 64 bytes for Ed25519).
-//! 3. **Body parse.** Base64-decode the tlog entry's `canonicalizedBody`
+//! 2. **Body parse.** Base64-decode the tlog entry's `canonicalizedBody`
 //!    into the canonical hashedrekord JSON; require `kind=hashedrekord`,
-//!    `apiVersion=0.0.1`, `data.hash.algorithm=sha256`.
-//! 4. **Body binding.** The body's `data.hash.value` (hex) must equal
-//!    `sha256(attestation_bytes)`. The body's `messageDigest.digest`
-//!    must independently equal the same sha256. The body's
-//!    `signature.content` (base64) must equal the bundle's
-//!    `messageSignature.signature` bytes.
-//! 5. **Pubkey extraction + fingerprint check.** Decode
-//!    `body.signature.publicKey.content` (base64) to the PEM
-//!    `-----BEGIN PUBLIC KEY-----` block, decode to PKIX SubjectPublicKeyInfo
-//!    DER, fingerprint = `sha256(spki_der)`. Require it equal a member
-//!    of [`trust_root::TRUSTED_ATTESTANT_FINGERPRINTS`]. The bundle's
-//!    `verificationMaterial.publicKey.hint` is producer-defined
-//!    advisory metadata and is intentionally not cross-checked —
-//!    identity is anchored entirely by the rekor body's embedded
-//!    SPKI.
-//! 6. **Blob signature verify.** Dispatch on the SPKI's
-//!    AlgorithmIdentifier OID (ECDSA-P256, ECDSA-P384, Ed25519) and
-//!    verify the messageSignature against `attestation_bytes`. ECDSA
-//!    paths verify against `sha256(attestation_bytes)`; Ed25519
-//!    verifies against the raw bytes. See
-//!    [`super::rekor_verify::verify_blob_signature_with_spki`].
-//! 7. **SET verify.** Reconstruct the canonical JSON
+//!    `apiVersion=0.0.1`.
+//! 3. **Signer.** Decode `body.signature.publicKey.content` (PEM PKIX
+//!    SubjectPublicKeyInfo); require an ECDSA P-384 key that is the P-384
+//!    half of a pinned attestant. The bundle's `publicKey.hint` is
+//!    producer-defined and not cross-checked.
+//! 4. **Digest binding.** `messageSignature.messageDigest` must be
+//!    `SHA2_384` of the statement, the body's `data.hash` must be `sha384`
+//!    of it, and the body's `signature.content` must equal the bundle's
+//!    `messageSignature.signature`.
+//! 5. **Signatures.** The P-384 signature over `sha384(statement)`, then
+//!    the detached ML-DSA-87 signature under the same attestant's pinned
+//!    ML-DSA-87 key.
+//! 6. **SET verify.** Reconstruct the canonical JSON
 //!    `{"body":"<b64>","integratedTime":N,"logID":"<hex>","logIndex":N}`,
-//!    select the pinned Rekor key by `logID`, ECDSA-P256 or Ed25519
-//!    verify the SET signature against it. Shared with the CI path —
+//!    select the pinned Rekor key by `logID`, and verify the SET signature
+//!    against it. Shared with the CI path —
 //!    see [`super::rekor_verify::verify_set_and_inclusion`].
-//! 8. **Merkle inclusion proof.** RFC 6962 walk via
+//! 7. **Merkle inclusion proof.** RFC 6962 walk via
 //!    [`super::merkle`]; recomputed root must equal `rootHash`. Shared
 //!    with the CI path via [`super::rekor_verify`].
 //!
 //! See also the known gap in `docs/gaps.md` on Rekor
 //! checkpoint signature verification (same caveat as the CI side).
 
+use eidola_attestation::attestant_keys::{ATTESTATION_CONTEXT, AttestantKeys};
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 
 use crate::error::AppError;
 use crate::trust_root;
@@ -75,63 +70,77 @@ use super::{
 };
 
 // Re-export the attestant-key classifier so external callers (notably
-// `release-tool`) can validate a candidate signing key against the same
-// algorithm allowlist the updater enforces at verify time — guarantees
-// a release can't be published in a shape the updater would later refuse.
+// `release-tool`) can check a candidate signing key against the same
+// algorithms the updater verifies — so a release can't be published in a
+// shape the updater would later refuse.
 pub use rekor_verify::{AttestantKeyAlgorithm, classify_attestant_spki_algorithm};
 
-/// Verify a single human attestation end-to-end: the cosign-emitted
-/// signature against the attestant's pinned key fingerprint, the Rekor
-/// inclusion proof (this file), the structural cross-checks against
-/// the release index, and the character-exact equality of every signed
-/// claim against its pinned template rendering. Returns a
-/// fully-populated [`VerifiedAttestation`] on success.
+/// Verify a single human attestation end-to-end against this build's
+/// pinned attestants: both signatures, the Rekor inclusion proof, the
+/// structural cross-checks against the release index, and the
+/// character-exact equality of every signed claim against its pinned
+/// template rendering.
 pub fn verify_human_attestation(
     attestation_bytes: &[u8],
     bundle_bytes: &[u8],
+    ml_dsa_87_signature: &[u8],
     release: &ReleaseIndex,
     trust: &TrustedRoot,
 ) -> Result<VerifiedAttestation, AppError> {
     verify_human_attestation_with(
         attestation_bytes,
         bundle_bytes,
+        ml_dsa_87_signature,
         release,
         trust,
-        trust_root::TRUSTED_ATTESTANT_FINGERPRINTS,
+        &trust_root::trusted_attestants(),
     )
 }
 
-/// [`verify_human_attestation`] against an explicit set of trusted
-/// attestant fingerprints. Production passes the embedded set (through
-/// [`super::ReleasePins::embedded`]); a test passes a throwaway key's, and
-/// everything else — signature, Rekor, templates — runs unchanged.
+/// [`verify_human_attestation`] against an explicit set of attestants.
+/// Production passes the embedded set (through
+/// [`super::ReleasePins::embedded`]); a test passes throwaway keys, and
+/// everything else — signatures, Rekor, templates — runs unchanged.
 pub fn verify_human_attestation_with(
     attestation_bytes: &[u8],
     bundle_bytes: &[u8],
+    ml_dsa_87_signature: &[u8],
     release: &ReleaseIndex,
     trust: &TrustedRoot,
-    trusted_fingerprints: &[impl AsRef<str>],
+    attestants: &[AttestantKeys],
 ) -> Result<VerifiedAttestation, AppError> {
-    let (fingerprint_hex, log_index) =
-        verify_signed_blob(attestation_bytes, bundle_bytes, trust, trusted_fingerprints)?;
+    let (signer, log_index) = verify_signed_blob(
+        attestation_bytes,
+        bundle_bytes,
+        ml_dsa_87_signature,
+        ATTESTATION_CONTEXT,
+        trust,
+        attestants,
+    )?;
     verify_attestation_content(
         attestation_bytes,
         release,
-        &fingerprint_hex,
+        &signer.ecdsa_p384_fingerprint(),
         log_index,
         trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
     )
 }
 
-/// Verify a human-key Sigstore blob, including Rekor binding. Shared by
-/// attestation prose and the release transition statement.
-pub(crate) fn verify_signed_blob(
-    attestation_bytes: &[u8],
+/// Verify one attestant's two signatures over `statement`: the Sigstore
+/// bundle of its P-384 signature, including Rekor binding, and its detached
+/// ML-DSA-87 signature under `context`. Shared by attestation prose and the
+/// release transition statement, and by `release-tool` to check what it is
+/// about to publish. Returns the attestant who signed and the Rekor log
+/// index.
+pub fn verify_signed_blob<'a>(
+    statement: &[u8],
     bundle_bytes: &[u8],
+    ml_dsa_87_signature: &[u8],
+    context: &[u8],
     trust: &TrustedRoot,
-    trusted_fingerprints: &[impl AsRef<str>],
-) -> Result<(String, u64), AppError> {
-    let attestation_sha256: [u8; 32] = Sha256::digest(attestation_bytes).into();
+    attestants: &'a [AttestantKeys],
+) -> Result<(&'a AttestantKeys, u64), AppError> {
+    let statement_sha384: [u8; 48] = Sha384::digest(statement).into();
 
     // ── 1. Bundle parse (Sigstore Bundle v0.3) ──────────────────────
     let bundle: CosignBundle =
@@ -163,11 +172,9 @@ pub(crate) fn verify_signed_blob(
 
     // Human attestations use the `publicKey` arm of the `verificationMaterial`
     // oneof (vs. CI's `certificate`). Fail loudly on a CI-shaped bundle
-    // arriving here — that's a mismatched-verifier bug. We only require the
-    // arm to be present; its `hint` value is producer-defined metadata and
-    // intentionally not cross-checked, since identity is anchored entirely
-    // by the SPKI embedded in the rekor body matching
-    // `TRUSTED_ATTESTANT_FINGERPRINTS` (see step 5 below).
+    // arriving here — that's a mismatched-verifier bug. Only the arm's
+    // presence is required: identity is anchored by the SPKI embedded in
+    // the rekor body (step 3).
     if vm.public_key.is_none() {
         return Err(AppError::Update {
             message: "attestation bundle has no `verificationMaterial.publicKey` — \
@@ -182,8 +189,6 @@ pub(crate) fn verify_signed_blob(
                 .into(),
         });
     }
-
-    // ── 2. messageSignature: raw signature bytes ─────────────────────
     let msg_sig = bundle
         .message_signature
         .as_ref()
@@ -192,33 +197,9 @@ pub(crate) fn verify_signed_blob(
                   raw signature bytes there"
                 .into(),
         })?;
-    if msg_sig.message_digest.algorithm != "SHA2_256" {
-        return Err(AppError::Update {
-            message: format!(
-                "attestation bundle messageDigest.algorithm is `{}`, expected `SHA2_256`",
-                msg_sig.message_digest.algorithm
-            ),
-        });
-    }
-    let claimed_digest = base64_std_decode(&msg_sig.message_digest.digest, "messageDigest.digest")?;
-    if claimed_digest.len() != 32 {
-        return Err(AppError::Update {
-            message: format!(
-                "messageDigest.digest is {} bytes, expected 32 (sha256)",
-                claimed_digest.len()
-            ),
-        });
-    }
-    if claimed_digest != attestation_sha256 {
-        return Err(AppError::Update {
-            message: "attestation sha256 does not match the bundle's claimed messageDigest \
-                      — the wrong attestation or bundle file was downloaded"
-                .into(),
-        });
-    }
     let signature_bytes = base64_std_decode(&msg_sig.signature, "messageSignature.signature")?;
 
-    // ── 3. Body parse ────────────────────────────────────────────────
+    // ── 2. Body parse ────────────────────────────────────────────────
     let body_bytes = base64_std_decode(&entry.canonicalized_body, "tlog canonicalizedBody")?;
     let body: HashedRekordBody =
         serde_json::from_slice(&body_bytes).map_err(|e| AppError::Update {
@@ -232,22 +213,64 @@ pub(crate) fn verify_signed_blob(
             ),
         });
     }
-    if body.spec.data.hash.algorithm != "sha256" {
+
+    // ── 3. Signer: a pinned attestant's P-384 key ────────────────────
+    let pubkey_pem_bytes = base64_std_decode(
+        &body.spec.signature.public_key.content,
+        "attestation rekor publicKey.content",
+    )?;
+    let spki_der = pem_public_key_to_spki_der(&pubkey_pem_bytes)?;
+    if classify_attestant_spki_algorithm(&spki_der)? != AttestantKeyAlgorithm::EcdsaP384 {
+        return Err(AppError::Update {
+            message: "the logged attestant key is not ECDSA-P384; the Sigstore leg of an \
+                      attestant signature is the attestant's P-384 key"
+                .into(),
+        });
+    }
+    let signer = attestants
+        .iter()
+        .find(|a| a.ecdsa_p384_spki_der() == spki_der.as_slice())
+        .ok_or_else(|| AppError::Update {
+            message: format!(
+                "signed by the ECDSA-P384 key with fingerprint `{}` (sha256 of PKIX \
+                 SubjectPublicKeyInfo DER), which is NOT a trusted attestant key in this \
+                 client — the signer is not authorized for this release line",
+                hex_encode(&sha2::Sha256::digest(&spki_der))
+            ),
+        })?;
+
+    // ── 4. Digest binding (SHA-384 throughout) ───────────────────────
+    if msg_sig.message_digest.algorithm != "SHA2_384" {
         return Err(AppError::Update {
             message: format!(
-                "attestation rekor body hash algorithm is `{}`, expected `sha256`",
+                "attestation bundle messageDigest.algorithm is `{}`; attestant P-384 \
+                 signatures are over SHA2_384",
+                msg_sig.message_digest.algorithm
+            ),
+        });
+    }
+    let claimed_digest = base64_std_decode(&msg_sig.message_digest.digest, "messageDigest.digest")?;
+    if claimed_digest != statement_sha384 {
+        return Err(AppError::Update {
+            message: "the signed statement's sha384 does not match the bundle's messageDigest \
+                      — the wrong statement or bundle file was downloaded"
+                .into(),
+        });
+    }
+    if body.spec.data.hash.algorithm != "sha384" {
+        return Err(AppError::Update {
+            message: format!(
+                "attestation rekor body hash algorithm is `{}`, expected `sha384`",
                 body.spec.data.hash.algorithm
             ),
         });
     }
-
-    // ── 4. Body binding to attestation bytes ─────────────────────────
     let body_hash_bytes = hex_decode(&body.spec.data.hash.value).map_err(|e| AppError::Update {
         message: format!("hex-decoding attestation rekor body hash: {e}"),
     })?;
-    if body_hash_bytes != attestation_sha256 {
+    if body_hash_bytes != statement_sha384 {
         return Err(AppError::Update {
-            message: "attestation rekor body hash does not equal sha256(attestation) — the \
+            message: "attestation rekor body hash does not equal sha384(statement) — the \
                       tlog entry is about a different file"
                 .into(),
         });
@@ -268,31 +291,22 @@ pub(crate) fn verify_signed_blob(
         });
     }
 
-    // ── 5. Pubkey + fingerprint ──────────────────────────────────────
-    let pubkey_pem_bytes = base64_std_decode(
-        &body.spec.signature.public_key.content,
-        "attestation rekor publicKey.content",
-    )?;
-    let spki_der = pem_public_key_to_spki_der(&pubkey_pem_bytes)?;
-    let fingerprint_bytes = Sha256::digest(&spki_der);
-    let fingerprint_hex = hex_encode(fingerprint_bytes.as_slice());
-    if !trusted_fingerprints
-        .iter()
-        .any(|fp| fp.as_ref().eq_ignore_ascii_case(&fingerprint_hex))
-    {
-        return Err(AppError::Update {
+    // ── 5. Both signatures ───────────────────────────────────────────
+    signer
+        .verify_ecdsa_p384_sha384(statement, &signature_bytes)
+        .map_err(|e| AppError::Update {
+            message: format!("attestant {e}"),
+        })?;
+    signer
+        .verify_ml_dsa_87(statement, context, ml_dsa_87_signature)
+        .map_err(|e| AppError::Update {
             message: format!(
-                "attestation was signed by attestant key with fingerprint `{fingerprint_hex}` \
-                 (sha256 of PKIX SubjectPublicKeyInfo DER), which is NOT in this client's \
-                 TRUSTED_ATTESTANT_FINGERPRINTS — the signer is not authorized for this release line"
+                "attestant {e} under the ML-DSA-87 key paired with ECDSA-P384 key `{}`",
+                signer.ecdsa_p384_fingerprint()
             ),
-        });
-    }
+        })?;
 
-    // ── 6. Blob signature verify ─────────────────────────────────────
-    rekor_verify::verify_blob_signature_with_spki(&spki_der, attestation_bytes, &signature_bytes)?;
-
-    // ── 7 + 8. Shared SET + Merkle inclusion. ────────────────────────
+    // ── 6 + 7. Shared SET + Merkle inclusion. ────────────────────────
     let log_id_bytes = base64_std_decode(&entry.log_id.key_id, "tlogEntry.logId.keyId")?;
     let log_id: [u8; 32] = log_id_bytes
         .as_slice()
@@ -395,7 +409,7 @@ pub(crate) fn verify_signed_blob(
         &trust.rekor_keys,
     )?;
 
-    Ok((fingerprint_hex, log_index))
+    Ok((signer, log_index))
 }
 
 /// The schema from which an attestation records the Apple signing facts
@@ -997,8 +1011,7 @@ struct SpecHash {
 
 #[derive(Deserialize)]
 struct SpecSignature {
-    /// Base64 of the raw signature bytes (ECDSA DER for ECDSA-P256/P384,
-    /// 64 bytes for Ed25519). Cross-checked against the bundle's
+    /// Base64 of the raw ECDSA DER signature. Cross-checked against the bundle's
     /// `messageSignature.signature` so a malicious bundle can't point at
     /// a tlog entry for a different signing event.
     content: String,
@@ -1088,7 +1101,7 @@ mod tests {
         }"#;
         let trust = synthesize_empty_trust();
         let release = synthesize_release();
-        let err = verify_human_attestation(b"x", bundle, &release, &trust).unwrap_err();
+        let err = verify_human_attestation(b"x", bundle, &[], &release, &trust).unwrap_err();
         assert!(format!("{err}").contains("mediaType"));
     }
 
@@ -1107,7 +1120,7 @@ mod tests {
         }"#;
         let trust = synthesize_empty_trust();
         let release = synthesize_release();
-        let err = verify_human_attestation(b"x", bundle, &release, &trust).unwrap_err();
+        let err = verify_human_attestation(b"x", bundle, &[], &release, &trust).unwrap_err();
         assert!(format!("{err}").contains("tlog entries"));
     }
 
@@ -1133,7 +1146,7 @@ mod tests {
         }"#;
         let trust = synthesize_empty_trust();
         let release = synthesize_release();
-        let err = verify_human_attestation(b"x", bundle, &release, &trust).unwrap_err();
+        let err = verify_human_attestation(b"x", bundle, &[], &release, &trust).unwrap_err();
         assert!(format!("{err}").contains("publicKey"), "got: {err}");
     }
 

@@ -12,12 +12,13 @@
 //!
 //! 2. `release-tool attest <tag>` does the same, then walks every claim in
 //!    the templates this build carries. Each claim requires typing `yes`.
-//!    On full affirmation it signs the attestation with
-//!    `cosign sign-blob --key <ref>` (a local PEM, a PKCS#11 URI for a
-//!    YubiKey/SmartCard, or a KMS URI), which posts a `hashedrekord` entry
-//!    to Rekor, signs the release transition the same way, uploads the
-//!    attestation, its bundle and `release.json` to the GitHub release, and
-//!    marks it latest. See `docs/trust-root.md`.
+//!    On full affirmation it signs the attestation with both attestant
+//!    keys: the ECDSA P-384 key through `cosign sign-blob --key <ref>` (a
+//!    local PEM, a PKCS#11 URI for a YubiKey/SmartCard, or a KMS URI),
+//!    which posts a `hashedrekord` entry to Rekor, and the ML-DSA-87 key
+//!    file in process. It signs the release transition the same way,
+//!    uploads the attestation, its signatures and `release.json` to the
+//!    GitHub release, and marks it latest. See `docs/trust-root.md`.
 //!
 //! The tool reads no git history: which release it attests, and from
 //! which, is recorded in the signed manifest. `just release-verify` and
@@ -40,6 +41,7 @@ mod apple_verify;
 mod attest;
 mod github;
 mod manifest;
+mod ml_dsa_key;
 mod pkcs11;
 mod provenance;
 mod release;
@@ -92,20 +94,24 @@ enum Command {
         /// `hashivault:...`). Passed through to `cosign sign-blob --key`
         /// verbatim. Read from `EIDOLA_ATTESTANT_COSIGN_KEY` if set.
         ///
-        /// The underlying key must be ECDSA-P256, ECDSA-P384, or
-        /// Ed25519 — RSA, ECDSA-P521, and other algorithms are rejected
-        /// up front because the updater's verifier only accepts those
-        /// three. release-tool fetches the pubkey with
-        /// `cosign public-key --key <ref>` and validates the SPKI
-        /// algorithm OID before signing.
+        /// The underlying key must be ECDSA-P384: cosign then signs
+        /// SHA-384 of the statement, and every other algorithm is refused
+        /// up front because the updater verifies no other. release-tool
+        /// fetches the pubkey with `cosign public-key --key <ref>` and
+        /// checks it is the P-384 half of a pinned attestant before signing.
         #[arg(long, env = "EIDOLA_ATTESTANT_COSIGN_KEY")]
         cosign_key: String,
 
+        /// The attestant's ML-DSA-87 key file (`release-tool ml-dsa
+        /// keygen`), the other half of the same pinned attestant. Its
+        /// passphrase is asked for before any claim is shown.
+        #[arg(long, env = "EIDOLA_ATTESTANT_ML_DSA_KEY")]
+        ml_dsa_key: PathBuf,
+
         /// Short attestant identifier — used as the filename suffix
         /// (`attestation-<id>.json`) and recorded in `release.json`. The
-        /// attestant key's fingerprint (`sha256(SPKI DER)`) is what's
-        /// actually matched against the client's
-        /// `trusted_attestant_fingerprints`.
+        /// attestant's keys are what the client actually matches against
+        /// its pinned `trusted_attestants`.
         #[arg(long, env = "EIDOLA_ATTESTANT_ID")]
         attestant_id: String,
 
@@ -154,6 +160,11 @@ enum Command {
     /// HSM).
     #[command(subcommand)]
     Pkcs11(Pkcs11Command),
+
+    /// Generate and inspect the attestant's passphrase-sealed ML-DSA-87 key
+    /// file.
+    #[command(subcommand)]
+    MlDsa(MlDsaCommand),
 
     /// Informational hardware-provenance evidence for attestant keys
     /// (NOT consulted by trust evaluation — see
@@ -233,6 +244,23 @@ enum ProvenanceCommand {
 }
 
 #[derive(Subcommand)]
+enum MlDsaCommand {
+    /// Generate an ML-DSA-87 key, seal it under a passphrase and write it to
+    /// a new file. Prints the public key to pin as `ml_dsa_87_spki`.
+    Keygen {
+        /// Where to write the key file. Must not exist.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Print a key file's public key and fingerprint, without its
+    /// passphrase.
+    PublicKey {
+        /// The key file.
+        key: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Pkcs11Command {
     /// List signing keys on a PKCS#11 token and print PIN-free cosign
     /// `--key` URIs (no `pin-value`, no `slot-id`). Reads only public
@@ -282,6 +310,8 @@ fn main() -> Result<()> {
         Command::Pkcs11(Pkcs11Command::List { module_path }) => {
             pkcs11::run(pkcs11::Args { module_path })
         }
+        Command::MlDsa(MlDsaCommand::Keygen { out }) => ml_dsa_key::keygen(&out),
+        Command::MlDsa(MlDsaCommand::PublicKey { key }) => ml_dsa_key::print_public_key_of(&key),
         Command::Provenance(cmd) => {
             // Needs the workspace (for trust-constants.json and the default
             // provenance directory) but not a GitHub repo.
@@ -322,6 +352,7 @@ fn main() -> Result<()> {
         Command::Attest {
             tag,
             cosign_key,
+            ml_dsa_key,
             attestant_id,
             attestant_name,
             jurisdiction,
@@ -353,6 +384,7 @@ fn main() -> Result<()> {
                 repo: resolve_repo(cli.repo.as_deref())?,
                 tag,
                 cosign_key,
+                ml_dsa_key,
                 attestant_id,
                 attestant_name,
                 jurisdiction,
