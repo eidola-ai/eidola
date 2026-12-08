@@ -220,10 +220,13 @@ fn exact_profiles_fuse_no_multiply_add() {
             let mut expected: Vec<String> = ["factors", "wu", "scan", "output"]
                 .map(|stage| format!("eidola_qwen4_gdn_{stage}"))
                 .into();
-            for variant in ["wide256", "sliced128", "prefetch256"] {
+            for variant in ["wide256", "sliced128", "prefetch256", "presplit256"] {
                 for stage in ["factors", "solve", "wu", "scan", "output"] {
                     expected.push(format!("eidola_qwen4_gdn_{variant}_{stage}"));
                 }
+            }
+            for stage in ["wu", "scan"] {
+                expected.push(format!("eidola_qwen4_gdn_cached256_{stage}"));
             }
             expected.sort_unstable();
             assert_eq!(entries, expected);

@@ -349,7 +349,7 @@ __device__ void factor_tiles(const Qw4GdnPrefillParams& p, FactorTiles& s) {
 
 struct SolveTiles { float a[C][65]; };
 
-template <int Products, int NT, bool Async>
+template <int Products, int NT, bool Async, bool Uniform = false>
 __device__ void solve_tiles(const Qw4GdnPrefillParams& p, SolveTiles& s) {
   constexpr int Columns = NT / 32;
   const int tid = threadIdx.x, lane = tid % 32;
@@ -363,10 +363,33 @@ __device__ void solve_tiles(const Qw4GdnPrefillParams& p, SolveTiles& s) {
   // element the initial -A and ascending dependent FMAs match substitution.
   float lo = lane > column ? -s.a[column][lane] : (lane == column ? 1.0f : 0.0f);
   float hi = lane + 32 > column ? -s.a[column][lane + 32] : (lane + 32 == column ? 1.0f : 0.0f);
-  for (int j = column + 1; j < C; ++j) {
-    const float solved = __shfl_sync(0xffffffffu, j < 32 ? lo : hi, j % 32);
-    if (lane > j) lo = __fmaf_rn(-s.a[j][lane], solved, lo);
-    if (lane + 32 > j) hi = __fmaf_rn(-s.a[j][lane + 32], solved, hi);
+  if constexpr (Uniform) {
+    #pragma unroll 4
+    for (int j = column + 1; j < 32; ++j) {
+      const float solved = __shfl_sync(0xffffffffu, lo, j);
+      // Predicated FMAs keep the warp converged at the next broadcast. Each
+      // selected row still receives exactly its ascending substitution chain.
+      asm volatile("{ .reg .pred p; setp.gt.s32 p, %3, %4; "
+                   "@p fma.rn.f32 %0, %1, %2, %0; }"
+                   : "+f"(lo) : "f"(-s.a[j][lane]), "f"(solved), "r"(lane), "r"(j));
+      hi = __fmaf_rn(-s.a[j][lane + 32], solved, hi);
+    }
+    // All low rows are already solved when j reaches 32. Splitting at this
+    // boundary removes their inactive loads and predicates without skipping
+    // any FMA that contributes to an inverse element.
+    #pragma unroll 4
+    for (int j = column < 32 ? 32 : column + 1; j < C - 1; ++j) {
+      const float solved = __shfl_sync(0xffffffffu, hi, j - 32);
+      asm volatile("{ .reg .pred p; setp.gt.s32 p, %3, %4; "
+                   "@p fma.rn.f32 %0, %1, %2, %0; }"
+                   : "+f"(hi) : "f"(-s.a[j][lane + 32]), "f"(solved), "r"(lane + 32), "r"(j));
+    }
+  } else {
+    for (int j = column + 1; j < C; ++j) {
+      const float solved = __shfl_sync(0xffffffffu, j < 32 ? lo : hi, j % 32);
+      if (lane > j) lo = __fmaf_rn(-s.a[j][lane], solved, lo);
+      if (lane + 32 > j) hi = __fmaf_rn(-s.a[j][lane + 32], solved, hi);
+    }
   }
   // Transposed A gives contiguous warp reads. Reuse it after every column is
   // solved to coalesce the inverse stores across adjacent columns.
@@ -561,3 +584,282 @@ TILED_ENTRY(prefetch256_solve, 256, SolveTiles, (solve_tiles<Products, 256, true
 TILED_ENTRY(prefetch256_wu, 256, WuTiles<32>, (wu_tiles<Products, 256, 32, true>(p, s)));
 TILED_ENTRY(prefetch256_scan, 256, ScanTiles<8>, (scan_tiles<Products, 256, 8, true>(p, s)));
 TILED_ENTRY(prefetch256_output, 256, OutputWide, (output_tiles<Products, 256, 32, 32, true>(p, s)));
+
+namespace {
+using Split = Qw4GdnSplit;
+
+// The ABI requires finite operands and intermediates. For finite f32, RNA
+// rounds the discarded 13 bits away from zero at the midpoint; the sign bit
+// stays unchanged, including subnormals and signed zero. This is the finite
+// path of cvt.rna.tf32.f32 without its per-conversion NaN/Inf predicates.
+__device__ float finite_tf32(float x) {
+  return __uint_as_float((__float_as_uint(x) + 0x1000u) & 0xffffe000u);
+}
+
+template <int Products>
+__device__ Split split(float x) {
+  const float hi = finite_tf32(x);
+  return {hi, Products == 3 ? finite_tf32(x - hi) : 0.0f};
+}
+
+__device__ Qw4GdnPrepared& prepared(const Qw4GdnPrefillParams& p, uint32_t c, uint32_t h) {
+  auto* end = static_cast<Qw4GdnChunk*>(p.scratch) + uint64_t(p.sequences) * (p.tokens / C) * 32;
+  return reinterpret_cast<Qw4GdnPrepared*>(end)[uint64_t(c) * 32 + h];
+}
+
+template <int Rows, int Stride>
+struct SplitTile { float hi[Rows][Stride], lo[Rows][Stride]; };
+
+template <int Products, int Rows, int Stride>
+__device__ void stage_split(SplitTile<Rows, Stride>& tile, int r, int d, float x) {
+  const auto v = split<Products>(x);
+  tile.hi[r][d] = v.hi;
+  tile.lo[r][d] = v.lo;
+}
+
+// Strides and depth are compile-time constants. Lane offsets are formed once;
+// paired K groups use immediate load offsets, with no per-load swizzle.
+// Separate hi/lo planes load directly into the MMA's contiguous register tuples.
+// Interleaved pairs would require register moves to assemble every fragment.
+template <int Products, int AR, int AK, int BK, int BC, int Depth>
+__device__ void split_dot(float c[4], const float* ah, const float* al,
+                         const float* bh, const float* bl) {
+  const int group = (threadIdx.x % 32) / 4, lane = threadIdx.x % 4;
+  const float* aph = ah + group * AR + lane * AK;
+  const float* apl = al + group * AR + lane * AK;
+  const float* bph = bh + lane * BK + group * BC;
+  const float* bpl = bl + lane * BK + group * BC;
+  #pragma unroll 2
+  for (int k = 0; k < Depth; k += 8) {
+    float a_hi[4], a_lo[4], b_hi[2], b_lo[2];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int offset = (i % 2) * 8 * AR + (k + (i / 2) * 4) * AK;
+      a_hi[i] = aph[offset];
+      if constexpr (Products == 3) a_lo[i] = apl[offset];
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int offset = (k + i * 4) * BK;
+      b_hi[i] = bph[offset];
+      if constexpr (Products == 3) b_lo[i] = bpl[offset];
+    }
+    if constexpr (Products == 3) {
+      mma(c, a_lo, b_hi);
+      mma(c, a_hi, b_lo);
+    }
+    mma(c, a_hi, b_hi);
+  }
+}
+
+// Entry metadata fixes 256 threads. Bounding tid exposes fixed staging trip
+// counts to the optimizer, including the absence of partial unroll remainders.
+struct SplitFactors { SplitTile<C, 132> k; SplitTile<16, 132> q; float g[C], beta[C]; };
+
+template <int Products>
+__device__ void split_factors(const Qw4GdnPrefillParams& p, SplitFactors& s) {
+  const int tid = threadIdx.x & 255, warp = tid / 32, m = (blockIdx.x % 4) * 16;
+  const uint32_t c = blockIdx.x / 4, h = blockIdx.y;
+  auto& z = chunk(p, c, h);
+  for (int x = tid; x < C * D; x += 256)
+    stage_split<Products>(s.k, x / D, x % D, p.k[(input_row(c, x / D) * 16 + h / 2) * D + x % D]);
+  for (int x = tid; x < 16 * D; x += 256)
+    stage_split<Products>(s.q, x / D, x % D, p.q[(input_row(c, m + x / D) * 16 + h / 2) * D + x % D]);
+  if (tid < C) {
+    s.g[tid] = p.log_decay[input_row(c, tid) * 32 + h];
+    s.beta[tid] = p.beta[input_row(c, tid) * 32 + h];
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float g = 0.0f;
+    for (int r = 0; r < C; ++r) s.g[r] = g = g + s.g[r];
+  }
+  __syncthreads();
+  if (m == 0 && tid < C) z.g[tid] = s.g[tid];
+  const int n = warp * 8;
+  float kk[4] = {}, qk[4] = {};
+  split_dot<Products, 132, 1, 1, 132, D>(kk, &s.k.hi[m][0], &s.k.lo[m][0], &s.k.hi[n][0], &s.k.lo[n][0]);
+  split_dot<Products, 132, 1, 1, 132, D>(qk, &s.q.hi[0][0], &s.q.lo[0][0], &s.k.hi[n][0], &s.k.lo[n][0]);
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int r = m + row(i), j = n + col(i);
+    const float decay = j <= r ? expf(s.g[r] - s.g[j]) : 0.0f;
+    z.w[r][j] = j < r ? (s.beta[r] * kk[i]) * decay : 0.0f;
+    z.qk[r][j] = j <= r ? qk[i] * decay : 0.0f;
+  }
+}
+
+struct SplitWu { SplitTile<C, 68> t; SplitTile<C, 40> b; float beta[C], gamma[C], decay[C]; };
+
+template <int Products, bool Cached>
+__device__ void split_wu(const Qw4GdnPrefillParams& p, SplitWu& s) {
+  const int tid = threadIdx.x & 255, warp = tid / 32, slice = (blockIdx.x % 4) * 32;
+  const uint32_t c = blockIdx.x / 4, h = blockIdx.y;
+  auto& z = chunk(p, c, h);
+  for (int x = tid; x < C * C; x += 256)
+    stage_split<Products>(s.t, x / C, x % C, z.inverse[x / C][x % C]);
+  if (tid < C) {
+    s.beta[tid] = p.beta[input_row(c, tid) * 32 + h];
+    s.gamma[tid] = expf(z.g[tid]);
+    if constexpr (Cached) s.decay[tid] = expf(z.g[C - 1] - z.g[tid]);
+  }
+  __syncthreads();
+  for (int which = 0; which < 2; ++which) {
+    for (int x = tid; x < C * 32; x += 256) {
+      const int r = x / 32, d = slice + x % 32;
+      const uint64_t at = input_row(c, r);
+      const float raw = which == 0 ? p.k[(at * 16 + h / 2) * D + d] : p.v[(at * 32 + h) * D + d];
+      const float value = which == 0 ? (s.beta[r] * s.gamma[r]) * raw : s.beta[r] * raw;
+      stage_split<Products>(s.b, r, x % 32, value);
+      if constexpr (Cached) {
+        if (which == 0) {
+          const auto pair = split<Products>(s.decay[r] * raw);
+          prepared(p, c, h).k[0][r][d] = pair.hi;
+          prepared(p, c, h).k[1][r][d] = pair.lo;
+        }
+      }
+    }
+    __syncthreads();
+    for (int tile = warp; tile < 16; tile += 8) {
+      const int m = (tile / 4) * 16, n = (tile % 4) * 8;
+      float v[4] = {};
+      split_dot<Products, 68, 1, 40, 1, C>(v, &s.t.hi[m][0], &s.t.lo[m][0], &s.b.hi[0][n], &s.b.lo[0][n]);
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = m + row(i), d = slice + n + col(i);
+        if (which == 0) {
+          z.w[r][d] = v[i];
+          if constexpr (Cached) {
+            const auto pair = split<Products>(v[i]);
+            prepared(p, c, h).w[0][r][d] = pair.hi;
+            prepared(p, c, h).w[1][r][d] = pair.lo;
+          }
+        } else z.u[r][d] = v[i];
+      }
+    }
+    __syncthreads();
+  }
+}
+
+template <bool Cached>
+struct SplitScan {
+  float state[D][8];
+  SplitTile<D, 16> s;
+  SplitTile<C, 16> d;
+  SplitTile<Cached ? 1 : C, 132> operand;
+  float decay[C];
+};
+
+template <int Products, bool Cached>
+__device__ void split_scan(const Qw4GdnPrefillParams& p, SplitScan<Cached>& s) {
+  const int tid = threadIdx.x & 255, warp = tid / 32, slice = (blockIdx.x % 16) * 8;
+  const uint32_t seq = blockIdx.x / 16, h = blockIdx.y, nc = p.tokens / C;
+  const uint64_t state_at = (uint64_t(seq) * 32 + h) * D * D;
+  for (int x = tid; x < D * 8; x += 256) {
+    const float v = p.initial[state_at + (x / 8) * D + slice + x % 8];
+    s.state[x / 8][x % 8] = v;
+    stage_split<Products>(s.s, x / 8, x % 8, v);
+  }
+  __syncthreads();
+  for (uint32_t ci = 0; ci < nc; ++ci) {
+    const uint32_t c = seq * nc + ci;
+    auto& z = chunk(p, c, h);
+    const float gamma = expf(z.g[C - 1]);
+    for (int x = tid; x < D * 8; x += 256)
+      z.state[x / 8][slice + x % 8] = s.state[x / 8][x % 8];
+    if constexpr (!Cached) {
+      for (int x = tid; x < C * D; x += 256)
+        stage_split<Products>(s.operand, x / D, x % D, z.w[x / D][x % D]);
+      if (tid < C) s.decay[tid] = expf(z.g[C - 1] - z.g[tid]);
+      __syncthreads();
+    }
+    if (warp < 4) {
+      const int m = warp * 16;
+      float v[4] = {};
+      if constexpr (Cached)
+        split_dot<Products, 128, 1, 16, 1, D>(v, &prepared(p, c, h).w[0][m][0], &prepared(p, c, h).w[1][m][0], &s.s.hi[0][0], &s.s.lo[0][0]);
+      else
+        split_dot<Products, 132, 1, 16, 1, D>(v, &s.operand.hi[m][0], &s.operand.lo[m][0], &s.s.hi[0][0], &s.s.lo[0][0]);
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = m + row(i), j = col(i);
+        const float delta = z.u[r][slice + j] - v[i];
+        z.delta[r][slice + j] = delta;
+        stage_split<Products>(s.d, r, j, delta);
+      }
+    }
+    // All WS readers finish before state is overwritten. The same barrier
+    // publishes delta and releases the reusable operand allocation.
+    __syncthreads();
+    if constexpr (!Cached) {
+      for (int x = tid; x < C * D; x += 256) {
+        const int r = x / D, d = x % D;
+        stage_split<Products>(s.operand, r, d, s.decay[r] * p.k[(input_row(c, r) * 16 + h / 2) * D + d]);
+      }
+      __syncthreads();
+    }
+    const int m = warp * 16;
+    float v[4] = {};
+    if constexpr (Cached)
+      split_dot<Products, 1, 128, 16, 1, C>(v, &prepared(p, c, h).k[0][0][m], &prepared(p, c, h).k[1][0][m], &s.d.hi[0][0], &s.d.lo[0][0]);
+    else
+      split_dot<Products, 1, 132, 16, 1, C>(v, &s.operand.hi[0][m], &s.operand.lo[0][m], &s.d.hi[0][0], &s.d.lo[0][0]);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int r = m + row(i), j = col(i);
+      const float value = gamma * s.state[r][j] + v[i];
+      s.state[r][j] = value;
+      stage_split<Products>(s.s, r, j, value);
+    }
+    __syncthreads();
+  }
+  for (int x = tid; x < D * 8; x += 256)
+    p.final_state[state_at + (x / 8) * D + slice + x % 8] = s.state[x / 8][x % 8];
+}
+
+struct SplitOutput { SplitTile<32, 132> a; SplitTile<D, 40> b; float gamma[32]; };
+
+template <int Products>
+__device__ void split_output(const Qw4GdnPrefillParams& p, SplitOutput& s) {
+  const int tid = threadIdx.x & 255, warp = tid / 32;
+  const int m0 = ((blockIdx.x % 8) / 4) * 32, n0 = (blockIdx.x % 4) * 32;
+  const uint32_t c = blockIdx.x / 8, h = blockIdx.y;
+  auto& z = chunk(p, c, h);
+  if (tid < 32) s.gamma[tid] = expf(z.g[m0 + tid]);
+  __syncthreads();
+  for (int x = tid; x < 32 * D; x += 256)
+    stage_split<Products>(s.a, x / D, x % D, s.gamma[x / D] * p.q[(input_row(c, m0 + x / D) * 16 + h / 2) * D + x % D]);
+  for (int x = tid; x < D * 32; x += 256)
+    stage_split<Products>(s.b, x / 32, x % 32, z.state[x / 32][n0 + x % 32]);
+  __syncthreads();
+  const int m = (warp / 4) * 16, n = (warp % 4) * 8;
+  float inter[4] = {}, intra[4] = {};
+  split_dot<Products, 132, 1, 40, 1, D>(inter, &s.a.hi[m][0], &s.a.lo[m][0], &s.b.hi[0][n], &s.b.lo[0][n]);
+  __syncthreads();
+  for (int x = tid; x < 32 * C; x += 256)
+    stage_split<Products>(s.a, x / C, x % C, z.qk[m0 + x / C][x % C]);
+  for (int x = tid; x < C * 32; x += 256)
+    stage_split<Products>(s.b, x / 32, x % 32, z.delta[x / 32][n0 + x % 32]);
+  __syncthreads();
+  split_dot<Products, 132, 1, 40, 1, C>(intra, &s.a.hi[m][0], &s.a.lo[m][0], &s.b.hi[0][n], &s.b.lo[0][n]);
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint64_t at = (input_row(c, m0 + m + row(i)) * 32 + h) * D + n0 + n + col(i);
+    const float v = inter[i] + intra[i];
+    p.raw_output[at] = v;
+    const uint32_t bits = __float_as_uint(v);
+    p.output[at] = __uint_as_float((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
+  }
+}
+}  // namespace
+
+static_assert(sizeof(SplitFactors) == 84992 && sizeof(SplitWu) == 56064);
+static_assert(sizeof(SplitScan<false>) == 96512 && sizeof(SplitScan<true>) == 29984);
+static_assert(sizeof(SplitOutput) == 74880);
+TILED_ENTRY(presplit256_factors, 256, SplitFactors, (split_factors<Products>(p, s)));
+TILED_ENTRY(presplit256_solve, 256, SolveTiles, (solve_tiles<Products, 256, true, true>(p, s)));
+TILED_ENTRY(presplit256_wu, 256, SplitWu, (split_wu<Products, false>(p, s)));
+TILED_ENTRY(presplit256_scan, 256, SplitScan<false>, (split_scan<Products, false>(p, s)));
+TILED_ENTRY(presplit256_output, 256, SplitOutput, (split_output<Products>(p, s)));
+TILED_ENTRY(cached256_wu, 256, SplitWu, (split_wu<Products, true>(p, s)));
+TILED_ENTRY(cached256_scan, 256, SplitScan<true>, (split_scan<Products, true>(p, s)));

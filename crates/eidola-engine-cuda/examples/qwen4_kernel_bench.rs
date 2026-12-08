@@ -5,7 +5,7 @@
 //!
 //! `--gdn-chunk` runs only the standalone 64-token chunk forward experiment:
 //! 1×512, 1×2048, 8×2048 and 1×16384, device-event graph timings per stage and
-//! total, every launch variant, roofline operation/traffic models, and raw
+//! total, baseline/prefetch256/presplit256/cached256, operation/traffic models, and raw
 //! bit equality to the baseline plus serial/reference/batch/split checks.
 //! `--gdn-tf32-one` also runs the single-TF32 diagnostic; default is three.
 //! Timings cap samples and replay counts to bound the complete matrix. It needs

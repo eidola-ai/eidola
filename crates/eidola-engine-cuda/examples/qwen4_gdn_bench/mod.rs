@@ -205,7 +205,9 @@ pub fn run(dir: &KernelDir, iters: u32, diagnostic: bool) {
             d: &mem,
             keep: Vec::new(),
         };
-        let scratch = gdn::scratch_bytes(w32(sequences), w32(tokens)).unwrap();
+        let scratch = Variant::Cached256
+            .scratch_bytes(w32(sequences), w32(tokens))
+            .unwrap();
         let mut p = Params {
             q: arena.put(&bytes_of(&input.q)),
             k: arena.put(&bytes_of(&input.k)),
@@ -280,7 +282,8 @@ pub fn run(dir: &KernelDir, iters: u32, diagnostic: bool) {
             p.tf32_products = products;
             let mut baseline: Option<(Vec<f32>, Vec<f32>)> = None;
             let mut candidates = Vec::new();
-            for variant in gdn::VARIANTS {
+            for variant in gdn::BENCH_VARIANTS {
+                let scratch = variant.scratch_bytes(w32(sequences), w32(tokens)).unwrap();
                 p.variant = variant as u32;
                 let name = variant.name();
                 let mut eligible = true;

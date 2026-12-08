@@ -9,6 +9,7 @@ pub const IMAGE: &str = "qwen4_gdn_prefill";
 pub const CHUNK: usize = 64;
 pub const DIM: usize = 128;
 pub const CHUNK_BYTES: usize = 196_864;
+pub const PREPARED_BYTES: usize = 131_072;
 pub const STAGES: [&str; 4] = ["factors", "wu", "scan", "output"];
 
 #[repr(C)]
@@ -48,7 +49,7 @@ pub fn scratch_bytes(sequences: u32, tokens: u32) -> Option<usize> {
         .checked_mul(32 * CHUNK_BYTES)
 }
 
-/// Launch geometry is independent of shape and precision. All forms use the
+/// Launch geometry is independent of precision. All forms use the
 /// same scalar operations and the same per-element MMA instruction sequence.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -57,13 +58,24 @@ pub enum Variant {
     Wide256 = 1,
     Sliced128 = 2,
     Prefetch256 = 3,
+    Presplit256 = 4,
+    Cached256 = 5,
 }
 
-pub const VARIANTS: [Variant; 4] = [
+pub const VARIANTS: [Variant; 6] = [
     Variant::Baseline,
     Variant::Wide256,
     Variant::Sliced128,
     Variant::Prefetch256,
+    Variant::Presplit256,
+    Variant::Cached256,
+];
+
+pub const BENCH_VARIANTS: [Variant; 4] = [
+    Variant::Baseline,
+    Variant::Prefetch256,
+    Variant::Presplit256,
+    Variant::Cached256,
 ];
 
 impl Variant {
@@ -73,6 +85,8 @@ impl Variant {
             Self::Wide256 => "wide256",
             Self::Sliced128 => "sliced128",
             Self::Prefetch256 => "prefetch256",
+            Self::Presplit256 => "presplit256",
+            Self::Cached256 => "cached256",
         }
     }
 
@@ -86,7 +100,7 @@ impl Variant {
     pub fn threads(self) -> u32 {
         match self {
             Self::Baseline | Self::Sliced128 => 128,
-            Self::Wide256 | Self::Prefetch256 => 256,
+            Self::Wide256 | Self::Prefetch256 | Self::Presplit256 | Self::Cached256 => 256,
         }
     }
 
@@ -98,6 +112,8 @@ impl Variant {
             Self::Wide256 => &[42_752, 16_640, 28_160, 52_480, 37_504],
             Self::Sliced128 => &[42_752, 16_640, 24_064, 46_336, 29_312],
             Self::Prefetch256 => &[42_752, 16_640, 28_160, 46_336, 37_504],
+            Self::Presplit256 => &[84_992, 16_640, 56_064, 96_512, 74_880],
+            Self::Cached256 => &[84_992, 16_640, 56_064, 29_984, 74_880],
         }
     }
 
@@ -107,7 +123,26 @@ impl Variant {
             Self::Baseline => (128, 16, 64, 32),
             Self::Wide256 => (32, 16, 32, 32),
             Self::Sliced128 => (16, 8, 32, 16),
-            Self::Prefetch256 => (32, 8, 32, 32),
+            Self::Prefetch256 | Self::Presplit256 | Self::Cached256 => (32, 8, 32, 32),
+        }
+    }
+
+    /// Cached operands follow the original scratch array; all original record
+    /// offsets remain identical for the comparison variants.
+    pub fn scratch_bytes(self, sequences: u32, tokens: u32) -> Option<usize> {
+        let base = scratch_bytes(sequences, tokens)?;
+        if self == Self::Cached256 {
+            base.checked_add((base / CHUNK_BYTES).checked_mul(PREPARED_BYTES)?)
+        } else {
+            Some(base)
+        }
+    }
+
+    fn entry_variant(self, stage: &str) -> Self {
+        if self == Self::Cached256 && !matches!(stage, "wu" | "scan") {
+            Self::Presplit256
+        } else {
+            self
         }
     }
 }
@@ -116,6 +151,9 @@ pub fn grids(p: &Params) -> Result<[[u32; 3]; 4]> {
     let bad = || CudaError::new("GDN prefill: invalid whole-chunk shape or pointers");
     scratch_bytes(p.sequences, p.tokens).ok_or_else(bad)?;
     let variant = Variant::from_id(p.variant)?;
+    variant
+        .scratch_bytes(p.sequences, p.tokens)
+        .ok_or_else(bad)?;
     let (wu, scan, rows, cols) = variant.slices();
     let chunks = p.sequences.checked_mul(p.tokens / 64).ok_or_else(bad)?;
     let factors = chunks
@@ -191,13 +229,13 @@ pub fn stage_work(p: &Params) -> Result<[StageWork; 4]> {
         // Four dot CTAs and a separately sliced solve; A is stored in W.
         (5 * c * d + 8 * c + solve_ctas * c * c, 3 * c * c + c)
     };
-    let read = [
+    let mut read = [
         chunks * factor_read,
         chunks * ((d / wu) * (c * c + 2 * c) + 2 * c * d),
         chunks * ((d / scan) * (2 * c * d + c) + c * d) + heads * d * d,
         chunks * (c / rows) * (d / cols) * (rows * d + rows * c + d * cols + c * cols + rows),
     ];
-    let write = [
+    let mut write = [
         chunks * factor_write,
         chunks * 2 * c * d,
         chunks * (d * d + c * d) + heads * d * d,
@@ -211,7 +249,7 @@ pub fn stage_work(p: &Params) -> Result<[StageWork; 4]> {
     ];
     let triangle = c * (c - 1) / 2;
     // Gate differences are counted once per row when reused within a CTA.
-    let scalar = [
+    let mut scalar = [
         // The solve has C choose 3 FMAs; masked KK/QK gates retain their order.
         (if variant == Variant::Baseline {
             c
@@ -233,18 +271,34 @@ pub fn stage_work(p: &Params) -> Result<[StageWork; 4]> {
             + 2 * d * d,
         (d / cols) * c * d + c * d,
     ];
+    let mut residual = tensor.map(|flops| chunks * flops / 2048 * 192);
+    if matches!(variant, Variant::Presplit256 | Variant::Cached256) {
+        // Count each staged element, including duplicated tiles and the final
+        // state's split. Global cached pairs count as two addressed words.
+        residual = [
+            chunks * 5 * c * d,
+            chunks * ((d / wu) * c * c + 2 * c * d),
+            chunks * ((d / scan) * 2 * c * d + c * d + d * d) + heads * d * d,
+            chunks * (c / rows) * (d / cols) * (rows * (d + c) + cols * (d + c)),
+        ];
+    }
+    if variant == Variant::Cached256 {
+        // W/U also prepares decayed K and W once for all scan slices.
+        let planes = if p.tf32_products == 3 { 2 } else { 1 };
+        read[2] = chunks * ((d / scan) * (planes * 2 * c * d + 1) + c * d) + heads * d * d;
+        write[1] += chunks * 4 * c * d;
+        scalar[1] += c * d + (d / wu) * c;
+        scalar[2] = c * d + 2 * d * d;
+        residual[1] += chunks * 2 * c * d;
+        residual[2] = chunks * (c * d + d * d) + heads * d * d;
+    }
     Ok(std::array::from_fn(|i| StageWork {
         global_read_bytes: read[i] * 4,
         global_write_bytes: write[i] * 4,
         logical_tensor_flops: chunks * tensor[i],
         issued_tensor_flops: chunks * tensor[i] * u64::from(p.tf32_products),
         scalar_flops: chunks * scalar[i],
-        // Each m16n8k8 instruction group converts 128 A and 64 B operands.
-        tf32_residual_flops: if p.tf32_products == 3 {
-            chunks * tensor[i] / 2048 * 192
-        } else {
-            0
-        },
+        tf32_residual_flops: if p.tf32_products == 3 { residual[i] } else { 0 },
     }))
 }
 
@@ -262,13 +316,13 @@ impl Prefill {
             } else {
                 &["factors", "solve", "wu", "scan", "output"]
             };
-            let prefix = if variant == Variant::Baseline {
-                String::new()
-            } else {
-                format!("{}_", variant.name())
-            };
             let mut kernels = Vec::new();
             for (stage, &smem) in stages.iter().zip(variant.shared_bytes()) {
+                let prefix = if variant == Variant::Baseline {
+                    String::new()
+                } else {
+                    format!("{}_", variant.entry_variant(stage).name())
+                };
                 let k = module.bound_kernel(IMAGE, &format!("eidola_qwen4_gdn_{prefix}{stage}"))?;
                 let meta = k.meta();
                 if meta.params_bytes != 96
@@ -290,6 +344,7 @@ impl Prefill {
     ///
     /// # Safety
     /// All pointers name disjoint allocations of the sizes in the C++ ABI;
+    /// scratch has at least [`Variant::scratch_bytes`] bytes for this variant.
     /// all inputs and intermediates are finite, keys are normalized, beta is in
     /// [0,1], log decays are nonpositive, and predecessors complete
     /// on this stream. Initial state is immutable across replays.
@@ -706,6 +761,136 @@ mod tests {
                     }
                 }
                 assert_eq!(serial.map(f32::to_bits), cooperative.map(f32::to_bits));
+                let mut phased = std::array::from_fn::<_, CHUNK, _>(|r| {
+                    if r > column {
+                        -a[r * CHUNK + column]
+                    } else if r == column {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                });
+                for j in column + 1..32 {
+                    let solved = phased[j];
+                    for r in j + 1..32 {
+                        phased[r] = (-a[r * CHUNK + j]).mul_add(solved, phased[r]);
+                    }
+                    for r in 32..CHUNK {
+                        phased[r] = (-a[r * CHUNK + j]).mul_add(solved, phased[r]);
+                    }
+                }
+                for j in (column + 1).max(32)..CHUNK - 1 {
+                    let solved = phased[j];
+                    for r in j + 1..CHUNK {
+                        phased[r] = (-a[r * CHUNK + j]).mul_add(solved, phased[r]);
+                    }
+                }
+                assert_eq!(serial.map(f32::to_bits), phased.map(f32::to_bits));
+            }
+        }
+    }
+
+    #[test]
+    fn finite_tf32_rounding_matches_rna_at_every_bucket_boundary() {
+        // Independent arithmetic oracle: exercise both signs, all finite
+        // exponents and all retained mantissas on either side of the RNA tie.
+        // The discarded bits between these boundaries are monotonic.
+        for exponent in 0..255u32 {
+            let power = if exponent == 0 {
+                -136
+            } else {
+                i32::try_from(exponent).unwrap() - 137
+            };
+            let unit = 2.0f64.powi(power);
+            for sign in [0, 0x8000_0000] {
+                for mantissa in 0..1024 {
+                    for tail in [0, 0x0fff, 0x1000, 0x1001, 0x1fff] {
+                        let x = f32::from_bits(sign | (exponent << 23) | (mantissa << 13) | tail);
+                        #[allow(clippy::cast_possible_truncation)]
+                        let expected = ((f64::from(x) / unit).round() * unit) as f32;
+                        assert_eq!(tf32(x).to_bits(), expected.to_bits(), "{x:e}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_origins_do_not_make_scaled_mma_operands_tf32_exact() {
+        // Every finite widened BF16 has an exactly zero residual, including
+        // signed zero and subnormals. None of the matrix products uses raw V
+        // or raw beta: their product is formed in f32 before the split.
+        for bits in 0..=u16::MAX {
+            let x = f32::from_bits(u32::from(bits) << 16);
+            if x.is_finite() {
+                assert_eq!(tf32(x).to_bits(), x.to_bits());
+                assert_eq!(tf32(x - tf32(x)), 0.0);
+            }
+        }
+        let beta = f32::from_bits(0x3f7f_0000);
+        let v = f32::from_bits(0x3f81_0000);
+        let normalized = 1.0 / 3.0f32.sqrt();
+        let gamma = (-0.01f32).exp();
+        for x in [beta * v, normalized, normalized / 128.0f32.sqrt(), gamma] {
+            assert_ne!(tf32(x - tf32(x)), 0.0, "operand {x}");
+        }
+        // Splitting an input before scaling changes the operand expansion.
+        assert_ne!(tf32(beta * v).to_bits(), (beta * tf32(v)).to_bits());
+    }
+
+    #[test]
+    fn staged_pairs_preserve_fragment_operands_in_both_orientations() {
+        let mut seed = 918;
+        let mut input = noise(128 * 132, &mut seed);
+        // Exercise RNA ties, both signs, exact values and underflow to zero.
+        for (x, bits) in input.iter_mut().zip([
+            0u32,
+            0x8000_0000,
+            1,
+            0x8000_0001,
+            0x3f80_1000,
+            0xbf80_1000,
+            0x3f80_0000,
+            0x0080_0001,
+        ]) {
+            *x = f32::from_bits(bits);
+        }
+        let staged: Vec<_> = input
+            .iter()
+            .map(|&x| [tf32(x).to_bits(), tf32(x - tf32(x)).to_bits()])
+            .collect();
+        // These are the actual A/B strides of all shared and cached products.
+        for (ar, ak, bk, bc, depth) in [
+            (132, 1, 1, 132, 128),
+            (68, 1, 40, 1, 64),
+            (132, 1, 16, 1, 128),
+            (128, 1, 16, 1, 128),
+            (1, 132, 16, 1, 64),
+            (1, 128, 16, 1, 64),
+            (132, 1, 40, 1, 128),
+            (132, 1, 40, 1, 64),
+        ] {
+            for lane in 0..32 {
+                let (group, sublane) = (lane / 4, lane % 4);
+                let a_base = group * ar + sublane * ak;
+                let b_base = sublane * bk + group * bc;
+                for k in (0..depth).step_by(8) {
+                    for i in 0..6 {
+                        let (at, x) = if i < 4 {
+                            (
+                                a_base + (i % 2) * 8 * ar + (k + (i / 2) * 4) * ak,
+                                input
+                                    [(group + (i % 2) * 8) * ar + (k + sublane + (i / 2) * 4) * ak],
+                            )
+                        } else {
+                            (
+                                b_base + (k + (i - 4) * 4) * bk,
+                                input[(k + sublane + (i - 4) * 4) * bk + group * bc],
+                            )
+                        };
+                        assert_eq!(staged[at], [tf32(x).to_bits(), tf32(x - tf32(x)).to_bits()]);
+                    }
+                }
             }
         }
     }
@@ -743,7 +928,9 @@ mod tests {
                     Variant::Baseline => [1024, 1024, 256, 4096],
                     Variant::Wide256 => [4096, 4096, 256, 8192],
                     Variant::Sliced128 => [4096, 8192, 512, 16384],
-                    Variant::Prefetch256 => [4096, 4096, 512, 8192],
+                    Variant::Prefetch256 | Variant::Presplit256 | Variant::Cached256 => {
+                        [4096, 4096, 512, 8192]
+                    }
                 }
             );
             let work = stage_work(&p).unwrap();
@@ -758,7 +945,12 @@ mod tests {
             let doubled = stage_work(&Params { sequences: 2, ..p }).unwrap();
             assert_eq!(doubled[2].global_read_bytes, 2 * work[2].global_read_bytes);
         }
-        p.variant = 4;
+        assert_eq!(Variant::Cached256.scratch_bytes(1, 2048), Some(335_806_464));
+        assert_eq!(
+            Variant::Presplit256.scratch_bytes(1, 2048),
+            scratch_bytes(1, 2048)
+        );
+        p.variant = 6;
         assert!(grids(&p).is_err());
         p.variant = Variant::Prefetch256 as u32;
         p.tokens = 64;
