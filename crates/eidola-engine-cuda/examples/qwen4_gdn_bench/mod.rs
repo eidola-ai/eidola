@@ -186,7 +186,66 @@ fn timing(mem: &GpuMemory, iters: u32, repeats: u32, f: &mut dyn FnMut()) -> (f6
     (samples[samples.len() / 2], samples[0])
 }
 
+/// One forward for kernel profilers, without graph replay or reference work.
+pub fn profile(dir: &KernelDir, args: &[String]) {
+    if args.len() != 4 {
+        fail("--gdn-profile requires variant sequences tokens tf32-products");
+    }
+    let variant = gdn::VARIANTS
+        .into_iter()
+        .find(|v| v.name() == args[0])
+        .unwrap_or_else(|| fail("unknown GDN variant"));
+    let parse = |i: usize| args[i].parse::<u32>().unwrap_or_else(|e| fail(e));
+    let (sequences, tokens, products) = (parse(1), parse(2), parse(3));
+    let scratch = variant
+        .scratch_bytes(sequences, tokens)
+        .unwrap_or_else(|| fail("invalid GDN shape"));
+    let input = Inputs::new(sequences as usize, tokens as usize);
+    let count = sequences as usize * tokens as usize * 32 * DIM;
+    let state_count = sequences as usize * 32 * DIM * DIM;
+    let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
+    let chunk = Prefill::load(&gpu, dir).unwrap_or_else(|e| fail(e));
+    let mem = GpuMemory::new(gpu, dir).unwrap_or_else(|e| fail(e));
+    let mut arena = Arena {
+        d: &mem,
+        keep: Vec::new(),
+    };
+    let p = Params {
+        q: arena.put(&bytes_of(&input.q)),
+        k: arena.put(&bytes_of(&input.k)),
+        v: arena.put(&bytes_of(&input.v)),
+        beta: arena.put(&bytes_of(&input.beta)),
+        log_decay: arena.put(&bytes_of(&input.g)),
+        initial: arena.put(&bytes_of(&input.initial)),
+        final_state: arena.zeroed(state_count * 4),
+        output: arena.zeroed(count * 4),
+        raw_output: arena.zeroed(count * 4),
+        scratch: arena.zeroed(scratch),
+        sequences,
+        tokens,
+        tf32_products: products,
+        variant: variant as u32,
+    };
+    // SAFETY: independent allocations satisfy the complete forward contract.
+    unsafe { chunk.run(mem.gpu(), &p) }.unwrap_or_else(|e| fail(e));
+    mem.synchronize().unwrap_or_else(|e| fail(e));
+}
+
 pub fn run(dir: &KernelDir, iters: u32, diagnostic: bool) {
+    run_impl(dir, iters, diagnostic, false);
+}
+
+pub fn run_bf16(dir: &KernelDir, iters: u32) {
+    run_impl(dir, iters, true, true);
+}
+
+fn run_impl(dir: &KernelDir, iters: u32, diagnostic: bool, bf16_operands: bool) {
+    let variants: &[Variant] = if bf16_operands {
+        &[Variant::UmmaBf16]
+    } else {
+        &gdn::BENCH_VARIANTS
+    };
+
     let started = std::time::Instant::now();
     let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
     let chunk = Prefill::load(&gpu, dir).unwrap_or_else(|e| fail(e));
@@ -205,8 +264,10 @@ pub fn run(dir: &KernelDir, iters: u32, diagnostic: bool) {
             d: &mem,
             keep: Vec::new(),
         };
-        let scratch = Variant::Cached256
-            .scratch_bytes(w32(sequences), w32(tokens))
+        let scratch = variants
+            .iter()
+            .map(|v| v.scratch_bytes(w32(sequences), w32(tokens)).unwrap())
+            .max()
             .unwrap();
         let mut p = Params {
             q: arena.put(&bytes_of(&input.q)),
@@ -262,7 +323,7 @@ pub fn run(dir: &KernelDir, iters: u32, diagnostic: bool) {
         let expected_out = download(&mem, serial_out, count);
         let expected_state = download(&mem, serial_state, state_count);
         // Compute the expensive CPU oracle once, then check every candidate.
-        let oracle = (tokens == 512).then(|| {
+        let oracle = (!bf16_operands && tokens == 512).then(|| {
             let HeadInputs { q, k, v, beta, g } = input.head(tokens, 3);
             gdn::reference(
                 &Input {
@@ -277,12 +338,18 @@ pub fn run(dir: &KernelDir, iters: u32, diagnostic: bool) {
                 3,
             )
         });
-        let precisions: &[u32] = if diagnostic { &[3, 1] } else { &[3] };
+        let precisions: &[u32] = if bf16_operands {
+            &[1]
+        } else if diagnostic {
+            &[3, 1]
+        } else {
+            &[3]
+        };
         for &products in precisions {
             p.tf32_products = products;
             let mut baseline: Option<(Vec<f32>, Vec<f32>)> = None;
             let mut candidates = Vec::new();
-            for variant in gdn::BENCH_VARIANTS {
+            for &variant in variants {
                 let scratch = variant.scratch_bytes(w32(sequences), w32(tokens)).unwrap();
                 p.variant = variant as u32;
                 let name = variant.name();
@@ -306,9 +373,15 @@ pub fn run(dir: &KernelDir, iters: u32, diagnostic: bool) {
                     .all(|(o, r)| r.is_finite() && o.to_bits() == bf16(*r).to_bits());
                 valid &= same && rounding_equal;
                 eligible &= same && rounding_equal;
-                println!(
-                    "{{\"bench\":\"gdn_chunk_variant_equal\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"raw_and_state_equal\":{same},\"bf16_rounding_equal\":{rounding_equal}}}"
-                );
+                if bf16_operands {
+                    println!(
+                        "{{\"bench\":\"gdn_chunk_precision\",\"variant\":\"{name}\",\"operand_precision\":\"bf16\",\"state_precision\":\"f32\",\"sequences\":{sequences},\"tokens\":{tokens},\"bf16_rounding_equal\":{rounding_equal}}}"
+                    );
+                } else {
+                    println!(
+                        "{{\"bench\":\"gdn_chunk_variant_equal\",\"variant\":\"{name}\",\"sequences\":{sequences},\"tokens\":{tokens},\"tf32_products\":{products},\"raw_and_state_equal\":{same},\"bf16_rounding_equal\":{rounding_equal}}}"
+                    );
+                }
                 let (out_max, out_rel) = errors(&out, &expected_out);
                 let (state_max, state_rel) = errors(&state, &expected_state);
                 let pass = out_max <= 0.004 && state_max <= 0.0005 && state_rel <= 0.0001;

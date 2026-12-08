@@ -14,8 +14,12 @@
 // Output holds BF16-rounded values widened to f32; raw_output is unrounded.
 // tf32_products is 3 (hi/lo expansion) or 1 (precision experiment).
 // variant: 0 baseline, 1 wide256, 2 sliced128, 3 prefetch256, 4 presplit256,
-// 5 cached256. The host binds
-// matching entry points. Factors temporarily use w[:, :64] for the KK factor.
+// 5 cached256, 6 compact256, 7 umma, 8 umma_cached, 9 umma_bf16.
+// umma_bf16 requires tf32_products=1 and keeps accumulation/state f32;
+// its output uses one accumulator for both terms.
+// The host binds
+// matching entry points. The tiled WMMA factors temporarily use w[:, :64]
+// for the KK factor; UMMA factors solve the inverse in shared memory.
 struct Qw4GdnPrefillParams {
   const float *q, *k, *v, *beta, *log_decay, *initial;
   float *final_state, *output, *raw_output;
@@ -39,10 +43,18 @@ struct Qw4GdnChunk {
 };
 static_assert(sizeof(Qw4GdnChunk) == 196864);
 
-// cached256 appends one prepared record per chunk/head after the entire array
-// of Qw4GdnChunk records. Other variants use only the original scratch prefix.
+// cached256 and umma_cached append one prepared record per chunk/head after
+// the entire Qw4GdnChunk array. cached256 uses the row-major arrays below;
+// umma_cached stores K-major SW128 W[64,128] and decayed K[128,64] planes.
 struct alignas(8) Qw4GdnSplit { float hi, lo; };
 struct Qw4GdnPrepared {
   float w[2][64][128], k[2][64][128];
 };
 static_assert(sizeof(Qw4GdnSplit) == 8 && sizeof(Qw4GdnPrepared) == 131072);
+
+// Packed BF16 SW128 operands stored as raw words; state remains f32.
+struct Qw4GdnBf16Prepared {
+  float w[1][64][64], k[1][64][64];
+  float padding[64];
+};
+static_assert(sizeof(Qw4GdnBf16Prepared) == 33024);

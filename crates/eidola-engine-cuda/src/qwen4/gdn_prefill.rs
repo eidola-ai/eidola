@@ -10,6 +10,7 @@ pub const CHUNK: usize = 64;
 pub const DIM: usize = 128;
 pub const CHUNK_BYTES: usize = 196_864;
 pub const PREPARED_BYTES: usize = 131_072;
+pub const BF16_PREPARED_BYTES: usize = 33_024;
 pub const STAGES: [&str; 4] = ["factors", "wu", "scan", "output"];
 
 #[repr(C)]
@@ -49,8 +50,8 @@ pub fn scratch_bytes(sequences: u32, tokens: u32) -> Option<usize> {
         .checked_mul(32 * CHUNK_BYTES)
 }
 
-/// Launch geometry is independent of precision. All forms use the
-/// same scalar operations and the same per-element MMA instruction sequence.
+/// TF32 forms preserve the scalar operations and per-element MMA sequence.
+/// The explicit BF16 diagnostic uses separate operand rounding and geometry.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Variant {
@@ -60,22 +61,34 @@ pub enum Variant {
     Prefetch256 = 3,
     Presplit256 = 4,
     Cached256 = 5,
+    Compact256 = 6,
+    Umma = 7,
+    UmmaCached = 8,
+    /// BF16 operands, f32 accumulation and state; diagnostic only.
+    UmmaBf16 = 9,
 }
 
-pub const VARIANTS: [Variant; 6] = [
+pub const VARIANTS: [Variant; 10] = [
     Variant::Baseline,
     Variant::Wide256,
     Variant::Sliced128,
     Variant::Prefetch256,
     Variant::Presplit256,
     Variant::Cached256,
+    Variant::Compact256,
+    Variant::Umma,
+    Variant::UmmaCached,
+    Variant::UmmaBf16,
 ];
 
-pub const BENCH_VARIANTS: [Variant; 4] = [
+pub const BENCH_VARIANTS: [Variant; 7] = [
     Variant::Baseline,
     Variant::Prefetch256,
     Variant::Presplit256,
     Variant::Cached256,
+    Variant::Compact256,
+    Variant::Umma,
+    Variant::UmmaCached,
 ];
 
 impl Variant {
@@ -87,6 +100,10 @@ impl Variant {
             Self::Prefetch256 => "prefetch256",
             Self::Presplit256 => "presplit256",
             Self::Cached256 => "cached256",
+            Self::Compact256 => "compact256",
+            Self::Umma => "umma",
+            Self::UmmaCached => "umma_cached",
+            Self::UmmaBf16 => "umma_bf16",
         }
     }
 
@@ -100,20 +117,39 @@ impl Variant {
     pub fn threads(self) -> u32 {
         match self {
             Self::Baseline | Self::Sliced128 => 128,
-            Self::Wide256 | Self::Prefetch256 | Self::Presplit256 | Self::Cached256 => 256,
+            Self::Wide256
+            | Self::Prefetch256
+            | Self::Presplit256
+            | Self::Cached256
+            | Self::Compact256
+            | Self::Umma
+            | Self::UmmaCached
+            | Self::UmmaBf16 => 256,
+        }
+    }
+
+    fn solve_columns(self) -> u32 {
+        if matches!(self, Self::Compact256 | Self::Umma | Self::UmmaCached) {
+            32
+        } else {
+            self.threads() / 32
         }
     }
 
     /// Entry order is factors, optional solve, W/U, scan, output. The factor
-    /// stage includes both launches; its temporary A occupies the W allocation.
+    /// stage includes the solve. Separate WMMA solves use W for temporary A;
+    /// the baseline and UMMA factors solve it within the factor CTA.
     pub fn shared_bytes(self) -> &'static [u32] {
         match self {
             Self::Baseline => &[102_912, 51_200, 87_040, 81_920],
             Self::Wide256 => &[42_752, 16_640, 28_160, 52_480, 37_504],
             Self::Sliced128 => &[42_752, 16_640, 24_064, 46_336, 29_312],
             Self::Prefetch256 => &[42_752, 16_640, 28_160, 46_336, 37_504],
-            Self::Presplit256 => &[84_992, 16_640, 56_064, 96_512, 74_880],
-            Self::Cached256 => &[84_992, 16_640, 56_064, 29_984, 74_880],
+            Self::Presplit256 => &[84_992, 16_640, 56_064, 84_224, 74_880],
+            Self::Cached256 => &[84_992, 16_640, 56_064, 17_696, 74_880],
+            Self::Compact256 => &[42_752, 16_640, 28_416, 54_528, 37_504],
+            Self::Umma | Self::UmmaCached => &[36_864, 36_864, 99_328, 100_352],
+            Self::UmmaBf16 => &[36_864, 36_864, 37_888, 19_456],
         }
     }
 
@@ -124,6 +160,9 @@ impl Variant {
             Self::Wide256 => (32, 16, 32, 32),
             Self::Sliced128 => (16, 8, 32, 16),
             Self::Prefetch256 | Self::Presplit256 | Self::Cached256 => (32, 8, 32, 32),
+            Self::Compact256 => (32, 16, 32, 32),
+            Self::Umma | Self::UmmaCached => (64, 16, 64, 128),
+            Self::UmmaBf16 => (64, 16, 64, 64),
         }
     }
 
@@ -131,8 +170,12 @@ impl Variant {
     /// offsets remain identical for the comparison variants.
     pub fn scratch_bytes(self, sequences: u32, tokens: u32) -> Option<usize> {
         let base = scratch_bytes(sequences, tokens)?;
-        if self == Self::Cached256 {
-            base.checked_add((base / CHUNK_BYTES).checked_mul(PREPARED_BYTES)?)
+        if matches!(self, Self::Cached256 | Self::UmmaCached | Self::UmmaBf16) {
+            let bytes = match self {
+                Self::UmmaBf16 => BF16_PREPARED_BYTES,
+                _ => PREPARED_BYTES,
+            };
+            base.checked_add((base / CHUNK_BYTES).checked_mul(bytes)?)
         } else {
             Some(base)
         }
@@ -141,6 +184,8 @@ impl Variant {
     fn entry_variant(self, stage: &str) -> Self {
         if self == Self::Cached256 && !matches!(stage, "wu" | "scan") {
             Self::Presplit256
+        } else if self == Self::UmmaCached && !matches!(stage, "wu" | "scan") {
+            Self::Umma
         } else {
             self
         }
@@ -157,7 +202,16 @@ pub fn grids(p: &Params) -> Result<[[u32; 3]; 4]> {
     let (wu, scan, rows, cols) = variant.slices();
     let chunks = p.sequences.checked_mul(p.tokens / 64).ok_or_else(bad)?;
     let factors = chunks
-        .checked_mul(if variant == Variant::Baseline { 1 } else { 4 })
+        .checked_mul(
+            if matches!(
+                variant,
+                Variant::Baseline | Variant::Umma | Variant::UmmaCached | Variant::UmmaBf16
+            ) {
+                1
+            } else {
+                4
+            },
+        )
         .ok_or_else(bad)?;
     let wu = chunks.checked_mul(128 / wu).ok_or_else(bad)?;
     let scan = p.sequences.checked_mul(128 / scan).ok_or_else(bad)?;
@@ -167,6 +221,7 @@ pub fn grids(p: &Params) -> Result<[[u32; 3]; 4]> {
     if scan > 0x7fff_ffff
         || output > 0x7fff_ffff
         || !matches!(p.tf32_products, 1 | 3)
+        || (variant == Variant::UmmaBf16 && p.tf32_products != 1)
         || [
             p.q,
             p.k,
@@ -222,8 +277,11 @@ pub fn stage_work(p: &Params) -> Result<[StageWork; 4]> {
     let heads = u64::from(p.sequences) * 32;
     let chunks = heads * u64::from(p.tokens / 64);
     let (c, d) = (64u64, 128u64);
-    let solve_ctas = c / u64::from(variant.threads() / 32);
-    let (factor_read, factor_write) = if variant == Variant::Baseline {
+    let solve_ctas = c / u64::from(variant.solve_columns());
+    let (factor_read, factor_write) = if matches!(
+        variant,
+        Variant::Baseline | Variant::Umma | Variant::UmmaCached | Variant::UmmaBf16
+    ) {
         (2 * c * d + 2 * c, 2 * c * c + c)
     } else {
         // Four dot CTAs and a separately sliced solve; A is stored in W.
@@ -251,7 +309,10 @@ pub fn stage_work(p: &Params) -> Result<[StageWork; 4]> {
     // Gate differences are counted once per row when reused within a CTA.
     let mut scalar = [
         // The solve has C choose 3 FMAs; masked KK/QK gates retain their order.
-        (if variant == Variant::Baseline {
+        (if matches!(
+            variant,
+            Variant::Baseline | Variant::Umma | Variant::UmmaCached | Variant::UmmaBf16
+        ) {
             c
         } else {
             4 * c
@@ -282,6 +343,35 @@ pub fn stage_work(p: &Params) -> Result<[StageWork; 4]> {
             chunks * (c / rows) * (d / cols) * (rows * (d + c) + cols * (d + c)),
         ];
     }
+    if matches!(
+        variant,
+        Variant::Umma | Variant::UmmaCached | Variant::UmmaBf16
+    ) {
+        residual[0] = chunks * 2 * c * d;
+        residual[1] = chunks * ((d / wu) * c * c + 2 * c * d);
+        scalar[1] = 2 * c * d + (d / wu) * c;
+        residual[2] = chunks * ((d / scan) * 2 * c * d + d * d + c * d);
+        residual[3] = chunks * (c / rows) * (d / cols) * (rows * (d + c) + cols * (d + c));
+    }
+
+    if variant == Variant::UmmaCached {
+        let planes = if p.tf32_products == 3 { 2 } else { 1 };
+        read[1] += chunks * c * d;
+        read[2] = chunks * ((d / scan) * (planes * 2 * c * d + 1) + c * d) + heads * d * d;
+        write[1] += chunks * 3 * c * d;
+        scalar[1] += c * d + (d / wu) * c;
+        scalar[2] = c * d + 2 * d * d;
+        residual[1] += chunks * 2 * c * d;
+        residual[2] = chunks * (c * d + d * d);
+    }
+    if variant == Variant::UmmaBf16 {
+        read[1] += chunks * c * d;
+        read[2] = chunks * ((d / scan) * (c * d + 1) + c * d) + heads * d * d;
+        write[1] = chunks * 2 * c * d;
+        scalar[1] += c * d + (d / wu) * c;
+        scalar[2] = c * d + 2 * d * d;
+        scalar[3] -= c * d;
+    }
     if variant == Variant::Cached256 {
         // W/U also prepares decayed K and W once for all scan slices.
         let planes = if p.tf32_products == 3 { 2 } else { 1 };
@@ -311,7 +401,10 @@ impl Prefill {
         let module = KernelModule::load(gpu, dir, IMAGE)?;
         let mut variants = Vec::new();
         for variant in VARIANTS {
-            let stages: &[&str] = if variant == Variant::Baseline {
+            let stages: &[&str] = if matches!(
+                variant,
+                Variant::Baseline | Variant::Umma | Variant::UmmaCached | Variant::UmmaBf16
+            ) {
                 &STAGES
             } else {
                 &["factors", "solve", "wu", "scan", "output"]
@@ -340,7 +433,7 @@ impl Prefill {
     }
 
     /// Launch a stage on the ordered stream. Stages run in `STAGES` order.
-    /// Factors includes the solve launch for the tiled forms and overwrites W.
+    /// Factors includes the separate solve launch for tiled WMMA forms.
     ///
     /// # Safety
     /// All pointers name disjoint allocations of the sizes in the C++ ABI;
@@ -354,7 +447,10 @@ impl Prefill {
         if stage >= STAGES.len() {
             return Err(CudaError::new("GDN prefill: stage"));
         }
-        let extra = usize::from(variant != Variant::Baseline);
+        let extra = usize::from(!matches!(
+            variant,
+            Variant::Baseline | Variant::Umma | Variant::UmmaCached | Variant::UmmaBf16
+        ));
         let index = stage + if stage == 0 { 0 } else { extra };
         let kernels = &self.kernels[variant as usize];
         let k = kernels
@@ -364,7 +460,7 @@ impl Prefill {
         unsafe { by_value(gpu, k, p, grid[stage])? };
         if stage == 0 && extra == 1 {
             let solve = [
-                p.sequences * (p.tokens / 64) * (64 / (variant.threads() / 32)),
+                p.sequences * (p.tokens / 64) * (64 / variant.solve_columns()),
                 32,
                 1,
             ];
@@ -754,6 +850,7 @@ mod tests {
                         0.0
                     }
                 });
+                let grouped = cooperative;
                 for j in column + 1..CHUNK {
                     let solved = cooperative[j];
                     for r in j + 1..CHUNK {
@@ -786,6 +883,18 @@ mod tests {
                     }
                 }
                 assert_eq!(serial.map(f32::to_bits), phased.map(f32::to_bits));
+                for group in [4, 8] {
+                    let mut candidate = grouped;
+                    for j in (column / group) * group + 1..CHUNK - 1 {
+                        if j > column {
+                            let solved = candidate[j];
+                            for r in j + 1..CHUNK {
+                                candidate[r] = (-a[r * CHUNK + j]).mul_add(solved, candidate[r]);
+                            }
+                        }
+                    }
+                    assert_eq!(serial.map(f32::to_bits), candidate.map(f32::to_bits));
+                }
             }
         }
     }
@@ -863,10 +972,12 @@ mod tests {
         for (ar, ak, bk, bc, depth) in [
             (132, 1, 1, 132, 128),
             (68, 1, 40, 1, 64),
+            (132, 1, 8, 1, 128),
             (132, 1, 16, 1, 128),
-            (128, 1, 16, 1, 128),
+            (128, 1, 8, 1, 128),
+            (1, 132, 8, 1, 64),
             (1, 132, 16, 1, 64),
-            (1, 128, 16, 1, 64),
+            (1, 128, 8, 1, 64),
             (132, 1, 40, 1, 128),
             (132, 1, 40, 1, 64),
         ] {
@@ -920,6 +1031,7 @@ mod tests {
         assert_eq!(scratch_bytes(1, 2048), Some(201_588_736));
         for variant in VARIANTS {
             p.variant = variant as u32;
+            p.tf32_products = if variant == Variant::UmmaBf16 { 1 } else { 3 };
             let grid = grids(&p).unwrap();
             let counts = grid.map(|g| g[0] * g[1]);
             assert_eq!(
@@ -931,6 +1043,9 @@ mod tests {
                     Variant::Prefetch256 | Variant::Presplit256 | Variant::Cached256 => {
                         [4096, 4096, 512, 8192]
                     }
+                    Variant::Compact256 => [4096, 4096, 256, 8192],
+                    Variant::Umma | Variant::UmmaCached => [1024, 2048, 256, 1024],
+                    Variant::UmmaBf16 => [1024, 2048, 256, 2048],
                 }
             );
             let work = stage_work(&p).unwrap();
@@ -939,7 +1054,10 @@ mod tests {
                 11_811_160_064
             );
             for w in work {
-                assert_eq!(w.issued_tensor_flops, 3 * w.logical_tensor_flops);
+                assert_eq!(
+                    w.issued_tensor_flops,
+                    u64::from(p.tf32_products) * w.logical_tensor_flops
+                );
                 assert!(w.global_read_bytes > 0 && w.global_write_bytes > 0);
             }
             let doubled = stage_work(&Params { sequences: 2, ..p }).unwrap();
@@ -947,10 +1065,19 @@ mod tests {
         }
         assert_eq!(Variant::Cached256.scratch_bytes(1, 2048), Some(335_806_464));
         assert_eq!(
+            Variant::UmmaCached.scratch_bytes(1, 2048),
+            Some(335_806_464)
+        );
+        assert_eq!(
             Variant::Presplit256.scratch_bytes(1, 2048),
             scratch_bytes(1, 2048)
         );
-        p.variant = 6;
+        p.variant = Variant::UmmaBf16 as u32;
+        p.tf32_products = 3;
+        assert!(grids(&p).is_err());
+        p.tf32_products = 1;
+        assert_eq!(Variant::UmmaBf16.scratch_bytes(1, 2048), Some(235_405_312));
+        p.variant = 10;
         assert!(grids(&p).is_err());
         p.variant = Variant::Prefetch256 as u32;
         p.tokens = 64;

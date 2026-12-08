@@ -5,9 +5,12 @@
 //!
 //! `--gdn-chunk` runs only the standalone 64-token chunk forward experiment:
 //! 1×512, 1×2048, 8×2048 and 1×16384, device-event graph timings per stage and
-//! total, baseline/prefetch256/presplit256/cached256, operation/traffic models, and raw
+//! total, WMMA and UMMA variants, operation/traffic models, and raw
 //! bit equality to the baseline plus serial/reference/batch/split checks.
+//! `--gdn-bf16` runs the separate BF16-operand diagnostic with f32 state.
 //! `--gdn-tf32-one` also runs the single-TF32 diagnostic; default is three.
+//! `--gdn-profile <variant> <sequences> <tokens> <tf32-products>` launches one
+//! standalone forward for kernel profiling, without timing or accuracy checks.
 //! Timings cap samples and replay counts to bound the complete matrix. It needs
 //! a rebuilt, manifest-pinned `qwen4_gdn_prefill` image.
 //!
@@ -184,6 +187,14 @@ fn main() {
         .unwrap_or_else(|| fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving]"));
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
+    if let Some(i) = args.iter().position(|a| a == "--gdn-profile") {
+        qwen4_gdn_bench::profile(&dir, &args[i + 1..]);
+        return;
+    }
+    if args.iter().any(|a| a == "--gdn-bf16") {
+        qwen4_gdn_bench::run_bf16(&dir, if quick { 3 } else { 9 });
+        return;
+    }
     if args.iter().any(|a| a == "--gdn-chunk") {
         qwen4_gdn_bench::run(
             &dir,

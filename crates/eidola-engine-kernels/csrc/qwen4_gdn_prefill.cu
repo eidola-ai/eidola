@@ -1,6 +1,7 @@
 // Four-stage, absolute-64-position chunk forward. Factor and output grids
 // parallelize across chunks; only the state scan follows the sequence chain.
-// Explicit f32 operations and fixed m16n8k8 tiles define the arithmetic.
+// Explicit f32 operations and ordered K8 TF32 products define the default
+// arithmetic. Separate BF16 entries use K16 products with f32 accumulation.
 #include "eidola_kernel.cuh"
 #include "qwen4_gdn_prefill.cuh"
 
@@ -607,21 +608,59 @@ __device__ Qw4GdnPrepared& prepared(const Qw4GdnPrefillParams& p, uint32_t c, ui
   return reinterpret_cast<Qw4GdnPrepared*>(end)[uint64_t(c) * 32 + h];
 }
 
-template <int Rows, int Stride>
-struct SplitTile { float hi[Rows][Stride], lo[Rows][Stride]; };
+template <int Rows, int Stride, bool Expanded = true>
+struct SplitTile {
+  float data[Expanded ? 2 : 1][Rows][Stride];
+  __device__ auto& hi() { return data[0]; }
+  __device__ auto& lo() { return data[Expanded ? 1 : 0]; }
+};
 
-template <int Products, int Rows, int Stride>
-__device__ void stage_split(SplitTile<Rows, Stride>& tile, int r, int d, float x) {
-  const auto v = split<Products>(x);
-  tile.hi[r][d] = v.hi;
-  tile.lo[r][d] = v.lo;
+template <int Products, int Rows, int Stride, bool Expanded>
+__device__ void stage_split(SplitTile<Rows, Stride, Expanded>& tile, int r, int d, float x) {
+  if constexpr (Expanded) {
+    const auto v = split<Products>(x);
+    tile.hi()[r][d] = v.hi;
+    tile.lo()[r][d] = v.lo;
+  } else tile.hi()[r][d] = x;
+}
+
+__device__ float4 load_four(const float* p) {
+  return *reinterpret_cast<const float4*>(p);
+}
+
+__device__ float4 scale_four(float4 v, float scale) {
+  return {scale * v.x, scale * v.y, scale * v.z, scale * v.w};
+}
+
+template <int Products>
+__device__ void split_four(float4 v, float* hi, float* lo) {
+  if constexpr (Products == 0) {
+    const auto bf16 = [](float x) {
+      const uint32_t bits = __float_as_uint(x);
+      return (bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16;
+    };
+    *reinterpret_cast<uint2*>(hi) = {bf16(v.x) | (bf16(v.y) << 16),
+                                   bf16(v.z) | (bf16(v.w) << 16)};
+  } else {
+    const auto a = split<Products>(v.x), b = split<Products>(v.y);
+    const auto c = split<Products>(v.z), d = split<Products>(v.w);
+    *reinterpret_cast<float4*>(hi) = {a.hi, b.hi, c.hi, d.hi};
+    *reinterpret_cast<float4*>(lo) = {a.lo, b.lo, c.lo, d.lo};
+  }
+}
+
+template <int Products, int Rows, int Stride, bool Expanded>
+__device__ void stage_four(SplitTile<Rows, Stride, Expanded>& tile, int r, int d, float4 v) {
+  static_assert(Stride % 4 == 0);
+  if constexpr (Expanded) split_four<Products>(v, &tile.hi()[r][d], &tile.lo()[r][d]);
+  else *reinterpret_cast<float4*>(&tile.hi()[r][d]) = v;
 }
 
 // Strides and depth are compile-time constants. Lane offsets are formed once;
 // paired K groups use immediate load offsets, with no per-load swizzle.
 // Separate hi/lo planes load directly into the MMA's contiguous register tuples.
 // Interleaved pairs would require register moves to assemble every fragment.
-template <int Products, int AR, int AK, int BK, int BC, int Depth>
+template <int Products, int AR, int AK, int BK, int BC, int Depth, bool RawA = false, bool RawB = false>
 __device__ void split_dot(float c[4], const float* ah, const float* al,
                          const float* bh, const float* bl) {
   const int group = (threadIdx.x % 32) / 4, lane = threadIdx.x % 4;
@@ -635,14 +674,26 @@ __device__ void split_dot(float c[4], const float* ah, const float* al,
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int offset = (i % 2) * 8 * AR + (k + (i / 2) * 4) * AK;
-      a_hi[i] = aph[offset];
-      if constexpr (Products == 3) a_lo[i] = apl[offset];
+      if constexpr (RawA) {
+        const auto v = split<Products>(aph[offset]);
+        a_hi[i] = v.hi;
+        a_lo[i] = v.lo;
+      } else {
+        a_hi[i] = aph[offset];
+        if constexpr (Products == 3) a_lo[i] = apl[offset];
+      }
     }
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
       const int offset = (k + i * 4) * BK;
-      b_hi[i] = bph[offset];
-      if constexpr (Products == 3) b_lo[i] = bpl[offset];
+      if constexpr (RawB) {
+        const auto v = split<Products>(bph[offset]);
+        b_hi[i] = v.hi;
+        b_lo[i] = v.lo;
+      } else {
+        b_hi[i] = bph[offset];
+        if constexpr (Products == 3) b_lo[i] = bpl[offset];
+      }
     }
     if constexpr (Products == 3) {
       mma(c, a_lo, b_hi);
@@ -654,17 +705,24 @@ __device__ void split_dot(float c[4], const float* ah, const float* al,
 
 // Entry metadata fixes 256 threads. Bounding tid exposes fixed staging trip
 // counts to the optimizer, including the absence of partial unroll remainders.
-struct SplitFactors { SplitTile<C, 132> k; SplitTile<16, 132> q; float g[C], beta[C]; };
+template <bool Expanded>
+struct SplitFactorsT { SplitTile<C, 132, Expanded> k; SplitTile<16, 132, Expanded> q; float g[C], beta[C]; };
 
-template <int Products>
-__device__ void split_factors(const Qw4GdnPrefillParams& p, SplitFactors& s) {
+template <int Products, bool Expanded = true>
+__device__ void split_factors(const Qw4GdnPrefillParams& p, SplitFactorsT<Expanded>& s) {
   const int tid = threadIdx.x & 255, warp = tid / 32, m = (blockIdx.x % 4) * 16;
   const uint32_t c = blockIdx.x / 4, h = blockIdx.y;
   auto& z = chunk(p, c, h);
-  for (int x = tid; x < C * D; x += 256)
-    stage_split<Products>(s.k, x / D, x % D, p.k[(input_row(c, x / D) * 16 + h / 2) * D + x % D]);
-  for (int x = tid; x < 16 * D; x += 256)
-    stage_split<Products>(s.q, x / D, x % D, p.q[(input_row(c, m + x / D) * 16 + h / 2) * D + x % D]);
+  #pragma unroll
+  for (int i = 0; i < C * D / 1024; ++i) {
+    const int x = tid * 4 + i * 1024;
+    stage_four<Products>(s.k, x / D, x % D, load_four(&p.k[(input_row(c, x / D) * 16 + h / 2) * D + x % D]));
+  }
+  #pragma unroll
+  for (int i = 0; i < 16 * D / 1024; ++i) {
+    const int x = tid * 4 + i * 1024;
+    stage_four<Products>(s.q, x / D, x % D, load_four(&p.q[(input_row(c, m + x / D) * 16 + h / 2) * D + x % D]));
+  }
   if (tid < C) {
     s.g[tid] = p.log_decay[input_row(c, tid) * 32 + h];
     s.beta[tid] = p.beta[input_row(c, tid) * 32 + h];
@@ -678,8 +736,8 @@ __device__ void split_factors(const Qw4GdnPrefillParams& p, SplitFactors& s) {
   if (m == 0 && tid < C) z.g[tid] = s.g[tid];
   const int n = warp * 8;
   float kk[4] = {}, qk[4] = {};
-  split_dot<Products, 132, 1, 1, 132, D>(kk, &s.k.hi[m][0], &s.k.lo[m][0], &s.k.hi[n][0], &s.k.lo[n][0]);
-  split_dot<Products, 132, 1, 1, 132, D>(qk, &s.q.hi[0][0], &s.q.lo[0][0], &s.k.hi[n][0], &s.k.lo[n][0]);
+  split_dot<Products, 132, 1, 1, 132, D, !Expanded, !Expanded>(kk, &s.k.hi()[m][0], &s.k.lo()[m][0], &s.k.hi()[n][0], &s.k.lo()[n][0]);
+  split_dot<Products, 132, 1, 1, 132, D, !Expanded, !Expanded>(qk, &s.q.hi()[0][0], &s.q.lo()[0][0], &s.k.hi()[n][0], &s.k.lo()[n][0]);
   #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int r = m + row(i), j = n + col(i);
@@ -689,15 +747,19 @@ __device__ void split_factors(const Qw4GdnPrefillParams& p, SplitFactors& s) {
   }
 }
 
-struct SplitWu { SplitTile<C, 68> t; SplitTile<C, 40> b; float beta[C], gamma[C], decay[C]; };
+template <bool Expanded>
+struct SplitWuT { SplitTile<C, 68, Expanded> t; SplitTile<C, 40, Expanded> b; float beta[C], gamma[C], decay[C]; };
 
-template <int Products, bool Cached>
-__device__ void split_wu(const Qw4GdnPrefillParams& p, SplitWu& s) {
+template <int Products, bool Cached, bool Expanded = true>
+__device__ void split_wu(const Qw4GdnPrefillParams& p, SplitWuT<Expanded>& s) {
   const int tid = threadIdx.x & 255, warp = tid / 32, slice = (blockIdx.x % 4) * 32;
   const uint32_t c = blockIdx.x / 4, h = blockIdx.y;
   auto& z = chunk(p, c, h);
-  for (int x = tid; x < C * C; x += 256)
-    stage_split<Products>(s.t, x / C, x % C, z.inverse[x / C][x % C]);
+  #pragma unroll
+  for (int i = 0; i < C * C / 1024; ++i) {
+    const int x = tid * 4 + i * 1024;
+    stage_four<Products>(s.t, x / C, x % C, load_four(&z.inverse[x / C][x % C]));
+  }
   if (tid < C) {
     s.beta[tid] = p.beta[input_row(c, tid) * 32 + h];
     s.gamma[tid] = expf(z.g[tid]);
@@ -705,17 +767,17 @@ __device__ void split_wu(const Qw4GdnPrefillParams& p, SplitWu& s) {
   }
   __syncthreads();
   for (int which = 0; which < 2; ++which) {
-    for (int x = tid; x < C * 32; x += 256) {
+    #pragma unroll
+    for (int i = 0; i < C * 32 / 1024; ++i) {
+      const int x = tid * 4 + i * 1024;
       const int r = x / 32, d = slice + x % 32;
       const uint64_t at = input_row(c, r);
-      const float raw = which == 0 ? p.k[(at * 16 + h / 2) * D + d] : p.v[(at * 32 + h) * D + d];
-      const float value = which == 0 ? (s.beta[r] * s.gamma[r]) * raw : s.beta[r] * raw;
-      stage_split<Products>(s.b, r, x % 32, value);
+      const float4 raw = load_four(which == 0 ? &p.k[(at * 16 + h / 2) * D + d] : &p.v[(at * 32 + h) * D + d]);
+      const float scale = which == 0 ? s.beta[r] * s.gamma[r] : s.beta[r];
+      stage_four<Products>(s.b, r, x % 32, scale_four(raw, scale));
       if constexpr (Cached) {
         if (which == 0) {
-          const auto pair = split<Products>(s.decay[r] * raw);
-          prepared(p, c, h).k[0][r][d] = pair.hi;
-          prepared(p, c, h).k[1][r][d] = pair.lo;
+          split_four<Products>(scale_four(raw, s.decay[r]), &prepared(p, c, h).k[0][r][d], &prepared(p, c, h).k[1][r][d]);
         }
       }
     }
@@ -723,7 +785,7 @@ __device__ void split_wu(const Qw4GdnPrefillParams& p, SplitWu& s) {
     for (int tile = warp; tile < 16; tile += 8) {
       const int m = (tile / 4) * 16, n = (tile % 4) * 8;
       float v[4] = {};
-      split_dot<Products, 68, 1, 40, 1, C>(v, &s.t.hi[m][0], &s.t.lo[m][0], &s.b.hi[0][n], &s.b.lo[0][n]);
+      split_dot<Products, 68, 1, 40, 1, C, !Expanded, !Expanded>(v, &s.t.hi()[m][0], &s.t.lo()[m][0], &s.b.hi()[0][n], &s.b.lo()[0][n]);
       #pragma unroll
       for (int i = 0; i < 4; ++i) {
         const int r = m + row(i), d = slice + n + col(i);
@@ -741,48 +803,51 @@ __device__ void split_wu(const Qw4GdnPrefillParams& p, SplitWu& s) {
   }
 }
 
-template <bool Cached>
+template <bool Cached, bool Expanded = true, int Width = 8>
 struct SplitScan {
-  float state[D][8];
-  SplitTile<D, 16> s;
-  SplitTile<C, 16> d;
-  SplitTile<Cached ? 1 : C, 132> operand;
+  float state[D][Width];
+  SplitTile<D, Width, Expanded> s;
+  SplitTile<C, Width, Expanded> d;
+  SplitTile<Cached ? 1 : C, 132, Expanded> operand;
   float decay[C];
 };
 
-template <int Products, bool Cached>
-__device__ void split_scan(const Qw4GdnPrefillParams& p, SplitScan<Cached>& s) {
-  const int tid = threadIdx.x & 255, warp = tid / 32, slice = (blockIdx.x % 16) * 8;
-  const uint32_t seq = blockIdx.x / 16, h = blockIdx.y, nc = p.tokens / C;
+template <int Products, bool Cached, bool Expanded = true, int Width = 8>
+__device__ void split_scan(const Qw4GdnPrefillParams& p, SplitScan<Cached, Expanded, Width>& s) {
+  const int tid = threadIdx.x & 255, warp = tid / 32, slice = (blockIdx.x % (D / Width)) * Width;
+  const uint32_t seq = blockIdx.x / (D / Width), h = blockIdx.y, nc = p.tokens / C;
   const uint64_t state_at = (uint64_t(seq) * 32 + h) * D * D;
-  for (int x = tid; x < D * 8; x += 256) {
-    const float v = p.initial[state_at + (x / 8) * D + slice + x % 8];
-    s.state[x / 8][x % 8] = v;
-    stage_split<Products>(s.s, x / 8, x % 8, v);
+  for (int x = tid; x < D * Width; x += 256) {
+    const float v = p.initial[state_at + (x / Width) * D + slice + x % Width];
+    s.state[x / Width][x % Width] = v;
+    stage_split<Products>(s.s, x / Width, x % Width, v);
   }
   __syncthreads();
   for (uint32_t ci = 0; ci < nc; ++ci) {
     const uint32_t c = seq * nc + ci;
     auto& z = chunk(p, c, h);
     const float gamma = expf(z.g[C - 1]);
-    for (int x = tid; x < D * 8; x += 256)
-      z.state[x / 8][slice + x % 8] = s.state[x / 8][x % 8];
+    for (int x = tid; x < D * Width; x += 256)
+      z.state[x / Width][slice + x % Width] = s.state[x / Width][x % Width];
     if constexpr (!Cached) {
-      for (int x = tid; x < C * D; x += 256)
-        stage_split<Products>(s.operand, x / D, x % D, z.w[x / D][x % D]);
+      #pragma unroll
+      for (int i = 0; i < C * D / 1024; ++i) {
+        const int x = tid * 4 + i * 1024;
+        stage_four<Products>(s.operand, x / D, x % D, load_four(&z.w[x / D][x % D]));
+      }
       if (tid < C) s.decay[tid] = expf(z.g[C - 1] - z.g[tid]);
       __syncthreads();
     }
-    if (warp < 4) {
-      const int m = warp * 16;
+    for (int tile = warp; tile < 4 * (Width / 8); tile += 8) {
+      const int m = (tile / (Width / 8)) * 16, n = (tile % (Width / 8)) * 8;
       float v[4] = {};
       if constexpr (Cached)
-        split_dot<Products, 128, 1, 16, 1, D>(v, &prepared(p, c, h).w[0][m][0], &prepared(p, c, h).w[1][m][0], &s.s.hi[0][0], &s.s.lo[0][0]);
+        split_dot<Products, 128, 1, Width, 1, D, false, !Expanded>(v, &prepared(p, c, h).w[0][m][0], &prepared(p, c, h).w[1][m][0], &s.s.hi()[0][n], &s.s.lo()[0][n]);
       else
-        split_dot<Products, 132, 1, 16, 1, D>(v, &s.operand.hi[m][0], &s.operand.lo[m][0], &s.s.hi[0][0], &s.s.lo[0][0]);
+        split_dot<Products, 132, 1, Width, 1, D, !Expanded, !Expanded>(v, &s.operand.hi()[m][0], &s.operand.lo()[m][0], &s.s.hi()[0][n], &s.s.lo()[0][n]);
       #pragma unroll
       for (int i = 0; i < 4; ++i) {
-        const int r = m + row(i), j = col(i);
+        const int r = m + row(i), j = n + col(i);
         const float delta = z.u[r][slice + j] - v[i];
         z.delta[r][slice + j] = delta;
         stage_split<Products>(s.d, r, j, delta);
@@ -792,56 +857,65 @@ __device__ void split_scan(const Qw4GdnPrefillParams& p, SplitScan<Cached>& s) {
     // publishes delta and releases the reusable operand allocation.
     __syncthreads();
     if constexpr (!Cached) {
-      for (int x = tid; x < C * D; x += 256) {
+      #pragma unroll
+      for (int i = 0; i < C * D / 1024; ++i) {
+        const int x = tid * 4 + i * 1024;
         const int r = x / D, d = x % D;
-        stage_split<Products>(s.operand, r, d, s.decay[r] * p.k[(input_row(c, r) * 16 + h / 2) * D + d]);
+        stage_four<Products>(s.operand, r, d, scale_four(load_four(&p.k[(input_row(c, r) * 16 + h / 2) * D + d]), s.decay[r]));
       }
       __syncthreads();
     }
-    const int m = warp * 16;
-    float v[4] = {};
-    if constexpr (Cached)
-      split_dot<Products, 1, 128, 16, 1, C>(v, &prepared(p, c, h).k[0][0][m], &prepared(p, c, h).k[1][0][m], &s.d.hi[0][0], &s.d.lo[0][0]);
-    else
-      split_dot<Products, 1, 132, 16, 1, C>(v, &s.operand.hi[0][m], &s.operand.lo[0][m], &s.d.hi[0][0], &s.d.lo[0][0]);
-    #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const int r = m + row(i), j = col(i);
-      const float value = gamma * s.state[r][j] + v[i];
-      s.state[r][j] = value;
-      stage_split<Products>(s.s, r, j, value);
+    for (int tile = warp; tile < 8 * (Width / 8); tile += 8) {
+      const int m = (tile / (Width / 8)) * 16, n = (tile % (Width / 8)) * 8;
+      float v[4] = {};
+      if constexpr (Cached)
+        split_dot<Products, 1, 128, Width, 1, C, false, !Expanded>(v, &prepared(p, c, h).k[0][0][m], &prepared(p, c, h).k[1][0][m], &s.d.hi()[0][n], &s.d.lo()[0][n]);
+      else
+        split_dot<Products, 1, 132, Width, 1, C, !Expanded, !Expanded>(v, &s.operand.hi()[0][m], &s.operand.lo()[0][m], &s.d.hi()[0][n], &s.d.lo()[0][n]);
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = m + row(i), j = n + col(i);
+        const float value = gamma * s.state[r][j] + v[i];
+        s.state[r][j] = value;
+        stage_split<Products>(s.s, r, j, value);
+      }
     }
     __syncthreads();
   }
-  for (int x = tid; x < D * 8; x += 256)
-    p.final_state[state_at + (x / 8) * D + slice + x % 8] = s.state[x / 8][x % 8];
+  for (int x = tid; x < D * Width; x += 256)
+    p.final_state[state_at + (x / Width) * D + slice + x % Width] = s.state[x / Width][x % Width];
 }
 
-struct SplitOutput { SplitTile<32, 132> a; SplitTile<D, 40> b; float gamma[32]; };
+template <bool Expanded>
+struct SplitOutputT { SplitTile<32, 132, Expanded> a; SplitTile<D, 40, Expanded> b; float gamma[32]; };
 
-template <int Products>
-__device__ void split_output(const Qw4GdnPrefillParams& p, SplitOutput& s) {
+template <int Products, bool Expanded = true>
+__device__ void split_output(const Qw4GdnPrefillParams& p, SplitOutputT<Expanded>& s) {
   const int tid = threadIdx.x & 255, warp = tid / 32;
   const int m0 = ((blockIdx.x % 8) / 4) * 32, n0 = (blockIdx.x % 4) * 32;
   const uint32_t c = blockIdx.x / 8, h = blockIdx.y;
   auto& z = chunk(p, c, h);
   if (tid < 32) s.gamma[tid] = expf(z.g[m0 + tid]);
   __syncthreads();
-  for (int x = tid; x < 32 * D; x += 256)
-    stage_split<Products>(s.a, x / D, x % D, s.gamma[x / D] * p.q[(input_row(c, m0 + x / D) * 16 + h / 2) * D + x % D]);
-  for (int x = tid; x < D * 32; x += 256)
-    stage_split<Products>(s.b, x / 32, x % 32, z.state[x / 32][n0 + x % 32]);
+  #pragma unroll
+  for (int i = 0; i < 32 * D / 1024; ++i) {
+    const int x = tid * 4 + i * 1024;
+    stage_four<Products>(s.a, x / D, x % D, scale_four(load_four(&p.q[(input_row(c, m0 + x / D) * 16 + h / 2) * D + x % D]), s.gamma[x / D]));
+    stage_four<Products>(s.b, x / 32, x % 32, load_four(&z.state[x / 32][n0 + x % 32]));
+  }
   __syncthreads();
   const int m = (warp / 4) * 16, n = (warp % 4) * 8;
   float inter[4] = {}, intra[4] = {};
-  split_dot<Products, 132, 1, 40, 1, D>(inter, &s.a.hi[m][0], &s.a.lo[m][0], &s.b.hi[0][n], &s.b.lo[0][n]);
+  split_dot<Products, 132, 1, 40, 1, D, !Expanded, !Expanded>(inter, &s.a.hi()[m][0], &s.a.lo()[m][0], &s.b.hi()[0][n], &s.b.lo()[0][n]);
   __syncthreads();
-  for (int x = tid; x < 32 * C; x += 256)
-    stage_split<Products>(s.a, x / C, x % C, z.qk[m0 + x / C][x % C]);
-  for (int x = tid; x < C * 32; x += 256)
-    stage_split<Products>(s.b, x / 32, x % 32, z.delta[x / 32][n0 + x % 32]);
+  #pragma unroll
+  for (int i = 0; i < 32 * C / 1024; ++i) {
+    const int x = tid * 4 + i * 1024;
+    stage_four<Products>(s.a, x / C, x % C, load_four(&z.qk[m0 + x / C][x % C]));
+    stage_four<Products>(s.b, x / 32, x % 32, load_four(&z.delta[x / 32][n0 + x % 32]));
+  }
   __syncthreads();
-  split_dot<Products, 132, 1, 40, 1, C>(intra, &s.a.hi[m][0], &s.a.lo[m][0], &s.b.hi[0][n], &s.b.lo[0][n]);
+  split_dot<Products, 132, 1, 40, 1, C, !Expanded, !Expanded>(intra, &s.a.hi()[m][0], &s.a.lo()[m][0], &s.b.hi()[0][n], &s.b.lo()[0][n]);
   #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const uint64_t at = (input_row(c, m0 + m + row(i)) * 32 + h) * D + n0 + n + col(i);
@@ -853,8 +927,17 @@ __device__ void split_output(const Qw4GdnPrefillParams& p, SplitOutput& s) {
 }
 }  // namespace
 
+using SplitFactors = SplitFactorsT<true>;
+using SplitWu = SplitWuT<true>;
+using SplitOutput = SplitOutputT<true>;
+using CompactFactors = SplitFactorsT<false>;
+using CompactWu = SplitWuT<false>;
+using CompactScan = SplitScan<false, false, 16>;
+using CompactOutput = SplitOutputT<false>;
+static_assert(sizeof(CompactFactors) == 42752 && sizeof(CompactWu) == 28416);
+static_assert(sizeof(CompactScan) == 54528 && sizeof(CompactOutput) == 37504);
 static_assert(sizeof(SplitFactors) == 84992 && sizeof(SplitWu) == 56064);
-static_assert(sizeof(SplitScan<false>) == 96512 && sizeof(SplitScan<true>) == 29984);
+static_assert(sizeof(SplitScan<false>) == 84224 && sizeof(SplitScan<true>) == 17696);
 static_assert(sizeof(SplitOutput) == 74880);
 TILED_ENTRY(presplit256_factors, 256, SplitFactors, (split_factors<Products>(p, s)));
 TILED_ENTRY(presplit256_solve, 256, SolveTiles, (solve_tiles<Products, 256, true, true>(p, s)));
@@ -863,3 +946,923 @@ TILED_ENTRY(presplit256_scan, 256, SplitScan<false>, (split_scan<Products, false
 TILED_ENTRY(presplit256_output, 256, SplitOutput, (split_output<Products>(p, s)));
 TILED_ENTRY(cached256_wu, 256, SplitWu, (split_wu<Products, true>(p, s)));
 TILED_ENTRY(cached256_scan, 256, SplitScan<true>, (split_scan<Products, true>(p, s)));
+TILED_ENTRY(compact256_factors, 256, CompactFactors, (split_factors<Products, false>(p, s)));
+TILED_ENTRY(compact256_wu, 256, CompactWu, (split_wu<Products, false, false>(p, s)));
+TILED_ENTRY(compact256_scan, 256, CompactScan, (split_scan<Products, false, false, 16>(p, s)));
+TILED_ENTRY(compact256_output, 256, CompactOutput, (split_output<Products, false>(p, s)));
+
+namespace {
+// UMMA uses K-major SW128 operands, with 8 rows by 32 words per atom.
+// Every plane begins at a 1024-byte boundary. TF32 uses one word per operand;
+// the separate BF16 diagnostic packs two operands per word. TF32 keeps the
+// baseline's ascending K8 low*high, high*low, high*high instruction sequence.
+template <int Rows>
+__device__ int umma_k_offset(int r, int k) {
+  const int x = (k / 32) * Rows * 32 + (r / 8) * 256 + (r % 8) * 32 + k % 32;
+  return x ^ ((x >> 3) & 28);
+}
+
+// Products zero is the separate BF16 operand experiment; state stays f32.
+template <int Products, int Rows>
+__device__ int umma_operand_offset(int r, int k) {
+  return umma_k_offset<Rows>(r, Products == 0 ? k / 2 : k);
+}
+
+__device__ uint32_t shared_address(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+__device__ void copy_four(float* destination, const float* source) {
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+      :: "r"(shared_address(destination)), "l"(source) : "memory");
+}
+
+__device__ uint64_t umma_descriptor(const float* p, int leading, int stride) {
+  return uint64_t((shared_address(p) >> 4) & 0x3fffu) | (uint64_t(leading) << 16)
+      | (uint64_t(stride) << 32) | (uint64_t(1) << 46) | (uint64_t(2) << 61);
+}
+
+__device__ void umma_sync() {
+  asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+  __syncthreads();
+  asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+}
+
+template <bool Broadcast = true>
+__device__ void umma_wait(uint64_t& bar, int phase) {
+  if (!Broadcast || threadIdx.x < 32) {
+    asm volatile("{ .reg .pred ready; wait_loop: "
+        "mbarrier.try_wait.parity.shared::cta.b64 ready, [%0], %1; "
+        "@!ready bra wait_loop; }" :: "r"(shared_address(&bar)), "r"(phase) : "memory");
+  }
+  if constexpr (Broadcast) umma_sync();
+  else asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+}
+
+__device__ bool umma_elected() {
+  uint32_t elected = 0;
+  asm volatile("{ .reg .pred p; elect.sync _|p, 0xffffffff; @p mov.b32 %0, 1; }"
+      : "+r"(elected));
+  return elected != 0;
+}
+
+template <int Products, int M, int N>
+__device__ void umma_mma(uint32_t dst, uint64_t a, uint64_t b, bool accumulate) {
+  constexpr uint32_t format = Products == 0 ? 1u : 2u;
+  constexpr uint32_t descriptor = (1u << 4) | (format << 7) | (format << 10)
+      | (uint32_t(N / 8) << 17) | (uint32_t(M / 16) << 24);
+  if constexpr (Products == 0) {
+    if (umma_elected()) asm volatile("{ .reg .pred use_c; setp.ne.u32 use_c, %4, 0; "
+        "tcgen05.mma.cta_group::1.kind::f16 [%0], %1, %2, %3, {%5,%5,%5,%5}, use_c; }"
+        :: "r"(dst), "l"(a), "l"(b), "r"(descriptor), "r"(uint32_t(accumulate)), "r"(0u) : "memory");
+  } else {
+    if (umma_elected()) asm volatile("{ .reg .pred use_c; setp.ne.u32 use_c, %4, 0; "
+        "tcgen05.mma.cta_group::1.kind::tf32 [%0], %1, %2, %3, {%5,%5,%5,%5}, use_c; }"
+        :: "r"(dst), "l"(a), "l"(b), "r"(descriptor), "r"(uint32_t(accumulate)), "r"(0u) : "memory");
+  }
+}
+
+template <int Products, int M, int N, int Depth, bool Commit = true>
+__device__ void umma_dot(uint32_t dst, float* ah, float* al, float* bh, float* bl, uint64_t& bar, bool accumulate = false) {
+  if (threadIdx.x < 32) {
+    const uint64_t dah = umma_descriptor(ah, 1, 64), dal = umma_descriptor(al, 1, 64);
+    const uint64_t dbh = umma_descriptor(bh, 1, 64), dbl = umma_descriptor(bl, 1, 64);
+    #pragma unroll
+    for (int k = 0; k < Depth; k += (Products == 0 ? 16 : 8)) {
+      const int a = umma_operand_offset<Products, M>(0, k) / 4, b = umma_operand_offset<Products, N>(0, k) / 4;
+      const uint64_t da = dah + a, db = dbh + b;
+      if constexpr (Products == 3) {
+        umma_mma<Products, M, N>(dst, dal + a, db, accumulate || k != 0);
+        umma_mma<Products, M, N>(dst, da, dbl + b, true);
+      }
+      umma_mma<Products, M, N>(dst, da, db, Products == 3 || accumulate || k != 0);
+    }
+    if (Commit && umma_elected()) asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];"
+        :: "r"(shared_address(&bar)) : "memory");
+  }
+}
+
+// M64 occupies the lower 16 lanes of each 32-lane TMEM row group; M128
+// occupies every lane. Epilogues distribute columns across four or eight warps.
+__device__ void umma_load8(uint32_t address, float (&v)[8]) {
+  asm volatile("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+      : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]),
+        "=f"(v[4]), "=f"(v[5]), "=f"(v[6]), "=f"(v[7]) : "r"(address));
+  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+}
+
+__device__ void umma_load16(uint32_t address, float (&v)[16]) {
+  asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
+      : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]),
+        "=f"(v[4]), "=f"(v[5]), "=f"(v[6]), "=f"(v[7]),
+        "=f"(v[8]), "=f"(v[9]), "=f"(v[10]), "=f"(v[11]),
+        "=f"(v[12]), "=f"(v[13]), "=f"(v[14]), "=f"(v[15]) : "r"(address));
+  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+}
+
+constexpr int OutputDepth = 64, OutputWidth = 128;
+template <int Precision = 3>
+struct UmmaOutput {
+  static constexpr int Width = Precision == 0 ? 64 : OutputWidth;
+  union {
+    struct {
+      alignas(1024) float a[Precision == 0 ? 1 : 2][C * OutputDepth / (Precision == 0 ? 2 : 1)],
+          b[Precision == 0 ? 1 : 2][Width * OutputDepth / (Precision == 0 ? 2 : 1)];
+    };
+    float result[C][Width + 4];
+  };
+  float gamma[C];
+  alignas(16) uint64_t bar;
+  uint32_t tmem;
+};
+
+__device__ void umma_init(uint64_t& bar, uint32_t& tmem, int columns) {
+  if (threadIdx.x < 32) {
+    asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
+        :: "r"(shared_address(&tmem)), "r"(columns) : "memory");
+    // The allocation stays live; releasing the permit lets other CTAs allocate.
+    asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
+  }
+  if (threadIdx.x == 0) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(shared_address(&bar)) : "memory");
+  }
+  umma_sync();
+}
+
+__device__ void umma_free(uint32_t tmem, int columns) {
+  umma_sync();
+  if (threadIdx.x < 32) {
+    asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
+        :: "r"(tmem), "r"(columns) : "memory");
+  }
+}
+
+template <int Products>
+__device__ void umma_output(const Qw4GdnPrefillParams& p, UmmaOutput<(Products == 0 ? 0 : 3)>& s) {
+  constexpr int Width = UmmaOutput<(Products == 0 ? 0 : 3)>::Width;
+  // BF16 can accumulate both terms directly. TF32 preserves the separate
+  // inter/intra rounding points and the final f32 addition.
+  constexpr int Accumulators = Products == 0 ? 1 : 2;
+  const int tid = threadIdx.x & 255, n0 = (blockIdx.x % (D / Width)) * Width;
+  const uint32_t c = blockIdx.x / (D / Width), h = blockIdx.y;
+  auto& z = chunk(p, c, h);
+  umma_init(s.bar, s.tmem, Accumulators * Width);
+  if (tid < C) s.gamma[tid] = expf(z.g[tid]);
+  __syncthreads();
+  int phase = 0;
+  for (int which = 0; which < 2; ++which) {
+    const int depth = which == 0 ? D : C;
+    for (int k0 = 0; k0 < depth; k0 += OutputDepth) {
+      #pragma unroll
+      for (int i = 0; i < C * OutputDepth / 1024; ++i) {
+        const int x = tid * 4 + i * 1024;
+        const int r = x / OutputDepth, k = x % OutputDepth;
+        const auto a = which == 0
+            ? scale_four(load_four(&p.q[(input_row(c, r) * 16 + h / 2) * D + k0 + k]), s.gamma[r])
+            : load_four(&z.qk[r][k0 + k]);
+        const int at = umma_operand_offset<Products, C>(r, k);
+        split_four<Products>(a, s.a[0] + at, s.a[Products == 0 ? 0 : 1] + at);
+      }
+      #pragma unroll
+      for (int i = 0; i < OutputDepth / ((256 / Width) * 4); ++i) {
+        const int n = tid % Width, k = (tid / Width) * 4 + i * ((256 / Width) * 4);
+        const float* b = which == 0 ? &z.state[k0 + k][n0 + n] : &z.delta[k0 + k][n0 + n];
+        const float4 raw = {b[0], b[D], b[2 * D], b[3 * D]};
+        const int bt = umma_operand_offset<Products, Width>(n, k);
+        split_four<Products>(raw, s.b[0] + bt, s.b[Products == 0 ? 0 : 1] + bt);
+      }
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      umma_sync();
+      umma_dot<Products, 64, Width, OutputDepth>(s.tmem + (Products == 0 ? 0 : which * Width),
+          s.a[0], s.a[Products == 0 ? 0 : 1], s.b[0], s.b[Products == 0 ? 0 : 1], s.bar, k0 != 0 || (Products == 0 && which == 1));
+      umma_wait(s.bar, phase);
+      phase ^= 1;
+    }
+  }
+  {
+    const uint32_t lane = uint32_t(((tid % 128) / 32) * 32) << 16;
+    for (int tile = 0; tile < Width / 32; ++tile) {
+      const int n = tile * 32 + (tid / 128) * 16;
+      float inter[16], intra[16];
+      umma_load16(s.tmem + lane + n, inter);
+      if constexpr (Products != 0) umma_load16(s.tmem + lane + Width + n, intra);
+      if (tid % 32 < 16) {
+        const int r = ((tid % 128) / 32) * 16 + tid % 32;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+          if constexpr (Products == 0) s.result[r][n + j] = inter[j];
+          else s.result[r][n + j] = inter[j] + intra[j];
+        }
+      }
+    }
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int i = 0; i < C * Width / 1024; ++i) {
+    const int x = tid * 4 + i * 1024, r = x / Width, n = x % Width;
+    const float4 raw = load_four(&s.result[r][n]);
+    const uint64_t at = (input_row(c, r) * 32 + h) * D + n0 + n;
+    *reinterpret_cast<float4*>(p.raw_output + at) = raw;
+    const auto rounded = [](float v) {
+      const uint32_t bits = __float_as_uint(v);
+      return __uint_as_float((bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u);
+    };
+    *reinterpret_cast<float4*>(p.output + at) = {rounded(raw.x), rounded(raw.y), rounded(raw.z), rounded(raw.w)};
+  }
+  umma_free(s.tmem, Accumulators * Width);
+}
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_gdn_umma_output(const __grid_constant__ Qw4GdnPrefillParams p) {
+  extern __shared__ __align__(16) unsigned char memory[];
+  const uint32_t address = shared_address(memory);
+  auto& s = *reinterpret_cast<UmmaOutput<>*>(memory + ((1024u - (address & 1023u)) & 1023u));
+  if (p.tf32_products == 3) umma_output<3>(p, s); else umma_output<1>(p, s);
+}
+static_assert(sizeof(UmmaOutput<>) + 1024 == 100352);
+EIDOLA_KERNEL_META(eidola_qwen4_gdn_umma_output, 256, 1, 1, sizeof(UmmaOutput<>) + 1024, 1, 1, 1,
+                   sizeof(Qw4GdnPrefillParams));
+
+namespace {
+// Adjacent inverse columns share A loads; each column retains its ascending FMA chain.
+template <int PerWarp, bool Absolute = false, int Stride>
+__device__ void invert_columns(float (&tile)[C][Stride], int first) {
+  const int tid = threadIdx.x & 255, lane = tid % 32;
+  const int column = first + (tid / 32) * PerWarp;
+  float lo[PerWarp], hi[PerWarp];
+  #pragma unroll
+  for (int c = 0; c < PerWarp; ++c) {
+    lo[c] = lane > column + c ? -tile[column + c][lane] : (lane == column + c ? 1.0f : 0.0f);
+    hi[c] = lane + 32 > column + c ? -tile[column + c][lane + 32] : (lane + 32 == column + c ? 1.0f : 0.0f);
+  }
+  #pragma unroll 2
+  for (int j = column + 1; j < 32; ++j) {
+    const float a = -tile[j][lane], b = -tile[j][lane + 32];
+    #pragma unroll
+    for (int c = 0; c < PerWarp; ++c) {
+      const float solved = __shfl_sync(0xffffffffu, lo[c], j);
+      asm volatile("{ .reg .pred row_ok, col_ok, active; "
+          "setp.gt.s32 row_ok, %3, %4; setp.gt.s32 col_ok, %4, %5; "
+          "and.pred active, row_ok, col_ok; @active fma.rn.f32 %0, %1, %2, %0; }"
+          : "+f"(lo[c]) : "f"(a), "f"(solved), "r"(lane), "r"(j), "r"(column + c));
+      asm volatile("{ .reg .pred active; setp.gt.s32 active, %3, %4; "
+          "@active fma.rn.f32 %0, %1, %2, %0; }"
+          : "+f"(hi[c]) : "f"(b), "f"(solved), "r"(j), "r"(column + c));
+    }
+  }
+  #pragma unroll 2
+  for (int j = column < 32 ? 32 : column + 1; j < C - 1; ++j) {
+    const float a = -tile[j][lane + 32];
+    #pragma unroll
+    for (int c = 0; c < PerWarp; ++c) {
+      const float solved = __shfl_sync(0xffffffffu, hi[c], j - 32);
+      asm volatile("{ .reg .pred row_ok, col_ok, active; "
+          "setp.gt.s32 row_ok, %3, %4; setp.gt.s32 col_ok, %4, %5; "
+          "and.pred active, row_ok, col_ok; @active fma.rn.f32 %0, %1, %2, %0; }"
+          : "+f"(hi[c]) : "f"(a), "f"(solved), "r"(lane + 32), "r"(j), "r"(column + c));
+    }
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int c = 0; c < PerWarp; ++c) {
+    tile[lane][(Absolute ? first : 0) + (tid / 32) * PerWarp + c] = lo[c];
+    tile[lane + 32][(Absolute ? first : 0) + (tid / 32) * PerWarp + c] = hi[c];
+  }
+  __syncthreads();
+}
+
+constexpr int FactorDepth = 32;
+template <int Precision = 3>
+struct UmmaFactors {
+  union {
+    alignas(1024) float operands[Precision == 0 ? 2 : 4][C * FactorDepth];
+    float result[2][C][68];
+  };
+  float g[C], beta[C];
+  alignas(16) uint64_t bar;
+  uint32_t tmem;
+};
+
+template <int Products>
+__device__ void umma_factors(const Qw4GdnPrefillParams& p, UmmaFactors<(Products == 0 ? 0 : 3)>& s) {
+  const int tid = threadIdx.x & 255;
+  const uint32_t c = blockIdx.x, h = blockIdx.y;
+  auto& z = chunk(p, c, h);
+  umma_init(s.bar, s.tmem, 128);
+  if (tid < C) {
+    const uint64_t at = input_row(c, tid) * 32 + h;
+    s.g[tid] = p.log_decay[at];
+    s.beta[tid] = p.beta[at];
+  }
+  __syncthreads();
+  if (tid == 0) {
+    float g = 0.0f;
+    for (int r = 0; r < C; ++r) s.g[r] = g = g + s.g[r];
+  }
+  __syncthreads();
+  if (tid < C) z.g[tid] = s.g[tid];
+  int phase = 0;
+  for (int k0 = 0; k0 < D; k0 += FactorDepth) {
+    float4 keys[C * FactorDepth / 1024], queries[C * FactorDepth / 1024];
+    #pragma unroll
+    for (int i = 0; i < C * FactorDepth / 1024; ++i) {
+      const int x = tid * 4 + i * 1024, r = x / FactorDepth, k = x % FactorDepth;
+      const uint64_t at = (input_row(c, r) * 16 + h / 2) * D + k0 + k;
+      keys[i] = load_four(p.k + at);
+      queries[i] = load_four(p.q + at);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < C * FactorDepth / 1024; ++i) {
+      const int x = tid * 4 + i * 1024, r = x / FactorDepth, k = x % FactorDepth;
+      const int d = umma_operand_offset<Products, C>(r, k);
+      split_four<Products>(keys[i], s.operands[0] + d, s.operands[Products == 0 ? 0 : 1] + d);
+      split_four<Products>(queries[i], s.operands[Products == 0 ? 1 : 2] + d, s.operands[Products == 0 ? 1 : 3] + d);
+    }
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    umma_sync();
+    umma_dot<Products, 64, 64, FactorDepth, false>(s.tmem,
+        s.operands[0], s.operands[Products == 0 ? 0 : 1], s.operands[0], s.operands[Products == 0 ? 0 : 1], s.bar, k0 != 0);
+    umma_dot<Products, 64, 64, FactorDepth>(s.tmem + 64,
+        s.operands[Products == 0 ? 1 : 2], s.operands[Products == 0 ? 1 : 3], s.operands[0], s.operands[Products == 0 ? 0 : 1], s.bar, k0 != 0);
+    umma_wait<false>(s.bar, phase);
+    phase ^= 1;
+  }
+  {
+    const uint32_t lane = uint32_t(((tid % 128) / 32) * 32) << 16;
+    for (int n = (tid / 128) * 8; n < C; n += 16) {
+      float kk[8], qk[8];
+      umma_load8(s.tmem + lane + n, kk);
+      umma_load8(s.tmem + lane + 64 + n, qk);
+      if (tid % 32 < 16) {
+        const int r = ((tid % 128) / 32) * 16 + tid % 32;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          const int j = n + i;
+          const float decay = j <= r ? expf(s.g[r] - s.g[j]) : 0.0f;
+          s.result[0][j][r] = j < r ? (s.beta[r] * kk[i]) * decay : 0.0f;
+          s.result[1][r][j] = j <= r ? qk[i] * decay : 0.0f;
+        }
+      }
+    }
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int i = 0; i < C * C / 1024; ++i) {
+    const int x = tid * 4 + i * 1024, r = x / C, j = x % C;
+    *reinterpret_cast<float4*>(&z.qk[r][j]) = load_four(&s.result[1][r][j]);
+  }
+  umma_free(s.tmem, 128);
+  invert_columns<4, true>(s.result[0], 0);
+  invert_columns<4, true>(s.result[0], 32);
+  #pragma unroll
+  for (int i = 0; i < C * C / 1024; ++i) {
+    const int x = tid * 4 + i * 1024, r = x / C, j = x % C;
+    *reinterpret_cast<float4*>(&z.inverse[r][j]) = load_four(&s.result[0][r][j]);
+  }
+}
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_gdn_umma_factors(const __grid_constant__ Qw4GdnPrefillParams p) {
+  extern __shared__ __align__(16) unsigned char memory[];
+  const uint32_t address = shared_address(memory);
+  auto& s = *reinterpret_cast<UmmaFactors<>*>(memory + ((1024u - (address & 1023u)) & 1023u));
+  if (p.tf32_products == 3) umma_factors<3>(p, s); else umma_factors<1>(p, s);
+}
+static_assert(sizeof(UmmaFactors<>) + 1024 == 36864);
+EIDOLA_KERNEL_META(eidola_qwen4_gdn_umma_factors, 256, 1, 1, sizeof(UmmaFactors<>) + 1024, 1, 1, 1,
+                   sizeof(Qw4GdnPrefillParams));
+
+namespace {
+template <int Width, int WsDepth, int UpdateDepth, int Precision = 3>
+struct UmmaScan {
+  static constexpr int ASize = C * WsDepth > D * UpdateDepth ? C * WsDepth : D * UpdateDepth;
+  static constexpr int BDepth = WsDepth > UpdateDepth ? WsDepth : UpdateDepth;
+  alignas(1024) float a[Precision == 0 ? 1 : 2][ASize / (Precision == 0 ? 2 : 1)],
+      b[Precision == 0 ? 1 : 2][Width * BDepth / (Precision == 0 ? 2 : 1)];
+  float state[D][Width + 4], delta[C][Width + 4], decay[C];
+  alignas(16) uint64_t bar;
+  uint32_t tmem;
+};
+
+template <int Products = 3>
+__device__ auto& umma_prepared(const Qw4GdnPrefillParams& p, uint32_t c, uint32_t h) {
+  auto* end = static_cast<Qw4GdnChunk*>(p.scratch) + uint64_t(p.sequences) * (p.tokens / C) * 32;
+  if constexpr (Products == 0)
+    return reinterpret_cast<Qw4GdnBf16Prepared*>(end)[uint64_t(c) * 32 + h];
+  else return reinterpret_cast<Qw4GdnPrepared*>(end)[uint64_t(c) * 32 + h];
+}
+
+template <int Products, int Width, int WsDepth, int UpdateDepth, bool Cached = false>
+__device__ void umma_scan(const Qw4GdnPrefillParams& p, UmmaScan<Width, WsDepth, UpdateDepth, (Products == 0 ? 0 : 3)>& s) {
+  const int tid = threadIdx.x & 255, n0 = (blockIdx.x % (D / Width)) * Width;
+  const uint32_t seq = blockIdx.x / (D / Width), h = blockIdx.y, nc = p.tokens / C;
+  const uint64_t state_at = (uint64_t(seq) * 32 + h) * D * D;
+  umma_init(s.bar, s.tmem, 32);
+  #pragma unroll
+  for (int i = 0; i < D * Width / 1024; ++i) {
+    const int x = tid * 4 + i * 1024, r = x / Width, n = x % Width;
+    *reinterpret_cast<float4*>(&s.state[r][n]) = load_four(p.initial + state_at + r * D + n0 + n);
+  }
+  __syncthreads();
+  int phase = 0;
+  for (uint32_t ci = 0; ci < nc; ++ci) {
+    const uint32_t c = seq * nc + ci;
+    auto& z = chunk(p, c, h);
+    const float gamma = expf(z.g[C - 1]);
+    if (!Cached && tid < C) {
+      s.decay[tid] = expf(z.g[C - 1] - z.g[tid]);
+    }
+
+    #pragma unroll
+    for (int i = 0; i < D * Width / 1024; ++i) {
+      const int x = tid * 4 + i * 1024, r = x / Width, n = x % Width;
+      *reinterpret_cast<float4*>(&z.state[r][n0 + n]) = load_four(&s.state[r][n]);
+    }
+
+    for (int k0 = 0; k0 < D; k0 += WsDepth) {
+      if constexpr (Cached) {
+        static_assert(Products == 0 && WsDepth == D);
+        const float* source = &umma_prepared<Products>(p, c, h).w[0][0][0];
+        for (int x = tid * 4; x < C * D / 2; x += 1024) copy_four(s.a[0] + x, source + x);
+        for (int x = tid * 4; x < C * Width; x += 1024)
+          *reinterpret_cast<float4*>(&s.delta[x / Width][x % Width]) = load_four(&z.u[x / Width][n0 + x % Width]);
+        asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+      } else {
+        float4 pending[C * WsDepth / 1024];
+        #pragma unroll
+        for (int i = 0; i < C * WsDepth / 1024; ++i) {
+          const int x = tid * 4 + i * 1024, r = x / WsDepth, k = x % WsDepth;
+          pending[i] = load_four(&z.w[r][k0 + k]);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < C * WsDepth / 1024; ++i) {
+          const int x = tid * 4 + i * 1024, r = x / WsDepth, k = x % WsDepth;
+          const int at = umma_operand_offset<Products, C>(r, k);
+          split_four<Products>(pending[i], s.a[0] + at, s.a[Products == 0 ? 0 : 1] + at);
+        }
+      }
+
+      for (int k = (tid / Width) * 4; k < WsDepth; k += (256 / Width) * 4) {
+        const int n = tid % Width;
+        const float4 raw = {s.state[k0 + k][n], s.state[k0 + k + 1][n],
+                            s.state[k0 + k + 2][n], s.state[k0 + k + 3][n]};
+        const int bt = umma_operand_offset<Products, Width>(n, k);
+        split_four<Products>(raw, s.b[0] + bt, s.b[Products == 0 ? 0 : 1] + bt);
+      }
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      umma_sync();
+      umma_dot<Products, 64, Width, WsDepth>(s.tmem, s.a[0], s.a[Products == 0 ? 0 : 1], s.b[0], s.b[Products == 0 ? 0 : 1], s.bar, k0 != 0);
+      umma_wait<false>(s.bar, phase);
+      phase ^= 1;
+    }
+    if (tid < 128) {
+      const uint32_t lane = uint32_t((tid / 32) * 32) << 16;
+      for (int n = 0; n < Width; n += 8) {
+        float ws[8]; umma_load8(s.tmem + lane + n, ws);
+        if (tid % 32 < 16) {
+          const int r = (tid / 32) * 16 + tid % 32;
+          const float* urow = Cached ? &s.delta[r][n] : &z.u[r][n0 + n];
+          const auto lo = load_four(urow), hi = load_four(urow + 4);
+          const float u[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+          #pragma unroll
+          for (int j = 0; j < 8; ++j) s.delta[r][n + j] = u[j] - ws[j];
+        }
+      }
+    }
+    umma_sync();
+
+    for (int x = tid * 4; x < C * Width; x += 1024) {
+      const int r = x / Width, n = x % Width;
+      *reinterpret_cast<float4*>(&z.delta[r][n0 + n]) = load_four(&s.delta[r][n]);
+    }
+
+    for (int k0 = 0; k0 < C; k0 += UpdateDepth) {
+      if constexpr (Cached) {
+        static_assert(Products == 0 && UpdateDepth == C);
+        const float* source = &umma_prepared<Products>(p, c, h).k[0][0][0];
+        for (int x = tid * 4; x < C * D / 2; x += 1024) copy_four(s.a[0] + x, source + x);
+        asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+      } else {
+        float4 pending[UpdateDepth / 8];
+        #pragma unroll
+        for (int i = 0; i < UpdateDepth / 8; ++i) {
+          const int d = tid % D, k = (tid / D) * 4 + i * 8;
+          const float* key = &p.k[(input_row(c, k0 + k) * 16 + h / 2) * D + d];
+          pending[i] = {key[0], key[16 * D], key[32 * D], key[48 * D]};
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int i = 0; i < UpdateDepth / 8; ++i) {
+          const int d = tid % D, k = (tid / D) * 4 + i * 8;
+          const auto v = pending[i];
+          const float4 raw = {s.decay[k0 + k] * v.x, s.decay[k0 + k + 1] * v.y,
+                              s.decay[k0 + k + 2] * v.z, s.decay[k0 + k + 3] * v.w};
+          const int at = umma_operand_offset<Products, D>(d, k);
+          split_four<Products>(raw, s.a[0] + at, s.a[Products == 0 ? 0 : 1] + at);
+        }
+      }
+
+      for (int k = (tid / Width) * 4; k < UpdateDepth; k += (256 / Width) * 4) {
+        const int n = tid % Width;
+        const float4 raw = {s.delta[k0 + k][n], s.delta[k0 + k + 1][n],
+                            s.delta[k0 + k + 2][n], s.delta[k0 + k + 3][n]};
+        const int bt = umma_operand_offset<Products, Width>(n, k);
+        split_four<Products>(raw, s.b[0] + bt, s.b[Products == 0 ? 0 : 1] + bt);
+      }
+
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      umma_sync();
+      umma_dot<Products, 128, Width, UpdateDepth>(s.tmem, s.a[0], s.a[Products == 0 ? 0 : 1], s.b[0], s.b[Products == 0 ? 0 : 1], s.bar, k0 != 0);
+      umma_wait<false>(s.bar, phase);
+      phase ^= 1;
+    }
+    if (tid < 128) {
+      const uint32_t lane = uint32_t((tid / 32) * 32) << 16;
+      for (int n = 0; n < Width; n += 8) {
+        float update[8]; umma_load8(s.tmem + lane + n, update);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) s.state[tid][n + j] = gamma * s.state[tid][n + j] + update[j];
+      }
+    }
+    umma_sync();
+  }
+  #pragma unroll
+  for (int i = 0; i < D * Width / 1024; ++i) {
+    const int x = tid * 4 + i * 1024, r = x / Width, n = x % Width;
+    *reinterpret_cast<float4*>(p.final_state + state_at + r * D + n0 + n) = load_four(&s.state[r][n]);
+  }
+  umma_free(s.tmem, 32);
+}
+
+template <int Products, int Width>
+__device__ void umma_cached_pipeline(const Qw4GdnPrefillParams& p, UmmaScan<Width, 128, 64>& s) {
+  constexpr int Tile = 4096, BTile = Width * 64;
+  const int tid = threadIdx.x & 255, n0 = (blockIdx.x % (D / Width)) * Width;
+  const uint32_t seq = blockIdx.x / (D / Width), h = blockIdx.y, nc = p.tokens / C;
+  const uint64_t state_at = (uint64_t(seq) * 32 + h) * D * D;
+  umma_init(s.bar, s.tmem, 32);
+  #pragma unroll
+  for (int i = 0; i < D * Width / 1024; ++i) {
+    const int x = tid * 4 + i * 1024;
+    *reinterpret_cast<float4*>(&s.state[x / Width][x % Width]) =
+        load_four(p.initial + state_at + (x / Width) * D + n0 + x % Width);
+  }
+  __syncthreads();
+  const auto stage_a = [&](bool update, int buffer, uint32_t c, int part) {
+    const auto& cache = umma_prepared(p, c, h);
+    const float* hi = update ? &cache.k[0][0][0] : &cache.w[0][0][0];
+    const float* lo = update ? &cache.k[1][0][0] : &cache.w[1][0][0];
+    #pragma unroll
+    for (int i = 0; i < Tile / 1024; ++i) {
+      const int x = tid * 4 + i * 1024;
+      copy_four(s.a[0] + buffer * Tile + x, hi + part * Tile + x);
+      if constexpr (Products == 3) copy_four(s.a[1] + buffer * Tile + x, lo + part * Tile + x);
+    }
+  };
+  const auto stage_b = [&](bool update, int buffer, int part) {
+    const int depth = update ? 32 : 64;
+    for (int k = (tid / Width) * 4; k < depth; k += (256 / Width) * 4) {
+      const int n = tid % Width, row = part * depth + k;
+      const float4 raw = update
+          ? float4{s.delta[row][n], s.delta[row + 1][n], s.delta[row + 2][n], s.delta[row + 3][n]}
+          : float4{s.state[row][n], s.state[row + 1][n], s.state[row + 2][n], s.state[row + 3][n]};
+      const int at = buffer * BTile + umma_k_offset<Width>(n, k);
+      split_four<Products>(raw, s.b[0] + at, s.b[1] + at);
+    }
+  };
+  const auto finish_staging = [&]() {
+    asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    umma_sync();
+  };
+  stage_a(false, 0, seq * nc, 0);
+  int phase = 0;
+  for (uint32_t ci = 0; ci < nc; ++ci) {
+    const uint32_t c = seq * nc + ci;
+    auto& z = chunk(p, c, h);
+    #pragma unroll
+    for (int i = 0; i < D * Width / 1024; ++i) {
+      const int x = tid * 4 + i * 1024;
+      *reinterpret_cast<float4*>(&z.state[x / Width][n0 + x % Width]) =
+          load_four(&s.state[x / Width][x % Width]);
+    }
+    stage_b(false, 0, 0);
+    finish_staging();
+    umma_dot<Products, 64, Width, 64>(s.tmem, s.a[0], s.a[1], s.b[0], s.b[1], s.bar);
+    stage_a(false, 1, c, 1);
+    if (tid == 0) s.decay[0] = expf(z.g[C - 1]);
+    for (int x = tid * 4; x < C * Width; x += 1024) {
+      const int r = x / Width, n = x % Width;
+      *reinterpret_cast<float4*>(&s.delta[r][n]) = load_four(&z.u[r][n0 + n]);
+    }
+    stage_b(false, 1, 1);
+    finish_staging();
+    umma_wait<false>(s.bar, phase);
+    phase ^= 1;
+    umma_dot<Products, 64, Width, 64>(s.tmem, s.a[0] + Tile, s.a[1] + Tile,
+        s.b[0] + BTile, s.b[1] + BTile, s.bar, true);
+    stage_a(true, 0, c, 0);
+    umma_wait<false>(s.bar, phase);
+    phase ^= 1;
+    if (tid < 128) {
+      const uint32_t lane = uint32_t((tid / 32) * 32) << 16;
+      for (int n = 0; n < Width; n += 8) {
+        float ws[8]; umma_load8(s.tmem + lane + n, ws);
+        if (tid % 32 < 16) {
+          const int r = (tid / 32) * 16 + tid % 32;
+          const auto lo = load_four(&s.delta[r][n]), hi = load_four(&s.delta[r][n + 4]);
+          const float u[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+          #pragma unroll
+          for (int j = 0; j < 8; ++j) s.delta[r][n + j] = u[j] - ws[j];
+        }
+      }
+    }
+    umma_sync();
+    for (int x = tid * 4; x < C * Width; x += 1024) {
+      *reinterpret_cast<float4*>(&z.delta[x / Width][n0 + x % Width]) =
+          load_four(&s.delta[x / Width][x % Width]);
+    }
+    stage_b(true, 0, 0);
+    finish_staging();
+    umma_dot<Products, 128, Width, 32>(s.tmem, s.a[0], s.a[1], s.b[0], s.b[1], s.bar);
+    stage_a(true, 1, c, 1);
+    stage_b(true, 1, 1);
+    finish_staging();
+    umma_wait<false>(s.bar, phase);
+    phase ^= 1;
+    umma_dot<Products, 128, Width, 32>(s.tmem, s.a[0] + Tile, s.a[1] + Tile,
+        s.b[0] + BTile, s.b[1] + BTile, s.bar, true);
+    if (ci + 1 < nc) stage_a(false, 0, c + 1, 0);
+    umma_wait<false>(s.bar, phase);
+    phase ^= 1;
+    if (tid < 128) {
+      const uint32_t lane = uint32_t((tid / 32) * 32) << 16;
+      for (int n = 0; n < Width; n += 8) {
+        float update[8]; umma_load8(s.tmem + lane + n, update);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) s.state[tid][n + j] = s.decay[0] * s.state[tid][n + j] + update[j];
+      }
+    }
+    umma_sync();
+  }
+  #pragma unroll
+  for (int i = 0; i < D * Width / 1024; ++i) {
+    const int x = tid * 4 + i * 1024;
+    *reinterpret_cast<float4*>(p.final_state + state_at + (x / Width) * D + n0 + x % Width) =
+        load_four(&s.state[x / Width][x % Width]);
+  }
+  umma_free(s.tmem, 32);
+}
+
+}  // namespace
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_gdn_umma_scan(const __grid_constant__ Qw4GdnPrefillParams p) {
+  extern __shared__ __align__(16) unsigned char memory[];
+  const uint32_t address = shared_address(memory);
+  auto& s = *reinterpret_cast<UmmaScan<16, 128, 64>*>(memory + ((1024u - (address & 1023u)) & 1023u));
+  if (p.tf32_products == 3) umma_scan<3, 16, 128, 64>(p, s); else umma_scan<1, 16, 128, 64>(p, s);
+}
+static_assert(sizeof(UmmaScan<16, 128, 64>) + 1024 == 99328);
+EIDOLA_KERNEL_META(eidola_qwen4_gdn_umma_scan, 256, 1, 1, sizeof(UmmaScan<16, 128, 64>) + 1024, 1, 1, 1,
+                   sizeof(Qw4GdnPrefillParams));
+
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_gdn_umma_cached_scan(const __grid_constant__ Qw4GdnPrefillParams p) {
+  extern __shared__ __align__(16) unsigned char memory[];
+  const uint32_t address = shared_address(memory);
+  auto& s = *reinterpret_cast<UmmaScan<16, 128, 64>*>(memory + ((1024u - (address & 1023u)) & 1023u));
+  if (p.tf32_products == 3) umma_cached_pipeline<3, 16>(p, s);
+  else umma_cached_pipeline<1, 16>(p, s);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_gdn_umma_cached_scan, 256, 1, 1, sizeof(UmmaScan<16, 128, 64>) + 1024, 1, 1, 1,
+                   sizeof(Qw4GdnPrefillParams));
+
+namespace {
+constexpr int WuDepth = 32;
+template <int Precision = 3>
+struct UmmaWu {
+  union {
+    alignas(1024) float operands[Precision == 0 ? 2 : 4][C * WuDepth];
+    float result[2][C][68];
+  };
+  float beta[C], bg[C];
+  alignas(16) uint64_t bar;
+  uint32_t tmem;
+};
+
+template <int Products, bool Cached = false>
+__device__ void umma_wu(const Qw4GdnPrefillParams& p, UmmaWu<(Products == 0 ? 0 : 3)>& s) {
+  const int tid = threadIdx.x & 255, n0 = (blockIdx.x % 2) * 64;
+  const uint32_t c = blockIdx.x / 2, h = blockIdx.y;
+  auto& z = chunk(p, c, h);
+  umma_init(s.bar, s.tmem, 128);
+  if (tid < C) {
+    s.beta[tid] = p.beta[input_row(c, tid) * 32 + h];
+    s.bg[tid] = s.beta[tid] * expf(z.g[tid]);
+  }
+  __syncthreads();
+  int phase = 0;
+  for (int k0 = 0; k0 < C; k0 += WuDepth) {
+    #pragma unroll
+    for (int i = 0; i < C * WuDepth / 1024; ++i) {
+      const int x = tid * 4 + i * 1024, r = x / WuDepth, k = x % WuDepth;
+      const int at = umma_operand_offset<Products, C>(r, k);
+      split_four<Products>(load_four(&z.inverse[r][k0 + k]), s.operands[0] + at, s.operands[Products == 0 ? 0 : 1] + at);
+    }
+    for (int which = 0; which < 2; ++which) {
+      #pragma unroll
+      for (int i = 0; i < WuDepth / 16; ++i) {
+        const int n = tid % 64, k = (tid / 64) * 4 + i * 16;
+        float4 raw;
+        if (which == 0) {
+          const float* key = &p.k[(input_row(c, k0 + k) * 16 + h / 2) * D + n0 + n];
+          raw = {s.bg[k0 + k] * key[0], s.bg[k0 + k + 1] * key[16 * D],
+                 s.bg[k0 + k + 2] * key[32 * D], s.bg[k0 + k + 3] * key[48 * D]};
+        } else {
+          const float* v = &p.v[(input_row(c, k0 + k) * 32 + h) * D + n0 + n];
+          raw = {s.beta[k0 + k] * v[0], s.beta[k0 + k + 1] * v[32 * D],
+                 s.beta[k0 + k + 2] * v[64 * D], s.beta[k0 + k + 3] * v[96 * D]};
+        }
+        const int bt = umma_operand_offset<Products, 64>(n, k);
+        split_four<Products>(raw, s.operands[Products == 0 ? 1 : 2] + bt, s.operands[Products == 0 ? 1 : 3] + bt);
+      }
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      umma_sync();
+      umma_dot<Products, 64, 64, WuDepth>(s.tmem + which * 64,
+          s.operands[0], s.operands[Products == 0 ? 0 : 1], s.operands[Products == 0 ? 1 : 2], s.operands[Products == 0 ? 1 : 3], s.bar, k0 != 0);
+      umma_wait(s.bar, phase); phase ^= 1;
+    }
+  }
+  if constexpr (Cached) {
+    auto& cache = umma_prepared<Products>(p, c, h);
+    {
+      const uint32_t lane = uint32_t(((tid % 128) / 32) * 32) << 16;
+      for (int tile = 0; tile < C / 16; ++tile) {
+        const int n = tile * 16 + (tid / 128) * 8;
+        float u[8]; umma_load8(s.tmem + lane + 64 + n, u);
+        if (tid % 32 < 16) {
+          const int r = ((tid % 128) / 32) * 16 + tid % 32;
+          #pragma unroll
+          for (int j = 0; j < 8; ++j) s.result[0][r][n + j] = u[j];
+        }
+      }
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < C * C / 1024; ++i) {
+      const int x = tid * 4 + i * 1024, r = x / C, n = x % C;
+      *reinterpret_cast<float4*>(&z.u[r][n0 + n]) = load_four(&s.result[0][r][n]);
+    }
+    umma_sync();
+    float* hi = &s.operands[0][0];
+    float* lo = hi + C * C;
+    {
+      const uint32_t lane = uint32_t(((tid % 128) / 32) * 32) << 16;
+      for (int tile = 0; tile < C / 16; ++tile) {
+        const int n = tile * 16 + (tid / 128) * 8;
+        float w[8]; umma_load8(s.tmem + lane + n, w);
+        if (tid % 32 < 16) {
+          const int r = ((tid % 128) / 32) * 16 + tid % 32;
+          const int a = umma_operand_offset<Products, C>(r, n), b = umma_operand_offset<Products, C>(r, n + 4);
+          split_four<Products>({w[0], w[1], w[2], w[3]}, hi + a, lo + a);
+          split_four<Products>({w[4], w[5], w[6], w[7]}, hi + b, lo + b);
+        }
+      }
+    }
+    umma_free(s.tmem, 128);
+    #pragma unroll
+    for (int i = 0; i < C * C / (Products == 0 ? 2 : 1) / 1024; ++i) {
+      const int x = tid * 4 + i * 1024;
+      *reinterpret_cast<float4*>(&cache.w[0][0][0] + C * n0 / (Products == 0 ? 2 : 1) + x) = load_four(hi + x);
+      if constexpr (Products != 0) *reinterpret_cast<float4*>(&cache.w[1][0][0] + C * n0 / (Products == 0 ? 2 : 1) + x) = load_four(lo + x);
+    }
+    if (tid < C) s.bg[tid] = expf(z.g[C - 1] - z.g[tid]);
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < C / 16; ++i) {
+      const int n = tid % 64, k = (tid / 64) * 4 + i * 16;
+      const float* key = &p.k[(input_row(c, k) * 16 + h / 2) * D + n0 + n];
+      const float4 raw = {s.bg[k] * key[0], s.bg[k + 1] * key[16 * D],
+                          s.bg[k + 2] * key[32 * D], s.bg[k + 3] * key[48 * D]};
+      const int at = umma_operand_offset<Products, C>(n, k);
+      split_four<Products>(raw, hi + at, lo + at);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < C * C / (Products == 0 ? 2 : 1) / 1024; ++i) {
+      const int x = tid * 4 + i * 1024;
+      const int at = (x / (C * 32)) * D * 32 + n0 * 32 + x % (C * 32);
+      *reinterpret_cast<float4*>(&cache.k[0][0][0] + at) = load_four(hi + x);
+      if constexpr (Products != 0) *reinterpret_cast<float4*>(&cache.k[1][0][0] + at) = load_four(lo + x);
+    }
+  } else {
+    {
+      const uint32_t lane = uint32_t(((tid % 128) / 32) * 32) << 16;
+      for (int tile = 0; tile < C / 16; ++tile) {
+        const int n = tile * 16 + (tid / 128) * 8;
+        float w[8], u[8];
+        umma_load8(s.tmem + lane + n, w);
+        umma_load8(s.tmem + lane + 64 + n, u);
+        if (tid % 32 < 16) {
+          const int r = ((tid % 128) / 32) * 16 + tid % 32;
+          #pragma unroll
+          for (int j = 0; j < 8; ++j) {
+            s.result[0][r][n + j] = w[j]; s.result[1][r][n + j] = u[j];
+          }
+        }
+      }
+    }
+    umma_free(s.tmem, 128);
+    #pragma unroll
+    for (int i = 0; i < C * C / 1024; ++i) {
+      const int x = tid * 4 + i * 1024, r = x / C, n = x % C;
+      *reinterpret_cast<float4*>(&z.w[r][n0 + n]) = load_four(&s.result[0][r][n]);
+      *reinterpret_cast<float4*>(&z.u[r][n0 + n]) = load_four(&s.result[1][r][n]);
+    }
+  }
+}
+}  // namespace
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_gdn_umma_wu(const __grid_constant__ Qw4GdnPrefillParams p) {
+  extern __shared__ __align__(16) unsigned char memory[];
+  const uint32_t address = shared_address(memory);
+  auto& s = *reinterpret_cast<UmmaWu<>*>(memory + ((1024u - (address & 1023u)) & 1023u));
+  if (p.tf32_products == 3) umma_wu<3>(p, s); else umma_wu<1>(p, s);
+}
+static_assert(sizeof(UmmaWu<>) + 1024 == 36864);
+EIDOLA_KERNEL_META(eidola_qwen4_gdn_umma_wu, 256, 1, 1, sizeof(UmmaWu<>) + 1024, 1, 1, 1,
+                   sizeof(Qw4GdnPrefillParams));
+
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_gdn_umma_cached_wu(const __grid_constant__ Qw4GdnPrefillParams p) {
+  extern __shared__ __align__(16) unsigned char memory[];
+  const uint32_t address = shared_address(memory);
+  auto& s = *reinterpret_cast<UmmaWu<>*>(memory + ((1024u - (address & 1023u)) & 1023u));
+  if (p.tf32_products == 3) umma_wu<3, true>(p, s); else umma_wu<1, true>(p, s);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_gdn_umma_cached_wu, 256, 1, 1, sizeof(UmmaWu<>) + 1024, 1, 1, 1,
+                   sizeof(Qw4GdnPrefillParams));
+
+namespace {
+__device__ void solve_grouped(const Qw4GdnPrefillParams& p, SolveTiles& s) {
+  constexpr int Columns = 32;
+  const int tid = threadIdx.x & 255;
+  const int first = (blockIdx.x % 2) * Columns;
+  auto& z = chunk(p, blockIdx.x / 2, blockIdx.y);
+  for (int x = tid; x < C * C; x += 256)
+    copy_word<true>(&s.a[x % C][x / C], &z.w[x / C][x % C]);
+  copies_done<true>();
+  invert_columns<4>(s.a, first);
+  for (int x = tid; x < C * Columns; x += 256)
+    z.inverse[x / Columns][first + x % Columns] = s.a[x / Columns][x % Columns];
+}
+}  // namespace
+TILED_ENTRY(compact256_solve, 256, SolveTiles, (solve_grouped(p, s)));
+
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_gdn_umma_bf16_factors(const __grid_constant__ Qw4GdnPrefillParams p) {
+  extern __shared__ __align__(16) unsigned char memory[];
+  const uint32_t address = shared_address(memory);
+  auto& s = *reinterpret_cast<UmmaFactors<0>*>(memory + ((1024u - (address & 1023u)) & 1023u));
+  umma_factors<0>(p, s);
+}
+static_assert(sizeof(UmmaFactors<0>) + 1024 == 36864);
+EIDOLA_KERNEL_META(eidola_qwen4_gdn_umma_bf16_factors, 256, 1, 1, sizeof(UmmaFactors<0>) + 1024, 1, 1, 1,
+                   sizeof(Qw4GdnPrefillParams));
+
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_gdn_umma_bf16_wu(const __grid_constant__ Qw4GdnPrefillParams p) {
+  extern __shared__ __align__(16) unsigned char memory[];
+  const uint32_t address = shared_address(memory);
+  auto& s = *reinterpret_cast<UmmaWu<0>*>(memory + ((1024u - (address & 1023u)) & 1023u));
+  umma_wu<0, true>(p, s);
+}
+static_assert(sizeof(UmmaWu<0>) + 1024 == 36864);
+EIDOLA_KERNEL_META(eidola_qwen4_gdn_umma_bf16_wu, 256, 1, 1, sizeof(UmmaWu<0>) + 1024, 1, 1, 1,
+                   sizeof(Qw4GdnPrefillParams));
+
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_gdn_umma_bf16_scan(const __grid_constant__ Qw4GdnPrefillParams p) {
+  extern __shared__ __align__(16) unsigned char memory[];
+  const uint32_t address = shared_address(memory);
+  auto& s = *reinterpret_cast<UmmaScan<16, 128, 64, 0>*>(memory + ((1024u - (address & 1023u)) & 1023u));
+  umma_scan<0, 16, 128, 64, true>(p, s);
+}
+static_assert(sizeof(UmmaScan<16, 128, 64, 0>) + 1024 == 37888);
+EIDOLA_KERNEL_META(eidola_qwen4_gdn_umma_bf16_scan, 256, 1, 1, sizeof(UmmaScan<16, 128, 64, 0>) + 1024, 1, 1, 1,
+                   sizeof(Qw4GdnPrefillParams));
+
+extern "C" __global__ void __launch_bounds__(256)
+    eidola_qwen4_gdn_umma_bf16_output(const __grid_constant__ Qw4GdnPrefillParams p) {
+  extern __shared__ __align__(16) unsigned char memory[];
+  const uint32_t address = shared_address(memory);
+  auto& s = *reinterpret_cast<UmmaOutput<0>*>(memory + ((1024u - (address & 1023u)) & 1023u));
+  umma_output<0>(p, s);
+}
+static_assert(sizeof(UmmaOutput<0>) + 1024 == 19456);
+EIDOLA_KERNEL_META(eidola_qwen4_gdn_umma_bf16_output, 256, 1, 1, sizeof(UmmaOutput<0>) + 1024, 1, 1, 1,
+                   sizeof(Qw4GdnPrefillParams));
