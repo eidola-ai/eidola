@@ -53,7 +53,7 @@ These inputs of a release are not yet mirrored:
 - Nix inputs: sources and `cache.nixos.org`, the Nix installer, and the CUDA toolkit the GPU kernel image builds from;
 - the Android SDK and build tools;
 - the Tinfoil confidential-VM images and manifests the enclave measurements are computed from;
-- images the runner's Docker daemon pulls outside BuildKit, such as the BuildKit image itself and the QEMU emulator.
+- images the runner's Docker daemon pulls outside BuildKit: the BuildKit image itself, the QEMU emulator, and the Nix image the Linux desktop packages are built in.
 
 Two parts of the design are not yet in place: copying a release's inputs into `release/` (the record's `served` events name every input's digest and URL, which is what that step needs), and the lifecycle rule that expires unused objects from `cache/`.
 
