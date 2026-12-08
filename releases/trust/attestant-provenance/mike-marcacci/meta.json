@@ -1,0 +1,17 @@
+{
+  "algorithm": "ECDSA-P384",
+  "attestant_id": "mike-marcacci",
+  "chains_to": "Yubico PIV Root CA Serial 263751",
+  "evidence": [
+    "key-attestation.pem",
+    "intermediate.pem"
+  ],
+  "firmware": "5.7.4",
+  "key_generation": "on-device, non-exportable",
+  "manufacturer": "Yubico",
+  "pin_policy": "ALWAYS",
+  "pinned_fingerprint_sha256": "92e491391b754e8194ca1fbd034c6555559c0ef78af8dfbfb1f22af2c06bee46",
+  "product": "YubiKey 5 (USB-C keychain)",
+  "serial": "37842605",
+  "touch_policy": "ALWAYS"
+}

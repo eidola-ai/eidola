@@ -78,7 +78,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 - Local models: `selectable = added` (`local_model` row, SHA-256 on add, change gate checks hash).
 - Resolve `llama-server` via `llama_server_path`, `EIDOLA_LLAMA_SERVER`, or exe sibling — never `$PATH`.
 - Strip URLs via `error::request_error_text`; `shutdown_engines`/`running_engines` read engine registry.
-- Updates: verify CI Sigstore (`@refs/tags/<tag>`) + attestations via `trust_root`, hop by hop. The CI signature must be a P-384 Fulcio leaf over SHA-384; an attestant signature counts only as a pair under one pinned `AttestantKeys`: a P-384/SHA-384 Rekor bundle plus a detached ML-DSA-87 signature. Fulcio, Rekor's SETs and its checkpoints stay classical (no PQ Sigstore exists): a transparency limit, not a PQ guarantee, so never let a log proof stand in for a signature check.
+- Updates: verify CI Sigstore (`@refs/tags/<tag>`) + attestations via `trust_root`, hop by hop. The CI signature must be a P-384 Fulcio leaf over SHA-384; an attestant signature requires both halves of one pinned `AttestantKeys` (P-384/SHA-384 Rekor bundle + detached ML-DSA-87 signature). Fulcio, Rekor's SETs and its checkpoints stay classical (no PQ Sigstore exists): a transparency limit, not a PQ guarantee, so never let a log proof stand in for a signature check.
 - Apply update state (`classify`/`absorb`/seq) under lock on completion; bump `VERDICT_RULES` on changes.
 
 ## Testing

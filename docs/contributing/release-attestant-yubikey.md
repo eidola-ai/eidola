@@ -1,6 +1,6 @@
 # Provisioning a YubiKey as a release-attestant key
 
-This runbook is for a release officer provisioning a fresh YubiKey 5 (such as a 5C) as the hardware half of a human release attestant — the ECDSA P-384 key pinned as `ecdsa_p384_spki` in a `trusted_attestants` entry of `releases/trust/trust-constants.json`, which signs each release attestation via `just release-attest`. The other half of the entry is an ML-DSA-87 key file `release-tool` holds ([Step 7](#7-generate-the-ml-dsa-87-key)); see [`releases/README.md`](../../releases/README.md#attestant-keys) for why an attestant signs with both.
+This runbook is for a release officer provisioning a fresh YubiKey 5 (such as a 5C) as the hardware half of a release-attestant key pair — the ECDSA P-384 key pinned as `ecdsa_p384_spki` in `releases/trust/trust-constants.json` (`trusted_attestants`) and used with `just release-attest`. The other half of the pair is a passphrase-sealed ML-DSA-87 key file ([Step 5](#5-generate-the-ml-dsa-87-key)); see [`releases/README.md`](../../releases/README.md#attestant-keys) for the key-pair layout.
 
 For how human attestations fit into Eidola's trust root, see [`docs/releases.md`](../releases.md#the-compiled-in-trust-root). For rotating a key that is already in service, see [`releases/README.md`](../../releases/README.md#rotating-an-attestant-key).
 
@@ -14,7 +14,7 @@ The attestant key authorizes software updates for every client. Generating it on
 Four decisions govern provisioning, and two of them are **immutable** once the key is generated:
 
 - **Slot `9c` ("Digital Signature").** The PIV standard mandates that slot `9c` requires the PIN on *every* private-key operation. The other slots are wrong for this role: `9a` (Authentication) caches the PIN for the whole session, `9e` (Card Authentication) requires no PIN at all, and `9d` (Key Management) is for decryption. Slot `9c` enforces "one PIN entry → one signature" in hardware.
-- **Algorithm `ECCP384` (NIST P-384).** The client verifier accepts no other classical attestant key, and requires the signature over SHA-384, which is what cosign signs for a P-384 key. Every YubiKey 5 firmware supports P-384 in PIV.
+- **Algorithm `ECCP384` (NIST P-384).** The client verifier accepts only ECDSA P-384 over SHA-384 as the classical attestant key, which matches what `cosign` v3 produces for a P-384 key. Every YubiKey 5 firmware supports P-384 in PIV.
 - **PIN policy `ALWAYS` (immutable).** Default for slot `9c`, set explicitly here: requires the PIN on every signature.
 - **Touch policy `ALWAYS` (immutable).** Requires a physical touch on every signature so malware that scrapes the PIN still cannot sign without a human present. Because `cosign sign-blob` makes one signature per invocation, `ALWAYS` costs one touch per attestation.
 
@@ -47,7 +47,7 @@ PKCS#11 support in `cosign` is a compile-time build tag. Prebuilt binaries from 
 CGO_ENABLED=1 go install -tags=pivkey,pkcs11key github.com/sigstore/cosign/v3/cmd/cosign@latest
 ```
 
-Make sure `$(go env GOPATH)/bin` precedes any Homebrew/system `cosign` on your `PATH` (confirm with `which cosign`). Use cosign v3: it signs a P-384 key over SHA-384, which the verifier requires, where v2 signs SHA-256 through PKCS#11. `release-tool attest` verifies each new signature as clients will before uploading it, so a cosign that signs otherwise stops the attestation rather than publishing one no client accepts. *(Note: `cosign-pivkey-pkcs11key` is only a Makefile target name, not a Go package path. Cloud KMS URIs such as `awskms:`, `gcpkms:`, `azurekms:`, and `hashivault:` work with stock `cosign` if you ever use KMS instead of PKCS#11.)*
+Make sure `$(go env GOPATH)/bin` precedes any Homebrew/system `cosign` on your `PATH` (confirm with `which cosign`). Use `cosign` v3: it hashes P-384 signatures with SHA-384 as the verifier requires (v2 used SHA-256 over PKCS#11). *(Note: `cosign-pivkey-pkcs11key` is only a Makefile target name, not a Go package path. Cloud KMS URIs such as `awskms:`, `gcpkms:`, `azurekms:`, and `hashivault:` work with stock `cosign` if you ever use KMS instead of PKCS#11.)*
 
 ## Provisioning steps
 
@@ -92,7 +92,7 @@ ykman piv certificates generate \
 
 ### 4. Discover the PKCS#11 URI and public key
 
-Use `release-tool`'s built-in enumerator. It reads only public objects on the token, so it **never prompts for or prints a PIN**. It prints the cosign `--key` URI (identifying the token by stable label rather than a volatile `slot-id`), and the public key as base64 SPKI DER with its SHA-256 fingerprint, reconstructed identically to what `release-tool attest` derives at sign time:
+Use `release-tool`'s built-in enumerator. It reads only public objects on the token, so it **never prompts for or prints a PIN**. It prints the cosign `--key` URI (identifying the token by stable label rather than a volatile `slot-id`) and the public key (base64 SPKI DER and SHA-256 fingerprint), reconstructed identically to what `release-tool attest` derives at sign time:
 
 ```bash
 just release-list-keys
@@ -110,22 +110,34 @@ Example output:
     uri         : pkcs11:token=YubiKey%20PIV%20%2312345678;id=%02;type=private?module-path=/opt/homebrew/lib/libykcs11.dylib
 ```
 
-Select the **Digital Signature** entry (`id 02`, `Private key for Digital Signature`) — that is the slot `9c` key you just generated. Ignore the second entry (`id 19`, `Private key for PIV Attestation`): that is factory slot `F9`, which cannot sign releases and is used only to vouch for hardware provenance in Step 6. Any key with an algorithm the client verifier rejects, such as a P-256 key from an earlier provisioning, is flagged with its public key omitted.
+Select the **Digital Signature** entry (`id 02`, `Private key for Digital Signature`) — that is the slot `9c` key you just generated. Ignore the second entry (`id 19`, `Private key for PIV Attestation`): that is factory slot `F9`, which cannot sign releases and is used only to vouch for hardware provenance in Step 7. Any key with an algorithm the client verifier rejects is flagged with its public key omitted.
 
 The printed `uri` contains no secret and is safe to persist as `EIDOLA_ATTESTANT_COSIGN_KEY`.
 
 > [!WARNING]
 > **Avoid `cosign pkcs11-tool list-keys-uris`.** It prints your PIV PIN in plaintext inside every URI (`…&pin-value=<PIN>`) and identifies tokens by a volatile `slot-id` that breaks cosign's interactive PIN prompt. If you ever run it and the PIN appears in a terminal log, paste, or screen share, treat the PIN as exposed and rotate it immediately with `ykman piv access change-pin`.
 
-### 5. Pin the key
+### 5. Generate the ML-DSA-87 key
 
-Put the `spki` from Step 4 in `ecdsa_p384_spki` of your entry in `trusted_attestants` in `releases/trust/trust-constants.json`, beside the `ml_dsa_87_spki` from Step 7. `crates/eidola-app-core/build.rs` embeds that file at compile time, and clients reject any attestation not signed by both keys of one pinned entry.
+No hardware key that signs ML-DSA is commercially available, so the post-quantum half of the pair is a passphrase-sealed key file managed by `release-tool`:
 
-- **Rotating a key:** replace your entry's pair in the same release, as [`releases/README.md`](../../releases/README.md#rotating-an-attestant-key) describes. A new attestant appends an entry.
+```bash
+cargo run -p release-tool -- ml-dsa keygen --out ~/eidola-attestant.ml-dsa-87.json
+```
 
-If you kept `attestant-pub.pem` from Step 2, you can double-check the value offline without touching the device: its base64 body is the `spki`.
+It prompts for a passphrase (at least 16 characters), writes a `0600` file sealing the private seed with Argon2id + XChaCha20-Poly1305, and prints the `ml_dsa_87_spki` to pin beside the P-384 key. Run `cargo run -p release-tool -- ml-dsa public-key <file>` to print the public key and its fingerprint again without entering the passphrase.
 
-### 6. Capture on-device hardware provenance
+Keep the key file — and any backup of it — only on devices under your exclusive physical control, as affirmed by the `signing_freely` attestation claim. Treat the passphrase as defense in depth, not a license to store the file in cloud sync or shared storage.
+
+### 6. Pin the key pair
+
+Add an entry to `trusted_attestants` in `releases/trust/trust-constants.json` with the `spki` from Step 4 as `ecdsa_p384_spki` and the `ml_dsa_87_spki` from Step 5. `crates/eidola-app-core/build.rs` embeds that file at compile time, and clients reject any attestation not signed by both keys of one pinned entry.
+
+- **Rotating a key:** Replace your entry's pair in the same release (see [`releases/README.md`](../../releases/README.md#rotating-an-attestant-key)). For a new attestant, append an entry.
+
+If you kept `attestant-pub.pem` from Step 2, you can double-check `ecdsa_p384_spki` offline without touching the device: it is the PEM file's base64 body joined onto one line.
+
+### 7. Capture on-device hardware provenance
 
 Factory slot `F9` can issue a Yubico-signed attestation certificate proving that your slot `9c` key was generated on-hardware and recording its `pin-policy` and `touch-policy`. Committing this bundle lets external auditors verify the key genuinely lives on a hardware token rather than taking it on faith. **No client or build step consults this evidence** — it is strictly auditor-facing (see [`releases/trust/attestant-provenance/README.md`](../../releases/trust/attestant-provenance/README.md)).
 
@@ -135,18 +147,6 @@ just release-provenance-check               # confirms the cert matches a pinned
 ```
 
 Inspect the derived `product` string in `meta.json` to confirm it reads sensibly. (`just release-provenance-enrich` re-derives metadata fields offline from a committed cert if you ever rebuild a bundle.) `release-provenance-check` asserts that the cert's public-key fingerprint matches a key pinned in `trust-constants.json` so provenance cannot silently drift from the pinned key; verifying the chain to Yubico's root CA stays a documented `openssl` step in that README.
-
-### 7. Generate the ML-DSA-87 key
-
-No production YubiKey signs ML-DSA, so the post-quantum half of the attestant is a key file `release-tool` generates, seals under a passphrase, and signs with in process:
-
-```bash
-cargo run -p release-tool -- ml-dsa keygen --out ~/eidola-attestant.ml-dsa-87.json
-```
-
-It asks for a passphrase twice (at least 16 characters), writes a new file readable only by you, and prints the `ml_dsa_87_spki` to pin beside the P-384 key. The file holds the public key in the clear and the key's 32-byte seed sealed with XChaCha20-Poly1305 under an Argon2id key (1 GiB, three passes) derived from the passphrase; the seal also covers the public key and the KDF parameters, so editing either makes the file unopenable rather than weaker. `cargo run -p release-tool -- ml-dsa public-key <file>` prints the public key again without the passphrase.
-
-Keep the file, and any backup of it, only on devices under your exclusive physical control: the attestation's `signing_freely` claim affirms that both signing keys are. The passphrase protects a copy that leaves that control; it is not a reason to let one.
 
 ## Signing releases with the key
 
@@ -165,13 +165,13 @@ For a release tag that CI has already built and signed, check out the tag, regen
 
 ```bash
 just release-verify vX.Y.Z   # check CI's signed manifest against the regenerated one; show the diff to review
-just release-attest vX.Y.Z   # render claims, prompt to affirm each, sign with the YubiKey
+just release-attest vX.Y.Z   # render claims, prompt to affirm each, sign with both keys
 just release-attest vX.Y.Z-rc.N --dry-run   # rehearse on a release candidate: no affirmation, signature or upload
 ```
 
 Both build `release-tool` from the release the tag's manifest names as `previous_release` (or from the tag itself for the first release), in a worktree under `target/release-tool/`: a release is attested with what its predecessor's clients embed (`releases/README.md`, "Who attests a release"). The first run for a predecessor takes a full build.
 
-When `EIDOLA_ATTESTANT_COSIGN_KEY` is a `pkcs11:` URI and `COSIGN_PKCS11_PIN` is unset, `release-attest` prompts for your PIN once (without echo) and passes it to its `cosign` subprocesses. Before showing any claim it asks for the ML-DSA-87 key file's passphrase and unseals it. After you review and affirm each claim by typing `yes`, `cosign sign-blob` asks for a physical touch on the YubiKey for each document, and the tool adds its ML-DSA-87 signature of the same bytes. (`COSIGN_PASSWORD` is unused for PKCS#11 keys; `release-tool` also checks that the two keys are the halves of one attestant the previous release pins, and refuses any other: it is built from that release, and those are the keys the clients updating to this release hold. It checks every signature against the pinned keys before uploading anything.)
+When `EIDOLA_ATTESTANT_COSIGN_KEY` is a `pkcs11:` URI and `COSIGN_PKCS11_PIN` is unset, `release-attest` prompts for your PIN once (without echo) and passes it to its `cosign` subprocesses; it also prompts for your ML-DSA-87 key file's passphrase and unseals it before showing any claims. After you review and affirm each claim by typing `yes`, `cosign sign-blob` asks for a physical touch on the YubiKey for each signed document and `release-tool` writes the paired ML-DSA-87 signature over the same bytes. (`COSIGN_PASSWORD` is unused for PKCS#11 keys; `release-tool` also confirms both keys belong to one attestant pinned in the previous release and verifies every signature before uploading anything.)
 
 All five values can also be passed per invocation instead of via environment variables:
 

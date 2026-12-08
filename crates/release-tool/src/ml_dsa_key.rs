@@ -1,20 +1,19 @@
-//! The attestant's ML-DSA-87 signing key on disk, and signing with it.
+//! Passphrase-sealed ML-DSA-87 attestant key file and signing.
 //!
-//! cosign cannot sign ML-DSA, so this tool holds the key itself. The key
-//! file (`release-tool ml-dsa keygen`) is JSON. It carries the public key in
-//! the clear, so it can be pinned and matched without the passphrase, and
-//! the 32-byte FIPS 204 key-generation seed sealed under a passphrase:
+//! `cosign` does not support ML-DSA, so `release-tool` manages this key file
+//! directly (`release-tool ml-dsa keygen`). The JSON envelope stores the
+//! public key in the clear (so it can be pinned and matched before prompting
+//! for a passphrase) and the 32-byte FIPS 204 seed sealed with:
 //!
-//! - **KDF:** Argon2id (v1.3) over the passphrase and a random 32-byte salt,
-//!   to a 256-bit key. The cost parameters are recorded in the file.
-//! - **AEAD:** XChaCha20-Poly1305 under a random 24-byte nonce. The
-//!   associated data binds the format, the public key, the KDF parameters
-//!   and the salt, so changing any of them makes the seed unrecoverable
-//!   rather than silently weaker.
+//! - **KDF:** Argon2id (v1.3) over the passphrase and a random 32-byte salt
+//!   into a 256-bit key, using the cost parameters recorded in the file.
+//! - **AEAD:** XChaCha20-Poly1305 under a random 24-byte nonce, with
+//!   associated data covering the envelope header (format, public key, KDF
+//!   parameters, salt, and cipher).
 //!
-//! Unsealing re-derives the key pair from the seed and requires its public
-//! key to equal the recorded one. Signatures are hedged (randomized) pure
-//! ML-DSA-87 under the context the caller names.
+//! Unsealing re-derives the key pair from the seed and verifies that its
+//! public key matches the recorded one. Signatures are hedged (randomized)
+//! pure ML-DSA-87 under the caller's context string.
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::Engine;
@@ -246,7 +245,7 @@ fn derive_key(passphrase: &str, cost: KdfCost, salt: &[u8]) -> Result<Zeroizing<
     Ok(key)
 }
 
-/// Everything in the file but the nonce and the sealed seed, length-framed.
+/// Length-framed envelope header fields authenticated as AEAD associated data.
 fn associated_data(spki: &[u8], cost: KdfCost, salt: &[u8]) -> Vec<u8> {
     let mut aad = Vec::new();
     for field in [
@@ -387,8 +386,7 @@ mod tests {
         let err = unseal(&file, "another passphrase").err().unwrap();
         assert!(format!("{err}").contains("wrong passphrase"), "{err}");
 
-        // Lowering the recorded cost, swapping the public key or the salt,
-        // or flipping a sealed bit each break the seal.
+        // Editing any envelope field or the ciphertext fails authentication.
         let other = generate("x", TEST_COST).unwrap();
         let other: serde_json::Value = serde_json::from_str(&other).unwrap();
         for (pointer, value) in [

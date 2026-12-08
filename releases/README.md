@@ -82,26 +82,22 @@ Every rotation below ships as a normal release signed under the **current** trus
 
 ### Attestant keys
 
-An attestant is a pair of keys, pinned together as one `trusted_attestants` entry in `trust/trust-constants.json`, each as its base64 SubjectPublicKeyInfo DER:
+Each entry in `trusted_attestants` (`trust/trust-constants.json`) pins a pair of public keys as base64 SubjectPublicKeyInfo DER:
 
-- `ecdsa_p384_spki`: an **ECDSA P-384** key in hardware (YubiKey PIV via PKCS#11, or a cloud KMS cosign supports). cosign signs SHA-384 of the document with it and logs the signature in Rekor. The updater accepts no other classical algorithm: P-256, P-521, Ed25519 and RSA keys are refused, as is a P-384 signature over any other digest.
-- `ml_dsa_87_spki`: an **ML-DSA-87** (FIPS 204) key. No production token or cosign signs ML-DSA, so `release-tool` holds it as a passphrase-sealed key file (`release-tool ml-dsa keygen`) and signs in process. Its signature is a detached file beside the cosign bundle (`….ml-dsa-87.sig`), under a context string naming what is signed (`eidola-attestation/v1`, `eidola-release-statement/v1`).
+- `ecdsa_p384_spki`: a hardware **ECDSA P-384** key (YubiKey PIV via PKCS#11, or a cosign-supported cloud KMS). `cosign` signs over SHA-384 and logs the signature in Rekor; no other classical algorithm or digest is accepted.
+- `ml_dsa_87_spki`: an **ML-DSA-87** (FIPS 204) key stored in a passphrase-sealed key file (`release-tool ml-dsa keygen`) and signed in process as a detached file beside the cosign bundle (`….ml-dsa-87.sig`), under domain context `eidola-attestation/v1` or `eidola-release-statement/v1`.
 
-Every attestation and every release signature carries both signatures over the same bytes, and a client counts it only when both verify under one pinned pair. So a forger needs both keys: breaking P-384 alone, for instance with a quantum computer, is not enough, and neither is stealing the key file alone. No key may be pinned twice, and the build refuses a threshold the pinned set cannot meet.
-
-**What stays classical.** Only the P-384 signature is in Rekor, and Rekor's own checkpoints and entry timestamps are signed with classical keys. The ML-DSA-87 signature is published on the GitHub release and nowhere else. The log therefore still proves that a classical signature by the attestant's hardware key existed at a time, but it proves nothing post-quantum: an adversary able to forge P-384 and Rekor's key could fabricate a log entry, and the ML-DSA-87 signature, not the log, is what stops that adversary from producing a release.
-
-The build fails on a malformed or unreachable policy. An empty `trusted_attestants` builds, with a warning, into clients that verify no release.
+Every attestation and release signature carries both signatures over the same bytes and counts only when both verify under one pinned entry. No key may be pinned twice, and the build fails on malformed keys or a non-empty `trusted_attestants` smaller than `min_human_attestations` (an empty list builds with a warning into clients that verify no release).
 
 ### Rotating an attestant key
 
-A rotation replaces an attestant's whole pair in one release. The old and new pairs are never pinned together: a client verifies each release only under the keys its installed version pins, so a retired pair left pinned could only go on signing.
+A rotation replaces an attestant's whole pair in one release. Old and new pairs are never pinned together: a client verifies each release only under the keys its installed version pins, so leaving a retired pair pinned would only let it keep signing.
 
 1. Generate the new pair: the P-384 key in hardware (for a YubiKey, see [`docs/contributing/release-attestant-yubikey.md`](../docs/contributing/release-attestant-yubikey.md)) and the ML-DSA-87 key with `cargo run -p release-tool -- ml-dsa keygen --out <file>`.
-2. Read the public keys. `cargo run -p release-tool -- pkcs11 list` prints a YubiKey's `spki`; for other stores, use the base64 body of `cosign public-key --key <key-ref>`. `cargo run -p release-tool -- ml-dsa public-key <file>` prints `ml_dsa_87_spki`.
-3. In a release PR, replace the old pair in `trusted_attestants` with the new one, and the old key's [provenance bundle](trust/attestant-provenance/README.md) with the new key's.
+2. Read the public keys: `cargo run -p release-tool -- pkcs11 list` prints a YubiKey's `spki` (for other stores, take the single-line base64 body of `cosign public-key --key <key-ref>`); `cargo run -p release-tool -- ml-dsa public-key <file>` prints `ml_dsa_87_spki`.
+3. In a release PR, replace the old entry in `trusted_attestants` with the new pair and update the [provenance bundle](trust/attestant-provenance/README.md) in place.
 4. Attest that release with the old pair. Clients install it as a checkpoint; every later release must carry the new pair's signatures.
-5. Once it is published, destroy the old keys.
+5. Once the release is published, destroy the old keys.
 
 ### Rotating the CI signing workflow
 
@@ -145,7 +141,7 @@ This ordering is what prevents a coerced release from silently weakening a requi
 
 ### Signed release chains
 
-Release schema 3 adds a signed transition: the release version and commit, predecessor version and commit, manifest hash, and required and installed update-policy hashes. `eidola-attestation::update_policy::release_statement` defines the exact signed bytes. Each `release_signatures` entry points to an attestant's Sigstore bundle for that statement (`url`) and, from schema 4, to the same attestant's ML-DSA-87 signature of it (`ml_dsa_87_signature_url`), as each `human_attestations` entry does for its document. Attestations and release signatures independently meet the installed key threshold. URLs, timestamps, and signer listings are discovery hints; the manifest authenticates artifacts.
+Release schema 3 adds a signed transition: the release version and commit, predecessor version and commit, manifest hash, and required and installed update-policy hashes. `eidola-attestation::update_policy::release_statement` defines the exact signed bytes. Each `release_signatures` entry points to an attestant's Sigstore bundle for that statement (`url`) and, from schema 4, to the same attestant's ML-DSA-87 signature (`ml_dsa_87_signature_url`); `human_attestations` carries the same pair of URLs for each attestation. Attestations and release signatures independently meet the installed key threshold. URLs, timestamps, and signer listings are discovery hints; the manifest authenticates artifacts.
 
 The client verifies every transition forward from its running version. It skips intermediate binaries only while the update policy is unchanged, and lists every skipped version before approval. It stops at the first policy change or changed manifest claims. No downloaded policy is adopted mid-chain. Historical metadata must remain available; historical inference deployments need not remain running. Keep predecessor fields readable by old clients even when later release schemas change.
 

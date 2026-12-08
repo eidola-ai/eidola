@@ -597,21 +597,20 @@ release-verify tag:
 # release-tool-for): render each claim, prompt to type 'yes' to affirm, sign
 # with cosign v3 (local PEM, PKCS#11 URI for a YubiKey/SmartCard, or any
 # cosign-supported KMS URI) and the ML-DSA-87 key file, upload attestation +
-# signatures + release.json, mark
-# release as latest. Reads attestant identity from
-# EIDOLA_ATTESTANT_COSIGN_KEY / _ID / _NAME / _JURISDICTION env vars
-# (preferred — set once in your shell profile or .envrc). For local
-# PEM keys, also set COSIGN_PASSWORD (empty string is OK for passphrase-
-# less throwaway keys). For a YubiKey-PIV key, get a PIN-free URI from
-# `just release-list-keys` and set it as EIDOLA_ATTESTANT_COSIGN_KEY; the
-# PIN is prompted for automatically when COSIGN_PKCS11_PIN is unset (never
+# signatures + release.json, and mark the release as latest. Reads attestant
+# identity from EIDOLA_ATTESTANT_COSIGN_KEY / _ML_DSA_KEY / _ID / _NAME /
+# _JURISDICTION env vars (preferred — set once in your shell profile or
+# .envrc). For local PEM keys, also set COSIGN_PASSWORD (empty string is OK
+# for passphrase-less throwaway keys). For a YubiKey-PIV key, get a PIN-free
+# URI from `just release-list-keys` and set it as EIDOLA_ATTESTANT_COSIGN_KEY;
+# the PIN is prompted for automatically when COSIGN_PKCS11_PIN is unset (never
 # put the PIN in the URI — cosign's own prompt fails against a YubiKey, so
 # release-tool supplies it via the env var for the cosign child processes).
-# The attestant's ML-DSA-87 key file comes from EIDOLA_ATTESTANT_ML_DSA_KEY
-# (or --ml-dsa-key); its passphrase is prompted for before any claim.
-# Trailing args are forwarded to `release-tool
-# attest`, so per-invocation overrides also work, e.g.
+# The ML-DSA-87 key file's passphrase is prompted for before any claim.
+# Trailing args are forwarded to `release-tool attest`, so per-invocation
+# overrides also work, e.g.
 #   just release-attest v0.1.1 --cosign-key /path/to/cosign.key \
+#       --ml-dsa-key ~/eidola-attestant.ml-dsa-87.json \
 #       --attestant-id mike-marcacci \
 #       --attestant-name "Michael Marcacci" \
 #       --jurisdiction "the State of California, United States"

@@ -31,7 +31,7 @@ Crucially, **everything in the manifest is a deterministic function of the repos
 
 **The problem.** Automated build pipelines can be breached, and build software has neither judgment nor legal accountability. Even a genuinely reproducible build from a public commit could still contain a subtle backdoor pushed by a compromised maintainer, a coerced engineer, or a company whose priorities shifted.
 
-**How Eidola solves it.** To become trustable, every release must also carry signed **human attestations** from named officers. Each attestant signs twice over the same document: with a hardware-held classical key (such as a YubiKey requiring a PIN and physical touch for every signature), logged to Rekor, and with a post-quantum key, so that a future quantum computer able to forge the classical signature still cannot forge an attestation. Where CI proves *which workflow ran*, a human attestation puts a real person's name, review, and legal accountability behind the release.
+**How Eidola solves it.** To become trustable, every release must also carry signed **human attestations** from named officers. Each attestant signs with both a hardware-held classical key logged to Rekor (such as a YubiKey requiring a PIN and physical touch for every signature) and a post-quantum key. Where CI proves *which workflow ran*, a human attestation puts a real person's name, review, and legal accountability behind the release.
 
 ### What an attestant affirms
 
@@ -39,7 +39,7 @@ Each human attestation is a structured document containing specific, positive cl
 
 - **Build and code integrity.** The attestant personally reproduced `artifact-manifest.json` from the release commit on hardware under their exclusive physical control, confirmed that platform-signed installables (like the notarized macOS app) reconstruct cleanly from the reproducible unsigned build plus detached signatures, and personally inspected the full source diff since the previous release.
 - **Privacy commitments.** Based on that diff review, the release delivers the commitments in [Privacy guarantees](privacy-guarantees.md), does not weaken, narrow, or remove any guarantee that was in effect in the previous release, and contains no known backdoor, covert surveillance mechanism, or undisclosed data path.
-- **Freedom from compulsion.** The attestant is signing freely and of their own volition with signing keys held only on devices under their exclusive physical control — not under coercion, a gag order, or legal compulsion to weaken the release or misrepresent its properties.
+- **Freedom from compulsion.** The attestant is signing freely and of their own volition with keys held only on devices under their exclusive physical control — not under coercion, a gag order, or legal compulsion to weaken the release or misrepresent its properties.
 
 If a release ever needed to weaken a guarantee, an honest attestant could not sign truthfully; verification would break loudly and surface the discrepancy rather than slipping through silently.
 
@@ -66,7 +66,7 @@ If a release ever needed to weaken a guarantee, an honest attestant could not si
 
 1. **Follow the release chain.** Your app traces predecessors back to its running version, then verifies each transition in order. Each signed release statement binds its version, commit, predecessor, artifact manifest, and update policies.
 2. **Verify CI's manifest signature.** Your app checks CI's Sigstore bundle against the compiled-in workflow identity, release tag, and Rekor inclusion proof.
-3. **Verify the human signatures.** It checks the attestations and release statement against its pinned keys and signer threshold, requiring both of each attestant's signatures, verifies the classical signatures' Rekor entries, and re-renders every claim against its embedded templates.
+3. **Verify the human signatures.** It checks each attestant's classical and post-quantum signatures on the attestations and release statement against its pinned keys and signer threshold, verifies the Rekor entries, and re-renders every claim against its embedded templates.
 4. **Stop at policy changes.** Versions using the same update policy and verifier can be checked without installing each one. A release that changes them must be installed before continuing. Changed claims also stop the chain for review. The app never adopts downloaded verification policy while checking a chain.
 5. **Ask for approval.** The app shows the verified update and every version being skipped. A failed verification offers no override. Download locations and the “latest” marker remain untrusted; a mirror can withhold a newer release, but cannot invent a valid transition.
 

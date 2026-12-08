@@ -52,10 +52,13 @@ The `pinned_fingerprint_sha256` is `sha256(SubjectPublicKeyInfo DER)` of the sig
 ```bash
 cd <attestant-id>/
 
-# 1. The attested key matches the pinned fingerprint:
+# 1. The attested key matches meta.json and the pinned SPKI in ../trust-constants.json:
 openssl x509 -in key-attestation.pem -pubkey -noout \
   | openssl pkey -pubin -outform DER | shasum -a 256
-#    → compare to the matching entry in ../trust-constants.json
+#    → compare to pinned_fingerprint_sha256 in meta.json
+openssl x509 -in key-attestation.pem -pubkey -noout \
+  | openssl pkey -pubin -outform DER | openssl base64 -A; echo
+#    → compare to ecdsa_p384_spki in ../trust-constants.json
 
 # 2. The attestation chains to the vendor root, and read the policies:
 openssl verify -CAfile ../yubico-piv-root.pem -untrusted intermediate.pem key-attestation.pem

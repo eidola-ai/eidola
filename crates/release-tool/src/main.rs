@@ -161,8 +161,8 @@ enum Command {
     #[command(subcommand)]
     Pkcs11(Pkcs11Command),
 
-    /// The attestant's ML-DSA-87 key, which this tool holds because cosign
-    /// cannot sign with it.
+    /// Generate and inspect the attestant's passphrase-sealed ML-DSA-87 key
+    /// file.
     #[command(subcommand)]
     MlDsa(MlDsaCommand),
 
