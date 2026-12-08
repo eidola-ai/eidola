@@ -242,7 +242,7 @@
     },
     {
       "path": "csrc/kernels.json",
-      "sha256": "ec1a1e2cae11a126f5a6bfa428c4f846bcc157076f407b6b3ef84872ff0559ca"
+      "sha256": "683d8179f03c19d22e773064cc88cd1be90bc8384a5468206ab1a7e79cd62d03"
     },
     {
       "path": "csrc/kv_cipher.cu",
@@ -273,12 +273,20 @@
       "sha256": "1bb491e0466759b49e55779c846dd8078f48c6879473bf74fca0715d71636477"
     },
     {
+      "path": "csrc/qwen4_gdn_io.cu",
+      "sha256": "4b4909d65c1d8db2ebbec798711d2e8dde8977f0a6f044353da99c89c22ac12d"
+    },
+    {
+      "path": "csrc/qwen4_gdn_io.cuh",
+      "sha256": "f9f6aa6b5dccba7314b4a68e59632861ad015e19627866fd96b59c6a60ccd3ec"
+    },
+    {
       "path": "csrc/qwen4_gdn_prefill.cu",
       "sha256": "3e5f6d3d38581e328c5787a5ace82f7a6781072a879275de1856afc0adfe1a30"
     },
     {
       "path": "csrc/qwen4_gdn_prefill.cuh",
-      "sha256": "9dfd3e71ea370607fd0ab9103cc64f494263803238d5969b5719e0bc32a4749a"
+      "sha256": "e92f70bb8cb4af53b52c7239b90c865d71fcc1b542a11779ab93c75add29b674"
     },
     {
       "path": "csrc/qwen4_index.cu",
@@ -3958,6 +3966,105 @@
       }
     },
     {
+      "name": "qwen4_gdn_io",
+      "arch": "sm_100a",
+      "source": "csrc/qwen4_gdn_io.cu",
+      "profile": "exact",
+      "file": "cubin/qwen4_gdn_io.sm_100a.cubin",
+      "sha256": "b49a06d436e49b54971fc53503d764f38900cb268a7d7a34222d53cd7daf1eba",
+      "size": 30344,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_gdn_pack",
+          "demangled": "eidola_qwen4_gdn_pack",
+          "meta": "eidola_qwen4_gdn_pack_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_gdn_unpack",
+          "demangled": "eidola_qwen4_gdn_unpack",
+          "meta": "eidola_qwen4_gdn_unpack_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_gdn_pack_meta",
+        "eidola_qwen4_gdn_unpack_meta"
+      ],
+      "mma_sass": {},
+      "grid_sass": {},
+      "float_ops": {
+        "ptx_fma": 0,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 73,
+        "sass_fma": 18
+      }
+    },
+    {
+      "name": "qwen4_gdn_io",
+      "arch": "sm_100f",
+      "source": "csrc/qwen4_gdn_io.cu",
+      "profile": "exact",
+      "file": "cubin/qwen4_gdn_io.sm_100f.cubin",
+      "sha256": "75f4568e300fbb5383ea1b7164bb1709cf654df30b6a599322c5f3030882cf28",
+      "size": 30344,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_gdn_pack",
+          "demangled": "eidola_qwen4_gdn_pack",
+          "meta": "eidola_qwen4_gdn_pack_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_gdn_unpack",
+          "demangled": "eidola_qwen4_gdn_unpack",
+          "meta": "eidola_qwen4_gdn_unpack_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_gdn_pack_meta",
+        "eidola_qwen4_gdn_unpack_meta"
+      ],
+      "mma_sass": {},
+      "grid_sass": {},
+      "float_ops": {
+        "ptx_fma": 0,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 73,
+        "sass_fma": 18
+      }
+    },
+    {
+      "name": "qwen4_gdn_io",
+      "arch": "sm_103a",
+      "source": "csrc/qwen4_gdn_io.cu",
+      "profile": "exact",
+      "file": "cubin/qwen4_gdn_io.sm_103a.cubin",
+      "sha256": "6f1497cd535ba63dca234925979d9644532a51c2834c5e4c1065d851b7b629eb",
+      "size": 36720,
+      "entries": [
+        {
+          "symbol": "eidola_qwen4_gdn_pack",
+          "demangled": "eidola_qwen4_gdn_pack",
+          "meta": "eidola_qwen4_gdn_pack_meta"
+        },
+        {
+          "symbol": "eidola_qwen4_gdn_unpack",
+          "demangled": "eidola_qwen4_gdn_unpack",
+          "meta": "eidola_qwen4_gdn_unpack_meta"
+        }
+      ],
+      "meta": [
+        "eidola_qwen4_gdn_pack_meta",
+        "eidola_qwen4_gdn_unpack_meta"
+      ],
+      "mma_sass": {},
+      "grid_sass": {},
+      "float_ops": {
+        "ptx_fma": 0,
+        "ptx_unrounded": 0,
+        "ptx_rounded": 73,
+        "sass_fma": 18
+      }
+    },
+    {
       "name": "qwen4_gdn_prefill",
       "arch": "sm_100a",
       "source": "csrc/qwen4_gdn_prefill.cu",
@@ -7568,6 +7675,16 @@
       "file": "fatbin/qwen4_fn_probe.fatbin",
       "sha256": "a65ad43187e3b4aa4d5462632dc035612a5381a0ac6c0b3bb169b75c45cbd913",
       "size": 86000,
+      "archs": [
+        "sm_100a",
+        "sm_103a"
+      ]
+    },
+    {
+      "name": "qwen4_gdn_io",
+      "file": "fatbin/qwen4_gdn_io.fatbin",
+      "sha256": "e079669226e0249d17a10cd2cc3e2b0456f463c20e584e5af924b48ac542fa4b",
+      "size": 67296,
       "archs": [
         "sm_100a",
         "sm_103a"
