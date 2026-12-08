@@ -43,7 +43,7 @@ fn drain(rx: &mut tokio::sync::broadcast::Receiver<ChangeEvent>) -> Vec<Change> 
 
 /// A bare core (no chat mock) with a plain HTTP client for download tests.
 fn bare_core() -> (AppCore, tempfile::TempDir) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let config_dir = dir.path().to_path_buf();
     let data_dir = dir.path().join("data");
@@ -1487,7 +1487,7 @@ fn the_supervisors_shutdown_arm_emits_nothing() {
 fn core_with_a_hanging_health_endpoint(
     dir: &std::path::Path,
 ) -> (std::sync::Arc<AppCore>, tokio::runtime::Runtime) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
 
     // A listener that accepts and never responds. Sockets are held so the
     // connection stays open rather than being closed under the client.

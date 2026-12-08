@@ -2065,7 +2065,7 @@ mod tests {
         // through the same HTTP client the server actually ships. That
         // client's TLS config wants the process-wide provider `main` installs
         // (idempotent here; several tests may reach this first).
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let mut client = StripeClient::new("sk_test".to_string());
         client.base_url = format!("http://{addr}");
         (client, stub)
@@ -2285,7 +2285,7 @@ mod tests {
         );
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let mut client = StripeClient::new("sk_test".to_string());
         client.base_url = format!("http://{addr}");
 
@@ -2330,7 +2330,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let mut client = StripeClient::new("sk_test".to_string());
         client.base_url = format!("http://{addr}");
         client
@@ -2423,7 +2423,7 @@ mod reconciliation_tests {
         tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         (
             StripeClient::new("sk_test".into()).with_base_url(format!("http://{address}")),
             state,

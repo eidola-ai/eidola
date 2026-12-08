@@ -8620,7 +8620,7 @@ fn each_failed_section_gets_a_retry_of_its_own(cx: &mut TestAppContext) {
 
     let _guard = probes_on();
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         eidola_app_core::AppCore::new(dir.path().to_path_buf(), dir.path().join("data"))

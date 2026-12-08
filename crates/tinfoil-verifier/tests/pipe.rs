@@ -20,7 +20,7 @@ const UPSTREAM_BODY: &str = "from the upstream";
 fn cert_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir =
             std::env::temp_dir().join(format!("tinfoil-verifier-pipe-{}", std::process::id()));
         tinfoil_shim_mock::ensure_persistent_material(&dir).expect("shim roots");
@@ -343,8 +343,8 @@ async fn the_direct_dialer_reports_a_refused_connection_as_refused() {
     );
 }
 
-/// A pinned enclave whose TLS server cannot complete a TLS 1.3, secp384r1,
-/// `ecdsa_secp384r1_sha384` handshake is refused by both transports before
+/// A pinned enclave whose TLS server cannot complete a TLS 1.3, hybrid key
+/// exchange, `ecdsa_secp384r1_sha384` handshake is refused by both transports before
 /// any attestation request is sent.
 async fn assert_tls_refused(server_tls: ServerTls) {
     let shim = shim_with_tls(None, server_tls.clone()).await;
@@ -359,22 +359,57 @@ async fn assert_tls_refused(server_tls: ServerTls) {
     assert_eq!(shim.attestations(), 0);
 }
 
-#[tokio::test]
-async fn a_p384_tls13_enclave_is_accepted_with_only_secp384r1_on_offer() {
-    let shim = shim_with_tls(
-        None,
-        ServerTls {
-            kx_groups: Some(vec![rustls::NamedGroup::secp384r1]),
-            ..ServerTls::default()
-        },
-    )
-    .await;
+/// The key exchange an attested pipe connection to `shim` negotiated.
+async fn negotiated_group(shim: &RunningShim) -> u16 {
+    let base_url = base_url(shim);
     let pins = [pin(MEASUREMENT)];
-    let passed = Arc::new(Mutex::new(0));
-    let answer = over_pipe(&shim, &pins, passed.clone()).await.unwrap();
-    assert!(answer.contains(UPSTREAM_BODY), "{answer}");
-    let native = over_reqwest(&shim, &pins, passed.clone()).await;
-    assert_eq!(native.as_deref(), Ok(UPSTREAM_BODY));
+    let pipe = AttestingPipe::new(config(shim, &pins, &base_url, Arc::default())).unwrap();
+    let handshaken = pipe
+        .handshake(&TcpDialer, "127.0.0.1", shim.local_addr.port())
+        .await
+        .unwrap();
+    let (stream, _) = handshaken.attest(now()).await.unwrap();
+    u16::from(
+        stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .unwrap()
+            .name(),
+    )
+}
+
+#[tokio::test]
+async fn an_enclave_is_reached_over_the_strongest_group_it_offers() {
+    for (server_groups, want) in [
+        (None, eidola_tls::SECP384R1_MLKEM1024),
+        (
+            Some(vec![rustls::NamedGroup::X25519MLKEM768]),
+            eidola_tls::X25519_MLKEM768,
+        ),
+    ] {
+        let shim = shim_with_tls(
+            None,
+            ServerTls {
+                kx_groups: server_groups.clone(),
+                ..ServerTls::default()
+            },
+        )
+        .await;
+        assert_eq!(negotiated_group(&shim).await, want, "{server_groups:?}");
+        let pins = [pin(MEASUREMENT)];
+        let native = over_reqwest(&shim, &pins, Arc::default()).await;
+        assert_eq!(native.as_deref(), Ok(UPSTREAM_BODY), "{server_groups:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_enclave_offering_only_p384_is_refused() {
+    assert_tls_refused(ServerTls {
+        kx_groups: Some(vec![rustls::NamedGroup::secp384r1]),
+        ..ServerTls::default()
+    })
+    .await;
 }
 
 #[tokio::test]

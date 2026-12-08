@@ -59,7 +59,7 @@ url = "2"
 percent-encoding = "2"
 futures-util = { version = "0.3", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "0.1.0-pre.0"
+eidola-tls = { path = "../eidola-tls" }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -168,7 +168,7 @@ hex = "0.4"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "0.1.0-pre.0"
+eidola-tls = { path = "../eidola-tls" }
 
 # Suites of the desktop-only subsystems: a build without `desktop` skips them.
 # Each names its path, so the image builds' stub workspace (manifests without

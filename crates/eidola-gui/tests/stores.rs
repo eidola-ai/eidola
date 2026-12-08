@@ -39,7 +39,7 @@ use eidola_gui::stores::{self, SpacesStore, Stores};
 /// store transitions. Returns the keepalive `TempDir`.
 fn test_core() -> (Arc<AppCore>, tempfile::TempDir) {
     // Idempotent crypto-provider install (mirrors what AppCore::new needs).
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let config_dir = dir.path().to_path_buf();
     let data_dir = dir.path().join("data");

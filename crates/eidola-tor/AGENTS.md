@@ -4,7 +4,7 @@ Arti client (Eidola fork), Turso directory store (`src/store.rs`), and `tinfoil_
 
 ## Client, isolation, dormancy, permissions
 
-- `Tor::new(state_dir, cache_dir)` needs a tokio runtime, touches no network, and installs/checks `rustls-rustcrypto` (`IncompatibleCryptoProvider` on mismatch).
+- `Tor::new(state_dir, cache_dir)` needs a tokio runtime, touches no network, and installs/checks `eidola_tls::provider()` (`IncompatibleCryptoProvider` on mismatch). Relays' link TLS offers only `X25519MLKEM768`, `SecP256r1MLKEM768`, P-256, `X25519` (and P-224), never P-384: keep a 256-bit fallback in the process default or most guards become unreachable.
 - Lazy bootstrap (`OnDemand`); deprecated software enters terminal `UpdateRequired` (`DisableClient`, never exits).
 - **Permissions:** never disable Arti's checks in code (`TorError::Permissions` on group/world-writable dirs; honors `ARTI_FS_DISABLE_PERMISSION_CHECKS`).
 - **Dormancy:** `set_dormant(true)` uses soft dormancy; any use wakes automatically unless `UpdateRequired`.

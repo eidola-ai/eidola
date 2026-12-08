@@ -5414,7 +5414,7 @@ pub fn test_client() -> eidola_app_core::transport::Client {
 pub fn core_for(config: MockConfig) -> (MockServer, AppCore, tempfile::TempDir) {
     // The injected plain client is built before `AppCore` (which installs the
     // rustls provider), so install it here first. Idempotent across tests.
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let config_dir = dir.path().to_path_buf();
     let data_dir = dir.path().join("data");
@@ -5437,7 +5437,7 @@ pub fn core_on_host(
     config: MockConfig,
     profile: eidola_app_core::storage::HostProfile,
 ) -> (MockServer, AppCore) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let client = reqwest::Client::builder()
         .build()
         .expect("plain http client");
@@ -5493,7 +5493,7 @@ pub fn core_behind_shim(
     AppCore,
     tempfile::TempDir,
 ) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core");
     if let Some(calendar) = config.issuer_calendar {
@@ -5585,7 +5585,7 @@ pub fn tls_front_over(
 pub fn shim_roots() -> std::path::PathBuf {
     static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     let dir = DIR.get_or_init(|| {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = tempfile::tempdir().expect("shim roots dir");
         tinfoil_shim_mock::ensure_persistent_material(dir.path()).expect("shim roots");
         dir

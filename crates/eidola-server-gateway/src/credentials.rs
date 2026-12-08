@@ -3354,7 +3354,7 @@ pub(crate) mod tests {
         use crate::auth::ActSpend;
         use crate::backend::Catalog;
 
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let pool = db::create_pool(
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
@@ -3785,7 +3785,7 @@ pub(crate) mod tests {
         use crate::auth::ActSpend;
         use crate::backend::Catalog;
 
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let pool = db::create_pool(
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,

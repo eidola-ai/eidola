@@ -542,3 +542,23 @@ fn a_listed_id_never_holds_an_at_sign() {
         format!("sha256:{}", ROWS[0].sha256)
     );
 }
+
+/// Catalog ceilings fit the node's per-request generation cap, even in a larger window.
+#[test]
+fn output_ceiling_fits_the_node_generation_cap() {
+    let most = eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
+    let at_most = FIXTURE.replace(
+        "max_output_tokens = 32768",
+        &format!("max_output_tokens = {most}"),
+    );
+    assert!(parse(&at_most).is_ok());
+    let past = FIXTURE.replace(
+        "max_output_tokens = 32768",
+        &format!("max_output_tokens = {}", most + 1),
+    );
+    assert!(
+        parse(&past)
+            .unwrap_err()
+            .contains("the most a node generates")
+    );
+}
