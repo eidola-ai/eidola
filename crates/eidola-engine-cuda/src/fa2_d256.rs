@@ -33,7 +33,7 @@ pub const MAX_TILE: u32 = 64;
 /// Bytes of one partial row per query head: the BF16 output and its f32 log-sum-exp.
 pub const PARTIAL_BYTES_PER_HEAD: usize = HEAD_DIM as usize * 2 + 4;
 /// The merge's launch-contract record.
-const MERGE_META: &str = "eidola_fa2_merge_states_bf16_d256_meta";
+const MERGE_META: &str = "eidola_fa2_merge_direct_bf16_d256_meta";
 /// Blocks of the persistent merge, at most.
 const MERGE_BLOCKS: u32 = 148 * 4;
 

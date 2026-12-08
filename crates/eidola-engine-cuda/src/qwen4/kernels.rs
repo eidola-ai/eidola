@@ -500,7 +500,7 @@ pub fn index_raw_grid(p: &IndexKeyParams) -> Result<[u32; 3]> {
 
 pub fn index_compress_grid(p: &IndexKeyParams) -> Result<[u32; 3]> {
     index_key_ok(p, "index compress: geometry")?;
-    items_grid(u64::from(p.rows), BLOCK_THREADS, "index compress: rows")
+    rows_grid(p.rows, 1)
 }
 
 pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
@@ -532,7 +532,7 @@ pub fn index_score_grid(p: &IndexScoreParams) -> Result<[u32; 3]> {
 }
 
 /// Rows from which the indexer's scores take their many-row form
-/// ([`Qwen4Index::index_score_groups`], a thread a group) where its key reads are aligned
+/// ([`Qwen4Index::index_score_groups`]) where its key reads are aligned
 /// ([`index_score_groups_grid`]). The 16-lane form stages the row's query in each of its
 /// many blocks: on a B200 at 2,048 groups it takes 3.8 us at one row (the many-row form
 /// 9.1) and 49 us at 64 (the many-row form 26).
@@ -1889,12 +1889,13 @@ impl Qwen4Index {
         /// The rows' scores of their complete groups, 16 lanes a group.
         index_score_lanes, index_score, IndexScoreParams, index_score_grid, |p| p.rows);
     launcher!(
-        /// [`Qwen4Index::index_score_lanes`]'s bits, a thread a group.
+        /// [`Qwen4Index::index_score_lanes`]'s bits, four threads a group at four 128-wide
+        /// heads, otherwise one thread a group.
         index_score_groups, index_score_groups, IndexScoreParams, index_score_groups_grid,
         |p| p.rows);
 
     /// The rows' scores of their complete groups in the form for their rows: 16 lanes a
-    /// group below [`SCORE_GROUPS_ROWS`], a thread a group from it
+    /// group below [`SCORE_GROUPS_ROWS`], the cooperative many-row form from it
     /// ([`index_score_takes_groups`]).
     ///
     /// # Safety
@@ -2221,7 +2222,7 @@ mod tests {
             })
             .is_err()
         );
-        assert_eq!(index_compress_grid(&key).unwrap(), [3, 1, 1]);
+        assert_eq!(index_compress_grid(&key).unwrap(), [key.rows, 1, 1]);
         assert!(
             index_raw_grid(&IndexKeyParams {
                 block_size: 66,

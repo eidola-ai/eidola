@@ -61,13 +61,131 @@ __device__ __forceinline__ void quant_gather_block(const Qw4QuantGatherParams& p
 }
 }  // namespace
 
+namespace {
+// A warp sorts its experts by the router's unsigned key. The first eight
+// from each warp form a fixed 64-key merge; only comparisons are reordered.
+__device__ __forceinline__ uint64_t route_exchange(uint64_t key, uint32_t lane,
+                                                  uint32_t size, uint32_t stride) {
+  const uint64_t other = __shfl_xor_sync(0xffffffffu, static_cast<unsigned long long>(key), stride);
+  const bool high = ((lane & size) == 0) == ((lane & stride) == 0);
+  return high ? (key > other ? key : other) : (key < other ? key : other);
+}
+
+__device__ __forceinline__ void route_sorted(const Qw4RouteParams& p, uint32_t row,
+                                             q4k::RouteShared& sh) {
+  using namespace q4k;
+  const ds::Par par{};
+  if (row >= p.rows) return;
+  const uint16_t* l = p.logits + static_cast<uint64_t>(row) * p.logits_stride;
+  const uint32_t n = p.num_experts;
+  const uint32_t k = p.top_k;
+  const float neg_inf = ds::f32_from_bits(0xff800000u);
+  par.run([&](uint32_t t) {
+    if (t < n) sh.prob[t] = value(l[t]);
+  });
+  par.run([&](uint32_t t) {
+    if (t >= 16) return;
+    float m = neg_inf;
+    for (uint32_t e = t; e < n; e += 16) m = ds::max32(m, sh.prob[e]);
+    sh.m[t] = m;
+  });
+  par.run([&](uint32_t t) {
+    if (t != 0) return;
+    float m4[4];
+    for (uint32_t c = 0; c < 4; ++c) m4[c] = sh.m[c];
+    for (uint32_t u = 4; u < 16; u += 4) {
+      for (uint32_t c = 0; c < 4; ++c) m4[c] = ds::max32(m4[c], sh.m[u + c]);
+    }
+    const float m = ds::max32(ds::max32(m4[0], m4[1]), ds::max32(m4[2], m4[3]));
+    sh.m[0] = m;
+  });
+  par.run([&](uint32_t t) {
+    if (t < n) sh.prob[t] = ds::exp32(sh.prob[t] - sh.m[0]);
+  });
+  const uint32_t full = n & ~15u;
+  par.run([&](uint32_t t) {
+    if (t < 16) {
+      float acc = 0.0f;
+      for (uint32_t e = t; e < full; e += 16) acc = acc + sh.prob[e];
+      sh.acc[t] = acc;
+    } else if (t == 16) {
+      float tail = 0.0f;
+      for (uint32_t e = full; e < n; ++e) tail = tail + sh.prob[e];
+      sh.tail = tail;
+    }
+  });
+  par.run([&](uint32_t t) {
+    if (t != 0) return;
+    float acc[16];
+    for (uint32_t j = 0; j < 16; ++j) acc[j] = sh.acc[j];
+    for (uint32_t w = 8; w > 0; w >>= 1) {
+      for (uint32_t j = 0; j < w; ++j) acc[j] = acc[j] + acc[j + w];
+    }
+    sh.m[0] = acc[0] + sh.tail;
+  });
+  par.run([&](uint32_t t) {
+    if (t < n) {
+      sh.prob[t] = sh.prob[t] / sh.m[0];
+      sh.sort[t] = sort_key(sh.prob[t], t);
+    }
+  });
+  const uint32_t t = threadIdx.x, lane = t % 32;
+  uint64_t key = t < n ? sh.sort[t] : 0;
+  QW_UNROLL
+  for (uint32_t size = 2; size <= 32; size <<= 1) {
+    QW_UNROLL
+    for (uint32_t stride = size / 2; stride > 0; stride >>= 1)
+      key = route_exchange(key, lane, size, stride);
+  }
+  if (lane < 8) sh.cand[(t / 32) * 8 + lane] = lane < k ? key : 0;
+  __syncthreads();
+  const uint32_t slot = (t / 8) * 8 + ((t & 8) == 0 ? t % 8 : 7 - t % 8);
+  key = t < 64 ? sh.cand[slot] : 0;
+  QW_UNROLL
+  for (uint32_t size = 16; size <= 64; size <<= 1) {
+    QW_UNROLL
+    for (uint32_t stride = size / 2; stride > 0; stride >>= 1) {
+      if (stride == 32) {
+        sh.sort[t] = key;
+        __syncthreads();
+        const uint64_t other = sh.sort[t ^ 32];
+        const bool high = ((t & size) == 0) == ((t & stride) == 0);
+        key = high ? (key > other ? key : other) : (key < other ? key : other);
+      } else key = route_exchange(key, t, size, stride);
+    }
+  }
+  if (t < k) {
+    const uint32_t expert = 0xffffffffu - static_cast<uint32_t>(key);
+    sh.top[t] = sh.prob[expert];
+    p.experts[static_cast<uint64_t>(row) * k + t] = static_cast<int32_t>(expert);
+  }
+  __syncthreads();
+  if (t < k) {
+    const float d = p.norm_topk != 0 ? ds::pinned_sum(sh.top, k) : 1.0f;
+    p.weights[static_cast<uint64_t>(row) * k + t] =
+        ds::bf16_round(p.norm_topk != 0 ? sh.top[t] / d : sh.top[t]);
+  }
+}
+}  // namespace
+
 extern "C" __global__ void __launch_bounds__(q4k::kRouteThreads)
     eidola_qwen4_route(const __grid_constant__ Qw4RouteParams p) {
   q4k::pdl_enter();
   __shared__ q4k::RouteShared sh;
-  q4k::route_block(p, blockIdx.x, ds::Par{}, sh);
+  if (p.top_k <= 8) route_sorted(p, blockIdx.x, sh);
+  else q4k::route_block(p, blockIdx.x, ds::Par{}, sh);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_route, q4k::kRouteThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4RouteParams));
+
+// Retained rank-count router for direct comparisons.
+extern "C" __global__ void __launch_bounds__(q4k::kRouteThreads)
+    eidola_qwen4_route_reference(const __grid_constant__ Qw4RouteParams p) {
+  q4k::pdl_enter();
+  __shared__ q4k::RouteShared sh;
+  q4k::route_block(p, blockIdx.x, ds::Par{}, sh);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_route_reference, q4k::kRouteThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4RouteParams));
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)

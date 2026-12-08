@@ -1,7 +1,7 @@
 //! Qwen4 kernel timings on a GPU (dev-only), one JSON line each, for the kernels Qwen4
 //! shares with Qwen3.8 at Qwen4's released shapes:
 //!
-//!     qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--memory]
+//!     qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--index-prepare] [--index-score] [--attention-merge] [--sample-norm] [--router] [--lists-permute] [--memory]
 //!
 //! - `copy`: device-to-device bandwidth (the streaming roofline every estimate assumes);
 //! - `dn_rec`: one DeltaNet layer's recurrence (16 key heads, 32 value heads of 128) in
@@ -62,6 +62,10 @@
 //!   rung through 2,048 rows, eight pairs per row; isolated by `--moe-quant`.
 //! - `q4_mixer_up`: a mixer's activations, up projection and block input at 1, 2, 4 and
 //!   8 rows, as the one fused launch and as its three launches ([`mixer_up`]).
+//!
+//! `--index-prepare`, `--index-score`, `--attention-merge`, `--sample-norm`,
+//! `--router` and `--lists-permute` isolate retained-versus-production comparisons
+//! at 128 seats and up to 2,048 target rows, including long-context group scores.
 //!
 //! Wall time of launches queued back to back, the stream drained before and after. The
 //! device is opened from the crate's root modules (`GpuMemory`, `DeltaNetKernels`,
@@ -175,7 +179,7 @@ fn bytes_of<T: Copy>(v: &[T]) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = args.get(1).unwrap_or_else(|| {
-        fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--memory]")
+        fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--index-prepare] [--index-score] [--attention-merge] [--sample-norm] [--router] [--lists-permute] [--memory]")
     });
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
@@ -185,6 +189,30 @@ fn main() {
             .find(|a| a[0] == "--dn-entry")
             .map(|a| a[1].as_str());
         dn_rows(&dir, if quick { 3 } else { 20 }, entry);
+        return;
+    }
+    if args.iter().any(|a| a == "--lists-permute") {
+        lists_permute(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if args.iter().any(|a| a == "--index-score") {
+        index_score(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if args.iter().any(|a| a == "--router") {
+        router(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if args.iter().any(|a| a == "--sample-norm") {
+        sample_norm(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if args.iter().any(|a| a == "--attention-merge") {
+        attention_merge(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if args.iter().any(|a| a == "--index-prepare") {
+        index_prepare(&dir, if quick { 3 } else { 20 });
         return;
     }
     if args.iter().any(|a| a == "--moe-quant") {
@@ -2158,6 +2186,383 @@ fn dn_rows(dir: &KernelDir, it: u32, entry: Option<&str>) {
             });
             println!(
                 "{{\"bench\":\"q4_dn_rows\",\"rows\":{rows},\"positions\":{first},\"drafted\":{drafted},\"short\":{short},\"us\":{us:.2}}}"
+            );
+        }
+    }
+}
+
+/// Raw-key writes and group compression at the released index dimension,
+/// group size, block size and layer stride. A decode closes one group per row;
+/// prefill rows share their block and close one group per four positions.
+fn index_prepare(dir: &KernelDir, it: u32) {
+    use eidola_engine_cuda::qwen4::abi::IndexKeyParams;
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let module = KernelModule::load(gpu, dir, Qwen4Index::IMAGE).unwrap_or_else(|e| fail(e));
+    let reference = module
+        .kernel("eidola_qwen4_index_compress_reference")
+        .unwrap_or_else(|e| fail(e));
+    let index = Qwen4Index::from_module(module).unwrap_or_else(|e| fail(e));
+    for rows in [1u32, 128, 512, 2048] {
+        for prefill in [false, true] {
+            let mut a = Arena {
+                d: &q4,
+                keep: Vec::new(),
+            };
+            let blocks = if prefill { rows.div_ceil(256) } else { rows };
+            let positions: Vec<u32> = (0..rows)
+                .map(|r| if prefill { r % 256 } else { 3 })
+                .collect();
+            let row_table: Vec<u32> = (0..rows)
+                .map(|r| if prefill { r / 256 } else { r })
+                .collect();
+            let tables: Vec<i32> = (0..blocks)
+                .map(|r| i32::try_from(blocks - r - 1).unwrap())
+                .collect();
+            let p = IndexKeyParams {
+                raw: a.put(&bytes_of(&vec![0x3e80u16; rows as usize * 128])),
+                x: a.put(&bytes_of(&vec![
+                    0x3e80u16;
+                    blocks as usize * 10 * 320 * 128
+                ])),
+                tables: a.put(&bytes_of(&tables)),
+                positions: a.put(&bytes_of(&positions)),
+                norm: a.put(&bytes_of(&[1.0f32; 128])),
+                rope_cos: a.put(&bytes_of(&vec![1.0f32; 256 * 128])),
+                rope_sin: a.put(&bytes_of(&vec![0.0f32; 256 * 128])),
+                status: a.zeroed(4),
+                rows,
+                dim: 128,
+                raw_stride: 128,
+                table_stride: 1,
+                layer: 2,
+                layers: 10,
+                block_size: 256,
+                group: 4,
+                rotary: 64,
+                eps: 1e-6,
+                row_table: a.put(&bytes_of(&row_table)),
+            };
+            for part in ["raw", "compress_reference", "compress"] {
+                // SAFETY: every parameter refers to a live allocation in this arena.
+                let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                    match part {
+                        "raw" => index.index_raw(gpu, &p),
+                        "compress" => index.index_compress(gpu, &p),
+                        _ => reference.launch_dependent(
+                            gpu.stream(),
+                            [rows.div_ceil(128), 1, 1],
+                            &mut [std::ptr::from_ref(&p).cast_mut().cast::<std::ffi::c_void>()],
+                        ),
+                    }
+                    .unwrap_or_else(|e| fail(e));
+                });
+                println!(
+                    "{{\"bench\":\"q4_index_prepare\",\"part\":\"{part}\",\"rows\":{rows},\"prefill\":{prefill},\"us\":{us:.2}}}"
+                );
+            }
+        }
+    }
+}
+
+/// The merge alone at the fixed list partitions and serving row counts.
+fn attention_merge(dir: &KernelDir, it: u32) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let module = KernelModule::load(gpu, dir, fa2_d256::IMAGE).unwrap_or_else(|e| fail(e));
+    let symbol = &module
+        .cubin()
+        .entry_for_meta("eidola_fa2_merge_states_bf16_d256_meta")
+        .unwrap()
+        .symbol;
+    let old = module.kernel(symbol).unwrap_or_else(|e| fail(e));
+    let new = module
+        .kernel("eidola_fa2_merge_direct_bf16_d256")
+        .unwrap_or_else(|e| fail(e));
+    for rows in [1u32, 128, 512, 2048] {
+        for parts in [1u32, 4, 9, 17] {
+            let mut a = Arena {
+                d: &q4,
+                keep: Vec::new(),
+            };
+            let heads = 16u32;
+            let values = a.put(&bytes_of(&vec![
+                0x3e80u16;
+                (rows * parts * heads * 256) as usize
+            ]));
+            let scores = a.put(&bytes_of(&vec![0.5f32; (rows * parts * heads) as usize]));
+            let indptr = a.put(&bytes_of(
+                &(0..=rows).map(|r| r * parts).collect::<Vec<_>>(),
+            ));
+            let out = a.zeroed((rows * heads * 256 * 2) as usize);
+            for (name, kernel) in [("reference", &old), ("direct", &new)] {
+                // SAFETY: the argument arrays cover all named partials and rows.
+                let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                    eidola_engine_cuda::launch!(
+                        gpu,
+                        kernel,
+                        [(rows * heads).min(592), 1, 1],
+                        values,
+                        scores,
+                        indptr,
+                        out,
+                        0u64,
+                        rows,
+                        0u64,
+                        heads
+                    )
+                    .unwrap_or_else(|e| fail(e));
+                });
+                println!(
+                    "{{\"bench\":\"attention_merge\",\"form\":\"{name}\",\"rows\":{rows},\"parts\":{parts},\"us\":{us:.2}}}"
+                );
+            }
+        }
+    }
+}
+
+/// Greedy probability writes at the released vocabulary and drafted row counts.
+fn sample_norm(dir: &KernelDir, it: u32) {
+    use eidola_engine_cuda::qwen_sampler::SAMPLE_WORK_ROW;
+    use eidola_engine_cuda::sampler::SampleRow;
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let module = KernelModule::load(gpu, dir, "qwen_sampling").unwrap_or_else(|e| fail(e));
+    let n = 248_320u32;
+    for rows in [1u32, 128, 512, 2048] {
+        let mut a = Arena {
+            d: &q4,
+            keep: Vec::new(),
+        };
+        let params = a.put(&bytes_of(&vec![SampleRow::default(); rows as usize]));
+        let probs = a.zeroed(n as usize * rows as usize * 8);
+        let work = a.zeroed(SAMPLE_WORK_ROW * rows as usize);
+        for name in [
+            "eidola_qwen_sample_norm_reference",
+            "eidola_qwen_sample_norm",
+        ] {
+            let kernel = module.kernel(name).unwrap_or_else(|e| fail(e));
+            let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                // SAFETY: every row, probability and work record is allocated.
+                eidola_engine_cuda::launch!(
+                    gpu,
+                    kernel,
+                    [n.div_ceil(1024), rows, 1],
+                    n,
+                    params,
+                    probs,
+                    work
+                )
+                .unwrap_or_else(|e| fail(e));
+            });
+            println!(
+                "{{\"bench\":\"sample_norm\",\"rows\":{rows},\"n\":{n},\"entry\":\"{name}\",\"us\":{us:.2}}}"
+            );
+        }
+    }
+}
+
+/// Router selection with its production logit stride and eight experts per row.
+fn router(dir: &KernelDir, it: u32) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let module = KernelModule::load(gpu, dir, "qwen4_moe").unwrap_or_else(|e| fail(e));
+    let mut a = Arena {
+        d: &q4,
+        keep: Vec::new(),
+    };
+    for rows in [1u32, 128, 512, 2048] {
+        let p = RouteParams {
+            logits: a.noise(rows as usize * 1288 * 2, 11),
+            experts: a.zeroed(rows as usize * 8 * 4),
+            weights: a.zeroed(rows as usize * 8 * 4),
+            rows,
+            num_experts: 256,
+            top_k: 8,
+            logits_stride: 1288,
+            norm_topk: 1,
+            reserved: 0,
+        };
+        for name in ["eidola_qwen4_route_reference", "eidola_qwen4_route"] {
+            let kernel = module.kernel(name).unwrap_or_else(|e| fail(e));
+            let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                // SAFETY: all logit, selected-expert and weight rows are allocated.
+                kernel
+                    .launch_dependent(
+                        gpu.stream(),
+                        [rows, 1, 1],
+                        &mut [std::ptr::from_ref(&p).cast_mut().cast::<std::ffi::c_void>()],
+                    )
+                    .unwrap_or_else(|e| fail(e));
+            });
+            println!(
+                "{{\"bench\":\"router\",\"rows\":{rows},\"entry\":\"{name}\",\"us\":{us:.2}}}"
+            );
+        }
+    }
+}
+
+/// Sparse-index scoring at short and long serving contexts with shared row tables.
+fn index_score(dir: &KernelDir, it: u32) {
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let module = KernelModule::load(gpu, dir, "qwen4_index").unwrap_or_else(|e| fail(e));
+    for rows in [128u32, 512, 2048] {
+        for groups in [2048u32, 16384] {
+            let mut a = Arena {
+                d: &q4,
+                keep: Vec::new(),
+            };
+            let seats = if rows == 2048 { 4 } else { 128 };
+            let blocks = groups / 64;
+            let p = IndexScoreParams {
+                q: a.put(&bytes_of(&vec![0x3e80u16; rows as usize * 512])),
+                x: a.zeroed(seats as usize * blocks as usize * 10 * 320 * 128 * 2),
+                tables: a.put(&bytes_of(
+                    &(0..seats * blocks)
+                        .map(|i| i32::try_from((i * 37) % (seats * blocks)).unwrap())
+                        .collect::<Vec<_>>(),
+                )),
+                positions: a.put(&bytes_of(&vec![groups * 4 - 1; rows as usize])),
+                scores: a.zeroed(rows as usize * groups as usize * 4),
+                status: a.zeroed(4),
+                rows,
+                heads: 4,
+                dim: 128,
+                q_stride: 512,
+                table_stride: blocks,
+                layer: 2,
+                layers: 10,
+                block_size: 256,
+                group: 4,
+                score_stride: groups,
+                root: 128f32.sqrt(),
+                budget: 512,
+                row_table: a.put(&bytes_of(&(0..rows).map(|r| r % seats).collect::<Vec<_>>())),
+            };
+            for name in [
+                "eidola_qwen4_index_score_groups_reference",
+                "eidola_qwen4_index_score_groups",
+            ] {
+                let kernel = module.kernel(name).unwrap_or_else(|e| fail(e));
+                let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                    // SAFETY: all queries, group keys, tables, scores and status are allocated.
+                    kernel
+                        .launch_dependent(
+                            gpu.stream(),
+                            eidola_engine_cuda::qwen4::kernels::index_score_groups_grid(&p)
+                                .unwrap(),
+                            &mut [std::ptr::from_ref(&p).cast_mut().cast::<std::ffi::c_void>()],
+                        )
+                        .unwrap_or_else(|e| fail(e));
+                });
+                println!(
+                    "{{\"bench\":\"index_score\",\"rows\":{rows},\"groups\":{groups},\"entry\":\"{name}\",\"us\":{us:.2}}}"
+                );
+            }
+        }
+    }
+}
+
+/// Page preparation and stable expert permutation at serving row counts.
+fn lists_permute(dir: &KernelDir, it: u32) {
+    use eidola_engine_cuda::mimo::engine_ops::{PERMUTE_SCRATCH_WORDS, permute_grid, psum_rows};
+    use eidola_engine_cuda::qwen4::abi::ListPagesParams;
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let gpu = q4.gpu();
+    let index = KernelModule::load(gpu, dir, "qwen4_index").unwrap_or_else(|e| fail(e));
+    let moe = KernelModule::load(gpu, dir, "engine_ops").unwrap_or_else(|e| fail(e));
+    for rows in [1u32, 128, 512, 2048] {
+        let mut a = Arena {
+            d: &q4,
+            keep: Vec::new(),
+        };
+        for page_size in [1u32, 4] {
+            let pages = 2052 / page_size;
+            let p = ListPagesParams {
+                groups: a.put(&bytes_of(
+                    &(0..rows * 513)
+                        .map(|i| i32::try_from(i % 513).unwrap())
+                        .collect::<Vec<_>>(),
+                )),
+                counts: a.put(&bytes_of(&vec![513u32; rows as usize])),
+                positions: a.put(&bytes_of(&vec![2051u32; rows as usize])),
+                tables: a.put(&bytes_of(
+                    &(0..rows * 9)
+                        .map(|i| i32::try_from((i * 37) % (rows * 9)).unwrap())
+                        .collect::<Vec<_>>(),
+                )),
+                indptr: a.put(&bytes_of(
+                    &(0..=rows).map(|r| r * pages).collect::<Vec<_>>(),
+                )),
+                indices: a.zeroed(rows as usize * pages as usize * 4),
+                rows,
+                list_stride: 513,
+                table_stride: 9,
+                group: 4,
+                key_off: u32::from(page_size == 1),
+                page_size,
+                block_size: 256,
+                layers: 10,
+                status: a.zeroed(4),
+                row_table: a.put(&bytes_of(&(0..rows).collect::<Vec<_>>())),
+            };
+            for name in [
+                "eidola_qwen4_list_pages_reference",
+                "eidola_qwen4_list_pages",
+            ] {
+                let kernel = index.kernel(name).unwrap_or_else(|e| fail(e));
+                let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                    // SAFETY: each row's selection, mapped table and page output is allocated.
+                    kernel
+                        .launch_dependent(
+                            gpu.stream(),
+                            [rows, 1, 1],
+                            &mut [std::ptr::from_ref(&p).cast_mut().cast::<std::ffi::c_void>()],
+                        )
+                        .unwrap_or_else(|e| fail(e));
+                });
+                println!(
+                    "{{\"bench\":\"list_pages\",\"rows\":{rows},\"page_size\":{page_size},\"entry\":\"{name}\",\"us\":{us:.2}}}"
+                );
+            }
+        }
+        let ids = a.put(&bytes_of(
+            &(0..rows * 8)
+                .map(|i| i32::try_from((i * 37) % 256).unwrap())
+                .collect::<Vec<_>>(),
+        ));
+        let scratch = a.zeroed(PERMUTE_SCRATCH_WORDS * 4);
+        let grouped = a.zeroed(256 * 4);
+        let row_of = a.zeroed(rows as usize * 8 * 4);
+        let grid = permute_grid(rows, 8, w32(psum_rows(rows as usize, 8)), scratch).unwrap();
+        let count = moe
+            .kernel("eidola_moe_permute_count")
+            .unwrap_or_else(|e| fail(e));
+        if grid[0] > 1 {
+            // SAFETY: the scratch and routed-ID arrays cover every grid block.
+            unsafe {
+                eidola_engine_cuda::launch!(gpu, count, grid, scratch, ids, rows, 8u32)
+                    .unwrap_or_else(|e| fail(e));
+            }
+        }
+        for name in ["eidola_moe_permute_reference", "eidola_moe_permute"] {
+            let kernel = moe.kernel(name).unwrap_or_else(|e| fail(e));
+            let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                // SAFETY: the stable placement arrays and all count records are live.
+                eidola_engine_cuda::launch!(
+                    gpu, kernel, grid, grouped, row_of, ids, scratch, rows, 8u32
+                )
+                .unwrap_or_else(|e| fail(e));
+            });
+            println!(
+                "{{\"bench\":\"permutation\",\"rows\":{rows},\"entry\":\"{name}\",\"us\":{us:.2}}}"
             );
         }
     }

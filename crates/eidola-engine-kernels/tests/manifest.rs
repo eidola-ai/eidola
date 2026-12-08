@@ -579,6 +579,7 @@ fn qwen4_kernels_fuse_nothing() {
                 "eidola_qwen4_quant_gather",
                 "eidola_qwen4_quant_gather_groups",
                 "eidola_qwen4_route",
+                "eidola_qwen4_route_reference",
                 "eidola_qwen4_swiglu_quant",
                 "eidola_qwen4_swiglu_quant_fast",
                 "eidola_qwen4_swiglu_quant_fast_reference",
@@ -591,12 +592,15 @@ fn qwen4_kernels_fuse_nothing() {
             &[
                 "eidola_qwen4_attend_pages",
                 "eidola_qwen4_index_compress",
+                "eidola_qwen4_index_compress_reference",
                 "eidola_qwen4_index_raw",
                 "eidola_qwen4_index_score",
                 "eidola_qwen4_index_score_groups",
+                "eidola_qwen4_index_score_groups_reference",
                 "eidola_qwen4_index_score_mispaired",
                 "eidola_qwen4_index_select",
                 "eidola_qwen4_list_pages",
+                "eidola_qwen4_list_pages_reference",
             ],
         ),
     ];
@@ -619,8 +623,8 @@ fn qwen4_kernels_fuse_nothing() {
 }
 
 /// The Qwen4 images are launched with programmatic dependent launch: every entry of
-/// theirs waits on the grids before it as its first statement, and no other source
-/// does (the kernels Qwen4 shares with Qwen3.8 are launched and built as before).
+/// theirs waits on the grids before it as its first statement. The d256 merge
+/// also retains FlashInfer's explicit wait and dependent-grid release.
 #[test]
 fn only_qwen4_entries_wait_on_their_predecessor() {
     let enter = "  q4k::pdl_enter();\n";
@@ -644,7 +648,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 21 + 15 + 8 + 5 + 16);
+    assert_eq!(waiting, 21 + 16 + 11 + 6 + 16);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -652,9 +656,16 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         if name.starts_with("qwen4_") && (name.ends_with(".cu") || name == "qwen4_pdl.cuh") {
             continue;
         }
-        let Ok(src) = std::fs::read_to_string(&path) else {
+        let Ok(mut src) = std::fs::read_to_string(&path) else {
             continue;
         };
+        if name == "flashinfer_fa2_sink_paged_d256.cu" {
+            for instruction in ["griddepcontrol.wait;", "griddepcontrol.launch_dependents;"] {
+                let statement = format!("asm volatile(\"{instruction}\");");
+                assert_eq!(src.matches(&statement).count(), 1, "{name}: {instruction}");
+                src = src.replace(&statement, "");
+            }
+        }
         assert!(
             !src.contains("pdl_enter")
                 && !src.contains("griddepcontrol")
@@ -679,6 +690,7 @@ fn qwen_fa2_d256_is_the_mma_sync_path() {
         assert_eq!(
             metas,
             [
+                "eidola_fa2_merge_direct_bf16_d256_meta",
                 "eidola_fa2_merge_states_bf16_d256_meta",
                 "eidola_fa2_sink_paged_d256_bf16_q16_meta",
                 "eidola_fa2_sink_paged_d256_bf16_q64_meta",
@@ -739,6 +751,7 @@ fn qwen_fast_images_hold_their_entries() {
                     "eidola_qwen_accept_sums",
                     "eidola_qwen_sample_exp",
                     "eidola_qwen_sample_norm",
+                    "eidola_qwen_sample_norm_reference",
                     "eidola_qwen_sample_pick",
                     "eidola_qwen_sample_top",
                 ][..],
@@ -816,6 +829,7 @@ fn the_fast_recurrence_fuses_what_it_writes() {
             [
                 "eidola_qwen4_dn_rec",
                 "eidola_qwen4_dn_rec_columns",
+                "eidola_qwen4_dn_rec_reference",
                 "eidola_qwen4_dn_rec_reversed",
                 "eidola_qwen4_dn_rec_short",
                 "eidola_qwen4_dn_rec_short_reference"

@@ -83,6 +83,75 @@ DS_FN void index_compress_thread(const Qw4IndexKeyParams& p, uint32_t row) {
   }
 }
 
+// A block owns a group key. Its elements are independent until the norm's
+// fixed sixteen-lane sum; the normalized vector is shared for rotary pairs.
+struct IndexCompressShared {
+  float v[QW4_INDEX_DIM_MAX];
+  float lanes[16];
+  float tail;
+  float factor;
+};
+
+template <class P>
+DS_DEV void index_compress_block(const Qw4IndexKeyParams& p, uint32_t row, const P& par,
+                                  IndexCompressShared& sh) {
+  if (row >= p.rows) return;
+  const uint32_t pos = p.positions[row];
+  if (pos == QW_NO_TARGET || (pos + 1) % p.group != 0) return;
+  const uint32_t first = pos + 1 - p.group;
+  const int32_t b = p.tables[static_cast<uint64_t>(p.row_table[row]) * p.table_stride +
+                             first / p.block_size];
+  if (b < 0) {
+    par.run([&](uint32_t t) { if (t == 0) ds::status_or(p.status, QW4_STATUS_BAD_INDEX); });
+    return;
+  }
+  const uint64_t base = index_block_base(static_cast<uint32_t>(b), p.layer, p.layers,
+                                         p.block_size, p.group, p.dim);
+  const uint32_t n = p.dim;
+  const uint16_t* raw = p.x + base + static_cast<uint64_t>(first % p.block_size) * n;
+  par.run([&](uint32_t t) {
+    if (t < n) {
+      float terms[QW4_INDEX_GROUP_MAX];
+      for (uint32_t j = 0; j < p.group; ++j)
+        terms[j] = value(raw[static_cast<uint64_t>(j) * n + t]);
+      sh.v[t] = ds::bf16_round(ds::pinned_sum(terms, p.group) / static_cast<float>(p.group));
+    }
+  });
+  const uint32_t full = n & ~15u;
+  par.run([&](uint32_t t) {
+    if (t < 16) {
+      float acc = 0.0f;
+      for (uint32_t i = t; i < full; i += 16) acc = acc + sh.v[i] * sh.v[i];
+      sh.lanes[t] = acc;
+    }
+    if (t == 16) {
+      float tail = 0.0f;
+      for (uint32_t i = full; i < n; ++i) tail = tail + sh.v[i] * sh.v[i];
+      sh.tail = tail;
+    }
+  });
+  par.run([&](uint32_t t) {
+    if (t == 0) sh.factor = ds::rms_factor(ds::pinned_reduce(sh.lanes, sh.tail), n, p.eps);
+  });
+  par.run([&](uint32_t t) {
+    if (t < n) sh.v[t] = ds::rms_element(sh.v[t], sh.factor, p.norm[t]);
+  });
+  uint16_t* out = p.x + base + static_cast<uint64_t>(p.block_size) * n +
+                  static_cast<uint64_t>(first % p.block_size / p.group) * n;
+  const uint64_t at = static_cast<uint64_t>(first) * p.rotary;
+  const uint32_t half = p.rotary / 2;
+  par.run([&](uint32_t t) {
+    if (t >= n) return;
+    float y = sh.v[t];
+    if (t < p.rotary) {
+      const float rot = t < half ? -sh.v[t + half] : sh.v[t - half];
+      y = ds::bf16_round(ds::bf16_round(y * p.rope_cos[at + t]) +
+                         ds::bf16_round(rot * p.rope_sin[at + t]));
+    }
+    out[t] = store(y);
+  });
+}
+
 // ---- the scores ----
 
 // A block of 256 threads scores 16 of a row's groups at a time: a group to each

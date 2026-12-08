@@ -435,9 +435,12 @@ void qwen4_host_index_raw(const Qw4IndexKeyParams* p, uint32_t gx, uint32_t gy) 
 }
 
 void qwen4_host_index_compress(const Qw4IndexKeyParams* p, uint32_t gx, uint32_t) {
-  for (uint32_t x = gx; x-- > 0;)
-    for (uint32_t t = q4k::kBlockThreads; t-- > 0;)
-      q4k::index_compress_thread(*p, x * q4k::kBlockThreads + t);
+  q4k::IndexCompressShared sh;
+  const ds::Par par{q4k::kBlockThreads, true};
+  for (uint32_t x = gx; x-- > 0;) {
+    garbage(&sh);
+    q4k::index_compress_block(*p, x, par, sh);
+  }
 }
 
 void qwen4_host_index_score(const Qw4IndexScoreParams* p, uint32_t gx, uint32_t gy) {

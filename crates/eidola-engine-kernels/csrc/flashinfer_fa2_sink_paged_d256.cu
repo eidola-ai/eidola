@@ -97,3 +97,94 @@ template __global__ void flashinfer::PersistentVariableLengthMergeStatesKernel<
 
 EIDOLA_KERNEL_META(eidola_fa2_merge_states_bf16_d256, eidola_fa2_d256::kMergeBdx,
                    eidola_fa2_d256::kMergeBdy, 1, eidola_fa2_d256::kMergeSmem, 1, 1, 1, 0);
+
+// The merge's four fixed partial lanes and BF16 intermediate rounding, with
+// small partial lists read directly into registers and longer lists staged.
+// Each lane folds indices
+// ty, ty + 4, ...; the four normalized states merge in ascending lane order.
+extern "C" __global__ void __launch_bounds__(128)
+    eidola_fa2_merge_direct_bf16_d256(
+        DTypeO* __restrict__ values, float* __restrict__ scores, IdType* indptr,
+        DTypeO* __restrict__ output, float* __restrict__ output_scores,
+        uint32_t max_rows, uint32_t* __restrict__ rows_ptr, uint32_t heads) {
+  using namespace flashinfer;
+  constexpr uint32_t kVec = eidola_fa2_d256::kMergeVec;
+  constexpr uint32_t kX = eidola_fa2_d256::kMergeBdx;
+  constexpr uint32_t kY = eidola_fa2_d256::kMergeBdy;
+  constexpr uint32_t kDim = eidola_fa2_d256::kHeadDim;
+  constexpr uint32_t kStages = eidola_fa2_d256::kMergeStages;
+  const uint32_t tx = threadIdx.x, ty = threadIdx.y;
+  const uint32_t rows = rows_ptr ? *rows_ptr : max_rows;
+  extern __shared__ uint8_t smem[];
+  DTypeO* v_shared = reinterpret_cast<DTypeO*>(smem);
+  float* s_shared = reinterpret_cast<float*>(smem + kStages * kY * kDim * sizeof(DTypeO));
+  asm volatile("griddepcontrol.wait;");
+  for (uint32_t item = blockIdx.x; item < rows * heads; item += gridDim.x) {
+    __syncthreads();
+    const uint32_t row = item / heads;
+    const uint32_t head = item % heads;
+    const uint32_t first = indptr[row];
+    const uint32_t count = indptr[row + 1] - first;
+    if (count <= 1) {
+      if (ty == 0) {
+        vec_t<DTypeO, kVec> v;
+        if (count == 0) v.fill(DTypeO(0.0f));
+        else v.cast_load(values + (first * heads + head) * kDim + tx * kVec);
+        v.store(output + item * kDim + tx * kVec);
+        if (output_scores != nullptr && tx == 0)
+          output_scores[item] = count == 0 ? -math::inf : scores[first * heads + head];
+      }
+      continue;
+    }
+    state_t<kVec> state;
+    if (count <= kY) {
+      if (ty < count) {
+        vec_t<float, kVec> v;
+        v.cast_load(values + ((first + ty) * heads + head) * kDim + tx * kVec);
+        state.merge(v, scores[(first + ty) * heads + head], 1);
+      }
+    } else {
+#pragma unroll
+      for (uint32_t iter = 0; iter < kStages; ++iter) {
+        cp_async::pred_load<128, PrefetchMode::kPrefetch, SharedMemFillMode::kNoFill>(
+            v_shared + (iter * kY + ty) * kDim + tx * kVec,
+            values + ((first + iter * kY + ty) * heads + head) * kDim + tx * kVec,
+            iter * kY + ty < count);
+        cp_async::commit_group();
+      }
+#pragma unroll 4
+      for (uint32_t iter = 0; iter < ceil_div(count, kY); ++iter) {
+        if (iter % kX == 0) {
+          s_shared[ty * kX + tx] = iter * kY + ty * kX + tx < count
+              ? scores[(first + iter * kY + ty * kX + tx) * heads + head] : 0.0f;
+          __syncthreads();
+        }
+        cp_async::wait_group<kStages - 1>();
+        __syncthreads();
+        vec_t<float, kVec> v;
+        v.cast_load(v_shared + ((iter % kStages) * kY + ty) * kDim + tx * kVec);
+        if (iter * kY + ty < count) state.merge(v, s_shared[(iter % kX) * kY + ty], 1);
+        __syncthreads();
+        cp_async::pred_load<128, PrefetchMode::kPrefetch, SharedMemFillMode::kNoFill>(
+            v_shared + ((iter % kStages) * kY + ty) * kDim + tx * kVec,
+            values + ((first + (iter + kStages) * kY + ty) * heads + head) * kDim + tx * kVec,
+            (iter + kStages) * kY + ty < count);
+        cp_async::commit_group();
+      }
+      cp_async::wait_group<0>();
+      __syncthreads();
+    }
+    state.normalize();
+    threadblock_sync_state<kX, kY, kVec>(state, v_shared, s_shared);
+    if (ty == 0) {
+      state.normalize();
+      state.o.cast_store(output + item * kDim + tx * kVec);
+      if (output_scores != nullptr && tx == 0) output_scores[item] = state.get_lse();
+    }
+  }
+  asm volatile("griddepcontrol.launch_dependents;");
+}
+EIDOLA_KERNEL_META(eidola_fa2_merge_direct_bf16_d256, eidola_fa2_d256::kMergeBdx,
+                   eidola_fa2_d256::kMergeBdy, 1,
+                   eidola_fa2_d256::kMergeSmem,
+                   1, 1, 1, 0);

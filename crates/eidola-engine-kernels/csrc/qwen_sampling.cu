@@ -21,7 +21,8 @@
 //    histogram.
 // 2. `eidola_qwen_sample_exp` (a block a chunk of a row): e_i = det_exp(l_i/t
 //    - l_top/t) into the row's distribution, and the chunk's pinned sum.
-// 3. `eidola_qwen_sample_norm` (a block a chunk of a row): the chunk sums
+// 3. `eidola_qwen_sample_norm` (a block a chunk, four adjacent chunks for
+//    greedy rows in multi-row launches): the chunk sums
 //    added in order into the softmax's denominator, p_i = e_i / sum in place
 //    (a greedy row's one-hot instead), the chunk's pinned sum of p, and a
 //    filtering row's histogram of p by its top twelve bits below the sign.
@@ -665,8 +666,8 @@ EIDOLA_KERNEL_META(eidola_qwen_sample_exp, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
 // 3. Chunk `blockIdx.x` of row `blockIdx.y`: p = e / sum (the chunk sums added
 // in order), a greedy row's one-hot instead; p's pinned chunk sum; and a
 // filtering row's histogram.
-extern "C" __global__ void __launch_bounds__(kChunkThreads)
-    eidola_qwen_sample_norm(uint32_t n, const EidolaSampleRow* __restrict__ rows,
+template <uint32_t kGreedyChunks>
+__device__ __forceinline__ void sample_norm(uint32_t n, const EidolaSampleRow* __restrict__ rows,
                             double* __restrict__ probs, QwSampleWork* __restrict__ work) {
   __shared__ double pv[kChunk];
   __shared__ uint32_t hist[kBins];
@@ -679,7 +680,26 @@ extern "C" __global__ void __launch_bounds__(kChunkThreads)
   const uint32_t len = min(kChunk, n - lo);
   if (row.temperature <= 0.0f) {
     const uint32_t top = w.top;
-    for (uint32_t j = threadIdx.x; j < len; j += kChunkThreads) p[lo + j] = lo + j == top ? 1.0 : 0.0;
+    if constexpr (kGreedyChunks == 0) {
+      for (uint32_t j = threadIdx.x; j < len; j += kChunkThreads)
+        p[lo + j] = lo + j == top ? 1.0 : 0.0;
+    } else {
+      const bool grouped = gridDim.y >= 4;
+      if (grouped && c % kGreedyChunks != 0) return;
+      const uint32_t count = min(kChunk * (grouped ? kGreedyChunks : 1u), n - lo);
+      if (reinterpret_cast<uint64_t>(p + lo) % 16 == 0) {
+        for (uint32_t j = 2 * threadIdx.x; j < count; j += 2 * kChunkThreads) {
+          const double x = lo + j == top ? 1.0 : 0.0;
+          if (j + 1 < count) {
+            const double y = lo + j + 1 == top ? 1.0 : 0.0;
+            *reinterpret_cast<double2*>(p + lo + j) = make_double2(x, y);
+          } else p[lo + j] = x;
+        }
+      } else {
+        for (uint32_t j = threadIdx.x; j < count; j += kChunkThreads)
+          p[lo + j] = lo + j == top ? 1.0 : 0.0;
+      }
+    }
     return;
   }
   const bool filter = filtering(row);
@@ -716,7 +736,22 @@ extern "C" __global__ void __launch_bounds__(kChunkThreads)
     }
   }
 }
+// A greedy block writes four adjacent chunks with paired stores; its neighbors
+// return. Non-greedy rows retain their chunk boundaries and ordered sums.
+extern "C" __global__ void __launch_bounds__(kChunkThreads)
+    eidola_qwen_sample_norm(uint32_t n, const EidolaSampleRow* rows,
+                            double* probs, QwSampleWork* work) {
+  sample_norm<4>(n, rows, probs, work);
+}
 EIDOLA_KERNEL_META(eidola_qwen_sample_norm, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
+
+extern "C" __global__ void __launch_bounds__(kChunkThreads)
+    eidola_qwen_sample_norm_reference(uint32_t n, const EidolaSampleRow* rows,
+                                      double* probs, QwSampleWork* work) {
+  sample_norm<0>(n, rows, probs, work);
+}
+EIDOLA_KERNEL_META(eidola_qwen_sample_norm_reference, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
+
 
 // 4. Row `blockIdx.x`: an unfiltered row's draw; a filtering row's selection,
 // distribution and draw.

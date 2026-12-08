@@ -3845,3 +3845,152 @@ pub fn dn_chain(g: &mut Lcg) -> Job {
         .extend([Call::DnIn(inp), Call::DnRec(rec), Call::DnOut(out)]);
     job
 }
+
+/// Raw and group keys at independent, permuted blocks, including rows that do
+/// not close groups, inactive rows, invalid tables and non-finite values.
+pub fn index_compress_retained(dim: usize, group: usize, rows: usize) -> Job {
+    let mut a = Arena::default();
+    let mut g = Lcg(0x1c04);
+    let block_size = group * 2;
+    let layers = 3;
+    let x_len = rows * layers * (block_size + 2) * dim;
+    let mut values = bits(&g.bf16s(x_len, 2.0));
+    for (i, v) in values.iter_mut().enumerate() {
+        match i % 257 {
+            0 => *v = 0x8000,
+            1 => *v = 0x0001,
+            2 => *v = 0x7f80,
+            3 => *v = 0x7fc1,
+            _ => {}
+        }
+    }
+    let x = a.put(&values);
+    let raw = a.put(&vec![0u16; rows * (dim + 3)]);
+    let tables: Vec<i32> = (0..rows)
+        .map(|r| {
+            if r % 17 == 0 {
+                -1
+            } else {
+                i32::try_from(rows - 1 - r).unwrap()
+            }
+        })
+        .collect();
+    let positions: Vec<u32> = (0..rows)
+        .map(|r| {
+            if r % 13 == 0 {
+                u32::MAX
+            } else if r % 5 == 0 {
+                0
+            } else {
+                u32_of(group - 1)
+            }
+        })
+        .collect();
+    let rotary = dim / 2 * 2;
+    let p = IndexKeyParams {
+        raw,
+        x,
+        tables: a.put(&tables),
+        positions: a.put(&positions),
+        norm: a.put(&norm_weight(&mut g, dim)),
+        rope_cos: a.put(&g.bf16s(block_size * rotary.max(1), 1.0)),
+        rope_sin: a.put(&g.bf16s(block_size * rotary.max(1), 1.0)),
+        status: a.put(&[0u32]),
+        rows: u32_of(rows),
+        dim: u32_of(dim),
+        raw_stride: u32_of(dim + 3),
+        table_stride: 1,
+        layer: 1,
+        layers: u32_of(layers),
+        block_size: u32_of(block_size),
+        group: u32_of(group),
+        rotary: u32_of(rotary),
+        eps: EPS,
+        row_table: a.put(&(0..rows).map(u32_of).collect::<Vec<_>>()),
+    };
+    let mut job = Job::new(
+        format!("index compression dim {dim} group {group} rows {rows}"),
+        a,
+    );
+    job.calls.push(Call::IndexCompress(p));
+    job.expect("raw and compressed keys", x, &values);
+    job.expect("status", p.status, &[0u32]);
+    job
+}
+
+/// Selected page lists with malformed rows, missing mappings and overflow pages.
+pub fn list_pages_retained(rows: usize, groups: usize, page_size: usize) -> Job {
+    let mut a = Arena::default();
+    let key_off = usize::from(page_size == 1);
+    let end = 8 * (groups - 1) + 3;
+    let blocks = (end + key_off + 1).div_ceil(256);
+    let mut lists = Vec::new();
+    let mut counts = Vec::new();
+    for r in 0..rows {
+        let mut list: Vec<i32> = (0..groups).map(|g| i32::try_from(2 * g).unwrap()).collect();
+        if r % 11 == 2 {
+            list[0] = -1;
+        }
+        if r % 11 == 3 && groups > 1 {
+            list[groups - 1] = list[groups - 2];
+        }
+        lists.extend(list);
+        counts.push(u32_of(match r % 11 {
+            0 => 0,
+            1 => groups + 1,
+            _ => groups,
+        }));
+    }
+    let pages = groups * 4 / page_size;
+    let groups_at = a.put(&lists);
+    let counts_at = a.put(&counts);
+    let positions = a.put(&vec![u32_of(end); rows]);
+    let tables = a.put(
+        &(0..3 * blocks)
+            .map(|b| match b / blocks {
+                0 => i32::try_from(blocks - b - 1).unwrap(),
+                1 => -1,
+                _ => i32::MAX,
+            })
+            .collect::<Vec<_>>(),
+    );
+    let row_table = a.put(
+        &(0..rows)
+            .map(|r| {
+                if r % 17 == 0 {
+                    1u32
+                } else if r % 19 == 0 {
+                    2
+                } else {
+                    0
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
+    let indptr = a.put(&(0..=rows).map(|r| u32_of(r * pages)).collect::<Vec<_>>());
+    let initial = vec![0x55555555u32; rows * pages];
+    let indices = a.put(&initial);
+    let status = a.put(&[0u32]);
+    let mut job = Job::new(format!("pages {rows} x {groups}, page {page_size}"), a);
+    job.calls.push(Call::ListPages(ListPagesParams {
+        groups: groups_at,
+        counts: counts_at,
+        positions,
+        tables,
+        indptr,
+        indices,
+        rows: u32_of(rows),
+        list_stride: u32_of(groups),
+        table_stride: u32_of(blocks),
+        group: 4,
+        key_off: u32_of(key_off),
+        page_size: u32_of(page_size),
+        block_size: 256,
+        layers: 10,
+        status,
+        row_table,
+    }));
+    job.expect("indices", indices, &initial);
+    job.expect("status", status, &[0u32]);
+    job
+}

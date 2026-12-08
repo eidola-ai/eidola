@@ -759,7 +759,7 @@ fn fast_recurrence_on_the_device() {
 /// untouched positions, unaligned state prefixes and column tails are checked too.
 fn retained_case(
     gpu: &Gpu,
-    (rec, reference): (&Qwen4DnRec, &eidola_engine_cuda::Kernel),
+    (rec, reference, general): (&Qwen4DnRec, &eidola_engine_cuda::Kernel, bool),
     inp: &Inputs,
     counts: &[usize],
     drafted: bool,
@@ -888,6 +888,8 @@ fn retained_case(
                         )
                         .unwrap();
                 }
+            } else if general {
+                rec.rec(gpu, &p).unwrap();
             } else {
                 rec.rec_short(gpu, &p).unwrap();
             }
@@ -912,7 +914,16 @@ fn retained_case(
 
 #[test]
 fn coalesced_recurrence_matches_retained_bits() {
-    let Some(su) = setup("coalesced_recurrence_matches_retained_bits") else {
+    retained_recurrence_sweep(false);
+}
+
+#[test]
+fn general_recurrence_matches_retained_bits() {
+    retained_recurrence_sweep(true);
+}
+
+fn retained_recurrence_sweep(general: bool) {
+    let Some(su) = setup("retained_recurrence_sweep") else {
         return;
     };
     for &arch in &su.archs {
@@ -924,7 +935,11 @@ fn coalesced_recurrence_matches_retained_bits() {
         )
         .unwrap();
         let short_reference = module
-            .kernel("eidola_qwen4_dn_rec_short_reference")
+            .kernel(if general {
+                "eidola_qwen4_dn_rec_reference"
+            } else {
+                "eidola_qwen4_dn_rec_short_reference"
+            })
             .unwrap();
         let rec = Qwen4DnRec::from_module(module).unwrap();
         let reference = &short_reference;
@@ -951,7 +966,7 @@ fn coalesced_recurrence_matches_retained_bits() {
                 let inp = Inputs::new(0xa4, 1, 1, 32, counts.iter().sum::<usize>().max(1));
                 retained_case(
                     &su.gpu,
-                    (&rec, reference),
+                    (&rec, reference, general),
                     &inp,
                     &counts,
                     drafted,
@@ -966,7 +981,7 @@ fn coalesced_recurrence_matches_retained_bits() {
             for drafted in [false, true] {
                 retained_case(
                     &su.gpu,
-                    (&rec, reference),
+                    (&rec, reference, general),
                     &inp,
                     &vec![count; 128],
                     drafted,
@@ -982,7 +997,7 @@ fn coalesced_recurrence_matches_retained_bits() {
         for drafted in [false, true] {
             retained_case(
                 &su.gpu,
-                (&rec, reference),
+                (&rec, reference, general),
                 &inp,
                 &counts,
                 drafted,
@@ -1011,7 +1026,7 @@ fn coalesced_recurrence_matches_retained_bits() {
             for drafted in [false, true] {
                 retained_case(
                     &su.gpu,
-                    (&rec, reference),
+                    (&rec, reference, general),
                     &inp,
                     &counts,
                     drafted,

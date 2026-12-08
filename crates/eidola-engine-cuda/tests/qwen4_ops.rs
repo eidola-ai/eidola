@@ -290,6 +290,13 @@ fn retained_bytes(
             Call::MixIn(p) => (p as *const _ as *mut c_void, call.grid()),
             Call::MoeFinalize(p) => (p as *const _ as *mut c_void, call.grid()),
             Call::SwigluQuant(p) => (p as *const _ as *mut c_void, call.grid()),
+            Call::IndexCompress(p) => (p as *const _ as *mut c_void, [p.rows.div_ceil(128), 1, 1]),
+            Call::Route(p) => (p as *const _ as *mut c_void, call.grid()),
+            Call::ListPages(p) => (p as *const _ as *mut c_void, call.grid()),
+            Call::IndexScore(p) => (
+                p as *const _ as *mut c_void,
+                eidola_engine_cuda::qwen4::kernels::index_score_groups_grid(p).unwrap(),
+            ),
             _ => {
                 // SAFETY: the relocated arrays are in the live arena.
                 unsafe { ops.launch(&su.gpu, &call) };
@@ -342,6 +349,10 @@ fn retained_row_sweep(su: &Setup, ops: &Ops, job: &Job, reference: &eidola_engin
         Call::MixOut(p) => p.rows,
         Call::MoeFinalize(p) => p.rows,
         Call::SwigluQuant(p) => p.pairs / 8,
+        Call::IndexCompress(p) => p.rows,
+        Call::Route(p) => p.rows,
+        Call::ListPages(p) => p.rows,
+        Call::IndexScore(p) => p.rows,
         _ => unreachable!(),
     };
     for rows in 0..=limit {
@@ -354,6 +365,10 @@ fn retained_row_sweep(su: &Setup, ops: &Ops, job: &Job, reference: &eidola_engin
             Call::MixOut(p) => p.rows = rows,
             Call::MoeFinalize(p) => p.rows = rows,
             Call::SwigluQuant(p) => p.pairs = rows * 8,
+            Call::IndexCompress(p) => p.rows = rows,
+            Call::Route(p) => p.rows = rows,
+            Call::ListPages(p) => p.rows = rows,
+            Call::IndexScore(p) => p.rows = rows,
             _ => panic!("not a row kernel"),
         }
         su.gpu.context().bind_to_thread().unwrap();
@@ -381,6 +396,13 @@ fn retained_row_sweep(su: &Setup, ops: &Ops, job: &Job, reference: &eidola_engin
             ),
             Call::MoeFinalize(p) => (p as *const _ as *mut c_void, old.grid()),
             Call::SwigluQuant(p) => (p as *const _ as *mut c_void, old.grid()),
+            Call::IndexCompress(p) => (p as *const _ as *mut c_void, [p.rows.div_ceil(128), 1, 1]),
+            Call::Route(p) => (p as *const _ as *mut c_void, old.grid()),
+            Call::ListPages(p) => (p as *const _ as *mut c_void, old.grid()),
+            Call::IndexScore(p) => (
+                p as *const _ as *mut c_void,
+                eidola_engine_cuda::qwen4::kernels::index_score_groups_grid(p).unwrap(),
+            ),
             _ => unreachable!(),
         };
         // SAFETY: the arenas hold the maximum shape; shrinking the row count leaves
@@ -1002,6 +1024,529 @@ fn register_swiglu_quantisation_matches_retained_bits() {
         }
         println!(
             "{arch:?}: exact/fast activation and quantisation match retained bytes at every token row count through 2048, top eight pairs"
+        );
+    }
+}
+
+/// Compression is shared by both arithmetic profiles. Complete arenas compare
+/// raw keys, compressed keys, inactive rows, layer padding and status bits.
+#[test]
+fn cooperative_index_compression_matches_retained_bits() {
+    let Some(su) = setup("cooperative_index_compression_matches_retained_bits") else {
+        return;
+    };
+    let mut jobs = Vec::new();
+    for dim in [1, 15, 16, 17, 31, 32, 63, 64, 127, 128] {
+        for group in [1, 3, 4, 8, 15, 16] {
+            jobs.push(cases::index_compress_retained(dim, group, 129));
+        }
+    }
+    let sweep = cases::index_compress_retained(128, 4, 2048);
+    for &arch in &su.archs {
+        let module = eidola_engine_cuda::KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            eidola_engine_cuda::qwen4::kernels::Qwen4Index::IMAGE,
+            eidola_engine_cuda::ImageSource::Cubin(arch),
+        )
+        .unwrap();
+        let reference = module
+            .kernel("eidola_qwen4_index_compress_reference")
+            .unwrap();
+        let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+        for fast in [false, true] {
+            ops.fast = fast;
+            for job in &jobs {
+                same_retained(&su, &ops, job, &reference);
+            }
+            retained_row_sweep(&su, &ops, &sweep, &reference);
+        }
+    }
+}
+
+/// Direct partial loads preserve the four interleaved folds, their BF16
+/// intermediate vectors, lane merge order and final log-sum-exp bits.
+#[test]
+fn direct_attention_merge_matches_retained_bits() {
+    use eidola_engine_cuda::{ImageSource, KernelModule};
+    let Some(su) = setup("direct_attention_merge_matches_retained_bits") else {
+        return;
+    };
+    let stream = su.gpu.stream();
+    for &arch in &su.archs {
+        let module = KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            eidola_engine_cuda::fa2_d256::IMAGE,
+            ImageSource::Cubin(arch),
+        )
+        .unwrap();
+        let symbol = &module
+            .cubin()
+            .entry_for_meta("eidola_fa2_merge_states_bf16_d256_meta")
+            .unwrap()
+            .symbol;
+        let old = module.kernel(symbol).unwrap();
+        let new = module.kernel("eidola_fa2_merge_direct_bf16_d256").unwrap();
+        for (heads, counts, sweep) in [
+            (1u32, (0..2048u32).map(|r| r % 18).collect::<Vec<_>>(), true),
+            (
+                16,
+                vec![
+                    0, 1, 2, 3, 4, 5, 8, 9, 16, 17, 31, 32, 33, 127, 128, 129, 1024, 1025,
+                ],
+                false,
+            ),
+            (3, vec![1, 0, 9, 7, 257], false),
+        ] {
+            let mut indptr = vec![0u32];
+            for count in &counts {
+                indptr.push(indptr.last().unwrap() + count);
+            }
+            let partials = *indptr.last().unwrap() as usize;
+            let mut g = Lcg(0xfa24);
+            let mut values = bits(&g.bf16s(partials * heads as usize * 256, 2.0));
+            for (i, v) in values.iter_mut().enumerate() {
+                match i % 4093 {
+                    0 => *v = 0x8000,
+                    1 => *v = 1,
+                    2 => *v = 0x7f80,
+                    3 => *v = 0x7fc1,
+                    _ => {}
+                }
+            }
+            let scores: Vec<f32> = (0..partials * heads as usize)
+                .map(|i| {
+                    if i % 97 == 0 {
+                        f32::NEG_INFINITY
+                    } else {
+                        g.f32() * 16.0
+                    }
+                })
+                .collect();
+            let values = stream.clone_htod(&values).unwrap();
+            let scores = stream.clone_htod(&scores).unwrap();
+            let indptr = stream.clone_htod(&indptr).unwrap();
+            let sentinel = vec![0x6b6bu16; counts.len() * heads as usize * 256];
+            let score_sentinel = vec![0x3939_3939u32; counts.len() * heads as usize];
+            let row_counts: Vec<u32> = if sweep {
+                (0..=u32::try_from(counts.len()).unwrap()).collect()
+            } else {
+                vec![u32::try_from(counts.len()).unwrap()]
+            };
+            for rows in row_counts {
+                let row_limit = stream.clone_htod(&[rows]).unwrap();
+                let mut results = Vec::new();
+                for kernel in [&old, &new] {
+                    let output = stream.clone_htod(&sentinel).unwrap();
+                    let output_scores = stream.clone_htod(&score_sentinel).unwrap();
+                    // SAFETY: each array covers every partial and output named by
+                    // indptr; the retained and direct entries share this argument ABI.
+                    unsafe {
+                        eidola_engine_cuda::launch!(
+                            su.gpu,
+                            kernel,
+                            [(rows * heads).clamp(1, 592), 1, 1],
+                            dptr(&values, stream),
+                            dptr(&scores, stream),
+                            dptr(&indptr, stream),
+                            dptr(&output, stream),
+                            dptr(&output_scores, stream),
+                            u32::try_from(counts.len()).unwrap(),
+                            dptr(&row_limit, stream),
+                            heads
+                        )
+                        .unwrap();
+                    }
+                    results.push((
+                        stream.clone_dtoh(&output).unwrap(),
+                        stream.clone_dtoh(&output_scores).unwrap(),
+                    ));
+                }
+                for (name, equal) in [
+                    ("values", results[0].0 == results[1].0),
+                    ("scores", results[0].1 == results[1].1),
+                ] {
+                    assert!(equal, "{arch:?} {name}, rows {rows}, heads {heads}");
+                }
+            }
+        }
+        println!(
+            "{arch:?}: direct merge equals retained bits at every row count through 2048 and partial-count boundaries"
+        );
+    }
+}
+
+#[test]
+fn grouped_sampler_norm_matches_retained_bits() {
+    use eidola_engine_cuda::qwen_sampler::SAMPLE_WORK_ROW;
+    use eidola_engine_cuda::sampler::SampleRow;
+    let Some(su) = setup("grouped_sampler_norm_matches_retained_bits") else {
+        return;
+    };
+    let stream = su.gpu.stream();
+    for &arch in &su.archs {
+        let module = eidola_engine_cuda::KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            "qwen_sampling",
+            eidola_engine_cuda::ImageSource::Cubin(arch),
+        )
+        .unwrap();
+        let old = module.kernel("eidola_qwen_sample_norm_reference").unwrap();
+        let new = module.kernel("eidola_qwen_sample_norm").unwrap();
+        let mut shapes: Vec<(u32, u32, bool)> = (1..=2048).map(|rows| (17, rows, false)).collect();
+        for n in [1, 3, 1023, 1024, 1025, 4095, 4096, 4097, 248_320, 262_144] {
+            for rows in [1, 7, 128, 512] {
+                shapes.push((n, rows, true));
+            }
+        }
+        for (n, rows, mixed) in shapes {
+            let params: Vec<SampleRow> = (0..rows)
+                .map(|r| SampleRow {
+                    temperature: if mixed && r % 5 == 1 { 1.0 } else { 0.0 },
+                    top_p: if r % 2 == 0 { 0.9 } else { 1.0 },
+                    ..SampleRow::default()
+                })
+                .collect();
+            let params = stream.clone_htod(&params).unwrap();
+            let words = SAMPLE_WORK_ROW / 8;
+            let mut work = vec![0u64; rows as usize * words];
+            for r in 0..rows as usize {
+                work[r * words..r * words + 256].fill(1024.0f64.to_bits());
+                work[r * words + 256 + 256 + 2048] = (r as u64 * 1023) % u64::from(n);
+            }
+            // An odd vocabulary and the leading word exercise both aligned and
+            // unaligned row starts. Guards cover the final partial chunk.
+            let prefix = usize::from(mixed);
+            let initial = vec![0.5f64.to_bits(); n as usize * rows as usize + prefix + 1];
+            let mut results = Vec::new();
+            for kernel in [&old, &new] {
+                let probs = stream.clone_htod(&initial).unwrap();
+                let scratch = stream.clone_htod(&work).unwrap();
+                // SAFETY: each vocabulary, row descriptor and work record is allocated.
+                unsafe {
+                    eidola_engine_cuda::launch!(
+                        su.gpu,
+                        kernel,
+                        [n.div_ceil(1024), rows, 1],
+                        n,
+                        dptr(&params, stream),
+                        dptr(&probs, stream) + (prefix * 8) as u64,
+                        dptr(&scratch, stream)
+                    )
+                    .unwrap();
+                }
+                results.push((
+                    stream.clone_dtoh(&probs).unwrap(),
+                    stream.clone_dtoh(&scratch).unwrap(),
+                ));
+            }
+            assert!(
+                results[0] == results[1],
+                "{arch:?}, n {n}, rows {rows}, mixed {mixed}"
+            );
+        }
+        println!(
+            "{arch:?}: sampler normalization equals retained bits through 2048 rows and vocabulary/chunk/alignment boundaries"
+        );
+    }
+}
+
+#[test]
+fn sorted_router_matches_retained_bits() {
+    use eidola_engine_cuda::qwen4::abi::RouteParams;
+    let Some(su) = setup("sorted_router_matches_retained_bits") else {
+        return;
+    };
+    let job = |rows: usize, n: usize, k: usize, pad: usize, norm: bool| {
+        let mut a = Arena::default();
+        let logits = a.put(
+            &(0..rows * (n + pad))
+                .map(|i| {
+                    if (i / (n + pad)).is_multiple_of(3) {
+                        0x3e80u16
+                    } else {
+                        u16::try_from((i * 97) % 65536).unwrap()
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        let ev = vec![0x55555555i32; rows * k];
+        let wv = vec![0x55555555u32; rows * k];
+        let experts = a.put(&ev);
+        let weights = a.put(&wv);
+        let mut job = Job::new(
+            format!("router {rows} x {n}, k {k}, pad {pad}, norm {norm}"),
+            a,
+        );
+        job.calls.push(Call::Route(RouteParams {
+            logits,
+            experts,
+            weights,
+            rows: u32::try_from(rows).unwrap(),
+            num_experts: u32::try_from(n).unwrap(),
+            top_k: u32::try_from(k).unwrap(),
+            logits_stride: u32::try_from(n + pad).unwrap(),
+            norm_topk: u32::from(norm),
+            reserved: 0,
+        }));
+        job.expect("experts", experts, &ev);
+        job.expect("weights", weights, &wv);
+        job
+    };
+    for &arch in &su.archs {
+        let module = eidola_engine_cuda::KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            "qwen4_moe",
+            eidola_engine_cuda::ImageSource::Cubin(arch),
+        )
+        .unwrap();
+        let reference = module.kernel("eidola_qwen4_route_reference").unwrap();
+        let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+        for fast in [false, true] {
+            ops.fast = fast;
+            for n in [1usize, 7, 31, 32, 33, 127, 128, 255, 256] {
+                for k in [1, 3, 8, 16].into_iter().filter(|&k| k <= n) {
+                    for norm in [false, true] {
+                        same_retained(&su, &ops, &job(257, n, k, 3, norm), &reference);
+                    }
+                }
+            }
+            retained_row_sweep(&su, &ops, &job(2048, 256, 8, 1032, true), &reference);
+        }
+    }
+}
+
+#[test]
+fn quad_index_scores_match_retained_bits() {
+    use eidola_engine_cuda::qwen4::abi::IndexScoreParams;
+    let Some(su) = setup("quad_index_scores_match_retained_bits") else {
+        return;
+    };
+    let job = |rows: usize, groups: usize, dim: usize, heads: usize| {
+        let mut a = Arena::default();
+        let x = a.put(
+            &(0..groups * 3 * 5 * dim)
+                .map(|i| u16::try_from((i * 97) % 65536).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let q = a.put(
+            &(0..rows * heads * dim)
+                .map(|i| u16::try_from((i * 31) % 65536).unwrap())
+                .collect::<Vec<_>>(),
+        );
+        let tables = a.put(
+            &(0..groups)
+                .map(|g| {
+                    if g % 73 == 72 {
+                        -1
+                    } else {
+                        i32::try_from(groups - g - 1).unwrap()
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        let positions = a.put(
+            &(0..rows)
+                .map(|r| match r % 7 {
+                    0 => u32::MAX,
+                    1 => 7,
+                    2 => u32::try_from(groups * 4 + 3).unwrap(),
+                    _ => u32::try_from(groups * 4 - 1).unwrap(),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let sv = vec![0x55555555u32; rows * groups];
+        let scores = a.put(&sv);
+        let status = a.put(&[0u32]);
+        let row_table = a.put(&vec![0u32; rows]);
+        let mut job = Job::new(
+            format!("index scores {rows} x {groups} x {heads} x {dim}"),
+            a,
+        );
+        job.calls.push(Call::IndexScore(IndexScoreParams {
+            q,
+            x,
+            tables,
+            positions,
+            scores,
+            status,
+            rows: u32::try_from(rows).unwrap(),
+            heads: u32::try_from(heads).unwrap(),
+            dim: u32::try_from(dim).unwrap(),
+            q_stride: u32::try_from(heads * dim).unwrap(),
+            table_stride: u32::try_from(groups).unwrap(),
+            layer: 1,
+            layers: 3,
+            block_size: 4,
+            group: 4,
+            score_stride: u32::try_from(groups).unwrap(),
+            root: (dim as f32).sqrt(),
+            budget: 3,
+            row_table,
+        }));
+        job.expect("scores", scores, &sv);
+        job.expect("status", status, &[0u32]);
+        job
+    };
+    for &arch in &su.archs {
+        let module = eidola_engine_cuda::KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            "qwen4_index",
+            eidola_engine_cuda::ImageSource::Cubin(arch),
+        )
+        .unwrap();
+        let reference = module
+            .kernel("eidola_qwen4_index_score_groups_reference")
+            .unwrap();
+        let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+        ops.score_groups = Some(true);
+        for fast in [false, true] {
+            ops.fast = fast;
+            for (rows, groups, dim, heads) in [
+                (1, 65, 128, 4),
+                (129, 129, 128, 4),
+                (128, 16384, 128, 4),
+                (512, 2048, 128, 4),
+                (7, 65, 8, 1),
+                (7, 65, 24, 3),
+                (7, 65, 128, 16),
+            ] {
+                same_retained(&su, &ops, &job(rows, groups, dim, heads), &reference);
+            }
+            retained_row_sweep(&su, &ops, &job(2048, 65, 128, 4), &reference);
+        }
+    }
+}
+
+#[test]
+fn cached_pages_match_retained_bits() {
+    let Some(su) = setup("cached_pages_match_retained_bits") else {
+        return;
+    };
+    for &arch in &su.archs {
+        let module = eidola_engine_cuda::KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            "qwen4_index",
+            eidola_engine_cuda::ImageSource::Cubin(arch),
+        )
+        .unwrap();
+        let reference = module.kernel("eidola_qwen4_list_pages_reference").unwrap();
+        let mut ops = Ops::load(&su.gpu, &su.dir, arch);
+        for fast in [false, true] {
+            ops.fast = fast;
+            for page in [1, 4] {
+                for groups in [1, 127, 128, 129, 512, 513, 514, 1025] {
+                    same_retained(
+                        &su,
+                        &ops,
+                        &cases::list_pages_retained(129, groups, page),
+                        &reference,
+                    );
+                }
+                retained_row_sweep(
+                    &su,
+                    &ops,
+                    &cases::list_pages_retained(2048, 513, page),
+                    &reference,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn warp_permutation_matches_retained_bits() {
+    use eidola_engine_cuda::mimo::engine_ops::{PERMUTE_SCRATCH_WORDS, permute_grid, psum_rows};
+    let Some(su) = setup("warp_permutation_matches_retained_bits") else {
+        return;
+    };
+    let stream = su.gpu.stream();
+    for &arch in &su.archs {
+        let module = eidola_engine_cuda::KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            "engine_ops",
+            eidola_engine_cuda::ImageSource::Cubin(arch),
+        )
+        .unwrap();
+        let count = module.kernel("eidola_moe_permute_count").unwrap();
+        let old = module.kernel("eidola_moe_permute_reference").unwrap();
+        let new = module.kernel("eidola_moe_permute").unwrap();
+        for tokens in (0..=2048u32).chain([8191, 8192, 8193, 16384, 32768]) {
+            for top_k in [1u32, 8] {
+                let ids: Vec<i32> = (0..(tokens * top_k).max(1))
+                    .map(|i| match i % 67 {
+                        0 => -1,
+                        1 => 256,
+                        2..=16 => 255,
+                        _ => i32::try_from((i * 37) % 256).unwrap(),
+                    })
+                    .collect();
+                let ids = stream.clone_htod(&ids).unwrap();
+                let scratch = stream
+                    .clone_htod(&vec![0x55555555u32; PERMUTE_SCRATCH_WORDS])
+                    .unwrap();
+                let grid = permute_grid(
+                    tokens,
+                    top_k,
+                    u32::try_from(psum_rows(tokens as usize, top_k as usize)).unwrap(),
+                    dptr(&scratch, stream),
+                )
+                .unwrap();
+                if grid[0] > 1 {
+                    // SAFETY: scratch and the routed-pair array cover the grid.
+                    unsafe {
+                        eidola_engine_cuda::launch!(
+                            su.gpu,
+                            count,
+                            grid,
+                            dptr(&scratch, stream),
+                            dptr(&ids, stream),
+                            tokens,
+                            top_k
+                        )
+                        .unwrap();
+                    }
+                }
+                let mut results = Vec::new();
+                for kernel in [&old, &new] {
+                    let grouped = stream.clone_htod(&vec![0x55555555i32; 256]).unwrap();
+                    let rows = stream
+                        .clone_htod(&vec![-7i32; (tokens * top_k).max(1) as usize])
+                        .unwrap();
+                    // SAFETY: all layouts, pair rows, IDs and count records are live.
+                    unsafe {
+                        eidola_engine_cuda::launch!(
+                            su.gpu,
+                            kernel,
+                            grid,
+                            dptr(&grouped, stream),
+                            dptr(&rows, stream),
+                            dptr(&ids, stream),
+                            dptr(&scratch, stream),
+                            tokens,
+                            top_k
+                        )
+                        .unwrap();
+                    }
+                    results.push((
+                        stream.clone_dtoh(&grouped).unwrap(),
+                        stream.clone_dtoh(&rows).unwrap(),
+                    ));
+                }
+                assert!(
+                    results[0] == results[1],
+                    "{arch:?}: tokens {tokens}, top_k {top_k}"
+                );
+            }
+        }
+        println!(
+            "{arch:?}: permutation equals retained bits through 2048 tokens and all count-grid boundaries"
         );
     }
 }

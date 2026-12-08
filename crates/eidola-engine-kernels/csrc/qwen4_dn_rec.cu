@@ -1,7 +1,9 @@
 // The Qwen4 fast profile's DeltaNet recurrence (`qwen4_dn_rec.cuh`). Every
 // state element stays resident across a sequence's fold and output positions,
 // with the same fused terms, rounded decay and sixteen-part reduction tree.
-// Block x owns sequence x / slices and 32 adjacent value columns of head y.
+// Short-form block x owns sequence x / slices and 32 adjacent columns of head y.
+// The general form numbers blocks sequence first, then head and column slice,
+// distributing long folds across the device before neighboring short runs.
 //
 // The general form shares each column across four threads and overlaps input
 // chunks. The short forms coalesce state movement across columns: four warps own the four
@@ -135,14 +137,16 @@ constexpr uint32_t kGeneralBufs = 3;
 // read of it, the last by chunk `n − 1`'s first position, came before the
 // barrier that ended chunk `n − 1`, so one barrier a chunk suffices. Every
 // value is the one the position's own step would give.
-template <bool kReversed>
+template <bool kReversed, bool kSequenceMajor = false>
 __device__ __forceinline__ void rec_general(const QwDnRecParams& p) {
   __shared__ RecStage<kGeneralBufs> sh;
   const uint32_t t = threadIdx.x;
   const uint32_t slices = qwk::dn_rec_slices(p.v_dim);
+  const uint64_t item = static_cast<uint64_t>(blockIdx.y) * p.seq_count + blockIdx.x / slices;
   const uint32_t slice = blockIdx.x % slices;
-  const uint32_t h = blockIdx.y;
-  const QwDnSeq s = p.seqs[blockIdx.x / slices];
+  const uint32_t h = kSequenceMajor ? static_cast<uint32_t>(item % p.v_heads) : blockIdx.y;
+  const uint32_t seq = kSequenceMajor ? static_cast<uint32_t>(item / p.v_heads) : blockIdx.x / slices;
+  const QwDnSeq s = p.seqs[seq];
   const uint32_t l = t % qwk::kDnGroup;
   const uint32_t c = t / qwk::kDnGroup;
   const uint32_t j = slice * qwk::kDnCols + c;
@@ -306,9 +310,18 @@ __device__ __forceinline__ void tile_stores(const QwDnRecParams& p, const QwDnSe
 extern "C" __global__ void __launch_bounds__(qwk::kDnThreads, 4)
     eidola_qwen4_dn_rec(const __grid_constant__ QwDnRecParams p) {
   q4k::pdl_enter();
-  rec_general<false>(p);
+  rec_general<false, true>(p);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_dn_rec, qwk::kDnThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(QwDnRecParams));
+
+// The head-major launch order retained for direct device comparisons.
+extern "C" __global__ void __launch_bounds__(qwk::kDnThreads, 4)
+    eidola_qwen4_dn_rec_reference(const __grid_constant__ QwDnRecParams p) {
+  q4k::pdl_enter();
+  rec_general<false>(p);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_dn_rec_reference, qwk::kDnThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(QwDnRecParams));
 
 // The short form: the general form's steps in the same order, each chunk
