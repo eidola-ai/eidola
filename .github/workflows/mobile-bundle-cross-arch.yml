@@ -52,7 +52,7 @@ jobs:
     timeout-minutes: ${{ matrix.timeout }}
     env:
       # The bundle's Containerfile ADD is fetched through the input mirror
-      # proxy (docs/build-input-mirror.md).
+      # proxy (docs/contributing/build-input-mirror.md).
       FETCH: http://127.0.0.1:5055/http/
     permissions:
       contents: read

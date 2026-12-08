@@ -2,7 +2,7 @@
 """Hold every Containerfile `ADD` of a URL to the build-input mirror's template.
 
 An `ADD` that fetches a URL must pin it and must be routable through the
-mirror (docs/build-input-mirror.md):
+mirror (docs/contributing/build-input-mirror.md):
 
     ARG FETCH=""
     ADD --checksum=sha256:<64 hex> ${FETCH}https://host/path /dest

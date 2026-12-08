@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs the build-input mirror proxy (crates/eidola-input-mirror) around a CI
-# job's BuildKit builds; see docs/build-input-mirror.md.
+# job's BuildKit builds; see docs/contributing/build-input-mirror.md.
 #
 #   input-mirror.sh start   start the proxy in the background on
 #                           127.0.0.1:$INPUT_MIRROR_PORT and wait until it

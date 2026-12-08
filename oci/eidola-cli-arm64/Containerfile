@@ -66,7 +66,7 @@ FROM toolchain AS musl
 
 COPY --from=make / /
 # Empty, the inputs below are fetched from their hosts; CI points it at the
-# build-input mirror (docs/build-input-mirror.md). The checksums hold either way.
+# build-input mirror (docs/contributing/build-input-mirror.md). The checksums hold either way.
 ARG FETCH=""
 ADD --checksum=sha256:d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a \
     ${FETCH}https://musl.libc.org/releases/musl-1.2.6.tar.gz /build/
@@ -111,7 +111,7 @@ FROM toolchain AS runtime
 
 COPY --from=musl $SYSROOT $SYSROOT
 # Empty, the inputs below are fetched from their hosts; CI points it at the
-# build-input mirror (docs/build-input-mirror.md). The checksums hold either way.
+# build-input mirror (docs/contributing/build-input-mirror.md). The checksums hold either way.
 ARG FETCH=""
 ADD --checksum=sha256:ad21b03ddb3f66530ef34394cc1819f5156d536c30efba7486a7834120fba93f \
     ${FETCH}https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/compiler-rt/lib/builtins/crtbegin.c /build/crt/

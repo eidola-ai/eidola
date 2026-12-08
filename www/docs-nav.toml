@@ -29,7 +29,6 @@ pages = [
     ["anonymous-credits.md", "Anonymous credits"],
     ["model-identity.md", "Model identity"],
     ["releases.md", "Verifiable releases"],
-    ["build-input-mirror.md", "Build-input mirror"],
     ["apps.md", "Apps & platform verification"],
 ]
 

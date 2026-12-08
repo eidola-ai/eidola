@@ -25,7 +25,7 @@ variable "CACHE_REGISTRY" {
 
 # The prefix of every Containerfile URL `ADD` (`${FETCH}https://…`). Empty
 # (the default) fetches each from its host; CI sets it to the build-input
-# mirror proxy's `http://127.0.0.1:<port>/http/` (docs/build-input-mirror.md).
+# mirror proxy's `http://127.0.0.1:<port>/http/` (docs/contributing/build-input-mirror.md).
 # The ADDs' checksums hold either way, and the images do not depend on it.
 variable "FETCH" {
   default = ""

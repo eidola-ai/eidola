@@ -1,6 +1,6 @@
 //! `eidola-input-mirror serve` runs the proxy; `eidola-input-mirror check`
 //! reads its record afterwards. See the library documentation and
-//! `docs/build-input-mirror.md`.
+//! `docs/contributing/build-input-mirror.md`.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;

@@ -153,7 +153,7 @@ jobs:
         # Mirror-only on v* tags; read-write on main pushes, the only runs
         # granted the mirror-write environment; read-through otherwise. Every
         # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
-        # above) goes through it (docs/build-input-mirror.md).
+        # above) goes through it (docs/contributing/build-input-mirror.md).
         id: input_mirror
         env:
           MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
@@ -249,7 +249,7 @@ jobs:
           # main can neither read nor write it. Empty on every push: v* release
           # tags compile clean, and the push to main builds exactly as a tag
           # does, so it fetches (and mirrors) every input the tag will replay
-          # from the build-input mirror (docs/build-input-mirror.md).
+          # from the build-input mirror (docs/contributing/build-input-mirror.md).
           if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
             export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           else
@@ -527,7 +527,7 @@ jobs:
         # Mirror-only on v* tags; read-write on main pushes, the only runs
         # granted the mirror-write environment; read-through otherwise. Every
         # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
-        # above) goes through it (docs/build-input-mirror.md).
+        # above) goes through it (docs/contributing/build-input-mirror.md).
         id: input_mirror
         env:
           MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
@@ -732,7 +732,7 @@ jobs:
         # Mirror-only on v* tags; read-write on main pushes, the only runs
         # granted the mirror-write environment; read-through otherwise. Every
         # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
-        # above) goes through it (docs/build-input-mirror.md).
+        # above) goes through it (docs/contributing/build-input-mirror.md).
         id: input_mirror
         env:
           MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
@@ -1433,7 +1433,7 @@ jobs:
         # Mirror-only on v* tags; read-write on main pushes, the only runs
         # granted the mirror-write environment; read-through otherwise. Every
         # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
-        # above) goes through it (docs/build-input-mirror.md).
+        # above) goes through it (docs/contributing/build-input-mirror.md).
         id: input_mirror
         env:
           MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
