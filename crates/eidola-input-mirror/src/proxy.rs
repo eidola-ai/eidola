@@ -1,0 +1,781 @@
+//! Request handling: the `/http/` fetch interface, the OCI pull API, and the
+//! uploads that fill the mirror behind them.
+
+use std::collections::HashSet;
+use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
+
+use crate::record::{Event, Recorder, Source};
+use crate::registry::Registry;
+use crate::spool::{Spool, Spooled};
+use crate::store::Store;
+
+/// How the proxy may use upstream and the mirror.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// Misses are fetched upstream, verified, served and uploaded.
+    ReadWrite,
+    /// Misses are fetched upstream and served; nothing is written.
+    ReadThrough,
+    /// Only the mirror is read; a miss is an error.
+    MirrorOnly,
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Mode::ReadWrite => "read-write",
+            Mode::ReadThrough => "read-through",
+            Mode::MirrorOnly => "mirror-only",
+        })
+    }
+}
+
+/// The mirror's read tiers, in lookup order. Only `cache` is ever written.
+const TIERS: [&str; 2] = ["release", "cache"];
+
+/// The registry namespace mirrored (BuildKit names it in `?ns=`).
+const NAMESPACE: &str = "docker.io";
+
+/// Largest manifest read into memory to find its media type.
+const MANIFEST_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Content key of a SHA-256 in a tier.
+fn blob_key(tier: &str, hex: &str) -> String {
+    format!("{tier}/sha256/{hex}")
+}
+
+/// Pointer key of a URL in a tier: the hex SHA-256 of the URL as written.
+fn url_key(tier: &str, url: &str) -> String {
+    format!("{tier}/url/{}", crate::sha256_hex(url))
+}
+
+pub struct Proxy<S> {
+    mode: Mode,
+    store: S,
+    spool: Spool,
+    client: reqwest::Client,
+    registry: Registry,
+    recorder: Recorder,
+    uploads: Arc<Uploads>,
+}
+
+impl<S: Store> Proxy<S> {
+    /// A proxy over `store`, in `requested` mode unless that is read-write
+    /// and the store cannot be written, in which case it degrades to
+    /// read-through with a warning. `registry` is the upstream registry's
+    /// base URL.
+    pub fn new(
+        requested: Mode,
+        store: S,
+        spool: Spool,
+        client: reqwest::Client,
+        registry: Url,
+        recorder: Recorder,
+    ) -> Self {
+        let mode = if requested == Mode::ReadWrite && !store.writable() {
+            tracing::warn!("read-write requested without write credentials; running read-through");
+            Mode::ReadThrough
+        } else {
+            requested
+        };
+        recorder.record(&Event::Started { mode, requested });
+        Self {
+            mode,
+            store,
+            spool,
+            registry: Registry::new(registry, client.clone()),
+            client,
+            recorder,
+            uploads: Arc::default(),
+        }
+    }
+
+    /// The mode the proxy is running in.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn router(self: Arc<Self>) -> Router {
+        Router::new().fallback(handle::<S>).with_state(self)
+    }
+
+    /// Waits for every upload started so far to finish.
+    pub async fn drain(&self) {
+        self.uploads.wait().await;
+    }
+
+    fn record(&self, event: Event) {
+        self.recorder.record(&event);
+    }
+
+    fn miss(&self, request: String, reason: String, response: Response) -> Response {
+        tracing::warn!(%request, %reason, "miss");
+        self.record(Event::Miss { request, reason });
+        response
+    }
+
+    // ── /http/ ───────────────────────────────────────────────────────────
+
+    async fn http(self: &Arc<Self>, target: String, head: bool) -> Response {
+        let request = format!("/http/{target}");
+        let url = match Url::parse(&target) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => url,
+            _ => {
+                return (StatusCode::BAD_REQUEST, "not an absolute http(s) URL\n").into_response();
+            }
+        };
+
+        if self.mode != Mode::MirrorOnly {
+            match self.fetch_url(url.clone()).await {
+                Ok(content) => {
+                    tracing::info!(%request, sha256 = %content.sha256, "served from upstream");
+                    self.record(Event::Served {
+                        request,
+                        source: Source::Upstream,
+                        sha256: content.sha256.clone(),
+                        size: content.len,
+                        key: blob_key("cache", &content.sha256),
+                        url: Some(target.clone()),
+                    });
+                    if self.mode == Mode::ReadWrite {
+                        let this = self.clone();
+                        let stored = content.clone();
+                        self.uploads
+                            .spawn(async move { this.store_url(&target, stored).await });
+                    }
+                    return serve(&content, "application/octet-stream", None, head).await;
+                }
+                Err(error) => {
+                    tracing::warn!(%url, error = format!("{error:#}"), "upstream failed; trying the mirror");
+                }
+            }
+        }
+
+        let (status, missing) = if self.mode == Mode::MirrorOnly {
+            (StatusCode::NOT_FOUND, "not in the mirror")
+        } else {
+            (
+                StatusCode::BAD_GATEWAY,
+                "upstream failed and not in the mirror",
+            )
+        };
+        match self.mirror_url(&target).await {
+            Ok(Some((key, content))) => {
+                tracing::info!(%request, %key, "served from the mirror");
+                self.record(Event::Served {
+                    request,
+                    source: Source::Mirror,
+                    sha256: content.sha256.clone(),
+                    size: content.len,
+                    key,
+                    url: Some(target),
+                });
+                serve(&content, "application/octet-stream", None, head).await
+            }
+            Ok(None) => self.miss(request, missing.into(), (status, "miss\n").into_response()),
+            Err(error) => self.miss(
+                request,
+                format!("{missing}: {error:#}"),
+                (status, "miss\n").into_response(),
+            ),
+        }
+    }
+
+    async fn fetch_url(&self, url: Url) -> anyhow::Result<Spooled> {
+        let response = self.client.get(url).send().await?.error_for_status()?;
+        self.spool.from_stream(response.bytes_stream()).await
+    }
+
+    /// The content the mirror's pointer for `url` names, checked against it.
+    async fn mirror_url(&self, url: &str) -> anyhow::Result<Option<(String, Spooled)>> {
+        for tier in TIERS {
+            let Some(pointer) = self.store.fetch(&url_key(tier, url), &self.spool).await? else {
+                continue;
+            };
+            let Some(hex) = pointer.read(128).await?.and_then(|p| parse_hex_digest(&p)) else {
+                tracing::warn!(%url, tier, "malformed URL pointer in the mirror");
+                continue;
+            };
+            if let Some(found) = self.mirror_blob(&hex).await? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Uploads `content` and points `url` at it, unless the pointer already
+    /// does.
+    async fn store_url(&self, url: &str, content: Spooled) {
+        let hex = content.sha256.clone();
+        if !self.store_blob(&hex, content).await {
+            return;
+        }
+        let key = url_key("cache", url);
+        if !self.uploads.claim(&format!("{key} {hex}")) {
+            return;
+        }
+        match self.store.fetch(&key, &self.spool).await {
+            Ok(Some(pointer)) => {
+                if pointer
+                    .read(128)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|p| parse_hex_digest(&p))
+                    == Some(hex.clone())
+                {
+                    return;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%key, error = format!("{error:#}"), "reading a URL pointer")
+            }
+        }
+        match self.spool.from_bytes(hex.into_bytes()).await {
+            Ok(pointer) => {
+                self.put(key, pointer).await;
+            }
+            Err(error) => tracing::error!(error = format!("{error:#}"), "spooling a URL pointer"),
+        }
+    }
+
+    // ── content ──────────────────────────────────────────────────────────
+
+    /// The content with SHA-256 `hex` from the first tier holding it intact.
+    async fn mirror_blob(&self, hex: &str) -> anyhow::Result<Option<(String, Spooled)>> {
+        for tier in TIERS {
+            let key = blob_key(tier, hex);
+            let Some(content) = self.store.fetch(&key, &self.spool).await? else {
+                continue;
+            };
+            if content.sha256 == hex {
+                return Ok(Some((key, content)));
+            }
+            tracing::warn!(%key, actual = %content.sha256, "mirror content does not match its key");
+        }
+        Ok(None)
+    }
+
+    /// Uploads verified `content` under its digest unless a tier already
+    /// holds it; whether the mirror holds it afterwards.
+    async fn store_blob(&self, hex: &str, content: Spooled) -> bool {
+        debug_assert_eq!(content.sha256, hex);
+        let key = blob_key("cache", hex);
+        if !self.uploads.claim(&key) {
+            return true;
+        }
+        for tier in TIERS {
+            match self.store.exists(&blob_key(tier, hex)).await {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%key, error = format!("{error:#}"), "checking the mirror");
+                }
+            }
+        }
+        self.put(key, content).await
+    }
+
+    async fn put(&self, key: String, content: Spooled) -> bool {
+        match self.store.put(&key, &content).await {
+            Ok(()) => {
+                tracing::info!(%key, "uploaded");
+                self.record(Event::Uploaded { key });
+                true
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                tracing::warn!(%key, %error, "upload failed");
+                self.record(Event::UploadFailed { key, error });
+                false
+            }
+        }
+    }
+
+    // ── /v2/ ─────────────────────────────────────────────────────────────
+
+    async fn oci(
+        self: &Arc<Self>,
+        rest: &str,
+        query: Option<&str>,
+        headers: &HeaderMap,
+        head: bool,
+    ) -> Response {
+        let request = format!("/v2/{rest}");
+        let namespace = query
+            .into_iter()
+            .flat_map(|q| q.split('&'))
+            .find_map(|pair| pair.strip_prefix("ns="));
+        if namespace.is_some_and(|ns| ns != NAMESPACE) {
+            return oci_error(
+                StatusCode::NOT_FOUND,
+                "NAME_UNKNOWN",
+                "registry not mirrored",
+            );
+        }
+        let Some((name, kind, reference)) = parse_oci_path(rest) else {
+            return oci_error(StatusCode::NOT_FOUND, "NAME_INVALID", "unsupported path");
+        };
+        match (reference.strip_prefix("sha256:"), kind) {
+            (Some(hex), _) => match parse_hex_digest(hex.as_bytes()) {
+                Some(hex) => {
+                    self.oci_digest(request, name, kind, &hex, headers, head)
+                        .await
+                }
+                None => oci_error(StatusCode::BAD_REQUEST, "DIGEST_INVALID", "invalid digest"),
+            },
+            (None, Kind::Manifests) if is_tag(reference) => {
+                self.oci_tag(request, name, reference, headers, head).await
+            }
+            _ => oci_error(
+                StatusCode::BAD_REQUEST,
+                "DIGEST_INVALID",
+                "invalid reference",
+            ),
+        }
+    }
+
+    async fn oci_digest(
+        self: &Arc<Self>,
+        request: String,
+        name: &str,
+        kind: Kind,
+        hex: &str,
+        headers: &HeaderMap,
+        head: bool,
+    ) -> Response {
+        match self.mirror_blob(hex).await {
+            Ok(Some((key, content))) => {
+                tracing::info!(%request, %key, "served from the mirror");
+                self.record(Event::Served {
+                    request,
+                    source: Source::Mirror,
+                    sha256: content.sha256.clone(),
+                    size: content.len,
+                    key,
+                    url: None,
+                });
+                return serve_oci(kind, &content, head).await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%request, error = format!("{error:#}"), "reading the mirror");
+                if self.mode == Mode::MirrorOnly {
+                    return self.miss(
+                        request,
+                        format!("mirror unavailable: {error:#}"),
+                        oci_error(
+                            StatusCode::BAD_GATEWAY,
+                            kind.unknown(),
+                            "mirror unavailable",
+                        ),
+                    );
+                }
+            }
+        }
+        if self.mode == Mode::MirrorOnly {
+            return self.miss(
+                request,
+                "not in the mirror".into(),
+                oci_error(StatusCode::NOT_FOUND, kind.unknown(), "not in the mirror"),
+            );
+        }
+
+        let content = match self.fetch_oci(name, kind, hex, headers).await {
+            Ok(Ok(content)) => content,
+            Ok(Err(status)) => {
+                return self.miss(
+                    request,
+                    format!("upstream: {status}"),
+                    oci_error(status, kind.unknown(), "upstream refused"),
+                );
+            }
+            Err(error) => {
+                return self.miss(
+                    request,
+                    format!("upstream: {error:#}"),
+                    oci_error(StatusCode::BAD_GATEWAY, kind.unknown(), "upstream failed"),
+                );
+            }
+        };
+        if content.sha256 != hex {
+            return self.miss(
+                request,
+                format!("upstream content hashes to sha256:{}", content.sha256),
+                oci_error(
+                    StatusCode::BAD_GATEWAY,
+                    "DIGEST_INVALID",
+                    "upstream content does not match its digest",
+                ),
+            );
+        }
+        tracing::info!(%request, "served from upstream");
+        self.record(Event::Served {
+            request,
+            source: Source::Upstream,
+            sha256: content.sha256.clone(),
+            size: content.len,
+            key: blob_key("cache", hex),
+            url: None,
+        });
+        if self.mode == Mode::ReadWrite {
+            let this = self.clone();
+            let (hex, stored) = (hex.to_owned(), content.clone());
+            self.uploads.spawn(async move {
+                this.store_blob(&hex, stored).await;
+            });
+        }
+        serve_oci(kind, &content, head).await
+    }
+
+    /// The upstream content at a digest, or the status upstream refused with.
+    async fn fetch_oci(
+        &self,
+        name: &str,
+        kind: Kind,
+        hex: &str,
+        headers: &HeaderMap,
+    ) -> anyhow::Result<Result<Spooled, StatusCode>> {
+        let response = self
+            .registry
+            .request(
+                Method::GET,
+                name,
+                kind.path(),
+                &format!("sha256:{hex}"),
+                headers.get(header::ACCEPT),
+            )
+            .await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            return Ok(Err(if status == StatusCode::NOT_FOUND {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            }));
+        }
+        Ok(Ok(self.spool.from_stream(response.bytes_stream()).await?))
+    }
+
+    /// A manifest by tag: passed through from upstream, never stored (tags
+    /// move; only digests are pinned).
+    async fn oci_tag(
+        &self,
+        request: String,
+        name: &str,
+        tag: &str,
+        headers: &HeaderMap,
+        head: bool,
+    ) -> Response {
+        if self.mode == Mode::MirrorOnly {
+            return self.miss(
+                request,
+                "tag reference in mirror-only mode".into(),
+                oci_error(
+                    StatusCode::NOT_FOUND,
+                    "MANIFEST_UNKNOWN",
+                    "tags are not mirrored",
+                ),
+            );
+        }
+        let method = if head { Method::HEAD } else { Method::GET };
+        let response = match self
+            .registry
+            .request(method, name, "manifests", tag, headers.get(header::ACCEPT))
+            .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                return self.miss(
+                    request,
+                    format!("upstream: {error:#}"),
+                    oci_error(
+                        StatusCode::BAD_GATEWAY,
+                        "MANIFEST_UNKNOWN",
+                        "upstream failed",
+                    ),
+                );
+            }
+        };
+        let status = response.status();
+        let mut out = Response::builder().status(status.as_u16());
+        for name in [
+            header::CONTENT_TYPE,
+            header::CONTENT_LENGTH,
+            header::HeaderName::from_static("docker-content-digest"),
+        ] {
+            if let Some(value) = response.headers().get(&name) {
+                out = out.header(name, value.as_bytes());
+            }
+        }
+        let body = match response.bytes().await {
+            Ok(body) => body,
+            Err(error) => {
+                return self.miss(
+                    request,
+                    format!("upstream: {error:#}"),
+                    oci_error(
+                        StatusCode::BAD_GATEWAY,
+                        "MANIFEST_UNKNOWN",
+                        "upstream failed",
+                    ),
+                );
+            }
+        };
+        self.record(Event::Passthrough {
+            request,
+            status: status.as_u16(),
+        });
+        let body = if head {
+            Body::empty()
+        } else {
+            Body::from(body)
+        };
+        out.body(body)
+            .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response())
+    }
+}
+
+async fn handle<S: Store>(State(proxy): State<Arc<Proxy<S>>>, request: Request) -> Response {
+    let method = request.method();
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let head = method == Method::HEAD;
+    let path = request.uri().path();
+    let query = request.uri().query();
+    if path == "/-/health" {
+        return "ok\n".into_response();
+    }
+    if path == "/v2" || path == "/v2/" {
+        return (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (
+                    header::HeaderName::from_static("docker-distribution-api-version"),
+                    "registry/2.0",
+                ),
+            ],
+            "{}",
+        )
+            .into_response();
+    }
+    if let Some(rest) = path.strip_prefix("/v2/") {
+        return proxy.oci(rest, query, request.headers(), head).await;
+    }
+    if let Some(rest) = path.strip_prefix("/http/") {
+        let target = match query {
+            Some(query) => format!("{rest}?{query}"),
+            None => rest.to_owned(),
+        };
+        return proxy.http(target, head).await;
+    }
+    StatusCode::NOT_FOUND.into_response()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Manifests,
+    Blobs,
+}
+
+impl Kind {
+    fn path(self) -> &'static str {
+        match self {
+            Kind::Manifests => "manifests",
+            Kind::Blobs => "blobs",
+        }
+    }
+
+    fn unknown(self) -> &'static str {
+        match self {
+            Kind::Manifests => "MANIFEST_UNKNOWN",
+            Kind::Blobs => "BLOB_UNKNOWN",
+        }
+    }
+}
+
+/// `<name>/manifests/<reference>` or `<name>/blobs/<digest>`, with a valid
+/// repository name.
+fn parse_oci_path(rest: &str) -> Option<(&str, Kind, &str)> {
+    let (name, kind, reference) = [("/manifests/", Kind::Manifests), ("/blobs/", Kind::Blobs)]
+        .into_iter()
+        .find_map(|(sep, kind)| {
+            rest.rsplit_once(sep)
+                .map(|(name, reference)| (name, kind, reference))
+        })?;
+    let valid_component = |c: &str| {
+        !c.is_empty()
+            && c.bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-'))
+            && c.as_bytes()[0].is_ascii_alphanumeric()
+            && c.as_bytes()[c.len() - 1].is_ascii_alphanumeric()
+    };
+    if !name.split('/').all(valid_component) || reference.is_empty() || reference.contains('/') {
+        return None;
+    }
+    Some((name, kind, reference))
+}
+
+fn is_tag(reference: &str) -> bool {
+    !reference.is_empty()
+        && reference.len() <= 128
+        && reference.as_bytes()[0] != b'.'
+        && reference.as_bytes()[0] != b'-'
+        && reference
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// A 64-digit lowercase hex SHA-256, trimmed of surrounding whitespace.
+fn parse_hex_digest(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?.trim();
+    (text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .then(|| text.to_owned())
+}
+
+fn oci_error(status: StatusCode, code: &str, message: &str) -> Response {
+    let body = serde_json::json!({ "errors": [{ "code": code, "message": message }] });
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
+async fn serve_oci(kind: Kind, content: &Spooled, head: bool) -> Response {
+    let content_type = match kind {
+        Kind::Manifests => manifest_media_type(content).await,
+        Kind::Blobs => "application/octet-stream".to_owned(),
+    };
+    let digest = format!("sha256:{}", content.sha256);
+    serve(content, &content_type, Some(&digest), head).await
+}
+
+/// A manifest's media type, from its own `mediaType` field or, where it has
+/// none (it is optional in OCI manifests and indexes), from its shape.
+async fn manifest_media_type(content: &Spooled) -> String {
+    let value = match content.read(MANIFEST_LIMIT).await {
+        Ok(Some(bytes)) => serde_json::from_slice::<serde_json::Value>(&bytes).ok(),
+        _ => None,
+    };
+    let value = value.unwrap_or_default();
+    if let Some(media_type) = value.get("mediaType").and_then(|v| v.as_str()) {
+        return media_type.to_owned();
+    }
+    if value.get("manifests").is_some() {
+        "application/vnd.oci.image.index.v1+json".to_owned()
+    } else {
+        "application/vnd.oci.image.manifest.v1+json".to_owned()
+    }
+}
+
+/// Serves spooled content. Deliberately without `Last-Modified`, `ETag` or
+/// `Content-Disposition`: BuildKit takes an `ADD`ed file's name and time from
+/// those, and a response from the mirror must not differ from one from
+/// upstream in anything but where it came from.
+async fn serve(
+    content: &Spooled,
+    content_type: &str,
+    digest: Option<&str>,
+    head: bool,
+) -> Response {
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_LENGTH, content.len);
+    if let Some(digest) = digest {
+        response = response.header("docker-content-digest", digest);
+    }
+    let body = if head {
+        Body::empty()
+    } else {
+        match content.stream().await {
+            Ok(stream) => Body::from_stream(stream),
+            Err(error) => {
+                tracing::error!(%error, "opening spooled content");
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+        }
+    };
+    response
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+/// Uploads in flight, and the keys already claimed for upload by this
+/// process (so concurrent requests for one input upload it once).
+#[derive(Default)]
+struct Uploads {
+    pending: AtomicUsize,
+    idle: Notify,
+    claimed: std::sync::Mutex<HashSet<String>>,
+}
+
+impl Uploads {
+    fn spawn(self: &Arc<Self>, upload: impl Future<Output = ()> + Send + 'static) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        let this = self.clone();
+        tokio::spawn(async move {
+            upload.await;
+            if this.pending.fetch_sub(1, Ordering::SeqCst) == 1 {
+                this.idle.notify_waiters();
+            }
+        });
+    }
+
+    async fn wait(&self) {
+        loop {
+            let idle = self.idle.notified();
+            tokio::pin!(idle);
+            idle.as_mut().enable();
+            if self.pending.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+
+    fn claim(&self, key: &str) -> bool {
+        self.claimed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_oci_paths() {
+        assert_eq!(
+            parse_oci_path("stagex/pallet-rust/manifests/sha256:ab"),
+            Some(("stagex/pallet-rust", Kind::Manifests, "sha256:ab"))
+        );
+        assert_eq!(
+            parse_oci_path("library/rust/blobs/sha256:cd"),
+            Some(("library/rust", Kind::Blobs, "sha256:cd"))
+        );
+        assert_eq!(parse_oci_path("../x/manifests/latest"), None);
+        assert_eq!(parse_oci_path("Upper/manifests/latest"), None);
+        assert_eq!(parse_oci_path("x/tags/list"), None);
+        assert!(is_tag("sx2026.09.0"));
+        assert!(!is_tag("-x"));
+    }
+}
