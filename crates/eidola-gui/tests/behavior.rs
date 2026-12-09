@@ -13298,6 +13298,170 @@ fn seed_branched_space(view: &Entity<SpaceView>, window: AnyWindowHandle, cx: &m
     );
 }
 
+/// A tall thread forked twice — at the root (`a1` → `a2` | `a3`) and again
+/// under the second branch (`a3` → `a4` | `a5`) — so a long vertical scroll
+/// carries more than one branch strip under a resting pointer.
+fn seed_tall_forked_space(
+    view: &Entity<SpaceView>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+) -> VisualTestContext {
+    let long = "a long paragraph of the conversation so far. ".repeat(30);
+    let mut a2 = fixture_assistant_post("a2", &long);
+    a2.parent_action_id = Some("a1".into());
+    let mut a3 = fixture_assistant_post("a3", &long);
+    a3.parent_action_id = Some("a1".into());
+    let mut a4 = fixture_user_post("a4", &long);
+    a4.parent_action_id = Some("a3".into());
+    let mut a5 = fixture_user_post("a5", &long);
+    a5.parent_action_id = Some("a3".into());
+    let mut a6 = fixture_assistant_post("a6", &long);
+    a6.parent_action_id = Some("a5".into());
+    seed_quotable_space(
+        view,
+        window,
+        cx,
+        vec![fixture_user_post("a1", &long), a2, a3, a4, a5, a6],
+    );
+    let vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_resize(gpui::size(px(760.), px(520.)));
+    vcx.run_until_parked();
+    view.read_with(&vcx, |v, _| v.scroll_page_to_top_for_test());
+    vcx.run_until_parked();
+    vcx
+}
+
+fn pixel_scroll(
+    position: Point<gpui::Pixels>,
+    dx: f32,
+    dy: f32,
+    touch_phase: gpui::TouchPhase,
+    source: gpui::ScrollSource,
+) -> gpui::ScrollEvent {
+    gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(dx), px(dy))),
+        modifiers: Modifiers::default(),
+        touch_phase,
+        source,
+    }
+}
+
+/// A vertical gesture with a steady sideways slant — what a real finger does —
+/// first held down, then flicked so momentum carries on past the lift. `source`
+/// picks the device: a trackpad (`Pointer`, which opens with an empty `Started`)
+/// or a touch screen (`Touch`, gpui's recognizer for the mobile app, whose
+/// `Started` already carries the first step).
+fn assert_vertical_gesture_keeps_strips_still(cx: &mut TestAppContext, source: gpui::ScrollSource) {
+    use gpui::TouchPhase::{Ended, Moved, Started};
+    let stores = stub_stores_with_config(cx);
+    let (window, view) = open_space(cx, &stores, Some("s".into()));
+    let mut vcx = seed_tall_forked_space(&view, window, cx);
+    let strips = |vcx: &mut VisualTestContext| {
+        view.read_with(vcx, |v, _| {
+            ["a1", "a3"].map(|id| v.strip_offset_x_for_test(id).expect("a strip per fork"))
+        })
+    };
+    let rest = strips(&mut vcx);
+    let at = gpui::point(px(380.), px(300.));
+    let (dx, dy) = (3.0, -12.0);
+    let mut travelled = 0.0;
+    let mut send = |vcx: &mut VisualTestContext, dx: f32, dy: f32, phase| {
+        travelled += dy;
+        vcx.simulate_event(pixel_scroll(at, dx, dy, phase, source));
+        vcx.run_until_parked();
+    };
+
+    match source {
+        gpui::ScrollSource::Touch => send(&mut vcx, dx, dy, Started),
+        _ => send(&mut vcx, 0.0, 0.0, Started),
+    }
+    for step in 0..70 {
+        send(&mut vcx, dx, dy, Moved);
+        assert_eq!(
+            strips(&mut vcx),
+            rest,
+            "step {step}: a vertical gesture slides no branch strip sideways"
+        );
+    }
+    // The lift, then the momentum a flick leaves behind.
+    send(&mut vcx, 0.0, 0.0, Ended);
+    for step in 0..40 {
+        send(&mut vcx, dx, dy, Moved);
+        assert_eq!(
+            strips(&mut vcx),
+            rest,
+            "momentum step {step}: no branch strip slides sideways"
+        );
+    }
+    send(&mut vcx, 0.0, 0.0, Ended);
+    let y = view.read_with(&vcx, |v, _| v.page_scroll_offset_y_for_test());
+    assert!(
+        (y - travelled).abs() < 1.0,
+        "the page took the whole vertical travel ({y} vs {travelled})"
+    );
+}
+
+#[gpui::test]
+fn space_a_slanted_trackpad_scroll_never_slides_a_branch(cx: &mut TestAppContext) {
+    // The axis lock: a gesture that starts vertical stays vertical, however
+    // much its finger drifts sideways and whichever strips pass under it.
+    assert_vertical_gesture_keeps_strips_still(cx, gpui::ScrollSource::Pointer);
+}
+
+#[gpui::test]
+fn space_a_slanted_touch_scroll_never_slides_a_branch(cx: &mut TestAppContext) {
+    // The same lock for the mobile app's touch scrolling, which reaches the
+    // space view as gpui's recognized touch scroll stream.
+    assert_vertical_gesture_keeps_strips_still(cx, gpui::ScrollSource::Touch);
+}
+
+#[gpui::test]
+fn space_a_sideways_swipe_moves_its_branch_by_the_whole_step(cx: &mut TestAppContext) {
+    // The other half of the lock: a gesture that starts sideways over a strip
+    // drives that strip by every horizontal step — a little vertical wobble
+    // neither scrolls the page nor eats any of the slide — and settles on the
+    // next branch when it lifts.
+    use gpui::TouchPhase::{Ended, Moved, Started};
+    let stores = stub_stores_with_config(cx);
+    let (window, view) = open_space(cx, &stores, Some("s".into()));
+    let mut vcx = seed_tall_forked_space(&view, window, cx);
+    // Bring the first fork's strip under the pointer.
+    view.read_with(&vcx, |v, _| v.scroll_page_by_for_test(-760.0));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let y0 = view.read_with(&vcx, |v, _| v.page_scroll_offset_y_for_test());
+    let at = gpui::point(px(380.), px(300.));
+    let send = |vcx: &mut VisualTestContext, dx: f32, dy: f32, phase| {
+        vcx.simulate_event(pixel_scroll(at, dx, dy, phase, gpui::ScrollSource::Pointer));
+        vcx.run_until_parked();
+    };
+
+    send(&mut vcx, 0.0, 0.0, Started);
+    let mut slid = 0.0;
+    for step in 0..12 {
+        let wobble = if step % 2 == 0 { 4.0 } else { -4.0 };
+        send(&mut vcx, -20.0, wobble, Moved);
+        slid -= 20.0;
+        let x = view.read_with(&vcx, |v, _| v.strip_offset_x_for_test("a1").unwrap());
+        assert_eq!(
+            x, slid,
+            "step {step}: the strip follows every horizontal step"
+        );
+    }
+    let y = view.read_with(&vcx, |v, _| v.page_scroll_offset_y_for_test());
+    assert_eq!(y, y0, "a sideways gesture leaves the page where it was");
+    send(&mut vcx, -20.0, 0.0, Ended);
+    let (node, to_x) = view
+        .read_with(&vcx, |v, _| v.branch_snap_target_for_test())
+        .expect("the lift starts a snap");
+    assert_eq!(node, "a1", "the strip that took the gesture snaps");
+    assert!(
+        to_x < slid - 20.0,
+        "the flick carries on to the second branch ({to_x}), not back to the first"
+    );
+}
+
 #[gpui::test]
 fn space_arrow_keys_walk_the_visible_rows(cx: &mut TestAppContext) {
     // Down/Up move through the selected path — what the eye does — and
