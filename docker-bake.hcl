@@ -12,13 +12,22 @@ variable "TAGS" {
 }
 
 # Registry namespace (e.g. ghcr.io/<owner>) for the shared BuildKit layer cache.
-# Empty (the default, and what local builds use) disables the cache entirely;
-# CI sets it for non-release builds and leaves it empty for v* release tags so
-# the attested artifacts compile clean. The dev and ci-* variant of each image
-# share one ref per image (eidola-buildcache:{server,cli,cli-arm64,billing,postgres,engine-kernels,server-engine}), so the
-# promotion PR (which builds the dev targets) warms the post-merge push to main
-# (which builds the ci-* targets). See .github/workflows/artifacts.yml.
+# Empty (the default, and what local builds use) disables the cache entirely.
+# CI sets it only for the promotion PR; every push (v* release tags and main)
+# leaves it empty, so the attested artifacts compile clean and the main push
+# fetches every input a tag will read from the build-input mirror. The dev and
+# ci-* variant of each image share one ref per image
+# (eidola-buildcache:{server,cli,cli-arm64,billing,postgres,engine-kernels,server-engine}).
+# See .github/workflows/artifacts.yml.
 variable "CACHE_REGISTRY" {
+  default = ""
+}
+
+# The prefix of every Containerfile URL `ADD` (`${FETCH}https://…`). Empty
+# (the default) fetches each from its host; CI sets it to the build-input
+# mirror proxy's `http://127.0.0.1:<port>/http/` (docs/contributing/build-input-mirror.md).
+# The ADDs' checksums hold either way, and the images do not depend on it.
+variable "FETCH" {
   default = ""
 }
 
@@ -39,6 +48,7 @@ target "_common" {
   args = {
     SOURCE_DATE_EPOCH = "${SOURCE_DATE_EPOCH}"
     CARGO_PROFILE     = "${CARGO_PROFILE}"
+    FETCH             = "${FETCH}"
   }
   # Disable default inline provenance (contains non-deterministic metadata
   # like builder ID and timestamps that break cross-environment reproducibility).
@@ -51,7 +61,7 @@ target "_common" {
 # Inherited by both the dev and ci-* variant of each image so they share one
 # registry cache ref. `ignore-error=true` keeps cache export non-fatal when the
 # run lacks registry write creds (e.g. a fork PR's read-only token). When
-# CACHE_REGISTRY is empty (local builds, release tags) both lists are empty —
+# CACHE_REGISTRY is empty (local builds, every push) both lists are empty —
 # no cache import or export.
 
 target "_cache_server" {

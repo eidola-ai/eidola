@@ -65,12 +65,15 @@ ENV TARGET_CFLAGS="--target=aarch64-unknown-linux-musl --sysroot=/opt/aarch64-li
 FROM toolchain AS musl
 
 COPY --from=make / /
+# Empty, the inputs below are fetched from their hosts; CI points it at the
+# build-input mirror (docs/contributing/build-input-mirror.md). The checksums hold either way.
+ARG FETCH=""
 ADD --checksum=sha256:d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a \
-    https://musl.libc.org/releases/musl-1.2.6.tar.gz /build/
+    ${FETCH}https://musl.libc.org/releases/musl-1.2.6.tar.gz /build/
 ADD --checksum=sha256:1ee29f64f9ca8e8ad7c349779d661ff6b52126a27575d3586981357a52c406fb \
-    https://codeberg.org/stagex/stagex/raw/commit/d8402d7a61e43f1e53f79e20ac84b3094c2fcd7a/packages/core/musl/CVE-2026-40200.patch /build/patches/
+    ${FETCH}https://codeberg.org/stagex/stagex/raw/commit/d8402d7a61e43f1e53f79e20ac84b3094c2fcd7a/packages/core/musl/CVE-2026-40200.patch /build/patches/
 ADD --checksum=sha256:444fa70e52ca158fb7d4bad560637790bbf8f72e80b82fff840dd66fa83091e3 \
-    https://codeberg.org/stagex/stagex/raw/commit/d8402d7a61e43f1e53f79e20ac84b3094c2fcd7a/packages/core/musl/CVE-2026-6042.patch /build/patches/
+    ${FETCH}https://codeberg.org/stagex/stagex/raw/commit/d8402d7a61e43f1e53f79e20ac84b3094c2fcd7a/packages/core/musl/CVE-2026-6042.patch /build/patches/
 
 WORKDIR /build
 RUN --network=none <<-'EOF'
@@ -107,10 +110,13 @@ EOF
 FROM toolchain AS runtime
 
 COPY --from=musl $SYSROOT $SYSROOT
+# Empty, the inputs below are fetched from their hosts; CI points it at the
+# build-input mirror (docs/contributing/build-input-mirror.md). The checksums hold either way.
+ARG FETCH=""
 ADD --checksum=sha256:ad21b03ddb3f66530ef34394cc1819f5156d536c30efba7486a7834120fba93f \
-    https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/compiler-rt/lib/builtins/crtbegin.c /build/crt/
+    ${FETCH}https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/compiler-rt/lib/builtins/crtbegin.c /build/crt/
 ADD --checksum=sha256:6d5a61b8f2f6fa541a12ec52aea40b5085e40fcf8626984d318523cb30335d06 \
-    https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/compiler-rt/lib/builtins/crtend.c /build/crt/
+    ${FETCH}https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-22.1.8/compiler-rt/lib/builtins/crtend.c /build/crt/
 
 RUN --network=none <<-'EOF'
 	set -eux
