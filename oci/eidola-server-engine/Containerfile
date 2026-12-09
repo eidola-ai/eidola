@@ -102,6 +102,10 @@ EOF
 
 # std's own dependencies, as its committed Cargo.lock pins them. `test`, the
 # libtest harness, is built too, so the same sysroot runs the test suites.
+# Crates through the build-input mirror when CRATES names it
+# (oci/cargo-fetch.sh; docs/contributing/build-input-mirror.md).
+ARG CRATES=""
+COPY --chmod=0755 oci/cargo-fetch.sh /usr/local/bin/cargo-fetch
 WORKDIR /build/std
 RUN <<-'EOF'
 	set -eux
@@ -109,7 +113,7 @@ RUN <<-'EOF'
 	printf '%s\n' '[package]' 'name = "std-gnu"' 'version = "0.0.0"' 'edition = "2024"' \
 		'[profile.release]' 'opt-level = 3' 'codegen-units = 1' 'debug = false' 'strip = false' > Cargo.toml
 	echo 'fn main() {}' > src/main.rs
-	RUSTC_BOOTSTRAP=1 cargo fetch -Zbuild-std=std,panic_unwind,test --target $TARGET
+	RUSTC_BOOTSTRAP=1 cargo-fetch -Zbuild-std=std,panic_unwind,test --target $TARGET
 EOF
 
 # The one step that uses unstable cargo (`-Zbuild-std`); nothing after it does.
@@ -202,7 +206,10 @@ RUN find . -name Cargo.toml -not -path ./Cargo.toml | while read -r manifest; do
       if grep -Eq '^\[(.+\.)?build-dependencies[].]' "$manifest"; then echo 'fn main(){}' > "$(dirname "$manifest")/build.rs"; fi; \
     done
 
-RUN cargo fetch --locked --target ${TARGET}
+# Crates through the build-input mirror when CRATES names it
+# (oci/cargo-fetch.sh, copied in by the std stage).
+ARG CRATES=""
+RUN cargo-fetch --locked --target ${TARGET}
 
 RUN --network=none \
     cargo build --frozen --release --target ${TARGET} -p eidola-server-engine --features cuda

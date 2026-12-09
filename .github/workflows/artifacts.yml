@@ -97,6 +97,10 @@ jobs:
     env:
       # Every Containerfile URL ADD is fetched through the input mirror proxy.
       FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
       SERVER_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-server.json
       CLI_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli.json
       CLI_ARM64_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli-arm64.json
@@ -488,6 +492,10 @@ jobs:
     env:
       # Every Containerfile URL ADD is fetched through the input mirror proxy.
       FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
       ENGINE_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-server-engine.json
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
@@ -707,6 +715,10 @@ jobs:
     env:
       # Every Containerfile URL ADD is fetched through the input mirror proxy.
       FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
       BILLING_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-billing.json
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
@@ -1400,6 +1412,10 @@ jobs:
     env:
       # Every Containerfile URL ADD is fetched through the input mirror proxy.
       FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
     permissions:

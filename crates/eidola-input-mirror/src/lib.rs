@@ -9,12 +9,15 @@
 //! refuses to serve or upload digest-addressed content whose bytes do not hash
 //! to the digest it was requested by.
 //!
-//! The proxy listens on `127.0.0.1` only and serves two interfaces:
+//! The proxy listens on `127.0.0.1` only and serves three interfaces:
 //!
 //! - `/http/<absolute URL>`, for Containerfile `ADD`s written as
 //!   `ADD --checksum=… ${FETCH}https://…`;
 //! - the OCI distribution pull API (`/v2/…`), as a registry mirror for
-//!   `docker.io` that BuildKit is configured to try first.
+//!   `docker.io` that BuildKit is configured to try first;
+//! - crates.io's sparse registry (`/crates/…`), which the image builds fetch
+//!   their `Cargo.lock` through (`oci/cargo-fetch.sh`): packages by the
+//!   SHA-256 the lockfile pins, index files like `/http/` URLs.
 //!
 //! # Mirror layout
 //!
@@ -34,7 +37,8 @@
 //! - [`Mode::ReadThrough`]: as read-write, but nothing is ever written.
 //! - [`Mode::MirrorOnly`]: nothing is fetched upstream; a miss is an error.
 //!
-//! Digest-addressed content is looked up in the mirror first. A `/http/` URL
+//! Digest-addressed content (image manifests and blobs, crates.io packages)
+//! is looked up in the mirror first. A `/http/` URL or a crates.io index file
 //! is fetched upstream first (outside mirror-only), so the URL pointer follows
 //! the URL's current content and a URL re-pinned to new bytes never serves
 //! the old ones; the mirror is the fallback when upstream fails.
@@ -56,7 +60,7 @@ pub mod sigv4;
 pub mod spool;
 pub mod store;
 
-pub use proxy::{Mode, Proxy};
+pub use proxy::{Mode, Proxy, Upstreams};
 
 /// The hex SHA-256 of `data`.
 pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {

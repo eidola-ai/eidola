@@ -64,6 +64,10 @@ ENV CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_LINKER=wasm-ld
 # distributed standard library does, so the app's fat LTO reaches into std.
 FROM toolchain AS std
 
+# Crates through the build-input mirror when CRATES names it
+# (oci/cargo-fetch.sh; docs/contributing/build-input-mirror.md).
+ARG CRATES=""
+COPY --chmod=0755 oci/cargo-fetch.sh /usr/local/bin/cargo-fetch
 WORKDIR /build/std
 RUN <<-'EOF'
 	set -eux
@@ -72,7 +76,7 @@ RUN <<-'EOF'
 		'[lib]' 'path = "src/lib.rs"' \
 		'[profile.release]' 'opt-level = 3' 'codegen-units = 1' 'debug = false' 'strip = false' > Cargo.toml
 	echo '#![no_std]' > src/lib.rs
-	RUSTC_BOOTSTRAP=1 cargo fetch -Zbuild-std=std,panic_abort --target $TARGET
+	RUSTC_BOOTSTRAP=1 cargo-fetch -Zbuild-std=std,panic_abort --target $TARGET
 EOF
 
 # The one step that uses unstable cargo (`-Zbuild-std`); nothing after it does.
@@ -102,12 +106,16 @@ ARG FETCH=""
 ADD --checksum=sha256:2e29140c04e81832902b70e5d37b9ce1bfa811c8fe4563bea08f76df8388cf20 \
     ${FETCH}https://static.crates.io/crates/wasm-bindgen-cli/wasm-bindgen-cli-0.2.128.crate /build/wasm-bindgen-cli.tar.gz
 
+# Crates through the build-input mirror when CRATES names it
+# (oci/cargo-fetch.sh; docs/contributing/build-input-mirror.md).
+ARG CRATES=""
+COPY --chmod=0755 oci/cargo-fetch.sh /usr/local/bin/cargo-fetch
 WORKDIR /build
 RUN <<-'EOF'
 	set -eux
 	tar -xzf wasm-bindgen-cli.tar.gz
 	cd wasm-bindgen-cli-0.2.128
-	cargo fetch --locked --target x86_64-unknown-linux-musl
+	cargo-fetch --locked --target x86_64-unknown-linux-musl
 EOF
 RUN --network=none <<-'EOF'
 	set -eux
@@ -136,11 +144,15 @@ RUN find . -name Cargo.toml -not -path ./Cargo.toml | while read -r manifest; do
       if grep -Eq '^\[(.+\.)?build-dependencies[].]' "$manifest"; then echo 'fn main(){}' > "$(dirname "$manifest")/build.rs"; fi; \
     done
 
+# Crates through the build-input mirror when CRATES names it
+# (oci/cargo-fetch.sh, copied in by the std stage).
+ARG CRATES=""
+
 # Both targets' graphs: build scripts and proc macros run on the x86-64 host,
 # cargo reads every package the host activates even for the wasm build, and the
 # licences step (below) reads the whole workspace's graph; this fetch is what
 # mobile/build-bundle.sh fetches too.
-RUN cargo fetch --locked --target ${TARGET} --target x86_64-unknown-linux-musl
+RUN cargo-fetch --locked --target ${TARGET} --target x86_64-unknown-linux-musl
 
 # The flags mobile/build-bundle.sh passes, for this image's paths: an 8 MiB
 # stack (turso's query engine overflows wasm-ld's default 1 MiB), and the

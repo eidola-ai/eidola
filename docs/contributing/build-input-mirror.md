@@ -4,9 +4,9 @@ A release is built from a clean slate: tag builds use no layer cache and no bina
 
 ## Trust model
 
-The mirror is an availability store, not a trusted one. Every input a release image is built from is already pinned in the source tree by its hash: a Containerfile `ADD` carries `--checksum=sha256:…`, and every base image is named `FROM …@sha256:…`. BuildKit verifies those hashes itself, whatever server the bytes came from. A mirror that served the wrong bytes could make a build fail, but it could not change what a successful build produces.
+The mirror is an availability store, not a trusted one. Every input a release image is built from is already pinned in the source tree by its hash: a Containerfile `ADD` carries `--checksum=sha256:…`, every base image is named `FROM …@sha256:…`, and `Cargo.lock` records every crate's SHA-256. BuildKit and cargo verify those hashes themselves, whatever server the bytes came from. A mirror that served the wrong bytes could make a build fail, but it could not change what a successful build produces.
 
-The proxy in front of the mirror (`crates/eidola-input-mirror`) adds two checks of its own. It never serves or uploads digest-addressed content (an image manifest or layer) whose bytes do not hash to the digest it was asked for, and it never serves mirrored content that does not match the key it is stored under. In read-write mode it overwrites such an object with the verified copy it fetched upstream. Everything it uploads it has fetched itself, from the upstream named in the request.
+The proxy in front of the mirror (`crates/eidola-input-mirror`) adds two checks of its own. It never serves or uploads digest-addressed content (an image manifest or layer, a crate) whose bytes do not hash to the digest it was asked for, and it never serves mirrored content that does not match the key it is stored under. In read-write mode it overwrites such an object with the verified copy it fetched upstream. Everything it uploads it has fetched itself, from the upstream named in the request.
 
 ## Layout
 
@@ -20,10 +20,11 @@ Reads try `release/` first, then `cache/`. The proxy only ever writes `cache/`.
 
 ## The proxy
 
-`eidola-input-mirror serve` listens on `127.0.0.1` and offers BuildKit two interfaces:
+`eidola-input-mirror serve` listens on `127.0.0.1` and offers the image builds three interfaces:
 
 - `/http/<URL>` fetches a URL. Containerfiles write every `ADD` of a URL as `ADD --checksum=sha256:… ${FETCH}https://…`, with `ARG FETCH=""` in the same stage. With `FETCH` unset the build fetches each URL from its host exactly as written; CI sets it to the proxy's `http://127.0.0.1:5055/http/`. Images built either way are identical: the proxy serves the same bytes, without the `Last-Modified` and `ETag` headers that vary between servers, and none of the stages holding these `ADD`s is a final image stage. `scripts/check-containerfile-fetch.py` (run by `just check` and in CI) fails on any URL `ADD` that is not pinned or does not take the prefix.
 - `/v2/…` is the OCI pull API, configured in BuildKit as a mirror of `docker.io`. Manifests and blobs requested by digest are served from the mirror, or fetched from Docker Hub's registry (with its anonymous token flow), verified, served and stored. A manifest requested by tag is passed through from Docker Hub and never stored: tags move, and nothing a release builds is named by tag alone.
+- `/crates/` is a sparse cargo registry in front of crates.io. Its `config.json` has cargo download each package as `/crates/download/<name>/<version>/<sha256>`, so packages are content named by digest, like image blobs; index files are handled like `/http/` URLs. Containerfiles fetch crates with `cargo-fetch` (`oci/cargo-fetch.sh`) rather than `cargo fetch`, in a stage with `ARG CRATES=""`. With `CRATES` unset it is `cargo fetch`; CI sets it to the proxy's `http://127.0.0.1:5055/crates/`, and the script has cargo fetch through the proxy, then moves the registry directories cargo names after the proxy to the names it gives crates.io's, as though it had fetched from crates.io. The offline build that follows compiles the same files at the same paths under the same package identities either way, so the images are identical; the paths matter because they are compiled into binaries. (Index files are served with their content's hash as `ETag`, without which cargo would not use its cached copies offline.) Cargo holds the index to the lockfile's checksums and builds from each package's own manifest, so a wrong index file can make a build fail but cannot change what it builds. `check-containerfile-fetch.py` fails on any `cargo fetch` in a Containerfile, and on `cargo-fetch` in a stage without `ARG CRATES`.
 
 It runs in one of three modes:
 
@@ -37,19 +38,19 @@ Every request's outcome is appended to a JSON-lines record: what was served and 
 
 ## In CI
 
-Every job of `artifacts.yml` that builds images, and the mobile bundle's reproducibility workflows, builds the proxy, starts it before BuildKit, routes `docker.io` pulls and Containerfile `ADD`s through it, and afterwards checks and uploads its record. The proxy is a build tool, not a release input: it is compiled in the job from its crates on crates.io, as `Cargo.lock` pins them, and nothing it does can change an artifact's bytes.
+Every job of `artifacts.yml` that builds images, and the mobile bundle's reproducibility workflows, builds the proxy, starts it before BuildKit, routes `docker.io` pulls, Containerfile `ADD`s and crates through it, and afterwards checks and uploads its record. (Each mobile workflow routes crates through it in one of its two builds, the one on the pinned BuildKit: the Docker engine's own builder runs build steps in a network of their own, which cannot reach the proxy. Comparing the two builds also holds a fetch through the proxy to a plain `cargo fetch`.) The proxy is a build tool, not a release input: it is compiled in the job from its crates on crates.io, as `Cargo.lock` pins them, and nothing it does can change an artifact's bytes.
 
-- **Tags (`v*`) run mirror-only.** A release build fetches no image input from upstream, and the job fails if it tried.
+- **Tags (`v*`) run mirror-only.** A release build fetches no image input from upstream, and the job fails if it tried. Crates are the exception for now: a tag leaves `CRATES` empty and fetches them from crates.io, until `main` has filled the mirror with them.
 - **Pushes to `main` run read-write**, holding the write credentials of the `mirror-write` environment, which only `main` may use. The environment names the bucket in two variables, `MIRROR_S3_ENDPOINT` and `MIRROR_S3_BUCKET`, and holds its access key pair in two secrets, `MIRROR_S3_ACCESS_KEY_ID` and `MIRROR_S3_SECRET_ACCESS_KEY`. They also build without any layer cache, exactly as a tag does. A push to `main` is therefore a full rehearsal of the release that may follow it: it fetches every input the tag will need, and so fills the mirror before the tag replays it.
 - **Everything else** (pull requests, forks, the scheduled checks) runs read-through: the mirror is a fallback, never written.
 
 ## What is mirrored
 
-The mirror covers the image builds' own inputs: every Containerfile `ADD` of a URL (source tarballs, patches, the `wasm-bindgen` crate) and every base image BuildKit pulls from Docker Hub.
+The mirror covers the image builds' own inputs: every Containerfile `ADD` of a URL (source tarballs, patches, the `wasm-bindgen` crate), every base image BuildKit pulls from Docker Hub, and the crates the image builds fetch, except on tags.
 
 These inputs of a release are not yet mirrored:
 
-- crates from crates.io (`cargo fetch` inside the image builds, and the proxy's own build);
+- crates from crates.io on tags, and in the jobs that build on the runner rather than in an image (the proxy itself among them); git dependencies, fetched from their repositories (on GitHub, with a submodule on the Tor Project's GitLab);
 - Nix inputs: sources and `cache.nixos.org`, the Nix installer, and the CUDA toolkit the GPU kernel image builds from;
 - the Android SDK and build tools;
 - the Tinfoil confidential-VM images and manifests the enclave measurements are computed from;
@@ -62,7 +63,7 @@ Two parts of the design are not yet in place: copying a release's inputs into `r
 ```sh
 cargo build --release -p eidola-input-mirror
 target/release/eidola-input-mirror serve --mode read-through --record /tmp/mirror.jsonl
-FETCH=http://127.0.0.1:5055/http/ docker buildx bake …
+FETCH=http://127.0.0.1:5055/http/ CRATES=http://127.0.0.1:5055/crates/ docker buildx bake …
 ```
 
 `--store-dir DIR` keeps the mirror in a local directory instead of R2 (writable in read-write mode). A `docker-container` builder reaches a proxy on the host at `host.docker.internal` on Docker Desktop, or at `127.0.0.1` when created with `--driver-opt network=host`; to send its `docker.io` pulls through the proxy, create it with a BuildKit configuration naming the proxy as a `docker.io` mirror, as `artifacts.yml` does.

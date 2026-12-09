@@ -12,7 +12,7 @@ use eidola_input_mirror::record::{self, Recorder};
 use eidola_input_mirror::sigv4::Credentials;
 use eidola_input_mirror::spool::Spool;
 use eidola_input_mirror::store::{DirStore, HttpStore, S3Writer, Store};
-use eidola_input_mirror::{Mode, Proxy};
+use eidola_input_mirror::{Mode, Proxy, Upstreams};
 use reqwest::Url;
 
 #[derive(Parser)]
@@ -55,6 +55,12 @@ struct ServeArgs {
     /// The upstream registry mirrored as `docker.io`.
     #[arg(long, default_value = "https://registry-1.docker.io/")]
     registry: Url,
+    /// crates.io's sparse index, served under `/crates/`.
+    #[arg(long, default_value = "https://index.crates.io/")]
+    crates_index: Url,
+    /// Where crates.io serves packages (`<URL><name>/<name>-<version>.crate`).
+    #[arg(long, default_value = "https://static.crates.io/crates/")]
+    crates_download: Url,
     /// Directory for content in transit (default: a directory under the
     /// system temporary directory).
     #[arg(long)]
@@ -129,6 +135,11 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     });
     let spool = Spool::new(&work_dir)?;
     let recorder = Recorder::create(&args.record)?;
+    let upstreams = Upstreams {
+        registry: args.registry,
+        crates_index: args.crates_index,
+        crates_download: args.crates_download,
+    };
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, args.port)))
             .await
@@ -139,15 +150,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         Some(dir) => {
             let store = DirStore::new(dir);
             run(
-                args.mode,
-                store,
-                spool,
-                client,
-                args.registry,
-                recorder,
-                listener,
-                addr,
-                shutdown,
+                args.mode, store, spool, client, upstreams, recorder, listener, addr, shutdown,
             )
             .await
         }
@@ -155,15 +158,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             let writer = args.s3.writer()?;
             let store = HttpStore::new(args.mirror_url, client.clone(), writer);
             run(
-                args.mode,
-                store,
-                spool,
-                client,
-                args.registry,
-                recorder,
-                listener,
-                addr,
-                shutdown,
+                args.mode, store, spool, client, upstreams, recorder, listener, addr, shutdown,
             )
             .await
         }
@@ -178,13 +173,13 @@ async fn run<S: Store>(
     store: S,
     spool: Spool,
     client: reqwest::Client,
-    registry: Url,
+    upstreams: Upstreams,
     recorder: Recorder,
     listener: tokio::net::TcpListener,
     addr: SocketAddr,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let proxy = Arc::new(Proxy::new(mode, store, spool, client, registry, recorder));
+    let proxy = Arc::new(Proxy::new(mode, store, spool, client, upstreams, recorder));
     tracing::info!(%addr, mode = %proxy.mode(), "listening");
     axum::serve(listener, proxy.clone().router())
         .with_graceful_shutdown(shutdown)
