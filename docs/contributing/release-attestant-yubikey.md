@@ -51,6 +51,48 @@ Make sure `$(go env GOPATH)/bin` precedes any Homebrew/system `cosign` on your `
 
 ## Provisioning steps
 
+### Restrict the device to PIV over USB
+
+Dedicate this device to release signing: enable only PIV over USB and disable all applications over NFC, if present. This reduces exposed functionality and prevents incidental use for everyday authentication. Application availability is separate from the signing key's PIN and touch policies; keep both policies `ALWAYS` as specified below.
+
+**Existing signing keys can adopt this configuration without rotation.** These commands do not reset applications or change the PIV private key, certificate, PIN/touch policies, or hardware provenance. No trust-root update is needed. For an already provisioned key, record its Digital Signature fingerprint with `just release-list-keys` before proceeding, then follow the verification below and stop: do not repeat the subsequent factory-credential, retry-count, or key-generation steps.
+
+Unplug other YubiKeys and select the signing device explicitly by serial. Keep only this device connected throughout the remaining provisioning steps, which use unqualified `ykman` commands.
+
+```bash
+ykman list --serials
+
+# Replace with the signing key's actual serial:
+SIGNING_YK_SERIAL='12345678'
+ykman --device "$SIGNING_YK_SERIAL" info
+
+ykman --device "$SIGNING_YK_SERIAL" config usb \
+  --enable PIV \
+  --disable OTP \
+  --disable U2F \
+  --disable FIDO2 \
+  --disable OATH \
+  --disable OPENPGP \
+  --disable HSMAUTH
+```
+
+For an NFC-capable model only, also disable all applications over NFC. Skip this for a plain 5C:
+
+```bash
+ykman --device "$SIGNING_YK_SERIAL" config nfc --disable-all
+```
+
+USB and NFC settings are independent; disabling an application does not erase its credentials and can be reversed. See Yubico's [application configuration reference](https://docs.yubico.com/software/yubikey/tools/ykman/Config_Commands.html).
+
+Unplug and reconnect the device, then check the configuration:
+
+```bash
+ykman --device "$SIGNING_YK_SERIAL" info
+ykman --device "$SIGNING_YK_SERIAL" piv info
+```
+
+Confirm only PIV is enabled over USB and, if applicable, no applications are enabled over NFC. For an existing signing key, run `just release-list-keys` again and confirm the Digital Signature fingerprint matches both the recorded value and the pinned key. Before returning it to storage, sign and verify a harmless test message using the existing PKCS#11 setup. Listing keys alone does not exercise signing; a release-attestation dry run does not sign either. Do not reset PIV or regenerate the key to apply these settings.
+
 ### 1. Change factory credentials
 
 Factory defaults are PIN `123456`, PUK `12345678`, and a well-known management key — change all three before generating keys:
