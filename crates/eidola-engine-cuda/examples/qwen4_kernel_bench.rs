@@ -2754,7 +2754,19 @@ fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
         })
         .collect();
     let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
-    let module = KernelModule::load(&gpu, dir, fa2_d256::IMAGE).unwrap_or_else(|e| fail(e));
+    // `LIST_FAMILY_IMAGE=1` replays on the family image (sm_100f) instead of the
+    // device's own.
+    let module = if std::env::var_os("LIST_FAMILY_IMAGE").is_some() {
+        KernelModule::load_from(
+            &gpu,
+            dir,
+            fa2_d256::IMAGE,
+            eidola_engine_cuda::ImageSource::Cubin(eidola_engine_cuda::ImageArch::Sm100f),
+        )
+    } else {
+        KernelModule::load(&gpu, dir, fa2_d256::IMAGE)
+    }
+    .unwrap_or_else(|e| fail(e));
     let attn = Fa2D256::from_module(module).unwrap_or_else(|e| fail(e));
     let mem = GpuMemory::new(gpu, dir).unwrap_or_else(|e| fail(e));
     let mut a = Arena {
@@ -2816,6 +2828,13 @@ fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
         });
         let mut output = vec![0u8; rows * row_bytes];
         unsafe { mem.download(args.o, &mut output) }.unwrap();
+        let mut partial_v = vec![0u8; partial_rows as usize * row_bytes];
+        unsafe { mem.download(args.partials.v, &mut partial_v) }.unwrap();
+        let mut partial_s = vec![0u8; partial_rows as usize * 16 * 4];
+        unsafe { mem.download(args.partials.s, &mut partial_s) }.unwrap();
+        // Digests of the output and of the partial rows and LSEs, for comparing two
+        // images' runs of the same capture.
+        let digests = [&output, &partial_v, &partial_s].map(|b| list_digest(b));
         if shared {
             assert_eq!(reference, output, "shared list attention output");
         } else {
@@ -2826,10 +2845,23 @@ fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
             serde_json::json!({
                 "bench": "attention_lists", "rows": rows, "unique_pages": remap.len(),
                 "list_pages": pages.len(), "page_size": page_size, "grid": pass.caps.shape.grid,
-                "shared": shared, "us": us,
+                "shared": shared, "us": us, "output": digests[0], "partials": digests[1],
+                "lse": digests[2],
             })
         );
     }
+}
+
+/// A 64-bit digest of `bytes`, eight bytes at a time.
+fn list_digest(bytes: &[u8]) -> String {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for w in bytes.chunks(8) {
+        let mut b = [0u8; 8];
+        b[..w.len()].copy_from_slice(w);
+        h = (h ^ u64::from_le_bytes(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= h >> 29;
+    }
+    format!("{h:016x}")
 }
 
 /// The sampler's passes over serving and edge settings: each case's outputs as digests

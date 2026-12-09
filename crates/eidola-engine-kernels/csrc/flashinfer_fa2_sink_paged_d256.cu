@@ -41,15 +41,52 @@ constexpr uint32_t kSmemPerBlockOptin = 227 * 1024;
 constexpr uint32_t kKvTile = 64;
 constexpr uint32_t kNumMmaKv = kKvTile / 16;
 
+// FlashInfer's K/V time-sharing at this head dimension: each 64-key tile's V is
+// loaded into the K buffer once Q.K^T has read it, and the next tile's K once
+// P.V has. The arithmetic is the template's own (compute_qk, update_mdo_states
+// and compute_sfm_v over the same tile in the same swizzled layout); only the
+// staging changes, halving the K/V shared memory a CTA holds so more one-warp
+// CTAs are resident on an SM.
+template <typename Base>
+struct KvShared : Base {
+  static constexpr bool USE_KV_SHARED_SMEM = true;
+  static_assert(!Base::USE_VO_SPLIT && !Base::USE_KV_REPACK && Base::NUM_WARPS_KV == 1 &&
+                    Base::UPCAST_STRIDE_K == Base::UPCAST_STRIDE_V,
+                "one KV warp of 16-bit keys and values of one width");
+  struct SharedStoragePaged {
+    union {
+      struct {
+        alignas(16) typename Base::DTypeQ q_smem[Base::CTA_TILE_Q * Base::HEAD_DIM_QK];
+        alignas(16) typename Base::DTypeKV k_smem[Base::CTA_TILE_KV * Base::HEAD_DIM_QK];
+        alignas(16) typename Base::DTypeKV v_smem[1];
+      };
+      struct {
+        alignas(16) float cta_sync_o_smem[1];
+        alignas(16) float2 cta_sync_md_smem[1];
+      };
+      alignas(16) typename Base::DTypeO smem_o[Base::CTA_TILE_Q * Base::HEAD_DIM_VO];
+    };
+    __device__ __forceinline__ uint8_t* k_sf_smem_ptr(uint32_t = 0) { return nullptr; }
+    __device__ __forceinline__ uint8_t* v_sf_smem_ptr(uint32_t = 0) { return nullptr; }
+    __device__ __forceinline__ typename Base::DTypeQ* kv_smem_repack_ptr() { return nullptr; }
+    __device__ __forceinline__ typename Base::DTypeQ* p_smem_ptr() { return nullptr; }
+    __device__ __forceinline__ float2* vosplit_md_smem_ptr() { return nullptr; }
+  };
+  using SharedStorage = SharedStoragePaged;
+};
+
 template <uint32_t CTA_TILE_Q, uint32_t WARPS_Q>
 struct Shape {
   static constexpr uint32_t MMA_Q = CTA_TILE_Q / (16 * WARPS_Q);
   static_assert(MMA_Q * 16 * WARPS_Q == CTA_TILE_Q, "query tile is whole fragments per warp");
-  using KTraits = KernelTraits<MaskMode::kCausal, CTA_TILE_Q, MMA_Q, kNumMmaKv, kHeadDim / 16,
-                               kHeadDim / 16, WARPS_Q, /*NUM_WARPS_KV=*/1, POS_ENCODING_MODE,
-                               DTypeQ, DTypeKV, DTypeO, float, IdType, AttentionSink,
-                               /*ENABLE_FP4_REPACK=*/true>;
-  static_assert(!KTraits::IsInvalid(), "FlashInfer rejects this shape");
+  using Template = KernelTraits<MaskMode::kCausal, CTA_TILE_Q, MMA_Q, kNumMmaKv, kHeadDim / 16,
+                                kHeadDim / 16, WARPS_Q, /*NUM_WARPS_KV=*/1, POS_ENCODING_MODE,
+                                DTypeQ, DTypeKV, DTypeO, float, IdType, AttentionSink,
+                                /*ENABLE_FP4_REPACK=*/true>;
+  static_assert(!Template::IsInvalid(), "FlashInfer rejects this shape");
+  // The 16-row tile (one warp a CTA) time-shares its K/V buffer; the 64-row tile
+  // keeps separate buffers.
+  using KTraits = std::conditional_t<CTA_TILE_Q == 16, KvShared<Template>, Template>;
   static_assert(KTraits::CTA_TILE_KV == kKvTile, "one KV warp of 64-key tiles");
   static constexpr uint32_t kSmemBytes = sizeof(typename KTraits::SharedStoragePaged);
   static_assert(kSmemBytes <= kSmemPerBlockOptin, "shape exceeds the per-block opt-in limit");

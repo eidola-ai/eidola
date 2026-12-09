@@ -238,7 +238,7 @@
     },
     {
       "path": "csrc/flashinfer_fa2_sink_paged_d256.cu",
-      "sha256": "29667dbf9eb4c9b2bcbaf78cb8a18f6605a9c997d12bfd732eed12fd32bd1280"
+      "sha256": "ae2075aecb91aeda3fa2e9f68be53217e6cceba50e5053062852df1988003ce6"
     },
     {
       "path": "csrc/kernels.json",
@@ -3115,8 +3115,8 @@
       "source": "csrc/flashinfer_fa2_sink_paged_d256.cu",
       "profile": "flashinfer",
       "file": "cubin/flashinfer_fa2_sink_paged_d256.sm_100a.cubin",
-      "sha256": "90ef8c0c17dff8265ce34bde5b0f6ae3e9a5ec901bde14ca47dd7ab40e041e2f",
-      "size": 404568,
+      "sha256": "996acef4781b2f9a37dcf85e50279b0321120a4ab0c9a6bf96104a3771ac9861",
+      "size": 382936,
       "entries": [
         {
           "symbol": "_ZN10flashinfer41PersistentVariableLengthMergeStatesKernelILj8ELj32ELj4ELj4E13__nv_bfloat16S1_iEEvPT3_PfPT5_PT4_S4_jPjj",
@@ -3171,8 +3171,8 @@
       "source": "csrc/flashinfer_fa2_sink_paged_d256.cu",
       "profile": "flashinfer",
       "file": "cubin/flashinfer_fa2_sink_paged_d256.sm_100f.cubin",
-      "sha256": "ff2cd65d0ed2ecab610bd95e2f0b39fb67e889c2fc4ef218c58da76afd79ad28",
-      "size": 404568,
+      "sha256": "7440b291eda5a58dab33febdf6c412eafdf27127c1e23a0c774daa4ef006da68",
+      "size": 382936,
       "entries": [
         {
           "symbol": "_ZN10flashinfer41PersistentVariableLengthMergeStatesKernelILj8ELj32ELj4ELj4E13__nv_bfloat16S1_iEEvPT3_PfPT5_PT4_S4_jPjj",
@@ -3227,8 +3227,8 @@
       "source": "csrc/flashinfer_fa2_sink_paged_d256.cu",
       "profile": "flashinfer",
       "file": "cubin/flashinfer_fa2_sink_paged_d256.sm_103a.cubin",
-      "sha256": "06dc31c101542f14e85b9da8afb83e611a2949e091242ab8e9f82da62a98bd2e",
-      "size": 405352,
+      "sha256": "64574672e2e12e4ac00d15ca5065a2a2a8c84d842ec797e29af6bf08a266090c",
+      "size": 383400,
       "entries": [
         {
           "symbol": "_ZN10flashinfer41PersistentVariableLengthMergeStatesKernelILj8ELj32ELj4ELj4E13__nv_bfloat16S1_iEEvPT3_PfPT5_PT4_S4_jPjj",
@@ -7150,8 +7150,8 @@
     {
       "name": "flashinfer_fa2_sink_paged_d256",
       "file": "fatbin/flashinfer_fa2_sink_paged_d256.fatbin",
-      "sha256": "8066e11e7c581a29b79ef3555d9ab97b45399ca7d094387ea5aaac345a224bac",
-      "size": 810152,
+      "sha256": "5849842501ccf9959d8bfd7d92fbf322a3232e2a0ac22e2d10175e840a893074",
+      "size": 766568,
       "archs": [
         "sm_100a",
         "sm_103a"
