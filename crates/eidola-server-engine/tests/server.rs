@@ -585,6 +585,13 @@ async fn a_broken_upload_is_not_called_too_large() {
 /// A streamed answer is written as frames: every HTTP chunk is exactly the cadence's
 /// frame size, padding included, the writes are at least a tick apart, and what the
 /// frames carry reads back as the stream's events.
+///
+/// The spacing is measured by when frames arrive at the client, not when they are
+/// written. A frame never arrives before it is written, so the last arrives at least
+/// n - 1 ticks after the first is written; only the first frame's delivery delay can
+/// shorten the measured span. The test allows that delay up to one tick and requires
+/// n - 2 ticks between the first and last arrival, which frames written back to back
+/// still fall far short of.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_streamed_answer_is_frames_of_one_size_on_a_tick() {
     use eidola_common::engine_protocol::STREAM_CADENCE;
@@ -603,16 +610,17 @@ async fn a_streamed_answer_is_frames_of_one_size_on_a_tick() {
     );
     let (head, chunks) = raw_exchange(&node, request).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert!(chunks.len() > 1, "{} frames", chunks.len());
+    // At least three frames, so the spacing bound below asks for a tick or more.
+    assert!(chunks.len() > 2, "{} frames", chunks.len());
     for (_, chunk) in &chunks {
         assert_eq!(chunk.len(), STREAM_CADENCE.frame_bytes());
     }
-    // The first frame goes out at once and each later one a tick after the last at the
-    // soonest, so n frames span at least n - 1 ticks.
+    // n frames are written across at least n - 1 ticks; one tick of slack absorbs a
+    // late first arrival (see the doc comment).
     let span = chunks.last().unwrap().0 - chunks[0].0;
-    let ticks = u32::try_from(chunks.len() - 1).unwrap();
+    let ticks = u32::try_from(chunks.len() - 2).unwrap();
     assert!(
-        span + Duration::from_millis(5) >= STREAM_CADENCE.tick() * ticks,
+        span >= STREAM_CADENCE.tick() * ticks,
         "{} frames in {span:?}",
         chunks.len()
     );
