@@ -101,10 +101,7 @@ pub fn ngram_gate_grid(p: &NgramGateParams) -> Result<[u32; 3]> {
         p.key_stride >= w && p.h_stride >= w && p.g_stride >= w && p.value_stride >= p.hidden,
         "ngram gate: strides",
     )?;
-    ensure(
-        (1..=TAPS_MAX).contains(&p.taps) && p.dilation > 0,
-        "ngram gate: taps",
-    )?;
+    ensure(ngram_taps_ok(p.taps, p.dilation), "ngram gate: taps")?;
     ensure(eps_ok(p.eps), "ngram gate: epsilon")?;
     rows_grid(p.streams, p.rows)
 }
@@ -118,11 +115,15 @@ pub fn ngram_inject_grid(p: &NgramInjectParams) -> Result<[u32; 3]> {
         p.width > 0 && p.g_stride >= p.width && p.h_stride >= p.width,
         "ngram inject: strides",
     )?;
-    ensure(
-        (1..=TAPS_MAX).contains(&p.taps) && p.dilation > 0,
-        "ngram inject: taps",
-    )?;
+    ensure(ngram_taps_ok(p.taps, p.dilation), "ngram inject: taps")?;
     rows_grid(p.width.div_ceil(ELEMENT_THREADS), p.rows)
+}
+
+fn ngram_taps_ok(taps: u32, dilation: u32) -> bool {
+    // The gate computes the last tap's offset in u32; both stages share this window.
+    (1..=TAPS_MAX).contains(&taps)
+        && dilation > 0
+        && u64::from(dilation) * u64::from(taps - 1) <= u64::from(u32::MAX)
 }
 
 pub fn mix_in_grid(p: &MixInParams) -> Result<[u32; 3]> {
@@ -200,7 +201,9 @@ pub fn dn_norm_grid(p: &DnNormParams) -> Result<[u32; 3]> {
         "dn norm: null",
     )?;
     ensure(
-        p.v_heads > 0 && (1..=DN_NORM_MAX).contains(&p.v_dim) && p.z_stride >= p.v_heads * p.v_dim,
+        p.v_heads > 0
+            && (1..=DN_NORM_MAX).contains(&p.v_dim)
+            && u64::from(p.z_stride) >= u64::from(p.v_heads) * u64::from(p.v_dim),
         "dn norm: widths",
     )?;
     ensure(eps_ok(p.eps) && p.reserved == 0, "dn norm: epsilon")?;
@@ -842,6 +845,78 @@ mod tests {
             taps: 4,
             dilation: 3,
             eps: 1e-6,
+        }
+    }
+
+    #[test]
+    fn dn_norm_rejects_width_overflow() {
+        let p = DnNormParams {
+            o: 1,
+            z: 2,
+            weight: 3,
+            out: 4,
+            rows: 1,
+            v_heads: 0x0200_0000,
+            v_dim: 128,
+            z_stride: 1,
+            eps: 1e-6,
+            reserved: 0,
+        };
+        for z_stride in [1, u32::MAX] {
+            assert!(dn_norm_grid(&DnNormParams { z_stride, ..p }).is_err());
+        }
+        let p = DnNormParams {
+            v_heads: p.v_heads - 1,
+            z_stride: u32::MAX - 127,
+            ..p
+        };
+        assert!(dn_norm_grid(&p).is_ok());
+        assert!(
+            dn_norm_grid(&DnNormParams {
+                z_stride: p.z_stride - 1,
+                ..p
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ngram_grids_reject_tap_offset_overflow() {
+        for taps in 1..=TAPS_MAX {
+            let max_dilation = u32::MAX / (taps - 1).max(1);
+            let gate = NgramGateParams {
+                taps,
+                dilation: max_dilation,
+                ..gate()
+            };
+            let inject = NgramInjectParams {
+                conv: 1,
+                window: 2,
+                conv_w: 3,
+                g: 4,
+                h: 5,
+                rows: 1,
+                width: 128,
+                g_stride: 128,
+                h_stride: 128,
+                taps,
+                dilation: max_dilation,
+            };
+            assert!(ngram_gate_grid(&gate).is_ok(), "{taps} taps at the limit");
+            assert!(
+                ngram_inject_grid(&inject).is_ok(),
+                "{taps} taps at the limit"
+            );
+            if let Some(dilation) = max_dilation.checked_add(1) {
+                assert!(
+                    ngram_gate_grid(&NgramGateParams { dilation, ..gate }).is_err(),
+                    "{taps} taps past the limit"
+                );
+                assert!(
+                    ngram_inject_grid(&NgramInjectParams { dilation, ..inject }).is_err(),
+                    "{taps} taps past the limit"
+                );
+            }
         }
     }
 
