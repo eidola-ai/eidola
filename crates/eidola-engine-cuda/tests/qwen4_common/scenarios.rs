@@ -5,9 +5,11 @@
 #![allow(dead_code)]
 
 use eidola_engine::engine::CacheScope;
+use eidola_engine::executor::{Executor, SeqEntry, StateRow, StepAux, StepInput, TableUpdate};
 use eidola_engine::sampling::SamplingParams;
+use eidola_engine::spec::NULL_STATE;
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
-use eidola_engine_cuda::qwen4::executor::StateStrategy;
+use eidola_engine_cuda::qwen4::executor::{Qwen4CudaExecutor, StateStrategy};
 
 use super::pair::*;
 
@@ -157,6 +159,71 @@ pub fn drafts_across_flushes<D: Qwen4Device>(make: &dyn Fn() -> D) {
             h.pair().compared_drafts >= 4 * u64::from(k),
             "{k} drafts: too few drafts compared"
         );
+    }
+}
+
+/// Full scrubs restore the drafter's constants even when the next pass fits in the
+/// existing scratch. Compare its logits, since acceptance can hide a changed draft.
+pub fn drafts_across_scrubs<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let model = fixture();
+    let cfg = cuda_config(&Geometry::plain(3));
+    let mut ex = Qwen4CudaExecutor::new(make(), &model, cfg.clone()).expect("the executor");
+    for n in [3, 3, 2] {
+        let mut fresh =
+            Qwen4CudaExecutor::new(make(), &model, cfg.clone()).expect("fresh executor");
+        let step = StepInput {
+            bucket: *ex.spec().buckets.last().expect("a bucket"),
+            maintenance: Vec::new(),
+            kv_keys: Vec::new(),
+            table_updates: (0..2)
+                .flat_map(|group| {
+                    (0..2).map(move |index| TableUpdate {
+                        slot: 0,
+                        group,
+                        index,
+                        block: index + 1,
+                    })
+                })
+                .collect(),
+            seqs: vec![SeqEntry {
+                slot: 0,
+                token_start: 0,
+                num_tokens: n,
+                context_len: 0,
+                num_drafts: 3,
+                sample: true,
+                sampling: SamplingParams::greedy(),
+            }],
+            token_ids: (1..=n).collect(),
+            positions: (0..n).collect(),
+            return_logits: true,
+            aux: StepAux {
+                history_ids: vec![0; ex.spec().token_history as usize],
+                state_rows: vec![StateRow {
+                    base: NULL_STATE,
+                    base_len: 0,
+                }],
+                ..StepAux::default()
+            },
+        };
+        let want = fresh.execute(&step).expect("fresh step");
+        let got = ex.execute(&step).expect("reused step");
+        assert_eq!(got, want, "the target after a full scrub");
+        let want = fresh.take_records();
+        let got = ex.take_records();
+        assert_eq!(want.len(), 1);
+        assert_eq!(got.len(), want.len());
+        assert_eq!(got[0].chain_logits.len(), 3);
+        for (a, b) in got[0].chain_logits.iter().zip(&want[0].chain_logits) {
+            assert_eq!(
+                a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                "the drafter's logits after a full scrub"
+            );
+        }
+        assert_eq!(got[0].drafts, want[0].drafts);
+        ex.scrub_all().expect("full scrub");
+        assert!(ex.scratch_is_zero());
     }
 }
 

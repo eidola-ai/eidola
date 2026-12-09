@@ -39,4 +39,6 @@ fn qwen4_tiny_scenarios_on_the_device() {
     eprintln!("ok      past_the_budget");
     scenarios::drafts_across_flushes(&make);
     eprintln!("ok      drafts_across_flushes");
+    scenarios::drafts_across_scrubs(&make);
+    eprintln!("ok      drafts_across_scrubs");
 }
