@@ -56,7 +56,7 @@ use eidola_engine_cuda::qwen4::executor::{
 };
 use eidola_engine_cuda::rungs::DecodeStats;
 use eidola_engine_model::WeightSet;
-use eidola_engine_model::qwen4::{Qwen4Model, Qwen4Weights, config_of};
+use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model, Qwen4Weights, config_of};
 use serde_json::json;
 
 /// The yardstick workloads.
@@ -524,7 +524,7 @@ fn main() {
         out,
     };
     if executor == "cuda" {
-        let blocks = kv_gb * 1e9 / block_bytes(&model, block_size, draft > 0) as f64;
+        let blocks = kv_gb * 1e9 / block_bytes(model.config(), block_size, draft > 0) as f64;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let num_blocks = (blocks as u32).max(2);
         let cfg = Qwen4CudaExecutorConfig {
@@ -591,9 +591,8 @@ fn main() {
 
 /// The device bytes of a KV block: the target's attention layers' keys and values and
 /// their indexer keys (each group of positions' raw keys and its compressed one), and the
-/// drafter's layer alike with its kept streams when drafting.
-fn block_bytes(model: &Qwen4Model, block_size: u32, drafting: bool) -> usize {
-    let c = model.config();
+/// drafter's layer alike with the block's tap (one stream-width row) when drafting.
+fn block_bytes(c: &Qwen4Config, block_size: u32, drafting: bool) -> usize {
     let bs = block_size as usize;
     let attn = c
         .layers
@@ -607,7 +606,7 @@ fn block_bytes(model: &Qwen4Model, block_size: u32, drafting: bool) -> usize {
     };
     let mut b = layer(attn);
     if drafting {
-        b += layer(1) + bs * c.stream_width() * 2;
+        b += layer(1) + c.stream_width() * 2;
     }
     b
 }
@@ -651,6 +650,25 @@ mod tests {
         assert!((input as f64 / (c.turns * out) as f64 - 27.5).abs() < 1e-9);
         assert!((reused as f64 / input as f64 - 0.75).abs() < 1e-9);
         assert_eq!(c.longest(), prompts[c.turns - 1] + out);
+    }
+
+    /// Drafting adds the drafter's one attention layer (keys, values and indexer keys) and
+    /// the block's tap, one stream-width row of BF16.
+    #[test]
+    fn a_drafting_block_holds_one_tap() {
+        let c = Qwen4Config::from_json_bytes(
+            include_bytes!("../../eidola-engine-model/tests/fixtures/qwen4_tiny/config.json"),
+            "config.json",
+        )
+        .expect("the fixture's config");
+        let bs = 8usize;
+        let g = c.indexer.group;
+        let layer = 2 * bs * c.attention.num_kv_heads * c.attention.head_dim * 2
+            + bs / g * (g + 1) * c.indexer.head_dim * 2;
+        assert_eq!(
+            block_bytes(&c, 8, true) - block_bytes(&c, 8, false),
+            layer + c.stream_width() * 2
+        );
     }
 
     #[test]

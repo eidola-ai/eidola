@@ -96,7 +96,7 @@ impl ExpertGemm {
         let mut groups = Vec::with_capacity(counts.len());
         for (e, &rows) in counts.iter().enumerate() {
             let e = e as u64;
-            if start + u64::from(rows) > u64::from(self.m_pad) {
+            if rows > 0 && start + u64::from(rows) > u64::from(self.m_pad) {
                 return Err(CudaError::new(format!(
                     "expert {e}'s {rows} rows from row {start} pass m_pad {}",
                     self.m_pad

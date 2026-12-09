@@ -1966,11 +1966,11 @@ impl KvPool {
     }
 
     /// The layer's K plane in block 0 (its V plane a plane later) and the pool rows
-    /// from it.
+    /// from its V plane.
     fn layer_base(&self, ig: &IndexGeometry) -> (u64, u64) {
         let bs = ig.block_size;
         let k_base = self.at + (ig.layer * 2 * bs * self.width * 2) as u64;
-        let rows = (self.blocks * ig.layers * 2 * bs - ig.layer * 2 * bs) as u64;
+        let rows = (self.blocks * ig.layers * 2 * bs - ig.layer * 2 * bs - bs) as u64;
         (k_base, rows)
     }
 

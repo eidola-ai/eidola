@@ -98,8 +98,9 @@ pub fn scratch_bound(
 
 /// The most any pass of `cfg` needs of the scratch: an eager step's (its rows at most a
 /// bucket's tokens; its sequences at most a bucket's; the target's second pass over every
-/// sequence's drafts and three rows more; the drafter's rows; each staged position's fold
-/// at most the strategy's), and every decode rung's.
+/// sequence's drafts; the drafter's passes over at most its host positions or its
+/// sequences, closing a group a row; each staged position's fold at most the
+/// strategy's), and every decode rung's.
 pub(super) fn need_bound(d: &Dims, cfg: &Qwen4CudaExecutorConfig, fast: bool) -> Result<Need> {
     let n = cfg.buckets.iter().map(|b| b.max_tokens).max().unwrap_or(0) as usize;
     let s = cfg.buckets.iter().map(|b| b.max_seqs).max().unwrap_or(0) as usize;
@@ -110,15 +111,15 @@ pub(super) fn need_bound(d: &Dims, cfg: &Qwen4CudaExecutorConfig, fast: bool) ->
         StateStrategy::Lagging => (cfg.block_size - 1) as usize + k,
     };
     let drafting = k > 0;
-    let rows_b = if drafting { s * (k + 3) } else { 0 };
-    let staged = (n + s * fold).max(s * k);
+    let rows_b = s * k;
+    let staged = (n + s * fold).max(rows_b);
     let mut need = Need {
         rows: n.max(rows_b),
         staged,
-        conv_rows: (staged + 3 * s).max(s * k + 3 * s),
-        ng_rows: (staged + h * s).max(s * k + h * s),
+        conv_rows: (staged + 3 * s).max(rows_b + 3 * s),
+        ng_rows: (staged + h * s).max(rows_b + h * s),
         head: s * (k + 1),
-        close: if drafting { n.max(s * k) } else { 0 },
+        close: if drafting { n.max(s) } else { 0 },
         samples: s * (k + 1),
         drafting: if drafting { s } else { 0 },
         pad: 0,

@@ -5,10 +5,17 @@
 #![allow(dead_code)]
 
 use eidola_engine::engine::CacheScope;
+use eidola_engine::executor::{
+    Executor, SeqEntry, StateRow, StateWrite, StepAux, StepInput, TableUpdate,
+};
 use eidola_engine::sampling::SamplingParams;
+use eidola_engine::spec::NULL_STATE;
 use eidola_engine_cpu::qwen4::Qwen4CpuExecutorConfig;
+use eidola_engine_cuda::qwen::QwenProfile;
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
-use eidola_engine_cuda::qwen4::executor::{Qwen4CudaExecutorConfig, StateStrategy};
+use eidola_engine_cuda::qwen4::executor::{
+    Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
+};
 
 use super::pair::*;
 
@@ -158,6 +165,100 @@ pub fn drafts_across_flushes<D: Qwen4Device>(make: &dyn Fn() -> D) {
             h.pair().compared_drafts >= 4 * u64::from(k),
             "{k} drafts: too few drafts compared"
         );
+    }
+}
+
+/// Full scrubs restore the drafter's constants even when the next pass fits in the
+/// existing scratch. Compare its logits, since acceptance can hide a changed draft.
+/// Each prefill is followed by a decode step on the thread's path, so captured rungs
+/// run again after a scrub as well.
+pub fn drafts_across_scrubs<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let dev = make();
+    let model = match dev.profile() {
+        QwenProfile::Exact => fixture(),
+        QwenProfile::Fast => fixture_d256(),
+    };
+    let cfg = cuda_config_for(&Geometry::plain(3), &model);
+    let mut ex = Qwen4CudaExecutor::new(dev, &model, cfg.clone()).expect("the executor");
+    on_thread_path(&mut ex);
+    for n in [3, 3, 2] {
+        let mut fresh =
+            Qwen4CudaExecutor::new(make(), &model, cfg.clone()).expect("fresh executor");
+        let mut step = StepInput {
+            bucket: *ex.spec().buckets.last().expect("a bucket"),
+            maintenance: Vec::new(),
+            kv_keys: Vec::new(),
+            table_updates: (0..2)
+                .flat_map(|group| {
+                    (0..2).map(move |index| TableUpdate {
+                        slot: 0,
+                        group,
+                        index,
+                        block: index + 1,
+                    })
+                })
+                .collect(),
+            seqs: vec![SeqEntry {
+                slot: 0,
+                token_start: 0,
+                num_tokens: n,
+                context_len: 0,
+                num_drafts: 3,
+                sample: true,
+                sampling: SamplingParams::greedy(),
+            }],
+            token_ids: (1..=n).collect(),
+            positions: (0..n).collect(),
+            return_logits: true,
+            aux: StepAux {
+                history_ids: vec![0; ex.spec().token_history as usize],
+                state_rows: vec![StateRow {
+                    base: NULL_STATE,
+                    base_len: 0,
+                }],
+                ..StepAux::default()
+            },
+        };
+        for decode in [false, true] {
+            if decode {
+                for &token in &step.token_ids {
+                    step.aux.history_ids.rotate_left(1);
+                    *step.aux.history_ids.last_mut().expect("token history") = token;
+                }
+                step.table_updates.clear();
+                step.seqs[0].num_tokens = 1;
+                step.seqs[0].context_len = n;
+                step.token_ids = vec![n + 1];
+                step.positions = vec![n];
+                if (n + 1).is_multiple_of(cfg.block_size) {
+                    step.aux.state_writes.push(StateWrite {
+                        row: 0,
+                        buffer: 1,
+                        len: n + 1,
+                    });
+                }
+            }
+            let before = rung_steps(&ex);
+            let want = fresh.execute(&step).expect("fresh step");
+            let got = ex.execute(&step).expect("reused step");
+            count_rung_steps(&ex, before);
+            assert_eq!(got, want, "the target after a full scrub");
+            let want = fresh.take_records();
+            let got = ex.take_records();
+            assert_eq!(want.len(), 1);
+            assert_eq!(got.len(), want.len());
+            assert_eq!(got[0].chain_logits.len(), 3);
+            for (a, b) in got[0].chain_logits.iter().zip(&want[0].chain_logits) {
+                assert_eq!(
+                    a.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    b.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+                    "the drafter's logits after a full scrub"
+                );
+            }
+            assert_eq!(got[0].drafts, want[0].drafts);
+        }
+        ex.scrub_all().expect("full scrub");
+        assert!(ex.scratch_is_zero());
     }
 }
 
