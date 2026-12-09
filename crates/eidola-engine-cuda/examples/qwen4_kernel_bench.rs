@@ -187,6 +187,14 @@ fn main() {
     });
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
+    if args.iter().any(|a| a == "--sample-passes") {
+        sample_passes(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if let Some(pair) = args.windows(2).find(|a| a[0] == "--attention-lists") {
+        attention_lists(&dir, &pair[1], if quick { 3 } else { 20 });
+        return;
+    }
     if args.iter().any(|a| a == "--attention-schedule") {
         let count = |flag: &str| {
             args.windows(2)
@@ -2712,6 +2720,294 @@ fn attention_schedule(dir: &KernelDir, it: u32, only_rows: Option<u32>, only_blo
             println!(
                 "{{\"bench\":\"fa2_schedule\",\"rows\":{rows},\"queries\":{queries},\"keys\":{keys},\"page_size\":{page_size},\"split\":{split},\"blocks\":{blocks},\"grid\":{grid},\"us\":{us:.2},\"identical\":{identical}}}"
             );
+        }
+    }
+}
+
+/// Replay captured page lists with their original overlap and per-row lengths.
+fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| fail(e));
+    assert_eq!(bytes.len() % 4, 0);
+    let words: Vec<u32> = bytes
+        .chunks_exact(4)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    let rows = words[0] as usize;
+    let page_size = words[1];
+    let positions = &words[8..8 + rows];
+    let indptr = &words[8 + 2 * rows..9 + 3 * rows];
+    let indices = &words[9 + 3 * rows..];
+    assert_eq!(indices.len(), words[7] as usize);
+    let mut remap = std::collections::BTreeMap::new();
+    let mut pages = Vec::with_capacity(indices.len());
+    for &page in indices {
+        let next = u32::try_from(remap.len()).unwrap();
+        pages.push(*remap.entry(page).or_insert(next));
+    }
+    let requests: Vec<AttnRequest> = (0..rows)
+        .map(|r| AttnRequest {
+            q_start: u32::try_from(r).unwrap(),
+            qo_len: 1,
+            pages: pages[indptr[r] as usize..indptr[r + 1] as usize].to_vec(),
+            kv_start: 0,
+            kv_len: eidola_engine_cuda::qwen4::list::list_len(positions[r], words[2], 512),
+        })
+        .collect();
+    let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
+    let module = KernelModule::load(&gpu, dir, fa2_d256::IMAGE).unwrap_or_else(|e| fail(e));
+    let attn = Fa2D256::from_module(module).unwrap_or_else(|e| fail(e));
+    let mem = GpuMemory::new(gpu, dir).unwrap_or_else(|e| fail(e));
+    let mut a = Arena {
+        d: &mem,
+        keep: Vec::new(),
+    };
+    let page_elems = page_size * 2 * HEAD_DIM;
+    let pool = a.noise(remap.len() * page_elems as usize * 4, 0xfa42);
+    let row_bytes = (16 * HEAD_DIM * 2) as usize;
+    let partial_rows = u32::try_from(rows).unwrap() * 9;
+    let plan = HostPlan::with_split_keys(
+        &requests,
+        8,
+        page_size,
+        Reduction::Split,
+        partial_rows,
+        MAX_TILE,
+        LIST_SPLIT_KEYS,
+    )
+    .unwrap_or_else(|e| fail(e));
+    let [pass] = fa2_d256::own_passes(&plan).unwrap()[..] else {
+        fail("one list pass")
+    };
+    let table = a.zeroed(64 << 20);
+    let (table_words, view) = pass_words(&plan, 0, &pass.caps, table).unwrap();
+    unsafe { mem.upload(table, &bytes_of(&table_words)) }.unwrap();
+    let args = Fa2Args {
+        view,
+        layer: AttnLayer {
+            k_base: pool,
+            v_base: pool + u64::from(page_elems) * 2,
+            k_page_stride: page_elems * 2,
+            v_page_stride: page_elems * 2,
+            num_kv_heads: 2,
+            page_size,
+            window_left: -1,
+            sink: a.put(&bytes_of(&[f32::NEG_INFINITY; 16])),
+        },
+        num_qo_heads: 16,
+        q: a.noise(rows * row_bytes, 0xfa43),
+        o: a.zeroed(rows * row_bytes),
+        partials: Partials {
+            v: a.zeroed(partial_rows as usize * row_bytes),
+            s: a.zeroed(partial_rows as usize * 16 * 4),
+            rows: partial_rows,
+            heads: 16,
+        },
+        scale: 1.0 / 16.0,
+    };
+    let mut reference = Vec::new();
+    for shared in [false, true] {
+        let us = replayed(&mem, it, 20, &mut |_| unsafe {
+            if shared {
+                attn.run_shared(mem.gpu(), &args)
+            } else {
+                attn.run(mem.gpu(), &args)
+            }
+            .unwrap();
+        });
+        let mut output = vec![0u8; rows * row_bytes];
+        unsafe { mem.download(args.o, &mut output) }.unwrap();
+        if shared {
+            assert_eq!(reference, output, "shared list attention output");
+        } else {
+            reference = output;
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "bench": "attention_lists", "rows": rows, "unique_pages": remap.len(),
+                "list_pages": pages.len(), "page_size": page_size, "grid": pass.caps.shape.grid,
+                "shared": shared, "us": us,
+            })
+        );
+    }
+}
+
+/// The sampler's passes over serving and edge settings: each case's outputs as digests
+/// (probabilities, work areas, tokens, status) and each pass's cumulative time, for
+/// comparing two images' runs of the same cases.
+fn sample_passes(dir: &KernelDir, it: u32) {
+    use eidola_engine_cuda::qwen_sampler::SAMPLE_WORK_ROW;
+    use eidola_engine_cuda::sampler::SampleRow;
+    fn digest(bytes: &[u8]) -> String {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for w in bytes.chunks(8) {
+            let mut b = [0u8; 8];
+            b[..w.len()].copy_from_slice(w);
+            h = (h ^ u64::from_le_bytes(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= h >> 29;
+        }
+        format!("{h:016x}")
+    }
+    let gpu = Gpu::open(0).unwrap();
+    let module = KernelModule::load(&gpu, dir, "qwen_sampling").unwrap();
+    let k = |name: &str| module.kernel(name).unwrap();
+    let (top, exp, norm, pick) = (
+        k("eidola_qwen_sample_top"),
+        k("eidola_qwen_sample_exp"),
+        k("eidola_qwen_sample_norm"),
+        k("eidola_qwen_sample_pick"),
+    );
+    let mem = GpuMemory::new(gpu, dir).unwrap();
+    type MakeRow = fn(u32, u32) -> SampleRow;
+    let settings: [(&str, MakeRow); 5] = [
+        ("greedy", |r, _| row(r, 0.0, 0, 1.0, 0.0)),
+        ("plain", |r, _| row(r, 1.0, 0, 1.0, 0.0)),
+        ("serving", |r, _| row(r, 1.0, 20, 0.95, 0.0)),
+        ("top_p", |r, _| row(r, 0.7, 0, 0.8, 0.0)),
+        ("mixed", |r, n| {
+            let m = (r % 7) as usize;
+            row(
+                r,
+                [0.0, 0.1, 1.0, 1.7, 4.0, 1.0, 0.7][m],
+                [0, 1, 20, 0, 2049, n, 0][m],
+                [1.0, 1.0, 0.95, 0.6, 1.0, 1.0, 1.0][m],
+                if m == 6 { 0.15 } else { 0.0 },
+            )
+        }),
+    ];
+    fn row(r: u32, temperature: f32, top_k: u32, top_p: f32, min_p: f32) -> SampleRow {
+        SampleRow {
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+            seed: u64::from(r) * 7 + 192,
+            position: r + 71,
+            logit_row: r,
+        }
+    }
+    for n in [248_320u32, 151_936, 1_025] {
+        for rows in [1u32, 4, 16, 128, 512, 2048] {
+            if n != 248_320 && rows > 128 {
+                continue;
+            }
+            let mut a = Arena {
+                d: &mem,
+                keep: Vec::new(),
+            };
+            let logits: Vec<f32> = (0..u64::from(rows) * u64::from(n))
+                .map(|i| {
+                    if i % 1009 == 5 {
+                        f32::NEG_INFINITY
+                    } else {
+                        ((i * 104_729 % 1_000_003) as f32 - 500_000.0) / 50_000.0
+                    }
+                })
+                .collect();
+            let logits = a.put(&bytes_of(&logits));
+            let probs_bytes = n as usize * rows as usize * 8;
+            let probs = a.zeroed(probs_bytes);
+            let work = a.zeroed(SAMPLE_WORK_ROW * rows as usize);
+            let tokens = a.zeroed(rows as usize * 4);
+            let status = a.zeroed(4);
+            let chunks = n.div_ceil(1024);
+            for (label, make) in &settings {
+                let params: Vec<SampleRow> = (0..rows).map(|r| make(r, n)).collect();
+                let params = a.put(&bytes_of(&params));
+                let gpu = mem.gpu();
+                let launch = |passes: u32| unsafe {
+                    eidola_engine_cuda::launch!(
+                        gpu,
+                        top,
+                        [rows, 1, 1],
+                        logits,
+                        u64::from(n),
+                        n,
+                        params,
+                        0u32,
+                        tokens,
+                        work,
+                        status
+                    )
+                    .unwrap();
+                    if passes >= 2 {
+                        eidola_engine_cuda::launch!(
+                            gpu,
+                            exp,
+                            [chunks, rows, 1],
+                            logits,
+                            u64::from(n),
+                            n,
+                            params,
+                            probs,
+                            work
+                        )
+                        .unwrap();
+                    }
+                    if passes >= 3 {
+                        eidola_engine_cuda::launch!(
+                            gpu,
+                            norm,
+                            [chunks, rows, 1],
+                            n,
+                            params,
+                            probs,
+                            work
+                        )
+                        .unwrap();
+                    }
+                    if passes >= 4 {
+                        eidola_engine_cuda::launch!(
+                            gpu,
+                            pick,
+                            [rows, 1, 1],
+                            n,
+                            params,
+                            0u32,
+                            probs,
+                            tokens,
+                            work,
+                            status
+                        )
+                        .unwrap();
+                    }
+                };
+                // One clean run for the outputs.
+                unsafe {
+                    mem.upload(probs, &vec![0xa5u8; probs_bytes]).unwrap();
+                    mem.upload(work, &vec![0u8; SAMPLE_WORK_ROW * rows as usize])
+                        .unwrap();
+                    mem.upload(tokens, &vec![0xa5u8; rows as usize * 4])
+                        .unwrap();
+                    mem.upload(status, &[0u8; 4]).unwrap();
+                }
+                launch(4);
+                let read = |addr: u64, bytes: usize| {
+                    let mut b = vec![0u8; bytes];
+                    unsafe { mem.download(addr, &mut b) }.unwrap();
+                    b
+                };
+                let out = serde_json::json!({
+                    "probs": digest(&read(probs, probs_bytes)),
+                    "work": digest(&read(work, SAMPLE_WORK_ROW * rows as usize)),
+                    "tokens": digest(&read(tokens, rows as usize * 4)),
+                    "status": digest(&read(status, 4)),
+                });
+                // The filtering rows' slow selection takes milliseconds a row: one replay.
+                let slow = rows >= 128 && matches!(*label, "top_p" | "mixed");
+                let (it, launches) = if slow { (1, 1) } else { (it, 10) };
+                let us: Vec<f64> = (1..=4)
+                    .map(|passes| replayed(&mem, it, launches, &mut |_| launch(passes)))
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "bench": "sample_passes", "n": n, "rows": rows, "setting": label,
+                        "outputs": out, "cumulative_us": us,
+                        "pass_us": [us[0], us[1] - us[0], us[2] - us[1], us[3] - us[2]],
+                    })
+                );
+            }
         }
     }
 }

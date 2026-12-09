@@ -21,7 +21,6 @@ use crate::module::{KernelDir, KernelModule};
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::LinearParams;
 use crate::qwen::cuda::CudaDevice;
-use crate::qwen::kernels::QwenKernels;
 use crate::{CudaError, Result};
 
 /// The Qwen4 images on a device.
@@ -380,7 +379,7 @@ impl Qwen4Kernels for CudaDevice {
             )));
         }
         // SAFETY: the caller's.
-        unsafe { self.fa2(&a.fa2) }
+        unsafe { self.fa2_list(&a.fa2, a.shared) }
     }
     /// No launch reads anything back to the host.
     fn q4_graphs(&self) -> bool {

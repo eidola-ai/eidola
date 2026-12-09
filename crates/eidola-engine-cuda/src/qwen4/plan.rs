@@ -490,6 +490,17 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             None => pass.caps,
         };
         let p = plan.padded_pass(0, &pass_caps)?;
+        // An eager pass shares chunks when an aligned group of rows is consecutive
+        // queries whose lists are their whole causal prefixes past the first chunk
+        // ([`crate::fa2_d256::Fa2D256::run_shared`]; the device compares the lists).
+        let group_rows = crate::fa2_d256::SHARED_ROWS as usize;
+        let shared = caps.is_none()
+            && entries.chunks_exact(group_rows).any(|e| {
+                e.iter()
+                    .enumerate()
+                    .all(|(r, &x)| x == e[0] + n32(r) && list_len(x, g, d.budget) == x + 1)
+                    && e[0] + 1 >= LIST_SPLIT_KEYS + n32(group_rows) - 1
+            });
         // On a rung, the arrays a pass's work varies in at their reservations.
         let work = caps.map(|_| pass_caps.work_items as usize);
         a.list = Some(ListAt {
@@ -510,6 +521,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     "merge rows",
                 )?,
                 counts: w.pod(&[p.work_items, plan.split_keys()]),
+                shared,
             }),
         });
         Ok(())

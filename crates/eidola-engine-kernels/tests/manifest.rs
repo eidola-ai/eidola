@@ -676,7 +676,8 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
 }
 
 /// The fast profile's attention at head dimension 256: FlashInfer's FA2 (`HMMA`, no
-/// tcgen05), its split instances at query tiles 16 and 64 and the d256 merge.
+/// tcgen05), its split instances at query tiles 16 and 64, the list passes' shared
+/// and residual instances, and the d256 merge.
 #[test]
 fn qwen_fa2_d256_is_the_mma_sync_path() {
     let manifest = Manifest::embedded();
@@ -692,6 +693,8 @@ fn qwen_fa2_d256_is_the_mma_sync_path() {
             [
                 "eidola_fa2_merge_direct_bf16_d256_meta",
                 "eidola_fa2_merge_states_bf16_d256_meta",
+                "eidola_fa2_sink_paged_d256_bf16_list_residual_meta",
+                "eidola_fa2_sink_paged_d256_bf16_list_shared_meta",
                 "eidola_fa2_sink_paged_d256_bf16_q16_meta",
                 "eidola_fa2_sink_paged_d256_bf16_q64_meta",
             ],

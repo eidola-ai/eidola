@@ -269,6 +269,23 @@ __device__ uint32_t last_positive(Val val, uint32_t n, Red& sh) {
   return static_cast<uint32_t>(block_max_u64(last, sh));
 }
 
+// The sum of `v[0 .. len)` from +0, left to right (the pinned order): each
+// batch of loads is issued before the dependent additions that consume it.
+__device__ __forceinline__ double ordered_sum(const double* v, uint32_t len) {
+  constexpr uint32_t kAhead = 16;
+  double s = 0.0;
+  uint32_t j = 0;
+  for (; j + kAhead <= len; j += kAhead) {
+    double x[kAhead];
+#pragma unroll
+    for (uint32_t k = 0; k < kAhead; ++k) x[k] = v[j + k];
+#pragma unroll
+    for (uint32_t k = 0; k < kAhead; ++k) s = __dadd_rn(s, x[k]);
+  }
+  for (; j < len; ++j) s = __dadd_rn(s, v[j]);
+  return s;
+}
+
 // sample_from(values, u) given the pinned chunk sums of `values`: the chunks
 // added in order find the first whose end passes the target, and that one
 // chunk, staged, is scanned left to right by one thread. If (by rounding) no
@@ -703,12 +720,11 @@ __device__ __forceinline__ void sample_norm(uint32_t n, const EidolaSampleRow* _
     return;
   }
   const bool filter = filtering(row);
-  if (threadIdx.x == 0) {
-    const uint32_t chunks = chunks_of(n);
-    double total = 0.0;
-    for (uint32_t k = 0; k < chunks; ++k) total = __dadd_rn(total, w.esum[k]);
-    total_sh = total;
-  }
+  // The row's chunk sums staged at once, then added in chunk order.
+  const uint32_t chunks = chunks_of(n);
+  for (uint32_t k = threadIdx.x; k < chunks; k += kChunkThreads) pv[k] = w.esum[k];
+  __syncthreads();
+  if (threadIdx.x == 0) total_sh = ordered_sum(pv, chunks);
   if (filter) {
     for (uint32_t b = threadIdx.x; b < kBins; b += kChunkThreads) hist[b] = 0;
   }
@@ -725,11 +741,7 @@ __device__ __forceinline__ void sample_norm(uint32_t n, const EidolaSampleRow* _
     }
   }
   __syncthreads();
-  if (threadIdx.x == 0) {
-    double s = 0.0;
-    for (uint32_t j = 0; j < len; ++j) s = __dadd_rn(s, pv[j]);
-    w.psum[c] = s;
-  }
+  if (threadIdx.x == 0) w.psum[c] = ordered_sum(pv, len);
   if (filter) {
     for (uint32_t b = threadIdx.x; b < kBins; b += kChunkThreads) {
       if (hist[b] != 0) atomicAdd(&w.hist[b], hist[b]);
@@ -774,7 +786,11 @@ extern "C" __global__ void __launch_bounds__(kThreads)
 
   if (!filtering(row)) {
     if (draw) {
-      const uint32_t token = draw_by_sums(pval, w.psum, n, u, sh, sm.chunk);
+      // The chunk sums staged past the staging area draw_by_sums uses: its scan
+      // reads them one at a time.
+      for (uint32_t c = threadIdx.x; c < chunks; c += kThreads) sm.f.run_sum[c] = w.psum[c];
+      __syncthreads();
+      const uint32_t token = draw_by_sums(pval, sm.f.run_sum, n, u, sh, sm.chunk);
       if (threadIdx.x == 0) tokens[r] = bounded(token, n, status);
     }
     return;
@@ -784,11 +800,7 @@ extern "C" __global__ void __launch_bounds__(kThreads)
   const bool has_k = row.top_k > 0 && row.top_k < n;
   const uint32_t keep_k = has_k ? row.top_k : n;
   // The pinned sum of every p: the chunk sums in order.
-  if (threadIdx.x == 0) {
-    double total = 0.0;
-    for (uint32_t c = 0; c < chunks; ++c) total = __dadd_rn(total, w.psum[c]);
-    sh.result = total;
-  }
+  if (threadIdx.x == 0) sh.result = ordered_sum(w.psum, chunks);
   for (uint32_t b = threadIdx.x; b < kBins; b += kThreads) f.u.hist[b] = w.hist[b];
   __syncthreads();
   const double mass_all = sh.result;

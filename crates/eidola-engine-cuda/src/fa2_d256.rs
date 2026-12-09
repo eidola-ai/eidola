@@ -150,6 +150,13 @@ pub const LIST_SPLIT_KEYS: u32 = 256;
 /// independent partials; the absolute KV partitions and merge order are unchanged.
 pub const LIST_CTAS: u32 = 148 * 64;
 
+/// Consecutive list requests that may share a chunk ([`Fa2D256::run_shared`]): the
+/// 64-row tile holds this many queries of a group of eight query heads.
+pub const SHARED_ROWS: u32 = 8;
+/// The list chunks a group may share, the first of each list: nine of
+/// [`LIST_SPLIT_KEYS`] cover the budget's 2,052 keys. The kernel's `kSharedChunks`.
+pub const SHARED_CHUNKS: u32 = 9;
+
 /// Expand a captured list pass's grid at a 16-row query tile.
 /// The reservation's work arrays and partial rows retain their original layout.
 pub fn list_schedule(mut caps: PassCaps) -> PassCaps {
@@ -244,6 +251,10 @@ pub struct Fa2D256 {
     _module: KernelModule,
     /// Split instances at query tiles 16 and 64.
     split: [Kernel; 2],
+    /// The list passes' shared chunks ([`Fa2D256::run_shared`]) and the 16-row tile
+    /// over the work items they leave.
+    list_shared: Kernel,
+    list_residual: Kernel,
     merge: Kernel,
 }
 
@@ -276,6 +287,8 @@ impl Fa2D256 {
                 get("eidola_fa2_sink_paged_d256_bf16_q16")?,
                 get("eidola_fa2_sink_paged_d256_bf16_q64")?,
             ],
+            list_shared: get("eidola_fa2_sink_paged_d256_bf16_list_shared")?,
+            list_residual: get("eidola_fa2_sink_paged_d256_bf16_list_residual")?,
             merge,
             _module: module,
         })
@@ -288,6 +301,29 @@ impl Fa2D256 {
     /// The view's arrays hold a pass `HostPlan` made for its shape when the launches
     /// run; `q`, `o`, the layer's pool and its sinks cover what its requests address.
     pub unsafe fn run(&self, gpu: &Gpu, a: &Fa2Args) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.run_impl(gpu, a, false) }
+    }
+
+    /// [`Self::run`] for a list pass (one single-query request a row, 16-row tile,
+    /// [`LIST_SPLIT_KEYS`] chunks) whose aligned groups of [`SHARED_ROWS`] consecutive
+    /// requests may hold identical chunks. The device takes a group's chunk once, as
+    /// one request of [`SHARED_ROWS`] queries through the 64-row tile, when the chunk
+    /// lies below every query's causal edge, the rows are consecutive queries whose
+    /// partial rows are laid out alike, and their page lists over the chunk are the
+    /// same words; the 16-row tile runs every other work item. Each row's keys, 64-key
+    /// tiles, chunk boundaries and partial rows are the ones [`Self::run`] uses, so the
+    /// output is the same bits. Any other pass runs as [`Self::run`].
+    ///
+    /// # Safety
+    ///
+    /// The same as [`Self::run`].
+    pub unsafe fn run_shared(&self, gpu: &Gpu, a: &Fa2Args) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.run_impl(gpu, a, true) }
+    }
+
+    unsafe fn run_impl(&self, gpu: &Gpu, a: &Fa2Args, share: bool) -> Result<()> {
         let shape = &a.view.shape;
         if shape.grid == 0 {
             return Ok(());
@@ -316,7 +352,9 @@ impl Fa2D256 {
                 shape.partial_rows, a.partials.rows
             )));
         }
+        let shared = share && shape.tile == 16 && shape.num_requests == shape.merge_rows;
         let kernel = match shape.tile {
+            16 if shared => &self.list_residual,
             16 => &self.split[0],
             64 => &self.split[1],
             t => return Err(CudaError::new(format!("d256 attention: no {t}-row tile"))),
@@ -366,6 +404,17 @@ impl Fa2D256 {
             work_items: v.work_items,
         };
         let mut args = [(&mut params as *mut AttnParams).cast::<c_void>()];
+        if shared {
+            // SAFETY: as below; a group's shared chunk writes the partial rows its
+            // requests' own work items would, and the residual launch skips those.
+            unsafe {
+                self.list_shared.launch(
+                    gpu.stream(),
+                    [shape.num_requests.div_ceil(SHARED_ROWS), SHARED_CHUNKS, h],
+                    &mut args,
+                )?;
+            }
+        }
         // SAFETY: the kernel's by-value `EidolaAttnParamsD256` (size checked at load);
         // the addresses are the caller's.
         unsafe { kernel.launch(gpu.stream(), [shape.grid, 1, h], &mut args)? };

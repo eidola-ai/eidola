@@ -731,6 +731,8 @@ pub(super) struct Fa2ListAt {
     pub merge_indptr: Arr,
     /// The work-item count, then the KV chunk size.
     pub counts: Arr,
+    /// Whether the pass may share identical chunks across rows ([`ListAttnArgs::shared`]).
+    pub shared: bool,
 }
 
 /// A target pass's arrays.
@@ -2088,6 +2090,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 scale: d.scale,
             },
             head_dim: d.head_dim,
+            shared: f.shared,
         };
         // SAFETY: the table holds the pass's plan over these rows' lists; the pool
         // covers every listed block.

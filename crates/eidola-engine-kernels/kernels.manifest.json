@@ -238,7 +238,7 @@
     },
     {
       "path": "csrc/flashinfer_fa2_sink_paged_d256.cu",
-      "sha256": "5a8efb9cb624919337f1b84cc9e64bff2dd5a2fa2d2932d9c0b5af511d90f229"
+      "sha256": "29667dbf9eb4c9b2bcbaf78cb8a18f6605a9c997d12bfd732eed12fd32bd1280"
     },
     {
       "path": "csrc/kernels.json",
@@ -362,7 +362,7 @@
     },
     {
       "path": "csrc/qwen_sampling.cu",
-      "sha256": "38d99f235e0022fe15cbd6c369af2da59f4f64f22102f67da755eecfb2991638"
+      "sha256": "ee419b951a978cd9383e7b6abe309e55bc2d9fc9c601af558b7c1a843fba6c7a"
     },
     {
       "path": "csrc/rmsnorm.cu",
@@ -3115,8 +3115,8 @@
       "source": "csrc/flashinfer_fa2_sink_paged_d256.cu",
       "profile": "flashinfer",
       "file": "cubin/flashinfer_fa2_sink_paged_d256.sm_100a.cubin",
-      "sha256": "344ab155a9ea96ce5db6c766f525cf97a8be233fd497392398c063d4d286b357",
-      "size": 223216,
+      "sha256": "90ef8c0c17dff8265ce34bde5b0f6ae3e9a5ec901bde14ca47dd7ab40e041e2f",
+      "size": 404568,
       "entries": [
         {
           "symbol": "_ZN10flashinfer41PersistentVariableLengthMergeStatesKernelILj8ELj32ELj4ELj4E13__nv_bfloat16S1_iEEvPT3_PfPT5_PT4_S4_jPjj",
@@ -3127,6 +3127,16 @@
           "symbol": "eidola_fa2_merge_direct_bf16_d256",
           "demangled": "eidola_fa2_merge_direct_bf16_d256",
           "meta": "eidola_fa2_merge_direct_bf16_d256_meta"
+        },
+        {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_list_residual",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_list_residual",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_list_residual_meta"
+        },
+        {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_list_shared",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_list_shared",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_list_shared_meta"
         },
         {
           "symbol": "eidola_fa2_sink_paged_d256_bf16_q16",
@@ -3142,15 +3152,17 @@
       "meta": [
         "eidola_fa2_merge_direct_bf16_d256_meta",
         "eidola_fa2_merge_states_bf16_d256_meta",
+        "eidola_fa2_sink_paged_d256_bf16_list_residual_meta",
+        "eidola_fa2_sink_paged_d256_bf16_list_shared_meta",
         "eidola_fa2_sink_paged_d256_bf16_q16_meta",
         "eidola_fa2_sink_paged_d256_bf16_q64_meta"
       ],
       "mma_sass": {
-        "HMMA": 520
+        "HMMA": 1040
       },
       "grid_sass": {
-        "ACQBULK": 4,
-        "PREEXIT": 4
+        "ACQBULK": 6,
+        "PREEXIT": 6
       }
     },
     {
@@ -3159,8 +3171,8 @@
       "source": "csrc/flashinfer_fa2_sink_paged_d256.cu",
       "profile": "flashinfer",
       "file": "cubin/flashinfer_fa2_sink_paged_d256.sm_100f.cubin",
-      "sha256": "38c7051e15ee55d74fde0527bfdaab9c9c0153428d5cff475beb1806de2d10df",
-      "size": 223216,
+      "sha256": "ff2cd65d0ed2ecab610bd95e2f0b39fb67e889c2fc4ef218c58da76afd79ad28",
+      "size": 404568,
       "entries": [
         {
           "symbol": "_ZN10flashinfer41PersistentVariableLengthMergeStatesKernelILj8ELj32ELj4ELj4E13__nv_bfloat16S1_iEEvPT3_PfPT5_PT4_S4_jPjj",
@@ -3171,6 +3183,16 @@
           "symbol": "eidola_fa2_merge_direct_bf16_d256",
           "demangled": "eidola_fa2_merge_direct_bf16_d256",
           "meta": "eidola_fa2_merge_direct_bf16_d256_meta"
+        },
+        {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_list_residual",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_list_residual",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_list_residual_meta"
+        },
+        {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_list_shared",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_list_shared",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_list_shared_meta"
         },
         {
           "symbol": "eidola_fa2_sink_paged_d256_bf16_q16",
@@ -3186,15 +3208,17 @@
       "meta": [
         "eidola_fa2_merge_direct_bf16_d256_meta",
         "eidola_fa2_merge_states_bf16_d256_meta",
+        "eidola_fa2_sink_paged_d256_bf16_list_residual_meta",
+        "eidola_fa2_sink_paged_d256_bf16_list_shared_meta",
         "eidola_fa2_sink_paged_d256_bf16_q16_meta",
         "eidola_fa2_sink_paged_d256_bf16_q64_meta"
       ],
       "mma_sass": {
-        "HMMA": 520
+        "HMMA": 1040
       },
       "grid_sass": {
-        "ACQBULK": 4,
-        "PREEXIT": 4
+        "ACQBULK": 6,
+        "PREEXIT": 6
       }
     },
     {
@@ -3203,8 +3227,8 @@
       "source": "csrc/flashinfer_fa2_sink_paged_d256.cu",
       "profile": "flashinfer",
       "file": "cubin/flashinfer_fa2_sink_paged_d256.sm_103a.cubin",
-      "sha256": "a1f987211c58bdc14596fb2d6da395cdb9015b990bad1f73632cdc92bcbaf6fa",
-      "size": 223648,
+      "sha256": "06dc31c101542f14e85b9da8afb83e611a2949e091242ab8e9f82da62a98bd2e",
+      "size": 405352,
       "entries": [
         {
           "symbol": "_ZN10flashinfer41PersistentVariableLengthMergeStatesKernelILj8ELj32ELj4ELj4E13__nv_bfloat16S1_iEEvPT3_PfPT5_PT4_S4_jPjj",
@@ -3215,6 +3239,16 @@
           "symbol": "eidola_fa2_merge_direct_bf16_d256",
           "demangled": "eidola_fa2_merge_direct_bf16_d256",
           "meta": "eidola_fa2_merge_direct_bf16_d256_meta"
+        },
+        {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_list_residual",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_list_residual",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_list_residual_meta"
+        },
+        {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_list_shared",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_list_shared",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_list_shared_meta"
         },
         {
           "symbol": "eidola_fa2_sink_paged_d256_bf16_q16",
@@ -3230,15 +3264,17 @@
       "meta": [
         "eidola_fa2_merge_direct_bf16_d256_meta",
         "eidola_fa2_merge_states_bf16_d256_meta",
+        "eidola_fa2_sink_paged_d256_bf16_list_residual_meta",
+        "eidola_fa2_sink_paged_d256_bf16_list_shared_meta",
         "eidola_fa2_sink_paged_d256_bf16_q16_meta",
         "eidola_fa2_sink_paged_d256_bf16_q64_meta"
       ],
       "mma_sass": {
-        "HMMA": 520
+        "HMMA": 1040
       },
       "grid_sass": {
-        "ACQBULK": 4,
-        "PREEXIT": 4
+        "ACQBULK": 6,
+        "PREEXIT": 6
       }
     },
     {
@@ -6592,8 +6628,8 @@
       "source": "csrc/qwen_sampling.cu",
       "profile": "own",
       "file": "cubin/qwen_sampling.sm_100a.cubin",
-      "sha256": "3e3f2fedd7abdf8ae15b062ac29e3e70d74d81fdd0efcca5b3904989549055c6",
-      "size": 309872,
+      "sha256": "9f5d1c4f4d16c665366304807a7f6a441ec4d4b76f36cbf2af4c535dac5ec4c6",
+      "size": 331216,
       "entries": [
         {
           "symbol": "eidola_qwen_accept_decide",
@@ -6655,8 +6691,8 @@
       "source": "csrc/qwen_sampling.cu",
       "profile": "own",
       "file": "cubin/qwen_sampling.sm_100f.cubin",
-      "sha256": "6515ec90e219f78502599064ea86d69f002faf44ec9977cb126fa95800de3ed6",
-      "size": 309872,
+      "sha256": "c3f6a2e7224c0424c517c89ddfa67f1e468c618e00cd3e1a60a174d4ae63ece5",
+      "size": 331216,
       "entries": [
         {
           "symbol": "eidola_qwen_accept_decide",
@@ -6718,8 +6754,8 @@
       "source": "csrc/qwen_sampling.cu",
       "profile": "own",
       "file": "cubin/qwen_sampling.sm_103a.cubin",
-      "sha256": "992228e6e4e85fee9edaa6feba5608cded8304a02e866b55e48f53973bb423d4",
-      "size": 400848,
+      "sha256": "d66baa7790b3e276f695467ac7102289d93fa3cc7dfcac66b97efdf3426652b7",
+      "size": 447504,
       "entries": [
         {
           "symbol": "eidola_qwen_accept_decide",
@@ -7114,8 +7150,8 @@
     {
       "name": "flashinfer_fa2_sink_paged_d256",
       "file": "fatbin/flashinfer_fa2_sink_paged_d256.fatbin",
-      "sha256": "064fc267552fc56f4be02eb889e971ad36747eb5cfc2604b8de0ad7862c8fc7b",
-      "size": 447096,
+      "sha256": "8066e11e7c581a29b79ef3555d9ab97b45399ca7d094387ea5aaac345a224bac",
+      "size": 810152,
       "archs": [
         "sm_100a",
         "sm_103a"
@@ -7294,8 +7330,8 @@
     {
       "name": "qwen_sampling",
       "file": "fatbin/qwen_sampling.fatbin",
-      "sha256": "995d08ec9d2d15ea1444b4402f266f51a830e19a8899a6a3e7ae5f9ede9570ae",
-      "size": 710952,
+      "sha256": "fc7205fde28a005d508d6e02ec3c9710ce80bb16370dc8bf648def02c14a5895",
+      "size": 778952,
       "archs": [
         "sm_100a",
         "sm_103a"

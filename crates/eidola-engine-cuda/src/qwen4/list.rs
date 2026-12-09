@@ -98,6 +98,9 @@ impl ListPagesArgs {
 pub struct ListAttnArgs {
     pub fa2: Fa2Args,
     pub head_dim: u32,
+    /// Run it as [`crate::fa2_d256::Fa2D256::run_shared`]: the same bits, with a
+    /// group's identical chunks taken once.
+    pub shared: bool,
 }
 
 /// The exact profile's attention over the rows' lists
