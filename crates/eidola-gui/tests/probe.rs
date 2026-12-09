@@ -8660,7 +8660,14 @@ fn each_failed_section_gets_a_retry_of_its_own(cx: &mut TestAppContext) {
         stores
             .participants
             .read_with(cx, |s, _| !s.list(&space).is_empty())
+            && stores
+                .space_settings
+                .read_with(cx, |s, _| s.settings(&space).has_value())
     });
+    // Nothing either section asked for may still be travelling: a read that
+    // landed after the staging below would replace the failure with its
+    // answer, taking a panel (and its Retry) away before the press.
+    backing.settle();
 
     // Both reads fail — two panels, two Retrys.
     cx.update(|cx| {
