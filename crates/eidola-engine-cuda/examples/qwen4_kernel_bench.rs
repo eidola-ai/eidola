@@ -1,7 +1,7 @@
 //! Qwen4 kernel timings on a GPU (dev-only), one JSON line each, for the kernels Qwen4
 //! shares with Qwen3.8 at Qwen4's released shapes:
 //!
-//!     qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--index-prepare] [--index-score] [--attention-merge] [--sample-norm] [--router] [--lists-permute] [--memory]
+//!     qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--index-prepare] [--index-score] [--attention-merge] [--attention-schedule [--rows N] [--blocks N]] [--sample-norm] [--router] [--lists-permute] [--memory]
 //!
 //! - `copy`: device-to-device bandwidth (the streaming roofline every estimate assumes);
 //! - `dn_rec`: one DeltaNet layer's recurrence (16 key heads, 32 value heads of 128) in
@@ -66,6 +66,10 @@
 //! `--index-prepare`, `--index-score`, `--attention-merge`, `--sample-norm`,
 //! `--router` and `--lists-permute` isolate retained-versus-production comparisons
 //! at 128 seats and up to 2,048 target rows, including long-context group scores.
+//!
+//! `--attention-schedule` holds the list partitions fixed while varying persistent CTA
+//! counts and compares merged output bytes. `--rows N` and `--blocks N` isolate a
+//! geometry for profiling; an isolated schedule does not compare outputs.
 //!
 //! Wall time of launches queued back to back, the stream drained before and after. The
 //! device is opened from the crate's root modules (`GpuMemory`, `DeltaNetKernels`,
@@ -179,10 +183,24 @@ fn bytes_of<T: Copy>(v: &[T]) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = args.get(1).unwrap_or_else(|| {
-        fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--index-prepare] [--index-score] [--attention-merge] [--sample-norm] [--router] [--lists-permute] [--memory]")
+        fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--index-prepare] [--index-score] [--attention-merge] [--attention-schedule [--rows N] [--blocks N]] [--sample-norm] [--router] [--lists-permute] [--memory]")
     });
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
+    if args.iter().any(|a| a == "--attention-schedule") {
+        let count = |flag: &str| {
+            args.windows(2)
+                .find(|a| a[0] == flag)
+                .map(|a| a[1].parse::<u32>().unwrap_or_else(|_| fail(flag)))
+        };
+        attention_schedule(
+            &dir,
+            if quick { 3 } else { 20 },
+            count("--rows"),
+            count("--blocks"),
+        );
+        return;
+    }
     if args.iter().any(|a| a == "--dn-rows") {
         let entry = args
             .windows(2)
@@ -2563,6 +2581,136 @@ fn lists_permute(dir: &KernelDir, it: u32) {
             });
             println!(
                 "{{\"bench\":\"permutation\",\"rows\":{rows},\"entry\":\"{name}\",\"us\":{us:.2}}}"
+            );
+        }
+    }
+}
+
+/// Fixed KV partitions with different numbers of independent persistent CTAs.
+fn attention_schedule(dir: &KernelDir, it: u32, only_rows: Option<u32>, only_blocks: Option<u32>) {
+    let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
+    let module = KernelModule::load(&gpu, dir, fa2_d256::IMAGE).unwrap_or_else(|e| fail(e));
+    let attn = Fa2D256::from_module(module).unwrap_or_else(|e| fail(e));
+    let mem = GpuMemory::new(gpu, dir).unwrap_or_else(|e| fail(e));
+    for (rows, queries, keys, page_size, split) in [
+        (1u32, 1u32, 2052u32, 4u32, LIST_SPLIT_KEYS),
+        (128, 1, 2052, 4, LIST_SPLIT_KEYS),
+        (256, 1, 2052, 4, LIST_SPLIT_KEYS),
+        (512, 1, 2052, 4, LIST_SPLIT_KEYS),
+        (1024, 1, 2052, 4, LIST_SPLIT_KEYS),
+        (2048, 1, 2052, 4, LIST_SPLIT_KEYS),
+        (512, 1, 2052, 1, LIST_SPLIT_KEYS),
+        (2048, 1, 2052, 1, LIST_SPLIT_KEYS),
+        (128, 4, 8192, 256, SPLIT_KEYS),
+        (32, 64, 8192, 256, SPLIT_KEYS),
+    ] {
+        if only_rows.is_some_and(|v| v != rows) {
+            continue;
+        }
+        let mut a = Arena {
+            d: &mem,
+            keep: Vec::new(),
+        };
+        let pages = keys.div_ceil(page_size);
+        let page_elems = page_size * 2 * HEAD_DIM;
+        let pool = a.noise(
+            rows as usize * pages as usize * page_elems as usize * 4,
+            0xfa42,
+        );
+        let total_rows = rows * queries;
+        let row_bytes = (16 * HEAD_DIM * 2) as usize;
+        let q = a.noise(total_rows as usize * row_bytes, 0xfa43);
+        let o = a.zeroed(total_rows as usize * row_bytes);
+        let sink = a.put(&bytes_of(&[f32::NEG_INFINITY; 16]));
+        let requests: Vec<AttnRequest> = (0..rows)
+            .map(|r| AttnRequest {
+                q_start: r * queries,
+                qo_len: queries,
+                pages: (r * pages..(r + 1) * pages).collect(),
+                kv_start: 0,
+                kv_len: keys,
+            })
+            .collect();
+        let partial_rows = total_rows * keys.div_ceil(split);
+        let caps = PassCaps::with_split_keys(
+            Reduction::Split,
+            rows,
+            queries,
+            8,
+            page_size,
+            pages,
+            keys,
+            MAX_TILE,
+            split,
+        )
+        .unwrap_or_else(|e| fail(e));
+        let plan = HostPlan::with_split_keys(
+            &requests,
+            8,
+            page_size,
+            Reduction::Split,
+            partial_rows,
+            MAX_TILE,
+            split,
+        )
+        .unwrap_or_else(|e| fail(e));
+        assert_eq!(plan.passes().len(), 1);
+        let words = a.zeroed(64 << 20);
+        let (table, view) = pass_words(&plan, 0, &caps, words).unwrap_or_else(|e| fail(e));
+        // SAFETY: the table fits its 64 MiB allocation.
+        unsafe { mem.upload(words, &bytes_of(&table)) }.unwrap_or_else(|e| fail(e));
+        let mut args = Fa2Args {
+            view,
+            layer: AttnLayer {
+                k_base: pool,
+                v_base: pool + u64::from(page_elems) * 2,
+                k_page_stride: page_elems * 2,
+                v_page_stride: page_elems * 2,
+                num_kv_heads: 2,
+                page_size,
+                window_left: -1,
+                sink,
+            },
+            num_qo_heads: 16,
+            q,
+            o,
+            partials: Partials {
+                v: a.zeroed(partial_rows as usize * row_bytes),
+                s: a.zeroed(partial_rows as usize * 16 * 4),
+                rows: partial_rows,
+                heads: 16,
+            },
+            scale: 1.0 / 16.0,
+        };
+        let mut reference = Vec::new();
+        for blocks in [148u32, 296, 592, 1184, 2368, 4736, 9472, 18432] {
+            if only_blocks.is_some_and(|v| v != blocks) {
+                continue;
+            }
+            let mut scheduled = caps;
+            scheduled.shape.grid = blocks.min(caps.work_items.max(1));
+            let (_, view) = pass_words(&plan, 0, &scheduled, words).unwrap_or_else(|e| fail(e));
+            args.view = view;
+            // SAFETY: every plan index and partial lies in the allocations above.
+            let us = replayed(&mem, it, 20, &mut |_| unsafe {
+                attn.run(mem.gpu(), &args).unwrap_or_else(|e| fail(e));
+            });
+            let mut output = vec![0u8; total_rows as usize * row_bytes];
+            // SAFETY: the whole output allocation is read after synchronization.
+            unsafe { mem.download(o, &mut output) }.unwrap_or_else(|e| fail(e));
+            if reference.is_empty() {
+                reference = output;
+            } else {
+                assert!(reference == output, "attention scheduling changed bits");
+            }
+            let identical = if only_blocks.is_none() {
+                "true"
+            } else {
+                "null"
+            };
+            let grid = scheduled.shape.grid;
+            println!(
+                "{{\"bench\":\"fa2_schedule\",\"rows\":{rows},\"queries\":{queries},\"keys\":{keys},\"page_size\":{page_size},\"split\":{split},\"blocks\":{blocks},\"grid\":{grid},\"us\":{us:.2},\"identical\":{identical}}}"
             );
         }
     }

@@ -1550,3 +1550,170 @@ fn warp_permutation_matches_retained_bits() {
         );
     }
 }
+
+/// CTA scheduling preserves every partial, score and merged output, including tails.
+#[test]
+fn list_attention_schedule_matches_retained_bits() {
+    use eidola_engine_cuda::fa2_d256::{self, Fa2Args, Fa2D256, list_schedule, pass_words};
+    use eidola_engine_cuda::mimo::attention::{
+        AttnLayer, AttnRequest, HostPlan, Partials, PassCaps, Reduction,
+    };
+    use eidola_engine_cuda::{ImageSource, KernelModule};
+    let Some(su) = setup("list_attention_schedule_matches_retained_bits") else {
+        return;
+    };
+    let stream = su.gpu.stream();
+    let mut cases = vec![
+        (1u32, 1u32),
+        (2, 63),
+        (7, 64),
+        (17, 65),
+        (33, 255),
+        (129, 256),
+        (127, 257),
+        (128, 2052),
+        (256, 2052),
+        (512, 2052),
+        (1024, 2052),
+        (1052, 2052),
+        (1053, 2052),
+        (2048, 2052),
+    ];
+    cases.extend((1..=64).map(|rows| (rows, 257)));
+    for &arch in &su.archs {
+        let module =
+            KernelModule::load_from(&su.gpu, &su.dir, fa2_d256::IMAGE, ImageSource::Cubin(arch))
+                .unwrap();
+        let attn = Fa2D256::from_module(module).unwrap();
+        for &(rows, keys) in &cases {
+            for page_size in [1u32, 4] {
+                let pages = keys.div_ceil(page_size);
+                let seats = rows.min(128);
+                let page_elems = page_size * 2 * 256;
+                let mut g = Lcg(0xfa25);
+                let kv = bits(&g.bf16s(
+                    seats as usize * pages as usize * page_elems as usize * 2,
+                    2.0,
+                ));
+                let kv = stream.clone_htod(&kv).unwrap();
+                let q = stream
+                    .clone_htod(&bits(&g.bf16s(rows as usize * 16 * 256, 2.0)))
+                    .unwrap();
+                let requests: Vec<AttnRequest> = (0..rows)
+                    .map(|r| AttnRequest {
+                        q_start: r,
+                        qo_len: 1,
+                        pages: (0..pages)
+                            .map(|p| (r % seats) * pages + (p + pages / 2) % pages)
+                            .collect(),
+                        kv_start: 0,
+                        kv_len: keys,
+                    })
+                    .collect();
+                let partial_rows = rows * keys.div_ceil(fa2_d256::LIST_SPLIT_KEYS);
+                let caps = PassCaps::with_split_keys(
+                    Reduction::Split,
+                    rows,
+                    1,
+                    8,
+                    page_size,
+                    pages,
+                    keys,
+                    16,
+                    fa2_d256::LIST_SPLIT_KEYS,
+                )
+                .unwrap();
+                let plan = HostPlan::with_split_keys(
+                    &requests,
+                    8,
+                    page_size,
+                    Reduction::Split,
+                    partial_rows,
+                    16,
+                    fa2_d256::LIST_SPLIT_KEYS,
+                )
+                .unwrap();
+                assert_eq!(plan.passes().len(), 1);
+                for finite_sink in [false, true] {
+                    let sinks: Vec<f32> = (0..16u16)
+                        .map(|h| {
+                            if finite_sink {
+                                f32::from(h) / 8.0
+                            } else {
+                                f32::NEG_INFINITY
+                            }
+                        })
+                        .collect();
+                    let sink = stream.clone_htod(&sinks).unwrap();
+                    let mut results = Vec::new();
+                    for cap in [caps, list_schedule(caps)] {
+                        let (words, _) = pass_words(&plan, 0, &cap, 0).unwrap();
+                        let table = stream.clone_htod(&words).unwrap();
+                        let (_, view) = pass_words(&plan, 0, &cap, dptr(&table, stream)).unwrap();
+                        let o = stream
+                            .clone_htod(&vec![0x6b6bu16; rows as usize * 16 * 256 + 32])
+                            .unwrap();
+                        let pv = stream
+                            .clone_htod(&vec![0x6b6bu16; partial_rows as usize * 16 * 256 + 32])
+                            .unwrap();
+                        let ps = stream
+                            .clone_htod(&vec![0x3939_3939u32; partial_rows as usize * 16 + 32])
+                            .unwrap();
+                        let args = Fa2Args {
+                            view,
+                            layer: AttnLayer {
+                                k_base: dptr(&kv, stream),
+                                v_base: dptr(&kv, stream) + u64::from(page_elems) * 2,
+                                k_page_stride: page_elems * 2,
+                                v_page_stride: page_elems * 2,
+                                num_kv_heads: 2,
+                                page_size,
+                                window_left: -1,
+                                sink: dptr(&sink, stream),
+                            },
+                            num_qo_heads: 16,
+                            q: dptr(&q, stream),
+                            o: dptr(&o, stream),
+                            partials: Partials {
+                                v: dptr(&pv, stream),
+                                s: dptr(&ps, stream),
+                                rows: partial_rows,
+                                heads: 16,
+                            },
+                            scale: 1.0 / 16.0,
+                        };
+                        // SAFETY: all plan indices are inside the allocated KV and output arrays.
+                        unsafe { attn.run(&su.gpu, &args) }.unwrap();
+                        results.push((
+                            stream.clone_dtoh(&o).unwrap(),
+                            stream.clone_dtoh(&pv).unwrap(),
+                            stream.clone_dtoh(&ps).unwrap(),
+                        ));
+                    }
+                    assert!(
+                        results[0] == results[1],
+                        "{arch:?}: rows {rows}, keys {keys}, page {page_size}, sink {finite_sink}"
+                    );
+                    assert!(
+                        results[1].0[rows as usize * 16 * 256..]
+                            .iter()
+                            .all(|&v| v == 0x6b6b)
+                    );
+                    assert!(
+                        results[1].1[partial_rows as usize * 16 * 256..]
+                            .iter()
+                            .all(|&v| v == 0x6b6b)
+                    );
+                    assert!(
+                        results[1].2[partial_rows as usize * 16..]
+                            .iter()
+                            .all(|&v| v == 0x3939_3939)
+                    );
+                }
+            }
+        }
+        println!(
+            "{arch:?}: list attention scheduling preserves output and partial bits over serving and edge shapes"
+        );
+    }
+}

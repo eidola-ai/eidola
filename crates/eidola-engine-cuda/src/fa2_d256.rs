@@ -146,6 +146,19 @@ pub struct Fa2Geometry {
 /// are one per this many keys of its list. Qwen3.8's attention keeps [`SPLIT_KEYS`].
 pub const LIST_SPLIT_KEYS: u32 = 256;
 
+/// Persistent CTAs per KV head for captured single-query list attention. Each CTA owns
+/// independent partials; the absolute KV partitions and merge order are unchanged.
+pub const LIST_CTAS: u32 = 148 * 64;
+
+/// Expand a captured list pass's grid at a 16-row query tile.
+/// The reservation's work arrays and partial rows retain their original layout.
+pub fn list_schedule(mut caps: PassCaps) -> PassCaps {
+    if caps.shape.tile == 16 {
+        caps.shape.grid = caps.work_items.clamp(1, LIST_CTAS);
+    }
+    caps
+}
+
 /// The FA2 plan of `requests` at [`SPLIT_KEYS`], in passes whose partial rows fit the
 /// scratch.
 pub fn fa2_plan(requests: &[AttnRequest], g: &Fa2Geometry) -> Result<HostPlan> {

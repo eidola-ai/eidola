@@ -483,7 +483,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             return Err(CudaError::new("a fast attention of more than one pass"));
         };
         let pass_caps = match caps.and_then(|c| c.fa2) {
-            Some(c) => c,
+            Some(c) => crate::fa2_d256::list_schedule(c),
             None if caps.is_some() => {
                 return Err(CudaError::new("a fast rung without its FA2 caps"));
             }
