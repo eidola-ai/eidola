@@ -75,32 +75,24 @@
 //! Each inference turn is paid with an anonymous credit token (ACT): the
 //! client *holds* (spends) a worst-case charge estimate up front, the server
 //! computes the actual charge from real token usage, and refunds the
-//! difference. Two defects motivated this contract:
-//!
-//! 1. **Bytes-as-tokens is not an upper bound.** The old prompt-side hold
-//!    treated content bytes as tokens (`total_prompt_bytes × per-token
-//!    rate`). That over-holds ~4× for prose, but chat templates add
-//!    per-message tokens (role markers, BOS/EOS, scaffolding) beyond content
-//!    bytes, so a context of many tiny messages can have *more* real prompt
-//!    tokens than content bytes. The server's charge could then exceed the
-//!    hold — a rough failure, and with unlinkable ACTs an under-allocation
-//!    is an abuse vector.
-//! 2. **No shared, enforced formula.** The go/no-go logic must be
-//!    bit-identical on the client and the server; two independent
-//!    implementations drift.
+//! difference. Content bytes and per-message allowances bound the chargeable
+//! prompt count without tokenizing at the client or gateway. Both sides use
+//! the same integer arithmetic in [`pricing`].
 //!
 //! [`chargeable_prompt_tokens`] is the single shared formula. It is
 //! simultaneously:
 //!
-//! - **(a) the client's prompt-side hold**: the client sizes the prompt
-//!   component of its ACT spend as
-//!   `chargeable_prompt_tokens(bytes, count) × prompt_rate`;
-//! - **(b) the server's pre-flight minimum**: before calling upstream, the
-//!   server recomputes the same function of the same request and rejects any
-//!   spend that presents less;
+//! - **(a) the client's prompt-side hold bound**: every candidate rate
+//!   schedule prices this whole count. The client holds the maximum complete
+//!   candidate, including the output ceiling and fee;
+//! - **(b) the server's pre-flight hold bound**: before calling upstream, the
+//!   server recomputes that hold and rejects any spend that differs;
 //! - **(c) the server's cap on charged prompt tokens**:
 //!   `charged_prompt_tokens = min(actual_prompt_tokens,
 //!   chargeable_prompt_tokens(...))`.
+//!   That capped real count also selects the settlement tier. A declared
+//!   prefix instead bounds the prompt by its cached tokens plus new-token
+//!   budget, while fixing the number of tokens priced at the cached rate.
 //!
 //! # Safety invariants
 //!
@@ -250,7 +242,7 @@ pub const PER_REQUEST_TOKENS: u64 = 32;
 /// ```
 ///
 /// See the crate docs for the three roles this value plays (client hold,
-/// server pre-flight minimum, server charge cap) and the safety invariants.
+/// server hold check, server charge cap) and the safety invariants.
 /// Integer-exact: computed in `u128` internally (no intermediate overflow for
 /// any `u64` inputs) and saturated to `u64::MAX` on return — saturation can
 /// only ever *raise* the hold/cap, never open an under-charge.

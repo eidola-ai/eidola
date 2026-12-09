@@ -1786,16 +1786,32 @@ pub struct ModelInfo {
     pub output_budget_class: Option<OutputBudgetClass>,
     /// What the backend declares this model can do.
     pub capabilities: ModelCapabilities,
-    /// Credits charged per prompt token. Credits are micro-USD-denominated,
+    /// Base credits per prompt token, below any `prompt_tiers` threshold.
+    /// Credits are micro-USD-denominated,
     /// so this is numerically the same as USD per million prompt tokens.
     /// Zero for per-request-priced models.
     pub prompt_credits_per_token: f64,
-    /// Credits charged per completion token (see
+    /// Base credits per completion token (see
     /// [`prompt_credits_per_token`](Self::prompt_credits_per_token)).
     pub completion_credits_per_token: f64,
     /// Flat per-request price for models that charge per request rather
     /// than per token (e.g. transcription); `None` for token-priced models.
     pub request_credits: Option<f64>,
+    /// Whole-request replacement rates at inclusive real prompt lengths, as
+    /// counted by the engine. Empty for flat pricing. The fields above
+    /// describe the base price.
+    #[serde(default)]
+    pub prompt_tiers: Vec<ModelPriceTier>,
+}
+
+/// A model's public real-prompt-token tier, in credits per token for display.
+/// Request charging uses the integer rates through the shared contract.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ModelPriceTier {
+    pub prompt_tokens_gte: u64,
+    pub prompt_credits_per_token: f64,
+    pub cached_prompt_credits_per_token: Option<f64>,
+    pub completion_credits_per_token: f64,
 }
 
 /// What a backend declares a model can do.
@@ -6212,6 +6228,20 @@ impl Inner {
                     .per_request
                     .as_ref()
                     .map(ScaledPriceInfo::credits_per_unit),
+                prompt_tiers: m
+                    .pricing
+                    .prompt_tiers
+                    .iter()
+                    .map(|tier| ModelPriceTier {
+                        prompt_tokens_gte: tier.prompt_tokens_gte,
+                        prompt_credits_per_token: tier.per_prompt_token.credits_per_unit(),
+                        cached_prompt_credits_per_token: tier
+                            .per_cached_prompt_token
+                            .as_ref()
+                            .map(ScaledPriceInfo::credits_per_unit),
+                        completion_credits_per_token: tier.per_completion_token.credits_per_unit(),
+                    })
+                    .collect(),
                 id: m.id,
             })
             .collect())
@@ -10478,8 +10508,8 @@ impl Inner {
             },
             None => counted_prompt(&prep.messages, &prep.tool_schemas),
         };
-        // The declaration is decided first: it does not depend on the
-        // ceiling, and the rung is a function of the prompt it prices.
+        // The declaration fixes the bound; the rung covers every rate
+        // schedule reachable within it.
         if prep.continues_automatically {
             prep.max_completion_tokens =
                 ladder_ceiling(prep.output_limit, prompt, &pricing, prep.answer.generated);
@@ -17842,6 +17872,16 @@ struct ModelPricingInfo {
     /// Present only for models priced per request (e.g. transcription).
     #[serde(default)]
     per_request: Option<ScaledPriceInfo>,
+    #[serde(default)]
+    prompt_tiers: Vec<PromptPriceTierInfo>,
+}
+
+#[derive(Deserialize)]
+struct PromptPriceTierInfo {
+    prompt_tokens_gte: u64,
+    per_prompt_token: ScaledPriceInfo,
+    per_cached_prompt_token: Option<ScaledPriceInfo>,
+    per_completion_token: ScaledPriceInfo,
 }
 
 #[derive(Deserialize)]
@@ -20795,7 +20835,7 @@ async fn execute_tool_calls(
 pub(crate) struct ChargePricing {
     /// The per-token rates, or `None` when the catalog's do not convert
     /// exactly onto the shared scale.
-    rates: Option<eidola_common::pricing::TokenRates>,
+    rates: Option<eidola_common::pricing::TokenPricing>,
     /// `(value, scale_factor)` of a flat per-request price, for a model the
     /// catalog prices per request rather than per token.
     per_request: Option<(u128, u128)>,
@@ -20815,14 +20855,32 @@ fn rate_on_shared_scale(price: &ScaledPriceInfo) -> Option<u64> {
 impl ChargePricing {
     fn from_catalog(pricing: &ModelPricingInfo) -> Self {
         let rates = (|| {
-            Some(eidola_common::pricing::TokenRates {
+            let base = eidola_common::pricing::TokenRates {
                 prompt: rate_on_shared_scale(&pricing.per_prompt_token)?,
                 cached_prompt: match &pricing.per_cached_prompt_token {
                     Some(price) => Some(rate_on_shared_scale(price)?),
                     None => None,
                 },
                 completion: rate_on_shared_scale(&pricing.per_completion_token)?,
-            })
+            };
+            let tiers = pricing
+                .prompt_tiers
+                .iter()
+                .map(|tier| {
+                    Some(eidola_common::pricing::PromptTier {
+                        prompt_tokens_gte: tier.prompt_tokens_gte,
+                        rates: eidola_common::pricing::TokenRates {
+                            prompt: rate_on_shared_scale(&tier.per_prompt_token)?,
+                            cached_prompt: match &tier.per_cached_prompt_token {
+                                Some(price) => Some(rate_on_shared_scale(price)?),
+                                None => None,
+                            },
+                            completion: rate_on_shared_scale(&tier.per_completion_token)?,
+                        },
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            eidola_common::pricing::TokenPricing::new(base, &tiers)
         })();
         Self {
             rates,
@@ -20837,25 +20895,26 @@ impl ChargePricing {
     #[cfg(test)]
     pub(crate) fn per_token(prompt: u64, cached_prompt: Option<u64>, completion: u64) -> Self {
         Self {
-            rates: Some(eidola_common::pricing::TokenRates {
-                prompt,
-                cached_prompt,
-                completion,
-            }),
+            rates: Some(eidola_common::pricing::TokenPricing::flat(
+                eidola_common::pricing::TokenRates {
+                    prompt,
+                    cached_prompt,
+                    completion,
+                },
+            )),
             per_request: None,
         }
     }
 
-    /// The per-token rates of a model priced per token, `None` for one priced
-    /// per request or whose rates cannot be priced.
-    fn token_rates(&self) -> Option<eidola_common::pricing::TokenRates> {
+    /// The complete per-token schedule, absent for flat or invalid prices.
+    fn token_pricing(&self) -> Option<eidola_common::pricing::TokenPricing> {
         self.per_request.is_none().then_some(self.rates).flatten()
     }
 
     /// Whether a request to this model may declare a cached prefix: it is
     /// priced per token and sells a cached-prompt rate.
     fn sells_cached_prompt(&self) -> bool {
-        self.per_request.is_none() && self.rates.is_some_and(|r| r.cached_prompt.is_some())
+        self.per_request.is_none() && self.rates.is_some_and(|r| r.sells_cached_prompt())
     }
 
     /// The hold of one request whose prompt is priced as `prompt` and whose
@@ -20865,8 +20924,8 @@ impl ChargePricing {
     /// A model priced per request costs the request fee and its flat price
     /// whatever the request holds, rounded up exactly as the gateway rounds
     /// it; that branch comes first and nothing else is consulted, as there.
-    /// Otherwise the fee, the prompt at its limit and the completion at its
-    /// ceiling (`pricing::token_hold`). `0` for a model that cannot be priced
+    /// Otherwise the maximum full-bound candidate across all reachable
+    /// schedules (`pricing::TokenPricing::hold`). `0` for a model that cannot be priced
     /// (a flat price with no scale, rates that do not convert, a declared
     /// prompt with no cached rate), which every caller refuses rather than
     /// sends.
@@ -20880,7 +20939,7 @@ impl ChargePricing {
             };
         }
         self.rates
-            .and_then(|rates| pricing::token_hold(&rates, prompt, u64::from(max_completion_tokens)))
+            .and_then(|rates| rates.hold(prompt, u64::from(max_completion_tokens)))
             .unwrap_or(0)
     }
 }
@@ -20937,6 +20996,118 @@ mod charge_pricing_tests {
 
     fn messages(prompt: &str) -> Vec<serde_json::Value> {
         vec![serde_json::json!({ "role": "user", "content": prompt })]
+    }
+
+    #[test]
+    fn tiered_catalog_holds_and_ceiling_cover_every_reachable_schedule() {
+        let row: ModelPricingInfo = serde_json::from_str(include_str!(
+            "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
+        ))
+        .unwrap();
+        let pricing = ChargePricing::from_catalog(&row);
+        // These golden holds are also checked by the gateway using the same
+        // wire fixture. At 4001, the middle tier still dominates output cost.
+        for (length, counted_hold, declared_hold) in [
+            (2000, 3100, 1601),
+            (2001, 5802, 2802),
+            (4000, 9800, 3802),
+            (4001, 17029, 5029),
+            (4002, 17033, 5030),
+        ] {
+            assert_eq!(
+                pricing.hold(
+                    Prompt::Counted {
+                        chargeable_tokens: length
+                    },
+                    100
+                ),
+                counted_hold
+            );
+            assert_eq!(
+                pricing.hold(
+                    Prompt::Declared {
+                        cached_tokens: length - 1,
+                        new_tokens: 1
+                    },
+                    100
+                ),
+                declared_hold
+            );
+        }
+        let long = Prompt::Counted {
+            chargeable_tokens: 4001,
+        };
+        assert_eq!(pricing.hold(long, 8192), 1000 + 4001 * 2 + 8192 * 8);
+        assert_eq!(
+            ladder_ceiling(
+                32768,
+                Prompt::Counted {
+                    chargeable_tokens: 4000
+                },
+                &pricing,
+                0
+            ),
+            8192
+        );
+        // 4001 * 1 cached credit exceeds 8192 * 0.25 output credits.
+        assert_eq!(
+            ladder_ceiling(
+                32768,
+                Prompt::Counted {
+                    chargeable_tokens: 4001
+                },
+                &pricing,
+                0
+            ),
+            16384
+        );
+        for malformed in ["duplicate", "too_many", "inexact", "no_scale"] {
+            let mut wire: serde_json::Value = serde_json::from_str(include_str!(
+                "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
+            ))
+            .unwrap();
+            match malformed {
+                "duplicate" => wire["prompt_tiers"][1]["prompt_tokens_gte"] = 2001.into(),
+                "too_many" => {
+                    let extra = wire["prompt_tiers"][1].clone();
+                    wire["prompt_tiers"].as_array_mut().unwrap().push(extra);
+                }
+                "inexact" => {
+                    wire["prompt_tiers"][0]["per_completion_token"]["scale_factor"] = 3.into()
+                }
+                "no_scale" => {
+                    wire["prompt_tiers"][0]["per_completion_token"]["scale_factor"] = 0.into()
+                }
+                _ => unreachable!(),
+            }
+            let row = serde_json::from_value(wire).unwrap();
+            assert_eq!(
+                ChargePricing::from_catalog(&row).hold(
+                    Prompt::Counted {
+                        chargeable_tokens: 1
+                    },
+                    1
+                ),
+                0,
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_byte_bound_holds_every_possible_real_token_tier() {
+        let mut row: ModelPricingInfo = serde_json::from_str(include_str!(
+            "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
+        ))
+        .unwrap();
+        row.prompt_tiers.truncate(1);
+        row.prompt_tiers[0].prompt_tokens_gte = 262_145;
+        let prompt = counted_prompt(&messages(&"cat ".repeat(100_000)), &[]);
+        assert!(prompt.token_limit() > 262_145);
+        assert_eq!(
+            ChargePricing::from_catalog(&row).hold(prompt, 8192),
+            FEE + u128::from(prompt.token_limit()) * 2 + 8192 * 8
+        );
     }
 
     /// REGRESSION: **a flat-priced model is held at its flat price**, and
@@ -22054,11 +22225,10 @@ fn ceiling_rungs(limit: u64) -> Vec<u64> {
 /// numbers (`limit`, its declared output limit within its window, and
 /// `pricing`, its published prices).
 ///
-/// - **Wanted**: the smallest rung whose price at the completion rate is at
-///   least the price of reading the request's priced prompt
-///   (`Prompt::token_limit`) at the cached rate (the prompt rate where the
-///   model sells none), and which is at least `generated`; the top rung where
-///   none is.
+/// - **Wanted**: the smallest rung that covers the price of reading the
+///   prompt bound at the cached rate (prompt rate when none is sold), at the
+///   completion rate of every reachable schedule, and is at least `generated`.
+///   Use the top rung when none qualifies.
 /// - **Fit**: while the request's hold at that rung exceeds one standard token
 ///   ([`DEFAULT_ALLOCATION_CREDITS`]) and a lower rung exists, one rung lower.
 /// - Never more than `limit − generated` (and never zero).
@@ -22077,16 +22247,19 @@ pub(crate) fn ladder_ceiling(
     let limit = u64::from(limit);
     let remaining = limit.saturating_sub(generated).max(1);
     let ceiling = |rung: u64| u32::try_from(rung.min(remaining)).unwrap_or(u32::MAX);
-    let Some(rates) = pricing.token_rates() else {
+    let Some(schedule) = pricing.token_pricing() else {
         return ceiling(remaining);
     };
     let rungs = ceiling_rungs(limit);
-    let read =
-        u128::from(prompt.token_limit()) * u128::from(rates.cached_prompt.unwrap_or(rates.prompt));
     let mut at = rungs
         .iter()
         .position(|&rung| {
-            u128::from(rung) * u128::from(rates.completion) >= read && rung >= generated
+            rung >= generated
+                && schedule.rates_within_bound(prompt).all(|rates| {
+                    let read = u128::from(prompt.token_limit())
+                        * u128::from(rates.cached_prompt.unwrap_or(rates.prompt));
+                    u128::from(rung) * u128::from(rates.completion) >= read
+                })
         })
         .unwrap_or(rungs.len() - 1);
     while at > 0 && pricing.hold(prompt, ceiling(rungs[at])) > DEFAULT_ALLOCATION_CREDITS as u128 {
@@ -22380,11 +22553,13 @@ mod ceiling_and_continuation_tests {
     #[test]
     fn a_flat_or_unpriceable_model_asks_for_what_remains() {
         let flat = ChargePricing {
-            rates: Some(eidola_common::pricing::TokenRates {
-                prompt: SF,
-                cached_prompt: None,
-                completion: SF,
-            }),
+            rates: Some(eidola_common::pricing::TokenPricing::flat(
+                eidola_common::pricing::TokenRates {
+                    prompt: SF,
+                    cached_prompt: None,
+                    completion: SF,
+                },
+            )),
             per_request: Some((5, 1)),
         };
         assert_eq!(ladder_ceiling(131_072, counted(10), &flat, 0), 131_072);

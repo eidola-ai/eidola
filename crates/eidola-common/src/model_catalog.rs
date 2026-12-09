@@ -34,6 +34,9 @@
 //!   it is the top of the ladder of completion ceilings a request is held
 //!   at, so a row without one would be held and served at its whole
 //!   context window;
+//! - at most two whole-request prompt-length tiers, only beside a per-token
+//!   price: positive, increasing thresholds within the context, finite
+//!   non-negative rates, and the same cached-rate availability as the base;
 //! - the lifecycle is consistent: `deprecated` carries `retire_after`
 //!   (`YYYY-MM-DD`), `current` does not.
 //!
@@ -85,7 +88,20 @@ pub struct Row {
     /// higher than its input price. `None` means a request to this model
     /// cannot declare a cached prefix.
     pub cached_input_per_m: Option<f64>,
+    /// Whole-request rates at inclusive real prompt lengths, in increasing order.
+    pub prompt_tiers: Vec<PromptTier>,
     pub lifecycle: Lifecycle,
+}
+
+/// Rates in USD per million tokens at an inclusive real-prompt-token threshold.
+/// Cached pricing must be present exactly when the base price sells it.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptTier {
+    pub prompt_tokens_gte: u64,
+    pub input_per_m: f64,
+    pub cached_input_per_m: Option<f64>,
+    pub output_per_m: f64,
 }
 
 /// One file the weights hash covers.
@@ -165,6 +181,8 @@ struct RawPrice {
     output_per_m: Option<f64>,
     cached_input_per_m: Option<f64>,
     per_request: Option<f64>,
+    #[serde(default)]
+    prompt_tiers: Vec<PromptTier>,
 }
 
 #[derive(Deserialize)]
@@ -363,6 +381,35 @@ pub fn parse(path: &str, bytes: &[u8]) -> Result<Row, String> {
         ));
     }
 
+    let prompt_tiers = raw.price.prompt_tiers;
+    if prompt_tiers.len() > 2
+        || (!prompt_tiers.is_empty() && !matches!(price, Price::PerToken { .. }))
+    {
+        return Err(at(
+            "price.prompt_tiers takes at most two tiers, only beside a per-token price",
+        ));
+    }
+    let mut previous = 0;
+    for tier in &prompt_tiers {
+        if tier.prompt_tokens_gte <= previous || tier.prompt_tokens_gte > caps.context_length {
+            return Err(at(
+                "price.prompt_tiers thresholds must be positive, strictly increasing and within context_length",
+            ));
+        }
+        if !usable(tier.input_per_m)
+            || !usable(tier.output_per_m)
+            || tier.cached_input_per_m.is_some() != cached_input_per_m.is_some()
+            || tier
+                .cached_input_per_m
+                .is_some_and(|cached| !usable(cached) || cached > tier.input_per_m)
+        {
+            return Err(at(
+                "price.prompt_tiers rates must be finite and non-negative; cached_input_per_m must match the base price's availability and be no higher than input_per_m",
+            ));
+        }
+        previous = tier.prompt_tokens_gte;
+    }
+
     let lifecycle = match (raw.lifecycle.status.as_str(), raw.lifecycle.retire_after) {
         ("current", None) => Lifecycle::Current,
         ("current", Some(_)) => {
@@ -409,6 +456,7 @@ pub fn parse(path: &str, bytes: &[u8]) -> Result<Row, String> {
         output_budget_class: caps.output_budget_class,
         price,
         cached_input_per_m,
+        prompt_tiers,
         lifecycle,
     })
 }

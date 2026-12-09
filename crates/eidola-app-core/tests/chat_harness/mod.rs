@@ -821,6 +821,8 @@ pub struct MockConfig {
     /// `None` — the default — publishes none: the model sells no cached rate
     /// and no request to it may declare a cached prefix.
     pub cached_prompt_price: Option<(u64, u64)>,
+    /// Whole-request tiers published for the primary model.
+    pub prompt_tiers: Vec<serde_json::Value>,
     /// Answer keyed chat requests as an engine with a prefix cache: each
     /// answer reports `base + bytes / 4 + 10 × messages` prompt tokens, over
     /// the bytes the pricing walk counts (the mock's own count: a prompt's
@@ -1139,6 +1141,7 @@ impl Default for MockConfig {
             key_swap: KeySwap::default(),
             omit_previous_key: Arc::default(),
             cached_prompt_price: None,
+            prompt_tiers: Vec::new(),
             engine_prompt_tokens: None,
             refuse_next_declared: RefuseNextDeclared::default(),
             context_length: None,
@@ -4957,48 +4960,60 @@ fn worst_case_cost(config: &MockConfig, request: &serde_json::Value) -> Option<u
         .as_array()?
         .iter()
         .find(|row| row.get("id").and_then(|id| id.as_str()) == Some(model))?;
-    let price = |key: &str| -> Option<(u128, u128)> {
-        let p = row.get("pricing")?.get(key)?;
-        Some((
-            u128::from(p.get("value")?.as_u64()?),
-            u128::from(p.get("scale_factor")?.as_u64()?),
-        ))
-    };
-    if let Some((value, scale)) = price("per_request") {
-        return Some(REQUEST_FEE + value.div_ceil(scale));
-    }
-    let (prompt_rate, prompt_scale) = price("per_prompt_token")?;
-    let (completion_rate, completion_scale) = price("per_completion_token")?;
-    let completion = request
-        .get("max_completion_tokens")
-        .and_then(|m| m.as_u64())
-        .or_else(|| row.get("max_output_tokens").and_then(|m| m.as_u64()))
-        .or_else(|| row.get("context_length").and_then(|m| m.as_u64()))?;
-    let completion_credits = (u128::from(completion) * completion_rate).div_ceil(completion_scale);
-    // A declared prompt: its cached part at the cached rate and the rest of
-    // its budget at the prompt rate. A model that sells no cached rate cannot
-    // price one, and no hold matches.
-    if let Some(declared) = request.get("cached_prefix") {
-        let cached = u128::from(declared.get("cached_tokens")?.as_u64()?);
-        let new = u128::from(declared.get("new_tokens")?.as_u64()?);
-        let Some((cached_rate, cached_scale)) = price("per_cached_prompt_token") else {
-            return Some(0);
-        };
-        return Some(
-            REQUEST_FEE
-                + (cached * cached_rate).div_ceil(cached_scale)
-                + (new * prompt_rate).div_ceil(prompt_scale)
-                + completion_credits,
-        );
-    }
     let messages = request.get("messages")?.as_array()?;
     let tools = request
         .get("tools")
         .and_then(|t| t.as_array())
         .map(Vec::as_slice);
-    let prompt =
-        u128::from(eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens());
-    Some(REQUEST_FEE + (prompt * prompt_rate).div_ceil(prompt_scale) + completion_credits)
+    let length = match request.get("cached_prefix") {
+        Some(prefix) => prefix["cached_tokens"].as_u64()? + prefix["new_tokens"].as_u64()?,
+        None => eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens(),
+    };
+    let base = row.get("pricing")?;
+    if let Some(flat) = base.get("per_request") {
+        return Some(
+            REQUEST_FEE
+                + u128::from(flat["value"].as_u64()?)
+                    .div_ceil(u128::from(flat["scale_factor"].as_u64()?)),
+        );
+    }
+    let completion = request
+        .get("max_completion_tokens")
+        .and_then(|m| m.as_u64())
+        .or_else(|| row.get("max_output_tokens").and_then(|m| m.as_u64()))
+        .or_else(|| row.get("context_length").and_then(|m| m.as_u64()))?;
+    // Independently price each complete schedule at the same request bounds.
+    let hold_at = |selected: &serde_json::Value| -> Option<u128> {
+        let term = |key: &str, tokens: u64| -> Option<u128> {
+            let price = selected.get(key)?;
+            Some(
+                (u128::from(tokens) * u128::from(price["value"].as_u64()?))
+                    .div_ceil(u128::from(price["scale_factor"].as_u64()?)),
+            )
+        };
+        let prompt = if let Some(prefix) = request.get("cached_prefix") {
+            term("per_cached_prompt_token", prefix["cached_tokens"].as_u64()?)?
+                + term("per_prompt_token", prefix["new_tokens"].as_u64()?)?
+        } else {
+            term("per_prompt_token", length)?
+        };
+        Some(REQUEST_FEE + prompt + term("per_completion_token", completion)?)
+    };
+    // An unpriceable declaration must fail the hold check, never skip it.
+    let Some(mut hold) = hold_at(base) else {
+        return Some(0);
+    };
+    if let Some(tiers) = base.get("prompt_tiers").and_then(|t| t.as_array()) {
+        for tier in tiers {
+            if tier["prompt_tokens_gte"].as_u64()? <= length {
+                let Some(candidate) = hold_at(tier) else {
+                    return Some(0);
+                };
+                hold = hold.max(candidate);
+            }
+        }
+    }
+    Some(hold)
 }
 
 /// The context window [`MODEL`]'s row declares, in tokens.
@@ -5048,6 +5063,9 @@ fn models_body(config: &MockConfig) -> String {
     if let Some((value, scale_factor)) = config.cached_prompt_price {
         primary["pricing"]["per_cached_prompt_token"] =
             serde_json::json!({ "value": value, "scale_factor": scale_factor });
+    }
+    if !config.prompt_tiers.is_empty() {
+        primary["pricing"]["prompt_tiers"] = serde_json::json!(config.prompt_tiers);
     }
     if let Some(sha256) = config
         .published_sha256

@@ -1587,6 +1587,7 @@ fn catalog_model() -> Model {
             },
         },
         pricing: ModelPricing {
+            prompt_tiers: Vec::new(),
             per_prompt_token: price(crate::backend::PRICING_SCALE_FACTOR),
             per_completion_token: price(2 * crate::backend::PRICING_SCALE_FACTOR),
             per_cached_prompt_token: Some(price(crate::backend::PRICING_SCALE_FACTOR / 4)),

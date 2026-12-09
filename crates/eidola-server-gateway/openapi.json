@@ -571,7 +571,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/CachedPrefix",
-                "description": "The prompt's declared cached prefix (`eidola_common::engine_protocol::\nCachedPrefix`): its first `cached_tokens` tokens are in the engine's\nprefix cache under this request's `cache_key`, and it has at most\n`new_tokens` after them. The request is held and charged by exactly\nthese numbers, the cached part at `per_cached_prompt_token`, and the\nengine refuses it before computing anything unless both hold (`409`,\n`cached_prefix_missing` or `prompt_budget_exceeded`). It needs a\n`cache_key`, at least one cached token, and a model that sells a\ncached rate."
+                "description": "The prompt's declared cached prefix (`eidola_common::engine_protocol::\nCachedPrefix`): its first `cached_tokens` tokens are in the engine's\nprefix cache under this request's `cache_key`, and it has at most\n`new_tokens` after them. The cached part is priced by this declaration;\nnew tokens are held at the budget and charged at reported usage within\nit. Tier selection uses the reported total capped at cached plus new.\nThe engine refuses it before computing anything unless both hold (`409`,\n`cached_prefix_missing` or `prompt_budget_exceeded`). It needs a\n`cache_key`, at least one cached token, and a model that sells a\ncached rate."
               },
               {
                 "type": "null"
@@ -1334,6 +1334,14 @@
                 "type": "null"
               }
             ]
+          },
+          "prompt_tiers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PromptPriceTier"
+            },
+            "description": "At most two whole-request rate replacements, in increasing inclusive\nreal-prompt-token order, as counted by the engine. Holds cover the\nbase and all tiers reachable within the request's prompt bound;\nsettlement selects by the reported count capped at that bound.",
+            "maxItems": 2
           }
         }
       },
@@ -1449,6 +1457,38 @@
           "supported": {
             "type": "boolean",
             "description": "Whether requests may carry a `cache_key`."
+          }
+        }
+      },
+      "PromptPriceTier": {
+        "type": "object",
+        "description": "Whole-request rates at an inclusive real-prompt-token threshold. Cached\npricing is present exactly when the base price sells it.",
+        "required": [
+          "prompt_tokens_gte",
+          "per_prompt_token",
+          "per_completion_token"
+        ],
+        "properties": {
+          "per_cached_prompt_token": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ScaledPrice"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "per_completion_token": {
+            "$ref": "#/components/schemas/ScaledPrice"
+          },
+          "per_prompt_token": {
+            "$ref": "#/components/schemas/ScaledPrice"
+          },
+          "prompt_tokens_gte": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 1
           }
         }
       },
