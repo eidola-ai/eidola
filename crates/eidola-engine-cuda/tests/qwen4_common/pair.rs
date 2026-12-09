@@ -47,7 +47,7 @@ pub fn fixture() -> Arc<Qwen4Model> {
     static MODEL: OnceLock<Arc<Qwen4Model>> = OnceLock::new();
     MODEL
         .get_or_init(|| {
-            let dir = derive_fixture(None);
+            let dir = derive_fixture(None, None);
             Arc::new(load_reference(&dir, Ok).expect("the derived fixture"))
         })
         .clone()
@@ -66,7 +66,7 @@ pub fn fixture_d256() -> Arc<Qwen4Model> {
     static MODEL: OnceLock<Arc<Qwen4Model>> = OnceLock::new();
     MODEL
         .get_or_init(|| {
-            let dir = derive_fixture(Some(FAST_HEAD_DIM));
+            let dir = derive_fixture(Some(FAST_HEAD_DIM), None);
             Arc::new(load_reference(&dir, Ok).expect("the derived fixture"))
         })
         .clone()
@@ -117,9 +117,14 @@ fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../eidola-engine-model/tests/fixtures/qwen4_tiny")
 }
 
+/// A model with an odd indexer width and matching projection and norm tensors.
+pub fn odd_indexer_fixture() -> Qwen4Model {
+    load_reference(&derive_fixture(None, Some(65)), Ok).expect("the odd-width fixture")
+}
+
 /// The derived fixture's directory (`config.json`, `model.safetensors`): [`fixture`]'s,
-/// or with `head_dim` [`fixture_d256`]'s widening to it.
-pub fn derive_fixture(head_dim: Option<usize>) -> PathBuf {
+/// or with `head_dim` [`fixture_d256`]'s widening to it, and an optional indexer width.
+pub fn derive_fixture(head_dim: Option<usize>, index_dim: Option<usize>) -> PathBuf {
     let src = fixture_dir();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -150,6 +155,11 @@ pub fn derive_fixture(head_dim: Option<usize>) -> PathBuf {
         text["head_dim"] = hd.into();
         text["partial_rotary_factor"] = factor.into();
         text["rope_parameters"]["partial_rotary_factor"] = factor.into();
+    }
+    let old_index_dim =
+        usize::try_from(text["indexer_head_dim"].as_u64().expect("index dim")).expect("small");
+    if let Some(dim) = index_dim {
+        text["indexer_head_dim"] = dim.into();
     }
     std::fs::write(
         out.join("config.json"),
@@ -228,6 +238,25 @@ pub fn derive_fixture(head_dim: Option<usize>) -> PathBuf {
         if name.ends_with("mlp.experts.0.gate_proj.weight") {
             let row = t.len() / shape[0];
             t[..128 * row].fill(0);
+        }
+        if let Some(dim) = index_dim
+            && (name.ends_with("indexer.index_qk_proj.weight")
+                || name.ends_with("indexer.q_layernorm.weight")
+                || name.ends_with("indexer.k_layernorm.weight"))
+        {
+            let row = t.len() / shape[0];
+            let heads = shape[0] / old_index_dim;
+            let mut w = Vec::with_capacity(heads * dim * row);
+            for head in 0..heads {
+                for i in 0..dim {
+                    let r = head * old_index_dim + i % old_index_dim;
+                    w.extend_from_slice(&t[r * row..(r + 1) * row]);
+                }
+            }
+            let mut new_shape = shape.clone();
+            new_shape[0] = heads * dim;
+            meta["shape"] = serde_json::json!(new_shape);
+            t = w;
         }
         tensors.push((name.clone(), meta, t));
     }

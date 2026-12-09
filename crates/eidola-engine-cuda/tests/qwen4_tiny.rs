@@ -41,10 +41,13 @@ fn qwen4_tiny_scenarios_on_the_device() {
     eprintln!("ok      past_the_budget");
     scenarios::drafts_across_flushes(&make);
     eprintln!("ok      drafts_across_flushes");
+    scenarios::drafts_across_scrubs(&make);
+    eprintln!("ok      drafts_across_scrubs");
     for path in [DecodePath::Direct, DecodePath::Replay] {
         let n = qwen4_common::pair::on_path(path, || {
             scenarios::chunkings(&make);
             scenarios::drafts_across_flushes(&make);
+            scenarios::drafts_across_scrubs(&make);
             scenarios::past_the_budget(&make);
             scenarios::hits_and_pressure(&make);
         });

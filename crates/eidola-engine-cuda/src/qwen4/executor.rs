@@ -372,9 +372,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 "the n-gram convolution's taps past the kernels'",
             ));
         }
-        if !(cfg.block_size as usize).is_multiple_of(ix.group) {
+        if !ix.head_dim.is_multiple_of(2) {
             return Err(CudaError::new(
-                "the block size is a multiple of the indexer's group",
+                "indexer head dim must be even for word-sized copies and encryption",
+            ));
+        }
+        if cfg.block_size == 0 || !(cfg.block_size as usize).is_multiple_of(ix.group) {
+            return Err(CudaError::new(
+                "the block size must be a positive multiple of the indexer's group",
             ));
         }
         let kinds: Vec<LayerKind> = c.layers.iter().map(|l| l.kind).collect();
@@ -1826,6 +1831,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// and tests. On a device error the host tier is still zeroed, and the first error is
     /// returned.
     pub fn scrub_all(&mut self) -> Result<()> {
+        self.scratch.scrubbed();
         let mut ranges = self.scratch.ranges();
         ranges.extend(self.rung_tables());
         ranges.extend(self.pools.device_ranges());
