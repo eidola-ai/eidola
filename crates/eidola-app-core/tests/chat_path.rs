@@ -2259,9 +2259,11 @@ fn a_second_key_for_a_seen_epoch_is_refused_until_the_next_epoch() {
         let deadline = config.key_deadline.clone();
         let (mock, core, _dir) = setup(config);
         with_account(&core);
-        // An epoch boundary a few seconds from now, on week-long epochs (a
-        // key's acceptance has to outlast the spend margin).
-        let (boundary, calendar) = deadline.issuing_ends_in(&core, 6, WEEK_SECS as u64, false);
+        // An epoch boundary ten seconds from now, on week-long epochs (a
+        // key's acceptance has to outlast the spend margin): whole seconds
+        // from a clock read, so at least nine for the four requests below
+        // that must all land inside the epoch on a loaded machine.
+        let (boundary, calendar) = deadline.issuing_ends_in(&core, 10, WEEK_SECS as u64, false);
 
         let first = core
             .runtime()
