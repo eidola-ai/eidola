@@ -1,0 +1,667 @@
+//! The Qwen4 fast profile's CUTLASS instances.
+//!
+//! On a device, for the device's own image and the family image:
+//!
+//! - `fast_bf16_configs_agree`: the BF16-output GEMM gives every element the f32 GEMM's
+//!   value rounded to BF16, for a row alone and in a batch; and the split BF16 GEMM at each
+//!   projection's split gives, in each part, the unsplit f32 GEMM over that range of K, so
+//!   its consumer's sum in split order is a pure function of the row.
+//! - `fast_moe_configs_agree`: over routings with one row in an expert, 300 rows in one
+//!   expert, empty experts and every count of rows sharing a tile, the grouped FP8 GEMM
+//!   gives each routed row the bits the dense swapped GEMM (32-row tile) gives that row
+//!   alone against its expert, so a row's output never depends on which rows share its
+//!   experts; and it writes no row outside the groups.
+//!
+//! Skipped, saying so, without a device or `EIDOLA_ENGINE_KERNELS_DIR`. Without one, the
+//! host checks below hold the plan: each projection's split, fixed by its weight's shape,
+//! and the expert groups' layout over the experts' row space.
+
+mod qwen4_common;
+
+use cudarc::driver::CudaSlice;
+use eidola_engine_cuda::bf16;
+use eidola_engine_cuda::launch::dptr;
+use eidola_engine_cuda::mimo::gemm::{Gemm, GemmArgs, GemmKind, SwapTile};
+use eidola_engine_cuda::mimo::gemm_grouped::{
+    GROUPED_KERNEL, GroupArray, GroupArrays, GroupedArgs, GroupedGemm, workspace_bytes,
+};
+use eidola_engine_cuda::qwen4::cutlass::{EXPERT_ROW_ALIGN, ExpertGemm, bf16_kind};
+use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
+use qwen4_common::{Lcg, bits, setup};
+
+// ---- host checks ----
+
+/// The BF16 projections' shapes `(n, k)` with BF16 output, and those whose f32 parts
+/// their consumer sums, with their splits.
+const BF16_OUT_SHAPES: [(u32, u32); 5] = [
+    (12352, 2048),
+    (10240, 2048),
+    (9856, 2048),
+    (8192, 256),
+    (256, 128),
+];
+const SPLIT_SHAPES: [((u32, u32), u32); 3] =
+    [((2048, 4096), 4), ((260, 8192), 16), ((2048, 512), 1)];
+
+#[test]
+fn bf16_split_is_fixed_by_the_weight_shape() {
+    let args = |m, (n, k): (u32, u32)| GemmArgs {
+        m,
+        n,
+        k,
+        a: 0,
+        b: 0,
+        d: 0,
+        sfa: 0,
+        sfb: 0,
+        alpha: 1.0,
+    };
+    for shape in BF16_OUT_SHAPES {
+        assert_eq!(bf16_kind(shape.0, shape.1), GemmKind::Bf16Out, "{shape:?}");
+    }
+    for (shape, splits) in SPLIT_SHAPES {
+        assert_eq!(
+            bf16_kind(shape.0, shape.1),
+            GemmKind::Bf16Split(splits),
+            "{shape:?}"
+        );
+    }
+    // Every choice runs at every row count: the kind never depends on the rows.
+    for shape in BF16_OUT_SHAPES
+        .into_iter()
+        .chain(SPLIT_SHAPES.map(|(s, _)| s))
+    {
+        let kind = bf16_kind(shape.0, shape.1);
+        for m in [1, 2, 3, 31, 32, 33, 128, 300, 4096] {
+            kind.check(&args(m, shape))
+                .unwrap_or_else(|e| panic!("{shape:?} at {m} rows: {e}"));
+        }
+    }
+    // A split that does not divide K into 16-byte rows is refused.
+    assert!(
+        GemmKind::Bf16Split(3)
+            .check(&args(1, (2048, 4096)))
+            .is_err()
+    );
+    assert!(
+        GemmKind::Bf16Split(4)
+            .check(&args(1, (2046, 4096)))
+            .is_err()
+    );
+}
+
+#[test]
+fn bf16_split_rejects_overflowing_splits() {
+    let args = GemmArgs {
+        m: 1,
+        n: 2048,
+        k: 4096,
+        a: 1 << 40,
+        b: 2 << 40,
+        d: 3 << 40,
+        sfa: 0,
+        sfb: 0,
+        alpha: 1.0,
+    };
+    for splits in [1, 4, 512] {
+        GemmKind::Bf16Split(splits).check(&args).unwrap();
+    }
+    for splits in [0, 3, 513, 0x2000_0000, 0x2000_0001, u32::MAX] {
+        let kind = GemmKind::Bf16Split(splits);
+        assert!(kind.check(&args).is_err(), "{splits}");
+        assert!(
+            kind.params_with(&args, 148, |_| panic!("invalid split reached TMA encoding"))
+                .is_err(),
+            "{splits}"
+        );
+    }
+}
+
+#[test]
+fn bf16_rejects_zero_width() {
+    let args = GemmArgs {
+        m: 1,
+        n: 0,
+        k: 64,
+        a: 1 << 40,
+        b: 2 << 40,
+        d: 3 << 40,
+        sfa: 0,
+        sfb: 0,
+        alpha: 1.0,
+    };
+    for kind in [GemmKind::Bf16, GemmKind::Bf16Out] {
+        kind.check(&GemmArgs { n: 8, ..args }).unwrap();
+        assert!(kind.check(&args).is_err(), "{kind:?}");
+        assert!(
+            kind.params_with(&args, 148, |_| panic!("zero width reached TMA encoding"))
+                .is_err(),
+            "{kind:?}"
+        );
+    }
+}
+
+fn expert_gemm(n: u32, k: u32, m_pad: u32) -> ExpertGemm {
+    ExpertGemm {
+        n,
+        k,
+        w: 1 << 40,
+        w_scales: 2 << 40,
+        a: 3 << 40,
+        a_scales: 4 << 40,
+        m_pad,
+        out: 5 << 40,
+        out_stride: n,
+    }
+}
+
+#[test]
+fn expert_groups_follow_the_permutation_layout() {
+    let (n, k) = (1024u32, 2048u32);
+    let counts = [3u32, 0, 128, 129, 1];
+    let starts = [0u64, 128, 128, 256, 512];
+    let e = expert_gemm(n, k, 640);
+    let groups = e.groups(&counts).unwrap();
+    assert_eq!(groups.len(), counts.len());
+    for (i, g) in groups.iter().enumerate() {
+        let (i64_, s) = (i as u64, starts[i]);
+        assert_eq!(s % u64::from(EXPERT_ROW_ALIGN), 0);
+        assert_eq!(g.rows, counts[i]);
+        assert_eq!(g.w, e.w + i64_ * u64::from(n * k));
+        assert_eq!(
+            g.w_scales,
+            e.w_scales + 4 * i64_ * u64::from((k / 128) * (n / 128))
+        );
+        assert_eq!(g.a, e.a + s * u64::from(k));
+        assert_eq!(g.a_scales, e.a_scales + 4 * s);
+        assert_eq!(g.scale_stride, 640);
+        assert_eq!(g.out, e.out + 2 * s * u64::from(n));
+        g.check().unwrap();
+    }
+    // Rows past m_pad are refused; the last run's rounding need not fit.
+    assert!(expert_gemm(n, k, 513).groups(&counts).is_ok());
+    assert!(expert_gemm(n, k, 512).groups(&counts).is_err());
+    assert!(expert_gemm(n, k, 640).groups(&[641]).is_err());
+}
+
+#[test]
+fn expert_groups_allow_trailing_empty_experts() {
+    for (m_pad, counts) in [(513, &[3, 0, 128, 129, 1][..]), (1, &[1][..]), (0, &[][..])] {
+        let e = expert_gemm(1024, 2048, m_pad);
+        let original = e.groups(counts).unwrap();
+        let mut padded_counts = counts.to_vec();
+        padded_counts.extend([0, 0]);
+        let groups = e.groups(&padded_counts).unwrap();
+        assert_eq!(&groups[..counts.len()], original);
+        assert_eq!(groups.len(), padded_counts.len());
+        for g in &groups[counts.len()..] {
+            assert_eq!(g.rows, 0);
+            g.check().unwrap();
+        }
+        GroupArrays {
+            groups: u32::try_from(groups.len()).unwrap(),
+        }
+        .write(&groups)
+        .unwrap();
+        // A nonempty expert still needs its aligned run to fit.
+        padded_counts.push(1);
+        assert!(e.groups(&padded_counts).is_err());
+    }
+}
+
+#[test]
+fn group_arrays_are_disjoint_and_aligned() {
+    for groups in [1u32, 3, 8, 256] {
+        let arrays = GroupArrays { groups };
+        let mut end = 0;
+        for a in GroupArray::ALL {
+            let off = arrays.offset(a);
+            assert_eq!(off % 16, 0, "{a:?}");
+            assert!(off >= end, "{a:?} overlaps the array before it");
+            end = off + a.element() * groups as usize;
+        }
+        assert_eq!(end, arrays.bytes());
+    }
+    let arrays = GroupArrays { groups: 2 };
+    let g = expert_gemm(256, 128, 256).groups(&[1, 2]).unwrap();
+    assert!(arrays.write(&g[..1]).is_err());
+    let bytes = arrays.write(&g).unwrap();
+    // The second group's entries follow the first's in each array.
+    let at = |a: GroupArray, i: usize| {
+        let off = arrays.offset(a) + i * a.element();
+        bytes[off..off + a.element()].to_vec()
+    };
+    assert_eq!(at(GroupArray::PtrB, 1), g[1].a.to_le_bytes());
+    assert_eq!(
+        at(GroupArray::Shapes, 1),
+        [256u32, 2, 128].map(u32::to_le_bytes).concat()
+    );
+    // Each group reads its rows of the shared activation-scale array in place: its
+    // K-block stride is the array's row count, not its own.
+    assert_eq!(
+        at(GroupArray::LayoutSfb, 1),
+        [2u32, 1, 1, 256, 256].map(u32::to_le_bytes).concat()
+    );
+    // A group the kernel's loads cannot serve is refused.
+    let mut bad = g.clone();
+    bad[0].k = 100;
+    assert!(arrays.write(&bad).is_err());
+    let mut bad = g;
+    bad[1].scale_stride = 1;
+    assert!(arrays.write(&bad).is_err());
+}
+
+#[test]
+fn grouped_params_do_not_depend_on_the_routing() {
+    // The Params name the arrays, never their contents: one build serves every step.
+    let args = GroupedArgs {
+        groups: 256,
+        arrays: 1 << 40,
+        workspace: 2 << 40,
+    };
+    let zero = |_: &_| Ok([0u8; 128]);
+    let (p, grid) = args.params_with(148, zero).unwrap();
+    assert_eq!(grid, [148, 1, 1]);
+    assert_eq!(args.params_with(148, zero).unwrap().0, p);
+    assert!(
+        GroupedArgs {
+            workspace: (2 << 40) + 64,
+            ..args
+        }
+        .params_with(148, zero)
+        .is_err()
+    );
+    assert_eq!(workspace_bytes(148), 148 * 13 * 128);
+}
+
+#[test]
+fn grouped_params_reject_invalid_buffer_addresses() {
+    let args = GroupedArgs {
+        groups: 1,
+        arrays: 1 << 40,
+        workspace: 2 << 40,
+    };
+    args.params_with(148, |_| Ok([0u8; 128])).unwrap();
+    for bad in [
+        GroupedArgs { arrays: 0, ..args },
+        GroupedArgs {
+            workspace: 0,
+            ..args
+        },
+        GroupedArgs {
+            arrays: 0,
+            workspace: 0,
+            ..args
+        },
+        GroupedArgs {
+            arrays: args.arrays + 4,
+            ..args
+        },
+        GroupedArgs {
+            arrays: args.arrays + 8,
+            ..args
+        },
+        GroupedArgs {
+            workspace: args.workspace + 64,
+            ..args
+        },
+    ] {
+        assert!(
+            bad.params_with(148, |_| panic!("invalid buffer reached TMA encoding"))
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
+// ---- on a device ----
+
+/// Device buffers kept alive for a case.
+struct Mem<'g> {
+    gpu: &'g Gpu,
+    bufs: Vec<CudaSlice<u8>>,
+}
+
+impl<'g> Mem<'g> {
+    fn new(gpu: &'g Gpu) -> Self {
+        Mem {
+            gpu,
+            bufs: Vec::new(),
+        }
+    }
+
+    fn put(&mut self, bytes: &[u8]) -> (usize, u64) {
+        let s = self.gpu.stream();
+        let b = s.clone_htod(bytes).unwrap();
+        let addr = dptr(&b, s);
+        self.bufs.push(b);
+        (self.bufs.len() - 1, addr)
+    }
+
+    fn read(&self, i: usize) -> Vec<u8> {
+        self.gpu.stream().clone_dtoh(&self.bufs[i]).unwrap()
+    }
+}
+
+fn le<T: Copy, const N: usize>(v: &[T], f: impl Fn(T) -> [u8; N]) -> Vec<u8> {
+    v.iter().flat_map(|&x| f(x)).collect()
+}
+
+fn module(gpu: &Gpu, dir: &KernelDir, name: &str, arch: ImageArch) -> KernelModule {
+    KernelModule::load_from(gpu, dir, name, ImageSource::Cubin(arch))
+        .unwrap_or_else(|e| panic!("{name} {arch:?}: {e}"))
+}
+
+/// FP8 e4m3 codes, NaN excluded.
+fn fp8_codes(g: &mut Lcg, n: usize) -> Vec<u8> {
+    (0..n)
+        .map(|_| {
+            let c = u8::try_from(g.below(256)).unwrap();
+            if c & 0x7f == 0x7f { c & 0xfe } else { c }
+        })
+        .collect()
+}
+
+fn scales(g: &mut Lcg, n: usize, base: f32) -> Vec<f32> {
+    (0..n).map(|_| base * (1.0 + g.f32().abs())).collect()
+}
+
+fn same(what: &str, got: &[u8], want: &[u8]) {
+    assert_eq!(got.len(), want.len(), "{what}: lengths");
+    if let Some(i) = got.iter().zip(want).position(|(a, b)| a != b) {
+        panic!(
+            "{what}: byte {i} of {} differs: {:#04x}, want {:#04x}",
+            got.len(),
+            got[i],
+            want[i]
+        );
+    }
+}
+
+/// What an output byte holds where nothing was written.
+const SENTINEL: u8 = 0xa5;
+
+#[test]
+fn fast_moe_configs_agree() {
+    let Some(su) = setup("fast_moe_configs_agree") else {
+        return;
+    };
+    let gpu = &su.gpu;
+    let sm_count = gpu.info().sm_count;
+    for &arch in &su.archs {
+        let swap_module = module(gpu, &su.dir, "cutlass_fp8_blockwise_swap", arch);
+        let swap = Gemm::from_module(GemmKind::Fp8Swap(SwapTile::T32), &swap_module).unwrap();
+        let grouped =
+            GroupedGemm::from_module(&module(gpu, &su.dir, GROUPED_KERNEL.0, arch)).unwrap();
+        let mut g = Lcg(0x4d0e);
+        let mut checked = 0usize;
+        // The routed experts' gate‖up and down shapes, and a small one at 256 experts.
+        for &(n, k, experts) in &[(1024u32, 2048u32, 8usize), (2048, 512, 8), (256, 128, 256)] {
+            let (nu, ku) = (n as usize, k as usize);
+            let (kb, nb) = (ku / 128, nu.div_ceil(128));
+            let mut routings: Vec<Vec<u32>> = Vec::new();
+            let mut one = vec![0u32; experts];
+            one[experts / 2] = 1;
+            routings.push(one);
+            let mut full = vec![0u32; experts];
+            full[experts - 1] = 300;
+            routings.push(full);
+            // Every count of rows sharing a tile, 0 through 33 and past two tiles.
+            routings.push(
+                (0..experts)
+                    .map(|e| match experts {
+                        8 => [1, 31, 32, 33, 0, 63, 64, 65][e],
+                        _ => u32::try_from(e % 34).unwrap(),
+                    })
+                    .collect(),
+            );
+            for _ in 0..2 {
+                routings.push(
+                    (0..experts)
+                        .map(|_| match g.below(3) {
+                            0 => 0,
+                            _ => u32::try_from(g.below(40)).unwrap(),
+                        })
+                        .collect(),
+                );
+            }
+            let mut mem = Mem::new(gpu);
+            let w = fp8_codes(&mut g, experts * nu * ku);
+            let ws = scales(&mut g, experts * kb * nb, 1e-3);
+            let (_, w_addr) = mem.put(&w);
+            let (_, ws_addr) = mem.put(&le(&ws, f32::to_le_bytes));
+            for counts in &routings {
+                let rows_used: u32 = counts
+                    .iter()
+                    .map(|&c| c.next_multiple_of(EXPERT_ROW_ALIGN))
+                    .sum();
+                // A run of padding rows past the last expert's, never written.
+                let m_pad = rows_used + EXPERT_ROW_ALIGN;
+                let mp = m_pad as usize;
+                let a = fp8_codes(&mut g, mp * ku);
+                let a_scales = scales(&mut g, kb * mp, 1.0 / 448.0);
+                // Each row's scales alone (the dense GEMM's layout for one row).
+                let row_scales: Vec<f32> = (0..mp)
+                    .flat_map(|r| (0..kb).map(move |j| (r, j)))
+                    .map(|(r, j)| a_scales[j * mp + r])
+                    .collect();
+                let (_, a_addr) = mem.put(&a);
+                let (_, as_addr) = mem.put(&le(&a_scales, f32::to_le_bytes));
+                let (_, rs_addr) = mem.put(&le(&row_scales, f32::to_le_bytes));
+                let (out_i, out_addr) = mem.put(&vec![SENTINEL; mp * nu * 2]);
+                let (ref_i, ref_addr) = mem.put(&vec![SENTINEL; mp * nu * 2]);
+                let plan = ExpertGemm {
+                    n,
+                    k,
+                    w: w_addr,
+                    w_scales: ws_addr,
+                    a: a_addr,
+                    a_scales: as_addr,
+                    m_pad,
+                    out: out_addr,
+                    out_stride: n,
+                };
+                let groups = plan.groups(counts).unwrap();
+                let arrays = GroupArrays {
+                    groups: u32::try_from(experts).unwrap(),
+                };
+                let (_, arrays_addr) = mem.put(&arrays.write(&groups).unwrap());
+                let (_, work_addr) = mem.put(&vec![
+                    0u8;
+                    usize::try_from(workspace_bytes(sm_count))
+                        .unwrap()
+                ]);
+                let args = GroupedArgs {
+                    groups: arrays.groups,
+                    arrays: arrays_addr,
+                    workspace: work_addr,
+                };
+                // SAFETY: the arrays name only this case's buffers, which cover every
+                // group's rows; the workspace is this launch's alone.
+                unsafe { grouped.launch(gpu, &args) }.unwrap();
+                // The dense swapped GEMM of each routed row alone against its expert.
+                let mut start = 0u64;
+                for (e, &rows) in counts.iter().enumerate() {
+                    for i in 0..u64::from(rows) {
+                        let r = start + i;
+                        let one = GemmArgs {
+                            m: 1,
+                            n,
+                            k,
+                            a: a_addr + r * u64::from(k),
+                            b: w_addr + (e * nu * ku) as u64,
+                            d: ref_addr + r * u64::from(n) * 2,
+                            sfa: rs_addr + 4 * r * kb as u64,
+                            sfb: ws_addr_of(ws_addr, e, kb, nb),
+                            alpha: 1.0,
+                        };
+                        // SAFETY: one row of codes and scales, the expert's weight, one
+                        // output row, all inside this case's buffers.
+                        unsafe { swap.launch(gpu, &one) }.unwrap();
+                        checked += 1;
+                    }
+                    start += u64::from(rows.next_multiple_of(EXPERT_ROW_ALIGN));
+                }
+                same(
+                    &format!("{arch:?} {n}x{k} over {experts} experts, counts {counts:?}"),
+                    &mem.read(out_i),
+                    &mem.read(ref_i),
+                );
+            }
+        }
+        println!("{arch:?}: {checked} routed rows equal their dense GEMM alone");
+    }
+}
+
+/// Expert `e`'s weight scales (`[k / 128][n / 128]` each).
+fn ws_addr_of(base: u64, e: usize, kb: usize, nb: usize) -> u64 {
+    base + (4 * e * kb * nb) as u64
+}
+
+#[test]
+fn fast_bf16_configs_agree() {
+    let Some(su) = setup("fast_bf16_configs_agree") else {
+        return;
+    };
+    let gpu = &su.gpu;
+    let read_f32 = |b: &[u8]| -> Vec<f32> {
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    };
+    for &arch in &su.archs {
+        let f32_module = module(gpu, &su.dir, "cutlass_bf16_gemm", arch);
+        let f32_gemm = Gemm::from_module(GemmKind::Bf16, &f32_module).unwrap();
+        let split = Gemm::from_module(GemmKind::Bf16Split(1), &f32_module).unwrap();
+        let out_gemm = Gemm::from_module(
+            GemmKind::Bf16Out,
+            &module(gpu, &su.dir, "cutlass_bf16_gemm_bf16out", arch),
+        )
+        .unwrap();
+        let mut g = Lcg(0xb16);
+        let rows_max = 300usize;
+        // Rows alone and in batches, at several offsets into the 300.
+        let runs = [
+            (300usize, 0usize),
+            (1, 0),
+            (1, 299),
+            (3, 77),
+            (37, 150),
+            (128, 1),
+        ];
+        let mut checked = 0usize;
+        // The f32 GEMM of rows `0..rows_max` of `a` against `b` (`[n, k]`, BF16): its
+        // weight rows padded to a multiple of 8 for the f32 instance, the padding's
+        // columns dropped.
+        let f32_ref = |mem: &mut Mem, a: &[u16], b: &[u16], n: usize, k: usize| -> Vec<f32> {
+            let np = n.next_multiple_of(8);
+            let mut bp = b.to_vec();
+            bp.resize(np * k, 0);
+            let (_, a_addr) = mem.put(&le(a, u16::to_le_bytes));
+            let (_, b_addr) = mem.put(&le(&bp, u16::to_le_bytes));
+            let (d_i, d_addr) = mem.put(&vec![0u8; rows_max * np * 4]);
+            let args = GemmArgs {
+                m: u32::try_from(rows_max).unwrap(),
+                n: u32::try_from(np).unwrap(),
+                k: u32::try_from(k).unwrap(),
+                a: a_addr,
+                b: b_addr,
+                d: d_addr,
+                sfa: 0,
+                sfb: 0,
+                alpha: 1.0,
+            };
+            // SAFETY: `rows_max` rows of A, `np` of B, `rows_max · np` outputs.
+            unsafe { f32_gemm.launch(gpu, &args) }.unwrap();
+            let d = read_f32(&mem.read(d_i));
+            (0..rows_max)
+                .flat_map(|r| d[r * np..r * np + n].to_vec())
+                .collect()
+        };
+        for (n, k) in BF16_OUT_SHAPES {
+            assert_eq!(bf16_kind(n, k), GemmKind::Bf16Out);
+            let (nu, ku) = (n as usize, k as usize);
+            let mut mem = Mem::new(gpu);
+            let a = bits(&g.bf16s(rows_max * ku, 2.0));
+            let b = bits(&g.bf16s(nu * ku, 0.05));
+            let want: Vec<u16> = f32_ref(&mut mem, &a, &b, nu, ku)
+                .into_iter()
+                .map(bf16::from_f32)
+                .collect();
+            let (_, a_addr) = mem.put(&le(&a, u16::to_le_bytes));
+            let (_, b_addr) = mem.put(&le(&b, u16::to_le_bytes));
+            for &(rows, first) in &runs {
+                let (d_i, d_addr) = mem.put(&vec![SENTINEL; rows * nu * 2]);
+                let args = GemmArgs {
+                    m: u32::try_from(rows).unwrap(),
+                    n,
+                    k,
+                    a: a_addr + (first * ku * 2) as u64,
+                    b: b_addr,
+                    d: d_addr,
+                    sfa: 0,
+                    sfb: 0,
+                    alpha: 1.0,
+                };
+                // SAFETY: `rows` rows of A from `first`, the weight, `rows · n` outputs.
+                unsafe { out_gemm.launch(gpu, &args) }.unwrap();
+                same(
+                    &format!("{arch:?} BF16 out {n}x{k}: rows {first}..{}", first + rows),
+                    &mem.read(d_i),
+                    &le(&want[first * nu..(first + rows) * nu], u16::to_le_bytes),
+                );
+                checked += 1;
+            }
+        }
+        for ((n, k), splits) in SPLIT_SHAPES {
+            assert_eq!(bf16_kind(n, k), GemmKind::Bf16Split(splits));
+            let (nu, ku, s) = (n as usize, k as usize, splits as usize);
+            let ks = ku / s;
+            let mut mem = Mem::new(gpu);
+            let a = bits(&g.bf16s(rows_max * ku, 2.0));
+            let b = bits(&g.bf16s(nu * ku, 0.05));
+            // Each range's unsplit f32 GEMM, over packed copies of its columns.
+            let range = |x: &[u16], rows: usize, j: usize| -> Vec<u16> {
+                (0..rows)
+                    .flat_map(|r| x[r * ku + j * ks..r * ku + (j + 1) * ks].to_vec())
+                    .collect()
+            };
+            let parts: Vec<Vec<f32>> = (0..s)
+                .map(|j| f32_ref(&mut mem, &range(&a, rows_max, j), &range(&b, nu, j), nu, ks))
+                .collect();
+            let (_, a_addr) = mem.put(&le(&a, u16::to_le_bytes));
+            let (_, b_addr) = mem.put(&le(&b, u16::to_le_bytes));
+            for &(rows, first) in &runs {
+                let (d_i, d_addr) = mem.put(&vec![SENTINEL; s * rows * nu * 4]);
+                let args = GemmArgs {
+                    m: u32::try_from(rows).unwrap(),
+                    n,
+                    k,
+                    a: a_addr + (first * ku * 2) as u64,
+                    b: b_addr,
+                    d: d_addr,
+                    sfa: 0,
+                    sfb: 0,
+                    alpha: 1.0,
+                };
+                // SAFETY: `rows` rows of A from `first`, the weight, `splits` arrays of
+                // `rows · n` f32.
+                unsafe { split.launch_splits(gpu, splits, &args) }.unwrap();
+                let want: Vec<f32> = parts
+                    .iter()
+                    .flat_map(|p| p[first * nu..(first + rows) * nu].to_vec())
+                    .collect();
+                same(
+                    &format!(
+                        "{arch:?} BF16 split {splits} {n}x{k}: rows {first}..{}",
+                        first + rows
+                    ),
+                    &mem.read(d_i),
+                    &le(&want, f32::to_le_bytes),
+                );
+                checked += 1;
+            }
+        }
+        println!("{arch:?}: {checked} BF16 GEMM runs equal their f32 reference");
+    }
+}

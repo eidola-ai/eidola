@@ -149,6 +149,7 @@ fn sass_uses_the_intended_tensor_core_path() {
             "cutlass_fp8_blockwise_gemm",
             "cutlass_fp8_blockwise_swap",
             "cutlass_fp8_blockwise_split",
+            "cutlass_fp8_blockwise_grouped",
             "deepgemm_fp8_fp4_grouped",
         ] {
             assert!(mma(manifest, gemm, arch, "UTCQMMA") > 0, "{gemm} {arch}");
@@ -157,15 +158,10 @@ fn sass_uses_the_intended_tensor_core_path() {
         let fa2 = "flashinfer_fa2_sink_paged";
         assert!(mma(manifest, fa2, arch, "HMMA") > 0, "{arch}");
         assert_eq!(mma(manifest, fa2, arch, "UTC"), 0, "{arch}");
-        assert!(
-            mma(manifest, "cutlass_bf16_gemm", arch, "UTCHMMA") > 0,
-            "{arch}"
-        );
-        assert_eq!(
-            mma(manifest, "cutlass_bf16_gemm", arch, "HMMA"),
-            0,
-            "{arch}"
-        );
+        for gemm in ["cutlass_bf16_gemm", "cutlass_bf16_gemm_bf16out"] {
+            assert!(mma(manifest, gemm, arch, "UTCHMMA") > 0, "{gemm} {arch}");
+            assert_eq!(mma(manifest, gemm, arch, "HMMA"), 0, "{gemm} {arch}");
+        }
         for own in [
             "rmsnorm",
             "sampling",
@@ -613,7 +609,8 @@ fn qwen_fa2_d256_is_the_mma_sync_path() {
 /// spell out the fused multiply-adds they mean), no tensor cores, exactly their four
 /// entries (the gates, the small-N GEMM's two forms and the split FP8 GEMM's sum); the
 /// swapped FP8 GEMM's image exactly its three tile instances, and the split one its four
-/// (the three swapped tiles and the unswapped); and Qwen's
+/// (the three swapped tiles and the unswapped); the grouped FP8 and BF16-output
+/// images exactly their single instances; and Qwen's
 /// sampler, in both profiles, the `own` profile (every f64 operation it means rounded is
 /// an explicit round-to-nearest intrinsic, as the shared sampler's), its four sample and
 /// three acceptance kernels.
@@ -650,6 +647,16 @@ fn qwen_fast_images_hold_their_entries() {
                     "eidola_cutlass_fp8_blockwise_swap32_bf16",
                     "eidola_cutlass_fp8_blockwise_swap64_bf16",
                 ][..],
+            ),
+            (
+                "cutlass_fp8_blockwise_grouped",
+                "cutlass",
+                &["eidola_cutlass_fp8_blockwise_grouped32_bf16"][..],
+            ),
+            (
+                "cutlass_bf16_gemm_bf16out",
+                "cutlass",
+                &["eidola_cutlass_bf16_gemm_bf16"][..],
             ),
             (
                 "qwen_sampling",
