@@ -2752,18 +2752,28 @@ fn record_frame_work_is_constant_in_loaded_rows(cx: &mut TestAppContext) {
     // A fixed visible window (what a ~640px-tall viewport shows at ROW_H).
     let visible = 0..12usize;
 
+    // Each size is timed as the fastest of several batches: a batch the
+    // scheduler interrupted only ever reads slower, so the fastest is the
+    // frame work itself, on a loaded machine as on an idle one.
+    const BATCHES: usize = 5;
+    const FRAMES_PER_BATCH: usize = 40;
+
     // One page loaded.
     let (one_window, one_total, one_dur) = cx
         .update_window(window, |_, win, cx| {
             view.update(cx, |v, cx| {
                 v.set_requests_for_test(one_page.clone(), true);
                 v.select_section(RecordSection::Requests, cx);
-                let start = std::time::Instant::now();
                 let mut n = 0;
-                for _ in 0..200 {
-                    n = v.render_visible_window_for_test(visible.clone(), win, cx);
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..BATCHES {
+                    let start = std::time::Instant::now();
+                    for _ in 0..FRAMES_PER_BATCH {
+                        n = v.render_visible_window_for_test(visible.clone(), win, cx);
+                    }
+                    best = best.min(start.elapsed());
                 }
-                (n, v.display_len_for_test(), start.elapsed())
+                (n, v.display_len_for_test(), best)
             })
         })
         .unwrap();
@@ -2773,12 +2783,16 @@ fn record_frame_work_is_constant_in_loaded_rows(cx: &mut TestAppContext) {
         .update_window(window, |_, win, cx| {
             view.update(cx, |v, cx| {
                 v.set_requests_for_test(ten_pages.clone(), true);
-                let start = std::time::Instant::now();
                 let mut n = 0;
-                for _ in 0..200 {
-                    n = v.render_visible_window_for_test(visible.clone(), win, cx);
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..BATCHES {
+                    let start = std::time::Instant::now();
+                    for _ in 0..FRAMES_PER_BATCH {
+                        n = v.render_visible_window_for_test(visible.clone(), win, cx);
+                    }
+                    best = best.min(start.elapsed());
                 }
-                (n, v.display_len_for_test(), start.elapsed())
+                (n, v.display_len_for_test(), best)
             })
         })
         .unwrap();

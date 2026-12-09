@@ -738,8 +738,23 @@ fn an_older_disables_cleanup_cannot_retire_an_enabled_backends_engine() {
             let core = core.clone();
             async move { core.set_backend_enabled("local".into(), false).await }
         });
-        // The disable has committed and is on its way to its cleanup.
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        // Wait until the disable has committed: from then until its paused
+        // cleanup ends it holds the backend's configuration gate, so the enable
+        // below is the newer write however late the spawned task first ran.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while core
+            .runtime()
+            .block_on(core.list_backends())
+            .expect("list")
+            .iter()
+            .any(|b| b.id == "local" && b.enabled)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the disable never committed"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
 
         // A newer write says the backend is enabled after all...
         core.runtime()

@@ -2693,8 +2693,10 @@ pub(crate) mod tests {
         /// the relay has queued toward the loop when the client leaves or
         /// the deadline passes carry later counts than the last one taken,
         /// and the early charge is computed from the latest of them, the
-        /// engine's receiver closed all the same.
-        #[tokio::test]
+        /// engine's receiver closed all the same. On paused time, so the
+        /// 100 ms the first chunk is given and the 300 ms deadline keep their
+        /// order however the test's thread is scheduled.
+        #[tokio::test(start_paused = true)]
         async fn an_early_ending_reads_the_counts_already_queued() {
             for client_leaves in [true, false] {
                 let (up_tx, up_rx) = mpsc::channel(8);

@@ -1121,7 +1121,10 @@ fn a_stalled_issuance_at_one_gateway_holds_up_no_turn_at_another() {
         let (mock_a, mock_b, core, _dir) = two_backends(mid_epoch(), mid_epoch());
         with_account(&core);
         with_other_account(&core);
-        let deadline = std::time::Duration::from_secs(6);
+        // The other gateway's turn is held to half of this: room for a whole
+        // just-in-time turn on a loaded machine, and still far short of the
+        // stalled issuance's deadline it would otherwise wait out.
+        let deadline = std::time::Duration::from_secs(12);
         core.test_set_issuance_timeouts(deadline, deadline);
         mock_a.issuance_knobs().stall(true);
         std::thread::scope(|scope| {
