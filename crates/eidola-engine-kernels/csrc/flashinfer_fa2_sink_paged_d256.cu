@@ -75,7 +75,9 @@ struct KvShared : Base {
   using SharedStorage = SharedStoragePaged;
 };
 
-template <uint32_t CTA_TILE_Q, uint32_t WARPS_Q>
+// A query tile of CTA_TILE_Q rows over WARPS_Q warps, its K/V buffer time-shared
+// (KvShared) or K and V in buffers of their own.
+template <uint32_t CTA_TILE_Q, uint32_t WARPS_Q, bool SHARE_KV>
 struct Shape {
   static constexpr uint32_t MMA_Q = CTA_TILE_Q / (16 * WARPS_Q);
   static_assert(MMA_Q * 16 * WARPS_Q == CTA_TILE_Q, "query tile is whole fragments per warp");
@@ -84,9 +86,7 @@ struct Shape {
                                 DTypeQ, DTypeKV, DTypeO, float, IdType, AttentionSink,
                                 /*ENABLE_FP4_REPACK=*/true>;
   static_assert(!Template::IsInvalid(), "FlashInfer rejects this shape");
-  // The 16-row tile (one warp a CTA) time-shares its K/V buffer; the 64-row tile
-  // keeps separate buffers.
-  using KTraits = std::conditional_t<CTA_TILE_Q == 16, KvShared<Template>, Template>;
+  using KTraits = std::conditional_t<SHARE_KV, KvShared<Template>, Template>;
   static_assert(KTraits::CTA_TILE_KV == kKvTile, "one KV warp of 64-key tiles");
   static constexpr uint32_t kSmemBytes = sizeof(typename KTraits::SharedStoragePaged);
   static_assert(kSmemBytes <= kSmemPerBlockOptin, "shape exceeds the per-block opt-in limit");
@@ -166,8 +166,8 @@ constexpr uint32_t kMergeSmem =
 
 }  // namespace eidola_fa2_d256
 
-#define EIDOLA_FA2_D256_ENTRY(NAME, TILE, WARPS_Q)                                           \
-  using EidolaFa2D256Shape_##NAME = eidola_fa2_d256::Shape<TILE, WARPS_Q>;                   \
+#define EIDOLA_FA2_D256_ENTRY(NAME, TILE, WARPS_Q, SHARE_KV)                                 \
+  using EidolaFa2D256Shape_##NAME = eidola_fa2_d256::Shape<TILE, WARPS_Q, SHARE_KV>;         \
   extern "C" __global__ __launch_bounds__(EidolaFa2D256Shape_##NAME::KTraits::NUM_THREADS)   \
       void NAME(const __grid_constant__ EidolaAttnParamsD256 args) {                         \
     extern __shared__ uint8_t smem[];                                                        \
@@ -176,31 +176,43 @@ constexpr uint32_t kMergeSmem =
   EIDOLA_KERNEL_META(NAME, 32, WARPS_Q, 1, EidolaFa2D256Shape_##NAME::kSmemBytes, 1, 1, 1,   \
                      sizeof(EidolaAttnParamsD256))
 
-EIDOLA_FA2_D256_ENTRY(eidola_fa2_sink_paged_d256_bf16_q16, 16, 1);
-EIDOLA_FA2_D256_ENTRY(eidola_fa2_sink_paged_d256_bf16_q64, 64, 4);
+// The 16-row tile in both stagings: K/V time-shared (five one-warp CTAs an SM) for
+// passes with work enough to fill the device at that residency, and K and V in
+// buffers of their own (three an SM), which overlaps each tile's V load with Q.K^T,
+// for passes of a few CTAs. Both run the same arithmetic over the same tiles, so the
+// host's choice between them changes no bit.
+EIDOLA_FA2_D256_ENTRY(eidola_fa2_sink_paged_d256_bf16_q16, 16, 1, true);
+EIDOLA_FA2_D256_ENTRY(eidola_fa2_sink_paged_d256_bf16_q16_separate_kv, 16, 1, false);
+EIDOLA_FA2_D256_ENTRY(eidola_fa2_sink_paged_d256_bf16_q64, 64, 4, false);
 
-// The 16-row tile over a list pass's work items, less those shared below.
-extern "C" __global__ __launch_bounds__(32)
-    void eidola_fa2_sink_paged_d256_bf16_list_residual(
-        const __grid_constant__ EidolaAttnParamsD256 args) {
-  extern __shared__ uint8_t smem[];
-  using KTraits = EidolaFa2D256Shape_eidola_fa2_sink_paged_d256_bf16_q16::KTraits;
-  auto& storage = *reinterpret_cast<typename KTraits::SharedStoragePaged*>(smem);
-  const uint32_t n = *args.work_items;
-  for (uint32_t w = blockIdx.x; w < n; w += gridDim.x) {
-    const uint32_t request = args.paged.request_indices[w];
-    const uint32_t chunk = args.paged.kv_tile_indices[w];
-    const uint32_t first = request / eidola_fa2_d256::kSharedRows * eidola_fa2_d256::kSharedRows;
-    if (!eidola_fa2_d256::shared_chunk(args.paged, first, chunk)) {
-      flashinfer::BatchPrefillWithPagedKVCacheDevice<KTraits, /*SAME_KV_STRIDES=*/false>(
-          args.paged, storage, threadIdx, w, blockIdx.z, gridDim.z);
-    }
-    __syncthreads();
-  }
-}
-EIDOLA_KERNEL_META(eidola_fa2_sink_paged_d256_bf16_list_residual, 32, 1, 1,
-                   EidolaFa2D256Shape_eidola_fa2_sink_paged_d256_bf16_q16::kSmemBytes, 1, 1, 1,
-                   sizeof(EidolaAttnParamsD256));
+#define EIDOLA_FA2_D256_RESIDUAL(NAME, SHAPE)                                                 \
+  extern "C" __global__ __launch_bounds__(32) void NAME(                                     \
+      const __grid_constant__ EidolaAttnParamsD256 args) {                                   \
+    extern __shared__ uint8_t smem[];                                                        \
+    using KTraits = EidolaFa2D256Shape_##SHAPE::KTraits;                                     \
+    auto& storage = *reinterpret_cast<typename KTraits::SharedStoragePaged*>(smem);          \
+    const uint32_t n = *args.work_items;                                                     \
+    for (uint32_t w = blockIdx.x; w < n; w += gridDim.x) {                                   \
+      const uint32_t request = args.paged.request_indices[w];                                \
+      const uint32_t chunk = args.paged.kv_tile_indices[w];                                  \
+      const uint32_t first =                                                                 \
+          request / eidola_fa2_d256::kSharedRows * eidola_fa2_d256::kSharedRows;             \
+      if (!eidola_fa2_d256::shared_chunk(args.paged, first, chunk)) {                        \
+        flashinfer::BatchPrefillWithPagedKVCacheDevice<KTraits, /*SAME_KV_STRIDES=*/false>(  \
+            args.paged, storage, threadIdx, w, blockIdx.z, gridDim.z);                       \
+      }                                                                                      \
+      __syncthreads();                                                                       \
+    }                                                                                        \
+  }                                                                                          \
+  EIDOLA_KERNEL_META(NAME, 32, 1, 1, EidolaFa2D256Shape_##SHAPE::kSmemBytes, 1, 1, 1,        \
+                     sizeof(EidolaAttnParamsD256))
+
+// The 16-row tile over a list pass's work items, less those shared below, in each
+// staging of the 16-row instances.
+EIDOLA_FA2_D256_RESIDUAL(eidola_fa2_sink_paged_d256_bf16_list_residual,
+                         eidola_fa2_sink_paged_d256_bf16_q16);
+EIDOLA_FA2_D256_RESIDUAL(eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv,
+                         eidola_fa2_sink_paged_d256_bf16_q16_separate_kv);
 
 // Group `blockIdx.x`'s chunk `blockIdx.y` at KV head `blockIdx.z`, when shared:
 // one request of kSharedRows queries over the first row's pages, its partial

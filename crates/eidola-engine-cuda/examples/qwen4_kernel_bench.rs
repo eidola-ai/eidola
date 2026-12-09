@@ -85,7 +85,7 @@ use eidola_engine_cuda::deltanet::{
 };
 use eidola_engine_cuda::device::Gpu;
 use eidola_engine_cuda::fa2_d256::{
-    self, Fa2Args, Fa2D256, HEAD_DIM, LIST_SPLIT_KEYS, MAX_TILE, PARTIAL_BYTES_PER_HEAD,
+    self, Fa2Args, Fa2D256, HEAD_DIM, KvStaging, LIST_SPLIT_KEYS, MAX_TILE, PARTIAL_BYTES_PER_HEAD,
     SPLIT_KEYS, pass_words,
 };
 use eidola_engine_cuda::memory::{DeviceMemory, GpuMemory};
@@ -2725,6 +2725,11 @@ fn attention_schedule(dir: &KernelDir, it: u32, only_rows: Option<u32>, only_blo
 }
 
 /// Replay captured page lists with their original overlap and per-row lengths.
+///
+/// Each pass runs as the host chooses its staging, or with `LIST_STAGINGS=both` in each
+/// 16-row staging. `LIST_COPIES=n` holds `n` copies of the KV pool and walks them in
+/// turn, one a launch, so a pass reads its keys and values from device memory rather
+/// than from L2 when the copies outgrow it, as a decode step finds them.
 fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
     let bytes = std::fs::read(path).unwrap_or_else(|e| fail(e));
     assert_eq!(bytes.len() % 4, 0);
@@ -2774,7 +2779,15 @@ fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
         keep: Vec::new(),
     };
     let page_elems = page_size * 2 * HEAD_DIM;
-    let pool = a.noise(remap.len() * page_elems as usize * 4, 0xfa42);
+    let copies: usize = std::env::var("LIST_COPIES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1)
+        .max(1);
+    let pools: Vec<u64> = (0..copies)
+        .map(|_| a.noise(remap.len() * page_elems as usize * 4, 0xfa42))
+        .collect();
+    let pool = pools[0];
     let row_bytes = (16 * HEAD_DIM * 2) as usize;
     let partial_rows = u32::try_from(rows).unwrap() * 9;
     let plan = HostPlan::with_split_keys(
@@ -2816,13 +2829,25 @@ fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
         },
         scale: 1.0 / 16.0,
     };
+    let stagings: &[Option<KvStaging>] = if std::env::var("LIST_STAGINGS").as_deref() == Ok("both")
+    {
+        &[Some(KvStaging::TimeShared), Some(KvStaging::Separate)]
+    } else {
+        &[None]
+    };
     let mut reference = Vec::new();
-    for shared in [false, true] {
-        let us = replayed(&mem, it, 20, &mut |_| unsafe {
-            if shared {
-                attn.run_shared(mem.gpu(), &args)
-            } else {
-                attn.run(mem.gpu(), &args)
+    for (shared, staging) in [false, true]
+        .into_iter()
+        .flat_map(|s| stagings.iter().map(move |&g| (s, g)))
+    {
+        let us = replayed(&mem, it, copies.max(20), &mut |i| unsafe {
+            let mut args = args;
+            args.layer.k_base = pools[i % copies];
+            args.layer.v_base = pools[i % copies] + u64::from(page_elems) * 2;
+            match staging {
+                Some(g) => attn.run_staged(mem.gpu(), &args, shared, g),
+                None if shared => attn.run_shared(mem.gpu(), &args),
+                None => attn.run(mem.gpu(), &args),
             }
             .unwrap();
         });
@@ -2835,10 +2860,10 @@ fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
         // Digests of the output and of the partial rows and LSEs, for comparing two
         // images' runs of the same capture.
         let digests = [&output, &partial_v, &partial_s].map(|b| list_digest(b));
-        if shared {
-            assert_eq!(reference, output, "shared list attention output");
-        } else {
+        if reference.is_empty() {
             reference = output;
+        } else {
+            assert_eq!(reference, output, "list attention output");
         }
         println!(
             "{}",
@@ -2846,7 +2871,11 @@ fn attention_lists(dir: &KernelDir, path: &str, it: u32) {
                 "bench": "attention_lists", "rows": rows, "unique_pages": remap.len(),
                 "list_pages": pages.len(), "page_size": page_size, "grid": pass.caps.shape.grid,
                 "shared": shared, "us": us, "output": digests[0], "partials": digests[1],
-                "lse": digests[2],
+                "lse": digests[2], "copies": copies,
+                "staging": staging.map_or("auto", |g| match g {
+                    KvStaging::TimeShared => "time_shared",
+                    KvStaging::Separate => "separate",
+                }),
             })
         );
     }
@@ -2889,6 +2918,13 @@ fn sample_passes(dir: &KernelDir, it: u32) {
         k("eidola_qwen_sample_norm"),
         k("eidola_qwen_sample_pick"),
     );
+    // `SAMPLE_TOTAL=1`: the norm pass as the rows' total then `..._norm_total`.
+    let totals = std::env::var_os("SAMPLE_TOTAL").map(|_| {
+        (
+            k("eidola_qwen_sample_total"),
+            k("eidola_qwen_sample_norm_total"),
+        )
+    });
     let mem = GpuMemory::new(gpu, dir).unwrap();
     type MakeRow = fn(u32, u32) -> SampleRow;
     let settings: [(&str, MakeRow); 5] = [
@@ -2977,16 +3013,31 @@ fn sample_passes(dir: &KernelDir, it: u32) {
                         .unwrap();
                     }
                     if passes >= 3 {
-                        eidola_engine_cuda::launch!(
-                            gpu,
-                            norm,
-                            [chunks, rows, 1],
-                            n,
-                            params,
-                            probs,
-                            work
-                        )
-                        .unwrap();
+                        if let Some((total, norm_total)) = &totals {
+                            eidola_engine_cuda::launch!(gpu, total, [rows, 1, 1], n, params, work)
+                                .unwrap();
+                            eidola_engine_cuda::launch!(
+                                gpu,
+                                norm_total,
+                                [chunks, rows, 1],
+                                n,
+                                params,
+                                probs,
+                                work
+                            )
+                            .unwrap();
+                        } else {
+                            eidola_engine_cuda::launch!(
+                                gpu,
+                                norm,
+                                [chunks, rows, 1],
+                                n,
+                                params,
+                                probs,
+                                work
+                            )
+                            .unwrap();
+                        }
                     }
                     if passes >= 4 {
                         eidola_engine_cuda::launch!(
@@ -3019,9 +3070,17 @@ fn sample_passes(dir: &KernelDir, it: u32) {
                     unsafe { mem.download(addr, &mut b) }.unwrap();
                     b
                 };
+                let work_bytes = read(work, SAMPLE_WORK_ROW * rows as usize);
+                // The work area without the row's total (bytes 20,484 .. 20,496 of a row),
+                // for comparing with a launch that leaves them clear.
+                let mut retained = work_bytes.clone();
+                for row in retained.chunks_mut(SAMPLE_WORK_ROW) {
+                    row[20_484..20_496].fill(0);
+                }
                 let out = serde_json::json!({
                     "probs": digest(&read(probs, probs_bytes)),
-                    "work": digest(&read(work, SAMPLE_WORK_ROW * rows as usize)),
+                    "work": digest(&work_bytes),
+                    "work_retained": digest(&retained),
                     "tokens": digest(&read(tokens, rows as usize * 4)),
                     "status": digest(&read(status, 4)),
                 });

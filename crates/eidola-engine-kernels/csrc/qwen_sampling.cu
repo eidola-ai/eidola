@@ -23,7 +23,9 @@
 //    - l_top/t) into the row's distribution, and the chunk's pinned sum.
 // 3. `eidola_qwen_sample_norm` (a block a chunk, four adjacent chunks for
 //    greedy rows in multi-row launches): the chunk sums
-//    added in order into the softmax's denominator, p_i = e_i / sum in place
+//    added in order into the softmax's denominator (or, in launches of many
+//    rows, `eidola_qwen_sample_total` adds them once a row beforehand and
+//    `eidola_qwen_sample_norm_total` reads that sum), p_i = e_i / sum in place
 //    (a greedy row's one-hot instead), the chunk's pinned sum of p, and a
 //    filtering row's histogram of p by its top twelve bits below the sign.
 // 4. `eidola_qwen_sample_pick` (a block a row): an unfiltered row draws by
@@ -612,7 +614,9 @@ struct QwSampleWork {
   double psum[kMaxChunks];  // chunk sums of p
   uint32_t hist[kBins];     // p's level-0 histogram (filtering rows)
   uint32_t top;             // the logits' argmax
-  uint32_t reserved[31];
+  uint32_t reserved0;
+  double total;             // the chunk sums of the exponentials added in order
+  uint32_t reserved[28];
 };
 static_assert(sizeof(QwSampleWork) == 20608, "host mirror layout");
 
@@ -680,10 +684,28 @@ extern "C" __global__ void __launch_bounds__(kChunkThreads)
 }
 EIDOLA_KERNEL_META(eidola_qwen_sample_exp, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
 
+// Row `blockIdx.x`: the chunk sums of the exponentials added in order (the
+// softmax's denominator, as `sample_norm` adds them), for every norm block of
+// the row to read.
+extern "C" __global__ void __launch_bounds__(kChunkThreads)
+    eidola_qwen_sample_total(uint32_t n, const EidolaSampleRow* __restrict__ rows,
+                             QwSampleWork* __restrict__ work) {
+  __shared__ double sums[kMaxChunks];
+  const uint32_t r = blockIdx.x;
+  if (rows[r].temperature <= 0.0f) return;
+  QwSampleWork& w = work[r];
+  const uint32_t chunks = chunks_of(n);
+  for (uint32_t k = threadIdx.x; k < chunks; k += kChunkThreads) sums[k] = w.esum[k];
+  __syncthreads();
+  if (threadIdx.x == 0) w.total = ordered_sum(sums, chunks);
+}
+EIDOLA_KERNEL_META(eidola_qwen_sample_total, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
+
 // 3. Chunk `blockIdx.x` of row `blockIdx.y`: p = e / sum (the chunk sums added
-// in order), a greedy row's one-hot instead; p's pinned chunk sum; and a
-// filtering row's histogram.
-template <uint32_t kGreedyChunks>
+// in order, or with kTotal the row's sum `eidola_qwen_sample_total` added), a
+// greedy row's one-hot instead; p's pinned chunk sum; and a filtering row's
+// histogram.
+template <uint32_t kGreedyChunks, bool kTotal = false>
 __device__ __forceinline__ void sample_norm(uint32_t n, const EidolaSampleRow* __restrict__ rows,
                             double* __restrict__ probs, QwSampleWork* __restrict__ work) {
   __shared__ double pv[kChunk];
@@ -720,11 +742,15 @@ __device__ __forceinline__ void sample_norm(uint32_t n, const EidolaSampleRow* _
     return;
   }
   const bool filter = filtering(row);
-  // The row's chunk sums staged at once, then added in chunk order.
-  const uint32_t chunks = chunks_of(n);
-  for (uint32_t k = threadIdx.x; k < chunks; k += kChunkThreads) pv[k] = w.esum[k];
-  __syncthreads();
-  if (threadIdx.x == 0) total_sh = ordered_sum(pv, chunks);
+  if constexpr (kTotal) {
+    if (threadIdx.x == 0) total_sh = w.total;
+  } else {
+    // The row's chunk sums staged at once, then added in chunk order.
+    const uint32_t chunks = chunks_of(n);
+    for (uint32_t k = threadIdx.x; k < chunks; k += kChunkThreads) pv[k] = w.esum[k];
+    __syncthreads();
+    if (threadIdx.x == 0) total_sh = ordered_sum(pv, chunks);
+  }
   if (filter) {
     for (uint32_t b = threadIdx.x; b < kBins; b += kChunkThreads) hist[b] = 0;
   }
@@ -756,6 +782,14 @@ extern "C" __global__ void __launch_bounds__(kChunkThreads)
   sample_norm<4>(n, rows, probs, work);
 }
 EIDOLA_KERNEL_META(eidola_qwen_sample_norm, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
+
+// `eidola_qwen_sample_norm` over the rows' sums `eidola_qwen_sample_total` added.
+extern "C" __global__ void __launch_bounds__(kChunkThreads)
+    eidola_qwen_sample_norm_total(uint32_t n, const EidolaSampleRow* rows,
+                                  double* probs, QwSampleWork* work) {
+  sample_norm<4, true>(n, rows, probs, work);
+}
+EIDOLA_KERNEL_META(eidola_qwen_sample_norm_total, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
 
 extern "C" __global__ void __launch_bounds__(kChunkThreads)
     eidola_qwen_sample_norm_reference(uint32_t n, const EidolaSampleRow* rows,

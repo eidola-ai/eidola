@@ -246,15 +246,48 @@ pub fn partial_rows(rows: u32, decode_rows: u32, positions: u32) -> u32 {
         .max(decode_rows.saturating_mul(positions.div_ceil(SPLIT_KEYS).max(1)))
 }
 
+/// How a 16-row pass stages each 64-key tile's keys and values in shared memory. Both
+/// stagings run the same arithmetic over the same tiles in the same order, so a pass's
+/// bits do not depend on which one runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvStaging {
+    /// V loaded into K's buffer once Q·K^T has read it: five one-warp CTAs an SM.
+    TimeShared,
+    /// K and V in buffers of their own, each tile's V load overlapping Q·K^T: three
+    /// one-warp CTAs an SM.
+    Separate,
+}
+
+/// The most CTAs (grid × KV heads) a 16-row pass launches for which
+/// [`KvStaging::Separate`] runs it: two an SM. A pass this small reads its keys and
+/// values from device memory with every CTA resident in either staging, and a tile's V
+/// load overlapping Q·K^T is worth more than the residency time-sharing buys; past it,
+/// [`KvStaging::TimeShared`]'s residency wins (list passes of 1 to 2,048 rows read
+/// from device memory: separate staging 10 to 18 % faster up to 288 CTAs, 6 to 80 %
+/// slower from 432).
+pub const SEPARATE_KV_CTAS: u32 = 148 * 2;
+
+/// The staging [`Fa2D256::run`] gives a 16-row pass of `ctas` CTAs.
+pub fn kv_staging(ctas: u32) -> KvStaging {
+    if ctas <= SEPARATE_KV_CTAS {
+        KvStaging::Separate
+    } else {
+        KvStaging::TimeShared
+    }
+}
+
 /// The d256 instances and their merge.
 pub struct Fa2D256 {
     _module: KernelModule,
     /// Split instances at query tiles 16 and 64.
     split: [Kernel; 2],
+    /// The 16-row split instance with K and V in buffers of their own.
+    split_separate: Kernel,
     /// The list passes' shared chunks ([`Fa2D256::run_shared`]) and the 16-row tile
-    /// over the work items they leave.
+    /// over the work items they leave, in each staging.
     list_shared: Kernel,
     list_residual: Kernel,
+    list_residual_separate: Kernel,
     merge: Kernel,
 }
 
@@ -287,8 +320,12 @@ impl Fa2D256 {
                 get("eidola_fa2_sink_paged_d256_bf16_q16")?,
                 get("eidola_fa2_sink_paged_d256_bf16_q64")?,
             ],
+            split_separate: get("eidola_fa2_sink_paged_d256_bf16_q16_separate_kv")?,
             list_shared: get("eidola_fa2_sink_paged_d256_bf16_list_shared")?,
             list_residual: get("eidola_fa2_sink_paged_d256_bf16_list_residual")?,
+            list_residual_separate: get(
+                "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv",
+            )?,
             merge,
             _module: module,
         })
@@ -302,7 +339,7 @@ impl Fa2D256 {
     /// run; `q`, `o`, the layer's pool and its sinks cover what its requests address.
     pub unsafe fn run(&self, gpu: &Gpu, a: &Fa2Args) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { self.run_impl(gpu, a, false) }
+        unsafe { self.run_impl(gpu, a, false, None) }
     }
 
     /// [`Self::run`] for a list pass (one single-query request a row, 16-row tile,
@@ -320,10 +357,33 @@ impl Fa2D256 {
     /// The same as [`Self::run`].
     pub unsafe fn run_shared(&self, gpu: &Gpu, a: &Fa2Args) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { self.run_impl(gpu, a, true) }
+        unsafe { self.run_impl(gpu, a, true, None) }
     }
 
-    unsafe fn run_impl(&self, gpu: &Gpu, a: &Fa2Args, share: bool) -> Result<()> {
+    /// [`Self::run`] (or [`Self::run_shared`] when `share`) with a 16-row pass in
+    /// `staging` whatever its size, for comparing the two stagings.
+    ///
+    /// # Safety
+    ///
+    /// The same as [`Self::run`].
+    pub unsafe fn run_staged(
+        &self,
+        gpu: &Gpu,
+        a: &Fa2Args,
+        share: bool,
+        staging: KvStaging,
+    ) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.run_impl(gpu, a, share, Some(staging)) }
+    }
+
+    unsafe fn run_impl(
+        &self,
+        gpu: &Gpu,
+        a: &Fa2Args,
+        share: bool,
+        staging: Option<KvStaging>,
+    ) -> Result<()> {
         let shape = &a.view.shape;
         if shape.grid == 0 {
             return Ok(());
@@ -353,13 +413,17 @@ impl Fa2D256 {
             )));
         }
         let shared = share && shape.tile == 16 && shape.num_requests == shape.merge_rows;
+        let h = layer.num_kv_heads;
+        let separate = staging.unwrap_or_else(|| kv_staging(shape.grid.saturating_mul(h)))
+            == KvStaging::Separate;
         let kernel = match shape.tile {
+            16 if shared && separate => &self.list_residual_separate,
             16 if shared => &self.list_residual,
+            16 if separate => &self.split_separate,
             16 => &self.split[0],
             64 => &self.split[1],
             t => return Err(CudaError::new(format!("d256 attention: no {t}-row tile"))),
         };
-        let h = layer.num_kv_heads;
         let v = &a.view;
         let mut params = AttnParams {
             paged: PagedParams {

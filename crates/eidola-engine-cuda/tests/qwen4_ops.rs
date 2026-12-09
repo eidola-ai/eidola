@@ -1253,6 +1253,120 @@ fn grouped_sampler_norm_matches_retained_bits() {
     }
 }
 
+/// The row totals added once (`eidola_qwen_sample_total`, then
+/// `eidola_qwen_sample_norm_total`) equal the norm pass adding them in every chunk block:
+/// probabilities, chunk sums of p and histograms, over vocabularies at and around chunk
+/// edges up to 262,144 ids, 1 to 2,048 rows, and greedy, plain and filtering rows. The
+/// work areas are compared without the row's total, which only the first form writes.
+#[test]
+fn sampler_row_total_matches_retained_bits() {
+    use eidola_engine_cuda::qwen_sampler::SAMPLE_WORK_ROW;
+    use eidola_engine_cuda::sampler::SampleRow;
+    let Some(su) = setup("sampler_row_total_matches_retained_bits") else {
+        return;
+    };
+    let stream = su.gpu.stream();
+    for &arch in &su.archs {
+        let module = eidola_engine_cuda::KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            "qwen_sampling",
+            eidola_engine_cuda::ImageSource::Cubin(arch),
+        )
+        .unwrap();
+        let norm = module.kernel("eidola_qwen_sample_norm").unwrap();
+        let total = module.kernel("eidola_qwen_sample_total").unwrap();
+        let norm_total = module.kernel("eidola_qwen_sample_norm_total").unwrap();
+        let mut g = Lcg(0x5a17);
+        for n in [1u32, 1023, 1024, 1025, 4097, 151_936, 248_320, 262_144] {
+            for rows in [1u32, 3, 16, 128, 512, 2048] {
+                if u64::from(n) * u64::from(rows) > 1 << 27 {
+                    continue;
+                }
+                let params: Vec<SampleRow> = (0..rows)
+                    .map(|r| match r % 4 {
+                        0 => SampleRow {
+                            temperature: 1.0,
+                            top_k: 20,
+                            top_p: 0.95,
+                            ..SampleRow::default()
+                        },
+                        1 => SampleRow {
+                            temperature: 0.7,
+                            top_p: 1.0,
+                            ..SampleRow::default()
+                        },
+                        2 => SampleRow {
+                            temperature: 0.0,
+                            top_p: 1.0,
+                            ..SampleRow::default()
+                        },
+                        _ => SampleRow {
+                            temperature: 1.3,
+                            top_p: 0.8,
+                            min_p: 0.05,
+                            ..SampleRow::default()
+                        },
+                    })
+                    .collect();
+                let params = stream.clone_htod(&params).unwrap();
+                let chunks = n.div_ceil(1024);
+                let words = SAMPLE_WORK_ROW / 8;
+                let mut work = vec![0u64; rows as usize * words];
+                let unit = |g: &mut Lcg| f64::from(g.f32().abs()) + 1.0 / 64.0;
+                for r in 0..rows as usize {
+                    for c in 0..chunks as usize {
+                        work[r * words + c] = (unit(&mut g) * 700.0).to_bits();
+                    }
+                    work[r * words + 256 + 256 + 2048] = (r as u64 * 1023) % u64::from(n);
+                }
+                let initial: Vec<u64> = (0..n as usize * rows as usize)
+                    .map(|_| unit(&mut g).to_bits())
+                    .collect();
+                let mut results = Vec::new();
+                for once in [false, true] {
+                    let probs = stream.clone_htod(&initial).unwrap();
+                    let scratch = stream.clone_htod(&work).unwrap();
+                    // SAFETY: each vocabulary, row descriptor and work record is allocated.
+                    unsafe {
+                        if once {
+                            eidola_engine_cuda::launch!(
+                                su.gpu,
+                                total,
+                                [rows, 1, 1],
+                                n,
+                                dptr(&params, stream),
+                                dptr(&scratch, stream)
+                            )
+                            .unwrap();
+                        }
+                        eidola_engine_cuda::launch!(
+                            su.gpu,
+                            if once { &norm_total } else { &norm },
+                            [chunks, rows, 1],
+                            n,
+                            dptr(&params, stream),
+                            dptr(&probs, stream),
+                            dptr(&scratch, stream)
+                        )
+                        .unwrap();
+                    }
+                    let mut scratch = stream.clone_dtoh(&scratch).unwrap();
+                    for row in scratch.chunks_mut(words) {
+                        // The row's total (bytes 20,488 .. 20,496).
+                        row[20_488 / 8] = 0;
+                    }
+                    results.push((stream.clone_dtoh(&probs).unwrap(), scratch));
+                }
+                assert!(results[0] == results[1], "{arch:?}, n {n}, rows {rows}");
+            }
+        }
+        println!(
+            "{arch:?}: row totals added once equal the norm pass's own through 2048 rows and 262,144 ids"
+        );
+    }
+}
+
 #[test]
 fn sorted_router_matches_retained_bits() {
     use eidola_engine_cuda::qwen4::abi::RouteParams;
@@ -1718,13 +1832,16 @@ fn list_attention_schedule_matches_retained_bits() {
     }
 }
 
-/// Shared list chunks preserve each partial, score and output: groups with identical
-/// lists, rotated lists, and sequences of consecutive queries over their causal prefixes
-/// (complete and partial chunks, groups across sequence boundaries), both page sizes,
-/// finite and `-inf` sinks, every image, with the guards past the arrays untouched.
+/// Shared list chunks preserve each partial, score and output, in both stagings of the
+/// 16-row tile: groups with identical lists, rotated lists, and sequences of consecutive
+/// queries over their causal prefixes (complete and partial chunks, groups across
+/// sequence boundaries), both page sizes, finite and `-inf` sinks, every image, with the
+/// guards past the arrays untouched.
 #[test]
 fn shared_list_attention_matches_retained_bits() {
-    use eidola_engine_cuda::fa2_d256::{self, Fa2Args, Fa2D256, list_schedule, pass_words};
+    use eidola_engine_cuda::fa2_d256::{
+        self, Fa2Args, Fa2D256, KvStaging, list_schedule, pass_words,
+    };
     use eidola_engine_cuda::mimo::attention::{
         AttnLayer, AttnRequest, HostPlan, Partials, PassCaps, Reduction,
     };
@@ -1841,7 +1958,10 @@ fn shared_list_attention_matches_retained_bits() {
                         .collect();
                     let sink = stream.clone_htod(&sinks).unwrap();
                     let mut results = Vec::new();
-                    for shared in [false, true] {
+                    for (shared, staging) in [false, true]
+                        .into_iter()
+                        .flat_map(|s| [KvStaging::TimeShared, KvStaging::Separate].map(|g| (s, g)))
+                    {
                         let cap = list_schedule(caps);
                         let (words, _) = pass_words(&plan, 0, &cap, 0).unwrap();
                         let table = stream.clone_htod(&words).unwrap();
@@ -1879,36 +1999,31 @@ fn shared_list_attention_matches_retained_bits() {
                             scale: 1.0 / 16.0,
                         };
                         // SAFETY: all plan indices are inside the allocated KV and output arrays.
-                        unsafe {
-                            if shared {
-                                attn.run_shared(&su.gpu, &args)
-                            } else {
-                                attn.run(&su.gpu, &args)
-                            }
-                        }
-                        .unwrap();
+                        unsafe { attn.run_staged(&su.gpu, &args, shared, staging) }.unwrap();
                         results.push((
                             stream.clone_dtoh(&o).unwrap(),
                             stream.clone_dtoh(&pv).unwrap(),
                             stream.clone_dtoh(&ps).unwrap(),
                         ));
                     }
+                    for (i, r) in results.iter().enumerate() {
+                        assert!(
+                            *r == results[0],
+                            "{arch:?}: rows {rows}, keys {keys}, prefix {prefix}, page {page_size}, sink {finite_sink}, run {i}"
+                        );
+                    }
                     assert!(
-                        results[0] == results[1],
-                        "{arch:?}: rows {rows}, keys {keys}, prefix {prefix}, page {page_size}, sink {finite_sink}"
-                    );
-                    assert!(
-                        results[1].0[rows as usize * 16 * 256..]
+                        results[0].0[rows as usize * 16 * 256..]
                             .iter()
                             .all(|&v| v == 0x6b6b)
                     );
                     assert!(
-                        results[1].1[partial_rows as usize * 16 * 256..]
+                        results[0].1[partial_rows as usize * 16 * 256..]
                             .iter()
                             .all(|&v| v == 0x6b6b)
                     );
                     assert!(
-                        results[1].2[partial_rows as usize * 16..]
+                        results[0].2[partial_rows as usize * 16..]
                             .iter()
                             .all(|&v| v == 0x3939_3939)
                     );
@@ -1916,7 +2031,7 @@ fn shared_list_attention_matches_retained_bits() {
             }
         }
         println!(
-            "{arch:?}: shared list attention preserves output and partial bits over serving and edge shapes"
+            "{arch:?}: shared list attention preserves output and partial bits in both stagings over serving and edge shapes"
         );
     }
 }

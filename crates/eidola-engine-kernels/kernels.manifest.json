@@ -238,7 +238,7 @@
     },
     {
       "path": "csrc/flashinfer_fa2_sink_paged_d256.cu",
-      "sha256": "ae2075aecb91aeda3fa2e9f68be53217e6cceba50e5053062852df1988003ce6"
+      "sha256": "8ec76e870ae2ae6feeb8f8782b8362c6438e721fe936fb7193d730c12949878b"
     },
     {
       "path": "csrc/kernels.json",
@@ -362,7 +362,7 @@
     },
     {
       "path": "csrc/qwen_sampling.cu",
-      "sha256": "ee419b951a978cd9383e7b6abe309e55bc2d9fc9c601af558b7c1a843fba6c7a"
+      "sha256": "ab5e49694b9e2188f63106e2633deda41bc93bec86e5c90d702b429665e390fe"
     },
     {
       "path": "csrc/rmsnorm.cu",
@@ -3115,8 +3115,8 @@
       "source": "csrc/flashinfer_fa2_sink_paged_d256.cu",
       "profile": "flashinfer",
       "file": "cubin/flashinfer_fa2_sink_paged_d256.sm_100a.cubin",
-      "sha256": "996acef4781b2f9a37dcf85e50279b0321120a4ab0c9a6bf96104a3771ac9861",
-      "size": 382936,
+      "sha256": "0c7534a414cdaa506c64f158ef616fe9e8eb2187cbdffece08a502484b8f49de",
+      "size": 594768,
       "entries": [
         {
           "symbol": "_ZN10flashinfer41PersistentVariableLengthMergeStatesKernelILj8ELj32ELj4ELj4E13__nv_bfloat16S1_iEEvPT3_PfPT5_PT4_S4_jPjj",
@@ -3134,6 +3134,11 @@
           "meta": "eidola_fa2_sink_paged_d256_bf16_list_residual_meta"
         },
         {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv_meta"
+        },
+        {
           "symbol": "eidola_fa2_sink_paged_d256_bf16_list_shared",
           "demangled": "eidola_fa2_sink_paged_d256_bf16_list_shared",
           "meta": "eidola_fa2_sink_paged_d256_bf16_list_shared_meta"
@@ -3142,6 +3147,11 @@
           "symbol": "eidola_fa2_sink_paged_d256_bf16_q16",
           "demangled": "eidola_fa2_sink_paged_d256_bf16_q16",
           "meta": "eidola_fa2_sink_paged_d256_bf16_q16_meta"
+        },
+        {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv_meta"
         },
         {
           "symbol": "eidola_fa2_sink_paged_d256_bf16_q64",
@@ -3153,16 +3163,18 @@
         "eidola_fa2_merge_direct_bf16_d256_meta",
         "eidola_fa2_merge_states_bf16_d256_meta",
         "eidola_fa2_sink_paged_d256_bf16_list_residual_meta",
+        "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv_meta",
         "eidola_fa2_sink_paged_d256_bf16_list_shared_meta",
         "eidola_fa2_sink_paged_d256_bf16_q16_meta",
+        "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv_meta",
         "eidola_fa2_sink_paged_d256_bf16_q64_meta"
       ],
       "mma_sass": {
-        "HMMA": 1040
+        "HMMA": 1560
       },
       "grid_sass": {
-        "ACQBULK": 6,
-        "PREEXIT": 6
+        "ACQBULK": 8,
+        "PREEXIT": 8
       }
     },
     {
@@ -3171,8 +3183,8 @@
       "source": "csrc/flashinfer_fa2_sink_paged_d256.cu",
       "profile": "flashinfer",
       "file": "cubin/flashinfer_fa2_sink_paged_d256.sm_100f.cubin",
-      "sha256": "7440b291eda5a58dab33febdf6c412eafdf27127c1e23a0c774daa4ef006da68",
-      "size": 382936,
+      "sha256": "782a0e44425e72fec89c70152e2f5a46d484f8bd149b5c9274620b24ad2d2455",
+      "size": 594768,
       "entries": [
         {
           "symbol": "_ZN10flashinfer41PersistentVariableLengthMergeStatesKernelILj8ELj32ELj4ELj4E13__nv_bfloat16S1_iEEvPT3_PfPT5_PT4_S4_jPjj",
@@ -3190,6 +3202,11 @@
           "meta": "eidola_fa2_sink_paged_d256_bf16_list_residual_meta"
         },
         {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv_meta"
+        },
+        {
           "symbol": "eidola_fa2_sink_paged_d256_bf16_list_shared",
           "demangled": "eidola_fa2_sink_paged_d256_bf16_list_shared",
           "meta": "eidola_fa2_sink_paged_d256_bf16_list_shared_meta"
@@ -3198,6 +3215,11 @@
           "symbol": "eidola_fa2_sink_paged_d256_bf16_q16",
           "demangled": "eidola_fa2_sink_paged_d256_bf16_q16",
           "meta": "eidola_fa2_sink_paged_d256_bf16_q16_meta"
+        },
+        {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv_meta"
         },
         {
           "symbol": "eidola_fa2_sink_paged_d256_bf16_q64",
@@ -3209,16 +3231,18 @@
         "eidola_fa2_merge_direct_bf16_d256_meta",
         "eidola_fa2_merge_states_bf16_d256_meta",
         "eidola_fa2_sink_paged_d256_bf16_list_residual_meta",
+        "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv_meta",
         "eidola_fa2_sink_paged_d256_bf16_list_shared_meta",
         "eidola_fa2_sink_paged_d256_bf16_q16_meta",
+        "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv_meta",
         "eidola_fa2_sink_paged_d256_bf16_q64_meta"
       ],
       "mma_sass": {
-        "HMMA": 1040
+        "HMMA": 1560
       },
       "grid_sass": {
-        "ACQBULK": 6,
-        "PREEXIT": 6
+        "ACQBULK": 8,
+        "PREEXIT": 8
       }
     },
     {
@@ -3227,8 +3251,8 @@
       "source": "csrc/flashinfer_fa2_sink_paged_d256.cu",
       "profile": "flashinfer",
       "file": "cubin/flashinfer_fa2_sink_paged_d256.sm_103a.cubin",
-      "sha256": "64574672e2e12e4ac00d15ca5065a2a2a8c84d842ec797e29af6bf08a266090c",
-      "size": 383400,
+      "sha256": "94c4bf170d427426b7ed66124babe08d785bdeb444605945474bcfb8362eeb72",
+      "size": 595608,
       "entries": [
         {
           "symbol": "_ZN10flashinfer41PersistentVariableLengthMergeStatesKernelILj8ELj32ELj4ELj4E13__nv_bfloat16S1_iEEvPT3_PfPT5_PT4_S4_jPjj",
@@ -3246,6 +3270,11 @@
           "meta": "eidola_fa2_sink_paged_d256_bf16_list_residual_meta"
         },
         {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv_meta"
+        },
+        {
           "symbol": "eidola_fa2_sink_paged_d256_bf16_list_shared",
           "demangled": "eidola_fa2_sink_paged_d256_bf16_list_shared",
           "meta": "eidola_fa2_sink_paged_d256_bf16_list_shared_meta"
@@ -3254,6 +3283,11 @@
           "symbol": "eidola_fa2_sink_paged_d256_bf16_q16",
           "demangled": "eidola_fa2_sink_paged_d256_bf16_q16",
           "meta": "eidola_fa2_sink_paged_d256_bf16_q16_meta"
+        },
+        {
+          "symbol": "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv",
+          "demangled": "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv",
+          "meta": "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv_meta"
         },
         {
           "symbol": "eidola_fa2_sink_paged_d256_bf16_q64",
@@ -3265,16 +3299,18 @@
         "eidola_fa2_merge_direct_bf16_d256_meta",
         "eidola_fa2_merge_states_bf16_d256_meta",
         "eidola_fa2_sink_paged_d256_bf16_list_residual_meta",
+        "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv_meta",
         "eidola_fa2_sink_paged_d256_bf16_list_shared_meta",
         "eidola_fa2_sink_paged_d256_bf16_q16_meta",
+        "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv_meta",
         "eidola_fa2_sink_paged_d256_bf16_q64_meta"
       ],
       "mma_sass": {
-        "HMMA": 1040
+        "HMMA": 1560
       },
       "grid_sass": {
-        "ACQBULK": 6,
-        "PREEXIT": 6
+        "ACQBULK": 8,
+        "PREEXIT": 8
       }
     },
     {
@@ -6628,8 +6664,8 @@
       "source": "csrc/qwen_sampling.cu",
       "profile": "own",
       "file": "cubin/qwen_sampling.sm_100a.cubin",
-      "sha256": "9f5d1c4f4d16c665366304807a7f6a441ec4d4b76f36cbf2af4c535dac5ec4c6",
-      "size": 331216,
+      "sha256": "70e1930dcf0cf1bd5f2ddedb5dde099dc6a4d11e9e0b2334f830a8e7fa53b668",
+      "size": 360616,
       "entries": [
         {
           "symbol": "eidola_qwen_accept_decide",
@@ -6662,6 +6698,11 @@
           "meta": "eidola_qwen_sample_norm_reference_meta"
         },
         {
+          "symbol": "eidola_qwen_sample_norm_total",
+          "demangled": "eidola_qwen_sample_norm_total",
+          "meta": "eidola_qwen_sample_norm_total_meta"
+        },
+        {
           "symbol": "eidola_qwen_sample_pick",
           "demangled": "eidola_qwen_sample_pick",
           "meta": "eidola_qwen_sample_pick_meta"
@@ -6670,6 +6711,11 @@
           "symbol": "eidola_qwen_sample_top",
           "demangled": "eidola_qwen_sample_top",
           "meta": "eidola_qwen_sample_top_meta"
+        },
+        {
+          "symbol": "eidola_qwen_sample_total",
+          "demangled": "eidola_qwen_sample_total",
+          "meta": "eidola_qwen_sample_total_meta"
         }
       ],
       "meta": [
@@ -6679,8 +6725,10 @@
         "eidola_qwen_sample_exp_meta",
         "eidola_qwen_sample_norm_meta",
         "eidola_qwen_sample_norm_reference_meta",
+        "eidola_qwen_sample_norm_total_meta",
         "eidola_qwen_sample_pick_meta",
-        "eidola_qwen_sample_top_meta"
+        "eidola_qwen_sample_top_meta",
+        "eidola_qwen_sample_total_meta"
       ],
       "mma_sass": {},
       "grid_sass": {}
@@ -6691,8 +6739,8 @@
       "source": "csrc/qwen_sampling.cu",
       "profile": "own",
       "file": "cubin/qwen_sampling.sm_100f.cubin",
-      "sha256": "c3f6a2e7224c0424c517c89ddfa67f1e468c618e00cd3e1a60a174d4ae63ece5",
-      "size": 331216,
+      "sha256": "4d20da349c3955b03677b17a25997629c06f73141fee8583336105a2192ae75c",
+      "size": 360488,
       "entries": [
         {
           "symbol": "eidola_qwen_accept_decide",
@@ -6725,6 +6773,11 @@
           "meta": "eidola_qwen_sample_norm_reference_meta"
         },
         {
+          "symbol": "eidola_qwen_sample_norm_total",
+          "demangled": "eidola_qwen_sample_norm_total",
+          "meta": "eidola_qwen_sample_norm_total_meta"
+        },
+        {
           "symbol": "eidola_qwen_sample_pick",
           "demangled": "eidola_qwen_sample_pick",
           "meta": "eidola_qwen_sample_pick_meta"
@@ -6733,6 +6786,11 @@
           "symbol": "eidola_qwen_sample_top",
           "demangled": "eidola_qwen_sample_top",
           "meta": "eidola_qwen_sample_top_meta"
+        },
+        {
+          "symbol": "eidola_qwen_sample_total",
+          "demangled": "eidola_qwen_sample_total",
+          "meta": "eidola_qwen_sample_total_meta"
         }
       ],
       "meta": [
@@ -6742,8 +6800,10 @@
         "eidola_qwen_sample_exp_meta",
         "eidola_qwen_sample_norm_meta",
         "eidola_qwen_sample_norm_reference_meta",
+        "eidola_qwen_sample_norm_total_meta",
         "eidola_qwen_sample_pick_meta",
-        "eidola_qwen_sample_top_meta"
+        "eidola_qwen_sample_top_meta",
+        "eidola_qwen_sample_total_meta"
       ],
       "mma_sass": {},
       "grid_sass": {}
@@ -6754,8 +6814,8 @@
       "source": "csrc/qwen_sampling.cu",
       "profile": "own",
       "file": "cubin/qwen_sampling.sm_103a.cubin",
-      "sha256": "d66baa7790b3e276f695467ac7102289d93fa3cc7dfcac66b97efdf3426652b7",
-      "size": 447504,
+      "sha256": "d840c1881df04f6e66a1d1b1a31bf9784f6d8ab0ef6f931e07aa7393cb7e9dda",
+      "size": 494200,
       "entries": [
         {
           "symbol": "eidola_qwen_accept_decide",
@@ -6788,6 +6848,11 @@
           "meta": "eidola_qwen_sample_norm_reference_meta"
         },
         {
+          "symbol": "eidola_qwen_sample_norm_total",
+          "demangled": "eidola_qwen_sample_norm_total",
+          "meta": "eidola_qwen_sample_norm_total_meta"
+        },
+        {
           "symbol": "eidola_qwen_sample_pick",
           "demangled": "eidola_qwen_sample_pick",
           "meta": "eidola_qwen_sample_pick_meta"
@@ -6796,6 +6861,11 @@
           "symbol": "eidola_qwen_sample_top",
           "demangled": "eidola_qwen_sample_top",
           "meta": "eidola_qwen_sample_top_meta"
+        },
+        {
+          "symbol": "eidola_qwen_sample_total",
+          "demangled": "eidola_qwen_sample_total",
+          "meta": "eidola_qwen_sample_total_meta"
         }
       ],
       "meta": [
@@ -6805,8 +6875,10 @@
         "eidola_qwen_sample_exp_meta",
         "eidola_qwen_sample_norm_meta",
         "eidola_qwen_sample_norm_reference_meta",
+        "eidola_qwen_sample_norm_total_meta",
         "eidola_qwen_sample_pick_meta",
-        "eidola_qwen_sample_top_meta"
+        "eidola_qwen_sample_top_meta",
+        "eidola_qwen_sample_total_meta"
       ],
       "mma_sass": {},
       "grid_sass": {}
@@ -7150,8 +7222,8 @@
     {
       "name": "flashinfer_fa2_sink_paged_d256",
       "file": "fatbin/flashinfer_fa2_sink_paged_d256.fatbin",
-      "sha256": "5849842501ccf9959d8bfd7d92fbf322a3232e2a0ac22e2d10175e840a893074",
-      "size": 766568,
+      "sha256": "0a97532043e0b7a27621a7e9999e245fd3477ec86f13e35b1036fe99aaaf3e51",
+      "size": 1190608,
       "archs": [
         "sm_100a",
         "sm_103a"
@@ -7330,8 +7402,8 @@
     {
       "name": "qwen_sampling",
       "file": "fatbin/qwen_sampling.fatbin",
-      "sha256": "fc7205fde28a005d508d6e02ec3c9710ce80bb16370dc8bf648def02c14a5895",
-      "size": 778952,
+      "sha256": "32dce80224224b446d56ddcc8d2b3a93c92d6e1bd1c3f5be05e7fa9ebdb3520d",
+      "size": 855048,
       "archs": [
         "sm_100a",
         "sm_103a"

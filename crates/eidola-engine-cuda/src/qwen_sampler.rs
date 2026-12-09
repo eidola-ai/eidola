@@ -3,9 +3,10 @@
 //! sampler (`crate::sampler`) is, spread over the GPU and selecting top-k and top-p from a
 //! short list of candidates (`eidola-engine-cuda/AGENTS.md` → Qwen3.8).
 //!
-//! A sample launch is four kernels over a work area of [`SAMPLE_WORK_ROW`] bytes a row
-//! ([`sample_work_bytes`]); chain acceptance is three over [`ACCEPT_WORK_ROW`] bytes a
-//! sequence ([`accept_work_bytes`]), in place of the shared kernel's residual rows.
+//! A sample launch is four kernels (five from [`TOTAL_BLOCKS`] norm blocks) over a work
+//! area of [`SAMPLE_WORK_ROW`] bytes a row ([`sample_work_bytes`]); chain acceptance is
+//! three over [`ACCEPT_WORK_ROW`] bytes a sequence ([`accept_work_bytes`]), in place of the
+//! shared kernel's residual rows.
 
 use eidola_engine::sampling::Stream;
 
@@ -48,6 +49,14 @@ pub const ACCEPT_WORK_ROW: usize = 2_064;
 
 /// Ids a block of the chunk kernels covers (`SUM_CHUNK`).
 const CHUNK: u32 = 1024;
+
+/// The fewest norm blocks (chunks × rows) for which a sample launch adds each row's chunk
+/// sums once (`eidola_qwen_sample_total`, then `eidola_qwen_sample_norm_total`) rather
+/// than in every chunk block of the norm pass. Both add the same sums in the same order,
+/// so the choice changes no bit. At 248,320 ids the norm pass is 9 % faster at 16 rows
+/// and 15 % at 2,048; at four rows, or a vocabulary of two chunks, the extra launch costs
+/// more than the repeated sums.
+pub const TOTAL_BLOCKS: u32 = 2048;
 
 /// Threads of `eidola_qwen_accept_decide`'s blocks, a sequence each.
 const DECIDE_THREADS: u32 = 128;
@@ -95,6 +104,8 @@ pub struct QwenSampler {
     top: Kernel,
     exp: Kernel,
     norm: Kernel,
+    total: Kernel,
+    norm_total: Kernel,
     pick: Kernel,
     decide: Kernel,
     sums: Kernel,
@@ -112,6 +123,8 @@ impl QwenSampler {
             top: k("eidola_qwen_sample_top")?,
             exp: k("eidola_qwen_sample_exp")?,
             norm: k("eidola_qwen_sample_norm")?,
+            total: k("eidola_qwen_sample_total")?,
+            norm_total: k("eidola_qwen_sample_norm_total")?,
             pick: k("eidola_qwen_sample_pick")?,
             decide: k("eidola_qwen_accept_decide")?,
             sums: k("eidola_qwen_accept_sums")?,
@@ -164,15 +177,13 @@ impl QwenSampler {
                 a.probs,
                 a.work,
             )?;
-            launch!(
-                gpu,
-                self.norm,
-                [chunks, rows, 1],
-                a.n,
-                a.rows,
-                a.probs,
-                a.work
-            )?;
+            let norm = if chunks * rows >= TOTAL_BLOCKS {
+                launch!(gpu, self.total, [rows, 1, 1], a.n, a.rows, a.work)?;
+                &self.norm_total
+            } else {
+                &self.norm
+            };
+            launch!(gpu, norm, [chunks, rows, 1], a.n, a.rows, a.probs, a.work)?;
             launch!(
                 gpu,
                 self.pick,
