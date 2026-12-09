@@ -48,10 +48,10 @@
 // the whole vocabulary), and a min-p floor past `kCap` take the bitwise
 // search of `sampling.cu` instead (`slow_filter`), which is exact and slow.
 //
-// Chain acceptance is three kernels: the accept tests (`decide`), the pinned
-// chunk sums of the one distribution each sequence then draws from
-// (`sums`, a block a chunk: the residual at the first rejection, or the
-// bonus row), and the draw (`finish`), which scans one chunk.
+// Coupled acceptance is three kernels: pinned chunk sums of each target row
+// (`sums`), its ordinary target sample (`finish`), and the matching draft prefix
+// (`decide`). Each candidate position has one work row; no draft distribution
+// participates in acceptance.
 //
 // The sampleable vocabulary is at most `kMaxChunks` chunks (262,144 ids).
 
@@ -83,8 +83,6 @@ __device__ __forceinline__ uint32_t level_width(uint32_t level) {
   return level + 1 < kLevels ? 12 : 2;
 }
 
-constexpr uint64_t kStreamAccept = 1;
-constexpr uint64_t kStreamResidual = 2;
 constexpr uint64_t kStreamSample = 0;
 constexpr uint32_t kNoStream = 0xffffffffu;
 
@@ -1046,164 +1044,93 @@ EIDOLA_KERNEL_META(eidola_qwen_sample_pick, kThreads, 1, 1, 0, 1, 1, 1, 0);
 
 // ---- chain acceptance ----
 
-// A sequence's acceptance work: the pinned chunk sums of the distribution it
-// draws from, and the accept tests' outcome.
+// One candidate position's pinned target sums and ordinary sample.
 struct QwAcceptWork {
   double sums[kMaxChunks];
-  uint32_t accepted;  // drafts accepted
-  uint32_t kind;      // kAcceptResidual, kAcceptBonus, or kAcceptDone
-  uint32_t reserved[2];
+  uint32_t token;
+  uint32_t reserved[3];
 };
 static_assert(sizeof(QwAcceptWork) == 2064, "host mirror layout");
 
-namespace {
-constexpr uint32_t kAcceptResidual = 0;  // rejected at `accepted`: draw from the residual
-constexpr uint32_t kAcceptBonus = 1;     // every draft accepted: the bonus from p_k
-constexpr uint32_t kAcceptDone = 2;      // a bad draft id: nothing more
-}  // namespace
-
-// Chain speculative acceptance (sampling::chain_accept), one sequence a
-// thread: the accept tests, each accepted draft into `out`, and the outcome
-// into the sequence's work. The arguments are eidola_chain_accept's, its
-// scratch the work array (`QwAcceptWork` a sequence). A draft id at or past
-// `n` raises kStatusBadToken and ends the row with no tokens, before
-// anything is read through it.
-extern "C" __global__ void __launch_bounds__(128)
-    eidola_qwen_accept_decide(const double* __restrict__ target, const double* __restrict__ draft,
-                              uint32_t n, const EidolaSampleRow* __restrict__ rows,
-                              const uint32_t* __restrict__ target_row,
-                              const uint32_t* __restrict__ draft_row, uint32_t draft_step,
-                              const uint32_t* __restrict__ num_drafts,
-                              const uint32_t* __restrict__ drafts, uint32_t stride,
-                              QwAcceptWork* __restrict__ work, uint32_t* __restrict__ out,
-                              uint32_t* __restrict__ counts, uint32_t* __restrict__ status,
-                              uint32_t num_rows) {
-  const uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
-  if (r >= num_rows) return;
-  const EidolaSampleRow row = rows[r];
-  const bool greedy = row.temperature <= 0.0f;
-  const uint32_t k = num_drafts[r];
-  const uint64_t first = row.position;
-  QwAcceptWork& w = work[r];
-  for (uint32_t i = 0; i < k; ++i) {
-    const uint64_t dr = static_cast<uint64_t>(draft_row[r]) + static_cast<uint64_t>(i) * draft_step;
-    const uint32_t d = drafts[dr];
-    if (d >= n) {
-      atomicOr(status, kStatusBadToken);
-      counts[r] = 0;
-      w.kind = kAcceptDone;
-      return;
-    }
-    const double* pi = target + static_cast<uint64_t>(target_row[r] + i) * n;
-    const double* qi = draft + dr * n;
-    const bool accepted =
-        greedy ? pi[d] > 0.0 : __dmul_rn(uniform(row.seed, first + i, kStreamAccept), qi[d]) < pi[d];
-    if (!accepted) {
-      w.accepted = i;
-      w.kind = kAcceptResidual;
-      return;
-    }
-    out[r * stride + i] = d;
-  }
-  w.accepted = k;
-  w.kind = kAcceptBonus;
-}
-EIDOLA_KERNEL_META(eidola_qwen_accept_decide, 128, 1, 1, 0, 1, 1, 1, 0);
-
-// Chunk `blockIdx.x` of sequence `blockIdx.y` of a sampled row: the pinned
-// chunk sum of the distribution it draws from, the residual max(0, p_i - q_i)
-// at its rejection or the bonus row p_k.
+// Sequence r, candidate i, chunk c. Each chunk is summed left to right,
+// exactly as in the ordinary sampler. Greedy rows need no sums.
 extern "C" __global__ void __launch_bounds__(kChunkThreads)
-    eidola_qwen_accept_sums(const double* __restrict__ target, const double* __restrict__ draft,
-                            uint32_t n, const EidolaSampleRow* __restrict__ rows,
+    eidola_qwen_accept_sums(const double* __restrict__ target, uint32_t n,
+                            const EidolaSampleRow* __restrict__ rows,
                             const uint32_t* __restrict__ target_row,
-                            const uint32_t* __restrict__ draft_row, uint32_t draft_step,
+                            const uint32_t* __restrict__ num_drafts, uint32_t stride,
                             QwAcceptWork* __restrict__ work) {
   __shared__ double x[kChunk];
-  const uint32_t r = blockIdx.y, c = blockIdx.x;
-  const EidolaSampleRow row = rows[r];
-  QwAcceptWork& w = work[r];
-  if (row.temperature <= 0.0f || w.kind == kAcceptDone) return;
-  const uint32_t i = w.accepted;
-  const bool residual = w.kind == kAcceptResidual;
-  const double* pi = target + static_cast<uint64_t>(target_row[r] + i) * n;
-  const double* qi =
-      draft + (static_cast<uint64_t>(draft_row[r]) + static_cast<uint64_t>(i) * draft_step) * n;
+  const uint32_t r = blockIdx.y, i = blockIdx.z, c = blockIdx.x;
+  if (i > num_drafts[r] || rows[r].temperature <= 0.0f) return;
+  const double* p = target + static_cast<uint64_t>(target_row[r] + i) * n;
   const uint32_t lo = c * kChunk;
   const uint32_t len = min(kChunk, n - lo);
 #pragma unroll
   for (uint32_t k = 0; k < kPerThread; ++k) {
     const uint32_t j = threadIdx.x + k * kChunkThreads;
-    if (j < len) {
-      double v = pi[lo + j];
-      if (residual) {
-        const double d = __dsub_rn(v, qi[lo + j]);
-        v = d > 0.0 ? d : 0.0;
-      }
-      x[j] = v;
-    }
+    if (j < len) x[j] = p[lo + j];
   }
   __syncthreads();
   if (threadIdx.x == 0) {
-    double s = 0.0;
-    for (uint32_t j = 0; j < len; ++j) s = __dadd_rn(s, x[j]);
-    w.sums[c] = s;
+    double sum = 0.0;
+    for (uint32_t j = 0; j < len; ++j) sum = __dadd_rn(sum, x[j]);
+    work[static_cast<uint64_t>(r) * stride + i].sums[c] = sum;
   }
 }
 EIDOLA_KERNEL_META(eidola_qwen_accept_sums, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
 
-// Sequence `blockIdx.x`: the replacement or bonus token after its accepted
-// drafts, and the count.
+// The ordinary sample at each candidate's absolute position, using the same
+// draw and pinned sums as undrafted decoding.
 extern "C" __global__ void __launch_bounds__(kThreads)
-    eidola_qwen_accept_finish(const double* __restrict__ target, const double* __restrict__ draft,
-                              uint32_t n, const EidolaSampleRow* __restrict__ rows,
+    eidola_qwen_accept_finish(const double* __restrict__ target, uint32_t n,
+                              const EidolaSampleRow* __restrict__ rows,
                               const uint32_t* __restrict__ target_row,
-                              const uint32_t* __restrict__ draft_row, uint32_t draft_step,
-                              uint32_t stride, QwAcceptWork* __restrict__ work,
-                              uint32_t* __restrict__ out, uint32_t* __restrict__ counts) {
+                              const uint32_t* __restrict__ num_drafts, uint32_t stride,
+                              QwAcceptWork* __restrict__ work) {
   __shared__ Red sh;
   __shared__ double stage[kChunk];
-  __shared__ double psums[kMaxChunks];
-  const uint32_t r = blockIdx.x;
+  const uint32_t r = blockIdx.x, i = blockIdx.y;
+  if (i > num_drafts[r]) return;
   const EidolaSampleRow row = rows[r];
-  const QwAcceptWork& w = work[r];
-  if (w.kind == kAcceptDone) return;
-  const bool greedy = row.temperature <= 0.0f;
-  const uint32_t i = w.accepted;
+  const double* p = target + static_cast<uint64_t>(target_row[r] + i) * n;
+  QwAcceptWork& w = work[static_cast<uint64_t>(r) * stride + i];
   const uint64_t pos = static_cast<uint64_t>(row.position) + i;
-  const double* pi = target + static_cast<uint64_t>(target_row[r] + i) * n;
-  const double* qi =
-      draft + (static_cast<uint64_t>(draft_row[r]) + static_cast<uint64_t>(i) * draft_step) * n;
-  const auto pval = [&](uint32_t j) { return pi[j]; };
-  uint32_t token;
-  if (greedy) {
-    token = argmax_f64(pi, n, sh);
-  } else if (w.kind == kAcceptBonus) {
-    token = draw_by_sums(pval, w.sums, n, uniform(row.seed, pos, kStreamSample), sh, stage);
-  } else {
-    const auto res = [&](uint32_t j) {
-      const double d = __dsub_rn(pi[j], qi[j]);
-      return d > 0.0 ? d : 0.0;
-    };
-    if (threadIdx.x == 0) {
-      double rs = 0.0;
-      for (uint32_t c = 0; c < chunks_of(n); ++c) rs = __dadd_rn(rs, w.sums[c]);
-      sh.result = rs;
-    }
-    __syncthreads();
-    const double rs = sh.result;
-    __syncthreads();
-    const double ur = uniform(row.seed, pos, kStreamResidual);
-    if (rs > 0.0) {
-      token = draw_by_sums(res, w.sums, n, ur, sh, stage);
-    } else {
-      chunk_sums_serial(pval, n, psums);
-      token = draw_by_sums(pval, psums, n, ur, sh, stage);
-    }
-  }
-  if (threadIdx.x == 0) {
-    out[r * stride + i] = token;
-    counts[r] = i + 1;
-  }
+  const uint32_t token = row.temperature <= 0.0f ? argmax_f64(p, n, sh)
+      : draw_by_sums([&](uint32_t j) { return p[j]; }, w.sums, n,
+                     uniform(row.seed, pos, kStreamSample), sh, stage);
+  if (threadIdx.x == 0) w.token = token;
 }
 EIDOLA_KERNEL_META(eidola_qwen_accept_finish, kThreads, 1, 1, 0, 1, 1, 1, 0);
+
+// One thread per sequence: validate every draft id, then keep exactly the
+// matching prefix and the first mismatch or bonus target sample.
+extern "C" __global__ void __launch_bounds__(128)
+    eidola_qwen_accept_decide(uint32_t n, const uint32_t* __restrict__ draft_row,
+                              uint32_t draft_step, const uint32_t* __restrict__ num_drafts,
+                              const uint32_t* __restrict__ drafts, uint32_t stride,
+                              const QwAcceptWork* __restrict__ work, uint32_t* __restrict__ out,
+                              uint32_t* __restrict__ counts, uint32_t* __restrict__ status,
+                              uint32_t num_rows) {
+  const uint32_t r = blockIdx.x * blockDim.x + threadIdx.x;
+  if (r >= num_rows) return;
+  const uint32_t k = num_drafts[r];
+  for (uint32_t i = 0; i < k; ++i) {
+    const uint64_t dr = static_cast<uint64_t>(draft_row[r]) + static_cast<uint64_t>(i) * draft_step;
+    if (drafts[dr] >= n) {
+      atomicOr(status, kStatusBadToken);
+      counts[r] = 0;
+      return;
+    }
+  }
+  for (uint32_t i = 0; i <= k; ++i) {
+    const uint32_t token = work[static_cast<uint64_t>(r) * stride + i].token;
+    out[r * stride + i] = token;
+    const uint64_t dr = static_cast<uint64_t>(draft_row[r]) + static_cast<uint64_t>(i) * draft_step;
+    if (i == k || drafts[dr] != token) {
+      counts[r] = i + 1;
+      return;
+    }
+  }
+}
+EIDOLA_KERNEL_META(eidola_qwen_accept_decide, 128, 1, 1, 0, 1, 1, 1, 0);

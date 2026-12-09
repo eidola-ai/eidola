@@ -6,17 +6,16 @@
 //! - against the CPU reference executor (`eidola-engine-cpu`, the oracle for
 //!   drafting): both engines run the same workload in lockstep at every draft
 //!   width; while their outputs agree every step's drafts are compared row by
-//!   row, and a greedy row's draft that differs must be within [`MARGIN`]
+//!   row, and every draft that differs must be within [`MARGIN`]
 //!   logits of the CPU drafter's argmax at that depth and position (the GPU's
-//!   quantization tolerance; a seeded draft is a draw, so its trail is
-//!   printed apart and not bounded); every greedy output is within
+//!   quantization tolerance); every greedy output is within
 //!   [`MARGIN`] of the f32 reference's argmax, and both acceptance rates are
 //!   printed;
 //! - greedy speculation never changes greedy output: drafted and undrafted
 //!   runs on the GPU produce exactly the same tokens at every width (the
 //!   executor is batch-invariant, so a verify run computes each position's
 //!   logits bit for bit as a decode step does);
-//! - seeded sampling with drafts is reproducible, and every token sampleable;
+//! - seeded samples equal undrafted output at every width and schedule;
 //! - with graphs on, uniform drafted decode steps give bit-identical tokens
 //!   and logits replayed, launched directly and run eagerly, and an engine
 //!   workload the same tokens with graphs on as off;
@@ -484,9 +483,8 @@ fn drafted_steps_match_the_cpu_executor() {
         let mut g = Run::new(gpu, 16, true, w.clone());
         let mut c = Run::new(cpu, 16, true, w.clone());
         let (mut lockstep, mut compared, mut agreed) = (true, 0usize, 0usize);
-        // The worst trail of a differing draft, over greedy rows (asserted
-        // within `MARGIN`) and seeded rows (a seeded draft is a draw, so its
-        // trail is reported, not bounded) apart.
+        // Drafts are greedy for both request kinds; the same numerical
+        // tolerance bounds every proposal against the CPU drafter.
         let (mut worst_greedy, mut worst_seeded) = (0f32, 0f32);
         let mut zero_checks = 0;
         while !g.done() || !c.done() {
@@ -527,6 +525,10 @@ fn drafted_steps_match_the_cpu_executor() {
                             );
                         } else {
                             worst_seeded = worst_seeded.max(trail);
+                            assert!(
+                                trail <= MARGIN,
+                                "sampled request's greedy draft trails by {trail}"
+                            );
                         }
                         // Later drafts continue from different tokens.
                         break;
@@ -609,7 +611,7 @@ fn greedy_drafting_never_changes_greedy_output() {
 }
 
 #[test]
-fn seeded_drafting_is_reproducible() {
+fn seeded_drafting_equals_plain_across_widths_and_schedules() {
     let Some(env) = env() else { return };
     if setup().is_none() {
         return;
@@ -621,32 +623,33 @@ fn seeded_drafting_is_reproducible() {
             ..j
         })
         .collect();
-    let mut runs = Vec::new();
-    for _ in 0..2 {
-        let mut r = Run::new(
-            gpu_executor(3, 64, CudaGraphs::Off).unwrap(),
-            16,
-            true,
-            seeded.clone(),
-        );
-        while !r.done() {
-            r.step();
-            r.check_kv();
+    let mut plain = None;
+    for depths in 0..=3 {
+        for chunk in [16, 5] {
+            let mut jobs = seeded.clone();
+            if chunk == 5 {
+                for (i, job) in jobs.iter_mut().enumerate() {
+                    job.at = u64::try_from(i).unwrap() * 11;
+                }
+            }
+            let mut r = Run::new(
+                gpu_executor(depths, 64, CudaGraphs::Off).unwrap(),
+                chunk,
+                depths > 0,
+                jobs,
+            );
+            while !r.done() {
+                r.step();
+                r.check_kv();
+            }
+            check_outputs(&prompts_of(&seeded), &r.outputs);
+            assert_eq!(
+                plain.get_or_insert(r.outputs.clone()),
+                &r.outputs,
+                "width {depths}, chunk {chunk}"
+            );
         }
-        let s = r.eng.stats();
-        println!(
-            "seeded, D 3: accepted {}/{} drafts, acceptance per depth {:?}",
-            s.accepted,
-            s.drafted,
-            r.acceptance()
-        );
-        check_outputs(&prompts_of(&seeded), &r.outputs);
-        runs.push(r.outputs);
     }
-    assert_eq!(
-        runs[0], runs[1],
-        "a seeded drafted workload is reproducible"
-    );
 }
 
 #[test]

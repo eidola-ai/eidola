@@ -35,9 +35,6 @@ fn single_requests_match_the_dense_reference() {
         }
         h.run();
         for (id, prompt, p, max) in cases {
-            if spec_on && !p.is_greedy() {
-                continue; // equal in distribution only; see the statistical test
-            }
             assert_eq!(
                 h.outputs[&id],
                 h.expected(&prompt, &p, max, &[]),
@@ -156,56 +153,41 @@ fn greedy_speculation_is_exact_at_every_agreement_rate() {
     }
 }
 
-/// Speculative sampling must produce the same output distribution as plain sampling.
-/// Joint distribution of the first three tokens (vocab 4 ⇒ 64 cells) over 20k seeds each,
-/// compared with a two-sample chi-square test at p = 0.001 (critical value 103.4, df 63).
+/// A request's tokens are independent of draft width, chunking, peers and
+/// drafter agreement. Each seed is compared with uninterrupted target sampling.
 #[test]
-fn speculative_sampling_preserves_the_distribution() {
-    let spec = mimo_like_spec(4, 4, 6, 10, 256, 32, 3);
-    let n = 20_000u64;
-    let prompt = vec![1, 2, 3, 0, 1];
-    for (agreement, temperature) in [(0.5, 1.0f32), (0.0, 0.8), (0.9, 1.3)] {
-        let cfg = MockConfig {
-            draft_agreement: agreement,
-            logit_spread: 3.0,
-            ..MockConfig::default()
-        };
-        let mut plain = [0u64; 64];
-        let mut specd = [0u64; 64];
-        let mut h = Harness::new(spec.clone(), sched(true), cfg);
-        h.checks = false; // statistics only; invariants are covered elsewhere
-        for seed in 0..n {
-            let p = SamplingParams::random(temperature, seed).unwrap();
-            let r = h.expected(
-                &prompt,
-                &SamplingParams::random(temperature, seed + 7_777_777).unwrap(),
-                3,
-                &[],
-            );
-            plain[(r[0] * 16 + r[1] * 4 + r[2]) as usize] += 1;
-            h.submit(request(seed, prompt.clone(), p, 3, CacheScope::Private));
-            if h.eng.unfinished() >= 32 {
-                while h.eng.unfinished() > 0 {
-                    h.step();
-                    h.now += 1;
+fn sampled_drafting_equals_plain_decoding_under_every_schedule() {
+    for agreement in [0.0, 0.5, 1.0] {
+        for width in 0..=3 {
+            for (chunk, batch) in [(1, 1), (3, 7), (64, 32)] {
+                let spec = mimo_like_spec(4, 4, 6, 10, 256, 32, width);
+                let cfg = MockConfig {
+                    draft_agreement: agreement,
+                    ..MockConfig::default()
+                };
+                let mut schedule = sched(true);
+                schedule.max_prefill_chunk = chunk;
+                let mut h = Harness::new(spec, schedule, cfg);
+                let mut expected = Vec::new();
+                for seed in 0..48 {
+                    let prompt = vec![1, 2, (seed % 4) as u32, 0, 1];
+                    let p = SamplingParams::new(0.8, 3, 0.9, 0.1, seed).unwrap();
+                    expected.push(h.expected(&prompt, &p, 16, &[]));
+                    h.submit(request(seed, prompt, p, 16, CacheScope::Private));
+                    if h.eng.unfinished() >= batch {
+                        h.run();
+                    }
+                }
+                h.run();
+                for (seed, plain) in expected.iter().enumerate() {
+                    assert_eq!(
+                        &h.outputs[&(seed as u64)],
+                        plain,
+                        "agreement {agreement}, width {width}, chunk {chunk}, batch {batch}, seed {seed}"
+                    );
                 }
             }
         }
-        h.run();
-        for seed in 0..n {
-            let r = &h.outputs[&seed];
-            specd[(r[0] * 16 + r[1] * 4 + r[2]) as usize] += 1;
-        }
-        let mut chi = 0.0;
-        for c in 0..64 {
-            let (a, b) = (plain[c] as f64, specd[c] as f64);
-            if a + b > 0.0 {
-                chi += (a - b) * (a - b) / (a + b);
-            }
-        }
-        let s = h.eng.stats();
-        assert!(s.accepted > 0 && s.accepted < s.drafted || agreement == 0.0);
-        assert!(chi < 103.4, "agreement {agreement}: chi-square {chi}");
     }
 }
 
@@ -740,20 +722,24 @@ fn headed(rng: &mut TestRng, head: &[u32]) -> Vec<u32> {
     t
 }
 
-/// Exact for non-speculative or greedy runs (a prefix when the sequence alone exhausted
-/// KV memory and was ended early), length-only otherwise.
-fn check_output(h: &Harness, id: u64, prompt: &[u32], p: &SamplingParams, max: u32, spec_on: bool) {
+/// Exact output, or its prefix when KV exhaustion ended the request early.
+fn check_output(
+    h: &Harness,
+    id: u64,
+    prompt: &[u32],
+    p: &SamplingParams,
+    max: u32,
+    _spec_on: bool,
+) {
     let out = &h.outputs[&id];
     let early = h.finished.get(&id) == Some(&FinishReason::KvExhausted);
-    if !spec_on || p.is_greedy() {
+    {
         let exp = h.expected(prompt, p, max, &[]);
         if early {
             assert_eq!(out[..], exp[..out.len()], "request {id}");
         } else {
             assert_eq!(out, &exp, "request {id}");
         }
-    } else if !early {
-        assert_eq!(out.len() as u32, max);
     }
 }
 
@@ -1015,8 +1001,7 @@ fn engine_refuses_configurations_that_cannot_progress() {
 }
 
 /// The smallest accepted budget (exactly one decode row with its drafts) completes
-/// requests and matches the dense reference (greedy: speculative sampling is equal to
-/// it in distribution only).
+/// requests and matches the dense reference for greedy and sampled requests.
 #[test]
 fn minimal_token_budget_still_finishes() {
     let mut cfg = sched(true);
@@ -1066,7 +1051,7 @@ fn padded_vocabulary_is_never_emitted() {
         for (id, prompt, p) in cases {
             let out = &h.outputs[&id];
             assert!(out.iter().all(|&t| t < SAMPLEABLE), "request {id}: {out:?}");
-            if !spec_on || p.is_greedy() {
+            {
                 assert_eq!(*out, h.expected(&prompt, &p, 16, &[]), "request {id}");
             }
             let mut seq = prompt.clone();
@@ -1617,8 +1602,8 @@ fn a_waiting_decode_row_without_budget_is_not_admitted() {
 /// its second sealed block on, and where its row starts a block its drafts fit in the
 /// block its host token needs anyway. A request arriving then finds no sliding block,
 /// with or without the running row's drafts; revoking them for it would leave the
-/// running request decoding plainly for as long as the other waits, and its seeded
-/// tokens changed (a drafted row draws from other streams than a plain one).
+/// running request decoding plainly for as long as the other waits, losing the
+/// benefit of drafting even though its output stays the same.
 #[test]
 fn drafts_shed_for_a_request_that_stays_waiting_are_restored() {
     let seeded = SamplingParams::random(1.0, 77).unwrap();

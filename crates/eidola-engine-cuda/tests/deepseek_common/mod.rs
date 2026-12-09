@@ -881,10 +881,7 @@ impl Run<'_> {
                 } else {
                     keyed(u8::try_from(i).unwrap())
                 };
-                let sampling = match self.width {
-                    0 => params(i as u64),
-                    _ => SamplingParams::greedy(),
-                };
+                let sampling = params(i as u64);
                 h.submit(request(i as u64, p.clone(), sampling, 5, cache));
             }
             h.run();
@@ -1286,42 +1283,50 @@ impl Run<'_> {
         self.record("length_limit", at, vec![h]);
     }
 
-    /// Seeded sampled rows with drafting on: the draft chain on the draft stream, each
-    /// slot conditioned on the draft before it, and chain acceptance over the
-    /// conditional distributions.
+    /// Seeded output equals undrafted decoding at every width and chunking.
+    /// Paired CPU/device steps also compare the greedy proposals and target logits.
     pub fn sampled_speculation(&mut self) {
         let at = Instant::now();
         let mut done = Vec::new();
-        for width in [2, self.model.slots] {
-            let how = Drafting {
-                width,
-                ..Drafting::default()
-            };
-            let mut h = Harness::drafting(self.model, self.device, 256, sched(), how);
-            let mut rng = TestRng(11);
-            for id in 0..6u64 {
-                let k = usize::try_from(id % 3).unwrap();
-                let p = SamplingParams::new(
-                    0.8 + 0.1 * k as f32,
-                    [0, 5, 40][k],
-                    [1.0, 0.95, 0.8][k],
-                    0.0,
-                    77 + id,
-                )
-                .unwrap();
-                h.submit(request(
-                    id,
-                    rng.var_tokens(3, 50),
-                    p,
-                    14,
-                    CacheScope::Private,
-                ));
+        let mut plain = None;
+        for width in 0..=self.model.slots {
+            for chunk in [5, 64] {
+                let how = Drafting {
+                    width,
+                    ..Drafting::default()
+                };
+                let mut h = Harness::drafting(self.model, self.device, 256, chunked(chunk), how);
+                let mut rng = TestRng(11);
+                for id in 0..6u64 {
+                    let k = usize::try_from(id % 3).unwrap();
+                    let p = SamplingParams::new(
+                        0.8 + 0.1 * k as f32,
+                        [0, 5, 40][k],
+                        [1.0, 0.95, 0.8][k],
+                        0.0,
+                        77 + id,
+                    )
+                    .unwrap();
+                    h.submit(request(
+                        id,
+                        rng.var_tokens(3, 50),
+                        p,
+                        14,
+                        CacheScope::Private,
+                    ));
+                }
+                h.run();
+                h.flush();
+                let c = h.compared();
+                assert_eq!(c.drafted > 0, width > 0);
+                let outputs: Vec<_> = (0..6).map(|id| h.outputs[&id].clone()).collect();
+                assert_eq!(
+                    plain.get_or_insert(outputs.clone()),
+                    &outputs,
+                    "width {width}, chunk {chunk}"
+                );
+                done.push(h);
             }
-            h.run();
-            h.flush();
-            let c = h.compared();
-            assert!(c.drafted > 0 && c.accepted < c.drafted && c.draft_rows > 0);
-            done.push(h);
         }
         self.record("sampled_speculation", at, done);
     }

@@ -333,25 +333,25 @@ fn mimo_step_streams_are_pinned() {
             "roomy drafted",
             mimo(512),
             config(256, 256, true),
-            "b5c15266a4c70692036150a5d19581a6",
+            "91e0499145014b082de03f1e47d43bf6",
         ),
         (
             "chunked drafted",
             mimo(512),
             config(5, 64, true),
-            "cf4148709e2beeab4eca78083b7c6e16",
+            "80ef1b4809669eeb331e5fb33a4b23a6",
         ),
         (
             "tight drafted",
             mimo(48),
             config(7, 64, true),
-            "7d290493975fbd843fd0147f47f395d8",
+            "9b82a2380321322fff6dffa855103138",
         ),
         (
             "tiered drafted",
             with_host_tier(mimo(40), 96),
             config(11, 64, true),
-            "5c4dc76bb748c75095203281983a6a05",
+            "c3a19009a879b2bbd8ec78bb2ae0b988",
         ),
     ];
     check(&cases, 11);
@@ -370,19 +370,19 @@ fn deepseek_step_streams_are_pinned() {
             "chunked drafted",
             deepseek(512),
             config(5, 64, true),
-            "69520a670637b1fe20f5ca02aa5f6ca2",
+            "bf9f507bea565f7a37a53eca53fb62a2",
         ),
         (
             "tight drafted",
             deepseek(64),
             config(7, 64, true),
-            "f86b7a5b5ade79e04986501eac637001",
+            "75c2597c00e2750ff805a10433dfed05",
         ),
         (
             "tiered drafted",
             with_host_tier(deepseek(56), 128),
             config(11, 64, true),
-            "3a87190cffa7b56a86dec58135c5de42",
+            "ba15f0980ae8c88fdac3104e27586184",
         ),
     ];
     check(&cases, 23);

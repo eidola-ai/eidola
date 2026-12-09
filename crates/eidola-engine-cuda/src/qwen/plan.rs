@@ -149,7 +149,7 @@ pub struct DrafterPass {
     /// The rows whose logits are drawn, from the drafter's normed rows into the head's
     /// input (`H_DST` is the head's input).
     pub head: Vec<Item>,
-    /// The draws from those logits (the draft stream), into the lanes of one depth.
+    /// The greedy proposals from those logits, into the lanes of one depth.
     pub draws: Vec<SampleRow>,
 }
 

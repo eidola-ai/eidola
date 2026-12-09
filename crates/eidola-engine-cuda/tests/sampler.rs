@@ -93,57 +93,56 @@ fn sample_matches_reference_bit_for_bit() {
     let mut drows = s.clone_htod(&hrows).unwrap();
     for &arch in &su.archs {
         let sampler = Sampler::from_module(su.module("sampling", arch)).unwrap();
-        for stream in [Stream::Sample, Stream::Draft] {
-            let mut probs = s.alloc_zeros::<f64>(rows.len() * n).unwrap();
-            let mut tokens = s.alloc_zeros::<u32>(rows.len()).unwrap();
-            let mut status = s.alloc_zeros::<u32>(1).unwrap();
-            let t0 = std::time::Instant::now();
-            sampler
-                .sample(
-                    gpu,
-                    &dlogits,
-                    STRIDE,
-                    SAMPLEABLE,
-                    &hrows,
-                    &mut drows,
-                    Some(stream),
-                    &mut probs,
-                    &mut tokens,
-                    &mut status,
-                )
-                .unwrap();
-            gpu.synchronize().unwrap();
-            eprintln!(
-                "{arch:?} {stream:?}: {} rows in {:?}",
-                rows.len(),
-                t0.elapsed()
+        let stream = Stream::Sample;
+        let mut probs = s.alloc_zeros::<f64>(rows.len() * n).unwrap();
+        let mut tokens = s.alloc_zeros::<u32>(rows.len()).unwrap();
+        let mut status = s.alloc_zeros::<u32>(1).unwrap();
+        let t0 = std::time::Instant::now();
+        sampler
+            .sample(
+                gpu,
+                &dlogits,
+                STRIDE,
+                SAMPLEABLE,
+                &hrows,
+                &mut drows,
+                Some(stream),
+                &mut probs,
+                &mut tokens,
+                &mut status,
+            )
+            .unwrap();
+        gpu.synchronize().unwrap();
+        eprintln!(
+            "{arch:?} {stream:?}: {} rows in {:?}",
+            rows.len(),
+            t0.elapsed()
+        );
+        let probs = s.clone_dtoh(&probs).unwrap();
+        let tokens = s.clone_dtoh(&tokens).unwrap();
+        assert_eq!(s.clone_dtoh(&status).unwrap()[0], 0);
+        for (r, (row, params)) in rows.iter().enumerate() {
+            let lr = row.logit_row as usize;
+            let lrow = Logits::new(&logits[lr * STRIDE..(lr + 1) * STRIDE], SAMPLEABLE);
+            let want = sampling::processed_probs(lrow, params);
+            let got = &probs[r * n..(r + 1) * n];
+            let bad = want
+                .iter()
+                .zip(got)
+                .position(|(a, b)| a.to_bits() != b.to_bits());
+            assert!(
+                bad.is_none(),
+                "{arch:?} row {r} ({params:?}, logits {lr}): prob {} differs: {:e} vs {:e}",
+                bad.unwrap(),
+                want[bad.unwrap()],
+                got[bad.unwrap()]
             );
-            let probs = s.clone_dtoh(&probs).unwrap();
-            let tokens = s.clone_dtoh(&tokens).unwrap();
-            assert_eq!(s.clone_dtoh(&status).unwrap()[0], 0);
-            for (r, (row, params)) in rows.iter().enumerate() {
-                let lr = row.logit_row as usize;
-                let lrow = Logits::new(&logits[lr * STRIDE..(lr + 1) * STRIDE], SAMPLEABLE);
-                let want = sampling::processed_probs(lrow, params);
-                let got = &probs[r * n..(r + 1) * n];
-                let bad = want
-                    .iter()
-                    .zip(got)
-                    .position(|(a, b)| a.to_bits() != b.to_bits());
-                assert!(
-                    bad.is_none(),
-                    "{arch:?} row {r} ({params:?}, logits {lr}): prob {} differs: {:e} vs {:e}",
-                    bad.unwrap(),
-                    want[bad.unwrap()],
-                    got[bad.unwrap()]
-                );
-                let want_token = reference_token(lrow, params, row.position, stream);
-                assert_eq!(
-                    tokens[r], want_token,
-                    "{arch:?} row {r} ({params:?}, logits {lr}, {stream:?})"
-                );
-                assert!(tokens[r] < SAMPLEABLE);
-            }
+            let want_token = reference_token(lrow, params, row.position, stream);
+            assert_eq!(
+                tokens[r], want_token,
+                "{arch:?} row {r} ({params:?}, logits {lr}, {stream:?})"
+            );
+            assert!(tokens[r] < SAMPLEABLE);
         }
     }
 }
@@ -237,7 +236,7 @@ fn non_finite_logits_are_reported() {
     }
 }
 
-/// Chain acceptance (accept draws, residual draws, bonus draws, greedy) against
+/// Coupled acceptance (matching drafts, mismatches, bonus tokens, greedy) against
 /// `sampling::chain_accept` on distributions the device computed (and that
 /// equal the reference's, per the test above).
 #[test]
@@ -278,42 +277,22 @@ fn chain_accept_matches_reference() {
         seqs.push((k, p, tr, dr, u32::try_from(i * 13).unwrap() + 1));
     }
     let nt = target_logits.len() / n;
-    let nd = draft_logits.len() / n;
     let t_rows: Vec<SampleRow> = (0..nt)
         .map(|r| {
             let (_, p, ..) = seqs.iter().find(|q| r >= q.2 && r <= q.2 + q.0).unwrap();
             SampleRow::new(p, 0, u32::try_from(r).unwrap())
         })
         .collect();
-    let d_rows: Vec<SampleRow> = (0..nd)
-        .map(|r| {
-            let (_, p, ..) = seqs.iter().find(|q| r >= q.3 && r < q.3 + q.0).unwrap();
-            SampleRow::new(p, 0, u32::try_from(r).unwrap())
-        })
-        .collect();
-    // Drafts: drawn on the host from the reference draft distributions.
+    // Greedy proposals from the host reference logits.
     let mut drafts = vec![0u32; seqs.len() * stride as usize];
-    let mut q_ref = Vec::new();
     let mut p_ref = Vec::new();
-    for (si, &(k, p, tr, dr, pos)) in seqs.iter().enumerate() {
-        let qs: Vec<Vec<f64>> = (0..k)
-            .map(|j| {
-                let l = Logits::new(
-                    &draft_logits[(dr + j) * n..(dr + j + 1) * n],
-                    u32::try_from(n).unwrap(),
-                );
-                sampling::processed_probs(l, &p)
-            })
-            .collect();
-        for (j, q) in qs.iter().enumerate() {
-            drafts[si * stride as usize + j] = sampling::sample_from(
-                q,
-                sampling::uniform(
-                    p.seed(),
-                    (pos + u32::try_from(j).unwrap()) as u64,
-                    Stream::Draft,
-                ),
+    for (si, &(k, p, tr, dr, _)) in seqs.iter().enumerate() {
+        for j in 0..k {
+            let l = Logits::new(
+                &draft_logits[(dr + j) * n..(dr + j + 1) * n],
+                u32::try_from(n).unwrap(),
             );
+            drafts[si * stride as usize + j] = sampling::argmax(l);
         }
         let ps: Vec<Vec<f64>> = (0..=k)
             .map(|j| {
@@ -324,13 +303,10 @@ fn chain_accept_matches_reference() {
                 sampling::processed_probs(l, &p)
             })
             .collect();
-        q_ref.push(qs);
         p_ref.push(ps);
     }
     let dt = s.clone_htod(&target_logits).unwrap();
-    let dd = s.clone_htod(&draft_logits).unwrap();
     let mut dtr = s.clone_htod(&t_rows).unwrap();
-    let mut ddr = s.clone_htod(&d_rows).unwrap();
     let rows: Vec<SampleRow> = seqs
         .iter()
         .map(|&(_, p, _, _, pos)| SampleRow::new(&p, pos, 0))
@@ -349,8 +325,7 @@ fn chain_accept_matches_reference() {
     for &arch in &su.archs {
         let sampler = Sampler::from_module(su.module("sampling", arch)).unwrap();
         let mut tp = s.alloc_zeros::<f64>(nt * n).unwrap();
-        let mut dp = s.alloc_zeros::<f64>(nd * n).unwrap();
-        let mut tok = s.alloc_zeros::<u32>(nt.max(nd)).unwrap();
+        let mut tok = s.alloc_zeros::<u32>(nt).unwrap();
         let mut status = s.alloc_zeros::<u32>(1).unwrap();
         sampler
             .sample(
@@ -366,33 +341,16 @@ fn chain_accept_matches_reference() {
                 &mut status,
             )
             .unwrap();
-        sampler
-            .sample(
-                gpu,
-                &dd,
-                n,
-                u32::try_from(n).unwrap(),
-                &d_rows,
-                &mut ddr,
-                None,
-                &mut dp,
-                &mut tok,
-                &mut status,
-            )
-            .unwrap();
-        let mut scratch = s.alloc_zeros::<f64>(seqs.len() * n).unwrap();
         let mut out = s.alloc_zeros::<u32>(seqs.len() * stride as usize).unwrap();
         let mut counts = s.alloc_zeros::<u32>(seqs.len()).unwrap();
         sampler
             .chain_accept(
                 gpu,
                 &tp,
-                &dp,
                 u32::try_from(n).unwrap(),
                 &drows,
                 &plan,
                 &mut inputs,
-                &mut scratch,
                 &mut out,
                 &mut counts,
                 &mut status,
@@ -404,7 +362,7 @@ fn chain_accept_matches_reference() {
         let mut accepted = 0;
         for (si, &(k, p, _, _, pos)) in seqs.iter().enumerate() {
             let d = &drafts[si * stride as usize..si * stride as usize + k];
-            let want = sampling::chain_accept(&p_ref[si], &q_ref[si], d, &p, pos as u64);
+            let want = sampling::chain_accept(&p_ref[si], d, &p, pos as u64);
             let got = &out[si * stride as usize..si * stride as usize + counts[si] as usize];
             assert_eq!(got, &want[..], "{arch:?} sequence {si} (k {k}, {p:?})");
             accepted += want.len() - 1;
@@ -481,7 +439,6 @@ fn oversized_vocabularies_are_refused() {
         drafts: &[],
     }];
     let mut inputs = AcceptInputs::new(gpu, 1, 2).unwrap();
-    let mut scratch = s.alloc_zeros::<f64>(n as usize).unwrap();
     let mut out = s.alloc_zeros::<u32>(2).unwrap();
     let mut counts = s.alloc_zeros::<u32>(1).unwrap();
     let mut accept_status = s.alloc_zeros::<u32>(1).unwrap();
@@ -489,12 +446,10 @@ fn oversized_vocabularies_are_refused() {
         .chain_accept(
             gpu,
             &probs,
-            &probs,
             n,
             &rows,
             &plan,
             &mut inputs,
-            &mut scratch,
             &mut out,
             &mut counts,
             &mut accept_status,
@@ -540,10 +495,8 @@ fn accept_plans_are_bounded() {
         target[r * n as usize + 7] = 1.0;
     }
     let target = s.clone_htod(&target).unwrap();
-    let draft = s.clone_htod(&vec![1.0 / n as f64; 4 * n as usize]).unwrap();
     let rows = s.clone_htod(&[SampleRow::default(); 2]).unwrap();
     let mut inputs = AcceptInputs::new(gpu, 2, stride).unwrap();
-    let mut scratch = s.alloc_zeros::<f64>(2 * n as usize).unwrap();
     let mut out = s.alloc_zeros::<u32>(2 * stride as usize).unwrap();
     let mut counts = s.alloc_zeros::<u32>(2).unwrap();
     let mut status = s.alloc_zeros::<u32>(1).unwrap();
@@ -551,12 +504,10 @@ fn accept_plans_are_bounded() {
         sampler.chain_accept(
             gpu,
             &target,
-            &draft,
             n,
             &rows,
             plan,
             &mut inputs,
-            &mut scratch,
             &mut out,
             &mut counts,
             &mut status,
@@ -579,7 +530,7 @@ fn accept_plans_are_bounded() {
         (vec![row(0, 0, &[7, 7]), row(2, 1, &[7, 7, 7])], "drafts"),
         (vec![row(0, 0, &[7, 7]), row(4, 2, &[7, 7])], "target rows"),
         (vec![row(0, 0, &[7]), row(6, 2, &[])], "target rows"),
-        (vec![row(0, 0, &[7, 7]), row(3, 3, &[7, 7])], "draft rows"),
+        (vec![row(0, 0, &[7, 7]), row(3, 5, &[7, 7])], "draft rows"),
         (vec![row(u32::MAX, 0, &[7])], "target rows"),
         (vec![row(0, u32::MAX, &[7])], "draft rows"),
         (vec![row(0, 0, &outside)], "drafts token"),
@@ -643,9 +594,6 @@ fn device_drafts_are_bounded_by_the_kernel() {
     }
     let target = s.clone_htod(&target).unwrap();
     // Draft rows depth-major: row `depth * 3 + sequence`.
-    let draft = s
-        .clone_htod(&vec![1.0 / f64::from(n); 6 * n as usize])
-        .unwrap();
     // Sequence 1's second draft is out of range.
     let ids: Vec<u32> = vec![7, 7, 7, 7, n + 5, 7];
     let ids = s.clone_htod(&ids).unwrap();
@@ -657,14 +605,13 @@ fn device_drafts_are_bounded_by_the_kernel() {
     let num_drafts = s.clone_htod(&[2u32, 2, 2]).unwrap();
     for &arch in &su.archs {
         let sampler = Sampler::from_module(su.module("sampling", arch)).unwrap();
-        let scratch = s.alloc_zeros::<f64>(3 * n as usize).unwrap();
         let out = s.alloc_zeros::<u32>(3 * stride as usize).unwrap();
         let counts = s.clone_htod(&[9u32; 3]).unwrap();
         let status = s.alloc_zeros::<u32>(1).unwrap();
         let p = |b: &cudarc::driver::CudaSlice<u32>| eidola_engine_cuda::launch::dptr(b, s);
         let f = |b: &cudarc::driver::CudaSlice<f64>| eidola_engine_cuda::launch::dptr(b, s);
         // SAFETY: every row's target, draft and id rows lie inside the
-        // buffers above; out, counts, scratch and status are sized for three
+        // buffers above; out, counts and status are sized for three
         // rows.
         unsafe {
             sampler
@@ -672,7 +619,6 @@ fn device_drafts_are_bounded_by_the_kernel() {
                     gpu,
                     AcceptLaunch {
                         target: f(&target),
-                        draft: f(&draft),
                         n,
                         rows: eidola_engine_cuda::launch::dptr(&rows, s),
                         target_row: p(&target_row),
@@ -681,7 +627,7 @@ fn device_drafts_are_bounded_by_the_kernel() {
                         num_drafts: p(&num_drafts),
                         drafts: p(&ids),
                         stride,
-                        scratch: f(&scratch),
+                        scratch: 0,
                         out: p(&out),
                         counts: p(&counts),
                         status: p(&status),
@@ -700,5 +646,132 @@ fn device_drafts_are_bounded_by_the_kernel() {
         assert_eq!(counts, vec![3, 0, 3], "{arch:?}");
         assert_eq!(&out[..3], &[7, 7, 7], "{arch:?}");
         assert_eq!(&out[6..9], &[7, 7, 7], "{arch:?}");
+    }
+}
+
+/// Both device implementations reproduce ordinary samples across all draft
+/// widths, unrelated peers, and forced step splits. Proposals are the raw
+/// argmax of the target logits, so q = p would accept every proposal under
+/// ratio acceptance, even when the ordinary sample is another token.
+#[test]
+fn coupled_samples_ignore_width_batch_and_step_splits() {
+    use eidola_engine_cuda::qwen::sampler::{QwenSampler, accept_work_bytes};
+
+    let Some(su) = setup() else { return };
+    let gpu = &su.gpu;
+    let stream = gpu.stream();
+    let n = 2053u32;
+    let mut logits = vec![f32::NEG_INFINITY; n as usize];
+    logits[1] = 0.0;
+    logits[1025] = -0.3;
+    logits[2052] = -0.7;
+    let params = [
+        SamplingParams::random(1.0, 0).unwrap(),
+        SamplingParams::new(0.7, 3, 0.95, 0.1, 42).unwrap(),
+        SamplingParams::greedy(),
+    ];
+    let distributions: Vec<_> = params
+        .iter()
+        .map(|p| sampling::processed_probs(Logits::new(&logits, n), p))
+        .collect();
+    let plain: Vec<Vec<_>> = params
+        .iter()
+        .map(|p| {
+            (7..23)
+                .map(|pos| sampling::sample(Logits::new(&logits, n), p, pos))
+                .collect()
+        })
+        .collect();
+    assert_ne!(plain[0][0], 1, "sampled regression needs a mismatch");
+    for &arch in &su.archs {
+        let shared = Sampler::from_module(su.module("sampling", arch)).unwrap();
+        let fast = QwenSampler::from_module(su.module("qwen_sampling", arch)).unwrap();
+        for fast_path in [false, true] {
+            for width in 0..=5usize {
+                for batch in [1usize, 3] {
+                    for split in [1usize, 5, 16] {
+                        let stride = width + 1;
+                        let mut outputs = vec![Vec::new(); batch];
+                        while outputs.iter().any(|o| o.len() < 16) {
+                            let mut rows = Vec::new();
+                            let mut targets = Vec::new();
+                            let mut target_row = Vec::new();
+                            let mut draft_row = Vec::new();
+                            let mut counts = Vec::new();
+                            for r in 0..batch {
+                                let pos = outputs[r].len().min(15);
+                                let k = width.min(15 - pos).min(split - 1 - pos % split);
+                                rows.push(SampleRow::new(
+                                    &params[r],
+                                    u32::try_from(7 + pos).unwrap(),
+                                    0,
+                                ));
+                                target_row.push(u32::try_from(targets.len() / n as usize).unwrap());
+                                draft_row.push(u32::try_from(r * stride).unwrap());
+                                counts.push(u32::try_from(k).unwrap());
+                                for _ in 0..=k {
+                                    targets.extend_from_slice(&distributions[r]);
+                                }
+                            }
+                            let rows = stream.clone_htod(&rows).unwrap();
+                            let target = stream.clone_htod(&targets).unwrap();
+                            let tr = stream.clone_htod(&target_row).unwrap();
+                            let dr = stream.clone_htod(&draft_row).unwrap();
+                            let nd = stream.clone_htod(&counts).unwrap();
+                            let ids = stream.clone_htod(&vec![1u32; batch * stride]).unwrap();
+                            let work = stream
+                                .alloc_zeros::<u8>(accept_work_bytes(batch, stride))
+                                .unwrap();
+                            let out = stream.alloc_zeros::<u32>(batch * stride).unwrap();
+                            let counts = stream.alloc_zeros::<u32>(batch).unwrap();
+                            let status = stream.alloc_zeros::<u32>(1).unwrap();
+                            use cudarc::driver::DevicePtr;
+                            let a = AcceptLaunch {
+                                target: target.device_ptr(stream).0,
+                                n,
+                                rows: rows.device_ptr(stream).0,
+                                target_row: tr.device_ptr(stream).0,
+                                draft_row: dr.device_ptr(stream).0,
+                                draft_step: 1,
+                                num_drafts: nd.device_ptr(stream).0,
+                                drafts: ids.device_ptr(stream).0,
+                                stride: u32::try_from(stride).unwrap(),
+                                scratch: work.device_ptr(stream).0,
+                                out: out.device_ptr(stream).0,
+                                counts: counts.device_ptr(stream).0,
+                                status: status.device_ptr(stream).0,
+                                num_rows: u32::try_from(batch).unwrap(),
+                            };
+                            // SAFETY: every row and output fits the allocated buffers;
+                            // work holds one entry per candidate position.
+                            unsafe {
+                                if fast_path {
+                                    fast.accept(gpu, &a)
+                                } else {
+                                    shared.launch_accept(gpu, a)
+                                }
+                            }
+                            .unwrap();
+                            let got = stream.clone_dtoh(&out).unwrap();
+                            let counts = stream.clone_dtoh(&counts).unwrap();
+                            assert_eq!(stream.clone_dtoh(&status).unwrap(), [0]);
+                            for r in 0..batch {
+                                if outputs[r].len() == 16 {
+                                    continue;
+                                }
+                                let count = counts[r] as usize;
+                                assert!((1..=stride).contains(&count));
+                                outputs[r].extend_from_slice(&got[r * stride..r * stride + count]);
+                            }
+                        }
+                        assert_eq!(
+                            outputs,
+                            plain[..batch],
+                            "{arch:?}, fast {fast_path}, width {width}, batch {batch}, split {split}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
