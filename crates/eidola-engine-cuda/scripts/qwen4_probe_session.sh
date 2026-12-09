@@ -97,7 +97,8 @@ if os.path.exists(f"{out}/steps.txt"):
         steps[name] = {"status": int(status), "seconds": int(seconds)}
 tests = []
 running = re.compile(r"^\s*Running (?:tests|unittests)/(\S+?)\.rs")
-started = re.compile(r"^test (\S+) \.\.\. ?(ok|FAILED|ignored)?")
+# Test output can share libtest's start line; only a whole-line status is final.
+started = re.compile(r"^test (\S+) \.\.\. ?(.*)$")
 summary = re.compile(r"^test result: (ok|FAILED)\.")
 for step in sorted(steps):
     path = f"{out}/logs/{step}.log"
@@ -114,7 +115,10 @@ for step in sorted(steps):
             close()
             binary, current, failing = m.group(1), {}, False
         elif m := started.match(line):
-            current[m.group(1)] = m.group(2) or "pending"
+            result = m.group(2)
+            if result.startswith("ignored, "):
+                result = "ignored"
+            current[m.group(1)] = result if result in ("ok", "FAILED", "ignored") else "pending"
         elif line == "failures:":
             failing = True
         elif failing and line.startswith("    ") and line.strip() in current:
@@ -143,7 +147,9 @@ with open(f"{out}/results.txt", "w") as f:
         f.write(json.dumps(b) + "\n")
 print(open(f"{out}/results.txt").read())
 EOF
-    tar czf "$WORK/qwen4-probe-out.tgz" -C "$(dirname "$OUT")" "$(basename "$OUT")"
+    # run_step's tee is still writing this log while the archive is made.
+    tar czf "$WORK/qwen4-probe-out.tgz" --exclude="$(basename "$OUT")/logs/collect.log" \
+        -C "$(dirname "$OUT")" "$(basename "$OUT")"
     say "packed $WORK/qwen4-probe-out.tgz ($(du -h "$WORK/qwen4-probe-out.tgz" | cut -f1))"
 }
 
