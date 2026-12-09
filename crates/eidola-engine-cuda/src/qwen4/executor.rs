@@ -1279,15 +1279,18 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         })
     }
 
-    /// What a rung's steps need of the scratch, whatever their rows.
+    /// What a rung's steps need of the scratch, whatever their rows: at least what
+    /// [`Self::build_and_run`] asks for any step the rung's caps take.
     fn rung_need(&self, rows: u32, w: u32, c: &RungCaps) -> Need {
         let (r, wu) = (rows as usize, w as usize);
         let drafting = self.cfg.draft_tokens > 0;
+        let staged = c.a.staged.max(c.b.staged);
         Need {
             rows: r * wu.max(1),
-            staged: c.a.staged.max(c.b.staged),
+            staged,
             conv_rows: c.a.stage_conv.max(c.b.stage_conv),
-            ng_rows: c.a.ng_stage.max(c.b.ng_stage),
+            // Each row's history, then its staged positions.
+            ng_rows: staged + r * self.dims.ng_hist as usize,
             head: r * (1 + wu),
             close: if drafting { r } else { 0 },
             samples: r * (1 + wu),
@@ -1432,7 +1435,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let caps = rung.map(|g| self.rungs[g].caps);
         match self.build_and_run(rows, real, rung, caps.as_ref()) {
             Err(e) if rung.is_some() && e.to_string().contains("a rung's ") => {
-                // A list past the rung's reservation: the step runs eagerly.
+                // A list or the scratch past the rung's reservation: the step runs eagerly.
                 self.misfits += 1;
                 let rows = &rows[..real];
                 self.build_and_run(rows, real, None, None)
@@ -1508,12 +1511,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 }
             }
         }
-        let b_runs: Vec<usize> = draft_rows.clone();
         let rows_b: usize = draft_rows.iter().map(|&i| rows[i].k as usize).sum();
+        // The drafter's passes: the lead over `lead`, each depth of the chain over at
+        // most the drafting rows.
         let need = self.need_of(
             &runs_a,
-            rows_b + 3 * b_runs.len(),
-            lead.len().max(rows_b),
+            rows_b,
+            lead.len().max(nd),
             (hosts + drafts_total) as usize,
         );
         let mut need = need;
@@ -1526,7 +1530,15 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         need.conv_rows = need.conv_rows.max(rows_b + 3 * nd);
         need.ng_rows = need.ng_rows.max(rows_b + self.dims.ng_hist as usize * nd);
         if let Some(g) = rung {
-            need = need.max(self.rungs[g].need);
+            // A rung's step keeps to what every rung reserved when the path was chosen,
+            // so it moves no buffer a rung's graph holds.
+            let cap = self.rungs[g].need;
+            if !need.within(&cap) {
+                return Err(CudaError::new(format!(
+                    "a rung's scratch: {need:?} past its {cap:?}"
+                )));
+            }
+            need = cap;
         }
         self.reserve(&need)?;
         self.zero_status()?;
@@ -1895,8 +1907,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.stats
     }
 
-    /// Steps that fit a rung but ran eagerly: a list past the rung's reservation, or a
-    /// program other than the rung's.
+    /// Steps that fit a rung but ran eagerly: a list or the scratch past the rung's
+    /// reservation, or a program other than the rung's.
     pub fn rung_misfits(&self) -> u64 {
         self.misfits
     }

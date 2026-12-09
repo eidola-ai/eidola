@@ -8,7 +8,7 @@
 mod qwen4_common;
 
 use eidola_engine_cuda::qwen::host::HostDevice;
-use eidola_engine_cuda::qwen4::executor::{DecodePath, Qwen4CudaExecutor};
+use eidola_engine_cuda::qwen4::executor::{DecodePath, Qwen4CudaExecutor, StateStrategy};
 use qwen4_common::{pair, scenarios};
 
 #[test]
@@ -119,52 +119,75 @@ fn steady_decode_steps_do_not_drain_the_device() {
 }
 
 /// Replaying graphs, a request decoding alone, then beside a second request's prefill and
-/// decode, then alone again: no rung is captured twice, the scratch having been grown to
-/// every rung's needs when the path was chosen.
+/// decode, then alone again; then 32 requests decoding together on the widest rung and
+/// finishing apart, down the narrower rungs; then a request alone again; under both state
+/// strategies: no rung is captured twice, the scratch having been grown to every rung's
+/// needs when the path was chosen.
 #[test]
 fn rungs_are_captured_once() {
     if let Some(lib) = qwen4_common::library() {
-        pair::on_path(DecodePath::Replay, || {
-            let mut h = pair::Harness::new(
-                pair::host_device(lib.clone()),
-                &pair::Geometry::plain(3),
-                pair::sched(256, true),
-            );
-            let mut rng = pair::TestRng(11);
-            let greedy = eidola_engine::sampling::SamplingParams::greedy;
-            let private = || eidola_engine::engine::CacheScope::Private;
-            h.submit(pair::request(
-                1,
-                rng.tokens(9, pair::VOCAB),
-                greedy(),
-                48,
-                private(),
-            ));
-            for _ in 0..4 {
-                h.step();
-                h.now += 1;
-            }
-            h.submit(pair::request(
-                2,
-                rng.tokens(5, pair::VOCAB),
-                greedy(),
-                8,
-                private(),
-            ));
-            h.run();
-            let ex = &h.pair().cuda;
-            assert!(ex.decode_stats().replay >= 10, "{:?}", ex.decode_stats());
-            assert!(
-                ex.captured_rungs() >= 2,
-                "{} rungs ran",
-                ex.captured_rungs()
-            );
-            assert_eq!(
-                ex.graph_captures(),
-                ex.captured_rungs(),
-                "a rung was captured again"
-            );
-        });
+        for strategy in [StateStrategy::Live, StateStrategy::Lagging] {
+            pair::on_path(DecodePath::Replay, || {
+                let g = pair::Geometry {
+                    strategy,
+                    ..pair::Geometry::plain(3)
+                };
+                let mut h =
+                    pair::Harness::new(pair::host_device(lib.clone()), &g, pair::sched(256, true));
+                let mut rng = pair::TestRng(11);
+                let greedy = eidola_engine::sampling::SamplingParams::greedy;
+                let private = || eidola_engine::engine::CacheScope::Private;
+                h.submit(pair::request(
+                    1,
+                    rng.tokens(9, pair::VOCAB),
+                    greedy(),
+                    48,
+                    private(),
+                ));
+                for _ in 0..4 {
+                    h.step();
+                    h.now += 1;
+                }
+                h.submit(pair::request(
+                    2,
+                    rng.tokens(5, pair::VOCAB),
+                    greedy(),
+                    8,
+                    private(),
+                ));
+                h.run();
+                for id in 0..32u32 {
+                    h.submit(pair::request(
+                        u64::from(id) + 10,
+                        rng.tokens(2, pair::VOCAB),
+                        greedy(),
+                        6 + id % 5,
+                        private(),
+                    ));
+                }
+                h.run();
+                h.submit(pair::request(
+                    3,
+                    rng.tokens(5, pair::VOCAB),
+                    greedy(),
+                    8,
+                    private(),
+                ));
+                h.run();
+                let ex = &h.pair().cuda;
+                assert!(ex.decode_stats().replay >= 10, "{:?}", ex.decode_stats());
+                assert!(
+                    ex.captured_rungs() >= 4,
+                    "{strategy:?}: {} rungs ran",
+                    ex.captured_rungs()
+                );
+                assert_eq!(
+                    ex.graph_captures(),
+                    ex.captured_rungs(),
+                    "{strategy:?}: a rung was captured again"
+                );
+            });
+        }
     }
 }
 

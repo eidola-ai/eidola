@@ -26,7 +26,7 @@ use super::super::abi::{
 };
 use super::super::cutlass::{ExpertGemm, ExpertGemmArgs, PermuteArgs, bf16_kind_in};
 use super::super::list::{
-    Gather, ListAttnArgs, ListPagesArgs, PagesAttnArgs, list_layer, partials_per_query,
+    Gather, ListAttnArgs, ListPagesArgs, PagesAttnArgs, list_layer, partials_per_query, pool_rows,
 };
 use super::super::weights::{
     AttentionW, Bf16W, BlockW, DeltaNetW, ExpertsW, LayerW, MixerW, MoeW, NgramW,
@@ -253,6 +253,19 @@ impl Need {
             drafting: self.drafting.max(o.drafting),
             pad: self.pad.max(o.pad),
         }
+    }
+
+    /// Whether no field is past `cap`'s.
+    pub(super) fn within(&self, cap: &Need) -> bool {
+        self.rows <= cap.rows
+            && self.staged <= cap.staged
+            && self.conv_rows <= cap.conv_rows
+            && self.ng_rows <= cap.ng_rows
+            && self.head <= cap.head
+            && self.close <= cap.close
+            && self.samples <= cap.samples
+            && self.drafting <= cap.drafting
+            && self.pad <= cap.pad
     }
 }
 
@@ -1780,7 +1793,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         // SAFETY: the table holds the rows' lists, the selection the rows' groups.
         unsafe { self.dev.q4_list_pages(&pages)? };
         let Some(f) = &l.fa2 else {
-            let row_bytes = u64::from(d.kv_width()) * 2;
             let p = PagesAttnArgs {
                 q: self.s(B::Q),
                 o: self.s(B::Ao),
@@ -1794,8 +1806,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 head_dim: d.head_dim,
                 list_cap: d.list_cap(),
                 scale: d.scale,
-                pool_rows: (pool.data.bytes as u64 - (view_layer.k_base - pool.data.addr))
-                    / row_bytes,
+                pool_rows: pool_rows(pool.data.addr, pool.data.bytes, &view_layer, d.kv_width()),
                 gather: Gather {
                     pool: self.s(B::Scr),
                     scores: self.s(B::Asc),
