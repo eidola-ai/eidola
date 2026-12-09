@@ -1829,6 +1829,9 @@ mod tests {
                 }
             });
 
+            // The one bound covers the headers' arrival as well as the body's
+            // silence, so it leaves a loaded machine room to connect and read
+            // the peer's headers: only the silence after them runs it out.
             let url = format!("http://{addr}/asset.zip");
             let err = fetch_url_network_with(
                 &client_for_test(),
@@ -1836,7 +1839,7 @@ mod tests {
                 "application/octet-stream",
                 "a payload",
                 1024,
-                std::time::Duration::from_millis(200),
+                std::time::Duration::from_secs(2),
             )
             .await
             .expect_err("a silent transfer must not be waited on forever");
