@@ -90,6 +90,57 @@ fn bf16_split_is_fixed_by_the_weight_shape() {
     );
 }
 
+#[test]
+fn bf16_split_rejects_overflowing_splits() {
+    let args = GemmArgs {
+        m: 1,
+        n: 2048,
+        k: 4096,
+        a: 1 << 40,
+        b: 2 << 40,
+        d: 3 << 40,
+        sfa: 0,
+        sfb: 0,
+        alpha: 1.0,
+    };
+    for splits in [1, 4, 512] {
+        GemmKind::Bf16Split(splits).check(&args).unwrap();
+    }
+    for splits in [0, 3, 513, 0x2000_0000, 0x2000_0001, u32::MAX] {
+        let kind = GemmKind::Bf16Split(splits);
+        assert!(kind.check(&args).is_err(), "{splits}");
+        assert!(
+            kind.params_with(&args, 148, |_| panic!("invalid split reached TMA encoding"))
+                .is_err(),
+            "{splits}"
+        );
+    }
+}
+
+#[test]
+fn bf16_rejects_zero_width() {
+    let args = GemmArgs {
+        m: 1,
+        n: 0,
+        k: 64,
+        a: 1 << 40,
+        b: 2 << 40,
+        d: 3 << 40,
+        sfa: 0,
+        sfb: 0,
+        alpha: 1.0,
+    };
+    for kind in [GemmKind::Bf16, GemmKind::Bf16Out] {
+        kind.check(&GemmArgs { n: 8, ..args }).unwrap();
+        assert!(kind.check(&args).is_err(), "{kind:?}");
+        assert!(
+            kind.params_with(&args, 148, |_| panic!("zero width reached TMA encoding"))
+                .is_err(),
+            "{kind:?}"
+        );
+    }
+}
+
 fn expert_gemm(n: u32, k: u32, m_pad: u32) -> ExpertGemm {
     ExpertGemm {
         n,
@@ -131,6 +182,31 @@ fn expert_groups_follow_the_permutation_layout() {
     assert!(expert_gemm(n, k, 513).groups(&counts).is_ok());
     assert!(expert_gemm(n, k, 512).groups(&counts).is_err());
     assert!(expert_gemm(n, k, 640).groups(&[641]).is_err());
+}
+
+#[test]
+fn expert_groups_allow_trailing_empty_experts() {
+    for (m_pad, counts) in [(513, &[3, 0, 128, 129, 1][..]), (1, &[1][..]), (0, &[][..])] {
+        let e = expert_gemm(1024, 2048, m_pad);
+        let original = e.groups(counts).unwrap();
+        let mut padded_counts = counts.to_vec();
+        padded_counts.extend([0, 0]);
+        let groups = e.groups(&padded_counts).unwrap();
+        assert_eq!(&groups[..counts.len()], original);
+        assert_eq!(groups.len(), padded_counts.len());
+        for g in &groups[counts.len()..] {
+            assert_eq!(g.rows, 0);
+            g.check().unwrap();
+        }
+        GroupArrays {
+            groups: u32::try_from(groups.len()).unwrap(),
+        }
+        .write(&groups)
+        .unwrap();
+        // A nonempty expert still needs its aligned run to fit.
+        padded_counts.push(1);
+        assert!(e.groups(&padded_counts).is_err());
+    }
 }
 
 #[test]
@@ -196,6 +272,46 @@ fn grouped_params_do_not_depend_on_the_routing() {
         .is_err()
     );
     assert_eq!(workspace_bytes(148), 148 * 13 * 128);
+}
+
+#[test]
+fn grouped_params_reject_invalid_buffer_addresses() {
+    let args = GroupedArgs {
+        groups: 1,
+        arrays: 1 << 40,
+        workspace: 2 << 40,
+    };
+    args.params_with(148, |_| Ok([0u8; 128])).unwrap();
+    for bad in [
+        GroupedArgs { arrays: 0, ..args },
+        GroupedArgs {
+            workspace: 0,
+            ..args
+        },
+        GroupedArgs {
+            arrays: 0,
+            workspace: 0,
+            ..args
+        },
+        GroupedArgs {
+            arrays: args.arrays + 4,
+            ..args
+        },
+        GroupedArgs {
+            arrays: args.arrays + 8,
+            ..args
+        },
+        GroupedArgs {
+            workspace: args.workspace + 64,
+            ..args
+        },
+    ] {
+        assert!(
+            bad.params_with(148, |_| panic!("invalid buffer reached TMA encoding"))
+                .is_err(),
+            "{bad:?}"
+        );
+    }
 }
 
 // ---- on a device ----
