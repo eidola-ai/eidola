@@ -1,0 +1,248 @@
+// The Qwen4 mixture of experts' kernel bodies: the router, the gathered
+// quantiser, the SwiGLU with the down projection's quantiser, the exact
+// profile's expert GEMM, and the output's sum fused into the residual combine.
+// One source for the device and the host check, each bit-identical to the
+// function of `eidola-engine-model`'s `src/qwen4/moe.rs` (and `linear.rs`)
+// named beside it, in `qwen4_ops.cuh`'s shapes and with its helpers.
+#pragma once
+
+#include "qwen4_moe_abi.cuh"
+#include "qwen4_ops.cuh"
+
+namespace q4k {
+
+// `f32::total_cmp`'s order as a signed integer: a negative value's magnitude
+// bits flipped, so every f32 (each NaN and both zeros included) has its place.
+DS_FN int32_t total_key(float x) {
+  const uint32_t b = ds::f32_bits(x);
+  return static_cast<int32_t>(b ^ ((b & 0x80000000u) != 0 ? 0x7fffffffu : 0u));
+}
+
+// ---- the router (`moe::route`) ----
+
+// Row `row`, a thread's alone.
+DS_FN void route_thread(const Qw4RouteParams& p, uint32_t row) {
+  if (row >= p.rows) return;
+  const uint16_t* l = p.logits + static_cast<uint64_t>(row) * p.logits_stride;
+  const uint32_t n = p.num_experts;
+  float m = ds::f32_from_bits(0xff800000u);
+  for (uint32_t e = 0; e < n; ++e) m = ds::max32(m, value(l[e]));
+  float prob[QW4_EXPERTS_MAX];
+  for (uint32_t e = 0; e < n; ++e) prob[e] = ds::exp32(value(l[e]) - m);
+  const float s = ds::pinned_sum(prob, n);
+  for (uint32_t e = 0; e < n; ++e) prob[e] = prob[e] / s;
+  // The `top_k` largest in the total order, ties to the lower expert.
+  uint32_t taken[QW4_EXPERTS_MAX / 32];
+  for (uint32_t w = 0; w < QW4_EXPERTS_MAX / 32; ++w) taken[w] = 0;
+  float top[QW4_TOP_K_MAX];
+  int32_t* experts = p.experts + static_cast<uint64_t>(row) * p.top_k;
+  for (uint32_t j = 0; j < p.top_k; ++j) {
+    uint32_t best = n;
+    int32_t best_key = 0;
+    for (uint32_t e = 0; e < n; ++e) {
+      if ((taken[e / 32] >> (e % 32)) & 1u) continue;
+      const int32_t key = total_key(prob[e]);
+      if (best == n || key > best_key) {
+        best = e;
+        best_key = key;
+      }
+    }
+    taken[best / 32] |= 1u << (best % 32);
+    top[j] = prob[best];
+    experts[j] = static_cast<int32_t>(best);
+  }
+  float* weights = p.weights + static_cast<uint64_t>(row) * p.top_k;
+  const float d = p.norm_topk != 0 ? ds::pinned_sum(top, p.top_k) : 1.0f;
+  for (uint32_t j = 0; j < p.top_k; ++j) {
+    weights[j] = ds::bf16_round(p.norm_topk != 0 ? top[j] / d : top[j]);
+  }
+}
+
+// ---- the quantisers (`linear::act_quant`, as `eidola_qwen_quant`) ----
+
+// A warp a 128-block of one row, lane `l` its elements `4l .. 4l + 4`: the
+// lanes' maxima staged, the block's the integer maximum of them (in any order,
+// as the butterfly's), then each lane's codes from the block's scale.
+struct QuantShared {
+  qwk::QuantLane v[kWarp];
+  uint32_t m[kWarp];
+};
+
+DS_FN qwk::QuantLane lane_load(const uint16_t* x) {
+  qwk::QuantLane v;
+#if defined(__CUDACC__)
+  const uint2 u = *reinterpret_cast<const uint2*>(x);
+  v.w[0] = u.x;
+  v.w[1] = u.y;
+#else
+  std::memcpy(v.w, x, sizeof v.w);
+#endif
+  return v;
+}
+
+DS_FN void store_word(uint8_t* codes, uint32_t word) {
+#if defined(__CUDACC__)
+  *reinterpret_cast<uint32_t*>(codes) = word;
+#else
+  std::memcpy(codes, &word, sizeof word);
+#endif
+}
+
+DS_FN qwk::QuantScale block_scale(const QuantShared& sh) {
+  uint32_t amax = 0;
+  for (uint32_t j = 0; j < kWarp; ++j) amax = sh.m[j] > amax ? sh.m[j] : amax;
+  return qwk::quant_block_scale(amax);
+}
+
+// Block `b` of token row `row`, into every one of its pairs' rows.
+template <class P>
+DS_DEV void quant_gather_item(const Qw4QuantGatherParams& p, uint32_t row, uint32_t b,
+                              const P& par, QuantShared& sh) {
+  par.run([&](uint32_t l) {
+    sh.v[l] = lane_load(p.x + static_cast<uint64_t>(row) * p.x_stride + b * QW_BLOCK +
+                        l * qwk::kQuantLane);
+    sh.m[l] = qwk::quant_lane_amax(sh.v[l]);
+  });
+  par.run([&](uint32_t l) {
+    const qwk::QuantScale sc = block_scale(sh);
+    const uint32_t word = qwk::quant_lane_word(sh.v[l], sc);
+    for (uint32_t j = 0; j < p.top_k; ++j) {
+      const uint32_t dst =
+          static_cast<uint32_t>(p.row_of[static_cast<uint64_t>(row) * p.top_k + j]);
+      if (dst >= p.m_pad) {
+        if (l == 0) ds::status_or(p.status, QW4_STATUS_BAD_PAIR);
+        continue;
+      }
+      store_word(p.codes + static_cast<uint64_t>(dst) * p.k + b * QW_BLOCK + l * qwk::kQuantLane,
+                 word);
+      if (l == 0) p.scales[static_cast<uint64_t>(b) * p.m_pad + dst] = sc.s;
+    }
+  });
+}
+
+// Block `b` of pair `i`'s row: `h = bf16(bf16(silu(g)) · u)` (`moe::swiglu`),
+// quantised.
+template <class P>
+DS_DEV void swiglu_quant_item(const Qw4SwigluQuantParams& p, uint32_t i, uint32_t b,
+                              const P& par, QuantShared& sh) {
+  const uint32_t row = static_cast<uint32_t>(p.row_of[i]);
+  if (row >= p.m_pad) {
+    ds::status_or(p.status, QW4_STATUS_BAD_PAIR);
+    return;
+  }
+  const uint16_t* gu = p.gu + static_cast<uint64_t>(row) * p.gu_stride;
+  par.run([&](uint32_t l) {
+    qwk::QuantLane v;
+    v.w[0] = 0;
+    v.w[1] = 0;
+    for (uint32_t j = 0; j < qwk::kQuantLane; ++j) {
+      const uint32_t e = b * QW_BLOCK + l * qwk::kQuantLane + j;
+      const float g = value(gu[e]);
+      const float u = value(gu[p.inter + e]);
+      const uint32_t h = store(ds::bf16_round(ds::bf16_round(ds::silu32(g)) * u));
+      v.w[j / 2] |= h << (16 * (j % 2));
+    }
+    sh.v[l] = v;
+    sh.m[l] = qwk::quant_lane_amax(v);
+  });
+  par.run([&](uint32_t l) {
+    const qwk::QuantScale sc = block_scale(sh);
+    store_word(p.codes + static_cast<uint64_t>(row) * p.inter + b * QW_BLOCK + l * qwk::kQuantLane,
+               qwk::quant_lane_word(sh.v[l], sc));
+    if (l == 0) p.scales[static_cast<uint64_t>(b) * p.m_pad + row] = sc.s;
+  });
+}
+
+// ---- the expert GEMM (`linear::lin8_rows`, exact profile) ----
+
+constexpr uint32_t kExpertPairs = qwk::kLinRows;
+
+// Output `bx · 128 + t` of pairs `by · 8 ..`.
+DS_FN void lin8_expert_thread(const Qw4Lin8ExpertParams& p, uint32_t bx, uint32_t by,
+                              uint32_t t) {
+  const uint32_t n = bx * kBlockThreads + t;
+  if (n >= p.n) return;
+  const uint32_t kb = p.k / QW_BLOCK;
+  const uint32_t nb = p.n / QW_BLOCK;
+  for (uint32_t r = 0; r < kExpertPairs; ++r) {
+    const uint64_t i = static_cast<uint64_t>(by) * kExpertPairs + r;
+    if (i >= p.pairs) return;
+    const uint32_t row = static_cast<uint32_t>(p.row_of[i]);
+    const uint32_t e = static_cast<uint32_t>(p.experts[i]);
+    if (row >= p.m_pad || e >= p.num_experts) {
+      ds::status_or(p.status, QW4_STATUS_BAD_PAIR);
+      continue;
+    }
+    const uint8_t* w = p.w + (static_cast<uint64_t>(e) * p.n + n) * p.k;
+    const float* ws = p.w_scales + static_cast<uint64_t>(e) * kb * nb;
+    const uint8_t* a = p.a + static_cast<uint64_t>(row) * p.k;
+    float acc = 0.0f;
+    for (uint32_t b = 0; b < kb; ++b) {
+      const float dot = qwk::block_dot128(a + b * QW_BLOCK, w + b * QW_BLOCK);
+      acc = ds::gemm_accumulate(acc, dot, p.a_scales[static_cast<uint64_t>(b) * p.m_pad + row],
+                                ws[static_cast<uint64_t>(b) * nb + n / QW_BLOCK]);
+    }
+    p.out[static_cast<uint64_t>(row) * p.out_stride + n] = store(ds::bf16_round(acc));
+  }
+}
+
+// ---- the output and the combine (`moe::moe` steps 3 and 4, `mixer::combine`) ----
+
+// Element `i` of row `row`'s block output.
+DS_FN float moe_output(const Qw4MoeFinalizeParams& p, uint32_t row, uint32_t i, float sigma) {
+  float terms[QW4_TOP_K_MAX];
+  const uint64_t pair0 = static_cast<uint64_t>(row) * p.top_k;
+  for (uint32_t j = 0; j < p.top_k; ++j) {
+    const uint32_t src = static_cast<uint32_t>(p.row_of[pair0 + j]);
+    float y = 0.0f;
+    if (src < p.m_pad) {
+      y = value(p.y[static_cast<uint64_t>(src) * p.y_stride + i]);
+    } else if (i == 0) {
+      ds::status_or(p.status, QW4_STATUS_BAD_PAIR);
+    }
+    terms[j] = ds::bf16_round(y * p.weights[pair0 + j]);
+  }
+  const float routed = ds::bf16_round(ds::pinned_sum(terms, p.top_k));
+  const float z = value(p.z[static_cast<uint64_t>(row) * p.z_stride + i]);
+  return ds::bf16_round(routed + ds::bf16_round(sigma * z));
+}
+
+// Block (row, stream `s`): `mix_in_block` with the block output the experts'.
+template <class P>
+DS_DEV void moe_finalize_block(const Qw4MoeFinalizeParams& p, uint32_t row, uint32_t s,
+                               const P& par, MixInShared& sh) {
+  const uint32_t n = p.hidden;
+  const uint64_t w0 = static_cast<uint64_t>(s) * n;
+  uint16_t* h = p.h + static_cast<uint64_t>(row) * p.h_stride + w0;
+  constexpr uint32_t T = kUnitThreads;
+  par.run([&](uint32_t t) {
+    const float sigma = ds::bf16_round(
+        ds::sigmoid32(value(p.gate[static_cast<uint64_t>(row) * p.gate_stride])));
+    const float beta = value(p.beta[static_cast<uint64_t>(row) * p.beta_stride + s]);
+    for (uint32_t i = t; i < n; i += T) {
+      const float y = moe_output(p, row, i, sigma);
+      const uint16_t x = store(ds::bf16_round(value(h[i]) + ds::bf16_round(y * beta)));
+      h[i] = x;
+      sh.row[i] = x;
+    }
+  });
+  if (p.hn == nullptr) return;
+  par.run([&](uint32_t t) {
+    if (t < 16) {
+      sh.lanes[t] = unit_lane(sh.row, n, t, true);
+    } else if (t == 16) {
+      sh.tail = unit_tail(sh.row, n, true);
+    }
+  });
+  par.run([&](uint32_t t) {
+    if (t == 0) sh.r = ds::rms_factor(unit_reduce(sh.lanes, sh.tail), n, p.eps);
+  });
+  par.run([&](uint32_t t) {
+    uint16_t* hn = p.hn + static_cast<uint64_t>(row) * p.hn_stride + w0;
+    for (uint32_t i = t; i < n; i += T) {
+      hn[i] = store(ds::rms_element(value(sh.row[i]), sh.r, p.norm[w0 + i]));
+    }
+  });
+}
+
+}  // namespace q4k
