@@ -2056,11 +2056,20 @@ fn a_credential_issued_just_before_its_key_stops_issuing_stays_spendable() {
         let deadline = config.key_deadline.clone();
         let (mock, core, _dir) = setup(config);
         with_account(&core);
-        let (issue_until, _) = deadline.issuing_ends_in(&core, 2, WEEK_SECS as u64, true);
+        // The first turn reads the key list before `issue_until`, which is
+        // whole seconds from a clock read: four seconds leaves at least three
+        // for a turn on a loaded machine.
+        let (issue_until, _) = deadline.issuing_ends_in(&core, 4, WEEK_SECS as u64, true);
 
+        let first = std::time::Instant::now();
         core.runtime()
             .block_on(core.chat("first".into(), MODEL.into(), None))
-            .expect("the first turn provisions and spends");
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the first turn provisions and spends ({:?} in): {e:?}",
+                    first.elapsed()
+                )
+            });
         assert_eq!(allocations(&core), 1);
 
         sleep_past_unix_secs(issue_until);
@@ -2096,9 +2105,11 @@ fn a_credential_lapses_its_spend_margin_before_the_keys_acceptance_deadline() {
         let deadline = config.key_deadline.clone();
         let (mock, core, _dir) = setup(config);
         with_account(&core);
-        // Issuing ends two seconds from now and acceptance one epoch later, at
-        // the spend deadline plus the margin: an epoch of margin + 1 seconds.
-        let (issue_until, _) = deadline.issuing_ends_in(&core, 2, (margin_secs() + 1) as u64, true);
+        // Issuing ends four seconds from now (whole seconds from a clock read,
+        // so at least three for the first turn on a loaded machine) and
+        // acceptance one epoch later, at the spend deadline plus the margin:
+        // an epoch of margin + 1 seconds.
+        let (issue_until, _) = deadline.issuing_ends_in(&core, 4, (margin_secs() + 1) as u64, true);
         let spend_until = issue_until + 1;
 
         core.runtime()
