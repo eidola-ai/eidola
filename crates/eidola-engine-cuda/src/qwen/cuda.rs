@@ -107,6 +107,8 @@ pub struct CudaDevice {
     fast: Option<Fast>,
     sampler: QwenSampler,
     _modules: Vec<KernelModule>,
+    /// The Qwen4 images, when [`crate::qwen4::cuda::open`] loaded them.
+    pub(crate) qwen4: Option<Box<crate::qwen4::cuda::Images>>,
 }
 
 impl CudaDevice {
@@ -192,6 +194,7 @@ impl CudaDevice {
             fast,
             sampler,
             _modules: vec![ops, div, dn],
+            qwen4: None,
         })
     }
 

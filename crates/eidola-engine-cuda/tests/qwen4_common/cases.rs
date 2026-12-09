@@ -1331,8 +1331,8 @@ pub fn moe_block(
 }
 
 /// The block output's sum alone over expert outputs that cancel: large terms of both
-/// signs around small ones, so that any order of the sum other than rank order from +0
-/// differs. The expectation is `moe`'s step 3 and 4 (`routed`, `σ`, the output) and
+/// signs around small ones, distinguishing rank order from reverse and pairwise sums.
+/// The expectation is `moe`'s step 3 and 4 (`routed`, `σ`, the output) and
 /// `combine`, written out.
 pub fn moe_sum_order(g: &mut Lcg) -> Job {
     let (rows, hidden, top_k, streams) = (5usize, 256usize, 6usize, 2usize);
@@ -1356,7 +1356,7 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
         }
     }
     let weights: Vec<f32> = (0..rows * top_k)
-        .map(|j| if j % 3 == 0 { 1.0 } else { g.bf16(1.0) })
+        .map(|j| if j % 2 == 0 { 1.0 } else { g.bf16(1.0) })
         .collect();
     let z = g.bf16s(rows * hidden, 2.0);
     let gate = g.bf16s(rows, 3.0);
@@ -1367,6 +1367,8 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
     let mut out = Matrix::zeros(rows, hidden);
     for r in 0..rows {
         let sigma = bf16_round(sigmoid32(gate[r]));
+        let mut reverse_differs = false;
+        let mut pairwise_differs = false;
         for i in 0..hidden {
             let terms: Vec<f32> = (0..top_k)
                 .map(|j| {
@@ -1375,8 +1377,19 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
                 })
                 .collect();
             let routed = bf16_round(pinned_sum(&terms));
+            let reverse = bf16_round(pinned_sum(&terms.iter().rev().copied().collect::<Vec<_>>()));
+            let pairwise = bf16_round(pinned_sum(
+                &terms
+                    .chunks_exact(2)
+                    .map(|pair| pair[0] + pair[1])
+                    .collect::<Vec<_>>(),
+            ));
+            reverse_differs |= routed != reverse;
+            pairwise_differs |= routed != pairwise;
             out.row_mut(r)[i] = bf16_round(routed + bf16_round(sigma * z[r * hidden + i]));
         }
+        assert!(reverse_differs, "row {r} must distinguish a reverse sum");
+        assert!(pairwise_differs, "row {r} must distinguish a pairwise sum");
     }
     let mut h1 = Matrix::from_vec(rows, width, h0.clone());
     combine(
@@ -1421,8 +1434,7 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
     job
 }
 
-/// Pairs placed past the experts' rows: each kernel leaves their rows unwritten and
-/// raises the status.
+/// The gather skips invalid destinations, writes valid rows and preserves status bits.
 pub fn moe_bad_pairs() -> Job {
     let (rows, hidden, top_k, m_pad) = (2usize, 128usize, 2usize, 256usize);
     let mut a = Arena::default();
@@ -1458,6 +1470,136 @@ pub fn moe_bad_pairs() -> Job {
     job
 }
 
+fn swiglu_bad_pair(bad_row: i32) -> Job {
+    let (hidden, m_pad) = (128usize, 4usize);
+    let mut a = Arena::default();
+    let gu = a.put(&bits(&vec![1.0f32; m_pad * 2 * hidden]));
+    let row_of = a.put(&[0i32, bad_row, 3]);
+    let codes = a.put(&vec![0x77u8; m_pad * hidden]);
+    let scales = a.put(&vec![-1.0f32; m_pad]);
+    let status = a.put(&[0x1u32]);
+    let mut job = Job::new(format!("swiglu quant, invalid row {bad_row}"), a);
+    job.calls.push(Call::SwigluQuant(SwigluQuantParams {
+        gu,
+        row_of,
+        codes,
+        scales,
+        status,
+        pairs: 3,
+        inter: u32_of(hidden),
+        gu_stride: u32_of(2 * hidden),
+        m_pad: u32_of(m_pad),
+    }));
+    let (c, s) = act_quant_row(&vec![bf16_round(silu32(1.0)); hidden]);
+    let mut want_c = vec![0x77u8; m_pad * hidden];
+    let mut want_s = vec![-1.0f32; m_pad];
+    for r in [0usize, 3] {
+        want_c[r * hidden..(r + 1) * hidden].copy_from_slice(&c);
+        want_s[r] = s[0];
+    }
+    job.expect("codes", codes, &want_c);
+    job.expect("scales", scales, &want_s);
+    job.expect("status", status, &[0x1 | STATUS_BAD_PAIR]);
+    job
+}
+
+fn lin8_bad_pair(bad_row: i32, bad_expert: i32) -> Job {
+    let (hidden, m_pad, experts) = (128usize, 4usize, 2usize);
+    let mut a = Arena::default();
+    let input = a.put(&vec![0x38u8; m_pad * hidden]);
+    let a_scales = a.put(&vec![0.25f32; m_pad]);
+    let w = a.put(&vec![0x38u8; experts * hidden * hidden]);
+    let w_scales = a.put(&[0.5f32, 1.0]);
+    let row_of = a.put(&[0i32, bad_row, 3]);
+    let expert_ids = a.put(&[0i32, bad_expert, 1]);
+    let out = a.put(&bits(&vec![-3.0f32; m_pad * hidden]));
+    let status = a.put(&[0x1u32]);
+    let mut job = Job::new(
+        format!("lin8 expert, invalid pair ({bad_row}, {bad_expert})"),
+        a,
+    );
+    job.calls.push(Call::Lin8Expert(Lin8ExpertParams {
+        a: input,
+        a_scales,
+        w,
+        w_scales,
+        row_of,
+        experts: expert_ids,
+        out,
+        status,
+        pairs: 3,
+        n: u32_of(hidden),
+        k: u32_of(hidden),
+        m_pad: u32_of(m_pad),
+        out_stride: u32_of(hidden),
+        num_experts: u32_of(experts),
+    }));
+    let mut want = vec![-3.0f32; m_pad * hidden];
+    want[..hidden].fill(16.0);
+    want[3 * hidden..].fill(32.0);
+    job.expect("expert outputs", out, &bits(&want));
+    job.expect("status", status, &[0x1 | STATUS_BAD_PAIR]);
+    job
+}
+
+/// Invalid sources contribute zero; valid experts and the shared output still combine.
+fn finalize_bad_pair(bad_row: i32) -> Job {
+    let (rows, hidden, streams, m_pad) = (2usize, 128usize, 2usize, 4usize);
+    let width = streams * hidden;
+    let mut a = Arena::default();
+    let h = a.put(&bits(&vec![0.5f32; rows * width]));
+    let y = a.put(&bits(&vec![2.0f32; m_pad * hidden]));
+    let row_of = a.put(&[0i32, bad_row, bad_row, 3]);
+    let weights = a.put(&[1.0f32, 2.0, 3.0, 4.0]);
+    let z = a.put(&bits(&vec![2.0f32; rows * hidden]));
+    let gate = a.put(&bits(&vec![0.0f32; rows]));
+    let beta = a.put(&bits(&[1.0f32, 2.0, 1.0, 2.0]));
+    let status = a.put(&[0x1u32]);
+    let mut job = Job::new(format!("moe finalize, invalid row {bad_row}"), a);
+    job.calls.push(Call::MoeFinalize(MoeFinalizeParams {
+        h,
+        y,
+        row_of,
+        weights,
+        z,
+        gate,
+        beta,
+        status,
+        rows: u32_of(rows),
+        streams: u32_of(streams),
+        hidden: u32_of(hidden),
+        top_k: 2,
+        h_stride: u32_of(width),
+        y_stride: u32_of(hidden),
+        z_stride: u32_of(hidden),
+        gate_stride: 1,
+        beta_stride: u32_of(streams),
+        m_pad: u32_of(m_pad),
+        ..MoeFinalizeParams::default()
+    }));
+    let want: Vec<f32> = [3.5f32, 6.5, 9.5, 18.5]
+        .into_iter()
+        .flat_map(|v| std::iter::repeat_n(v, hidden))
+        .collect();
+    job.expect("H", h, &bits(&want));
+    job.expect("status", status, &[0x1 | STATUS_BAD_PAIR]);
+    job
+}
+
+/// Each launch has its own status word so another kernel cannot mask a missing error.
+pub fn moe_invalid_pairs() -> Vec<Job> {
+    let mut jobs = vec![moe_bad_pairs()];
+    for bad_row in [4, -1] {
+        jobs.push(swiglu_bad_pair(bad_row));
+        jobs.push(lin8_bad_pair(bad_row, 0));
+        jobs.push(finalize_bad_pair(bad_row));
+    }
+    for bad_expert in [2, -1] {
+        jobs.push(lin8_bad_pair(1, bad_expert));
+    }
+    jobs
+}
+
 /// Every `qwen4_moe` case.
 pub fn moe_cases(seed: u64) -> Vec<Job> {
     let mut g = Lcg(seed);
@@ -1466,7 +1608,7 @@ pub fn moe_cases(seed: u64) -> Vec<Job> {
     jobs.push(moe_block(&mut g, 2048, 512, 16, 8, 3));
     jobs.push(moe_block(&mut g, 128, 384, 3, 3, 40));
     jobs.push(moe_sum_order(&mut g));
-    jobs.push(moe_bad_pairs());
+    jobs.extend(moe_invalid_pairs());
     jobs
 }
 

@@ -1,0 +1,1723 @@
+//! The Qwen4 executor's launches over its scratch: the step tables, the row copies, and
+//! the forwards of the target and the drafter, each a sequence of the kernel families'
+//! launches over every row of a pass.
+//!
+//! Every per-pass value the launches read (token ids, positions, KV targets, page tables,
+//! DeltaNet sequences, copy items, sample rows) is packed into a table of 32-bit words
+//! ([`Words`]) and uploaded once before the pass. A sparse-attention layer reads its
+//! selection back (the groups each row reads, `eidola_qwen4_index_select`'s output), gathers
+//! the selected keys and values into a scratch pool of one block a row, and runs the
+//! exact attention core over it, a row's list in ascending position: the order the
+//! reference attends in.
+//!
+//! The scratch buffers grow to what a pass needs ([`Grow`]); a buffer they replace is
+//! zeroed first, and the idle scrub zeroes them all.
+
+use eidola_engine::executor::Slot;
+use eidola_engine::sampling::Stream;
+use eidola_engine::spec::NULL_BLOCK;
+
+use super::super::abi::{
+    IndexKeyParams, IndexScoreParams, IndexSelectParams, Lin8ExpertParams, MIX_BF16, MIX_NONE,
+    MixActParams, MixInParams, MixOutParams, MoeFinalizeParams, NgramGateParams, NgramGatherParams,
+    NgramInjectParams, QuantGatherParams, RouteParams, SwigluQuantParams,
+};
+use super::super::weights::{AttentionW, BlockW, DeltaNetW, LayerW, MixerW, MoeW, NgramW};
+use super::*;
+use crate::deltanet::{DN_SHORT_RUN, DnPrepParams, DnRecParams};
+use crate::memory::{Alloc, DeviceMemory};
+use crate::qwen::abi::{
+    AttnParams, COPY_BUFFERS, COPY_GROUPS, CopyGroup, CopyParams, EmbedParams, GATE_SIGMOID,
+    GATE_SWIGLU, GateParams, KvWriteParams, LinearParams, NormParams, WidenParams,
+};
+use crate::qwen::kernels::{AcceptLaunch, SampleArgs};
+use crate::qwen_sampler::{accept_work_bytes, sample_work_bytes};
+
+/// A device buffer grown to what a pass needs. The buffer it replaces is zeroed (and the
+/// device drained) before it is freed: it may hold request data.
+pub(super) struct Grow {
+    a: Alloc,
+}
+
+impl Grow {
+    fn new<D: DeviceMemory + ?Sized>(dev: &D) -> Result<Grow> {
+        Ok(Grow {
+            a: Alloc::new(dev, 8)?,
+        })
+    }
+
+    /// Grows the buffer to hold `bytes`, zeroing the one it replaces; whether it grew (a
+    /// new buffer holds zeros).
+    fn ensure<D: DeviceMemory + ?Sized>(&mut self, dev: &D, bytes: usize) -> Result<bool> {
+        if self.a.bytes < bytes {
+            // SAFETY: the whole of the old buffer.
+            unsafe { dev.zero(self.a.addr, self.a.bytes)? };
+            dev.synchronize()?;
+            self.a = Alloc::new(dev, bytes.next_power_of_two())?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub(super) fn addr(&self) -> u64 {
+        self.a.addr
+    }
+
+    pub(super) fn range(&self) -> (u64, usize) {
+        (self.a.addr, self.a.bytes)
+    }
+}
+
+/// The scratch buffers, by index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum B {
+    /// The target's streams, `[rows, streams · hidden]` BF16.
+    H,
+    /// A mixer's normed streams.
+    Hn,
+    /// A mixer's `[down ‖ inject]` products, its activations, its stream weights (the
+    /// block's and the MoE's), its up product.
+    Mx,
+    Ma,
+    Ba,
+    Bm,
+    Mu,
+    /// A block's input and output, `[rows, hidden]` BF16.
+    X,
+    Y,
+    /// A layer's stacked projection.
+    Proj,
+    /// The DeltaNet's widened new rows, its staged conv rows and `a`/`b` rows, its
+    /// prepared queries, keys, values and gates, its recurrence's output by staged
+    /// position and by token row, and its gated norm.
+    NewF,
+    AbN,
+    Conv,
+    AbS,
+    Dq,
+    Dk,
+    Dv,
+    Dbeta,
+    Dalpha,
+    Do,
+    ORows,
+    Nrm,
+    /// The n-gram injection's embedding, key and value, staged convolution rows, gate.
+    NgE,
+    NgK,
+    NgV,
+    NgC,
+    NgG,
+    /// The attention's rotated keys, queries, index queries, scores, selections and
+    /// their counts, its core's output and the gated output, the gathered keys and
+    /// values, the core's scores, the drafter's compression staging.
+    Kr,
+    Q,
+    Iq,
+    Sc,
+    Gr,
+    Cnt,
+    Ao,
+    Ag,
+    Scr,
+    Asc,
+    Xst,
+    /// The router's choices and weights, the experts' codes and scales, their gate and
+    /// up products, their outputs, the shared expert's SwiGLU and output.
+    Exp,
+    Ew,
+    Codes,
+    Scales,
+    Gu,
+    Ey,
+    Sh,
+    Z,
+    /// Stream weights of one (the drafter's input sum).
+    Ones,
+    /// The drafter's streams, its input streams, their norm, its embedding, normed
+    /// embedding and projected embedding.
+    Dh,
+    Dsrc,
+    Dhn,
+    De,
+    Den,
+    De1,
+    /// The final mixers' outputs (the target's, the drafter's) and the head's input.
+    Xf,
+    Dxf,
+    Hin,
+    /// The target's and the drafter's logits.
+    Lt,
+    Ld,
+    /// Distributions: plain rows', drafting rows' targets', the drafts'.
+    Pplain,
+    Ptgt,
+    Qd,
+    /// The drafts, `[depth][drafting rows]`.
+    Lanes,
+    Swork,
+    Awork,
+    /// Zero conv rows and zero n-gram rows (never written).
+    Zc,
+    Zn,
+    /// The read-back: the status word, the plain draws, accepted tokens, their counts.
+    Rb,
+    /// The pass table and the attention's gather table.
+    Tb,
+    Tl,
+}
+
+const BUFFERS: usize = B::Tl as usize + 1;
+
+/// Rows the sparse attention gathers at once.
+pub(super) const ATTN_CHUNK: usize = 32;
+
+/// What a pass needs of the scratch.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Need {
+    pub rows: usize,
+    pub staged: usize,
+    pub conv_rows: usize,
+    pub ng_rows: usize,
+    pub head: usize,
+    pub close: usize,
+    pub samples: usize,
+    pub drafting: usize,
+}
+
+/// The scratch.
+pub(super) struct Scratch {
+    bufs: Vec<Grow>,
+    /// Whether [`B::Ones`] holds its ones: not on a new buffer nor after an idle scrub,
+    /// which zero it like every other.
+    ones: bool,
+}
+
+impl Scratch {
+    pub(super) fn new<D: DeviceMemory + ?Sized>(dev: &D) -> Result<Scratch> {
+        Ok(Scratch {
+            bufs: (0..BUFFERS)
+                .map(|_| Grow::new(dev))
+                .collect::<Result<_>>()?,
+            ones: false,
+        })
+    }
+
+    pub(super) fn a(&self, b: B) -> u64 {
+        self.bufs[b as usize].addr()
+    }
+
+    pub(super) fn ranges(&self) -> Vec<(u64, usize)> {
+        self.bufs.iter().map(Grow::range).collect()
+    }
+
+    /// Marks [`B::Ones`] zero, after a scrub of every range.
+    pub(super) fn scrubbed(&mut self) {
+        self.ones = false;
+    }
+}
+
+/// An array of a table: its first word and its length in elements.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Arr {
+    pub at: usize,
+    pub len: usize,
+}
+
+/// A copy launch's item arrays in a table.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ItemsAt {
+    pub src_buf: Arr,
+    pub src_row: Arr,
+    pub dst_buf: Arr,
+    pub dst_row: Arr,
+    pub items: usize,
+}
+
+/// One row copy: row `src.1` of buffer `src.0` to row `dst.1` of buffer `dst.0`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Item {
+    pub src: (u32, u32),
+    pub dst: (u32, u32),
+}
+
+impl Item {
+    pub fn new(sb: u32, sr: u32, db: u32, dr: u32) -> Item {
+        Item {
+            src: (sb, sr),
+            dst: (db, dr),
+        }
+    }
+}
+
+/// A copy group of a launch: its items, its width in words, its buffers (address, rows).
+pub(super) type CopyGroupAt<'a> = (&'a ItemsAt, usize, &'a [(u64, u64)]);
+
+/// A table being packed: arrays of plain data at 16-byte boundaries.
+#[derive(Default)]
+pub(super) struct Words {
+    pub w: Vec<u32>,
+}
+
+impl Words {
+    pub fn pod<T: Copy>(&mut self, v: &[T]) -> Arr {
+        let at = self.w.len().next_multiple_of(4);
+        self.w.resize(at, 0);
+        let bytes = std::mem::size_of_val(v);
+        // SAFETY: plain data, read as bytes.
+        let b = unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), bytes) };
+        let mut words = vec![0u32; bytes.div_ceil(4)];
+        // SAFETY: `words` holds at least `bytes` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), words.as_mut_ptr().cast::<u8>(), bytes);
+        }
+        self.w.extend(words);
+        Arr { at, len: v.len() }
+    }
+
+    pub fn items(&mut self, it: &[Item]) -> ItemsAt {
+        let col = |f: fn(&Item) -> u32| it.iter().map(f).collect::<Vec<u32>>();
+        ItemsAt {
+            src_buf: self.pod(&col(|i| i.src.0)),
+            src_row: self.pod(&col(|i| i.src.1)),
+            dst_buf: self.pod(&col(|i| i.dst.0)),
+            dst_row: self.pod(&col(|i| i.dst.1)),
+            items: it.len(),
+        }
+    }
+}
+
+/// Copy buffers by row width; a launch binds each index to its buffer.
+pub(super) mod buf {
+    /// Rows of `conv_dim` f32 at a DeltaNet layer: state images, live images, the tail,
+    /// the staged rows, the widened new rows, zero rows.
+    pub const C_STATES: u32 = 0;
+    pub const C_LIVE: u32 = 1;
+    pub const C_TAIL: u32 = 2;
+    pub const C_CONV: u32 = 3;
+    pub const C_NEW: u32 = 4;
+    pub const C_ZERO: u32 = 5;
+    /// Rows of `2 · v_heads` f32: the tail, the staged rows, the widened new rows.
+    pub const A_TAIL: u32 = 0;
+    pub const A_STAGED: u32 = 1;
+    pub const A_NEW: u32 = 2;
+    /// Rows of `v_heads · v_dim` f32: by staged position, by token row.
+    pub const O_STAGED: u32 = 0;
+    pub const O_ROWS: u32 = 1;
+    /// Rows of `streams · hidden` f32 at an injection: state images, live images, the
+    /// tail, the staged rows, zero rows.
+    pub const N_STATES: u32 = 0;
+    pub const N_LIVE: u32 = 1;
+    pub const N_TAIL: u32 = 2;
+    pub const N_CONV: u32 = 3;
+    pub const N_ZERO: u32 = 4;
+    /// Rows of `streams · hidden` BF16: the slots' kept streams, the drafter's taps, the
+    /// target's streams, the drafter's streams, the drafter's input.
+    pub const H_KEPT: u32 = 0;
+    pub const H_TAPS: u32 = 1;
+    pub const H_TARGET: u32 = 2;
+    pub const H_DRAFT: u32 = 3;
+    pub const H_DST: u32 = 4;
+    /// Rows of `hidden` BF16: the final mixers' outputs, the head's input.
+    pub const X_TARGET: u32 = 0;
+    pub const X_DRAFT: u32 = 1;
+    pub const X_HEAD: u32 = 2;
+    /// Rows of a key's width: a pool's KV, the gathered KV.
+    pub const G_POOL: u32 = 0;
+    pub const G_SCR: u32 = 1;
+    /// Rows of an index key: a group's X plane, the compression staging.
+    pub const X_POOL: u32 = 0;
+    pub const X_STAGE: u32 = 1;
+}
+
+/// A sparse-attention layer's per-row arrays in a pass table, and what the host keeps to
+/// gather the rows' selections.
+#[derive(Clone, Debug, Default)]
+pub(super) struct AttnAt {
+    /// RoPE positions, KV targets, the raw keys' positions (where they are stored), the
+    /// indexer's positions (entries).
+    pub rope: Arr,
+    pub targets: Arr,
+    pub xpos: Arr,
+    pub epos: Arr,
+    /// Page tables `[rows, width]`: where the raw keys of a logical page lie, and where
+    /// the compressed key of each group does.
+    pub tx: Arr,
+    pub ts: Arr,
+    /// The drafter's compression: the closing rows' raw keys into the staging, its table
+    /// and positions, the keys out of it.
+    pub stage_in: ItemsAt,
+    pub stage_out: ItemsAt,
+    pub ctab: Arr,
+    pub cpos: Arr,
+    pub close: usize,
+    /// Per row: its slot and its entry; a key at entry `x` is at position `x + key_off`.
+    pub slots: Vec<Slot>,
+    pub entries: Vec<u32>,
+    pub key_off: u32,
+}
+
+/// A target pass's arrays.
+#[derive(Clone, Debug, Default)]
+pub(super) struct TargetAt {
+    pub rows: usize,
+    pub tokens: Arr,
+    pub contexts: Arr,
+    pub seqs: Arr,
+    pub runs: usize,
+    pub window: Arr,
+    pub staged: usize,
+    pub stage_conv: ItemsAt,
+    pub stage_ab: ItemsAt,
+    pub post_conv: ItemsAt,
+    pub post_ab: ItemsAt,
+    pub o_rows: ItemsAt,
+    pub ng_window: Arr,
+    pub ng_stage: ItemsAt,
+    pub ng_post: ItemsAt,
+    pub ident: Arr,
+    pub attn: AttnAt,
+}
+
+/// A drafter pass's arrays.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DrafterAt {
+    pub rows: usize,
+    pub tokens: Arr,
+    pub hidden: ItemsAt,
+    pub ident: Arr,
+    pub attn: AttnAt,
+    pub kv_only: bool,
+    /// The rows whose logits are drawn, into the head's input.
+    pub head: ItemsAt,
+}
+
+/// A step's sampling arrays.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SampleAt {
+    pub plain: Arr,
+    pub targets: Arr,
+    pub accept_rows: Arr,
+    pub accept_target: Arr,
+    pub accept_draft: Arr,
+    pub accept_drafts: Arr,
+    pub accepts: usize,
+}
+
+fn n32(x: usize) -> u32 {
+    u32::try_from(x).expect("a count within the kernels' 32-bit range")
+}
+
+/// The identity map of `n` pairs (the exact profile places pair `i` at row `i`).
+pub(super) fn ident(n: usize) -> Vec<i32> {
+    (0..n)
+        .map(|i| i32::try_from(i).expect("a pair index"))
+        .collect()
+}
+
+impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
+    pub(super) fn m_pad(&self, rows: usize) -> usize {
+        (rows * self.dims.top_k as usize).next_multiple_of(4).max(4)
+    }
+
+    /// Grows the scratch to what a pass of `n` needs.
+    pub(super) fn reserve(&mut self, n: &Need) -> Result<()> {
+        let d = &self.dims;
+        let (r, sw, hid) = (n.rows.max(1), d.sw() as usize, d.hidden as usize);
+        let m_pad = self.m_pad(r);
+        let vocab = d.vocab as usize;
+        let ns = self.spec.sampleable_vocab_size as usize;
+        let k1 = self.cfg.draft_tokens as usize + 1;
+        let chunk = r.min(ATTN_CHUNK);
+        let lcap = d.list_cap() as usize;
+        let kvw = d.kv_width() as usize;
+        let cd = d.conv_dim() as usize;
+        let vdim = d.value_dim() as usize;
+        let depth = self.cfg.draft_tokens as usize;
+        let sizes: [(B, usize); BUFFERS] = [
+            (B::H, r * sw * 2),
+            (B::Hn, r * sw * 2),
+            (B::Mx, r * (d.rank + d.streams) as usize * 2),
+            (B::Ma, r * d.rank as usize * 2),
+            (B::Ba, r * d.streams as usize * 2),
+            (B::Bm, r * d.streams as usize * 2),
+            (B::Mu, r * sw * 2),
+            (B::X, r * hid * 2),
+            (B::Y, r * hid * 2),
+            (B::Proj, r * d.proj_max() * 2),
+            (B::NewF, r * cd * 4),
+            (B::AbN, r * 2 * d.v_heads as usize * 4),
+            (B::Conv, n.conv_rows.max(4) * cd * 4),
+            (B::AbS, n.staged.max(1) * 2 * d.v_heads as usize * 4),
+            (
+                B::Dq,
+                n.staged.max(1) * d.k_heads as usize * KEY_DIM as usize * 4,
+            ),
+            (
+                B::Dk,
+                n.staged.max(1) * d.k_heads as usize * KEY_DIM as usize * 4,
+            ),
+            (B::Dv, n.staged.max(1) * vdim * 4),
+            (B::Dbeta, n.staged.max(1) * d.v_heads as usize * 4),
+            (B::Dalpha, n.staged.max(1) * d.v_heads as usize * 4),
+            (B::Do, n.staged.max(1) * vdim * 4),
+            (B::ORows, r * vdim * 4),
+            (B::Nrm, r * vdim * 2),
+            (B::NgE, r * d.ng_width as usize * 2),
+            (B::NgK, r * sw * 2),
+            (B::NgV, r * hid * 2),
+            (B::NgC, n.ng_rows.max(1) * sw * 4),
+            (B::NgG, r * sw * 2),
+            (B::Kr, r * kvw * 2),
+            (B::Q, r * (d.q_heads * d.head_dim) as usize * 2),
+            (B::Iq, r * (d.ix_heads * d.ix_dim) as usize * 2),
+            (B::Sc, r * d.table_width() as usize * 4),
+            (B::Gr, r * d.list_stride() as usize * 4),
+            (B::Cnt, r * 4),
+            (B::Ao, r * (d.q_heads * d.head_dim) as usize * 2),
+            (B::Ag, r * (d.q_heads * d.head_dim) as usize * 2),
+            (B::Scr, chunk * 2 * lcap * kvw * 2),
+            (B::Asc, chunk * d.q_heads as usize * lcap * 4),
+            (
+                B::Xst,
+                n.close.max(1) * (d.group + 1) as usize * d.ix_dim as usize * 2,
+            ),
+            (B::Exp, r * d.top_k as usize * 4),
+            (B::Ew, r * d.top_k as usize * 4),
+            (B::Codes, m_pad * hid.max(d.inter as usize)),
+            (B::Scales, m_pad * hid.max(d.inter as usize) / 128 * 4),
+            (B::Gu, m_pad * 2 * d.inter as usize * 2),
+            (B::Ey, m_pad * hid * 2),
+            (B::Sh, r * d.shared as usize * 2),
+            (B::Z, r * hid * 2),
+            (B::Ones, r * d.streams as usize * 2),
+            (B::Dh, r * sw * 2),
+            (B::Dsrc, r * sw * 2),
+            (B::Dhn, r * sw * 2),
+            (B::De, r * hid * 2),
+            (B::Den, r * hid * 2),
+            (B::De1, r * hid * 2),
+            (B::Xf, r * hid * 2),
+            (B::Dxf, r * hid * 2),
+            (B::Hin, n.head.max(1) * hid * 2),
+            (B::Lt, n.head.max(1) * vocab * 4),
+            (B::Ld, r * vocab * 4),
+            (B::Pplain, n.samples.max(1) * ns * 8),
+            (B::Ptgt, n.samples.max(1) * ns * 8),
+            (B::Qd, depth.max(1) * n.drafting.max(1) * ns * 8),
+            (B::Lanes, depth.max(1) * n.drafting.max(1) * 4),
+            (B::Swork, sample_work_bytes(n.samples.max(r))),
+            (B::Awork, accept_work_bytes(n.drafting)),
+            (B::Zc, 3 * cd * 4),
+            (B::Zn, d.ng_hist.max(1) as usize * sw * 4),
+            (B::Rb, (1 + n.samples + n.drafting * (k1 + 1)) * 4),
+            (B::Tb, 0),
+            (B::Tl, late_words(chunk, lcap) * 4),
+        ];
+        for (b, bytes) in sizes {
+            if self.scratch.bufs[b as usize].ensure(&self.dev, bytes)? && b == B::Ones {
+                self.scratch.ones = false;
+            }
+        }
+        if !self.scratch.ones {
+            let g = &self.scratch.bufs[B::Ones as usize];
+            let ones: Vec<u8> = (0..g.range().1 / 2)
+                .flat_map(|_| 0x3f80u16.to_le_bytes())
+                .collect();
+            // SAFETY: the whole buffer.
+            unsafe { self.dev.upload(g.addr(), &ones)? };
+            self.scratch.ones = true;
+        }
+        Ok(())
+    }
+
+    /// Uploads a pass's table into `b`, grown to hold it, after the device has finished
+    /// with what it held.
+    pub(super) fn upload_table(&mut self, b: B, w: &Words) -> Result<u64> {
+        self.dev.synchronize()?;
+        self.scratch.bufs[b as usize].ensure(&self.dev, w.w.len() * 4)?;
+        self.upload_into(b, w)
+    }
+
+    /// Uploads a table into `b`, reserved to hold it, after the device has finished with
+    /// what it held.
+    pub(super) fn upload_into(&self, b: B, w: &Words) -> Result<u64> {
+        let g = &self.scratch.bufs[b as usize];
+        let bytes = w.w.len() * 4;
+        if bytes > g.range().1 {
+            return Err(CudaError::new("a table past its reserved size"));
+        }
+        self.dev.synchronize()?;
+        // SAFETY: any `u32`'s bytes may be read; the table holds them.
+        unsafe {
+            let src = std::slice::from_raw_parts(w.w.as_ptr().cast::<u8>(), bytes);
+            self.dev.upload(g.addr(), src)?;
+        }
+        Ok(g.addr())
+    }
+
+    pub(super) fn s(&self, b: B) -> u64 {
+        self.scratch.a(b)
+    }
+
+    pub(super) fn status_addr(&self) -> u64 {
+        self.s(B::Rb)
+    }
+
+    /// Words of `n` from the device at `addr`.
+    /// Row `row` of the drafter head's logits.
+    pub(super) fn drafter_logits(&self, row: usize) -> Result<Vec<f32>> {
+        let vocab = self.dims.vocab as usize;
+        let words = self.read_u32s(self.s(B::Ld) + (row * vocab * 4) as u64, vocab)?;
+        Ok(words.into_iter().map(f32::from_bits).collect())
+    }
+
+    pub(super) fn read_u32s(&self, addr: u64, n: usize) -> Result<Vec<u32>> {
+        let mut out = vec![0u8; n * 4];
+        // SAFETY: the caller's range of a live allocation.
+        unsafe { self.dev.download(addr, &mut out)? };
+        Ok(out
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    // ---- row copies ----
+
+    /// One row-copy launch over up to [`COPY_GROUPS`] groups: each its items (in the
+    /// table at `tb`) over its buffers (address, rows) of its width in words.
+    pub(super) fn copy_groups(&self, tb: u64, groups: &[CopyGroupAt<'_>]) -> Result<()> {
+        let mut p = CopyParams {
+            status: self.status_addr(),
+            ..CopyParams::default()
+        };
+        assert!(groups.len() <= COPY_GROUPS);
+        let a = |x: Arr| tb + 4 * x.at as u64;
+        for &(at, width, bufs) in groups {
+            if at.items == 0 {
+                continue;
+            }
+            let g = &mut p.group[p.groups as usize];
+            *g = CopyGroup {
+                src_buf: a(at.src_buf),
+                src_row: a(at.src_row),
+                dst_buf: a(at.dst_buf),
+                dst_row: a(at.dst_row),
+                width: n32(width),
+                items: n32(at.items),
+                ..CopyGroup::default()
+            };
+            assert!(bufs.len() <= COPY_BUFFERS);
+            for (i, &(addr, rows)) in bufs.iter().enumerate() {
+                g.buf[i] = addr;
+                g.rows[i] = rows;
+            }
+            p.groups += 1;
+        }
+        if p.groups == 0 {
+            return Ok(());
+        }
+        // SAFETY: every buffer holds `rows · width` words; the kernel bounds the items.
+        unsafe { self.dev.copy_rows(&p) }
+    }
+
+    fn rows_of(bytes: usize, row: usize) -> u64 {
+        (bytes / row) as u64
+    }
+
+    /// The conv-width buffers at DeltaNet layer `dn`.
+    pub(super) fn conv_bufs(&self, dn: usize) -> [(u64, u64); 6] {
+        let cd4 = self.dims.conv_dim() as usize * 4;
+        let off = dn * self.dims.layer_floats() * 4;
+        let states = self.cfg.state_buffers as usize * self.pools.image_stride;
+        let live = self.slot_count() * self.pools.image_stride;
+        let tail = self.tail_layer_rows() * cd4;
+        [
+            (
+                self.pools.states.addr + off as u64,
+                Self::rows_of(states - off, cd4),
+            ),
+            (self.live.addr + off as u64, Self::rows_of(live - off, cd4)),
+            (
+                self.tails_conv.addr + (dn * tail) as u64,
+                self.tail_layer_rows() as u64,
+            ),
+            (self.s(B::Conv), Self::rows_of(self.buf_bytes(B::Conv), cd4)),
+            (self.s(B::NewF), Self::rows_of(self.buf_bytes(B::NewF), cd4)),
+            (self.s(B::Zc), 3),
+        ]
+    }
+
+    pub(super) fn ab_bufs(&self, dn: usize) -> [(u64, u64); 3] {
+        let row = 2 * self.dims.v_heads as usize * 4;
+        [
+            (
+                self.tails_ab.addr + (dn * self.tail_layer_rows() * row) as u64,
+                self.tail_layer_rows() as u64,
+            ),
+            (self.s(B::AbS), Self::rows_of(self.buf_bytes(B::AbS), row)),
+            (self.s(B::AbN), Self::rows_of(self.buf_bytes(B::AbN), row)),
+        ]
+    }
+
+    fn o_bufs(&self) -> [(u64, u64); 2] {
+        let row = self.dims.value_dim() as usize * 4;
+        [
+            (self.s(B::Do), Self::rows_of(self.buf_bytes(B::Do), row)),
+            (
+                self.s(B::ORows),
+                Self::rows_of(self.buf_bytes(B::ORows), row),
+            ),
+        ]
+    }
+
+    /// The n-gram-width buffers at injection `ni`.
+    pub(super) fn ng_bufs(&self, ni: usize) -> [(u64, u64); 5] {
+        let row = self.dims.sw() as usize * 4;
+        let off = self.dims.ngram_offset() + ni * self.dims.ng_hist as usize * row;
+        let states = self.cfg.state_buffers as usize * self.pools.image_stride;
+        let live = self.slot_count() * self.pools.image_stride;
+        let tail = self.tail_layer_rows() * row;
+        [
+            (
+                self.pools.states.addr + off as u64,
+                Self::rows_of(states - off, row),
+            ),
+            (self.live.addr + off as u64, Self::rows_of(live - off, row)),
+            (
+                self.tails_ng.addr + (ni * tail) as u64,
+                self.tail_layer_rows() as u64,
+            ),
+            (self.s(B::NgC), Self::rows_of(self.buf_bytes(B::NgC), row)),
+            (self.s(B::Zn), u64::from(self.dims.ng_hist)),
+        ]
+    }
+
+    pub(super) fn hid_bufs(&self) -> [(u64, u64); 5] {
+        let row = self.dims.sw() as usize * 2;
+        let (taps, tap_rows) = match self.pools.kv.get(DRAFTER).and_then(|p| p.planes.get(1)) {
+            Some(t) => (t.data.addr, u64::from(self.cfg.num_blocks)),
+            None => (0, 0),
+        };
+        [
+            (self.hiddens.addr, Self::rows_of(self.hiddens.bytes, row)),
+            (taps, tap_rows),
+            (self.s(B::H), Self::rows_of(self.buf_bytes(B::H), row)),
+            (self.s(B::Dh), Self::rows_of(self.buf_bytes(B::Dh), row)),
+            (self.s(B::Dsrc), Self::rows_of(self.buf_bytes(B::Dsrc), row)),
+        ]
+    }
+
+    fn x_bufs(&self) -> [(u64, u64); 3] {
+        let row = self.dims.hidden as usize * 2;
+        [
+            (self.s(B::Xf), Self::rows_of(self.buf_bytes(B::Xf), row)),
+            (self.s(B::Dxf), Self::rows_of(self.buf_bytes(B::Dxf), row)),
+            (self.s(B::Hin), Self::rows_of(self.buf_bytes(B::Hin), row)),
+        ]
+    }
+
+    fn buf_bytes(&self, b: B) -> usize {
+        self.scratch.bufs[b as usize].range().1
+    }
+
+    // ---- the kernels' launches ----
+
+    fn linear(&self, x: u64, rows: usize, w: &Bf16W, out: u64, out_f32: bool) -> Result<()> {
+        let p = LinearParams {
+            x,
+            w: w.w,
+            out,
+            rows: n32(rows),
+            n: w.n,
+            k: w.k,
+            x_stride: w.k,
+            out_stride: w.n,
+            out_f32: u32::from(out_f32),
+        };
+        // SAFETY: `rows` rows of `x` and of `out` at the weight's widths.
+        unsafe { self.dev.linear(&p, None) }
+    }
+
+    /// The zero-centred norm of `rows` rows of `units` units of `n` at `x` into `out`
+    /// (`n · units` a row each), the first `rotary` of each unit rotated at the row's
+    /// position in `rope` when non-zero.
+    #[allow(clippy::too_many_arguments)]
+    fn norm(
+        &self,
+        x: u64,
+        x_stride: u32,
+        x_unit_stride: u32,
+        w: u64,
+        out: u64,
+        rows: usize,
+        units: u32,
+        n: u32,
+        rope: Option<u64>,
+    ) -> Result<()> {
+        let mut p = NormParams {
+            x,
+            weight: w,
+            out,
+            rows: n32(rows),
+            units,
+            n,
+            x_stride,
+            x_unit_stride,
+            add_stride: n,
+            out_stride: units * n,
+            out_unit_stride: n,
+            eps: self.dims.eps,
+            ..NormParams::default()
+        };
+        if let Some(pos) = rope {
+            p.rope_cos = self.weights.rope_cos;
+            p.rope_sin = self.weights.rope_sin;
+            p.positions = pos;
+            p.rotary = self.dims.rotary;
+        }
+        // SAFETY: the caller's rows.
+        unsafe { self.dev.norm(&p) }
+    }
+
+    fn embed(&self, tokens: u64, rows: usize, out: u64, out_stride: u32) -> Result<()> {
+        let p = EmbedParams {
+            tokens,
+            table: self.weights.embed.w,
+            out,
+            status: self.status_addr(),
+            rows: n32(rows),
+            width: self.dims.hidden,
+            vocab: self.dims.vocab,
+            out_stride,
+        };
+        // SAFETY: `rows` tokens and output rows.
+        unsafe { self.dev.embed(&p) }
+    }
+
+    /// `H ← bf16(H + bf16(y ⊙ β))` when `y` is given, then the streams' norm by `norm`
+    /// into the mixer's normed streams.
+    fn mix_in(&self, h: u64, y: Option<(u64, u64)>, norm: u64, rows: usize) -> Result<()> {
+        let d = &self.dims;
+        let mut p = MixInParams {
+            h,
+            norm,
+            hn: self.s(B::Hn),
+            rows: n32(rows),
+            streams: d.streams,
+            hidden: d.hidden,
+            source: MIX_NONE,
+            h_stride: d.sw(),
+            hn_stride: d.sw(),
+            eps: d.eps,
+            ..MixInParams::default()
+        };
+        if let Some((y, beta)) = y {
+            p.y = y;
+            p.beta = beta;
+            p.source = MIX_BF16;
+            p.y_stride = d.hidden;
+            p.beta_stride = d.streams;
+        }
+        // SAFETY: `rows` rows of each.
+        unsafe { self.dev.q4_mix_in(&p) }
+    }
+
+    /// A mixer over the normed streams: its block input into `x`, its stream weights into
+    /// `beta` (none for a final mixer).
+    fn mixer(&self, m: &MixerW, rows: usize, x: u64, beta: Option<u64>) -> Result<()> {
+        let d = &self.dims;
+        let width = m.rank + m.inject;
+        self.linear(self.s(B::Hn), rows, &m.down, self.s(B::Mx), false)?;
+        let a = MixActParams {
+            x: self.s(B::Mx),
+            a: self.s(B::Ma),
+            beta: if m.inject > 0 { beta.unwrap_or(0) } else { 0 },
+            rows: n32(rows),
+            rank: m.rank,
+            inject: m.inject,
+            streams: d.streams,
+            x_stride: width,
+            a_stride: m.rank,
+            beta_stride: m.inject,
+            ..MixActParams::default()
+        };
+        // SAFETY: `rows` rows of each.
+        unsafe { self.dev.q4_mix_act(&a)? };
+        self.linear(self.s(B::Ma), rows, &m.up, self.s(B::Mu), false)?;
+        let o = MixOutParams {
+            u: self.s(B::Mu),
+            hn: self.s(B::Hn),
+            x,
+            rows: n32(rows),
+            streams: d.streams,
+            hidden: d.hidden,
+            u_stride: d.sw(),
+            hn_stride: d.sw(),
+            x_stride: d.hidden,
+        };
+        // SAFETY: `rows` rows of each.
+        unsafe { self.dev.q4_mix_out(&o) }
+    }
+
+    /// The mixture of experts over `rows` block inputs in `X`, its sum into the streams
+    /// `h` weighted by `Bm`, then the next mixer's norm by `next` into `Hn`.
+    fn moe(&self, w: &MoeW, rows: usize, h: u64, next: Option<u64>, ident: u64) -> Result<()> {
+        let d = &self.dims;
+        let (e, si, tk) = (d.experts, d.shared, d.top_k);
+        let pw = w.proj.n;
+        let pairs = n32(rows) * tk;
+        let m_pad = n32(self.m_pad(rows));
+        let status = self.status_addr();
+        let proj = self.s(B::Proj);
+        self.linear(self.s(B::X), rows, &w.proj, proj, false)?;
+        // SAFETY: every buffer holds the pass's rows (`reserve`), the pairs `rows · top_k`
+        // in rows below `m_pad`.
+        unsafe {
+            self.dev.q4_route(&RouteParams {
+                logits: proj,
+                experts: self.s(B::Exp),
+                weights: self.s(B::Ew),
+                rows: n32(rows),
+                num_experts: e,
+                top_k: tk,
+                logits_stride: pw,
+                norm_topk: u32::from(d.norm_topk),
+                reserved: 0,
+            })?;
+            self.dev.q4_quant_gather(&QuantGatherParams {
+                x: self.s(B::X),
+                row_of: ident,
+                codes: self.s(B::Codes),
+                scales: self.s(B::Scales),
+                status,
+                rows: n32(rows),
+                k: d.hidden,
+                top_k: tk,
+                x_stride: d.hidden,
+                m_pad,
+                reserved: 0,
+            })?;
+            self.dev.q4_lin8_expert(&Lin8ExpertParams {
+                a: self.s(B::Codes),
+                a_scales: self.s(B::Scales),
+                w: w.gate_up.codes,
+                w_scales: w.gate_up.scales,
+                row_of: ident,
+                experts: self.s(B::Exp),
+                out: self.s(B::Gu),
+                status,
+                pairs,
+                n: w.gate_up.n,
+                k: w.gate_up.k,
+                m_pad,
+                out_stride: w.gate_up.n,
+                num_experts: e,
+            })?;
+            self.dev.q4_swiglu_quant(&SwigluQuantParams {
+                gu: self.s(B::Gu),
+                row_of: ident,
+                codes: self.s(B::Codes),
+                scales: self.s(B::Scales),
+                status,
+                pairs,
+                inter: d.inter,
+                gu_stride: 2 * d.inter,
+                m_pad,
+            })?;
+            self.dev.q4_lin8_expert(&Lin8ExpertParams {
+                a: self.s(B::Codes),
+                a_scales: self.s(B::Scales),
+                w: w.down.codes,
+                w_scales: w.down.scales,
+                row_of: ident,
+                experts: self.s(B::Exp),
+                out: self.s(B::Ey),
+                status,
+                pairs,
+                n: w.down.n,
+                k: w.down.k,
+                m_pad,
+                out_stride: w.down.n,
+                num_experts: e,
+            })?;
+            self.dev.gate(&GateParams {
+                a: proj + u64::from(e + si) * 2,
+                g: proj + u64::from(e) * 2,
+                out: self.s(B::Sh),
+                rows: n32(rows),
+                width: si,
+                a_stride: pw,
+                g_stride: pw,
+                out_stride: si,
+                unit: si,
+                g_unit_stride: 0,
+                kind: GATE_SWIGLU,
+            })?;
+        }
+        self.linear(self.s(B::Sh), rows, &w.shared_down, self.s(B::Z), false)?;
+        let f = MoeFinalizeParams {
+            h,
+            y: self.s(B::Ey),
+            row_of: ident,
+            weights: self.s(B::Ew),
+            z: self.s(B::Z),
+            gate: proj + u64::from(e + 2 * si) * 2,
+            beta: self.s(B::Bm),
+            norm: next.unwrap_or(0),
+            hn: if next.is_some() { self.s(B::Hn) } else { 0 },
+            status,
+            rows: n32(rows),
+            streams: d.streams,
+            hidden: d.hidden,
+            top_k: tk,
+            h_stride: d.sw(),
+            y_stride: d.hidden,
+            z_stride: d.hidden,
+            gate_stride: pw,
+            beta_stride: d.streams,
+            hn_stride: d.sw(),
+            m_pad,
+            eps: d.eps,
+        };
+        // SAFETY: as above.
+        unsafe { self.dev.q4_moe_finalize(&f) }
+    }
+
+    /// The n-gram injection `ni` over the pass's rows of `H`, staging and keeping its
+    /// convolution's inputs.
+    fn ngram(&self, w: &NgramW, ni: usize, at: &TargetAt, tb: u64) -> Result<()> {
+        let d = &self.dims;
+        let t = at.rows;
+        let a = |x: Arr| tb + 4 * x.at as u64;
+        let bufs = self.ng_bufs(ni);
+        let sw = d.sw() as usize;
+        self.copy_groups(tb, &[(&at.ng_stage, sw, &bufs)])?;
+        let g = NgramGatherParams {
+            tokens: a(at.tokens),
+            context: a(at.contexts),
+            table: w.table,
+            multipliers: w.multipliers,
+            sizes: w.sizes,
+            offsets: w.offsets,
+            out: self.s(B::NgE),
+            status: self.status_addr(),
+            table_rows: w.table_rows,
+            rows: n32(t),
+            ngram_size: d.ngram_size,
+            heads_per_ngram: d.ng_heads_per,
+            head_dim: d.ng_head_dim,
+            out_stride: d.ng_width,
+            reset_token: d.reset_token,
+            scale: w.scale,
+            reserved: 0,
+        };
+        // SAFETY: `t` tokens and contexts; the embedding rows of the reserve.
+        unsafe { self.dev.q4_ngram_gather(&g)? };
+        self.linear(self.s(B::NgE), t, &w.key, self.s(B::NgK), false)?;
+        self.linear(self.s(B::NgE), t, &w.value, self.s(B::NgV), false)?;
+        let taps = d.ng_taps;
+        let gate = NgramGateParams {
+            key: self.s(B::NgK),
+            value: self.s(B::NgV),
+            h: self.s(B::H),
+            norm_key: w.norm_key,
+            norm_query: w.norm_query,
+            norm_conv: w.norm_conv,
+            window: a(at.ng_window),
+            g: self.s(B::NgG),
+            conv: self.s(B::NgC),
+            rows: n32(t),
+            streams: d.streams,
+            hidden: d.hidden,
+            key_stride: d.sw(),
+            value_stride: d.hidden,
+            h_stride: d.sw(),
+            g_stride: d.sw(),
+            taps,
+            dilation: d.ngram_size,
+            eps: d.eps,
+        };
+        let inj = NgramInjectParams {
+            conv: self.s(B::NgC),
+            window: a(at.ng_window),
+            conv_w: w.conv,
+            g: self.s(B::NgG),
+            h: self.s(B::H),
+            rows: n32(t),
+            width: d.sw(),
+            taps,
+            dilation: d.ngram_size,
+            g_stride: d.sw(),
+            h_stride: d.sw(),
+        };
+        // SAFETY: the staged rows hold every window's taps.
+        unsafe {
+            self.dev.q4_ngram_gate(&gate)?;
+            self.dev.q4_ngram_inject(&inj)?;
+        }
+        self.copy_groups(tb, &[(&at.ng_post, sw, &bufs)])
+    }
+
+    /// One DeltaNet layer's staging, recurrence and keeping over the pass's runs; with
+    /// `new`, the projections of its rows from `X` first, and its output into `Y`.
+    pub(super) fn deltanet(
+        &self,
+        w: &DeltaNetW,
+        dn: usize,
+        at: &TargetAt,
+        tb: u64,
+        new: bool,
+    ) -> Result<()> {
+        let d = &self.dims;
+        let (cd, vh, vdim) = (
+            d.conv_dim() as usize,
+            d.v_heads as usize,
+            d.value_dim() as usize,
+        );
+        let a = |x: Arr| tb + 4 * x.at as u64;
+        let t = at.rows;
+        let proj = self.s(B::Proj);
+        if new && t > 0 {
+            self.linear(self.s(B::X), t, &w.proj, proj, false)?;
+            let widen = |x: u64, out: u64, width: u32| {
+                let p = WidenParams {
+                    x,
+                    out,
+                    rows: n32(t),
+                    width,
+                    x_stride: w.proj.n,
+                    out_stride: width,
+                };
+                // SAFETY: `t` rows of each.
+                unsafe { self.dev.widen(&p) }
+            };
+            widen(proj, self.s(B::NewF), d.conv_dim())?;
+            widen(
+                proj + ((cd + vdim) * 2) as u64,
+                self.s(B::AbN),
+                2 * d.v_heads,
+            )?;
+        }
+        let (conv, ab) = (self.conv_bufs(dn), self.ab_bufs(dn));
+        self.copy_groups(
+            tb,
+            &[(&at.stage_conv, cd, &conv), (&at.stage_ab, 2 * vh, &ab)],
+        )?;
+        let prep = DnPrepParams {
+            conv_in: self.s(B::Conv),
+            window: a(at.window),
+            ab: self.s(B::AbS),
+            conv_w: w.conv,
+            exp_a_log: w.exp_a_log,
+            dt_bias: w.dt_bias,
+            q: self.s(B::Dq),
+            k: self.s(B::Dk),
+            v: self.s(B::Dv),
+            beta: self.s(B::Dbeta),
+            alpha: self.s(B::Dalpha),
+            positions: n32(at.staged),
+            k_heads: d.k_heads,
+            v_heads: d.v_heads,
+            k_dim: d.k_dim,
+            v_dim: d.v_dim,
+            reserved: 0,
+        };
+        let rec = DnRecParams {
+            seqs: a(at.seqs),
+            q: self.s(B::Dq),
+            k: self.s(B::Dk),
+            v: self.s(B::Dv),
+            beta: self.s(B::Dbeta),
+            alpha: self.s(B::Dalpha),
+            out: self.s(B::Do),
+            state_offset: (dn * d.layer_floats() * 4 + 3 * cd * 4) as u64,
+            seq_count: n32(at.runs),
+            k_heads: d.k_heads,
+            v_heads: d.v_heads,
+            k_dim: d.k_dim,
+            v_dim: d.v_dim,
+            reserved: 0,
+        };
+        // SAFETY: the staged arrays hold the pass's positions; every state address in the
+        // sequences is a live image or a state buffer. Both forms compute the same bits.
+        unsafe {
+            self.dev.dn_prep(&prep)?;
+            if at.staged <= DN_SHORT_RUN * at.runs {
+                self.dev.dn_rec_short(&rec)?;
+            } else {
+                self.dev.dn_rec(&rec)?;
+            }
+        }
+        let o = self.o_bufs();
+        let none = ItemsAt::default();
+        self.copy_groups(
+            tb,
+            &[
+                (&at.post_conv, cd, &conv),
+                (&at.post_ab, 2 * vh, &ab),
+                (if new { &at.o_rows } else { &none }, vdim, &o),
+            ],
+        )?;
+        if !new || t == 0 {
+            return Ok(());
+        }
+        let p = super::super::abi::DnNormParams {
+            o: self.s(B::ORows),
+            z: proj + (cd * 2) as u64,
+            weight: w.norm,
+            out: self.s(B::Nrm),
+            rows: n32(t),
+            v_heads: d.v_heads,
+            v_dim: d.v_dim,
+            z_stride: w.proj.n,
+            eps: d.eps,
+            reserved: 0,
+        };
+        // SAFETY: `t` rows of each.
+        unsafe { self.dev.q4_dn_norm(&p)? };
+        self.linear(self.s(B::Nrm), t, &w.out, self.s(B::Y), false)
+    }
+
+    /// One sparse-attention layer of group `group` over `rows` block inputs in `X`: its
+    /// KV and indexer keys written, then (unless `kv_only`) its output into `Y`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention(
+        &self,
+        w: &AttentionW,
+        rows: usize,
+        group: usize,
+        layer: u32,
+        at: &AttnAt,
+        tb: u64,
+        kv_only: bool,
+    ) -> Result<()> {
+        let d = &self.dims;
+        let (nq, hd, kvw) = (d.q_heads, d.head_dim, d.kv_width());
+        let (ih, idim, g) = (d.ix_heads, d.ix_dim, d.group);
+        let qw = nq * hd;
+        let pw = w.proj.n;
+        let a = |x: Arr| tb + 4 * x.at as u64;
+        let proj = self.s(B::Proj);
+        let pool = &self.pools.kv[group];
+        let xplane = pool.planes[0].data.addr;
+        let status = self.status_addr();
+        self.linear(self.s(B::X), rows, &w.proj, proj, false)?;
+        let koff = u64::from(2 * qw) * 2;
+        let voff = u64::from(2 * qw + kvw) * 2;
+        let ioff = u64::from(2 * qw + 2 * kvw) * 2;
+        self.norm(
+            proj + koff,
+            pw,
+            hd,
+            w.k_norm,
+            self.s(B::Kr),
+            rows,
+            d.kv_heads,
+            hd,
+            Some(a(at.rope)),
+        )?;
+        let kvp = KvWriteParams {
+            k: self.s(B::Kr),
+            v: proj + voff,
+            pool: pool.data.addr,
+            targets: a(at.targets),
+            rows: n32(rows),
+            width: kvw,
+            k_stride: kvw,
+            v_stride: pw,
+            layer,
+            layers: pool.layers,
+            block_size: self.cfg.block_size,
+            reserved: 0,
+        };
+        let key =
+            |x: u64, tables: u64, positions: u64, n: usize, layer, layers, stride| IndexKeyParams {
+                raw: proj + ioff + u64::from(ih * idim) * 2,
+                x,
+                tables,
+                positions,
+                norm: w.index_k_norm,
+                rope_cos: self.weights.rope_cos,
+                rope_sin: self.weights.rope_sin,
+                status,
+                rows: n32(n),
+                dim: idim,
+                raw_stride: pw,
+                table_stride: stride,
+                layer,
+                layers,
+                block_size: g,
+                group: g,
+                rotary: d.rotary,
+                eps: d.eps,
+            };
+        let tw = d.table_width();
+        let raw = key(xplane, a(at.tx), a(at.xpos), rows, layer, pool.layers, tw);
+        // SAFETY: the pass's rows; the targets and pages are blocks the rows' slots alone
+        // map.
+        unsafe {
+            self.dev.kv_write(&kvp)?;
+            self.dev.q4_index_raw(&raw)?;
+        }
+        let row = (idim / 2) as usize;
+        if at.close > 0 {
+            // The drafter's groups close across pages: their raw keys are staged into a
+            // page of their own, compressed there, and the key copied to its slot.
+            let xb = [
+                (xplane, Self::rows_of(pool.planes[0].data.bytes, row * 4)),
+                (
+                    self.s(B::Xst),
+                    Self::rows_of(self.buf_bytes(B::Xst), row * 4),
+                ),
+            ];
+            self.copy_groups(tb, &[(&at.stage_in, row, &xb)])?;
+            let c = key(self.s(B::Xst), a(at.ctab), a(at.cpos), at.close, 0, 1, tw);
+            // SAFETY: the staging holds the closing rows' pages.
+            unsafe { self.dev.q4_index_compress(&c)? };
+            self.copy_groups(tb, &[(&at.stage_out, row, &xb)])?;
+        } else if at.key_off == 0 {
+            // SAFETY: as the raw keys'.
+            unsafe { self.dev.q4_index_compress(&raw)? };
+        }
+        if kv_only {
+            return Ok(());
+        }
+        self.norm(
+            proj,
+            pw,
+            2 * hd,
+            w.q_norm,
+            self.s(B::Q),
+            rows,
+            nq,
+            hd,
+            Some(a(at.rope)),
+        )?;
+        self.norm(
+            proj + ioff,
+            pw,
+            idim,
+            w.index_q_norm,
+            self.s(B::Iq),
+            rows,
+            ih,
+            idim,
+            Some(a(at.rope)),
+        )?;
+        let score = IndexScoreParams {
+            q: self.s(B::Iq),
+            x: xplane,
+            tables: a(at.ts),
+            positions: a(at.epos),
+            scores: self.s(B::Sc),
+            status,
+            rows: n32(rows),
+            heads: ih,
+            dim: idim,
+            q_stride: ih * idim,
+            table_stride: tw,
+            layer,
+            layers: pool.layers,
+            block_size: g,
+            group: g,
+            score_stride: tw,
+            // The model's `√dim`: rounded once from f64.
+            #[allow(clippy::cast_possible_truncation)]
+            root: f64::from(idim).sqrt() as f32,
+            reserved: 0,
+        };
+        let select = IndexSelectParams {
+            scores: self.s(B::Sc),
+            positions: a(at.epos),
+            groups: self.s(B::Gr),
+            counts: self.s(B::Cnt),
+            status,
+            rows: n32(rows),
+            group: g,
+            budget: d.budget,
+            score_stride: tw,
+            list_stride: d.list_stride(),
+            reserved: 0,
+        };
+        // SAFETY: the pass's rows; scores and lists of the reserve's strides.
+        unsafe {
+            self.dev.q4_index_score(&score)?;
+            self.dev.q4_index_select(&select)?;
+        }
+        self.attend_selected(rows, group, layer, at)?;
+        let gp = GateParams {
+            a: self.s(B::Ao),
+            g: proj + u64::from(hd) * 2,
+            out: self.s(B::Ag),
+            rows: n32(rows),
+            width: qw,
+            a_stride: qw,
+            g_stride: pw,
+            out_stride: qw,
+            unit: hd,
+            g_unit_stride: 2 * hd,
+            kind: GATE_SIGMOID,
+        };
+        // SAFETY: `rows` rows of each.
+        unsafe { self.dev.gate(&gp)? };
+        self.linear(self.s(B::Ag), rows, &w.o, self.s(B::Y), false)
+    }
+
+    /// The exact attention core of every row over the positions its selection names: the
+    /// selection read back, the keys and values gathered a chunk of rows at a time into a
+    /// pool of one block a row, the list in ascending position, and the core run over it.
+    fn attend_selected(&self, rows: usize, group: usize, layer: u32, at: &AttnAt) -> Result<()> {
+        let d = &self.dims;
+        let ls = d.list_stride() as usize;
+        let lcap = d.list_cap();
+        let g = d.group;
+        let bs = self.cfg.block_size;
+        let pool = &self.pools.kv[group];
+        let kvw = d.kv_width();
+        let (nq, hd) = (d.q_heads, d.head_dim);
+        let counts = self.read_u32s(self.s(B::Cnt), rows)?;
+        let lists = self.read_u32s(self.s(B::Gr), rows * ls)?;
+        let st = self.read_u32s(self.status_addr(), 1)?[0];
+        if st != 0 {
+            return Err(CudaError::new(format!("selection status {st:#x}")));
+        }
+        let row_words = (kvw / 2) as usize;
+        let pool_rows = Self::rows_of(pool.data.bytes, row_words * 4);
+        let bufs = [
+            (pool.data.addr, pool_rows),
+            (
+                self.s(B::Scr),
+                Self::rows_of(self.buf_bytes(B::Scr), row_words * 4),
+            ),
+        ];
+        let layers = pool.layers;
+        for first in (0..rows).step_by(ATTN_CHUNK) {
+            let n = (rows - first).min(ATTN_CHUNK);
+            let mut items = Vec::new();
+            let mut lens = Vec::with_capacity(n);
+            for (j, r) in (first..first + n).enumerate() {
+                let t = at.entries[r];
+                let slot = at.slots[r];
+                let c = counts[r] as usize;
+                let mut i = 0u32;
+                for &gid in &lists[r * ls..r * ls + c] {
+                    let from = gid * g;
+                    let to = (from + g - 1).min(t);
+                    for x in from..=to {
+                        let pos = x + at.key_off;
+                        let b = self.block_of(slot, group, pos);
+                        let base = (b * layers + layer) * 2 * bs + pos % bs;
+                        let dst = n32(j) * 2 * lcap + i;
+                        items.push(Item::new(buf::G_POOL, base, buf::G_SCR, dst));
+                        items.push(Item::new(buf::G_POOL, base + bs, buf::G_SCR, dst + lcap));
+                        i += 1;
+                    }
+                }
+                assert!(i >= 1 && i <= lcap, "a selection of {i} positions");
+                lens.push(i - 1);
+            }
+            let mut w = Words::default();
+            let it = w.items(&items);
+            let tables = w.pod(&ident(n));
+            let positions = w.pod(&lens);
+            let tl = self.upload_into(B::Tl, &w)?;
+            self.copy_groups(tl, &[(&it, row_words, &bufs)])?;
+            let ap = AttnParams {
+                q: self.s(B::Q) + (first * (nq * hd) as usize * 2) as u64,
+                pool: self.s(B::Scr),
+                tables: tl + 4 * tables.at as u64,
+                positions: tl + 4 * positions.at as u64,
+                out: self.s(B::Ao) + (first * (nq * hd) as usize * 2) as u64,
+                scores: self.s(B::Asc),
+                rows: n32(n),
+                q_heads: nq,
+                kv_heads: d.kv_heads,
+                head_dim: hd,
+                q_stride: nq * hd,
+                q_head_stride: hd,
+                out_stride: nq * hd,
+                table_stride: 1,
+                layer: 0,
+                layers: 1,
+                block_size: lcap,
+                score_stride: lcap,
+                key_first: 0,
+                scale: d.scale,
+            };
+            // SAFETY: the gathered pool holds every row's list; the scores the chunk's.
+            unsafe { self.dev.attention(&ap)? };
+        }
+        Ok(())
+    }
+
+    /// The target over a pass's rows: from the tokens' embedding through every layer to
+    /// the final mixer, the streams before it left in `H`, its output in `Xf`.
+    pub(super) fn target_forward(&self, at: &TargetAt, tb: u64) -> Result<()> {
+        let d = self.dims.clone();
+        let t = at.rows;
+        let a = |x: Arr| tb + 4 * x.at as u64;
+        let h = self.s(B::H);
+        for s in 0..d.streams {
+            self.embed(a(at.tokens), t, h + u64::from(s * d.hidden) * 2, d.sw())?;
+        }
+        let layers = &self.weights.layers;
+        let (mut dn, mut ai, mut ni) = (0usize, 0u32, 0usize);
+        let mut normed = false;
+        for (l, lw) in layers.iter().enumerate() {
+            if let Some(ng) = &lw.ngram {
+                self.ngram(ng, ni, at, tb)?;
+                ni += 1;
+                normed = false;
+            }
+            if !normed {
+                self.mix_in(h, None, lw.attn_mixer.norm, t)?;
+            }
+            self.mixer(&lw.attn_mixer, t, self.s(B::X), Some(self.s(B::Ba)))?;
+            match &lw.block {
+                BlockW::DeltaNet(w) => {
+                    self.deltanet(w, dn, at, tb, true)?;
+                    dn += 1;
+                }
+                BlockW::Attention(w) => {
+                    self.attention(w, t, TARGET, ai, &at.attn, tb, false)?;
+                    ai += 1;
+                }
+            }
+            self.mix_in(h, Some((self.s(B::Y), self.s(B::Ba))), lw.mlp_mixer.norm, t)?;
+            self.mixer(&lw.mlp_mixer, t, self.s(B::X), Some(self.s(B::Bm)))?;
+            let next = match layers.get(l + 1) {
+                Some(n) if n.ngram.is_some() => None,
+                Some(n) => Some(n.attn_mixer.norm),
+                None => Some(self.weights.final_mixer.norm),
+            };
+            self.moe(&lw.moe, t, h, next, a(at.ident))?;
+            normed = next.is_some();
+        }
+        self.mixer(&self.weights.final_mixer, t, self.s(B::Xf), None)
+    }
+
+    /// The fold alone over every DeltaNet layer and injection (a state save).
+    pub(super) fn fold_program(&self, at: &TargetAt, tb: u64) -> Result<()> {
+        let (mut dn, mut ni) = (0, 0);
+        let sw = self.dims.sw() as usize;
+        for lw in &self.weights.layers {
+            if lw.ngram.is_some() {
+                let bufs = self.ng_bufs(ni);
+                self.copy_groups(tb, &[(&at.ng_stage, sw, &bufs)])?;
+                self.copy_groups(tb, &[(&at.ng_post, sw, &bufs)])?;
+                ni += 1;
+            }
+            if let BlockW::DeltaNet(w) = &lw.block {
+                self.deltanet(w, dn, at, tb, false)?;
+                dn += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The drafter's layer over a pass's rows: each row's token and its input streams (in
+    /// `Dsrc` once the pass's copies ran), its KV and indexer keys written; unless
+    /// `kv_only`, its streams after the layer left in `Dh` and the logits of its head rows
+    /// in `Ld`.
+    pub(super) fn drafter_forward(&self, at: &DrafterAt, tb: u64) -> Result<()> {
+        let d = self.dims.clone();
+        let m = self
+            .weights
+            .mtp
+            .as_ref()
+            .expect("drafting loads the drafter");
+        let r = at.rows;
+        let a = |x: Arr| tb + 4 * x.at as u64;
+        let sw = d.sw() as usize;
+        self.copy_groups(tb, &[(&at.hidden, sw / 2, &self.hid_bufs())])?;
+        self.embed(a(at.tokens), r, self.s(B::De), d.hidden)?;
+        self.norm(
+            self.s(B::De),
+            d.hidden,
+            d.hidden,
+            m.pre_fc_norm_embedding,
+            self.s(B::Den),
+            r,
+            1,
+            d.hidden,
+            None,
+        )?;
+        self.linear(self.s(B::Den), r, &m.fc_embedding, self.s(B::De1), false)?;
+        self.norm(
+            self.s(B::Dsrc),
+            d.sw(),
+            d.sw(),
+            m.pre_fc_norm_hidden,
+            self.s(B::Dhn),
+            r,
+            1,
+            d.sw(),
+            None,
+        )?;
+        let dh = self.s(B::Dh);
+        self.linear(
+            self.s(B::Dhn),
+            r * d.streams as usize,
+            &m.fc_hidden,
+            dh,
+            false,
+        )?;
+        let lw: &LayerW = &m.layer;
+        self.mix_in(
+            dh,
+            Some((self.s(B::De1), self.s(B::Ones))),
+            lw.attn_mixer.norm,
+            r,
+        )?;
+        self.mixer(&lw.attn_mixer, r, self.s(B::X), Some(self.s(B::Ba)))?;
+        let BlockW::Attention(w) = &lw.block else {
+            return Err(CudaError::new("the MTP layer is no attention layer"));
+        };
+        self.attention(w, r, DRAFTER, 0, &at.attn, tb, at.kv_only)?;
+        if at.kv_only {
+            return Ok(());
+        }
+        self.mix_in(
+            dh,
+            Some((self.s(B::Y), self.s(B::Ba))),
+            lw.mlp_mixer.norm,
+            r,
+        )?;
+        self.mixer(&lw.mlp_mixer, r, self.s(B::X), Some(self.s(B::Bm)))?;
+        self.moe(&lw.moe, r, dh, Some(m.final_mixer.norm), a(at.ident))?;
+        self.mixer(&m.final_mixer, r, self.s(B::Dxf), None)?;
+        if at.head.items > 0 {
+            self.copy_groups(tb, &[(&at.head, (d.hidden / 2) as usize, &self.x_bufs())])?;
+            self.linear(
+                self.s(B::Hin),
+                at.head.items,
+                &self.weights.head,
+                self.s(B::Ld),
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// The head over the final-mixer rows `items` gathers into logit rows `row0 ..` of
+    /// `Lt`.
+    pub(super) fn target_head(&self, items: &ItemsAt, tb: u64, row0: u32) -> Result<()> {
+        let hid = (self.dims.hidden / 2) as usize;
+        self.copy_groups(tb, &[(items, hid, &self.x_bufs())])?;
+        let out = self.s(B::Lt) + u64::from(row0) * u64::from(self.dims.vocab) * 4;
+        self.linear(self.s(B::Hin), items.items, &self.weights.head, out, true)
+    }
+
+    /// One depth's draws for every drafting row (`rows`, in the table) from the drafter's
+    /// logits, into that depth's lanes and draft distributions.
+    pub(super) fn draw_depth(
+        &self,
+        rows: Arr,
+        drafting: usize,
+        depth: usize,
+        tb: u64,
+    ) -> Result<()> {
+        let ns = self.spec.sampleable_vocab_size as usize;
+        let off = depth * drafting;
+        let a = SampleArgs {
+            logits: self.s(B::Ld),
+            logits_stride: u64::from(self.dims.vocab),
+            n: self.spec.sampleable_vocab_size,
+            rows: tb + 4 * rows.at as u64,
+            num_rows: n32(drafting),
+            draw: Some(Stream::Draft),
+            probs: self.s(B::Qd) + (off * ns * 8) as u64,
+            tokens: self.s(B::Lanes) + (off * 4) as u64,
+            status: self.status_addr(),
+            work: self.s(B::Swork),
+        };
+        if drafting == 0 {
+            return Ok(());
+        }
+        // SAFETY: the rows read logit rows the head wrote; the distributions and lanes
+        // hold every depth's drafting rows.
+        unsafe { self.dev.sample(&a) }
+    }
+
+    /// The plain draws and chain acceptance, into the read-back after its status word.
+    pub(super) fn sample_step(&self, s: &SampleAt, tb: u64, drafting: usize) -> Result<()> {
+        let a = |x: Arr| tb + 4 * x.at as u64;
+        let ns = self.spec.sampleable_vocab_size;
+        let k1 = self.cfg.draft_tokens + 1;
+        let base = SampleArgs {
+            logits: self.s(B::Lt),
+            logits_stride: u64::from(self.dims.vocab),
+            n: ns,
+            rows: a(s.plain),
+            num_rows: n32(s.plain.len),
+            draw: Some(Stream::Sample),
+            probs: self.s(B::Pplain),
+            tokens: self.s(B::Rb) + 4,
+            status: self.status_addr(),
+            work: self.s(B::Swork),
+        };
+        // SAFETY: the rows read logit rows the head wrote; every output is the reserve's.
+        unsafe {
+            if s.plain.len > 0 {
+                self.dev.sample(&base)?;
+            }
+            if s.accepts == 0 {
+                return Ok(());
+            }
+            self.dev.sample(&SampleArgs {
+                rows: a(s.targets),
+                num_rows: n32(s.targets.len),
+                draw: None,
+                probs: self.s(B::Ptgt),
+                tokens: 0,
+                ..base
+            })?;
+            let out = self.s(B::Rb) + 4 + (s.plain.len * 4) as u64;
+            self.dev.accept(&AcceptLaunch {
+                target: self.s(B::Ptgt),
+                draft: self.s(B::Qd),
+                n: ns,
+                rows: a(s.accept_rows),
+                target_row: a(s.accept_target),
+                draft_row: a(s.accept_draft),
+                draft_step: n32(drafting),
+                num_drafts: a(s.accept_drafts),
+                drafts: self.s(B::Lanes),
+                stride: k1,
+                scratch: self.s(B::Awork),
+                out,
+                counts: out + u64::from(n32(s.accepts) * k1) * 4,
+                status: self.status_addr(),
+                num_rows: n32(s.accepts),
+            })
+        }
+    }
+
+    /// The page table of `slot`'s group `group`: logical page `j` (positions `j · group
+    /// ..`) to its page id, −1 where no block is mapped.
+    pub(super) fn page_table(&self, slot: Slot, group: usize) -> Vec<i32> {
+        let g = self.dims.group;
+        let bs = self.cfg.block_size;
+        let per = bs / g;
+        let t = &self.tables[slot as usize][group];
+        (0..self.dims.table_width())
+            .map(|j| {
+                let pos = j * g;
+                match t.get((pos / bs) as usize) {
+                    Some(&b) if b != NULL_BLOCK => {
+                        i32::try_from(b * per + (pos % bs) / g).expect("a page id")
+                    }
+                    _ => -1,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Words of the gather table for `chunk` rows of lists up to `lcap` positions.
+fn late_words(chunk: usize, lcap: usize) -> usize {
+    let items = chunk * lcap * 2;
+    4 * (items + 4) + 2 * (chunk + 4) + 16
+}

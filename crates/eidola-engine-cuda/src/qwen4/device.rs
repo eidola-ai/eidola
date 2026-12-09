@@ -1,0 +1,61 @@
+//! A device the Qwen4 executor runs on: a [`QwenDevice`] (memory, copies, the cipher, the
+//! host tier, and the Qwen-family kernels Qwen4 shares: the embedding, the norm, the exact
+//! linear, the gates, the KV write, the exact attention, the DeltaNet's recurrence, the
+//! row copy and the sampler) with the Qwen4 kernel families ([`Qwen4Kernels`]).
+//!
+//! Two implementations: [`crate::qwen::cuda::CudaDevice`] with the Qwen4 images loaded
+//! ([`super::cuda`]) and [`crate::qwen::host::HostDevice`] ([`super::host`]).
+
+use super::abi::*;
+use crate::Result;
+use crate::qwen::QwenDevice;
+
+/// The Qwen4 kernel families, one launch each. Every launch runs its family's grid
+/// function ([`super::kernels`]) first; a launch over no rows launches nothing.
+///
+/// # Safety
+///
+/// Every method: each array the struct names is a live allocation of this device holding
+/// what the kernel's header documents for the counts given, until the launch completes.
+#[allow(clippy::missing_safety_doc)]
+pub trait Qwen4Kernels {
+    /// The hashed n-gram embedding.
+    unsafe fn q4_ngram_gather(&self, p: &NgramGatherParams) -> Result<()>;
+    /// The n-gram injection's gate.
+    unsafe fn q4_ngram_gate(&self, p: &NgramGateParams) -> Result<()>;
+    /// The n-gram injection's convolution and add.
+    unsafe fn q4_ngram_inject(&self, p: &NgramInjectParams) -> Result<()>;
+    /// The residual combine and the streams' norm.
+    unsafe fn q4_mix_in(&self, p: &MixInParams) -> Result<()>;
+    /// The mixer's bottleneck activations and stream weights.
+    unsafe fn q4_mix_act(&self, p: &MixActParams) -> Result<()>;
+    /// The mixer's block input.
+    unsafe fn q4_mix_out(&self, p: &MixOutParams) -> Result<()>;
+    /// The DeltaNet's sigmoid-gated norm.
+    unsafe fn q4_dn_norm(&self, p: &DnNormParams) -> Result<()>;
+    /// The DeltaNet's gate parameters widened to f32.
+    unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()>;
+    /// The router.
+    unsafe fn q4_route(&self, p: &RouteParams) -> Result<()>;
+    /// The experts' input quantised into its pairs' rows.
+    unsafe fn q4_quant_gather(&self, p: &QuantGatherParams) -> Result<()>;
+    /// The experts' SwiGLU, quantised.
+    unsafe fn q4_swiglu_quant(&self, p: &SwigluQuantParams) -> Result<()>;
+    /// The exact expert GEMM over the pairs.
+    unsafe fn q4_lin8_expert(&self, p: &Lin8ExpertParams) -> Result<()>;
+    /// The block output summed into the residual streams, and their next norm.
+    unsafe fn q4_moe_finalize(&self, p: &MoeFinalizeParams) -> Result<()>;
+    /// The rows' raw index keys into the X region.
+    unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()>;
+    /// The group keys the rows close.
+    unsafe fn q4_index_compress(&self, p: &IndexKeyParams) -> Result<()>;
+    /// The rows' scores of their complete groups.
+    unsafe fn q4_index_score(&self, p: &IndexScoreParams) -> Result<()>;
+    /// The groups each row reads.
+    unsafe fn q4_index_select(&self, p: &IndexSelectParams) -> Result<()>;
+}
+
+/// A device the Qwen4 executor runs on.
+pub trait Qwen4Device: QwenDevice + Qwen4Kernels {}
+
+impl<D: QwenDevice + Qwen4Kernels> Qwen4Device for D {}
