@@ -111,17 +111,13 @@ pub(crate) const COMPOSER_MAX_FRACTION: f32 = 0.5;
 
 /// Width of the topology minimap pinned to the right edge, and the gap between
 /// sibling columns within a minimap row.
-pub(crate) const MINIMAP_WIDTH: Pixels = px(36.);
-/// The strip's width **while a find session is open**.
 ///
-/// 36px split `flex_1` between two siblings leaves ~16px a column, and three
-/// leaves ~9px: no numeral fits, and the sibling counts are the whole point of
-/// the cross-branch surface. Widening is free — the strip is `absolute` on the
-/// right edge and the mapping math (`scale = strip_h / total_h`) is purely
-/// vertical, so nothing about the document's layout or the scrollbar-style drag
-/// depends on how wide it is — and it doubles as an honest signal that the map
-/// is in a different mode. See [`space_view::minimap`].
-pub(crate) const MINIMAP_FIND_WIDTH: Pixels = px(96.);
+/// The strip is this width in every mode. It is the page's scroll indicator,
+/// and an indicator that changes size when a bar opens is not one — so a
+/// sibling column's match count has to earn its room inside 36px or fall back
+/// to the tint, with the exact count in the cell's accessible name either way
+/// (see [`space_view::minimap`]).
+pub(crate) const MINIMAP_WIDTH: Pixels = px(36.);
 pub(crate) const MINIMAP_COL_GAP: Pixels = px(4.);
 /// How long the minimap lingers after scrolling stops before it fades, and the
 /// fade-out duration once hiding begins (mirrors macOS overlay scrollbars).
@@ -1825,20 +1821,6 @@ impl SpaceView {
             }
         }
         out
-    }
-
-    /// The strip's rendered width this frame — 36px at rest, wider while the
-    /// find bar stands, never past the gutter it overlays.
-    #[doc(hidden)]
-    pub fn minimap_width_for_test(&self, window: &Window) -> f32 {
-        self.minimap_width(self.page_size(window).width).as_f32()
-    }
-
-    /// The reading column's own width this frame — what the map's clamp is
-    /// measured against.
-    #[doc(hidden)]
-    pub fn body_width_for_test(&self, window: &Window) -> f32 {
-        layout::page_layout(self.page_size(window).width).body_width
     }
 
     /// The projections this window is currently holding, by node id.

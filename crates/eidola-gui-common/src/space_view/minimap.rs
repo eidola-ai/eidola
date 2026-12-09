@@ -23,8 +23,7 @@ use crate::probe::Probe as _;
 
 use super::model::{NodeSrc, TreeNode};
 use super::{
-    BAND_HEIGHT, MINIMAP_COL_GAP, MINIMAP_FADE, MINIMAP_FIND_WIDTH, MINIMAP_HIDE_DELAY,
-    MINIMAP_WIDTH, SpaceView,
+    BAND_HEIGHT, MINIMAP_COL_GAP, MINIMAP_FADE, MINIMAP_HIDE_DELAY, MINIMAP_WIDTH, SpaceView,
 };
 
 // ---------------------------------------------------------------------------
@@ -346,43 +345,22 @@ fn code_span_body(inner: &[char]) -> Vec<char> {
 }
 
 impl SpaceView {
-    /// How wide the strip is drawn this frame.
+    /// Whether a map column reads as the reader's **own**: the composer draft,
+    /// or a transcript row the reader wrote.
     ///
-    /// [`MINIMAP_WIDTH`] at rest; while a find session is open it widens toward
-    /// [`MINIMAP_FIND_WIDTH`], because a sibling column then has a number to
-    /// carry and 36px split between two of them has no room for one.
-    ///
-    /// **Bounded by the gutter it overlays, because that is what makes the
-    /// widening free.** No *document* geometry reads this width — the map's
-    /// scroll image is `scale = strip_h / total_h`, the drag maps a window-space
-    /// *y*, and the page never subtracted the strip — but the strip is painted
-    /// over the page and contains the mouse while it is up, so its **footprint**
-    /// is not free at all. Beyond the reading column's own margin it covers
-    /// prose: at the narrowest window this app opens (480px), the compact layout
-    /// leaves a 40px inset either side of a 400px column, and a 96px strip
-    /// reaches 56px into the text — obscuring line ends and taking their clicks
-    /// from selection and from links. The resting 36px strip always fit, and
-    /// clamping restores exactly that property for the widened one.
-    ///
-    /// The numerals compose with the clamp rather than fighting it: a narrower
-    /// strip simply fails [`branch_count_fits`] sooner and the cells fall back
-    /// to the tint, with the exact count still in every cell's accessible name.
-    /// So the exactness surface is honest at every width — which is the half
-    /// that must not be traded away — and only the numeral is a function of the
-    /// room available. Never narrower than at rest, so the widening can only
-    /// ever add.
-    pub(crate) fn minimap_width(&self, page_width: gpui::Pixels) -> gpui::Pixels {
-        if self.find.is_none() {
-            return MINIMAP_WIDTH;
+    /// Both take the draft's `info` hue, so the map's own-colored blocks are
+    /// one color and everything an agent said is the scroll's. `role` is the
+    /// structural half of that question and the one the rest of the view already
+    /// branches on (the edit affordance gates on the same test), so the map and
+    /// the gutter cannot disagree about whose post this is.
+    fn column_is_own(&self, node: &TreeNode) -> bool {
+        match node.src {
+            NodeSrc::Draft => true,
+            NodeSrc::Msg(i) => self.posts.get(i).is_some_and(|p| p.role.as_ref() == "user"),
+            // A streaming turn is the responding participant's, never the
+            // reader's.
+            NodeSrc::Streaming(_) => false,
         }
-        // The margin between the reading column and the window edge — half of
-        // whatever the page has beyond its column, in either gutter scheme.
-        let gutter =
-            (page_width.as_f32() - super::layout::page_layout(page_width).body_width) / 2.0;
-        px(MINIMAP_FIND_WIDTH
-            .as_f32()
-            .min(gutter)
-            .max(MINIMAP_WIDTH.as_f32()))
     }
 
     /// Record a scroll event for the minimap's show/hide. `moved` is whether the
@@ -504,8 +482,10 @@ impl SpaceView {
         let light = fg.opacity(0.18);
         let medium = cx.theme().scrollbar_thumb.opacity(0.45);
         let dark = cx.theme().scrollbar_thumb_hover.opacity(0.78);
-        // Drafts read in the `info` hue (matching the branch dots), at the same
-        // on-screen / off-screen / sibling opacity ramp as the scroll colors.
+        // The reader's own blocks — the draft and the reader's posts — read in
+        // the `info` hue, the one a draft carries everywhere else (its byline,
+        // its branch dot). The on-screen / off-screen / sibling opacity ramp is
+        // the scroll colors'.
         let info = cx.theme().info;
         // Cells are click-to-navigate only while the map is up (it's a transient
         // overlay; a faded-out 36px strip must not steal clicks).
@@ -516,13 +496,12 @@ impl SpaceView {
         // rectangular): inset both ends by the corner radius and scale the
         // map into the reduced run. Zero inset when no corner is rounded.
         let clearance = crate::chrome::corner_clearance(window);
-        // **The strip widens while a find session is open**, because a sibling
-        // column has a number to carry and 36px split `flex_1` leaves no room
-        // for one — bounded by the gutter it overlays, so it never reaches into
-        // prose (see [`SpaceView::minimap_width`]). Only vertical geometry is
-        // load-bearing for the map itself: nothing about the document, the 1:1
-        // scroll image or the drag reads this width.
-        let strip_w = self.minimap_width(page_width);
+        // The strip's width, whatever mode the map is in: it is the page's
+        // scroll indicator, and an indicator that changes size when a bar opens
+        // is not one. A sibling column's match count therefore has to earn its
+        // room inside [`MINIMAP_WIDTH`] or fall back to the tint (see
+        // [`branch_count_fits`]).
+        let strip_w = MINIMAP_WIDTH;
         let rem = window.rem_size().as_f32();
         let mut container = div()
             .id("space-minimap")
@@ -630,8 +609,9 @@ impl SpaceView {
                             n,
                         )
                     });
-                    // Drafts use `info`; everything else the scroll colors.
-                    let (on, off, flat) = if matches!(sib.src, NodeSrc::Draft) {
+                    // The reader's own columns use `info`; everything an agent
+                    // said the scroll colors.
+                    let (on, off, flat) = if self.column_is_own(sib) {
                         (info.opacity(0.78), info.opacity(0.45), info.opacity(0.22))
                     } else {
                         (dark, medium, light)
@@ -1044,12 +1024,11 @@ const MATCH_COUNT_SIDE_REMS: f32 = 0.3;
 ///
 /// A width floor is a fact about the glyphs that will be painted, not about
 /// numerals in general. Sized once for two digits, it passes a cell of ~21px
-/// (four columns of the widened strip at the default scale) and then paints
-/// `247` straight through its own column edges and over the levels either side
-/// — which is the mistake the height axis already made, one dimension along.
-/// So the term is a function of the count actually rendered, and a count too
-/// wide for its cell falls back to the tint with the exact number still in the
-/// cell's accessible name.
+/// and then paints `247` straight through its own column edges and over the
+/// levels either side — which is the mistake the height axis already made, one
+/// dimension along. So the term is a function of the count actually rendered,
+/// and a count too wide for its cell falls back to the tint with the exact
+/// number still in the cell's accessible name.
 ///
 /// Arithmetic rather than `shape_line`, deliberately: the predicate stays pure
 /// and unit-testable, and a per-digit advance credited generously errs toward
@@ -1066,18 +1045,16 @@ fn numeral_width_rems(count: usize) -> f32 {
 /// width: a long branch of short posts can leave a row thinner than one line of
 /// `text_xs`, and the numeral — absolutely positioned and centred in its cell —
 /// then paints outside the cell and over the levels either side of it. Width
-/// alone therefore does not decide whether a numeral fits, which is the same
-/// mistake the strip's own width made about the page (see
-/// [`SpaceView::minimap_width`]): geometry has three axes here, and the
-/// fallback has to answer to all of them.
+/// alone therefore does not decide whether a numeral fits: geometry has three
+/// axes here, and the fallback has to answer to all of them.
 const MATCH_COUNT_MIN_CELL_H_REMS: f32 = 1.125;
 
 /// Whether a sibling cell has room for **this count's** numeral — in both
 /// directions, and at the reader's own type scale.
 ///
-/// Pure, so the presentation constraint the widened strip exists for is stated
-/// as arithmetic rather than as a hope. Where it says no the cell falls back to
-/// a tint, and the count is in the cell's accessible name either way, exactly.
+/// Pure, so the presentation constraint is stated as arithmetic rather than as
+/// a hope. Where it says no the cell falls back to a tint, and the count is in
+/// the cell's accessible name either way, exactly.
 ///
 /// It is asked per **cell** rather than per level, because `count` is the one
 /// input that is not shared down a row: two siblings of one fork can hold 3 and
@@ -1238,38 +1215,30 @@ mod tests {
 
     #[test]
     fn a_branch_count_needs_room_in_both_directions() {
-        // The presentation constraint the widening exists for, as arithmetic
-        // rather than as a hope — and over all three axes it actually has:
-        // the strip's width, the level's sibling count, and the row's height,
-        // each measured against the reader's own type scale.
+        // The presentation constraint, as arithmetic rather than as a hope —
+        // and over all three axes it actually has: the strip's width, the
+        // level's sibling count, and the row's height, each measured against
+        // the reader's own type scale.
         let gap = MINIMAP_COL_GAP.as_f32();
-        let rest = MINIMAP_WIDTH.as_f32();
-        let open = MINIMAP_FIND_WIDTH.as_f32();
+        // The strip is this width in every mode, so this is the only width a
+        // numeral is ever asked about.
+        let strip = MINIMAP_WIDTH.as_f32();
         let rem = 14.0;
         let tall = 200.0;
 
-        // At rest a fork of two leaves ~16px a column, and three leaves ~9px.
+        // 36px less one 4px gap leaves ~16px a column: a two-way fork carries a
+        // single digit and nothing longer.
+        assert!(branch_count_fits(strip, 2, gap, tall, rem, 7), "one digit");
         assert!(
-            !branch_count_fits(rest, 2, gap, tall, rem, 12),
-            "36px / two columns"
+            !branch_count_fits(strip, 2, gap, tall, rem, 12),
+            "two digits do not fit ~16px"
         );
-        assert!(
-            !branch_count_fits(rest, 3, gap, tall, rem, 12),
-            "…and worse with three"
-        );
-        // Widened, a fork carries its numbers — and so does a four-way one
-        // (96px less three 4px gaps is 21px a column).
-        for columns in 2..=4 {
-            assert!(
-                branch_count_fits(open, columns, gap, tall, rem, 12),
-                "{columns} columns of the widened strip"
-            );
-        }
-        // Past that the tint takes over — which is why the exact count is in
-        // the cell's accessible name whatever the width.
-        assert!(!branch_count_fits(open, 5, gap, tall, rem, 12));
+        // Three columns leave ~9px, which refuses even one — the tint takes
+        // over, which is why the exact count is in the cell's accessible name
+        // whatever the room.
+        assert!(!branch_count_fits(strip, 3, gap, tall, rem, 7));
         // A level with no columns is not a level.
-        assert!(!branch_count_fits(open, 0, gap, tall, rem, 12));
+        assert!(!branch_count_fits(strip, 0, gap, tall, rem, 7));
 
         // **A short row refuses a numeral however wide its column is.** A
         // row's height is its post's share of the document, so a long branch
@@ -1277,36 +1246,19 @@ mod tests {
         // numeral centred in a cell shorter than one line paints outside it,
         // over the levels either side.
         assert!(
-            !branch_count_fits(open, 2, gap, rem * 0.9, rem, 12),
+            !branch_count_fits(strip, 2, gap, rem * 0.9, rem, 7),
             "shorter than one line of the numeral's own type"
         );
-        assert!(branch_count_fits(open, 2, gap, rem * 1.5, rem, 12));
+        assert!(branch_count_fits(strip, 2, gap, rem * 1.5, rem, 7));
 
-        // **And both floors follow the type scale.** A geometry that fits at
-        // the default fails at 2.0, where the same glyphs are twice the size.
-        assert!(branch_count_fits(open, 4, gap, 20.0, 14.0, 12));
+        // **And both floors follow the type scale.** A column that holds a
+        // two-digit count at the default scale refuses it at 2.0, where the
+        // same glyphs are twice the size.
+        assert!(branch_count_fits(strip, 1, gap, tall, 14.0, 47));
         assert!(
-            !branch_count_fits(open, 4, gap, 20.0, 28.0, 12),
+            !branch_count_fits(strip, 1, gap, tall, 28.0, 47),
             "the reader's zoom is the third axis"
         );
-
-        // **And the width floor is the width of *this number*.** One geometry,
-        // three counts: the four-way widened fork's 21px column holds one and
-        // two digits and refuses three, where a floor sized once for two
-        // digits would have painted `247` through its own column edges.
-        assert!(branch_count_fits(open, 4, gap, tall, rem, 7), "one digit");
-        assert!(branch_count_fits(open, 4, gap, tall, rem, 47), "two digits");
-        assert!(
-            !branch_count_fits(open, 4, gap, tall, rem, 247),
-            "three digits do not fit a 21px column"
-        );
-        assert!(
-            !branch_count_fits(open, 4, gap, tall, rem, 2471),
-            "…nor, a fortiori, four"
-        );
-        // A wider column takes the longer number: two columns of the widened
-        // strip are ~46px, which holds four digits at the default scale.
-        assert!(branch_count_fits(open, 2, gap, tall, rem, 2471));
     }
 
     #[test]

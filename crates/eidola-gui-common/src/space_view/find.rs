@@ -56,7 +56,7 @@ use gpui_markdown_editor::{EmbedMap, Selection};
 
 use super::layout::{GutterPlacement, compact_gutter_occupancy, page_layout};
 use super::model::{NodeSrc, TreeNode};
-use super::{POST_PAD_Y, SpaceView};
+use super::{MINIMAP_WIDTH, POST_PAD_Y, SpaceView};
 use crate::focus::TabRegion;
 use crate::overlay::{Contain, Overlay};
 use crate::probe::Probe;
@@ -3026,13 +3026,10 @@ impl SpaceView {
         let steppable = total > 0;
 
         // **The controls stop where the map begins.** The minimap is painted
-        // after the bar, so anything under it is covered — and it *widens* while
-        // a session is open, precisely so a sibling column can hold a number, so
-        // a flat inset would have put the new total readout behind the strip
-        // exactly when the strip grew to meet it. Read from the one accessor,
-        // the two cannot overlap whatever width the map takes next.
-        let map_inset =
-            px(self.minimap_width(self.page_size(window).width).as_f32() + BAR_EDGE_PAD);
+        // after the bar, so anything under it is covered — the readout would
+        // land behind the strip. Taken from the same constant the strip is
+        // drawn at, so the two cannot overlap.
+        let map_inset = px(MINIMAP_WIDTH.as_f32() + BAR_EDGE_PAD);
 
         let controls = h_flex()
             .absolute()
