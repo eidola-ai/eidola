@@ -472,6 +472,9 @@ parse_cvm_version() {
 # SHA-256. A cache hit is re-hashed rather than trusted; on mismatch the
 # stale file is discarded and re-downloaded. A fresh download that still
 # mismatches fails hard (mutable-tag substitution or a compromised mirror).
+# Download URL to DEST and hold it to the SHA-256 EXPECTED. HOST_FETCH, when
+# set, prefixes the URL: CI sets it to the build-input mirror proxy's `/http/`
+# (docs/contributing/build-input-mirror.md), which serves the same bytes.
 verified_download() {
   local url="$1" dest="$2" expected="$3" actual
   if [[ -f "$dest" ]]; then
@@ -486,7 +489,7 @@ verified_download() {
   fi
   mkdir -p "$(dirname "$dest")"
   echo "Downloading $(basename "$dest")..." >&2
-  curl -fsSL --retry 3 -o "$dest" "$url"
+  curl -fsSL --retry 3 -o "$dest" "${HOST_FETCH:-}$url"
   actual="$(compute_sha256 "$dest")"
   if [[ "$actual" != "$expected" ]]; then
     echo "error: $(basename "$dest") hash mismatch after fresh download" >&2
