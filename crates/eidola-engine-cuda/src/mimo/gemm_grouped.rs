@@ -282,7 +282,13 @@ impl GroupedArgs {
         sm_count: u32,
         mut encode: impl FnMut(&TmaSpec) -> Result<[u8; 128]>,
     ) -> Result<([u8; GROUPED_PARAMS_BYTES], [u32; 3])> {
-        if self.groups == 0 || sm_count == 0 || !self.workspace.is_multiple_of(128) {
+        if self.groups == 0
+            || sm_count == 0
+            || self.arrays == 0
+            || !self.arrays.is_multiple_of(16)
+            || self.workspace == 0
+            || !self.workspace.is_multiple_of(128)
+        {
             return Err(CudaError::new(format!(
                 "the grouped FP8 GEMM cannot run {self:?} at {sm_count} SMs"
             )));
