@@ -40,7 +40,11 @@ RUN find . -name Cargo.toml -not -path ./Cargo.toml | while read -r manifest; do
 
 ARG CARGO_PROFILE=release
 
-RUN cargo fetch --locked --target ${TARGET}
+# Crates through the build-input mirror when CRATES names it
+# (oci/cargo-fetch.sh; docs/contributing/build-input-mirror.md).
+ARG CRATES=""
+COPY --chmod=0755 oci/cargo-fetch.sh /usr/local/bin/cargo-fetch
+RUN cargo-fetch --locked --target ${TARGET}
 
 # Pre-compile dependencies using stub sources. Compiled rlibs are baked into
 # the layer so they persist via BuildKit's layer cache. Cache mounts (the

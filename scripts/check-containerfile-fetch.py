@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold every Containerfile `ADD` of a URL to the build-input mirror's template.
+"""Hold every Containerfile fetch to the build-input mirror's templates.
 
 An `ADD` that fetches a URL must pin it and must be routable through the
 mirror (docs/contributing/build-input-mirror.md):
@@ -12,6 +12,16 @@ that is, a `--checksum=sha256:` flag, every URL source written as
 `ARG` does not reach a stage unless redeclared there). Unset, `FETCH` is empty
 and the build fetches upstream as written; CI sets it to the proxy's `/http/`
 prefix.
+
+Crates are fetched by `cargo-fetch` (oci/cargo-fetch.sh), never `cargo fetch`
+itself, in a stage that declares `ARG CRATES`:
+
+    ARG CRATES=""
+    COPY --chmod=0755 oci/cargo-fetch.sh /usr/local/bin/cargo-fetch
+    RUN cargo-fetch --locked --target ${TARGET}
+
+Unset, `CRATES` is empty and `cargo-fetch` is `cargo fetch`; CI sets it to the
+proxy's crates.io registry.
 
     scripts/check-containerfile-fetch.py [ROOT]   (default: the repository root)
     scripts/check-containerfile-fetch.py --self-test
@@ -27,11 +37,13 @@ from pathlib import Path
 CHECKSUM = re.compile(r"^--checksum=sha256:[0-9a-f]{64}$")
 URL_SOURCE = re.compile(r"^\$\{FETCH\}https?://\S+$")
 HEREDOC = re.compile(r"<<(-?)[\"']?([A-Za-z_][A-Za-z0-9_]*)[\"']?")
+CARGO_FETCH = re.compile(r"(^|[^\w-])cargo\s+fetch\b")
+HELPER = re.compile(r"(^|[^\w-])cargo-fetch\b")
 
 
 def instructions(text):
-    """(line number, instruction) pairs, continuation lines joined and
-    heredoc bodies and comments skipped."""
+    """(line number, instruction, heredoc bodies) triples, continuation lines
+    joined and comments skipped."""
     lines = text.splitlines()
     i = 0
     while i < len(lines):
@@ -43,25 +55,42 @@ def instructions(text):
         while line.rstrip().endswith("\\") and i < len(lines):
             line = line.rstrip()[:-1] + " " + lines[i]
             i += 1
-        yield start + 1, line.strip()
+        bodies = []
         for strip_tabs, word in HEREDOC.findall(line):
+            body = []
             while i < len(lines):
-                body = lines[i].lstrip("\t") if strip_tabs else lines[i]
+                text_line = lines[i].lstrip("\t") if strip_tabs else lines[i]
                 i += 1
-                if body == word:
+                if text_line == word:
                     break
+                body.append(text_line)
+            bodies.append("\n".join(body))
+        yield start + 1, line.strip(), "\n".join(bodies)
 
 
 def check_file(path, display):
     errors = []
     fetch_declared = False
-    for number, instruction in instructions(path.read_text()):
+    crates_declared = False
+    for number, instruction, body in instructions(path.read_text()):
         keyword, _, rest = instruction.partition(" ")
         keyword = keyword.upper()
         if keyword == "FROM":
             fetch_declared = False
+            crates_declared = False
         elif keyword == "ARG" and re.match(r"^FETCH(=|$)", rest.strip()):
             fetch_declared = True
+        elif keyword == "ARG" and re.match(r"^CRATES(=|$)", rest.strip()):
+            crates_declared = True
+        elif keyword == "RUN":
+            commands = "\n".join(
+                line for line in (rest + "\n" + body).splitlines() if not line.lstrip().startswith("#")
+            )
+            where = f"{display}:{number}"
+            if CARGO_FETCH.search(commands):
+                errors.append(f"{where}: `cargo fetch`; fetch crates with `cargo-fetch` (oci/cargo-fetch.sh)")
+            if HELPER.search(commands) and not crates_declared:
+                errors.append(f"{where}: `cargo-fetch` in a stage that does not declare `ARG CRATES`")
         elif keyword == "ADD" and "://" in rest:
             where = f"{display}:{number}"
             if rest.lstrip().startswith("["):
@@ -98,6 +127,13 @@ ADD --checksum=sha256:{h} \\
 RUN <<-'EOF'
 	ADD https://not-an-instruction.example
 EOF
+ARG CRATES=""
+COPY --chmod=0755 oci/cargo-fetch.sh /usr/local/bin/cargo-fetch
+RUN cargo-fetch --locked --target x
+RUN <<-'EOF'
+	# not `cargo fetch` itself
+	RUSTC_BOOTSTRAP=1 cargo-fetch -Zbuild-std=std
+EOF
 """
 
 BAD = {
@@ -107,6 +143,11 @@ BAD = {
     "ARG in another stage": "FROM x AS one\nARG FETCH=\"\"\nFROM x AS two\nADD --checksum=sha256:{h} \\\n  ${{FETCH}}https://example.org/a /a\n",
     "JSON form": "FROM x\nARG FETCH=\"\"\nADD [\"https://example.org/a\", \"/a\"]\n",
     "short checksum": "FROM x\nARG FETCH=\"\"\nADD --checksum=sha256:abc ${{FETCH}}https://example.org/a /a\n",
+    "cargo fetch": "FROM x\nARG CRATES=\"\"\nRUN cargo fetch --locked\n",
+    "cargo fetch in a heredoc": "FROM x\nARG CRATES=\"\"\nRUN <<-'EOF'\n\tset -eux\n\tRUSTC_BOOTSTRAP=1 cargo fetch -Zbuild-std\nEOF\n",
+    "cargo fetch after &&": "FROM x\nRUN cd y && cargo  fetch\n",
+    "cargo-fetch without ARG CRATES": "FROM x\nRUN cargo-fetch --locked\n",
+    "ARG CRATES in another stage": "FROM x AS one\nARG CRATES=\"\"\nFROM one AS two\nRUN cargo-fetch --locked\n",
 }
 
 

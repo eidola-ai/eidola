@@ -41,11 +41,16 @@ jobs:
           - host: native x86-64
             runner: ubuntu-24.04
             builder: ""
+            # Crates through the input mirror proxy in the native build only
+            # (as in mobile-bundle-release.yml): the engine's own builder runs
+            # build steps in a network of their own, which cannot reach it.
+            crates: http://127.0.0.1:5055/crates/
             timeout: 45
             artifact: mobile-bundle-cross-arch-native
           - host: x86-64 emulated on arm64
             runner: ubuntu-24.04-arm
             builder: default
+            crates: ""
             timeout: 180
             artifact: mobile-bundle-cross-arch-emulated
     runs-on: ${{ matrix.runner }}
@@ -54,6 +59,7 @@ jobs:
       # The bundle's Containerfile ADD is fetched through the input mirror
       # proxy (docs/contributing/build-input-mirror.md).
       FETCH: http://127.0.0.1:5055/http/
+      CRATES: ${{ matrix.crates }}
     permissions:
       contents: read
     steps:

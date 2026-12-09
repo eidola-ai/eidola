@@ -31,6 +31,14 @@ variable "FETCH" {
   default = ""
 }
 
+# The build-input mirror proxy's crates.io registry, which the images' crate
+# fetches go through when set (oci/cargo-fetch.sh); CI sets it to
+# `http://127.0.0.1:<port>/crates/`. Empty (the default), cargo fetches from
+# crates.io. The images are identical either way.
+variable "CRATES" {
+  default = ""
+}
+
 # Where the `mobile-bundle` target writes the bundle's files.
 variable "MOBILE_BUNDLE_OUT" {
   default = "mobile/build/bundle-release"
@@ -49,6 +57,7 @@ target "_common" {
     SOURCE_DATE_EPOCH = "${SOURCE_DATE_EPOCH}"
     CARGO_PROFILE     = "${CARGO_PROFILE}"
     FETCH             = "${FETCH}"
+    CRATES            = "${CRATES}"
   }
   # Disable default inline provenance (contains non-deterministic metadata
   # like builder ID and timestamps that break cross-environment reproducibility).

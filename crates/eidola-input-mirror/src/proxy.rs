@@ -1,5 +1,8 @@
-//! Request handling: the `/http/` fetch interface, the OCI pull API, and the
-//! uploads that fill the mirror behind them.
+//! Request handling: the `/http/` fetch interface, the OCI pull API, the
+//! crates.io registry ([`crates`]), and the uploads that fill the mirror
+//! behind them.
+
+mod crates;
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -61,12 +64,38 @@ fn url_key(tier: &str, url: &str) -> String {
     format!("{tier}/url/{}", crate::sha256_hex(url))
 }
 
+/// The upstream hosts the proxy fetches from outside mirror-only mode (the
+/// `/http/` interface fetches whatever URL it is asked for).
+#[derive(Clone, Debug)]
+pub struct Upstreams {
+    /// The registry mirrored as `docker.io`.
+    pub registry: Url,
+    /// crates.io's sparse index.
+    pub crates_index: Url,
+    /// Where crates.io serves packages, as
+    /// `<crates_download><name>/<name>-<version>.crate`.
+    pub crates_download: Url,
+}
+
+impl Upstreams {
+    /// Docker Hub and crates.io.
+    pub fn public() -> Self {
+        let url = |s: &str| Url::parse(s).expect("a valid URL");
+        Self {
+            registry: url("https://registry-1.docker.io/"),
+            crates_index: url("https://index.crates.io/"),
+            crates_download: url("https://static.crates.io/crates/"),
+        }
+    }
+}
+
 pub struct Proxy<S> {
     mode: Mode,
     store: S,
     spool: Spool,
     client: reqwest::Client,
     registry: Registry,
+    upstreams: Upstreams,
     recorder: Recorder,
     uploads: Arc<Uploads>,
 }
@@ -74,14 +103,13 @@ pub struct Proxy<S> {
 impl<S: Store> Proxy<S> {
     /// A proxy over `store`, in `requested` mode unless that is read-write
     /// and the store cannot be written, in which case it degrades to
-    /// read-through with a warning. `registry` is the upstream registry's
-    /// base URL.
+    /// read-through with a warning.
     pub fn new(
         requested: Mode,
         store: S,
         spool: Spool,
         client: reqwest::Client,
-        registry: Url,
+        upstreams: Upstreams,
         recorder: Recorder,
     ) -> Self {
         let mode = if requested == Mode::ReadWrite && !store.writable() {
@@ -95,7 +123,8 @@ impl<S: Store> Proxy<S> {
             mode,
             store,
             spool,
-            registry: Registry::new(registry, client.clone()),
+            registry: Registry::new(upstreams.registry.clone(), client.clone()),
+            upstreams,
             client,
             recorder,
             uploads: Arc::default(),
@@ -136,13 +165,28 @@ impl<S: Store> Proxy<S> {
 
     async fn http(self: &Arc<Self>, target: String, head: bool) -> Response {
         let request = format!("/http/{target}");
-        let url = match Url::parse(&target) {
-            Ok(url) if matches!(url.scheme(), "http" | "https") => url,
-            _ => {
-                return (StatusCode::BAD_REQUEST, "not an absolute http(s) URL\n").into_response();
+        match Url::parse(&target) {
+            Ok(url) if matches!(url.scheme(), "http" | "https") => {
+                self.serve_url(request, target, url, Tag::None, head).await
             }
-        };
+            _ => (StatusCode::BAD_REQUEST, "not an absolute http(s) URL\n").into_response(),
+        }
+    }
 
+    /// The content at `url`, which `target` writes as requested (the URL's
+    /// mirror pointer is keyed by that spelling): fetched upstream outside
+    /// mirror-only mode, from the URL's pointer in the mirror when that fails
+    /// or in mirror-only mode. A miss answers `404` in mirror-only mode or
+    /// where upstream said the URL does not exist, `502` otherwise.
+    async fn serve_url(
+        self: &Arc<Self>,
+        request: String,
+        target: String,
+        url: Url,
+        tag: Tag,
+        head: bool,
+    ) -> Response {
+        let mut upstream_not_found = false;
         if self.mode != Mode::MirrorOnly {
             match self.fetch_url(url.clone()).await {
                 Ok(content) => {
@@ -161,9 +205,16 @@ impl<S: Store> Proxy<S> {
                         self.uploads
                             .spawn(async move { this.store_url(&target, stored).await });
                     }
-                    return serve(&content, "application/octet-stream", None, head).await;
+                    return tag.apply(
+                        &content,
+                        serve(&content, "application/octet-stream", None, head).await,
+                    );
                 }
                 Err(error) => {
+                    upstream_not_found = error
+                        .downcast_ref::<reqwest::Error>()
+                        .and_then(reqwest::Error::status)
+                        == Some(StatusCode::NOT_FOUND);
                     tracing::warn!(%url, error = format!("{error:#}"), "upstream failed; trying the mirror");
                 }
             }
@@ -171,6 +222,11 @@ impl<S: Store> Proxy<S> {
 
         let (status, missing) = if self.mode == Mode::MirrorOnly {
             (StatusCode::NOT_FOUND, "not in the mirror")
+        } else if upstream_not_found {
+            (
+                StatusCode::NOT_FOUND,
+                "not found upstream nor in the mirror",
+            )
         } else {
             (
                 StatusCode::BAD_GATEWAY,
@@ -188,7 +244,10 @@ impl<S: Store> Proxy<S> {
                     key,
                     url: Some(target),
                 });
-                serve(&content, "application/octet-stream", None, head).await
+                tag.apply(
+                    &content,
+                    serve(&content, "application/octet-stream", None, head).await,
+                )
             }
             Ok(None) => self.miss(request, missing.into(), (status, "miss\n").into_response()),
             Err(error) => self.miss(
@@ -366,6 +425,41 @@ impl<S: Store> Proxy<S> {
         headers: &HeaderMap,
         head: bool,
     ) -> Response {
+        let content = self
+            .digest_content(
+                request,
+                hex,
+                None,
+                || self.fetch_oci(name, kind, hex, headers),
+                |status, why| match why {
+                    Unavailable::WrongDigest => oci_error(status, "DIGEST_INVALID", why.message()),
+                    _ => oci_error(status, kind.unknown(), why.message()),
+                },
+            )
+            .await;
+        match content {
+            Ok(content) => serve_oci(kind, &content, head).await,
+            Err(response) => response,
+        }
+    }
+
+    /// Content named by its SHA-256 `hex`: from the first mirror tier
+    /// holding it intact, or, outside mirror-only mode, from `upstream`
+    /// (which yields the content or the status upstream refused with), held
+    /// to `hex` before it is served and, in read-write mode, uploaded. `url`
+    /// is the content's upstream location, for the record. Every outcome is
+    /// recorded; a failure is the response `fail` builds for it.
+    async fn digest_content<U>(
+        self: &Arc<Self>,
+        request: String,
+        hex: &str,
+        url: Option<String>,
+        upstream: impl FnOnce() -> U,
+        fail: impl Fn(StatusCode, Unavailable) -> Response,
+    ) -> Result<Spooled, Response>
+    where
+        U: Future<Output = anyhow::Result<Result<Spooled, StatusCode>>>,
+    {
         match self.mirror_blob(hex).await {
             Ok(Some((key, content))) => {
                 tracing::info!(%request, %key, "served from the mirror");
@@ -375,61 +469,55 @@ impl<S: Store> Proxy<S> {
                     sha256: content.sha256.clone(),
                     size: content.len,
                     key,
-                    url: None,
+                    url,
                 });
-                return serve_oci(kind, &content, head).await;
+                return Ok(content);
             }
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%request, error = format!("{error:#}"), "reading the mirror");
                 if self.mode == Mode::MirrorOnly {
-                    return self.miss(
+                    let why = Unavailable::MirrorDown;
+                    return Err(self.miss(
                         request,
-                        format!("mirror unavailable: {error:#}"),
-                        oci_error(
-                            StatusCode::BAD_GATEWAY,
-                            kind.unknown(),
-                            "mirror unavailable",
-                        ),
-                    );
+                        format!("{}: {error:#}", why.message()),
+                        fail(StatusCode::BAD_GATEWAY, why),
+                    ));
                 }
             }
         }
         if self.mode == Mode::MirrorOnly {
-            return self.miss(
+            let why = Unavailable::NotMirrored;
+            return Err(self.miss(
                 request,
-                "not in the mirror".into(),
-                oci_error(StatusCode::NOT_FOUND, kind.unknown(), "not in the mirror"),
-            );
+                why.message().into(),
+                fail(StatusCode::NOT_FOUND, why),
+            ));
         }
 
-        let content = match self.fetch_oci(name, kind, hex, headers).await {
+        let content = match upstream().await {
             Ok(Ok(content)) => content,
             Ok(Err(status)) => {
-                return self.miss(
+                return Err(self.miss(
                     request,
                     format!("upstream: {status}"),
-                    oci_error(status, kind.unknown(), "upstream refused"),
-                );
+                    fail(status, Unavailable::UpstreamRefused),
+                ));
             }
             Err(error) => {
-                return self.miss(
+                return Err(self.miss(
                     request,
                     format!("upstream: {error:#}"),
-                    oci_error(StatusCode::BAD_GATEWAY, kind.unknown(), "upstream failed"),
-                );
+                    fail(StatusCode::BAD_GATEWAY, Unavailable::UpstreamFailed),
+                ));
             }
         };
         if content.sha256 != hex {
-            return self.miss(
+            return Err(self.miss(
                 request,
                 format!("upstream content hashes to sha256:{}", content.sha256),
-                oci_error(
-                    StatusCode::BAD_GATEWAY,
-                    "DIGEST_INVALID",
-                    "upstream content does not match its digest",
-                ),
-            );
+                fail(StatusCode::BAD_GATEWAY, Unavailable::WrongDigest),
+            ));
         }
         tracing::info!(%request, "served from upstream");
         self.record(Event::Served {
@@ -438,7 +526,7 @@ impl<S: Store> Proxy<S> {
             sha256: content.sha256.clone(),
             size: content.len,
             key: blob_key("cache", hex),
-            url: None,
+            url,
         });
         if self.mode == Mode::ReadWrite {
             let this = self.clone();
@@ -447,7 +535,7 @@ impl<S: Store> Proxy<S> {
                 this.store_blob(&hex, stored).await;
             });
         }
-        serve_oci(kind, &content, head).await
+        Ok(content)
     }
 
     /// The upstream content at a digest, or the status upstream refused with.
@@ -585,6 +673,14 @@ async fn handle<S: Store>(State(proxy): State<Arc<Proxy<S>>>, request: Request) 
     if let Some(rest) = path.strip_prefix("/v2/") {
         return proxy.oci(rest, query, request.headers(), head).await;
     }
+    if let Some(rest) = path.strip_prefix("/crates/") {
+        let host = request
+            .headers()
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .map(str::to_owned);
+        return proxy.crates(rest, host.as_deref(), head).await;
+    }
     if let Some(rest) = path.strip_prefix("/http/") {
         let target = match query {
             Some(query) => format!("{rest}?{query}"),
@@ -593,6 +689,33 @@ async fn handle<S: Store>(State(proxy): State<Arc<Proxy<S>>>, request: Request) 
         return proxy.http(target, head).await;
     }
     StatusCode::NOT_FOUND.into_response()
+}
+
+/// Why digest-addressed content could not be served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unavailable {
+    /// The mirror could not be read (mirror-only mode).
+    MirrorDown,
+    /// The mirror does not hold it (mirror-only mode).
+    NotMirrored,
+    /// Upstream answered with an error status.
+    UpstreamRefused,
+    /// Upstream could not be reached or read.
+    UpstreamFailed,
+    /// Upstream's content does not hash to the digest it was asked for.
+    WrongDigest,
+}
+
+impl Unavailable {
+    fn message(self) -> &'static str {
+        match self {
+            Unavailable::MirrorDown => "mirror unavailable",
+            Unavailable::NotMirrored => "not in the mirror",
+            Unavailable::UpstreamRefused => "upstream refused",
+            Unavailable::UpstreamFailed => "upstream failed",
+            Unavailable::WrongDigest => "upstream content does not match its digest",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,6 +820,28 @@ async fn manifest_media_type(content: &Spooled) -> String {
 /// `Content-Disposition`: BuildKit takes an `ADD`ed file's name and time from
 /// those, and a response from the mirror must not differ from one from
 /// upstream in anything but where it came from.
+/// Whether a URL's content is served with an `ETag`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tag {
+    /// None: `ADD` keeps no header that varies between servers.
+    None,
+    /// `"<sha256>"`, the same from upstream and from the mirror. Cargo trusts
+    /// a cached sparse index file offline only if it was served with one.
+    Content,
+}
+
+impl Tag {
+    fn apply(self, content: &Spooled, mut response: Response) -> Response {
+        if self == Tag::Content
+            && response.status() == StatusCode::OK
+            && let Ok(value) = header::HeaderValue::from_str(&format!("\"{}\"", content.sha256))
+        {
+            response.headers_mut().insert(header::ETAG, value);
+        }
+        response
+    }
+}
+
 async fn serve(
     content: &Spooled,
     content_type: &str,

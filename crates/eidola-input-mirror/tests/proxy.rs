@@ -16,7 +16,7 @@ use eidola_input_mirror::record::{Event, Recorder, Source, Summary};
 use eidola_input_mirror::sigv4;
 use eidola_input_mirror::spool::Spool;
 use eidola_input_mirror::store::{DirStore, HttpStore, S3Writer, Store};
-use eidola_input_mirror::{Mode, Proxy, sha256_hex};
+use eidola_input_mirror::{Mode, Proxy, Upstreams, sha256_hex};
 use reqwest::Url;
 
 async fn listen(router: Router) -> SocketAddr {
@@ -196,6 +196,19 @@ struct Running<S> {
 }
 
 async fn start<S: Store>(mode: Mode, store: S, registry: Url) -> Running<S> {
+    start_with(
+        mode,
+        store,
+        Upstreams {
+            registry: registry.clone(),
+            crates_index: registry.clone(),
+            crates_download: registry,
+        },
+    )
+    .await
+}
+
+async fn start_with<S: Store>(mode: Mode, store: S, upstreams: Upstreams) -> Running<S> {
     let work = tempfile::tempdir().unwrap();
     let record = work.path().join("record.jsonl");
     let proxy = Arc::new(Proxy::new(
@@ -203,7 +216,7 @@ async fn start<S: Store>(mode: Mode, store: S, registry: Url) -> Running<S> {
         store,
         Spool::new(work.path().join("spool")).unwrap(),
         client(),
-        registry,
+        upstreams,
         Recorder::create(&record).unwrap(),
     ));
     let addr = listen(proxy.clone().router()).await;
@@ -504,6 +517,148 @@ async fn release_tier_is_read_before_cache() {
     .await;
     let response = mo.get(&format!("/http/{url}")).await;
     assert_eq!(response.bytes().await.unwrap(), &b"released"[..]);
+}
+
+// ── /crates/ ────────────────────────────────────────────────────────────────
+
+fn crates_upstreams(addr: SocketAddr) -> Upstreams {
+    Upstreams {
+        registry: dead_registry(),
+        crates_index: Url::parse(&format!("http://{addr}/index/")).unwrap(),
+        crates_download: Url::parse(&format!("http://{addr}/crates/")).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn crates_read_write_fills_the_mirror_and_mirror_only_replays_it() {
+    let (files, addr) = file_server().await;
+    let index = br#"{"name":"itoa","vers":"1.0.19","cksum":"..."}"#;
+    let package = b"itoa package bytes";
+    let hex = sha256_hex(package);
+    files.set("/index/it/oa/itoa", index);
+    files.set("/crates/itoa/itoa-1.0.19.crate", package);
+    let mirror = tempfile::tempdir().unwrap();
+
+    let rw = start_with(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        crates_upstreams(addr),
+    )
+    .await;
+    // The download template names this proxy, whatever host it was reached at.
+    let config: serde_json::Value =
+        serde_json::from_slice(&rw.get("/crates/config.json").await.bytes().await.unwrap())
+            .unwrap();
+    let host = rw.base.trim_start_matches("http://");
+    assert_eq!(
+        config["dl"],
+        format!("http://{host}/crates/download/{{crate}}/{{version}}/{{sha256-checksum}}")
+    );
+    // Index files carry their content's hash as their ETag, from upstream
+    // and from the mirror alike: cargo uses a cached index file offline only
+    // if it had one.
+    let index_etag = format!("\"{}\"", sha256_hex(index));
+    let response = rw.get("/crates/it/oa/itoa").await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["etag"], index_etag.as_str());
+    assert_eq!(response.bytes().await.unwrap(), &index[..]);
+    let response = rw.get(&format!("/crates/download/itoa/1.0.19/{hex}")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap(), &package[..]);
+    rw.proxy.drain().await;
+
+    let index_url = format!("http://{addr}/index/it/oa/itoa");
+    let index_hex = sha256_hex(index);
+    let mut expected = vec![
+        format!("cache/sha256/{hex}"),
+        format!("cache/sha256/{index_hex}"),
+        url_pointer(&index_url),
+    ];
+    expected.sort();
+    assert_eq!(keys(mirror.path()), expected);
+    assert!(rw.events().iter().any(|event| matches!(
+        event,
+        Event::Served { source: Source::Upstream, sha256, url: Some(u), .. }
+            if *sha256 == hex && *u == format!("http://{addr}/crates/itoa/itoa-1.0.19.crate")
+    )));
+
+    let hits = files.hits.load(Ordering::SeqCst);
+    let mo = start_with(
+        Mode::MirrorOnly,
+        DirStore::new(mirror.path()),
+        crates_upstreams(addr),
+    )
+    .await;
+    let response = mo.get("/crates/it/oa/itoa").await;
+    assert_eq!(response.headers()["etag"], index_etag.as_str());
+    assert_eq!(response.bytes().await.unwrap(), &index[..]);
+    assert_eq!(
+        mo.get(&format!("/crates/download/itoa/1.0.19/{hex}"))
+            .await
+            .bytes()
+            .await
+            .unwrap(),
+        &package[..]
+    );
+    assert_eq!(
+        files.hits.load(Ordering::SeqCst),
+        hits,
+        "mirror-only went upstream"
+    );
+    mo.check().unwrap();
+}
+
+#[tokio::test]
+async fn crates_packages_are_held_to_their_digest() {
+    let (files, addr) = file_server().await;
+    files.set("/crates/itoa/itoa-1.0.19.crate", b"tampered");
+    let claimed = sha256_hex(b"genuine");
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start_with(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        crates_upstreams(addr),
+    )
+    .await;
+    let response = rw
+        .get(&format!("/crates/download/itoa/1.0.19/{claimed}"))
+        .await;
+    assert_eq!(response.status(), 502);
+    rw.proxy.drain().await;
+    assert!(keys(mirror.path()).is_empty());
+    assert!(matches!(&rw.events()[1], Event::Miss { reason, .. } if reason.contains("hashes to")));
+}
+
+#[tokio::test]
+async fn crates_unknown_names_are_not_found_and_mirror_only_misses_fail() {
+    let (_files, addr) = file_server().await;
+    let mirror = tempfile::tempdir().unwrap();
+    // A name crates.io does not have is a 404 cargo understands, not a 502.
+    let rt = start_with(
+        Mode::ReadThrough,
+        DirStore::new(mirror.path()),
+        crates_upstreams(addr),
+    )
+    .await;
+    assert_eq!(rt.get("/crates/no/ne/nonesuch").await.status(), 404);
+    assert_eq!(rt.get("/crates/download/x/1.0.0/abc").await.status(), 404);
+
+    let mo = start_with(
+        Mode::MirrorOnly,
+        DirStore::new(mirror.path()),
+        crates_upstreams(addr),
+    )
+    .await;
+    assert_eq!(mo.get("/crates/it/oa/itoa").await.status(), 404);
+    let hex = sha256_hex(b"x");
+    assert_eq!(
+        mo.get(&format!("/crates/download/itoa/1.0.19/{hex}"))
+            .await
+            .status(),
+        404
+    );
+    let error = mo.check().unwrap_err();
+    assert!(error.to_string().contains("2 inputs"), "{error}");
 }
 
 // ── /v2/ ────────────────────────────────────────────────────────────────────

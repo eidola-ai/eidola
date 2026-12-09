@@ -79,10 +79,17 @@ jobs:
           - host: Ubuntu 24.04, pinned BuildKit
             runner: ubuntu-24.04
             builder: ""
+            # Crates through the input mirror proxy in this environment only,
+            # so the comparison also holds crates fetched through it
+            # (oci/cargo-fetch.sh) to crates fetched from crates.io. The
+            # engine's own builder runs build steps in a network of their own,
+            # which cannot reach the proxy.
+            crates: http://127.0.0.1:5055/crates/
             artifact: mobile-bundle-release-a
           - host: Ubuntu 22.04, the engine's BuildKit
             runner: ubuntu-22.04
             builder: default
+            crates: ""
             artifact: mobile-bundle-release-b
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -90,6 +97,7 @@ jobs:
       # The bundle's Containerfile ADD is fetched through the input mirror
       # proxy (docs/contributing/build-input-mirror.md).
       FETCH: http://127.0.0.1:5055/http/
+      CRATES: ${{ matrix.crates }}
     permissions:
       contents: read
     steps:
