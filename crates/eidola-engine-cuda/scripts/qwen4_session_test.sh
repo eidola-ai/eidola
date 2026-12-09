@@ -6,7 +6,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-T="$(mktemp -d)"
+T="$(mktemp -d "${TMPDIR:-/tmp}/qwen4-session.XXXXXXXX")"
 trap 'rm -rf "$T"' EXIT
 fails=0
 check() { # check <description> <condition...>
@@ -85,8 +85,41 @@ check "it would check the node through its API" grep -q -- "qwen4_node.py check 
 check "it marks nothing" [ -z "$(ls "$T/work-node/out/done")" ]
 NODE_SET="KV_HOST_BYTES=0 MAX_SEQS=192" NODE_BURST=8 GPU_CC=required dry node_set qwen4_perf_session.sh node_serve || true
 check "NODE_SET reaches the node" grep -q -- " ENGINE_KV_HOST_BYTES=0 .* ENGINE_MAX_SEQS=192\| ENGINE_MAX_SEQS=192 .* ENGINE_KV_HOST_BYTES=0" "$T/log-node_set"
+check "NODE_SET reaches the check" grep -q -- "qwen4_node.py check .*--set KV_HOST_BYTES=0 --set MAX_SEQS=192 " "$T/log-node_set"
 check "GPU_CC reaches the node" grep -q -- " ENGINE_GPU_CC=required " "$T/log-node_set"
 check "NODE_BURST reaches the check" grep -q -- "--burst 8$" "$T/log-node_set"
+
+# The real node_equal pipeline, with its env-launched device test replaced by a stub.
+mkdir -p "$T/checkpoint"
+echo '{}' > "$T/checkpoint/config.json"
+for mode in skipped passed; do
+    rc=0
+    DRY_RUN= WORK="$T/equal-$mode" CHECKPOINT="$T/checkpoint" NODE_TEST_RESULT="$mode" \
+        bash -c '
+            env() {
+                printf "test real_qwen4_serves_what_the_executor_computes ... "
+                if [ "$NODE_TEST_RESULT" = skipped ]; then
+                    echo "skipped: no device configured" >&2
+                else
+                    echo "node: answers match" >&2
+                fi
+                echo "ok"
+            }
+            export -f env
+            bash "$1" node_equal
+        ' _ "$HERE/qwen4_perf_session.sh" > "$T/log-equal-$mode" 2>&1 || rc=$?
+    if [ "$mode" = skipped ]; then
+        check "a stderr skip fails node_equal" [ "$rc" -ne 0 ]
+        check "a stderr skip leaves no marker" [ ! -e "$T/equal-$mode/out/done/node_equal" ]
+        check "the skip reaches the node log" grep -q 'skipped:' "$T/equal-$mode/out/node_equal.txt"
+    else
+        check "a completed device test passes node_equal" [ "$rc" -eq 0 ]
+        check "a completed device test is marked" [ -e "$T/equal-$mode/out/done/node_equal" ]
+        check "node diagnostics reach the node log" grep -q 'node: answers match' "$T/equal-$mode/out/node_equal.txt"
+    fi
+done
+
+check "the node client's host tests pass" python3 -I "$HERE/qwen4_node_test.py"
 
 CONCURRENCY=1,8 MTP_DEPTH=2 WHOLE_PATH=direct dry env qwen4_perf_session.sh serve_b_mtp whole_health || true
 check "CONCURRENCY and MTP_DEPTH reach the bench" grep -q -- "serve_b_mtp.jsonl B --executor cuda --draft 2 --graphs on --profile fast --concurrency 1.,8$" "$T/log-env"

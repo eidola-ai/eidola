@@ -178,8 +178,8 @@ node_equal() {
     (cd "$REPO" && x env EIDOLA_TEST_QWEN4_WEIGHTS="$CHECKPOINT" \
         EIDOLA_TEST_QWEN4_WEIGHTS_SHA256="$(node_weights)" EIDOLA_ENGINE_CUDA_GRAPHS=on \
         cargo test --release --locked -p eidola-server-engine --features cuda --test cuda \
-        real_qwen4_serves_what_the_executor_computes -- --nocapture --test-threads 1) | tee "$log"
-    [ -n "$DRY_RUN" ] || ! grep -q '^skipped:' "$log" || die "the node's device test skipped"
+        real_qwen4_serves_what_the_executor_computes -- --nocapture --test-threads 1) 2>&1 | tee "$log"
+    [ -n "$DRY_RUN" ] || ! grep -q 'skipped:' "$log" || die "the node's device test skipped"
 }
 
 # stop_group <pid file>: the process group it names, TERM then KILL.
@@ -206,10 +206,10 @@ node_serve() {
     local sets=(--set "WEIGHTS_DIR=$CHECKPOINT" --set "WEIGHTS_SHA256=$weights"
         --set "KERNELS_DIR=$KERNELS" --set WEIGHTS_STORAGE=dev-writable
         --set "BIND_ADDR=127.0.0.1:$NODE_PORT" --set "GATEWAY_TOKEN=$token" --set "GPU_CC=$GPU_CC")
-    local pair
-    for pair in $NODE_SET; do sets+=(--set "$pair"); done
+    local pair overrides=()
+    for pair in $NODE_SET; do overrides+=(--set "$pair"); done
     local env
-    mapfile -t env < <("$PY" -I "$NODE_TOOL" env --config "$DEPLOYMENT" "${sets[@]}")
+    mapfile -t env < <("$PY" -I "$NODE_TOOL" env --config "$DEPLOYMENT" "${sets[@]}" "${overrides[@]}")
     [ "${#env[@]}" -gt 10 ] || die "no environment from $DEPLOYMENT"
     # The driver's libraries, where an image keeps them off the loader's default path.
     [ -n "${LD_LIBRARY_PATH:-}" ] && env+=(LD_LIBRARY_PATH="$LD_LIBRARY_PATH")
@@ -226,7 +226,8 @@ node_serve() {
     local burst=()
     [ -z "$NODE_BURST" ] || burst=(--burst "$NODE_BURST")
     x "$PY" -I "$NODE_TOOL" check --config "$DEPLOYMENT" --base "http://127.0.0.1:$NODE_PORT" \
-        --token "$token" --weights "$weights" --log "$server_log" --out "$OUT/node_serve.json" \
+        --set "WEIGHTS_SHA256=$weights" "${overrides[@]}" \
+        --token "$token" --log "$server_log" --out "$OUT/node_serve.json" \
         --pid "$pid" ${burst[@]+"${burst[@]}"}
     [ -n "$DRY_RUN" ] || tail -5 "$server_log"
 }

@@ -9,7 +9,7 @@ Commands:
   config `Y` measures (`EIDOLA_ENV_PREFIX` and every variable under it), each
   `--set` replacing or adding the variable `NAME` under the prefix; a line a
   variable, `NAME=VALUE`, for `env -i`.
-- `check --config Y --base URL --token T --log L --out F [--pid P]`: waits for
+- `check --config Y [--set NAME=VALUE ...] --base URL --token T --log L --out F [--pid P]`: waits for
   the node at `URL` (whose log is `L`) to be ready, then through its API:
   `/v1/engine/info` (the CUDA executor on a compute capability 10 device); the
   health prompts, greedy, each finished and holding its answer; a short eval,
@@ -84,7 +84,7 @@ def log(msg: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
 
-def deployment_env(config: Path) -> tuple[str, dict]:
+def deployment_env(config: Path, overrides=()) -> tuple[str, dict]:
     """The deployment's measured environment: its prefix, and every variable."""
     values = {}
     for line in config.read_text().splitlines():
@@ -92,12 +92,7 @@ def deployment_env(config: Path) -> tuple[str, dict]:
         if m:
             values[m.group(1)] = m.group(2)
     prefix = values.get("EIDOLA_ENV_PREFIX", "")
-    return prefix, values
-
-
-def cmd_env(args) -> int:
-    prefix, values = deployment_env(Path(args.config))
-    for item in args.set or []:
+    for item in overrides:
         name, sep, value = item.partition("=")
         if not sep or not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
             sys.exit(f"--set {item!r} is not NAME=VALUE")
@@ -105,6 +100,12 @@ def cmd_env(args) -> int:
     for name, value in values.items():
         if "\n" in value:
             sys.exit(f"{name} holds a newline")
+    return prefix, values
+
+
+def cmd_env(args) -> int:
+    _, values = deployment_env(Path(args.config), args.set or [])
+    for name, value in values.items():
         print(f"{name}={value}")
     return 0
 
@@ -150,6 +151,40 @@ def wait_ready(base: str, pid: int | None, seconds: float) -> float:
     raise SystemExit(f"the node was not ready in {seconds} s")
 
 
+def completion(raw: bytes) -> dict:
+    """Assemble the node's SSE answer, requiring a complete, successful stream."""
+    out = {"reasoning": "", "content": "", "finish": None}
+    data, event, usage, done = [], None, None, False
+    for line in raw.splitlines():
+        line = line.decode("utf-8")
+        if line.startswith("data:"):
+            data.append(line[5:].lstrip(" "))
+        elif line.startswith("event:"):
+            event = line[6:].strip()
+        elif not line:
+            if data:
+                payload = "\n".join(data)
+                if event == "error":
+                    raise ValueError(f"the node's stream failed: {payload}")
+                if payload.strip() == "[DONE]":
+                    done = True
+                    break
+                chunk = json.loads(payload)
+                for choice in chunk["choices"]:
+                    delta = choice["delta"]
+                    out["reasoning"] += delta.get("reasoning_content") or ""
+                    out["content"] += delta.get("content") or ""
+                    if choice.get("finish_reason"):
+                        out["finish"] = choice["finish_reason"]
+                if not chunk["choices"]:
+                    usage = chunk.get("usage")
+            data, event = [], None
+    if not done or out["finish"] is None or usage is None:
+        raise ValueError("the node's stream ended without a finish reason, final usage and [DONE]")
+    out.update(prompt_tokens=usage["prompt_tokens"], completion_tokens=usage["completion_tokens"])
+    return out
+
+
 class Node:
     def __init__(self, base: str, token: str, weights: str, model: str):
         self.base, self.token, self.weights, self.model = base, token, weights, model
@@ -160,6 +195,8 @@ class Node:
             "messages": [{"role": "user", "content": text}],
             "max_completion_tokens": max_tokens,
             "temperature": temperature,
+            "stream": True,
+            "stream_options": {"include_usage": True},
         }
         began = time.time()
         status, raw = request(
@@ -170,22 +207,14 @@ class Node:
             {"X-Eidola-Weights-Sha256": self.weights},
         )
         seconds = time.time() - began
-        try:
-            v = json.loads(raw)
-        except ValueError:
-            v = {"raw": raw[:2000].decode(errors="replace")}
         out = {"status": status, "seconds": round(seconds, 3)}
         if status == 200:
-            choice = v["choices"][0]
-            out.update(
-                reasoning=choice["message"].get("reasoning_content") or "",
-                content=choice["message"].get("content") or "",
-                finish=choice["finish_reason"],
-                prompt_tokens=v["usage"]["prompt_tokens"],
-                completion_tokens=v["usage"]["completion_tokens"],
-            )
+            out.update(completion(raw))
         else:
-            out["error"] = v
+            try:
+                out["error"] = json.loads(raw)
+            except ValueError:
+                out["error"] = {"raw": raw[:2000].decode(errors="replace")}
         return out
 
 
@@ -230,7 +259,7 @@ def from_log(path: Path) -> dict:
 
 
 def cmd_check(args) -> int:
-    prefix, values = deployment_env(Path(args.config))
+    prefix, values = deployment_env(Path(args.config), args.set or [])
     get = lambda n: values[prefix + n]
     model, weights = get("MODEL_ID"), args.weights or get("WEIGHTS_SHA256")
     seats = int(get("MAX_SEQS"))
@@ -317,6 +346,7 @@ def main() -> int:
     e.add_argument("--set", action="append")
     c = sub.add_parser("check")
     c.add_argument("--config", required=True)
+    c.add_argument("--set", action="append")
     c.add_argument("--base", required=True)
     c.add_argument("--token", required=True)
     c.add_argument("--weights", help="the weights hash, if not the config's")
