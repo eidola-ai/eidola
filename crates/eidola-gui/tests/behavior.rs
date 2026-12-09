@@ -24160,6 +24160,77 @@ fn space_find_takes_its_total_back_when_the_conversation_moves(cx: &mut TestAppC
 }
 
 #[gpui::test]
+fn space_find_widens_the_map_only_as_far_as_the_gutter(cx: &mut TestAppContext) {
+    // The strip grows only as far as the map's **threading** asks, and only
+    // while a find session is open — the one moment a sibling column has a
+    // match count to carry. A fork therefore earns the room its columns need,
+    // **bounded by the gutter it overlays**: the map's own geometry is vertical
+    // (`strip_h / total_h`) and the page never subtracted the strip, but the
+    // strip is painted over the page and contains the mouse while it is up, so
+    // a width past the reading column's margin covers prose and takes its
+    // clicks. The unthreaded half of this rule — opening the bar over a
+    // conversation with no branches changes no pixels — is
+    // `the_find_bars_controls_stand_clear_of_the_map`.
+    let stores = stub_stores_with_config(cx);
+    let (window, view) = open_space(cx, &stores, Some("s".into()));
+    seed_quotable_space(&view, window, cx, cross_branch_posts());
+    let mut vcx = VisualTestContext::from_window(window, cx);
+
+    // `(strip width, reading-column width, page width)`.
+    let read = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| {
+            let v = view.read(cx);
+            (
+                v.minimap_width_for_test(window, cx),
+                v.body_width_for_test(window),
+                v.page_width_for_test(window),
+            )
+        })
+    };
+
+    // A window wide enough that the gutter has room to spare.
+    vcx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    vcx.run_until_parked();
+    let (rest_w, _, _) = read(&mut vcx);
+    assert_eq!(rest_w, 36.0, "the resting strip, with the bar closed");
+
+    dispatch_space_action(&view, window, &mut vcx, eidola_gui::actions::FindInSpace);
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let (wide_w, wide_body, wide_page) = read(&mut vcx);
+    assert!(
+        wide_w > rest_w,
+        "a forked path earns the room its columns need ({wide_w} > {rest_w})"
+    );
+    assert!(
+        wide_w <= (wide_page - wide_body) / 2.0,
+        "…and still stands clear of the reading column \
+         (strip {wide_w}, column {wide_body} of {wide_page})"
+    );
+
+    // The narrowest window this app opens. The compact layout leaves a 40px
+    // inset either side, so here it is the gutter rather than the ask that
+    // decides how wide the strip gets.
+    vcx.simulate_resize(gpui::size(px(480.), px(700.)));
+    vcx.run_until_parked();
+    let (narrow_w, narrow_body, narrow_page) = read(&mut vcx);
+    let gutter = (narrow_page - narrow_body) / 2.0;
+    assert!(
+        narrow_w <= gutter,
+        "the strip never reaches into prose (strip {narrow_w}, gutter {gutter})"
+    );
+    assert!(
+        narrow_w < wide_w,
+        "precondition: this window really is too narrow for what the wide one \
+         gave ({narrow_w} < {wide_w})"
+    );
+    assert!(
+        narrow_w >= 36.0,
+        "…and the clamp can only ever take away down to the resting width"
+    );
+}
+#[gpui::test]
 fn space_find_does_not_recount_a_transcript_that_has_not_moved(cx: &mut TestAppContext) {
     // `rebuild` runs on every `StreamDelta` — once per token of every turn —
     // while the persisted transcript it reads does not move during a stream at

@@ -112,12 +112,22 @@ pub(crate) const COMPOSER_MAX_FRACTION: f32 = 0.5;
 /// Width of the topology minimap pinned to the right edge, and the gap between
 /// sibling columns within a minimap row.
 ///
-/// The strip is this width in every mode. It is the page's scroll indicator,
-/// and an indicator that changes size when a bar opens is not one — so a
-/// sibling column's match count has to earn its room inside 36px or fall back
-/// to the tint, with the exact count in the cell's accessible name either way
-/// (see [`space_view::minimap`]).
+/// The resting width, and the width in every case the selected path has no
+/// branches: a sibling column's match count has to earn its room inside 36px
+/// or fall back to the tint, with the exact count in the cell's accessible
+/// name either way (see [`space_view::minimap`]).
 pub(crate) const MINIMAP_WIDTH: Pixels = px(36.);
+/// The **cap** on [`MINIMAP_WIDTH`]'s growth, reached only by a path forked
+/// deeply enough that the columns need more than the resting width.
+///
+/// Growth happens while a find session is open and only as far as the
+/// threading asks for — an unthreaded conversation never leaves this width, so
+/// opening the bar changes nothing on screen. The cap is what stops a deep fork
+/// from buying numerals with page: the strip is painted over the document and
+/// contains the mouse while it is up, and [`SpaceView::minimap_width`] also
+/// clamps it to the gutter beside the reading column, so it never reaches into
+/// prose at all.
+pub(crate) const MINIMAP_FIND_WIDTH: Pixels = px(96.);
 pub(crate) const MINIMAP_COL_GAP: Pixels = px(4.);
 /// How long the minimap lingers after scrolling stops before it fades, and the
 /// fade-out duration once hiding begins (mirrors macOS overlay scrollbars).
@@ -1821,6 +1831,21 @@ impl SpaceView {
             }
         }
         out
+    }
+
+    /// The strip's rendered width this frame — what the find bar insets by and
+    /// what the gutter clamp bounds.
+    #[doc(hidden)]
+    pub fn minimap_width_for_test(&self, window: &Window, cx: &gpui::App) -> f32 {
+        self.minimap_width(self.page_size(window).width, window.rem_size().as_f32(), cx)
+            .as_f32()
+    }
+
+    /// The reading column's own width this frame — what the strip's clamp is
+    /// measured against.
+    #[doc(hidden)]
+    pub fn body_width_for_test(&self, window: &Window) -> f32 {
+        layout::page_layout(self.page_size(window).width).body_width
     }
 
     /// The projections this window is currently holding, by node id.

@@ -10640,13 +10640,14 @@ fn the_find_bars_controls_stand_clear_of_the_map(cx: &mut TestAppContext) {
         total.right() <= map.origin.x,
         "the readout the map would cover stands clear of it: total {total:?}, map {map:?}"
     );
-    // …and the strip is the resting one, measured from what actually painted:
-    // opening the bar must not resize the page's scroll indicator.
+    // …and the strip is the resting one, measured from what actually painted.
+    // This space has no branches, so there is no sibling column for the bar to
+    // make room for: opening it changes no pixels at all.
     let strip_w = map.right() - map.origin.x;
     assert_eq!(
         strip_w.as_f32(),
         36.0,
-        "the strip holds its resting width with the bar open"
+        "an unthreaded map keeps the resting width with the bar open"
     );
 
     probe::set_probes_enabled(false);
