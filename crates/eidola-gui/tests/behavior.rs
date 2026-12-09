@@ -19128,8 +19128,16 @@ fn backends_the_add_flow_keeps_its_fields_until_the_add_lands(cx: &mut TestAppCo
 
 /// Press a probed control with the pointer, at its centre, after a fresh frame
 /// has recorded where it is.
+///
+/// The press is dispatched and nothing else runs: a task the press spawned has
+/// not been polled when this returns, so what the caller reads next is exactly
+/// what the press itself left — the op slot it occupied, where it put the
+/// keyboard. Settling here instead would race a real core, whose work answers
+/// from tokio's threads and can land inside the settle. Callers that want the
+/// outcome wait for it (`wait_until`, `run_until_parked`).
 fn press_probe(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, name: &str) {
     use eidola_gui::probe;
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
     probe::clear_window(window.window_id().as_u64());
     draw_window(cx, window);
     let entries = probe::window_entries(window.window_id().as_u64());
@@ -19137,9 +19145,28 @@ fn press_probe(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, name: &st
         .iter()
         .find(|(n, _)| n == name)
         .unwrap_or_else(|| panic!("{name} painted"));
-    let centre = control.bounds.center();
-    let mut vcx = VisualTestContext::from_window(window, cx);
-    vcx.simulate_click(centre, gpui::Modifiers::default());
+    let position = control.bounds.center();
+    let modifiers = Modifiers::default();
+    for input in [
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        }),
+    ] {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(input, cx);
+        })
+        .unwrap();
+    }
 }
 
 /// **A submit that replaces its own verb hands the keyboard back.** The
