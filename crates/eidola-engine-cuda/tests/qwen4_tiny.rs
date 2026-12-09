@@ -1,0 +1,44 @@
+//! The Qwen4 CUDA executor in its exact profile on a GPU, held to the CPU reference
+//! executor step for step through the real engine: the scenarios of `tests/qwen4_host.rs`
+//! (`qwen4_common::scenarios`). Skipped, saying why, without a device or
+//! `EIDOLA_ENGINE_KERNELS_DIR`.
+
+mod qwen4_common;
+
+use eidola_engine_cuda::KernelDir;
+use eidola_engine_cuda::qwen::cuda::CudaDevice;
+use qwen4_common::scenarios;
+
+fn device(dir: &str) -> CudaDevice {
+    eidola_engine_cuda::qwen4::cuda::open(0, &KernelDir::new(dir)).expect("the device")
+}
+
+#[test]
+fn qwen4_tiny_scenarios_on_the_device() {
+    if !eidola_engine_cuda::Gpu::available() {
+        eprintln!(
+            "SKIPPED qwen4_tiny_scenarios_on_the_device: no CUDA device on this machine (a GPU \
+             session runs it)"
+        );
+        return;
+    }
+    let Ok(dir) = std::env::var("EIDOLA_ENGINE_KERNELS_DIR") else {
+        eprintln!(
+            "SKIPPED qwen4_tiny_scenarios_on_the_device: EIDOLA_ENGINE_KERNELS_DIR is not set"
+        );
+        return;
+    };
+    let make = || device(&dir);
+    scenarios::one_request(make());
+    eprintln!("ok      one_request");
+    scenarios::chunkings(&make);
+    eprintln!("ok      chunkings");
+    scenarios::hits_and_pressure(&make);
+    eprintln!("ok      hits_and_pressure");
+    scenarios::past_the_budget(&make);
+    eprintln!("ok      past_the_budget");
+    scenarios::drafts_across_flushes(&make);
+    eprintln!("ok      drafts_across_flushes");
+    scenarios::drafts_across_scrubs(&make);
+    eprintln!("ok      drafts_across_scrubs");
+}

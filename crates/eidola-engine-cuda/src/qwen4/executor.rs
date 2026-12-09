@@ -1,0 +1,1455 @@
+//! [`Qwen4CudaExecutor`]: the serving core's [`Executor`] for Qwen4 on a [`Qwen4Device`],
+//! in the exact profile.
+//!
+//! It reproduces `eidola-engine-cpu`'s `Qwen4CpuExecutor` step for step: the same
+//! maintenance, the same rows, the same state images byte for byte, and the same logits
+//! bit for bit. A step runs as the reference's does, each stage batched over the step's
+//! rows ([`program`], the per-pass tables built by [`plan`]):
+//!
+//! 1. Maintenance in order, then table updates; the rows checked, and each row's source
+//!    fixed (its slot's live image, or its base buffer, folded over the kept positions
+//!    from there to its `context_len`).
+//! 2. **The target over every row's host tokens**, in one pass: per DeltaNet layer the
+//!    recurrence from each row's source, storing every named state write and the state
+//!    after the host tokens into the slot's live image; per n-gram injection its
+//!    convolution history the same way; the attention layers' KV and indexer keys into
+//!    the slot's pages. The head over every sampled row's last host position.
+//! 3. With drafting, the drafter over every row's host positions from 1 (the token at
+//!    `s`, the target's streams at `s - 1`), its logits at each drafting row's last; the
+//!    first drafts drawn. The boundary taps and the kept streams at `p`.
+//! 4. The draft chain, depth by depth over the drafting rows, each depth's drafts drawn on
+//!    the device and read back.
+//! 5. **The target over the drafts** from the live images, their KV in the positions
+//!    reserved for them; the head over them.
+//! 6. Plain draws and chain acceptance, read back with the status word.
+//! 7. The drafter's canonical rows at the accepted drafts, and the drafts' taps and kept
+//!    streams.
+//!
+//! Every stage is launched eagerly, with the host reading back what the next stage's
+//! table needs (each sparse-attention layer's selection, each depth's drafts).
+
+#[path = "plan.rs"]
+mod plan;
+#[path = "program.rs"]
+mod program;
+
+use std::collections::{HashMap, HashSet};
+
+use eidola_engine::executor::{
+    Executor, ExecutorError, SeqEntry, Slot, StateRow, StateWrite, StepInput, StepOutput,
+};
+use eidola_engine::sampling::SamplingParams;
+use eidola_engine::spec::{
+    AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK, NULL_STATE,
+    StateGroupSpec, StateSpec,
+};
+use eidola_engine_model::qwen4::Qwen4Model;
+use eidola_engine_model::qwen4::config::LayerKind;
+use eidola_engine_model::qwen4::ngram::advance_context;
+
+use super::abi::{HIDDEN_MAX, TAPS_MAX};
+use super::device::Qwen4Device;
+use super::weights::{Bf16W, BlockW, DevWeights};
+use crate::deltanet::KEY_DIM;
+pub use crate::live_state::StateStrategy;
+use crate::live_state::{SlotRec, Src, source};
+use crate::memory::Alloc;
+use crate::pools::{KvPool, Maintained, Plane, PoolCounts, Pools};
+use crate::qwen::abi::{NORM_MAX, ROPE_MAX};
+use crate::{CudaError, Result, narrow};
+use plan::{DraftRow, Run};
+use program::{B, Need, Scratch, buf};
+
+/// KV group of the target's attention layers.
+const TARGET: usize = 0;
+/// KV group of the drafter's layer, when drafting.
+const DRAFTER: usize = 1;
+
+/// Executor configuration: memory geometry, drafting and the state strategy, as the
+/// reference executor's (`Qwen4CpuExecutorConfig`) plus [`StateStrategy`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4CudaExecutorConfig {
+    pub block_size: u32,
+    /// Physical blocks per KV group, including the null block 0.
+    pub num_blocks: u32,
+    /// Host-tier blocks per KV group, including the null block 0; 0 for none.
+    pub host_blocks: u32,
+    /// State buffers, including the reserved zero state 0.
+    pub state_buffers: u32,
+    /// Host-tier state buffers, including a reserved buffer 0; 0 for none.
+    pub host_state_buffers: u32,
+    pub num_state_slots: u32,
+    pub max_model_len: u32,
+    pub buckets: Vec<Bucket>,
+    pub draft_tokens: u32,
+    pub sampleable_vocab_size: u32,
+    pub strategy: StateStrategy,
+    /// Records each drafting row's drafts and the drafter's logits each was drawn from
+    /// ([`Qwen4CudaExecutor::take_records`]), for the tests against the reference
+    /// executor's records.
+    pub record: bool,
+}
+
+/// One drafting row of one step (with [`Qwen4CudaExecutorConfig::record`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4DraftRecord {
+    pub slot: Slot,
+    pub drafts: Vec<u32>,
+    /// The drafter's logits each draft was drawn from, one row per draft.
+    pub chain_logits: Vec<Vec<f32>>,
+}
+
+/// The model's dimensions, as the kernels take them.
+#[derive(Clone, Debug)]
+struct Dims {
+    hidden: u32,
+    streams: u32,
+    rank: u32,
+    vocab: u32,
+    eps: f32,
+    q_heads: u32,
+    kv_heads: u32,
+    head_dim: u32,
+    rotary: u32,
+    scale: f32,
+    k_heads: u32,
+    v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+    ix_heads: u32,
+    ix_dim: u32,
+    group: u32,
+    budget: u32,
+    experts: u32,
+    top_k: u32,
+    inter: u32,
+    shared: u32,
+    norm_topk: bool,
+    ngram_size: u32,
+    ng_heads_per: u32,
+    ng_head_dim: u32,
+    ng_width: u32,
+    ng_taps: u32,
+    ng_hist: u32,
+    reset_token: u32,
+    dn_layers: usize,
+    injections: usize,
+    /// Groups a sequence's tables cover.
+    groups: u32,
+    /// The widest stacked projection.
+    proj: u32,
+}
+
+impl Dims {
+    fn sw(&self) -> u32 {
+        self.streams * self.hidden
+    }
+    fn value_dim(&self) -> u32 {
+        self.v_heads * self.v_dim
+    }
+    fn conv_dim(&self) -> u32 {
+        2 * self.k_heads * self.k_dim + self.value_dim()
+    }
+    fn kv_width(&self) -> u32 {
+        self.kv_heads * self.head_dim
+    }
+    /// f32 values of one DeltaNet layer in a state image: the conv history, then `S`.
+    fn layer_floats(&self) -> usize {
+        3 * self.conv_dim() as usize + (self.v_heads * self.k_dim * self.v_dim) as usize
+    }
+    /// Bytes before the n-gram part of an image.
+    fn ngram_offset(&self) -> usize {
+        self.dn_layers * self.layer_floats() * 4
+    }
+    fn data_bytes(&self) -> usize {
+        self.ngram_offset() + self.injections * (self.ng_hist * self.sw()) as usize * 4
+    }
+    fn table_width(&self) -> u32 {
+        self.groups
+    }
+    /// A selection's most groups: the budget and the open group.
+    fn list_stride(&self) -> u32 {
+        self.budget + 1
+    }
+    /// A selection's most positions.
+    fn list_cap(&self) -> u32 {
+        self.list_stride() * self.group
+    }
+    fn proj_max(&self) -> usize {
+        self.proj as usize
+    }
+}
+
+/// The CUDA executor for Qwen4.
+pub struct Qwen4CudaExecutor<D: Qwen4Device> {
+    dev: D,
+    cfg: Qwen4CudaExecutorConfig,
+    spec: ModelSpec,
+    dims: Dims,
+    weights: DevWeights,
+    /// The KV groups (each with its indexer keys, the drafter's with its taps), the state
+    /// buffers and their host tier.
+    pools: Pools,
+    /// Live images, one per slot.
+    live: Alloc,
+    /// Tails, per DeltaNet layer `[slot][cap]` rows: the raw conv inputs (`conv_dim` f32)
+    /// and the `a`, `b` rows (`2 · v_heads` f32); per injection `[slot][cap]` rows of its
+    /// convolution's input (`streams · hidden` f32).
+    tails_conv: Alloc,
+    tails_ab: Alloc,
+    tails_ng: Alloc,
+    tail_cap: u32,
+    /// Kept streams: per slot `[k + 1][streams · hidden]` BF16.
+    hiddens: Alloc,
+    /// `[slot][group][logical block]`.
+    tables: Vec<Vec<Vec<u32>>>,
+    slots: Vec<SlotRec>,
+    steps: u64,
+    scratch: Scratch,
+    had_rows: bool,
+    idle_scrubs: u64,
+    records: Vec<Qwen4DraftRecord>,
+}
+
+fn ex(e: CudaError) -> ExecutorError {
+    ExecutorError(e.to_string())
+}
+
+/// A count the configuration bounds far below 2^32 (rows, layers, drafts).
+fn n32(x: usize) -> u32 {
+    u32::try_from(x).expect("a count within the kernels' 32-bit range")
+}
+
+fn u32of(x: usize, what: &str) -> Result<u32> {
+    narrow(x, what)
+}
+
+fn lcm(a: usize, b: usize) -> usize {
+    let (mut x, mut y) = (a, b);
+    while y != 0 {
+        (x, y) = (y, x % y);
+    }
+    a / x * b
+}
+
+impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
+    /// An executor over `model` on `dev`. Refuses a configuration the kernels cannot run.
+    pub fn new(dev: D, model: &Qwen4Model, cfg: Qwen4CudaExecutorConfig) -> Result<Self> {
+        let c = model.config();
+        let (a, d, ix, m, ng) = (&c.attention, &c.deltanet, &c.indexer, &c.moe, &c.ngram);
+        if d.k_head_dim != KEY_DIM as usize || d.v_head_dim > 128 || d.conv_kernel != 4 {
+            return Err(CudaError::new(
+                "the DeltaNet kernels take key dim 128, value dim at most 128, conv width 4",
+            ));
+        }
+        if a.head_dim > 256 || a.head_dim > ROPE_MAX as usize || a.rotary_dim > a.head_dim {
+            return Err(CudaError::new("attention head dim past the kernels'"));
+        }
+        if !c.hidden_size.is_multiple_of(128)
+            || !m.intermediate.is_multiple_of(128)
+            || c.hidden_size > HIDDEN_MAX as usize
+            || c.stream_width() > NORM_MAX as usize
+        {
+            return Err(CudaError::new(
+                "widths must be whole 128-blocks within the kernels' staged widths",
+            ));
+        }
+        if ng.conv_kernel > TAPS_MAX as usize || ng.conv_kernel < 2 {
+            return Err(CudaError::new(
+                "the n-gram convolution's taps past the kernels'",
+            ));
+        }
+        if !ix.head_dim.is_multiple_of(2) {
+            return Err(CudaError::new(
+                "indexer head dim must be even for word-sized copies and encryption",
+            ));
+        }
+        if cfg.block_size == 0 || !(cfg.block_size as usize).is_multiple_of(ix.group) {
+            return Err(CudaError::new(
+                "the block size must be a positive multiple of the indexer's group",
+            ));
+        }
+        let kinds: Vec<LayerKind> = c.layers.iter().map(|l| l.kind).collect();
+        let dn_layers = kinds.iter().filter(|&&l| l == LayerKind::DeltaNet).count();
+        let attn_layers = kinds.len() - dn_layers;
+        let injections = c.layers.iter().filter(|l| l.ngram.is_some()).count();
+        if dn_layers == 0 || attn_layers == 0 {
+            return Err(CudaError::new(
+                "the executor runs a model with both layer kinds",
+            ));
+        }
+        let k = cfg.draft_tokens;
+        let drafting = k > 0;
+        let rope_positions = cfg.max_model_len + k + 1;
+        let weights = DevWeights::load(&dev, model, drafting, rope_positions)?;
+        let mut proj = 0u32;
+        let mut layers: Vec<&super::weights::LayerW> = weights.layers.iter().collect();
+        if let Some(mtp) = &weights.mtp {
+            layers.push(&mtp.layer);
+        }
+        for l in &layers {
+            proj = proj.max(l.moe.proj.n).max(match &l.block {
+                BlockW::DeltaNet(w) => w.proj.n,
+                BlockW::Attention(w) => w.proj.n,
+            });
+        }
+        let bs = cfg.block_size;
+        let dims = Dims {
+            hidden: u32of(c.hidden_size, "hidden")?,
+            streams: u32of(c.streams, "streams")?,
+            rank: u32of(c.mixer_rank, "mixer rank")?,
+            vocab: u32of(c.vocab_size, "vocabulary")?,
+            eps: c.rms_norm_eps,
+            q_heads: u32of(a.num_q_heads, "query heads")?,
+            kv_heads: u32of(a.num_kv_heads, "kv heads")?,
+            head_dim: u32of(a.head_dim, "head dim")?,
+            rotary: u32of(a.rotary_dim, "rotary")?,
+            scale: a.softmax_scale,
+            k_heads: u32of(d.num_k_heads, "key heads")?,
+            v_heads: u32of(d.num_v_heads, "value heads")?,
+            k_dim: u32of(d.k_head_dim, "key dim")?,
+            v_dim: u32of(d.v_head_dim, "value dim")?,
+            ix_heads: u32of(ix.num_heads, "index heads")?,
+            ix_dim: u32of(ix.head_dim, "index dim")?,
+            group: u32of(ix.group, "index group")?,
+            budget: u32of(ix.budget_groups, "index budget")?,
+            experts: u32of(m.num_experts, "experts")?,
+            top_k: u32of(m.top_k, "top k")?,
+            inter: u32of(m.intermediate, "expert width")?,
+            shared: u32of(m.shared_intermediate, "shared expert width")?,
+            norm_topk: m.norm_topk_prob,
+            ngram_size: u32of(ng.ngram_size, "n-gram size")?,
+            ng_heads_per: u32of(ng.heads_per_ngram, "n-gram heads")?,
+            ng_head_dim: u32of(ng.head_dim(), "n-gram head dim")?,
+            ng_width: u32of(ng.embed_dim, "n-gram width")?,
+            ng_taps: u32of(ng.conv_kernel, "n-gram taps")?,
+            ng_hist: u32of(ng.conv_history(), "n-gram history")?,
+            reset_token: ng.reset_token,
+            dn_layers,
+            injections,
+            groups: 0,
+            proj,
+        };
+        let w = dims.kv_width() as usize;
+        let g = dims.group as usize;
+        // The indexer keys of a block: per page of `group` positions and per layer, its
+        // raw keys and its compressed key.
+        let x_bytes = |layers: usize| bs as usize / g * layers * (g + 1) * ix.head_dim * 2;
+        let mut pools = Vec::new();
+        let groups = if drafting { 2 } else { 1 };
+        for gi in 0..groups {
+            let layers = if gi == TARGET { attn_layers } else { 1 };
+            let block_bytes = layers * 2 * bs as usize * w * 2;
+            let blocks = cfg.num_blocks as usize;
+            let data = Alloc::new(&dev, blocks * block_bytes)?;
+            let mut planes = vec![Plane::new(&dev, blocks, x_bytes(layers))?];
+            if gi == DRAFTER {
+                planes.push(Plane::new(&dev, blocks, dims.sw() as usize * 2)?);
+            }
+            pools.push(KvPool {
+                data,
+                block_bytes,
+                planes,
+                layers: u32of(layers, "layers")?,
+            });
+        }
+        let data_bytes = dims.data_bytes();
+        // Images a whole number of conv rows and of n-gram rows apart (and of 256 bytes),
+        // so the row copies address any image's histories as rows of one buffer.
+        let conv_row = dims.conv_dim() as usize * 4;
+        let ng_row = dims.sw() as usize * 4;
+        let image_stride = (data_bytes + 4).next_multiple_of(lcm(lcm(256, conv_row), ng_row));
+        let pools = Pools::new(
+            &dev,
+            pools,
+            PoolCounts {
+                num_blocks: cfg.num_blocks,
+                host_blocks: cfg.host_blocks,
+                state_buffers: cfg.state_buffers,
+                host_state_buffers: cfg.host_state_buffers,
+            },
+            data_bytes,
+            image_stride,
+        )?;
+        let slots_n = cfg.num_state_slots as usize;
+        let live = Alloc::new(&dev, slots_n * image_stride)?;
+        let tail_cap = bs - 1 + k;
+        let ring = slots_n * tail_cap.max(1) as usize;
+        let tails_conv = Alloc::new(&dev, dn_layers * ring * conv_row)?;
+        let tails_ab = Alloc::new(&dev, dn_layers * ring * 2 * dims.v_heads as usize * 4)?;
+        let tails_ng = Alloc::new(&dev, injections.max(1) * ring * ng_row)?;
+        let hiddens = Alloc::new(&dev, slots_n * (k as usize + 1) * dims.sw() as usize * 2)?;
+        let group = |name: &str, role, layers: usize| KvGroupSpec {
+            name: name.into(),
+            role,
+            attention: AttentionKind::Full,
+            num_layers: n32(layers),
+            num_kv_heads: dims.kv_heads,
+            head_dim_qk: dims.head_dim,
+            head_dim_v: dims.head_dim,
+            num_blocks: cfg.num_blocks,
+            host_blocks: cfg.host_blocks,
+            ratio: 1,
+            device: 0,
+            coverage: Coverage::All,
+        };
+        let mut kv_groups = vec![group("attention", KvRole::Target, attn_layers)];
+        if drafting {
+            kv_groups.push(group("mtp", KvRole::Drafter, 1));
+        }
+        let dn_bytes = dims.ngram_offset();
+        let mut state_groups = vec![StateGroupSpec {
+            name: "deltanet".into(),
+            num_layers: u32of(dn_layers, "layers")?,
+            device: 0,
+            image_bytes: (dn_bytes + 4) as u64,
+        }];
+        if injections > 0 {
+            state_groups.push(StateGroupSpec {
+                name: "ngram".into(),
+                num_layers: u32of(injections, "injections")?,
+                device: 0,
+                image_bytes: (data_bytes - dn_bytes) as u64,
+            });
+        }
+        let spec = ModelSpec {
+            vocab_size: dims.vocab,
+            sampleable_vocab_size: cfg.sampleable_vocab_size,
+            block_size: bs,
+            max_model_len: cfg.max_model_len,
+            kv_groups,
+            max_draft_tokens: k,
+            num_state_slots: cfg.num_state_slots,
+            buckets: cfg.buckets.clone(),
+            window_chain: None,
+            token_history: if injections > 0 {
+                u32of(ng.context(), "token history")?
+            } else {
+                0
+            },
+            state: Some(StateSpec {
+                groups: state_groups,
+                num_buffers: cfg.state_buffers,
+                host_buffers: cfg.host_state_buffers,
+                tail_positions: tail_cap,
+            }),
+        };
+        spec.validate()
+            .map_err(|e| CudaError::new(format!("spec: {e:?}")))?;
+        let width = spec.max_blocks_per_seq() as usize;
+        let mut dims = dims;
+        dims.groups = n32(width) * bs / dims.group;
+        let scratch = Scratch::new(&dev)?;
+        Ok(Self {
+            tables: vec![vec![vec![NULL_BLOCK; width]; groups]; slots_n],
+            slots: vec![SlotRec::default(); slots_n],
+            dev,
+            dims,
+            weights,
+            pools,
+            live,
+            tails_conv,
+            tails_ab,
+            tails_ng,
+            tail_cap,
+            hiddens,
+            spec,
+            cfg,
+            steps: 0,
+            scratch,
+            had_rows: false,
+            idle_scrubs: 0,
+            records: Vec::new(),
+        })
+    }
+
+    pub fn device(&self) -> &D {
+        &self.dev
+    }
+
+    pub fn config(&self) -> &Qwen4CudaExecutorConfig {
+        &self.cfg
+    }
+
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// Rows recorded since the last call.
+    pub fn take_records(&mut self) -> Vec<Qwen4DraftRecord> {
+        std::mem::take(&mut self.records)
+    }
+
+    /// Bytes of the weights on the device.
+    pub fn weight_bytes(&self) -> usize {
+        self.weights.bytes
+    }
+
+    fn state_addr(&self, b: u32) -> u64 {
+        self.pools.state_addr(b)
+    }
+
+    fn live_addr(&self, slot: Slot) -> u64 {
+        self.live.addr + u64::from(slot) * self.pools.image_stride as u64
+    }
+
+    fn slot_count(&self) -> usize {
+        self.cfg.num_state_slots as usize
+    }
+
+    /// Rows of one tail layer: every slot's ring.
+    fn tail_layer_rows(&self) -> usize {
+        self.slot_count() * self.tail_ring() as usize
+    }
+
+    /// Rows of a slot's tail ring: its capacity, at least one.
+    fn tail_ring(&self) -> u32 {
+        self.tail_cap.max(1)
+    }
+
+    fn tail_index(&self, slot: Slot, pos: u32) -> u32 {
+        slot * self.tail_ring() + pos % self.tail_ring()
+    }
+
+    /// A slot's tail rows of every layer and injection.
+    fn tail_ranges(&self, slot: Slot) -> Vec<(u64, usize)> {
+        let cap = self.tail_ring() as usize;
+        let layer_rows = self.tail_layer_rows();
+        let mut r = Vec::new();
+        for (arr, row, n) in [
+            (
+                &self.tails_conv,
+                self.dims.conv_dim() as usize * 4,
+                self.dims.dn_layers,
+            ),
+            (
+                &self.tails_ab,
+                2 * self.dims.v_heads as usize * 4,
+                self.dims.dn_layers,
+            ),
+            (
+                &self.tails_ng,
+                self.dims.sw() as usize * 4,
+                self.dims.injections,
+            ),
+        ] {
+            for l in 0..n {
+                let at = (l * layer_rows + slot as usize * cap) * row;
+                r.push((arr.addr + at as u64, cap * row));
+            }
+        }
+        r
+    }
+
+    fn hidden_range(&self, slot: Slot) -> (u64, usize) {
+        let row = (self.cfg.draft_tokens as usize + 1) * self.dims.sw() as usize * 2;
+        (self.hiddens.addr + (slot as usize * row) as u64, row)
+    }
+
+    fn block_of(&self, slot: Slot, group: usize, pos: u32) -> u32 {
+        let b = self.tables[slot as usize][group][(pos / self.cfg.block_size) as usize];
+        assert_ne!(
+            b, NULL_BLOCK,
+            "slot {slot} group {group} position {pos}: unmapped block"
+        );
+        b
+    }
+
+    /// A block this slot may write: mapped by no other slot.
+    fn writable_block(&self, slot: Slot, group: usize, pos: u32) -> u32 {
+        let b = self.block_of(slot, group, pos);
+        let idx = (pos / self.cfg.block_size) as usize;
+        let shared = self
+            .tables
+            .iter()
+            .enumerate()
+            .any(|(s, t)| s != slot as usize && t[group][idx] == b);
+        assert!(
+            !shared,
+            "slot {slot} group {group} position {pos}: write to a shared block"
+        );
+        assert!(
+            !self.pools.is_encrypted(n32(group), b),
+            "slot {slot}: write to an encrypted block"
+        );
+        b
+    }
+
+    /// The source a slot's recurrences start from for positions up to `upto`.
+    fn source(&self, slot: Slot, upto: u32, writes_after: u32) -> (Src, u32) {
+        source(
+            self.cfg.strategy,
+            &self.pools,
+            slot,
+            &self.slots[slot as usize],
+            upto,
+            writes_after,
+        )
+    }
+
+    /// The target's streams at `pos` for `slot`: what its last row kept, or the tap of
+    /// the drafter block ending there (after a resume).
+    fn hidden_before(&self, slot: Slot, pos: u32) -> (u32, u32) {
+        let k1 = self.cfg.draft_tokens + 1;
+        if let Some(i) = self.slots[slot as usize]
+            .hiddens
+            .iter()
+            .position(|&q| q == pos)
+        {
+            return (buf::H_KEPT, slot * k1 + n32(i));
+        }
+        (buf::H_TAPS, self.block_of(slot, DRAFTER, pos))
+    }
+}
+
+// ---- memory and maintenance ----
+
+impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
+    fn reset_slot(&mut self, slot: Slot) -> Result<()> {
+        let s = slot as usize;
+        for g in &mut self.tables[s] {
+            g.fill(NULL_BLOCK);
+        }
+        self.slots[s] = SlotRec::default();
+        let (h, hn) = self.hidden_range(slot);
+        // SAFETY: the slot's own ranges of the live images, tails and kept streams.
+        unsafe {
+            self.dev
+                .zero(self.live_addr(slot), self.pools.image_stride)?;
+            for (a, n) in self.tail_ranges(slot) {
+                self.dev.zero(a, n)?;
+            }
+            self.dev.zero(h, hn)?;
+        }
+        Ok(())
+    }
+
+    fn set_tag(&mut self, b: u32, len: u32) -> Result<()> {
+        self.pools.set_tag(&self.dev, b, len)
+    }
+
+    /// The state at `len` for `slot` into `buffer`: the slot's source folded over its
+    /// tail, no tokens run.
+    fn save_state(&mut self, slot: Slot, len: u32, buffer: u32) -> Result<()> {
+        let (base, _) = self.slots[slot as usize]
+            .base
+            .expect("a state saved from a slot that holds none");
+        assert!(
+            len.is_multiple_of(self.cfg.block_size),
+            "a state saved off a boundary"
+        );
+        assert!(
+            buffer == base || self.pools.state_is_free(buffer),
+            "state buffer {buffer}: saved into while it holds a state"
+        );
+        let (src, src_pos) = self.source(slot, len, len + 1);
+        let run = Run {
+            slot,
+            start: len,
+            host: Vec::new(),
+            contexts: Vec::new(),
+            src,
+            src_pos,
+            writes: vec![(len, buffer)],
+            live_store: false,
+            tail_from: u32::MAX,
+            kv: false,
+        };
+        self.had_rows = true;
+        let runs = [run];
+        self.reserve(&self.need_of(&runs, 0, 0, 0))?;
+        self.zero_status()?;
+        let (at, words) = self.target_at(&runs);
+        let tb = self.upload_table(B::Tb, &words)?;
+        self.fold_program(&at, tb)?;
+        self.check_status("state save")?;
+        self.set_tag(buffer, len)
+    }
+
+    fn maintain(&mut self, step: &StepInput) -> Result<()> {
+        crate::pools::maintain(self, step)
+    }
+}
+
+impl<D: Qwen4Device> Maintained for Qwen4CudaExecutor<D> {
+    type Dev = D;
+
+    fn parts(&mut self) -> (&D, &mut Pools) {
+        (&self.dev, &mut self.pools)
+    }
+
+    fn save_state(&mut self, slot: Slot, len: u32, buffer: u32) -> Result<()> {
+        Qwen4CudaExecutor::save_state(self, slot, len, buffer)
+    }
+
+    fn reset_slot(&mut self, slot: Slot) -> Result<()> {
+        Qwen4CudaExecutor::reset_slot(self, slot)
+    }
+}
+
+// ---- the step ----
+
+/// One row of a step.
+#[derive(Clone, Debug)]
+struct Row {
+    slot: Slot,
+    c: u32,
+    toks: Vec<u32>,
+    k: u32,
+    sample: bool,
+    params: SamplingParams,
+    /// The n-gram context before the row's first token.
+    context: Vec<u32>,
+    run: Run,
+    /// The new base `(buffer, len)` after the row's writes.
+    new_base: (u32, u32),
+    /// The drafter's streams input for its row at `c`: a kept row or a tap.
+    hidden_before: Option<(u32, u32)>,
+}
+
+impl Row {
+    fn p(&self) -> u32 {
+        self.c + n32(self.toks.len()) - 1
+    }
+    fn e(&self) -> u32 {
+        self.p() + 1
+    }
+}
+
+/// Per token of `toks` from `ctx`, its context, flattened.
+fn contexts_of(ctx: &[u32], toks: &[u32]) -> Vec<u32> {
+    let mut c = ctx.to_vec();
+    let mut out = Vec::with_capacity(toks.len() * c.len());
+    for &t in toks {
+        out.extend_from_slice(&c);
+        advance_context(&mut c, t);
+    }
+    out
+}
+
+impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
+    fn row_of(&self, step: &StepInput, i: usize, e: &SeqEntry, writes: Vec<StateWrite>) -> Row {
+        assert!(e.num_tokens >= 1, "a row needs at least one host token");
+        let start = e.token_start as usize;
+        let end = start + e.num_tokens as usize;
+        for (j, &pos) in step.positions[start..end].iter().enumerate() {
+            assert_eq!(
+                pos,
+                e.context_len + n32(j),
+                "positions disagree with context_len"
+            );
+        }
+        let p = e.context_len + e.num_tokens - 1;
+        let k = if e.sample { e.num_drafts } else { 0 };
+        assert!(
+            k <= self.cfg.draft_tokens,
+            "{k} drafts requested; the executor drafts {}",
+            self.cfg.draft_tokens
+        );
+        assert!(
+            p > 0 || k == 0,
+            "slot {}: {k} drafts requested at position 0",
+            e.slot
+        );
+        let h = self.spec.token_history as usize;
+        let context: Vec<u32> = step.aux.history_ids[i * h..(i + 1) * h]
+            .iter()
+            .enumerate()
+            .map(|(j, &t)| {
+                if (e.context_len as usize + j) < h {
+                    self.dims.reset_token
+                } else {
+                    t
+                }
+            })
+            .collect();
+        let base = step.aux.state_rows[i];
+        let toks = step.token_ids[start..end].to_vec();
+        Row {
+            slot: e.slot,
+            c: e.context_len,
+            k,
+            sample: e.sample,
+            params: e.sampling,
+            run: Run {
+                slot: e.slot,
+                start: e.context_len,
+                host: toks.clone(),
+                contexts: contexts_of(&context, &toks),
+                src: Src::Zero,
+                src_pos: 0,
+                writes: writes.iter().map(|w| (w.len, w.buffer)).collect(),
+                live_store: true,
+                tail_from: 0,
+                kv: true,
+            },
+            context,
+            toks,
+            new_base: writes
+                .last()
+                .map_or((base.base, base.base_len), |w| (w.buffer, w.len)),
+            hidden_before: None,
+        }
+    }
+
+    /// Checks a row's base and writes as the reference executor does, starts a fresh
+    /// slot at its base, and fixes the row's source and drafter input.
+    fn check_row(&mut self, row: &mut Row, base: StateRow) {
+        let slot = row.slot;
+        let bs = self.cfg.block_size;
+        let StateRow { base, base_len } = base;
+        let rec = &mut self.slots[slot as usize];
+        match rec.base {
+            Some(b) => assert_eq!(
+                b,
+                (base, base_len),
+                "slot {slot}: the row's base is not the slot's"
+            ),
+            None => {
+                assert_eq!(
+                    row.c, base_len,
+                    "slot {slot}: a fresh slot starts at its base"
+                );
+                rec.base = Some((base, base_len));
+                rec.tail_len = 0;
+                rec.live_pos = None;
+            }
+        }
+        assert!(
+            base_len.is_multiple_of(bs) && base_len <= row.c,
+            "slot {slot}: base off a boundary"
+        );
+        let writes = &row.run.writes;
+        for (i, &(len, buffer)) in writes.iter().enumerate() {
+            assert!(
+                len > base_len && len <= row.e() && len.is_multiple_of(bs),
+                "slot {slot}: a state write at {len} outside ({base_len}, {}]",
+                row.e()
+            );
+            assert!(i == 0 || writes[i - 1].0 < len, "state writes out of order");
+            assert!(
+                buffer != NULL_STATE && buffer < self.cfg.state_buffers,
+                "a state write into buffer {buffer}"
+            );
+            if buffer == base {
+                assert_eq!(
+                    i + 1,
+                    writes.len(),
+                    "slot {slot}: its base overwritten early"
+                );
+            } else {
+                assert!(
+                    self.pools.state_is_free(buffer),
+                    "state buffer {buffer}: written while it holds a state"
+                );
+            }
+        }
+        let first_write = writes.first().map_or(u32::MAX, |w| w.0);
+        let (src, src_pos) = self.source(slot, row.c, first_write);
+        row.run.src = src;
+        row.run.src_pos = src_pos;
+        row.run.tail_from = row.new_base.1;
+        if self.cfg.draft_tokens > 0 && row.c >= 1 {
+            row.hidden_before = Some(self.hidden_before(slot, row.c - 1));
+        }
+    }
+
+    fn zero_status(&self) -> Result<()> {
+        // SAFETY: the read-back's status word.
+        unsafe { self.dev.zero(self.status_addr(), 4) }
+    }
+
+    fn check_status(&self, what: &str) -> Result<()> {
+        let s = self.read_u32s(self.status_addr(), 1)?[0];
+        if s != 0 {
+            return Err(CudaError::new(format!("{what} status {s:#x}")));
+        }
+        Ok(())
+    }
+
+    fn step(&mut self, step: &StepInput) -> Result<StepOutput> {
+        self.maintain(step)?;
+        for u in &step.table_updates {
+            assert!(
+                (u.group as usize) < self.pools.kv.len(),
+                "a table update names group {}",
+                u.group
+            );
+            self.tables[u.slot as usize][u.group as usize][u.index as usize] = u.block;
+        }
+        assert_eq!(
+            step.aux.state_rows.len(),
+            step.seqs.len(),
+            "every row names its state base"
+        );
+        assert_eq!(
+            step.aux.history_ids.len(),
+            step.seqs.len() * self.spec.token_history as usize,
+            "every row carries its token history"
+        );
+        let mut by_row: HashMap<u32, Vec<StateWrite>> = HashMap::new();
+        let mut written = HashSet::new();
+        for w in &step.aux.state_writes {
+            assert!(
+                written.insert(w.buffer),
+                "state buffer {} written twice",
+                w.buffer
+            );
+            by_row.entry(w.row).or_default().push(*w);
+        }
+        for (i, r) in step.aux.state_rows.iter().enumerate() {
+            if r.base != NULL_STATE {
+                let foreign = step
+                    .aux
+                    .state_writes
+                    .iter()
+                    .any(|w| w.buffer == r.base && w.row as usize != i);
+                assert!(
+                    !foreign,
+                    "state buffer {}: written while another row reads it",
+                    r.base
+                );
+            }
+        }
+        let mut rows: Vec<Row> = Vec::with_capacity(step.seqs.len());
+        for (i, e) in step.seqs.iter().enumerate() {
+            rows.push(self.row_of(step, i, e, by_row.remove(&n32(i)).unwrap_or_default()));
+        }
+        for (i, row) in rows.iter_mut().enumerate() {
+            self.check_row(row, step.aux.state_rows[i]);
+        }
+        let stride = self.spec.max_draft_tokens + 1;
+        if rows.is_empty() {
+            if std::mem::take(&mut self.had_rows) {
+                self.idle_scrub()?;
+            }
+            return Ok(StepOutput {
+                tokens: Vec::new(),
+                stride,
+                num_tokens: Vec::new(),
+                logits: step.return_logits.then(Vec::new),
+            });
+        }
+        self.had_rows = true;
+        let produced = self.run_rows(&rows)?;
+
+        let mut out = StepOutput {
+            tokens: vec![0; rows.len() * stride as usize],
+            stride,
+            num_tokens: vec![0; rows.len()],
+            logits: step.return_logits.then(Vec::new),
+        };
+        let vocab = self.dims.vocab as usize;
+        for (i, (toks, logit_rows)) in produced.iter().enumerate() {
+            let base = i * stride as usize;
+            out.tokens[base..base + toks.len()].copy_from_slice(toks);
+            out.num_tokens[i] = n32(toks.len());
+            if let Some(l) = out.logits.as_mut() {
+                let mut v = Vec::new();
+                for &lr in logit_rows {
+                    let at = self.s(B::Lt) + (lr as usize * vocab * 4) as u64;
+                    let w = self.read_u32s(at, vocab)?;
+                    v.push(w.into_iter().map(f32::from_bits).collect());
+                }
+                l.push(v);
+            }
+        }
+        for r in &rows {
+            for &(len, b) in &r.run.writes {
+                self.set_tag(b, len)?;
+            }
+        }
+        let drafting = self.cfg.draft_tokens > 0;
+        for r in &rows {
+            let (nb, nl) = r.new_base;
+            let rec = &mut self.slots[r.slot as usize];
+            rec.base = Some((nb, nl));
+            rec.tail_len = r.e() + r.k - nl;
+            assert!(
+                rec.tail_len <= self.tail_cap,
+                "slot {}: a tail past its capacity",
+                r.slot
+            );
+            rec.live_pos = (self.cfg.strategy == StateStrategy::Live).then_some(r.e());
+            if drafting {
+                rec.hiddens = (r.p()..=r.p() + r.k).collect();
+            }
+        }
+        Ok(out)
+    }
+
+    /// The step's stages over `rows`; per row its produced tokens and the head rows of
+    /// their logits.
+    fn run_rows(&mut self, rows: &[Row]) -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
+        let drafting = self.cfg.draft_tokens > 0;
+        let bs = self.cfg.block_size;
+        let k1 = self.cfg.draft_tokens + 1;
+        let draft_rows: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].k > 0).collect();
+        let nd = draft_rows.len();
+        let width = rows.iter().map(|r| r.k).max().unwrap_or(0);
+        let runs_a: Vec<Run> = rows.iter().map(|r| r.run.clone()).collect();
+        let mut t_first = Vec::with_capacity(rows.len());
+        let mut t = 0u32;
+        for r in rows {
+            t_first.push(t);
+            t += n32(r.toks.len());
+        }
+        // The head rows: every sampled row's last host position, then every draft.
+        let mut head_a = Vec::new();
+        let mut head_of = vec![None; rows.len()];
+        for (i, r) in rows.iter().enumerate() {
+            if r.sample {
+                head_of[i] = Some(n32(head_a.len()));
+                head_a.push(t_first[i] + r.p() - r.c);
+            }
+        }
+        let hosts = n32(head_a.len());
+        let mut first_draft = vec![0u32; rows.len()];
+        let mut drafts_total = 0;
+        for &i in &draft_rows {
+            first_draft[i] = drafts_total;
+            drafts_total += rows[i].k;
+        }
+        // The drafter's rows over every row's host positions from 1.
+        let mut lead = Vec::new();
+        let mut lead_head = vec![0u32; nd];
+        if drafting {
+            let mut d = 0;
+            for (i, r) in rows.iter().enumerate() {
+                for s in r.c.max(1)..=r.p() {
+                    let hidden = if s == r.c {
+                        r.hidden_before.expect("a hidden state before the row")
+                    } else {
+                        (buf::H_TARGET, t_first[i] + s - 1 - r.c)
+                    };
+                    let head = (r.k > 0 && s == r.p()).then(|| {
+                        lead_head[d] = n32(lead.len());
+                        d += 1;
+                        n32(d - 1)
+                    });
+                    lead.push(DraftRow {
+                        slot: r.slot,
+                        s,
+                        token: r.toks[(s - r.c) as usize],
+                        hidden,
+                        head,
+                    });
+                }
+            }
+        }
+        let b_runs: Vec<usize> = draft_rows.clone();
+        let rows_b: usize = draft_rows.iter().map(|&i| rows[i].k as usize).sum();
+        let need = self.need_of(
+            &runs_a,
+            rows_b + 3 * b_runs.len(),
+            lead.len().max(rows_b),
+            (hosts + drafts_total) as usize,
+        );
+        let mut need = need;
+        need.samples = need
+            .samples
+            .max(rows.len())
+            .max(draft_rows.iter().map(|&i| rows[i].k as usize + 1).sum());
+        need.drafting = nd;
+        need.staged = need.staged.max(rows_b);
+        need.conv_rows = need.conv_rows.max(rows_b + 3 * nd);
+        need.ng_rows = need.ng_rows.max(rows_b + self.dims.ng_hist as usize * nd);
+        self.reserve(&need)?;
+        self.zero_status()?;
+
+        // The target over the host tokens, and the head over the sampled rows.
+        let (at, words) = self.target_at(&runs_a);
+        let tb = self.upload_table(B::Tb, &words)?;
+        self.target_forward(&at, tb)?;
+        self.head(&head_a, 0)?;
+
+        // The drafter over the host positions, the first drafts, the taps and kept
+        // streams at the host positions.
+        let dn = n32(nd);
+        let mut drafts: Vec<Vec<u32>> = vec![Vec::new(); rows.len()];
+        let mut chain_logits: Vec<Vec<Vec<f32>>> = vec![Vec::new(); nd];
+        if drafting {
+            if !lead.is_empty() {
+                self.drafter_rows(&lead, dn == 0)?;
+            }
+            if nd > 0 {
+                let draws: Vec<_> = draft_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(d, &i)| {
+                        let r = &rows[i];
+                        crate::sampler::SampleRow::new(&r.params, r.p() + 1, n32(d))
+                    })
+                    .collect();
+                if self.cfg.record {
+                    for (d, l) in chain_logits.iter_mut().enumerate() {
+                        l.push(self.drafter_logits(d)?);
+                    }
+                }
+                self.draw(&draws, 0, nd)?;
+            }
+            let mut keep = Vec::new();
+            for (i, r) in rows.iter().enumerate() {
+                for q in r.c..=r.p() {
+                    if (q + 1).is_multiple_of(bs) {
+                        let b = self.writable_block(r.slot, DRAFTER, q);
+                        keep.push((buf::H_TARGET, t_first[i] + q - r.c, buf::H_TAPS, b));
+                    }
+                }
+                keep.push((
+                    buf::H_TARGET,
+                    t_first[i] + r.p() - r.c,
+                    buf::H_KEPT,
+                    r.slot * k1,
+                ));
+            }
+            self.copy_hidden(&keep)?;
+            // The chain: depth `j` from the drafts of depth `j - 1` and the drafter's
+            // streams there.
+            let mut prev: Vec<u32> = (0..dn).map(|d| lead_head[d as usize]).collect();
+            for j in 1..width {
+                let lanes = self.read_u32s(self.s(B::Lanes) + u64::from((j - 1) * dn) * 4, nd)?;
+                let mut chain = Vec::new();
+                let mut now = vec![0u32; nd];
+                for (d, &i) in draft_rows.iter().enumerate() {
+                    let r = &rows[i];
+                    if r.k > j {
+                        now[d] = n32(chain.len());
+                        chain.push(DraftRow {
+                            slot: r.slot,
+                            s: r.p() + j,
+                            token: lanes[d],
+                            hidden: (buf::H_DRAFT, prev[d]),
+                            head: Some(n32(chain.len())),
+                        });
+                    }
+                }
+                self.drafter_rows(&chain, false)?;
+                let draws: Vec<_> = draft_rows
+                    .iter()
+                    .enumerate()
+                    .map(|(d, &i)| {
+                        let r = &rows[i];
+                        let row = if r.k > j { now[d] } else { 0 };
+                        crate::sampler::SampleRow::new(&r.params, r.p() + 1 + j, row)
+                    })
+                    .collect();
+                if self.cfg.record {
+                    for (d, &i) in draft_rows.iter().enumerate() {
+                        if rows[i].k > j {
+                            chain_logits[d].push(self.drafter_logits(now[d] as usize)?);
+                        }
+                    }
+                }
+                self.draw(&draws, j as usize, nd)?;
+                prev = now;
+            }
+            if nd > 0 {
+                let lanes = self.read_u32s(self.s(B::Lanes), width as usize * nd)?;
+                for (d, &i) in draft_rows.iter().enumerate() {
+                    drafts[i] = (0..rows[i].k)
+                        .map(|j| lanes[(j * dn) as usize + d])
+                        .collect();
+                    if self.cfg.record {
+                        self.records.push(Qwen4DraftRecord {
+                            slot: rows[i].slot,
+                            drafts: drafts[i].clone(),
+                            chain_logits: std::mem::take(&mut chain_logits[d]),
+                        });
+                    }
+                }
+            }
+        }
+
+        // The target over the drafts, from the state after the host tokens.
+        let mut tb_first = vec![0u32; rows.len()];
+        if nd > 0 {
+            let mut runs_b = Vec::with_capacity(nd);
+            let mut t = 0;
+            for &i in &draft_rows {
+                let r = &rows[i];
+                let mut ctx = r.context.clone();
+                for &x in &r.toks {
+                    advance_context(&mut ctx, x);
+                }
+                tb_first[i] = t;
+                t += r.k;
+                runs_b.push(Run {
+                    slot: r.slot,
+                    start: r.e(),
+                    contexts: contexts_of(&ctx, &drafts[i]),
+                    host: drafts[i].clone(),
+                    src: Src::Live(r.slot),
+                    src_pos: r.e(),
+                    writes: Vec::new(),
+                    live_store: false,
+                    tail_from: r.new_base.1,
+                    kv: true,
+                });
+            }
+            let (at, words) = self.target_at(&runs_b);
+            let tb = self.upload_table(B::Tb, &words)?;
+            self.target_forward(&at, tb)?;
+            let head_b: Vec<u32> = (0..t).collect();
+            self.head(&head_b, hosts)?;
+        }
+
+        // Plain draws and acceptance.
+        let mut plain = Vec::new();
+        let mut plain_of = vec![None; rows.len()];
+        let mut targets = Vec::new();
+        let mut accept = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            let Some(h) = head_of[i] else { continue };
+            if r.k == 0 {
+                plain_of[i] = Some(plain.len());
+                plain.push(crate::sampler::SampleRow::new(&r.params, r.p() + 1, h));
+            } else {
+                let first = n32(targets.len());
+                targets.push(crate::sampler::SampleRow::new(&r.params, r.p() + 1, h));
+                for j in 0..r.k {
+                    targets.push(crate::sampler::SampleRow::new(
+                        &r.params,
+                        r.p() + 1,
+                        hosts + first_draft[i] + j,
+                    ));
+                }
+                accept.push((
+                    crate::sampler::SampleRow::new(&r.params, r.p() + 1, 0),
+                    first,
+                    r.k,
+                ));
+            }
+        }
+        self.sample(&plain, &targets, &accept, nd)?;
+        let rb_len = 1 + plain.len() + accept.len() * (k1 as usize + 1);
+        let rb = self.read_u32s(self.s(B::Rb), rb_len)?;
+        if rb[0] != 0 {
+            return Err(CudaError::new(format!("step status {:#x}", rb[0])));
+        }
+        let out_at = 1 + plain.len();
+        let counts_at = out_at + accept.len() * k1 as usize;
+        let mut produced = Vec::with_capacity(rows.len());
+        let mut accepted = vec![0u32; rows.len()];
+        let mut d = 0;
+        for (i, r) in rows.iter().enumerate() {
+            let toks: Vec<u32> = if !r.sample {
+                Vec::new()
+            } else if r.k > 0 {
+                let n = rb[counts_at + d] as usize;
+                assert!(n >= 1 && n <= r.k as usize + 1, "accepted {n} tokens");
+                let t = rb[out_at + d * k1 as usize..out_at + d * k1 as usize + n].to_vec();
+                d += 1;
+                t
+            } else {
+                vec![rb[1 + plain_of[i].expect("a plain row")]]
+            };
+            accepted[i] = n32(toks.len().saturating_sub(1));
+            let logit_rows = (0..n32(toks.len()))
+                .map(|j| {
+                    if j == 0 {
+                        head_of[i].expect("a sampled row")
+                    } else {
+                        hosts + first_draft[i] + j - 1
+                    }
+                })
+                .collect();
+            produced.push((toks, logit_rows));
+        }
+
+        // The drafter's canonical rows at the accepted drafts, the drafts' taps and kept
+        // streams.
+        if drafting && nd > 0 {
+            let mut rewrite = Vec::new();
+            let mut keep = Vec::new();
+            for &i in &draft_rows {
+                let r = &rows[i];
+                let streams = |pos: u32| {
+                    if pos == r.p() {
+                        (buf::H_KEPT, r.slot * k1)
+                    } else {
+                        (buf::H_TARGET, tb_first[i] + pos - r.e())
+                    }
+                };
+                for a in 0..accepted[i] {
+                    rewrite.push(DraftRow {
+                        slot: r.slot,
+                        s: r.e() + a,
+                        token: drafts[i][a as usize],
+                        hidden: streams(r.p() + a),
+                        head: None,
+                    });
+                }
+                for q in r.e()..=r.p() + accepted[i] {
+                    if (q + 1).is_multiple_of(bs) {
+                        let (hb, hr) = streams(q);
+                        keep.push((hb, hr, buf::H_TAPS, self.writable_block(r.slot, DRAFTER, q)));
+                    }
+                }
+                for j in 1..=r.k {
+                    let (hb, hr) = streams(r.p() + j);
+                    keep.push((hb, hr, buf::H_KEPT, r.slot * k1 + j));
+                }
+            }
+            if !rewrite.is_empty() {
+                self.drafter_rows(&rewrite, true)?;
+            }
+            self.copy_hidden(&keep)?;
+        }
+        self.check_status("step")?;
+        Ok(produced)
+    }
+
+    /// Zeroes every buffer a step leaves its working data in: the scratch. Run by the
+    /// first rowless step after a step with rows.
+    fn idle_scrub(&mut self) -> Result<()> {
+        for (a, n) in self.scratch.ranges() {
+            // SAFETY: ranges of live allocations of this executor.
+            unsafe { self.dev.zero(a, n)? };
+        }
+        self.scratch.scrubbed();
+        self.idle_scrubs += 1;
+        self.dev.synchronize()
+    }
+
+    /// Zeroes every allocation that can hold request data, whole, and waits for it: the
+    /// scratch, the KV pools with their indexer keys and taps, the state buffers, every
+    /// slot's live image, tail and kept streams, and the host tier. Every block, buffer
+    /// and slot is left as a new executor's: for teardown (dropping the executor runs it)
+    /// and tests. On a device error the host tier is still zeroed, and the first error is
+    /// returned.
+    pub fn scrub_all(&mut self) -> Result<()> {
+        self.scratch.scrubbed();
+        let mut ranges = self.scratch.ranges();
+        ranges.extend(self.pools.device_ranges());
+        for a in [
+            &self.live,
+            &self.tails_conv,
+            &self.tails_ab,
+            &self.tails_ng,
+            &self.hiddens,
+        ] {
+            ranges.push((a.addr, a.bytes));
+        }
+        let mut device = Ok(());
+        for (a, n) in ranges {
+            // SAFETY: ranges of live allocations of this executor.
+            device = device.and(unsafe { self.dev.zero(a, n) });
+        }
+        let drained = self.dev.synchronize();
+        // SAFETY: the queue has drained, or the device failed and runs nothing, so no
+        // copy reads or writes the host tier.
+        unsafe { self.pools.scrub_host() };
+        device.and(drained)?;
+        for slot in &mut self.tables {
+            for g in slot {
+                g.fill(NULL_BLOCK);
+            }
+        }
+        self.slots.fill(SlotRec::default());
+        self.pools.forget_device();
+        self.had_rows = false;
+        Ok(())
+    }
+
+    /// Idle scrubs run so far.
+    pub fn idle_scrubs(&self) -> u64 {
+        self.idle_scrubs
+    }
+}
+
+/// Dropping the executor zeroes everything [`Qwen4CudaExecutor::scrub_all`] covers before
+/// the memory is freed. Best effort: on a failed device the device writes fail too; the
+/// host tier is zeroed all the same.
+impl<D: Qwen4Device> Drop for Qwen4CudaExecutor<D> {
+    fn drop(&mut self) {
+        let _ = self.scrub_all();
+    }
+}
+
+impl<D: Qwen4Device> Executor for Qwen4CudaExecutor<D> {
+    fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+
+    fn execute(&mut self, step: &StepInput) -> std::result::Result<StepOutput, ExecutorError> {
+        self.steps += 1;
+        if n32(step.seqs.len()) > step.bucket.max_seqs
+            || step.query_tokens() > step.bucket.max_tokens
+        {
+            return Err(ExecutorError("batch exceeds its bucket".into()));
+        }
+        self.step(step).map_err(ex)
+    }
+}
+
+// ---- what the tests read back ----
+
+impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
+    fn read_words(&self, addr: u64, bytes: usize) -> Vec<u32> {
+        self.read_u32s(addr, bytes / 4).expect("download")
+    }
+
+    /// A state buffer's image as words, in its cipher's order: the data, then the tag
+    /// (the reference executor's `block_image` of the state pool, word for word).
+    pub fn state_image(&self, b: u32) -> Vec<u32> {
+        let data = self.pools.data_bytes;
+        let mut w = self.read_words(self.state_addr(b), data);
+        w.extend(self.read_words(self.state_addr(b) + data as u64, 4));
+        w
+    }
+
+    /// Whether a block (or a state buffer, at the state pool's index) is all zero bytes
+    /// and not encrypted.
+    pub fn block_is_zero(&self, group: u32, b: u32) -> bool {
+        !self.block_is_encrypted(group, b)
+            && self
+                .pools
+                .block_ranges(group, b)
+                .into_iter()
+                .all(|(a, n)| self.read_words(a, n).iter().all(|&x| x == 0))
+    }
+
+    pub fn block_is_encrypted(&self, group: u32, b: u32) -> bool {
+        self.pools.is_encrypted(group, b)
+    }
+
+    pub fn host_block_is_zero(&self, group: u32, host: u32) -> bool {
+        self.pools.host_block_is_zero(group, host)
+    }
+
+    pub fn host_block_is_encrypted(&self, group: u32, host: u32) -> bool {
+        self.pools.host_is_encrypted(group, host)
+    }
+
+    /// Whether every buffer the idle scrub covers reads back zero.
+    pub fn scratch_is_zero(&self) -> bool {
+        self.scratch
+            .ranges()
+            .into_iter()
+            .all(|(a, n)| self.read_words(a, n & !3).iter().all(|&x| x == 0))
+    }
+
+    /// Whether a slot holds no per-sequence state: no block mapped, no base, and its live
+    /// image, tail and kept streams all zero.
+    pub fn slot_state_is_zero(&self, slot: Slot) -> bool {
+        let s = slot as usize;
+        let (h, hn) = self.hidden_range(slot);
+        self.tables[s].iter().flatten().all(|&b| b == NULL_BLOCK)
+            && self.slots[s].base.is_none()
+            && self
+                .read_words(self.live_addr(slot), self.pools.image_stride)
+                .iter()
+                .all(|&x| x == 0)
+            && self
+                .tail_ranges(slot)
+                .into_iter()
+                .all(|(a, n)| self.read_words(a, n).iter().all(|&x| x == 0))
+            && self.read_words(h, hn).iter().all(|&x| x == 0)
+    }
+
+    /// The state pool's index in maintenance.
+    pub fn state_pool_index(&self) -> u32 {
+        self.pools.state_pool()
+    }
+}
