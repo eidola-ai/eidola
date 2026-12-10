@@ -10,6 +10,7 @@
 #          whole_compare whole_health whole_generate serve_b serve_b_mtp
 #          serve_c serve_c_mtp summary
 #   named only: pinned serve_depths serve_b_eager serve_profile qwen4_bench
+#               node_equal node_serve
 #
 # - `fetch`, `tokens`, `pinned`: the model crate's golden/qwen4/full_session.sh
 #   on this machine: the checkpoint into $CHECKPOINT (every file hashed against
@@ -42,7 +43,19 @@
 # - `serve_b_eager` (named only): workload B drafting three, graphs off;
 # - `serve_profile` (named only): Nsight Systems over workload B at
 #   concurrency 1 and 64 drafting three: $OUT/nsys;
-# - `qwen4_bench` (named only): as in qwen4_probe_session.sh.
+# - `qwen4_bench` (named only): as in qwen4_probe_session.sh;
+# - `node_equal` (named only): eidola-server-engine's device test
+#   `real_qwen4_serves_what_the_executor_computes`, the node booted on
+#   $CHECKPOINT in its profile with three drafts and graphs on, its answers to
+#   the health prompts equal to the engine core's over the same executor;
+# - `node_serve` (named only): the node's binary booted on $CHECKPOINT at the
+#   committed deployment's sizing ($DEPLOYMENT's measured environment with
+#   this machine's weights, kernels, storage, bind address, token and $GPU_CC,
+#   and $NODE_SET's NAME=VALUE pairs), then through its HTTP API
+#   (`qwen4_node.py check`): the health prompts, a short eval, and a burst of
+#   $NODE_BURST requests of about 1,800 tokens (by default MAX_SEQS) with the
+#   device's memory sampled, the pools and step scratch bound it logged:
+#   $OUT/node_serve.json, the node's log in $OUT/logs/node_serve.server.log.
 #
 # PROMPTS, when set, names the reference runs' tokenised prompts (`{"b": [...],
 # "conversations": [...]}`); without it the prompts are seeded random ids, on
@@ -66,7 +79,15 @@ MTP_DEPTH="${MTP_DEPTH:-3}"
 WHOLE_PATH="${WHOLE_PATH:-replay}"
 GOLDEN="$REPO/crates/eidola-engine-model/golden/qwen4/full_session.sh"
 HASHES="$REPO/crates/eidola-engine-model/golden/qwen4/upstream-sha256.json"
-export CHECKPOINT PROMPTS CONCURRENCY MTP_DEPTH WHOLE_PATH GOLDEN HASHES
+DEPLOYMENT="${DEPLOYMENT:-$REPO/deploy/engine/qwen4-35b-a3b/b200x1/tinfoil-config.yml}"
+NODE_TOOL="$HERE/qwen4_node.py"
+NODE_PORT="${NODE_PORT:-8091}"
+NODE_BURST="${NODE_BURST:-}"
+NODE_SET="${NODE_SET:-}"
+GPU_CC="${GPU_CC:-not-required}"
+PY="${PY:-python3}"
+export CHECKPOINT PROMPTS CONCURRENCY MTP_DEPTH WHOLE_PATH GOLDEN HASHES DEPLOYMENT NODE_TOOL \
+    NODE_PORT NODE_BURST NODE_SET GPU_CC PY
 
 # golden <steps...>: the model crate's session on this machine, its logs kept.
 golden() {
@@ -144,6 +165,73 @@ serve_profile() {
     done
 }
 
+# The deployment's weights hash, or $WEIGHTS_SHA256.
+node_weights() {
+    if [ -n "${WEIGHTS_SHA256:-}" ]; then echo "$WEIGHTS_SHA256"; return 0; fi
+    sed -n 's/^ *- ENGINE_WEIGHTS_SHA256: "\([0-9a-f]*\)"$/\1/p' "$DEPLOYMENT"
+}
+
+node_equal() {
+    [ -n "$DRY_RUN" ] || [ -f "$CHECKPOINT/config.json" ] ||
+        die "no checkpoint in $CHECKPOINT (the fetch step)"
+    local log="$OUT/node_equal.txt"
+    (cd "$REPO" && x env EIDOLA_TEST_QWEN4_WEIGHTS="$CHECKPOINT" \
+        EIDOLA_TEST_QWEN4_WEIGHTS_SHA256="$(node_weights)" EIDOLA_ENGINE_CUDA_GRAPHS=on \
+        cargo test --release --locked -p eidola-server-engine --features cuda --test cuda \
+        real_qwen4_serves_what_the_executor_computes -- --nocapture --test-threads 1) 2>&1 | tee "$log"
+    [ -n "$DRY_RUN" ] || ! grep -q 'skipped:' "$log" || die "the node's device test skipped"
+}
+
+# stop_group <pid file>: the process group it names, TERM then KILL.
+stop_group() {
+    [ -f "$1" ] || return 0
+    local pid; pid="$(cat "$1")"
+    if kill -0 "$pid" 2>/dev/null; then
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+        local i
+        for i in $(seq 1 120); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
+        kill -KILL -- "-$pid" 2>/dev/null || true
+    fi
+    rm -f "$1"
+}
+
+node_serve() {
+    [ -n "$DRY_RUN" ] || [ -f "$CHECKPOINT/config.json" ] ||
+        die "no checkpoint in $CHECKPOINT (the fetch step)"
+    (cd "$REPO" && x cargo build --release --locked -p eidola-server-engine --features cuda \
+        --bin eidola-server-engine)
+    local bin="$CARGO_TARGET_DIR/release/eidola-server-engine" token weights
+    token="$("$PY" -I -c 'import secrets; print(secrets.token_urlsafe(32))')"
+    weights="$(node_weights)"
+    local sets=(--set "WEIGHTS_DIR=$CHECKPOINT" --set "WEIGHTS_SHA256=$weights"
+        --set "KERNELS_DIR=$KERNELS" --set WEIGHTS_STORAGE=dev-writable
+        --set "BIND_ADDR=127.0.0.1:$NODE_PORT" --set "GATEWAY_TOKEN=$token" --set "GPU_CC=$GPU_CC")
+    local pair overrides=()
+    for pair in $NODE_SET; do overrides+=(--set "$pair"); done
+    local env
+    mapfile -t env < <("$PY" -I "$NODE_TOOL" env --config "$DEPLOYMENT" "${sets[@]}" "${overrides[@]}")
+    [ "${#env[@]}" -gt 10 ] || die "no environment from $DEPLOYMENT"
+    # The driver's libraries, where an image keeps them off the loader's default path.
+    [ -n "${LD_LIBRARY_PATH:-}" ] && env+=(LD_LIBRARY_PATH="$LD_LIBRARY_PATH")
+    local server_log="$OUT/logs/node_serve.server.log" pid=0
+    if [ -n "$DRY_RUN" ]; then
+        x env -i PATH="$PATH" "${env[@]}" "$bin"
+    else
+        setsid env -i PATH="$PATH" "${env[@]}" "$bin" > "$server_log" 2>&1 < /dev/null &
+        echo $! > "$OUT/node_serve.pid"
+        trap 'stop_group "$OUT/node_serve.pid"' EXIT
+        pid="$(cat "$OUT/node_serve.pid")"
+        say "node: pid $pid, log $server_log"
+    fi
+    local burst=()
+    [ -z "$NODE_BURST" ] || burst=(--burst "$NODE_BURST")
+    x "$PY" -I "$NODE_TOOL" check --config "$DEPLOYMENT" --base "http://127.0.0.1:$NODE_PORT" \
+        --set "WEIGHTS_SHA256=$weights" "${overrides[@]}" \
+        --token "$token" --log "$server_log" --out "$OUT/node_serve.json" \
+        --pid "$pid" ${burst[@]+"${burst[@]}"}
+    [ -n "$DRY_RUN" ] || tail -5 "$server_log"
+}
+
 UNMARKED=" setup build kernels_build fetch summary "
 main "facts setup build kernels_build kernels fetch tokens device_suites whole_compare whole_health whole_generate serve_b serve_b_mtp serve_c serve_c_mtp summary" \
-    "pinned serve_depths serve_b_eager serve_profile qwen4_bench" "$@"
+    "pinned serve_depths serve_b_eager serve_profile qwen4_bench node_equal node_serve" "$@"

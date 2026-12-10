@@ -1,0 +1,157 @@
+"""The node client's streaming contract and deployment overrides, without a GPU.
+
+    python3 -I crates/eidola-engine-cuda/scripts/qwen4_node_test.py
+"""
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import qwen4_node as node  # noqa: E402
+
+
+def chunk(delta, finish=None, tokens=1):
+    return {
+        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": tokens},
+    }
+
+
+def events():
+    return [
+        chunk({"role": "assistant", "content": ""}, tokens=0),
+        chunk({"reasoning_content": "Think "}),
+        chunk({"reasoning_content": "carefully."}),
+        chunk({"content": "café\u2028"}),
+        chunk({}, tokens=4),
+        chunk({"content": "ok"}, tokens=5),
+        {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 7}},
+        "[DONE]",
+    ]
+
+
+def sse(items):
+    return b"".join(
+        ("data: " + (item if isinstance(item, str) else json.dumps(item, ensure_ascii=False))
+         + "  \r\n\r\n: padding\r\n\r\n").encode()
+        for item in items
+    )
+
+
+class Chat(unittest.TestCase):
+    def setUp(self):
+        self.client = node.Node("http://localhost", "token", "a" * 64, "model")
+
+    def test_chat_requests_a_stream_with_usage_and_identity(self):
+        def request(method, url, token, body, headers):
+            self.assertEqual(method, "POST")
+            self.assertEqual(url, "http://localhost/v1/chat/completions")
+            self.assertEqual(token, "token")
+            self.assertEqual(headers, {"X-Eidola-Weights-Sha256": "a" * 64})
+            self.assertEqual(body, {
+                "model": "model", "messages": [{"role": "user", "content": "hi"}],
+                "max_completion_tokens": 32, "temperature": 0.0,
+                "stream": True, "stream_options": {"include_usage": True},
+            })
+            return 200, sse(events())
+
+        with patch.object(node, "request", side_effect=request):
+            self.assertEqual(self.client.chat("hi", 32)["status"], 200)
+
+    def test_chat_assembles_padded_deltas_and_final_usage(self):
+        with patch.object(node, "request", return_value=(200, sse(events()))):
+            result = self.client.chat("hi", 32)
+        self.assertEqual(result["reasoning"], "Think carefully.")
+        self.assertEqual(result["content"], "café\u2028ok")
+        self.assertEqual(result["finish"], "stop")
+        self.assertEqual(result["prompt_tokens"], 12)
+        self.assertEqual(result["completion_tokens"], 7)
+
+    def test_chat_rejects_stream_errors_and_incomplete_streams(self):
+        full = events()
+        streams = [
+            sse(full[:-1]),
+            sse(full[:-2] + full[-1:]),
+            sse(full[:6] + full[7:]),
+            sse(full[:6]) + b'event: error\ndata: {"error":{"message":"unavailable"}}\n\n',
+        ]
+        for raw in streams:
+            with self.subTest(raw=raw), patch.object(node, "request", return_value=(200, raw)):
+                with self.assertRaises(ValueError):
+                    self.client.chat("hi", 32)
+
+    def test_chat_preserves_http_errors(self):
+        error = {"error": {"message": "overloaded"}}
+        with patch.object(node, "request", return_value=(503, json.dumps(error).encode())):
+            result = self.client.chat("hi", 32)
+        self.assertEqual(result["status"], 503)
+        self.assertEqual(result["error"], error)
+
+
+class Overrides(unittest.TestCase):
+    def test_check_uses_the_overridden_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config, log, out = (root / name for name in ("config.yml", "node.log", "result.json"))
+            config.write_text('\n'.join([
+                '- EIDOLA_ENV_PREFIX: "ENGINE_"', '- ENGINE_MODEL_ID: "original"',
+                '- ENGINE_MAX_SEQS: "5"', '- ENGINE_KV_BLOCK_SIZE: "16"',
+                '- ENGINE_WEIGHTS_SHA256: "' + "a" * 64 + '"',
+            ]) + '\n')
+            log.write_text("kv_blocks=3 scratch=4096\n")
+            overrides = [
+                "--set", "MAX_SEQS=3", "--set", "MODEL_ID=custom",
+                "--set", "KV_BLOCK_SIZE=32", "--set", "WEIGHTS_SHA256=" + "b" * 64,
+            ]
+            seen = []
+
+            def request(method, url, token, body=None, headers=None, **kwargs):
+                if method == "POST":
+                    seen.append((body, headers))
+                    return 200, sse(events())
+                if url.endswith("/v1/engine/info"):
+                    return 200, b'{"executor":"cuda","device":{"compute_capability":"10.0"}}'
+                return 200, b"ok"
+
+            for burst, expected in [([], 3), (["--burst", "2"], 2)]:
+                argv = ["qwen4_node.py", "check", "--config", str(config), *overrides,
+                        "--base", "http://localhost", "--token", "token",
+                        "--log", str(log), "--out", str(out), *burst]
+                seen.clear()
+                with (patch.object(sys, "argv", argv),
+                      patch.object(node, "request", side_effect=request),
+                      patch.object(node, "wait_ready", return_value=0),
+                      patch.object(node, "HEALTH", [("health", ["ok"])]),
+                      patch.object(node, "EVAL", [("eval", ["ok"])]),
+                      patch.object(node, "Memory") as memory,
+                      patch.object(node, "log")):
+                    memory.return_value.peak = 1
+                    memory.return_value.total = 2
+                    memory.return_value.samples = 1
+                    self.assertEqual(node.main(), 0)
+                result = json.loads(out.read_text())
+                self.assertEqual(result["burst"]["requests"], expected)
+                self.assertEqual(result["burst"]["answered"], expected)
+                self.assertEqual(len(seen), expected + 2)
+                self.assertEqual(result["kv_positions"], 96)
+                self.assertTrue(all(b["model"] == "custom" for b, _ in seen))
+                self.assertTrue(all(h["X-Eidola-Weights-Sha256"] == "b" * 64 for _, h in seen))
+
+            env = io.StringIO()
+            with (patch.object(sys, "argv", ["qwen4_node.py", "env", "--config", str(config), *overrides]),
+                  contextlib.redirect_stdout(env)):
+                self.assertEqual(node.main(), 0)
+            for name, value in result["deployment"].items():
+                self.assertIn(f"ENGINE_{name}={value}\n", env.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

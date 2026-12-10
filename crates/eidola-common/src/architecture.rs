@@ -55,9 +55,7 @@ pub enum Architecture {
     Qwen35Dense08B,
     /// Qwen4-35B-A3B, text only: 30 Gated DeltaNet and 10 sparse-attention
     /// layers, each with a mixture of 256 experts, four residual streams, a
-    /// hashed n-gram embedding and one MTP layer. **Not implemented**: a stub
-    /// while its engine work is in progress, and nothing may name it in a
-    /// catalog row or a deployment.
+    /// hashed n-gram embedding and one MTP layer, on one GPU.
     Qwen4Moe35BA3B,
 }
 
@@ -101,7 +99,7 @@ impl Architecture {
             Architecture::Qwen38Dense27B => true,
             Architecture::Qwen35Dense2B => true,
             Architecture::Qwen35Dense08B => true,
-            Architecture::Qwen4Moe35BA3B => false,
+            Architecture::Qwen4Moe35BA3B => true,
         }
     }
 
@@ -125,10 +123,7 @@ impl Architecture {
             Architecture::Qwen38Dense27B => core::slice::from_ref(&QWEN38_DENSE_27B),
             Architecture::Qwen35Dense2B => core::slice::from_ref(&QWEN35_DENSE_2B),
             Architecture::Qwen35Dense08B => core::slice::from_ref(&QWEN35_DENSE_08B),
-            Architecture::Qwen4Moe35BA3B => unimplemented!(
-                "Qwen4-35B-A3B: its KV, recurrent-state and indexer layout, drafter, executor \
-                 scratch and kernels are not implemented; nothing may name this architecture yet"
-            ),
+            Architecture::Qwen4Moe35BA3B => core::slice::from_ref(&QWEN4_MOE_35B_A3B),
         }
     }
 
@@ -226,6 +221,11 @@ pub struct Shape {
     /// pool, each seat's state and the executor's step scratch
     /// ([`HybridDims`]); `None` for a model with no recurrent state.
     pub recurrent: Option<HybridDims>,
+    /// For a hybrid of Gated DeltaNet and sparse-attention layers with a
+    /// mixture of experts, several residual streams and a hashed n-gram
+    /// embedding (Qwen4's), its dimensions, from which this crate counts its
+    /// pools, seats and step scratch ([`SparseMoeDims`]); `None` otherwise.
+    pub sparse_moe: Option<SparseMoeDims>,
 }
 
 /// f32 values a row of a recurrent model's split FP8 GEMMs' partial sums takes at
@@ -523,6 +523,7 @@ pub const MIMO_V26_FLASH: Shape = Shape {
     drafter_weights_bytes: 0,
     step_scratch: None,
     recurrent: None,
+    sparse_moe: None,
 };
 
 /// Qwen3.8-27B's dimensions (the released `config.json`'s `text_config`):
@@ -571,6 +572,7 @@ pub const QWEN38_DENSE_27B: Shape = Shape {
     drafter_weights_bytes: 0,
     step_scratch: None,
     recurrent: Some(QWEN38_DIMS),
+    sparse_moe: None,
 };
 
 /// Qwen3.5-2B's dimensions (the released `config.json`'s `text_config`): 24
@@ -621,6 +623,214 @@ pub const QWEN35_DENSE_2B: Shape = qwen35_shape(QWEN35_2B_DIMS);
 
 /// Qwen3.5-0.8B's numbers on one device.
 pub const QWEN35_DENSE_08B: Shape = qwen35_shape(QWEN35_08B_DIMS);
+
+/// The dimensions of a hybrid of Gated DeltaNet and sparse-attention layers
+/// with a mixture of experts, several residual streams and a hashed n-gram
+/// embedding (Qwen4's), as the CUDA executor (`eidola-engine-cuda`'s
+/// `Qwen4CudaExecutor`) lays its memory out from them. The byte counts below
+/// are that executor's own: its KV blocks (each attention layer's K and V,
+/// then its indexer keys), its state images, its seats' tails and kept
+/// streams, and the scratch its step program grows to
+/// (`engine_deployment`'s sparse-MoE rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparseMoeDims {
+    pub hidden: u64,
+    /// Residual streams, each of the hidden size.
+    pub streams: u64,
+    /// Width of the residual mixer's bottleneck.
+    pub mixer_rank: u64,
+    /// Rows of the embedding and the head.
+    pub vocab: u64,
+    pub attention_layers: u64,
+    pub deltanet_layers: u64,
+    /// Layers the n-gram embedding is injected at.
+    pub ngram_injections: u64,
+    pub q_heads: u64,
+    pub kv_heads: u64,
+    pub head_dim: u64,
+    /// Dimensions of each head that carry the rotary position.
+    pub rotary: u64,
+    pub k_heads: u64,
+    pub v_heads: u64,
+    pub k_dim: u64,
+    pub v_dim: u64,
+    pub index_heads: u64,
+    pub index_dim: u64,
+    /// Positions each compressed indexer key covers.
+    pub index_group: u64,
+    /// Groups a query selects.
+    pub index_budget: u64,
+    pub experts: u64,
+    /// Experts each token is routed to.
+    pub top_k: u64,
+    pub expert_width: u64,
+    pub shared_width: u64,
+    /// Width of the n-gram embedding's rows.
+    pub ngram_width: u64,
+    /// Past positions the injection's convolution keeps.
+    pub ngram_history: u64,
+    /// The widest of a layer's stacked BF16 projections (the DeltaNet's,
+    /// the attention's, the router's with the shared expert's).
+    pub projection: u64,
+}
+
+impl SparseMoeDims {
+    /// One row of every residual stream.
+    pub const fn stream_width(&self) -> u64 {
+        self.streams * self.hidden
+    }
+
+    pub const fn kv_width(&self) -> u64 {
+        self.kv_heads * self.head_dim
+    }
+
+    pub const fn value_dim(&self) -> u64 {
+        self.v_heads * self.v_dim
+    }
+
+    /// The DeltaNet's convolved width: queries, keys and values.
+    pub const fn conv_dim(&self) -> u64 {
+        2 * self.k_heads * self.k_dim + self.value_dim()
+    }
+
+    /// Target KV bytes per position on the device: BF16 K and V of every
+    /// attention layer.
+    pub const fn kv_bytes_per_position(&self) -> u64 {
+        self.attention_layers * 2 * self.kv_width() * 2
+    }
+
+    /// Bytes of the indexer keys `layers` attention layers keep for a block of
+    /// `block` positions: per group of positions and layer, its raw keys and
+    /// its compressed key, BF16.
+    pub const fn index_block_bytes(&self, layers: u64, block: u64) -> u64 {
+        block / self.index_group * layers * (self.index_group + 1) * self.index_dim * 2
+    }
+
+    /// KV bytes per position of the CPU executor, which keeps each row's
+    /// raw and compressed indexer keys after its K and V in every attention
+    /// layer: an upper bound of the device's too.
+    pub const fn row_kv_bytes_per_position(&self) -> u64 {
+        self.attention_layers * (2 * self.kv_width() + 2 * self.index_dim) * 2
+    }
+
+    /// A drafter block's boundary tap: one BF16 row of every stream.
+    pub const fn tap_bytes(&self) -> u64 {
+        self.stream_width() * 2
+    }
+
+    /// Bytes of a state image's data: every DeltaNet layer's convolution
+    /// history (three inputs of the convolved width) and state matrix, then
+    /// every injection's convolution history (`ngram_history` rows of every
+    /// stream), f32.
+    pub const fn state_data_bytes(&self) -> u64 {
+        let dn =
+            self.deltanet_layers * (3 * self.conv_dim() + self.v_heads * self.k_dim * self.v_dim);
+        let ng = self.ngram_injections * self.ngram_history * self.stream_width();
+        (dn + ng) * 4
+    }
+
+    /// Device bytes of one state buffer: its data and a 4-byte tag, padded
+    /// to a whole number of convolution rows and of n-gram rows at a multiple
+    /// of 256, as the executor strides its images. A seat's live image is
+    /// one more of the same.
+    pub const fn state_image_bytes(&self) -> u64 {
+        let stride = lcm(lcm(256, self.conv_dim() * 4), self.stream_width() * 4);
+        (self.state_data_bytes() + 4).div_ceil(stride) * stride
+    }
+
+    /// Device bytes one position of a seat's tail takes: every DeltaNet
+    /// layer's convolved inputs, decay and write strength, and every
+    /// injection's convolution input, f32.
+    pub const fn tail_bytes_per_position(&self) -> u64 {
+        self.deltanet_layers * (self.conv_dim() + 2 * self.v_heads) * 4
+            + self.ngram_injections * self.stream_width() * 4
+    }
+
+    /// One kept row of a seat's streams, BF16.
+    pub const fn kept_row_bytes(&self) -> u64 {
+        self.stream_width() * 2
+    }
+
+    /// RoPE table bytes per position: f32 cosines and sines of the rotary
+    /// dimensions.
+    pub const fn rope_bytes_per_position(&self) -> u64 {
+        2 * self.rotary * 4
+    }
+
+    /// Positions one selection covers: the budget's groups and the open one.
+    pub const fn selection_positions(&self) -> u64 {
+        (self.index_budget + 1) * self.index_group
+    }
+}
+
+/// Qwen4-35B-A3B's dimensions (the released `config.json`'s `text_config`):
+/// 40 layers, every fourth sparse attention, every one with 256 experts of
+/// 512 and a shared expert of 512; four streams; the n-gram embedding
+/// injected once, its convolution of width 4 dilated by 3.
+pub const QWEN4_35B_A3B_DIMS: SparseMoeDims = SparseMoeDims {
+    hidden: 2048,
+    streams: 4,
+    mixer_rank: 256,
+    vocab: 248_320,
+    attention_layers: 10,
+    deltanet_layers: 30,
+    ngram_injections: 1,
+    q_heads: 16,
+    kv_heads: 2,
+    head_dim: 256,
+    // `partial_rotary_factor` 0.25 of the 256.
+    rotary: 64,
+    k_heads: 16,
+    v_heads: 32,
+    k_dim: 128,
+    v_dim: 128,
+    index_heads: 4,
+    index_dim: 128,
+    index_group: 4,
+    // `indexer_budget` 2,048 positions in groups of 4.
+    index_budget: 512,
+    experts: 256,
+    top_k: 8,
+    expert_width: 512,
+    shared_width: 512,
+    ngram_width: 2048,
+    // (`ple_conv_kernel_size` − 1) × `ngram_size`.
+    ngram_history: 9,
+    // The DeltaNet's: 8,192 convolved, 4,096 gate and 2 × 32 decay and
+    // write rows.
+    projection: 12_352,
+};
+
+/// Qwen4-35B-A3B's numbers on its one GPU. Its pools, seats and step scratch
+/// are counted from [`QWEN4_35B_A3B_DIMS`] (`engine_deployment`'s sparse-MoE
+/// rules), not from the per-token fields, which are 0. The per-position KV
+/// fields are the CPU executor's rows (K, V and indexer keys of the 10
+/// attention layers, and the drafter's one layer), which bound the device's.
+pub const QWEN4_MOE_35B_A3B: Shape = Shape {
+    global_kv_bytes_per_position: QWEN4_35B_A3B_DIMS.row_kv_bytes_per_position(),
+    sliding_kv_bytes_per_position: 0,
+    sliding_window: 0,
+    // One MTP layer, run again on its own output for each further depth: the
+    // executor drafts at any width, and the grammar holds a CUDA draft to
+    // `caps::CUDA_DRAFT_TOKENS`.
+    mtp_layers: 3,
+    drafter_kv_bytes_per_position_per_depth: 0,
+    drafter_tap_bytes_per_depth: 0,
+    drafter_kv_bytes_per_position: QWEN4_35B_A3B_DIMS.row_kv_bytes_per_position()
+        / QWEN4_35B_A3B_DIMS.attention_layers,
+    hidden_row_bytes: 0,
+    step_token_device_bytes: 0,
+    expert_floor_device_bytes: 0,
+    sampler_row_device_bytes: 0,
+    split_partial_row_bytes: 0,
+    rope_device_bytes_per_position: QWEN4_35B_A3B_DIMS.rope_bytes_per_position(),
+    weights_bytes: None,
+    uniform_kv_groups: &[],
+    drafter_weights_bytes: 0,
+    step_scratch: None,
+    recurrent: None,
+    sparse_moe: Some(QWEN4_35B_A3B_DIMS),
+};
 
 /// One window-KV cell of DeepSeek-V4.1: 512 FP8 codes and an E8M0 scale per
 /// 32 (`eidola-engine-cpu` → DeepSeek-V4.1 → Memory images).
@@ -687,6 +897,7 @@ pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
             fixed_bytes: DS_SCRATCH_FIXED_BYTES,
         }),
         recurrent: None,
+        sparse_moe: None,
         // The executor's encoder groups: the three pooled sources' bank, and
         // layers 0-19's window.
         uniform_kv_groups: &[
@@ -752,6 +963,7 @@ pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
             fixed_bytes: DS_SCRATCH_FIXED_BYTES,
         }),
         recurrent: None,
+        sparse_moe: None,
         // The executor's decoder groups: layer 20's bank, layers 20-39's
         // window, and when drafting the drafter's three blocks' window.
         uniform_kv_groups: &[
@@ -878,11 +1090,34 @@ mod tests {
         let _ = Architecture::MimoV26Pro.shape();
     }
 
+    /// Qwen4-35B-A3B on one device, at the released configuration's sizes:
+    /// 20 KiB of target KV a position on the device over its 10 attention
+    /// layers and 3,200 bytes of their indexer keys (25,600 together in the
+    /// CPU executor's rows), a 32 KiB boundary tap, a state image of the 30
+    /// DeltaNet layers and the injection's history (about 66 MB, the
+    /// executor's padded stride) and about 1 MB of tail a position.
     #[test]
-    #[should_panic(expected = "Qwen4-35B-A3B")]
-    fn the_qwen4_stub_has_no_shape() {
-        assert!(!Architecture::Qwen4Moe35BA3B.is_implemented());
-        let _ = Architecture::Qwen4Moe35BA3B.shape();
+    fn qwen4_is_one_device_with_a_recurrent_state() {
+        let qwen4 = Architecture::Qwen4Moe35BA3B;
+        assert!(qwen4.is_implemented());
+        assert_eq!(qwen4.devices().len(), 1);
+        let shape = qwen4.shape();
+        assert!(shape.recurrent.is_none());
+        let dims = shape.sparse_moe.expect("a sparse-MoE shape");
+        assert_eq!(dims.kv_bytes_per_position(), 20_480);
+        assert_eq!(dims.index_block_bytes(10, 16), 16 * 3_200);
+        assert_eq!(shape.kv_bytes_per_position(), 25_600);
+        assert_eq!(shape.drafter_kv_bytes_per_position, 2_560);
+        assert_eq!(dims.tap_bytes(), 16_384);
+        // 30 × (3 × 8,192 + 32 × 128 × 128) f32, 9 × 8,192 f32 and a tag, to
+        // whole rows of 32,768 bytes.
+        assert_eq!(dims.state_data_bytes(), 66_158_592);
+        assert_eq!(dims.state_image_bytes(), 2_020 * 32_768);
+        assert_eq!(dims.tail_bytes_per_position(), 30 * 8_256 * 4 + 8_192 * 4);
+        assert_eq!(dims.rope_bytes_per_position(), 512);
+        assert_eq!(dims.selection_positions(), 2_052);
+        assert_eq!(shape.weights_bytes, None);
+        assert_eq!(qwen4.mtp_layers(), 3);
     }
 
     /// Qwen3.8-27B on one device, at the released configuration's sizes: 64

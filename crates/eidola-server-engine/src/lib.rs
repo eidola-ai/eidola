@@ -44,6 +44,7 @@ use eidola_engine::spec::Bucket;
 use eidola_engine_cpu::deepseek::{DsCpuExecutor, DsCpuExecutorConfig};
 use eidola_engine_cpu::mimo::{CpuExecutor, CpuExecutorConfig, MtpHidden};
 use eidola_engine_cpu::qwen::{QwenCpuExecutor, QwenCpuExecutorConfig};
+use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
 use tokio::sync::oneshot;
 
 use crate::config::{Config, ExecutorConfig};
@@ -299,7 +300,7 @@ pub fn scheduler_config(
         max_batched_tokens: sizing.max_batched_tokens,
         max_seqs: sizing.max_seqs,
         max_prefill_chunk: sizing.max_prefill_chunk,
-        eos_token_ids: model.tokenizer().eos_token_ids().to_vec(),
+        eos_token_ids: model.eos_token_ids().to_vec(),
         speculative: sizing.draft_tokens > 0,
         cache: CachePolicy {
             enabled: cache.enabled,
@@ -399,6 +400,67 @@ pub fn qwen_cpu_config(
         ))
     })?;
     Ok(QwenCpuExecutorConfig {
+        block_size: sizing.kv_block_size,
+        num_blocks: kv_blocks,
+        host_blocks: 0,
+        state_buffers,
+        host_state_buffers: 0,
+        num_state_slots: sizing.max_seqs,
+        max_model_len: sizing.max_model_len,
+        buckets: vec![Bucket {
+            max_seqs: sizing.max_seqs,
+            max_tokens: sizing.max_batched_tokens,
+        }],
+        draft_tokens: sizing.draft_tokens,
+        sampleable_vocab_size,
+        record: false,
+    })
+}
+
+/// The Qwen4 CPU executor's configuration: one captured shape, as for the others; both KV
+/// groups `kv_blocks` blocks; a state pool of
+/// `eidola_common::engine_deployment::sparse_moe_state_buffers` buffers (the CUDA
+/// executor's rule: per seat its base, a fresh buffer and, with the prefix cache, one
+/// snapshot). Refuses what the executor would panic on: drafting without the model's MTP
+/// layer, a block size that is not a whole number of the indexer's groups. A host tier is
+/// not offered for this executor, as for Qwen3.8's.
+pub fn qwen4_cpu_config(
+    qwen4: &eidola_engine_model::qwen4::Qwen4Config,
+    sizing: &config::Sizing,
+    cache: &config::CacheConfig,
+    kv_blocks: u32,
+    kv_host_bytes: u64,
+    sampleable_vocab_size: u32,
+) -> Result<Qwen4CpuExecutorConfig, BootError> {
+    if sizing.draft_tokens > 0 && qwen4.mtp_layers == 0 {
+        return Err(BootError(format!(
+            "{} ({}) needs the model's MTP layer, and it has none",
+            config::env::DRAFT_TOKENS,
+            sizing.draft_tokens
+        )));
+    }
+    let group = qwen4.indexer.group as u32;
+    if !sizing.kv_block_size.is_multiple_of(group) {
+        return Err(BootError(format!(
+            "{} ({}) must be a multiple of the indexer's group {group}",
+            config::env::KV_BLOCK_SIZE,
+            sizing.kv_block_size
+        )));
+    }
+    if kv_host_bytes > 0 {
+        return Err(BootError(format!(
+            "{} must be 0: the Qwen4 cpu executor takes no host tier",
+            config::env::KV_HOST_BYTES
+        )));
+    }
+    let state_buffers = eidola_common::engine_deployment::sparse_moe_state_buffers(sizing, cache);
+    let state_buffers = u32::try_from(state_buffers).map_err(|_| {
+        BootError(format!(
+            "{} overflows the state pool",
+            config::env::MAX_SEQS
+        ))
+    })?;
+    Ok(Qwen4CpuExecutorConfig {
         block_size: sizing.kv_block_size,
         num_blocks: kv_blocks,
         host_blocks: 0,
@@ -594,6 +656,81 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
             );
             (engine, Some(report))
         }
+        (
+            ExecutorConfig::Cpu { kv_blocks },
+            Served::Qwen4 {
+                model: reference, ..
+            },
+        ) => {
+            let exec_config = qwen4_cpu_config(
+                reference.config(),
+                &sizing,
+                &config.cache,
+                *kv_blocks,
+                config.kv_host_bytes,
+                sampleable_vocab_size,
+            )?;
+            let reference = reference.clone();
+            let engine = worker::spawn(
+                move || {
+                    // The executor panics on a configuration it does not run; the checks
+                    // above refuse every one the node can be given that would.
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        Qwen4CpuExecutor::new(reference, exec_config)
+                    }))
+                    .map_err(|_| "the Qwen4 executor refused this model".to_string())
+                },
+                scheduler,
+                SWEEP_INTERVAL,
+                stopped_tx,
+            );
+            (engine, None)
+        }
+        // Qwen4 on one GPU. Never a fallback: a refusal here ends the boot.
+        #[cfg(feature = "cuda")]
+        (
+            ExecutorConfig::Cuda {
+                kernels_dir,
+                kv_device_bytes,
+                further_kv_device_bytes,
+                graphs,
+                gpu_cc,
+            },
+            Served::Qwen4 { .. },
+        ) => {
+            check_device_budgets(model.architecture(), 1 + further_kv_device_bytes.len())?;
+            let prepared = cuda::prepare_qwen4(
+                &model,
+                &sizing,
+                &config.cache,
+                kernels_dir,
+                *kv_device_bytes,
+                config.kv_host_bytes,
+                *graphs,
+                *gpu_cc,
+            )?;
+            let report = prepared.report();
+            let c = prepared.config();
+            tracing::info!(
+                device = %report.name,
+                compute_capability = %report.compute_capability,
+                kv_blocks = c.num_blocks,
+                state_buffers = c.state_buffers,
+                host_kv_blocks = c.host_blocks,
+                host_state_buffers = c.host_state_buffers,
+                draft_tokens = c.draft_tokens,
+                cuda_graphs = c.graphs.as_str(),
+                profile = prepared.profile().name(),
+                "loading the model onto the device"
+            );
+            let engine = worker::spawn(
+                move || prepared.build(),
+                scheduler,
+                SWEEP_INTERVAL,
+                stopped_tx,
+            );
+            (engine, Some(report))
+        }
         (ExecutorConfig::Cpu { kv_blocks }, Served::Mimo { .. }) => {
             let reference = model.reference().cloned().ok_or_else(|| {
                 BootError("the loaded model has no reference weights for the cpu executor".into())
@@ -724,9 +861,11 @@ mod tests {
         assert!(check_device_budgets(Architecture::MimoV26Flash, 1).is_ok());
         assert!(check_device_budgets(Architecture::DeepSeekV41Flash, 2).is_ok());
         assert!(check_device_budgets(Architecture::Qwen38Dense27B, 1).is_ok());
+        assert!(check_device_budgets(Architecture::Qwen4Moe35BA3B, 1).is_ok());
         for (arch, n) in [
             (Architecture::MimoV26Flash, 2),
             (Architecture::Qwen38Dense27B, 2),
+            (Architecture::Qwen4Moe35BA3B, 2),
             (Architecture::DeepSeekV41Flash, 1),
             (Architecture::DeepSeekV41Flash, 3),
         ] {

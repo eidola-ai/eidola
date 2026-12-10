@@ -191,7 +191,7 @@ fn cached(v: &Value) -> u64 {
 fn the_dev_model_is_qwen35() {
     let model = qwen35_loaded();
     assert_eq!(model.architecture(), Architecture::Qwen35Dense2B);
-    assert_eq!(model.format(), ChatFormat::Qwen3_5);
+    assert_eq!(model.format(), Some(ChatFormat::Qwen3_5));
     let config = model.qwen_config().unwrap();
     assert_eq!(
         (config.weights, config.tie_word_embeddings),
