@@ -32,8 +32,7 @@
 use std::path::Path;
 
 use eidola_engine_cuda::deltanet::{DN_SHORT_RUN, DnRecParams, DnSeq, KEY_DIM};
-use eidola_engine_cuda::memory::DeviceMemory;
-use eidola_engine_cuda::profile::QwenProfile;
+use eidola_engine_cuda::memory::{DeviceMemory, GpuMemory};
 use eidola_engine_cuda::qwen4::gdn_chunk::{
     self as gc, CLOCK_SLOTS, CLOCKS, GdnChunkParams, Qwen4GdnChunk, Slice,
 };
@@ -198,11 +197,13 @@ pub fn gdn_chunk(dir: &KernelDir, it: u32, files: &[String]) {
     } else {
         files.iter().map(Into::into).collect()
     };
-    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
-        .unwrap_or_else(|e| fail(e));
-    let gpu = q4.gpu();
-    let chunk = Qwen4GdnChunk::load(gpu, dir).unwrap_or_else(|e| fail(e));
-    let rec = Qwen4DnRec::load(gpu, dir).unwrap_or_else(|e| fail(e));
+    let gpu = Gpu::open(0).unwrap_or_else(|e| fail(e));
+    let chunk = Qwen4GdnChunk::load(&gpu, dir).unwrap_or_else(|e| fail(e));
+    let rec = Qwen4DnRec::load(&gpu, dir).unwrap_or_else(|e| fail(e));
+    // Only the cipher's image besides these two: a kernel directory built with just the
+    // three serves.
+    let mem = GpuMemory::new(gpu, dir).unwrap_or_else(|e| fail(e));
+    let gpu = mem.gpu();
     for slice in Slice::ALL {
         println!(
             "{{\"bench\":\"gdn_chunk_entry\",\"slice\":\"{}\",\"shared_bytes\":{}}}",
@@ -211,7 +212,7 @@ pub fn gdn_chunk(dir: &KernelDir, it: u32, files: &[String]) {
         );
     }
     let mut a = Arena {
-        d: &q4,
+        d: &mem,
         keep: Vec::new(),
     };
     let (kh, vh) = (DN_HEADS.0 as usize, DN_HEADS.1 as usize);
@@ -320,16 +321,16 @@ pub fn gdn_chunk(dir: &KernelDir, it: u32, files: &[String]) {
             let chunk_flops = CHUNK_FLOPS * chunks as f64 * vh as f64;
             for slice in Slice::ALL {
                 // SAFETY: every position and state image the pieces name is allocated.
-                let us = replayed(&q4, it, 20, &mut |_| unsafe {
+                let us = replayed(&mem, it, 20, &mut |_| unsafe {
                     chunk.forward(gpu, &p, slice).unwrap_or_else(|e| fail(e));
                 });
                 // SAFETY: as above, with the clocks array sized for the widest grid.
                 unsafe { chunk.forward(gpu, &timed, slice) }.unwrap_or_else(|e| fail(e));
-                q4.synchronize().unwrap_or_else(|e| fail(e));
+                mem.synchronize().unwrap_or_else(|e| fail(e));
                 let blocks = r.pieces.len() * slice.blocks() as usize * vh;
                 let mut raw = vec![0u8; blocks * CLOCK_SLOTS * 8];
                 // SAFETY: the clocks array holds at least these words.
-                unsafe { q4.download(clocks, &mut raw) }.unwrap_or_else(|e| fail(e));
+                unsafe { mem.download(clocks, &mut raw) }.unwrap_or_else(|e| fail(e));
                 let mut per = [0f64; CLOCK_SLOTS];
                 for (i, w) in raw.chunks_exact(8).enumerate() {
                     per[i % CLOCK_SLOTS] +=
@@ -363,7 +364,7 @@ pub fn gdn_chunk(dir: &KernelDir, it: u32, files: &[String]) {
                 .unwrap_or_else(|e| fail(e));
             };
             let pa = rec_params(&all, &mut a, out_rec);
-            let us_all = replayed(&q4, it, 20, &mut |_| {
+            let us_all = replayed(&mem, it, 20, &mut |_| {
                 launch_rec(&pa, all.len(), r.positions)
             });
             let all_bytes = io_bytes(r.positions, all.len());
@@ -377,7 +378,7 @@ pub fn gdn_chunk(dir: &KernelDir, it: u32, files: &[String]) {
                 let pr = rec_params(&r.rest, &mut a, out_rec);
                 let short = rest_positions <= DN_SHORT_RUN * r.rest.len();
                 let launch_rest = |pr: &DnRecParams| launch_rec(pr, r.rest.len(), rest_positions);
-                let us_rest = replayed(&q4, it, 20, &mut |_| launch_rest(&pr));
+                let us_rest = replayed(&mem, it, 20, &mut |_| launch_rest(&pr));
                 let rest_bytes = io_bytes(rest_positions, r.rest.len());
                 println!(
                     "{{{head},\"variant\":\"rec_rest\",\"short\":{short},\"us\":{us_rest:.2},\"bytes\":{rest_bytes:.0},\"flops\":{:.0}}}",
@@ -385,7 +386,7 @@ pub fn gdn_chunk(dir: &KernelDir, it: u32, files: &[String]) {
                 );
                 add("rec_rest".into(), us_rest);
                 let us_pair = 2.0
-                    * replayed(&q4, it, 20, &mut |i| {
+                    * replayed(&mem, it, 20, &mut |i| {
                         if i % 2 == 0 {
                             // SAFETY: as above.
                             unsafe { chunk.forward(gpu, &p, Slice::V128) }
@@ -403,7 +404,7 @@ pub fn gdn_chunk(dir: &KernelDir, it: u32, files: &[String]) {
             if si == 0 {
                 let pp = rec_params(&r.pieces, &mut a, out_rec);
                 distance(
-                    &q4,
+                    &mem,
                     gpu,
                     (&chunk, &rec),
                     (&p, &pp),
@@ -426,7 +427,7 @@ pub fn gdn_chunk(dir: &KernelDir, it: u32, files: &[String]) {
 
 /// The chunked forward's outputs over the pieces against the fused recurrence's.
 fn distance(
-    q4: &dyn DeviceMemory,
+    mem: &dyn DeviceMemory,
     gpu: &Gpu,
     (chunk, rec): (&Qwen4GdnChunk, &Qwen4DnRec),
     (p, pr): (&GdnChunkParams, &DnRecParams),
@@ -440,7 +441,7 @@ fn distance(
     let seqs = {
         let mut raw = vec![0u8; pieces * std::mem::size_of::<DnSeq>()];
         // SAFETY: the descriptor array the parameters name.
-        unsafe { q4.download(p.pieces, &mut raw) }.unwrap_or_else(|e| fail(e));
+        unsafe { mem.download(p.pieces, &mut raw) }.unwrap_or_else(|e| fail(e));
         raw
     };
     let last = {
@@ -462,12 +463,12 @@ fn distance(
             .unwrap_or_else(|e| fail(e));
         rec.rec(gpu, pr).unwrap_or_else(|e| fail(e));
     }
-    q4.synchronize().unwrap_or_else(|e| fail(e));
+    mem.synchronize().unwrap_or_else(|e| fail(e));
     let words = last * (DN_HEADS.1 * KEY_DIM) as usize;
     let fetch = |addr: u64| {
         let mut raw = vec![0u8; words * 4];
         // SAFETY: the output array holds these positions.
-        unsafe { q4.download(addr, &mut raw) }.unwrap_or_else(|e| fail(e));
+        unsafe { mem.download(addr, &mut raw) }.unwrap_or_else(|e| fail(e));
         raw.chunks_exact(4)
             .map(|w| f64::from(f32::from_le_bytes(w.try_into().expect("four bytes"))))
             .collect::<Vec<f64>>()
