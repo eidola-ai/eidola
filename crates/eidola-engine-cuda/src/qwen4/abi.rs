@@ -7,6 +7,9 @@
 //! Every struct's size, alignment and field offsets are asserted at compile time against
 //! the numbers the header asserts.
 
+use crate::deltanet::DnPrepParams;
+use crate::qwen::abi::{CopyGroup, CopyParams};
+
 macro_rules! layout {
     ($t:ty, $size:expr, { $($field:ident: $offset:expr),* $(,)? }) => {
         const _: () = {
@@ -159,6 +162,71 @@ pub struct MixOutParams {
 }
 layout!(MixOutParams, 48, { rows: 24, x_stride: 44 });
 
+/// The mixer's up projection with its activations before it and its block input after
+/// it, on `mma.sync` (`Qw4MixerUpParams`, `qwen4_skinny`): `act`'s β into `act.beta`,
+/// `out`'s block input into `out.x`, from `act`'s inputs, the up weight `w` and `out.hn`.
+/// `a` and `u` stay in the kernel: `act.a` and `out.u` are null.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MixerUpParams {
+    pub act: MixActParams,
+    pub out: MixOutParams,
+    pub w: u64,
+}
+layout!(MixerUpParams, 128, { out: 72, w: 120 });
+
+/// A BF16 projection of up to 8 rows on `mma.sync` (`Qw4SkinnyParams`, `qwen4_skinny`):
+/// BF16 rows of the whole K's sum (`out_f32` 0), or one f32 array per range of K.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkinnyParams {
+    pub x: u64,
+    pub w: u64,
+    pub out: u64,
+    pub rows: u32,
+    pub n: u32,
+    pub k: u32,
+    pub splits: u32,
+    pub out_f32: u32,
+    pub reserved: u32,
+}
+layout!(SkinnyParams, 48, { rows: 24, out_f32: 40 });
+
+/// Most 128-wide blocks of K [`MoeNarrowParams`]'s GEMM takes: two accumulators of each
+/// block's 16-column product fill the tensor memory.
+pub const NARROW_K_BLOCKS_MAX: u32 = 16;
+
+/// The expert GEMM at up to 16 rows an expert (`Qw4MoeNarrowParams`,
+/// `qwen4_moe_narrow`): [`GroupGemm`]'s operands, the permutation's `ends`, and TMA
+/// descriptors over the weights (`[experts · n, k]` bytes) and the activations
+/// (`[m_pad, k]`); the launch's `ctas` blocks take the `slots · n / 128` tiles in turn.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MoeNarrowParams {
+    pub w_map: [u8; 128],
+    pub a_map: [u8; 128],
+    pub w_scales: u64,
+    pub a_scales: u64,
+    pub out: u64,
+    pub ends: u64,
+    pub status: u64,
+    pub n: u32,
+    pub k: u32,
+    pub out_stride: u32,
+    pub m_pad: u32,
+    pub experts: u32,
+    pub slots: u32,
+    pub ctas: u32,
+}
+const _: () = {
+    assert!(std::mem::size_of::<MoeNarrowParams>() == 384);
+    assert!(std::mem::align_of::<MoeNarrowParams>() == 64);
+    assert!(std::mem::offset_of!(MoeNarrowParams, w_scales) == 256);
+    assert!(std::mem::offset_of!(MoeNarrowParams, n) == 296);
+    assert!(std::mem::offset_of!(MoeNarrowParams, slots) == 316);
+    assert!(std::mem::offset_of!(MoeNarrowParams, ctas) == 320);
+};
+
 /// The DeltaNet's gated norm (`QwDnNormParams`, which `eidola_qwen4_dn_norm` takes with
 /// a sigmoid gate in place of SiLU).
 #[repr(C)]
@@ -188,6 +256,47 @@ pub struct DnWidenParams {
     pub reserved: u32,
 }
 layout!(DnWidenParams, 40, { heads: 32 });
+
+/// A copy group of a DeltaNet step (`Qw4DnRows`): item `i` copies its source row to
+/// staged row `i` of buffer `staged`; buffer `half` holds BF16 rows `stride` values apart,
+/// copied as f32 ([`COPY_BUFFERS`](crate::qwen::abi::COPY_BUFFERS):
+/// none). A staged source raises the bad-index status.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DnRows {
+    pub g: CopyGroup,
+    pub half: u32,
+    pub stride: u32,
+    pub staged: u32,
+    pub reserved: u32,
+}
+layout!(DnRows, 184, { half: 168 });
+
+/// The DeltaNet's per-position work before its recurrence (`Qw4DnInParams`,
+/// `qwen4_dn`): `prep`'s outputs from the sources of `conv`'s and `ab`'s items, and their
+/// staged rows. `prep.conv_in` and `prep.ab` are unused.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DnInParams {
+    pub prep: DnPrepParams,
+    pub conv: DnRows,
+    pub ab: DnRows,
+    pub status: u64,
+}
+layout!(DnInParams, 488, { conv: 112, ab: 296, status: 480 });
+
+/// The DeltaNet's work after its recurrence (`Qw4DnOutParams`, `qwen4_dn`): `copy`'s
+/// copies, and the gated norm of output row `r` from row `o_rows[r]` of `norm.o`, which
+/// holds `o_count` rows.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DnOutParams {
+    pub copy: CopyParams,
+    pub norm: DnNormParams,
+    pub o_rows: u64,
+    pub o_count: u64,
+}
+layout!(DnOutParams, 592, { norm: 520, o_rows: 576 });
 
 /// Status bit: a pair placed at or past `m_pad`.
 pub const STATUS_BAD_PAIR: u32 = 0x1000;
@@ -227,6 +336,16 @@ pub struct QuantGatherParams {
     pub reserved: u32,
 }
 layout!(QuantGatherParams, 64, { rows: 40, m_pad: 56 });
+
+/// Stable placement into padded expert runs and input quantisation in one launch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PermuteGatherParams {
+    pub gather: QuantGatherParams,
+    pub experts: u64,
+    pub ends: u64,
+}
+layout!(PermuteGatherParams, 80, { gather: 0, experts: 64, ends: 72 });
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -326,6 +445,28 @@ pub struct MoeGroupsParams {
 }
 layout!(MoeGroupsParams, 160, { gemm: 16, experts: 144 });
 
+/// [`QuantGatherParams`] and [`MoeGroupsParams`] in one launch: what each writes alone.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GatherGroupsParams {
+    pub gather: QuantGatherParams,
+    pub groups: MoeGroupsParams,
+}
+layout!(GatherGroupsParams, 224, { gather: 0, groups: 64 });
+
+/// The router's logits by the skinny GEMM and the router over them in one launch
+/// (`eidola_qwen4_skinny_route`): `gemm` writes the BF16 logits `route` reads; `done` is
+/// a word zero before the launch and zero after it, the blocks' count of those finished.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkinnyRouteParams {
+    pub gemm: SkinnyParams,
+    pub route: RouteParams,
+    pub done: u64,
+    pub reserved: u64,
+}
+layout!(SkinnyRouteParams, 112, { gemm: 0, route: 48, done: 96 });
+
 /// Status bit: an indexer row's block unmapped, or its score or list row too short.
 pub const STATUS_BAD_INDEX: u32 = 0x2000;
 /// Most index heads, the widest index head, and most positions a group compresses.
@@ -354,8 +495,10 @@ pub struct IndexKeyParams {
     pub group: u32,
     pub rotary: u32,
     pub eps: f32,
+    /// `[rows]`: each row's table, a row of `tables`.
+    pub row_table: u64,
 }
-layout!(IndexKeyParams, 104, { rows: 64, eps: 100 });
+layout!(IndexKeyParams, 112, { rows: 64, eps: 100, row_table: 104 });
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -377,9 +520,13 @@ pub struct IndexScoreParams {
     pub group: u32,
     pub score_stride: u32,
     pub root: f32,
-    pub reserved: u32,
+    /// Rows whose complete groups fit it (dense rows) are not scored: the selection
+    /// takes their groups without reading a score. 0 scores every row with a group.
+    pub budget: u32,
+    /// `[rows]`: each row's table, a row of `tables`.
+    pub row_table: u64,
 }
-layout!(IndexScoreParams, 96, { rows: 48, root: 88 });
+layout!(IndexScoreParams, 104, { rows: 48, root: 88, row_table: 96 });
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -416,8 +563,10 @@ pub struct ListPagesParams {
     pub block_size: u32,
     pub layers: u32,
     pub status: u64,
+    /// `[rows]`: each row's table, a row of `tables`.
+    pub row_table: u64,
 }
-layout!(ListPagesParams, 88, { rows: 48, status: 80 });
+layout!(ListPagesParams, 96, { rows: 48, status: 80, row_table: 88 });
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -444,3 +593,24 @@ pub struct AttendPagesParams {
     pub reserved: u32,
 }
 layout!(AttendPagesParams, 120, { pool_rows: 72, rows: 80, scale: 112 });
+
+/// One sweep of `qwen4_fn_probe` (`Qw4FnProbeParams`): the logistic functions' f32 path
+/// against the f64 functions over every input ([`super::fn_probe`]).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FnProbeParams {
+    /// `[65536]`: `ds::sigmoid32` of each BF16, the gate's sweep's `σ(z)`.
+    pub sigma: u64,
+    /// `[65536]`: written by the table entry.
+    pub table: u64,
+    /// `[3]`: mismatches, the first mismatching input, f64 results.
+    pub out: u64,
+    pub function: u32,
+    /// Ulp from a BF16 midpoint the f32 path leaves to the f64 function; `u32::MAX` the
+    /// kernels' own.
+    pub guard: u32,
+    /// The input whose f32 result the sweep flips; `u32::MAX` none.
+    pub poison: u32,
+    pub reserved: u32,
+}
+layout!(FnProbeParams, 40, { function: 24, poison: 32 });

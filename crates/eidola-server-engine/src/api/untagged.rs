@@ -4,7 +4,7 @@
 //! A derived `#[serde(untagged)]` (or internally tagged) enum first copies its whole
 //! value into serde's private buffer, every string with it, and then copies each string
 //! again into the variant it matches. For a long text that is two copies beside
-//! `serde_json`'s own decode buffer, where the read slot's budget
+//! `serde_json`'s own decode buffer, where a preparation slot's read budget
 //! (`eidola_common::engine_deployment::read_slot_bytes`) counts one. These deserializers
 //! read the value once, straight from the deserializer, and behave as the derived enums
 //! do:

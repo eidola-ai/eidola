@@ -1,9 +1,12 @@
 //! The Qwen4 CUDA executor in its fast profile on a GPU, over the fixture widened to the
 //! fast attention's head width: one greedy request's tokens the same whatever shares its
 //! batch, however chunked, with a cache hit or without, at every draft width and after an
-//! idle scrub, the memory scan after every step (`qwen4_common::fast`); eagerly, and with
+//! idle scrub, the memory scan after every step, with the overlap on and off, and every
+//! request's logits the same bits in steps of any budget and chunk
+//! (`qwen4_common::fast`); eagerly, and with
 //! uniform decode steps padded to their rungs both launched directly and replayed from
-//! graphs. Skipped, saying why, without a device or `EIDOLA_ENGINE_KERNELS_DIR`.
+//! graphs. `EIDOLA_QWEN4_DEVICE_ONLY` narrows a run to the parts it names (`rungs` for the
+//! rung paths). Skipped, saying why, without a device or `EIDOLA_ENGINE_KERNELS_DIR`.
 
 mod qwen4_common;
 
@@ -34,19 +37,43 @@ fn qwen4_fast_invariance_on_the_device() {
         return;
     };
     let make = || device(&dir);
-    fast::batch_chunk_and_width(&make);
-    eprintln!("ok      batch_chunk_and_width");
-    fast::hits_and_scrubs(&make);
-    eprintln!("ok      hits_and_scrubs");
-    scenarios::drafts_across_scrubs(&make);
-    eprintln!("ok      drafts_across_scrubs");
+    let part = qwen4_common::device_part;
+    if part("batch_chunk_and_width") {
+        fast::batch_chunk_and_width(&make);
+        eprintln!("ok      batch_chunk_and_width");
+    }
+    if part("hits_and_scrubs") {
+        fast::hits_and_scrubs(&make);
+        eprintln!("ok      hits_and_scrubs");
+    }
+    if part("overlap_on_and_off") {
+        fast::overlap_on_and_off(&make);
+        eprintln!("ok      overlap_on_and_off");
+    }
+    if part("wide_steps") {
+        fast::wide_steps(&make);
+        eprintln!("ok      wide_steps");
+    }
+    if part("drafts_across_scrubs") {
+        scenarios::drafts_across_scrubs(&make);
+        eprintln!("ok      drafts_across_scrubs");
+    }
+    if !part("rungs") {
+        return;
+    }
     // Uniform decode steps padded to their rungs, launched directly and replayed from
     // each rung's captured graph.
     for path in [DecodePath::Direct, DecodePath::Replay] {
         let n = qwen4_common::pair::on_path(path, || {
-            fast::batch_chunk_and_width(&make);
-            fast::hits_and_scrubs(&make);
-            scenarios::drafts_across_scrubs(&make);
+            if part("batch_chunk_and_width") {
+                fast::batch_chunk_and_width(&make);
+            }
+            if part("hits_and_scrubs") {
+                fast::hits_and_scrubs(&make);
+            }
+            if part("drafts_across_scrubs") {
+                scenarios::drafts_across_scrubs(&make);
+            }
         });
         assert!(n > 0, "{path:?}: no step ran on a rung");
         eprintln!("ok      the same on rungs, {path:?} ({n} rung steps)");

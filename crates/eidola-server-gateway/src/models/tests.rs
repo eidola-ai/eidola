@@ -199,6 +199,22 @@ fn display_capabilities_and_price_are_complete() {
     assert!(parse(&no_window).is_err());
     let ceiling = FIXTURE.replace("max_output_tokens = 32768", "max_output_tokens = 1048576");
     assert!(parse(&ceiling).unwrap_err().contains("max_output_tokens"));
+    // No higher than a node generates for one request, so a held request is served whole.
+    let most = eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
+    let at_most = FIXTURE.replace(
+        "max_output_tokens = 32768",
+        &format!("max_output_tokens = {most}"),
+    );
+    assert!(parse(&at_most).is_ok());
+    let past = FIXTURE.replace(
+        "max_output_tokens = 32768",
+        &format!("max_output_tokens = {}", most + 1),
+    );
+    assert!(
+        parse(&past)
+            .unwrap_err()
+            .contains("the most a node generates")
+    );
     // A token-priced row's completion is held at a ceiling no higher than
     // the one it declares, so it must declare one; a per-request row's price
     // does not depend on it.
@@ -541,4 +557,90 @@ fn a_listed_id_never_holds_an_at_sign() {
         untagged.pinned_reference(),
         format!("sha256:{}", ROWS[0].sha256)
     );
+}
+
+/// Catalog ceilings fit the node's per-request generation cap, even in a larger window.
+#[test]
+fn output_ceiling_fits_the_node_generation_cap() {
+    let most = eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
+    let at_most = FIXTURE.replace(
+        "max_output_tokens = 32768",
+        &format!("max_output_tokens = {most}"),
+    );
+    assert!(parse(&at_most).is_ok());
+    let past = FIXTURE.replace(
+        "max_output_tokens = 32768",
+        &format!("max_output_tokens = {}", most + 1),
+    );
+    assert!(
+        parse(&past)
+            .unwrap_err()
+            .contains("the most a node generates")
+    );
+}
+
+fn with_tiers(thresholds: &[u64]) -> String {
+    let tiers: String = thresholds.iter().map(|threshold| format!(
+        "\n[[price.prompt_tiers]]\nprompt_tokens_gte = {threshold}\ninput_per_m = 3.6\ncached_input_per_m = 0.9\noutput_per_m = 11.5\n"
+    )).collect();
+    FIXTURE.replace("[lifecycle]", &format!("{tiers}\n[lifecycle]"))
+}
+
+#[test]
+fn prompt_tiers_are_complete_bounded_and_strictly_ordered() {
+    assert!(fixture().prompt_tiers.is_empty());
+    for thresholds in [vec![1], vec![200_001, 1_048_576]] {
+        let row = parse(&with_tiers(&thresholds)).unwrap();
+        assert_eq!(
+            row.prompt_tiers
+                .iter()
+                .map(|t| t.prompt_tokens_gte)
+                .collect::<Vec<_>>(),
+            thresholds
+        );
+        assert_eq!(row.prompt_tiers[0].cached_input_per_m, Some(0.9));
+    }
+    for thresholds in [&[0][..], &[1_048_577], &[100, 100], &[200, 100], &[1, 2, 3]] {
+        assert!(
+            parse(&with_tiers(thresholds))
+                .unwrap_err()
+                .contains("prompt_tiers")
+        );
+    }
+    let valid = with_tiers(&[200_001, 262_145]);
+    for field in [
+        "input_per_m = 3.6",
+        "cached_input_per_m = 0.9",
+        "output_per_m = 11.5",
+    ] {
+        let key = field.split(" = ").next().unwrap();
+        for invalid in ["-0.1", "nan", "inf", "-inf"] {
+            assert!(parse(&valid.replace(field, &format!("{key} = {invalid}"))).is_err());
+        }
+        assert!(parse(&valid.replace(&format!("{field}\n"), "")).is_err());
+    }
+    assert!(parse(&valid.replace("cached_input_per_m = 0.9", "cached_input_per_m = 3.7")).is_err());
+    assert!(parse(&valid.replace("prompt_tokens_gte = 200001", "prompt_tokens_gte = -1")).is_err());
+    assert!(
+        parse(&valid.replace("prompt_tokens_gte = 200001", "prompt_tokens_gte = 1.5")).is_err()
+    );
+    assert!(parse(&valid.replace("input_per_m = 3.6", "input_per_m = 3.6\nunknown = 1")).is_err());
+    assert!(
+        parse(&valid.replace(
+            "input_per_m = 1.80\noutput_per_m = 5.75\ncached_input_per_m = 0.45",
+            "per_request = 1.0"
+        ))
+        .is_err()
+    );
+    // A model without cached pricing has none in any tier.
+    let uncached = valid
+        .replace("cached_input_per_m = 0.45\n", "")
+        .replace("cached_input_per_m = 0.9\n", "");
+    assert!(parse(&uncached).is_ok());
+    assert!(parse(&valid.replace("cached_input_per_m = 0.45\n", "")).is_err());
+    let zero = valid
+        .replace("input_per_m = 3.6", "input_per_m = 0.0")
+        .replace("cached_input_per_m = 0.9", "cached_input_per_m = 0.0")
+        .replace("output_per_m = 11.5", "output_per_m = 0.0");
+    assert!(parse(&zero).is_ok());
 }

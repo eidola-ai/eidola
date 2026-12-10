@@ -105,7 +105,7 @@ fn fast_config() -> RouterConfig {
 fn cert_dir() -> std::path::PathBuf {
     static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = std::env::temp_dir().join(format!(
             "eidola-gateway-engine-router-{}",
             std::process::id()
@@ -998,9 +998,10 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
             None,
         )
         .unwrap(),
-        None,
         [0u8; 32],
         Arc::new(tokio::sync::RwLock::new(keys)),
+        None,
+        None,
     );
     crate::handlers::check_presented_spends(&state, std::slice::from_ref(&act))
         .await
@@ -1043,7 +1044,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
     a.state.release.notify_one();
 
     let key_id = hex::encode(hash);
-    let nullifier = proof.nullifier().as_bytes().to_vec();
+    let nullifier = proof.nullifier().to_bytes().to_vec();
     while verification_count::of(&proof) < 2 || state.live_spends.is_live(&key_id, &nullifier) {
         assert!(
             std::time::Instant::now() < until,
@@ -1586,6 +1587,7 @@ fn catalog_model() -> Model {
             },
         },
         pricing: ModelPricing {
+            prompt_tiers: Vec::new(),
             per_prompt_token: price(crate::backend::PRICING_SCALE_FACTOR),
             per_completion_token: price(2 * crate::backend::PRICING_SCALE_FACTOR),
             per_cached_prompt_token: Some(price(crate::backend::PRICING_SCALE_FACTOR / 4)),
@@ -1599,7 +1601,7 @@ fn catalog_model() -> Model {
 #[tokio::test]
 #[ignore]
 async fn placement_reads_the_schemas_table() {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
     let pool = crate::db::create_pool(&url, None, crate::db::test_ssl_cert().as_deref()).unwrap();
     let model = format!("placement-test-{}", uuid::Uuid::new_v4());
@@ -1970,10 +1972,10 @@ const CREDITS: u128 = 1_000_000;
 
 /// What a client completes its refund with.
 struct Completion {
-    pre_refund: anonymous_credit_tokens::PreRefund,
-    params: anonymous_credit_tokens::Params,
-    spend_proof: anonymous_credit_tokens::SpendProof<{ eidola_common::spend_credentials::ACT_L }>,
-    public: anonymous_credit_tokens::PublicKey,
+    pre_refund: anonymous_credits::p384::PreRefund,
+    params: anonymous_credits::p384::Params,
+    spend_proof: anonymous_credits::p384::SpendProof<{ eidola_common::spend_credentials::ACT_L }>,
+    public: anonymous_credits::p384::PublicKey,
 }
 
 type Handler = std::pin::Pin<
@@ -2005,7 +2007,6 @@ async fn paid_handler_for(
 ) -> (Handler, Completion, crate::AppState, String, Vec<u8>) {
     use crate::credentials::tests::{Cache, DAY, add_key, spend};
 
-    let model = catalog_model();
     let mut keys = Cache::new();
     let hash = add_key(&mut keys, std::time::SystemTime::now() + DAY);
     let (act, pre_refund) = spend(&keys[&hash], CREDITS, hold);
@@ -2015,8 +2016,20 @@ async fn paid_handler_for(
         spend_proof: act.spend_proof.clone(),
         public: keys[&hash].secret_key.public().clone(),
     };
-    let nullifier = act.spend_proof.nullifier().as_bytes().to_vec();
-    let state = crate::AppState::new(
+    let state = paying_state(router, keys, None);
+    let (handler, nullifier) = paid_handler_on(&state, act, validated, hold, within).await;
+    (handler, completion, state, hex::encode(hash), nullifier)
+}
+
+/// A gateway state routing through `router`, holding `keys`, and accepting
+/// issuance authorizations made under `issuing`, whose database is
+/// unreachable: nothing on these paths may need it.
+fn paying_state(
+    router: &EngineRouter,
+    keys: crate::credentials::tests::Cache,
+    issuing: Option<&eidola_common::issuance_authorization::AuthorizationKey>,
+) -> crate::AppState {
+    crate::AppState::new(
         crate::backend::Catalog::new(None).unwrap(),
         Some(router.clone()),
         crate::db::create_pool(
@@ -2025,11 +2038,27 @@ async fn paid_handler_for(
             None,
         )
         .unwrap(),
-        None,
         [0u8; 32],
         Arc::new(tokio::sync::RwLock::new(keys)),
-    );
-    crate::handlers::check_presented_spends(&state, std::slice::from_ref(&act))
+        None,
+        issuing
+            .map(|key| eidola_common::issuance_authorization::AuthorizationKeys::from(key.clone())),
+    )
+}
+
+/// The chat handler's future for `validated` on `state`, paid by `act` with a
+/// hold of `hold`, its deadline `within` of its start, and the spend's
+/// nullifier. The spend passes the handler's own preflight first; recording
+/// it is the one step taken without the database.
+async fn paid_handler_on(
+    state: &crate::AppState,
+    act: crate::auth::ActSpend,
+    validated: ValidatedRequest,
+    hold: u128,
+    within: Duration,
+) -> (Handler, Vec<u8>) {
+    let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
+    crate::handlers::check_presented_spends(state, std::slice::from_ref(&act))
         .await
         .unwrap();
     let live = Arc::new(state.live_spends.serve(&act));
@@ -2046,13 +2075,13 @@ async fn paid_handler_for(
         state.clone(),
         validated,
         Ok(crate::backend::ResolvedModel {
-            model,
+            model: catalog_model(),
             echo: MODEL_A.to_string(),
         }),
         recording,
         within,
     ));
-    (handler, completion, state, hex::encode(hash), nullifier)
+    (handler, nullifier)
 }
 
 /// Pay for and answer one request through `router`, as the chat handler
@@ -2078,8 +2107,152 @@ async fn paid_request_for(
     hold: u128,
     within: Duration,
 ) -> (u16, bool, u128, serde_json::Value) {
-    use base64::Engine as _;
     let (handler, c, _, _, _) = paid_handler_for(router, validated, hold, within).await;
+    let (status, finished, token, body) = answered(handler, &c).await;
+    let credits = anonymous_credits::p384::scalar_to_credit::<
+        { eidola_common::spend_credentials::ACT_L },
+    >(&token.credits())
+    .unwrap();
+    (status, finished, credits, body)
+}
+
+/// One credential's life through the gateway's own paths, as a client lives
+/// it: issued from a blinded request the account service authorized, spent on
+/// a request an engine answers, and spent again from the successor its refund
+/// completes to. Each answer is charged what the engine's usage prices, each
+/// successor holds exactly what is left, and the two spends reveal different
+/// nullifiers.
+#[test]
+fn a_credential_is_issued_spent_refunded_and_spent_again() {
+    // Issuing and signing a refund need more stack than a test thread has.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(a_credential_is_issued_spent_refunded_and_spent_again_async())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn a_credential_is_issued_spent_refunded_and_spent_again_async() {
+    use crate::credentials::tests::{Cache, DAY, add_key};
+    use anonymous_credits::p384::{
+        IssuanceResponse, PreIssuance, credit_to_scalar, scalar_to_credit,
+    };
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use eidola_common::issuance_authorization::{AuthorizationKey, issuance_request_digest};
+    use eidola_common::spend_credentials::ACT_L;
+    use rand_core::OsRng;
+
+    let a = engine(Identity::of(MODEL_A)).await;
+    let router = router_for(&[&a], models());
+    router
+        .apply_placement(&[a.row(MODEL_A, DEPLOYMENT_A)])
+        .await;
+    router.probe_due().await;
+
+    let mut keys = Cache::new();
+    let hash = add_key(&mut keys, std::time::SystemTime::now() + DAY);
+    let params = keys[&hash].params.clone();
+    let public = keys[&hash].secret_key.public().clone();
+    let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+    let state = paying_state(&router, keys, Some(&authorization_key));
+
+    // Issuance: the account service authorizes the blinded request for its
+    // amount under the key, and the gateway signs it.
+    let pre = PreIssuance::random(OsRng);
+    let issuance_request = pre.request(&params, OsRng);
+    let cbor = issuance_request.to_cbor().unwrap();
+    let amount = CREDITS as i64;
+    let digest = issuance_request_digest(&cbor, amount, &hex::encode(hash));
+    let authorization = authorization_key
+        .authorize(hash, amount, digest)
+        .unwrap()
+        .encode();
+    let axum::Json(issued) = crate::credentials::issue_credentials(
+        State(state.clone()),
+        axum::Json(crate::credentials::IssueCredentialsRequest {
+            issuance_request: URL_SAFE_NO_PAD.encode(&cbor),
+            authorization,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(issued.issuer_key_id, hex::encode(hash));
+    let response =
+        IssuanceResponse::from_cbor(&URL_SAFE_NO_PAD.decode(&issued.issuance_response).unwrap())
+            .unwrap();
+    let mut token = pre
+        .to_credit_token::<ACT_L>(&params, &public, &issuance_request, &response)
+        .unwrap();
+    assert_eq!(
+        scalar_to_credit::<ACT_L>(&token.credits()).unwrap(),
+        CREDITS
+    );
+
+    // The fee, 1 credit a prompt token, 2 a completion token.
+    let charge = eidola_common::pricing::REQUEST_FEE_CREDITS as u128
+        + PROMPT_TOKENS as u128
+        + 2 * COMPLETION_TOKENS as u128;
+    let mut balance = CREDITS;
+    let mut nullifiers = Vec::new();
+    for _ in 0..2 {
+        let validated = request(MODEL_A, None, true);
+        let hold =
+            crate::handlers::tests::worst_case_cost(validated.request(), &catalog_model()).unwrap();
+        let (spend_proof, pre_refund) = token
+            .prove_spend::<ACT_L>(&params, credit_to_scalar::<ACT_L>(hold).unwrap(), OsRng)
+            .unwrap();
+        let act = crate::auth::ActSpend {
+            challenge_digest: crate::credentials::compute_challenge_digest(),
+            issuer_key_hash: hash,
+            spend_proof: spend_proof.clone(),
+            refund_key: crate::auth::RefundKey::from_bytes([0x11; 32]),
+            provisional: None,
+            live: None,
+        };
+        let (handler, nullifier) =
+            paid_handler_on(&state, act, validated, hold, MAX_REQUEST_DURATION).await;
+        let completion = Completion {
+            pre_refund,
+            params: params.clone(),
+            spend_proof,
+            public: public.clone(),
+        };
+        let (status, finished, successor, _) = answered(handler, &completion).await;
+        assert_eq!(status, 200);
+        assert!(finished);
+        balance -= charge;
+        assert_eq!(
+            scalar_to_credit::<ACT_L>(&successor.credits()).unwrap(),
+            balance
+        );
+        nullifiers.push(nullifier);
+        token = successor;
+    }
+    assert_ne!(nullifiers[0], nullifiers[1]);
+}
+
+/// Await `handler`'s answer and complete its refund as the client does: the
+/// answer's status, whether its stream ended with `[DONE]`, the successor
+/// credential, and the answer's body (a refusal's error body, or a stream's
+/// metadata event).
+async fn answered(
+    handler: Handler,
+    c: &Completion,
+) -> (
+    u16,
+    bool,
+    anonymous_credits::p384::CreditToken,
+    serde_json::Value,
+) {
+    use base64::Engine as _;
     let (status, finished, body) = tokio::time::timeout(Duration::from_secs(10), async {
         let response = handler.await.unwrap();
         let status = response.status().as_u16();
@@ -2113,7 +2286,7 @@ async fn paid_request_for(
     .await
     .expect("answered within the bounds");
     let refund = body["refunds"][0]["refund"].as_str().unwrap();
-    let refund = anonymous_credit_tokens::Refund::from_cbor(
+    let refund = anonymous_credits::p384::Refund::from_cbor(
         &base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(refund)
             .unwrap(),
@@ -2128,11 +2301,7 @@ async fn paid_request_for(
             &c.public,
         )
         .unwrap();
-    let credits = anonymous_credit_tokens::scalar_to_credit::<
-        { eidola_common::spend_credentials::ACT_L },
-    >(&token.credits())
-    .unwrap();
-    (status, finished, credits, body)
+    (status, finished, token, body)
 }
 
 /// **A node's refusal of a declared cached prefix reaches the client as the

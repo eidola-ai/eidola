@@ -90,8 +90,8 @@ pub struct CheckedModel {
     pub prompt_cache: CheckedCachePolicy,
     /// The config path of every accepted deployment, in file order.
     pub deployments: Vec<String>,
-    /// The longest sequence every one of its deployments serves: the
-    /// smallest `MAX_MODEL_LEN` among them.
+    /// The longest sequence its deployments serve: the `MAX_MODEL_LEN` they
+    /// all share.
     pub max_model_len: u32,
 }
 
@@ -165,7 +165,13 @@ pub fn check(
             let at = format!("{at}, deployment {index}");
             let (config, weights, prompt_cache, architecture, model_len) =
                 check_deployment(deployment, &at, read)?;
-            max_model_len = max_model_len.min(model_len);
+            if max_model_len != u32::MAX && model_len != max_model_len {
+                return Err(format!(
+                    "{at}: MAX_MODEL_LEN is {model_len}, but another deployment of this model \
+                     serves {max_model_len}; a model's deployments share one context window"
+                ));
+            }
+            max_model_len = model_len;
             if let Some(previous) = seen_configs.insert(config.clone(), id.clone()) {
                 return Err(format!(
                     "{at}: {config} is already pinned under model {previous:?}"
@@ -212,23 +218,25 @@ pub fn check(
     Ok(checked)
 }
 
-/// A catalog row's context window is one its deployments serve: `windows` is
-/// each row's path, weights hash and `context_length`, and for every hash
-/// that is pinned the window must be at most the smallest
-/// `MAX_MODEL_LEN` among its deployments. A wider window would
-/// publish a length clients size prompts to and the engine refuses. A row
-/// with no pin is the catalog binding's to refuse, not this check's.
+/// A catalog row's context window is the one its deployments serve: `windows`
+/// is each row's path, weights hash and `context_length`, and for every hash
+/// that is pinned the window must equal its deployments' shared
+/// `MAX_MODEL_LEN`. A wider window would publish a length clients size
+/// prompts to and the engine refuses; a narrower one would cap a counted
+/// prompt's hold and charge (`eidola_common::pricing::Prompt::counted`) below
+/// prompts the engine still computes. A row with no pin is the catalog
+/// binding's to refuse, not this check's.
 pub fn check_context_windows(
     windows: &[(&str, &str, u64)],
     checked: &[CheckedModel],
 ) -> Result<(), String> {
     for &(path, sha256, context_length) in windows {
         if let Some(model) = checked.iter().find(|m| m.id == sha256)
-            && context_length > u64::from(model.max_model_len)
+            && context_length != u64::from(model.max_model_len)
         {
             return Err(format!(
-                "{path}: context_length is {context_length}, but a deployment of {sha256} \
-                 serves at most {} positions (MAX_MODEL_LEN)",
+                "{path}: context_length is {context_length}, but the deployments of {sha256} \
+                 serve {} positions (MAX_MODEL_LEN)",
                 model.max_model_len
             ));
         }

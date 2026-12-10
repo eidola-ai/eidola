@@ -197,24 +197,30 @@ fn main() {
         );
     }
 
-    let trusted_attestant_fingerprints =
-        get_str_array(&trust_constants, "trusted_attestant_fingerprints");
-    for fp in &trusted_attestant_fingerprints {
-        if fp.len() != 64 || !fp.chars().all(|c| c.is_ascii_hexdigit()) {
-            panic!("trusted_attestant_fingerprint must be 64 lowercase hex chars: {fp:?}");
-        }
+    let policy_constants: eidola_attestation::TrustConstants =
+        serde_json::from_value(trust_constants.clone()).expect("trust constants shape");
+    if policy_constants.schema_version != 2 {
+        panic!(
+            "trust-constants.json schema_version `{}` is not supported by this build.rs \
+             (expected `2`)",
+            policy_constants.schema_version
+        );
     }
-    let min_human_attestations = get_u32(&trust_constants, "min_human_attestations");
-    if min_human_attestations == 0 {
-        panic!("min_human_attestations must be ≥1 (got 0)");
+    let min_human_attestations = policy_constants.min_human_attestations;
+    let attestants = eidola_attestation::attestant_keys::attestant_policy(
+        &policy_constants.trusted_attestants,
+        min_human_attestations,
+    )
+    .unwrap_or_else(|e| panic!("trust-constants.json attestant policy: {e:#}"));
+    if attestants.is_empty() {
+        println!(
+            "cargo:warning=trust-constants.json pins no attestant: this build verifies no release"
+        );
     }
     let supported_release_schema_versions =
         get_u32_array(&trust_constants, "supported_release_schema_versions");
     let supported_attestation_schema_versions =
         get_u32_array(&trust_constants, "supported_attestation_schema_versions");
-
-    let policy_constants: eidola_attestation::TrustConstants =
-        serde_json::from_value(trust_constants.clone()).expect("trust constants shape");
     let update_policy_sha256 = eidola_attestation::update_policy::digest(
         &(&policy_constants).into(),
         templates_json.as_bytes(),
@@ -242,11 +248,14 @@ fn main() {
     push_str_const(&mut out, "EXPECTED_CI_ISSUER", expected_ci_issuer);
     push_str_const(&mut out, "UPDATE_RELEASES_URL", update_releases_url);
 
-    push_str_slice_const(
-        &mut out,
-        "TRUSTED_ATTESTANT_FINGERPRINTS",
-        &trusted_attestant_fingerprints,
-    );
+    out.push_str("pub const TRUSTED_ATTESTANTS: &[(&str, &str)] = &[");
+    for attestant in &policy_constants.trusted_attestants {
+        out.push_str(&format!(
+            "({:?}, {:?}), ",
+            attestant.ecdsa_p384_spki, attestant.ml_dsa_87_spki
+        ));
+    }
+    out.push_str("];\n");
     out.push_str(&format!(
         "pub const MIN_HUMAN_ATTESTATIONS: u32 = {min_human_attestations};\n"
     ));
@@ -418,20 +427,6 @@ fn get_str<'a>(value: &'a serde_json::Value, key: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing string field `{key}`"))
 }
 
-fn get_str_array(value: &serde_json::Value, key: &str) -> Vec<String> {
-    value
-        .get(key)
-        .and_then(|v| v.as_array())
-        .unwrap_or_else(|| panic!("missing array field `{key}`"))
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .unwrap_or_else(|| panic!("`{key}` entries must be strings"))
-                .to_string()
-        })
-        .collect()
-}
-
 fn get_u32(value: &serde_json::Value, key: &str) -> u32 {
     value
         .get(key)
@@ -523,17 +518,6 @@ fn decode_hex(s: &str) -> Vec<u8> {
 
 fn push_str_const(out: &mut String, name: &str, value: &str) {
     out.push_str(&format!("pub const {name}: &str = {value:?};\n"));
-}
-
-fn push_str_slice_const(out: &mut String, name: &str, values: &[String]) {
-    out.push_str(&format!("pub const {name}: &[&str] = &["));
-    for (i, v) in values.iter().enumerate() {
-        if i > 0 {
-            out.push_str(", ");
-        }
-        out.push_str(&format!("{v:?}"));
-    }
-    out.push_str("];\n");
 }
 
 fn push_u32_slice_const(out: &mut String, name: &str, values: &[u32]) {

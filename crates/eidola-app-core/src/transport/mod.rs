@@ -408,6 +408,33 @@ pub(crate) async fn attesting_client(
         })
 }
 
+/// The client for an Eidola backend's account service
+/// (`crate::account_service`): the backend's own route
+/// ([`Transport::eidola_route`], so the same dialer `via` carries, and on a
+/// host its dialer and trust store) with ordinary TLS to those roots and no
+/// attestation, no redirect followed, and no connection kept: every request
+/// is a connection of its own, which never carries anything else.
+pub(crate) fn account_service_client(transport: &Transport, via: Via) -> Result<Client, AppError> {
+    let EidolaRoute {
+        dialer,
+        roots,
+        route,
+    } = transport.eidola_route(via)?;
+    let client = Client::pipe(pipe::PipeClient {
+        dialer,
+        tls: pipe::PipeTls::Plain(tinfoil_verifier::pipe::TlsPipe::new(roots)),
+        user_agent: None,
+        redirects: Redirects::Refuse,
+        connect_timeout: Some(route.attested_connect_timeout()),
+        attestation_deadline: route.attestation_deadline(),
+        timeout_extension: route.timeout_extension(),
+        route,
+        idle: None,
+        public_hosts_only: false,
+    });
+    Ok(client.with_durability(transport.durability.clone()))
+}
+
 /// A plain (non-attesting) HTTPS-capable client, for local engines and
 /// external backends (`local_models::plain_http_client` and its siblings).
 pub(crate) fn plain_client(
@@ -623,7 +650,7 @@ mod native {
         user_agent: Option<&'static str>,
         redirects: Redirects,
     ) -> reqwest::Result<reqwest::Client> {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(root_store())
             .with_no_client_auth();
@@ -640,7 +667,7 @@ mod native {
     pub(super) fn update_client() -> reqwest::Result<reqwest::Client> {
         // Idempotent — AppCore::new normally installs this; for standalone
         // updater callers (tests, future binaries) this is the safety net.
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(root_store())
             .with_no_client_auth();
@@ -857,7 +884,10 @@ impl RequestBuilder {
         }
     }
 
-    pub(crate) fn basic_auth(
+    /// Private to this module: the account service writes the one
+    /// `Authorization: Basic` that carries an account's credentials
+    /// (`crate::account_service`), and no client to a gateway can.
+    fn basic_auth(
         self,
         username: impl std::fmt::Display,
         password: Option<impl std::fmt::Display>,

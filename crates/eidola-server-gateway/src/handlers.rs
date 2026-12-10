@@ -1,15 +1,16 @@
-//! Top-level HTTP handlers: health, models, chat completions.
+//! Top-level HTTP handlers: health, models, the account service's location,
+//! chat completions.
 
 use std::time::{Duration, Instant, SystemTime};
 
-use anonymous_credit_tokens::scalar_to_credit;
+use anonymous_credits::p384::scalar_to_credit;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request, State};
 use axum::response::IntoResponse;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use eidola_common::pricing::{self, Prompt, TokenRates};
+use eidola_common::pricing::{self, Prompt, TokenPricing};
 use eidola_common::spend_credentials::{ACT_L, partial_returns};
 use opentelemetry::KeyValue;
 use serde::de::DeserializeOwned;
@@ -42,6 +43,40 @@ use crate::types::{
 )]
 pub async fn health() -> impl IntoResponse {
     Json(serde_json::json!({"status": "ok"}))
+}
+
+/// Response for `GET /v1/accounts`.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct AccountsResponse {
+    /// The account service's origin (no trailing slash): accounts, terms,
+    /// purchases, balances, and the authorization a credential issuance is
+    /// relayed with.
+    #[schema(example = "https://accounts.eidola.ai")]
+    pub base_url: String,
+}
+
+/// Where the account service is.
+///
+/// The gateway serves nothing tied to an account. A client reaches the
+/// account service at the origin published here, under the same attested
+/// connection it trusts this gateway's answers over.
+#[utoipa::path(
+    get,
+    path = "/v1/accounts",
+    tag = "Public",
+    responses(
+        (status = 200, description = "The account service's origin", body = AccountsResponse),
+        (status = 503, description = "This deployment names no account service", body = ErrorResponse)
+    )
+)]
+pub async fn accounts(
+    State(state): State<AppState>,
+) -> Result<Json<AccountsResponse>, ServerError> {
+    state
+        .accounts_base_url
+        .clone()
+        .map(|base_url| Json(AccountsResponse { base_url }))
+        .ok_or_else(|| ServerError::ServiceUnavailable("no account service is configured".into()))
 }
 
 /// List available models.
@@ -141,32 +176,18 @@ fn check_completion_ceiling(
     }
 }
 
-/// How a request's prompt is priced: by its declared cached prefix when it
-/// carries one, otherwise by the byte contract's chargeable tokens.
-pub(crate) fn priced_prompt(request: &ChatCompletionRequest) -> Prompt {
+/// How a request's prompt to `model` is priced: by its declared cached prefix
+/// when it carries one (refused before pricing when its limit is past the
+/// model's window, [`check_declared_prompt`]), otherwise by the byte
+/// contract's chargeable tokens capped at the model's window
+/// (`eidola_common::pricing::Prompt::counted`, the client's function too).
+pub(crate) fn priced_prompt(request: &ChatCompletionRequest, model: &Model) -> Prompt {
     match request.cached_prefix {
         Some(CachedPrefixMember(prefix)) => Prompt::Declared {
             cached_tokens: u64::from(prefix.cached_tokens),
             new_tokens: u64::from(prefix.new_tokens),
         },
-        None => Prompt::Counted {
-            chargeable_tokens: chargeable_prompt_tokens_for(request),
-        },
-    }
-}
-
-/// A model's published per-token rates, as the shared pricing functions take
-/// them (scaled by `RATE_SCALE`, which is
-/// [`crate::backend::PRICING_SCALE_FACTOR`]).
-fn token_rates(model: &Model) -> TokenRates {
-    TokenRates {
-        prompt: model.pricing.per_prompt_token.value,
-        cached_prompt: model
-            .pricing
-            .per_cached_prompt_token
-            .as_ref()
-            .map(|p| p.value),
-        completion: model.pricing.per_completion_token.value,
+        None => Prompt::counted(chargeable_prompt_tokens_for(request), model.context_length),
     }
 }
 
@@ -177,7 +198,7 @@ fn token_rates(model: &Model) -> TokenRates {
 pub(crate) struct RequestPrice {
     /// A model priced per request: its flat price in credits.
     per_request: Option<u128>,
-    rates: TokenRates,
+    rates: Option<TokenPricing>,
     prompt: Prompt,
     max_completion: u64,
 }
@@ -185,41 +206,51 @@ pub(crate) struct RequestPrice {
 impl RequestPrice {
     /// The price of `request` to `model`.
     pub(crate) fn of(request: &ChatCompletionRequest, model: &Model) -> Self {
+        let prompt = priced_prompt(request, model);
         Self {
             per_request: model
                 .pricing
                 .per_request
                 .as_ref()
                 .map(|p| (p.value as u128).div_ceil(p.scale_factor as u128)),
-            rates: token_rates(model),
-            prompt: priced_prompt(request),
+            rates: model.pricing.token_pricing(),
+            prompt,
             max_completion: effective_max_completion(request, model),
         }
     }
 
     /// The hold: the most the request can cost, which the client presents
-    /// exactly (`eidola_common::pricing::token_hold` / `request_hold`). `None`
+    /// exactly (`eidola_common::pricing::TokenPricing::hold` / `request_hold`). `None`
     /// for a declared prompt to a model that sells no cached rate, which
     /// cannot be priced.
     pub(crate) fn hold(&self) -> Option<u128> {
         match self.per_request {
             Some(flat) => Some(pricing::request_hold(flat)),
-            None => pricing::token_hold(&self.rates, self.prompt, self.max_completion),
+            None => self.rates?.hold(self.prompt, self.max_completion),
         }
     }
 
     /// The charge for `prompt_tokens` and `completion_tokens` as reported,
-    /// clamped to what the hold priced (`eidola_common::pricing::token_charge`).
+    /// clamped to the request's bounds, with rates selected by the capped
+    /// reported prompt count (`eidola_common::pricing::TokenPricing::charge`).
     fn charge(&self, prompt_tokens: u64, completion_tokens: u64) -> Option<u128> {
         match self.per_request {
             Some(flat) => Some(pricing::request_hold(flat)),
-            None => pricing::token_charge(
-                &self.rates,
+            None => self.rates?.charge(
                 self.prompt,
                 self.max_completion,
                 prompt_tokens,
                 completion_tokens,
             ),
+        }
+    }
+
+    /// An admitted stream with no usage count pays the maximum prompt-only
+    /// candidate; a flat-priced request pays its flat price and fee.
+    fn unreported_prompt_charge(&self) -> Option<u128> {
+        match self.per_request {
+            Some(flat) => Some(pricing::request_hold(flat)),
+            None => self.rates?.hold(self.prompt, 0),
         }
     }
 
@@ -234,10 +265,9 @@ impl RequestPrice {
 
 /// What a request that ended early costs: the fee, the prompt and the output
 /// the engine had generated by the last chunk the gateway received from it,
-/// priced and clamped like any usage; before any chunk arrived, the fee and
-/// the prompt at the most its pricing covers ([`Prompt::token_limit`]: for a
-/// declared prompt, its cached part at the cached rate and its whole budget at
-/// the prompt rate), since the engine has begun on it. `hold` stands in for a
+/// priced and clamped like any usage; before any count arrived, the maximum
+/// prompt-only hold across reachable tiers, since the engine has begun on
+/// the prompt. No unreported output is charged. `hold` stands in for a
 /// price that cannot be computed, which validation has already refused.
 ///
 /// **Generated, not delivered.** The count is the engine's running one, which
@@ -250,17 +280,16 @@ impl RequestPrice {
 /// steps in flight before the cancel reaches it) is not counted: the
 /// gateway's count is the one it can vouch for.
 pub(crate) fn early_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u128) -> u128 {
-    let (prompt_tokens, completion_tokens) = match usage {
-        Some(u) => (u64::from(u.prompt_tokens), u64::from(u.completion_tokens)),
-        None => (price.prompt.token_limit(), 0),
-    };
-    price
-        .charge(prompt_tokens, completion_tokens)
-        .unwrap_or(hold)
+    match usage {
+        Some(u) => price.charge(u64::from(u.prompt_tokens), u64::from(u.completion_tokens)),
+        None => price.unreported_prompt_charge(),
+    }
+    .unwrap_or(hold)
+    .min(hold)
 }
 
 /// What a completed request costs: its usage priced and clamped to the
-/// contract (`eidola_common::pricing::token_charge`), or the whole hold when
+/// contract (`eidola_common::pricing::TokenPricing::charge`), or the whole hold when
 /// the upstream reported no usage.
 ///
 /// Only `prompt_tokens` and `completion_tokens` are read: what the engine
@@ -270,6 +299,7 @@ pub(crate) fn settled_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u1
     usage
         .and_then(|u| price.charge(u64::from(u.prompt_tokens), u64::from(u.completion_tokens)))
         .unwrap_or(hold)
+        .min(hold)
 }
 
 /// Send a request to the engines that serve its model, as a stream.
@@ -578,8 +608,8 @@ pub(crate) async fn check_presented_spends(
     for (i, act) in acts.iter().enumerate() {
         let repeated = acts[i + 1..].iter().any(|other| {
             other.issuer_key_hash == act.issuer_key_hash
-                && other.spend_proof.nullifier().as_bytes()
-                    == act.spend_proof.nullifier().as_bytes()
+                && other.spend_proof.nullifier().to_bytes()
+                    == act.spend_proof.nullifier().to_bytes()
         });
         if repeated {
             return Err(ServerError::BadRequest {
@@ -2004,9 +2034,10 @@ pub(crate) mod tests {
                 None,
             )
             .unwrap(),
-            None,
             [0u8; 32],
             std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            None,
+            None,
         );
         let ask = |stream: &str| {
             let body = format!(
@@ -2080,6 +2111,7 @@ pub(crate) mod tests {
                 },
             },
             pricing: ModelPricing {
+                prompt_tiers: Vec::new(),
                 per_prompt_token: ScaledPrice {
                     value: PRICING_SCALE_FACTOR,
                     scale_factor: PRICING_SCALE_FACTOR,
@@ -2112,6 +2144,210 @@ pub(crate) mod tests {
     /// Parse a chunk from the exact JSON shape the upstream sends.
     fn chunk(json: serde_json::Value) -> ChatCompletionChunk {
         serde_json::from_value(json).expect("valid chunk")
+    }
+
+    fn tiered_model() -> Model {
+        let mut model = cached_model();
+        model.context_length = 1_048_576;
+        model.pricing = serde_json::from_str(include_str!(
+            "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
+        ))
+        .unwrap();
+        model
+    }
+
+    #[test]
+    fn gateway_and_client_have_identical_candidate_holds() {
+        let base = RequestPrice::of(&request(&["hi"], 100), &tiered_model());
+        // The app-core fixture test checks these same golden values.
+        for (length, counted_hold, declared_hold) in [
+            (2000, 3100, 1601),
+            (2001, 5802, 2802),
+            (4000, 9800, 3802),
+            (4001, 17029, 5029),
+            (4002, 17033, 5030),
+        ] {
+            for (prompt, expected) in [
+                (
+                    Prompt::Counted {
+                        chargeable_tokens: length,
+                    },
+                    counted_hold,
+                ),
+                (
+                    Prompt::Declared {
+                        cached_tokens: length - 1,
+                        new_tokens: 1,
+                    },
+                    declared_hold,
+                ),
+            ] {
+                let price = RequestPrice { prompt, ..base };
+                assert_eq!(price.hold(), Some(expected));
+                assert!(check_hold_equals_worst_case(expected, &price).is_ok());
+                for wrong in [expected - 1, expected + 1] {
+                    assert!(check_hold_equals_worst_case(wrong, &price).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_byte_bound_does_not_select_the_settlement_tier() {
+        let mut model = tiered_model();
+        model.pricing.prompt_tiers.truncate(1);
+        model.pricing.prompt_tiers[0].prompt_tokens_gte = 262_145;
+        let req = request(&[&"cat ".repeat(100_000)], 8192);
+        let bound = priced_prompt(&req, &model).token_limit();
+        assert!(bound > 262_145);
+        let price = RequestPrice::of(&req, &model);
+        assert_eq!(price.hold(), Some(FEE + u128::from(bound) * 2 + 8192 * 8));
+        assert_eq!(price.charge(100_000, 100), Some(FEE + 100_000 + 100));
+        assert_eq!(price.charge(262_144, 100), Some(FEE + 262_144 + 100));
+        assert_eq!(
+            price.charge(262_145, 100),
+            Some(FEE + 262_145 * 2 + 100 * 8)
+        );
+    }
+
+    /// A counted prompt whose byte bound passes the model's window is held as
+    /// one at exactly the window, the bound the client computes too.
+    #[test]
+    fn a_counted_bound_past_the_window_is_held_at_the_window() {
+        let model = test_model();
+        let req = request(&[&"x".repeat(30_000)], 100);
+        assert!(chargeable_prompt_tokens_for(&req) > model.context_length);
+        let price = RequestPrice::of(&req, &model);
+        assert_eq!(
+            price.prompt,
+            Prompt::counted(chargeable_prompt_tokens_for(&req), model.context_length)
+        );
+        assert_eq!(price.prompt.token_limit(), 8192);
+        let hold = FEE + 8192 + 100 * 2;
+        assert_eq!(price.hold(), Some(hold));
+        assert!(check_hold_equals_worst_case(hold, &price).is_ok());
+        assert_eq!(price.charge(u64::MAX, u64::MAX), Some(hold));
+        assert_eq!(price.charge(8000, 100), Some(FEE + 8000 + 100 * 2));
+    }
+
+    /// Qwen4-35B-A3B as the compiled catalog serves it: about 900,000 real
+    /// tokens of prompt, with its whole output ceiling, hold what a prompt
+    /// at exactly its window holds, under one standard credential.
+    #[test]
+    fn qwen4s_worst_hold_is_under_one_standard_credential() {
+        let model = crate::backend::Catalog::new(None)
+            .unwrap()
+            .resolve("qwen4-35b-a3b")
+            .unwrap()
+            .model;
+        assert_eq!(model.context_length, 1_048_576);
+        let ceiling = model.max_output_tokens.unwrap();
+        let req = request(
+            &[&"hello ".repeat(900_000)],
+            u32::try_from(ceiling).unwrap(),
+        );
+        let bound = chargeable_prompt_tokens_for(&req);
+        assert!(bound > 3 * model.context_length, "{bound}");
+        let price = RequestPrice::of(&req, &model);
+        let at_window = Prompt::Counted {
+            chargeable_tokens: model.context_length,
+        };
+        assert_eq!(price.prompt, at_window);
+        // 1,048,576 × 0.63 = 660,603; 65,536 × 1.63 = 106,824.
+        let hold = FEE + 660_603 + 106_824;
+        assert_eq!(price.hold(), Some(hold));
+        assert!(hold < 1_000_000);
+        assert!(check_hold_equals_worst_case(hold, &price).is_ok());
+        for reported in [900_000, model.context_length, u64::MAX] {
+            assert!(price.charge(reported, ceiling).unwrap() <= hold);
+        }
+        assert_eq!(price.charge(u64::MAX, u64::MAX), Some(hold));
+        // The uncapped bound would hold more than two standard credentials.
+        let uncapped = RequestPrice {
+            prompt: Prompt::Counted {
+                chargeable_tokens: bound,
+            },
+            ..price
+        };
+        assert!(uncapped.hold().unwrap() > 2_000_000);
+    }
+
+    #[test]
+    fn tiered_settlement_uses_reports_and_fallbacks_cover_missing_counts() {
+        let mut model = tiered_model();
+        // The middle tier is dearer than the last, including for prompt-only
+        // settlement. Using only the rates at the bound would miss it.
+        model.pricing.prompt_tiers[0].per_prompt_token.value = 20_000_000;
+        model.pricing.prompt_tiers[0]
+            .per_cached_prompt_token
+            .as_mut()
+            .unwrap()
+            .value = 5_000_000;
+        for declared in [false, true] {
+            let mut req = request(&[&"x".repeat(6000)], 100);
+            if declared {
+                req.cached_prefix = Some(CachedPrefixMember(
+                    eidola_common::engine_protocol::CachedPrefix {
+                        cached_tokens: 3840,
+                        new_tokens: 161,
+                    },
+                ));
+            }
+            let prompt = priced_prompt(&req, &model);
+            let price = RequestPrice::of(&req, &model);
+            let prompt_max = if declared {
+                3840 * 5 + 161 * 20
+            } else {
+                u128::from(prompt.token_limit()) * 20
+            };
+            let hold = FEE + prompt_max + 800;
+            assert_eq!(price.hold(), Some(hold));
+            assert_eq!(early_cost(None, &price, hold), FEE + prompt_max);
+            assert_eq!(settled_cost(None, &price, hold), hold);
+            assert_eq!(pricing::refused_charge(hold), FEE);
+            for reported in [1000, 2000, 2001, 4000, 4001, u32::MAX] {
+                let capped = u64::from(reported).min(prompt.token_limit());
+                let (p, c, o) = if capped >= 4001 {
+                    (4_000_000, 1_000_000, 250_000)
+                } else if capped >= 2001 {
+                    (20_000_000, 5_000_000, 8_000_000)
+                } else {
+                    (1_000_000, 250_000, 1_000_000)
+                };
+                let rates = eidola_common::pricing::TokenRates {
+                    prompt: p,
+                    cached_prompt: Some(c),
+                    completion: o,
+                };
+                for completion in [0, 3, 100, u32::MAX] {
+                    for cached in [0, 1000] {
+                        let usage: Usage = serde_json::from_value(serde_json::json!({
+                            "prompt_tokens": reported, "completion_tokens": completion, "total_tokens": 0,
+                            "prompt_tokens_details": {"cached_tokens": cached},
+                        })).unwrap();
+                        let expected = pricing::token_charge(
+                            &rates,
+                            prompt,
+                            100,
+                            capped,
+                            u64::from(completion),
+                        )
+                        .unwrap();
+                        assert_eq!(settled_cost(Some(&usage), &price, hold), expected);
+                        assert_eq!(early_cost(Some(&usage), &price, hold), expected);
+                        assert!((FEE..=hold).contains(&expected));
+                        assert_eq!(early_cost(Some(&usage), &price, FEE), FEE);
+                    }
+                }
+            }
+            assert_eq!(early_cost(None, &price, FEE), FEE);
+            let invalid = RequestPrice {
+                rates: None,
+                ..price
+            };
+            assert_eq!(early_cost(None, &invalid, hold), hold);
+            assert_eq!(settled_cost(None, &invalid, hold), hold);
+        }
     }
 
     #[test]
@@ -2520,8 +2756,10 @@ pub(crate) mod tests {
         /// the relay has queued toward the loop when the client leaves or
         /// the deadline passes carry later counts than the last one taken,
         /// and the early charge is computed from the latest of them, the
-        /// engine's receiver closed all the same.
-        #[tokio::test]
+        /// engine's receiver closed all the same. On paused time, so the
+        /// 100 ms the first chunk is given and the 300 ms deadline keep their
+        /// order however the test's thread is scheduled.
+        #[tokio::test(start_paused = true)]
         async fn an_early_ending_reads_the_counts_already_queued() {
             for client_leaves in [true, false] {
                 let (up_tx, up_rx) = mpsc::channel(8);
@@ -3103,7 +3341,7 @@ pub(crate) mod tests {
             let returns = partial_returns(&shares, charged).unwrap();
             assert_eq!(returns.iter().sum::<u128>(), hold - charged, "{case}");
             for (i, ((act, pre), refund)) in inputs.iter().zip(refunds).enumerate() {
-                let refund = anonymous_credit_tokens::Refund::from_cbor(
+                let refund = anonymous_credits::p384::Refund::from_cbor(
                     &URL_SAFE_NO_PAD
                         .decode(refund["refund"].as_str().unwrap())
                         .unwrap(),

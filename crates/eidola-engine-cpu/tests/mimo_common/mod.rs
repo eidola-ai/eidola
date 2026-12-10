@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
-use eidola_engine::sampling::{self, Logits, SamplingParams, Stream, mix64};
+use eidola_engine::sampling::{self, Logits, SamplingParams, mix64};
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cpu::mimo::oracle::check_generation;
@@ -244,29 +244,15 @@ pub fn check_record(
         )]
     } else {
         let k = r.drafts.len();
-        let mut q_rows = Vec::new();
         for (i, &drafted) in r.drafts.iter().enumerate() {
             let drafter = logits(dense.drafter(i, p + i as u32).expect("draft row"));
-            let pos = p as u64 + 1 + i as u64;
-            let (d, q) = if params.is_greedy() {
-                let d = sampling::argmax(drafter);
-                let mut q = vec![0.0; drafter.len()];
-                q[d as usize] = 1.0;
-                (d, q)
-            } else {
-                let q = sampling::processed_probs(drafter, params);
-                (
-                    sampling::sample_from(&q, sampling::uniform(params.seed(), pos, Stream::Draft)),
-                    q,
-                )
-            };
+            let d = sampling::argmax(drafter);
             assert_eq!(d, drafted, "{ctx}: draft {i}");
-            q_rows.push(q);
         }
         let p_rows: Vec<Vec<f64>> = (0..=k as u32)
             .map(|i| sampling::processed_probs(logits(dense.target(p + i)), params))
             .collect();
-        let out = sampling::chain_accept(&p_rows, &q_rows, &r.drafts, params, p as u64 + 1);
+        let out = sampling::chain_accept(&p_rows, &r.drafts, params, p as u64 + 1);
         sum.drafted += k;
         sum.accepted += out.len() - 1;
         for (i, depth) in sum.per_depth[..k].iter_mut().enumerate() {
@@ -443,10 +429,9 @@ impl Harness {
         }
     }
 
-    /// Checks every finished request's output against dense generation (exactly when
-    /// speculation is off or the request is greedy) and returns the dense cache seeded
+    /// Checks every finished request's output against dense generation and returns the dense cache seeded
     /// with every full transcript.
-    pub fn check_outputs(&self, spec_on: bool, cache: &mut DenseCache) {
+    pub fn check_outputs(&self, _spec_on: bool, cache: &mut DenseCache) {
         let oracle = self.oracle();
         let mut ids: Vec<u64> = self.finished.keys().copied().collect();
         ids.sort_unstable();
@@ -459,9 +444,8 @@ impl Harness {
             let mut all = prompt.clone();
             all.extend(out);
             let dense = cache.get(&oracle, &all[..all.len().max(1)]);
-            if (!spec_on || p.is_greedy())
-                && let Err(pos) =
-                    check_generation(&dense, oracle.sampleable_vocab_size, prompt.len(), out, p)
+            if let Err(pos) =
+                check_generation(&dense, oracle.sampleable_vocab_size, prompt.len(), out, p)
             {
                 panic!("request {id}: output diverges from dense generation at {pos}");
             }

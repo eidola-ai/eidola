@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use eidola_common::engine_protocol::ContinueField;
 use eidola_common::engine_protocol::DeclaredPrefixRefusal;
+use eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
 use eidola_engine::engine::{CacheScope, FinishReason as EngineFinish, Request, RequestId};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::SaltDeriver;
@@ -56,8 +57,9 @@ pub struct Prepared {
     pub output: Decoding,
     pub stop: Vec<String>,
     /// The completion limit is the room left in the context window rather than the
-    /// request's own `max_completion_tokens`: an ending there leaves no room for a
-    /// continuation's prompt, so it is never reported continuable.
+    /// request's own `max_completion_tokens` or the node's `MAX_COMPLETION_TOKENS`: an
+    /// ending there leaves no room for a continuation's prompt, so it is never reported
+    /// continuable.
     pub window_bound: bool,
     /// The request declares a cached prefix: the engine admits or refuses it before
     /// anything is computed, and its response is opened only once it has been admitted.
@@ -146,10 +148,14 @@ pub fn prepare(
         return Err(ApiError::DeclaredPrefix(DeclaredPrefixRefusal::OverBudget));
     }
     let room = max_model_len - prompt_tokens;
-    let max_tokens = max_completion_tokens.map_or(room, |m| m.min(room));
+    // A request asking for more than a node generates, or for no limit, is given that.
+    let limit = max_completion_tokens
+        .unwrap_or(MAX_COMPLETION_TOKENS)
+        .min(MAX_COMPLETION_TOKENS);
+    let max_tokens = limit.min(room);
     // `>=`: a cut exactly at the room leaves a continuation prompt of the whole
     // window, which `prepare` refuses as well.
-    let window_bound = max_completion_tokens.is_none_or(|m| m >= room);
+    let window_bound = limit >= room;
     Ok(Prepared {
         request: Request {
             id,

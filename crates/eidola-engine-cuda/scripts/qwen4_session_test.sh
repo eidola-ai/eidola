@@ -55,11 +55,20 @@ check "the reference's pinned golden is named only" bash -c "! grep -q 'full_ses
 check "it marks nothing" [ -z "$(ls "$T/work-perf/out/done")" ]
 
 rc=0
-dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_depths pinned qwen4_bench || rc=$?
+dry named qwen4_perf_session.sh serve_b_eager serve_profile serve_drafts serve_shapes pinned qwen4_bench device_kernels device_regressions mma_probe || rc=$?
 check "the named-only steps dry-run" [ "$rc" -eq 0 ]
 check "the eager step turns graphs off" grep -q -- "serve_b_eager.jsonl B --executor cuda --draft 3 --graphs off" "$T/log-named"
 check "the profile runs the built bench" grep -q "release/examples/qwen4_serve_bench" "$T/log-named"
-for d in 1 2; do
+check "it would profile C drafting three at 64" grep -q -- "nsys/serve_c_d3_c64 .*serve_c_d3_c64.jsonl C --executor cuda --draft 3 --graphs on --concurrency 64" "$T/log-named"
+check "it would profile B undrafted at 256" grep -q -- "nsys/serve_b_d0_c256.jsonl B --executor cuda --draft 0 --graphs on --concurrency 256" "$T/log-named"
+for shape in 256:2048 1024:4096 2048:8192; do
+    chunk="${shape%%:*}" step="${shape##*:}"
+    for w in b c; do
+        W=$(echo "$w" | tr bc BC)
+        check "it would serve $w at chunk $chunk, step $step" grep -q -- "serve_${w}_p${chunk}_s$step.jsonl $W --executor cuda --draft 0 --graphs on --profile fast --concurrency 64.,256 --prefill-chunk $chunk --step-tokens $step$" "$T/log-named"
+    done
+done
+for d in 0 1 2 3; do
     for w in b c; do
         W=$(echo "$w" | tr bc BC)
         check "it would serve ${w} drafting $d at 64" grep -q -- "serve_${w}_d$d.jsonl $W --executor cuda --draft $d --graphs on --profile fast --concurrency 64" "$T/log-named"
@@ -67,15 +76,21 @@ for d in 1 2; do
 done
 check "it would run the pinned reference" grep -q "golden/qwen4/full_session.sh setup pinned" "$T/log-named"
 check "it would run the kernel bench" grep -q "example qwen4_kernel_bench" "$T/log-named"
+check "it would run Qwen4's kernel suites" grep -q -- "--test qwen4_ops --test qwen4_cutlass -- --nocapture" "$T/log-named"
+check "it would run the shared code's regressions" grep -q -- "--test qwen_ops --test qwen_tiny --test qwen_fast .* --test mimo_drafting .* --test deepseek_tiny -- --nocapture" "$T/log-named"
+check "it would run the tensor-core probe" grep -q "example qwen4_mma_probe" "$T/log-named"
 
 rc=0
 dry node qwen4_perf_session.sh node_equal node_serve || rc=$?
 check "the node steps dry-run" [ "$rc" -eq 0 ]
 check "it would run the node's device test on the checkpoint" grep -q -- "EIDOLA_TEST_QWEN4_WEIGHTS=$T/work-node/checkpoint EIDOLA_TEST_QWEN4_WEIGHTS_SHA256=[0-9a-f]\{64\} EIDOLA_ENGINE_CUDA_GRAPHS=on cargo test --release --locked -p eidola-server-engine --features cuda --test cuda real_qwen4_serves_what_the_executor_computes" "$T/log-node"
 check "it would build the node" grep -q -- "cargo build --release --locked -p eidola-server-engine --features cuda --bin eidola-server-engine" "$T/log-node"
-for v in EIDOLA_ENV_PREFIX=ENGINE_ ENGINE_EXECUTOR=cuda ENGINE_CUDA_GRAPHS=on ENGINE_MAX_SEQS=256 \
-    ENGINE_MAX_MODEL_LEN=262144 ENGINE_KV_BLOCK_SIZE=16 ENGINE_DRAFT_TOKENS=3 \
-    "ENGINE_KV_DEVICE_BYTES=$(sed -n 's/^ *- ENGINE_KV_DEVICE_BYTES: "\([0-9]*\)"$/\1/p' "$HERE/../../../deploy/engine/qwen4-35b-a3b/b200x1/tinfoil-config.yml")" \
+# The committed deployment's own values.
+deployed() { sed -n "s/^ *- $1: \"\([0-9]*\)\"\$/\1/p" "$HERE/../../../deploy/engine/qwen4-35b-a3b/b200x1/tinfoil-config.yml"; }
+for v in EIDOLA_ENV_PREFIX=ENGINE_ ENGINE_EXECUTOR=cuda ENGINE_CUDA_GRAPHS=on \
+    "ENGINE_MAX_SEQS=$(deployed ENGINE_MAX_SEQS)" "ENGINE_MAX_MODEL_LEN=$(deployed ENGINE_MAX_MODEL_LEN)" \
+    ENGINE_KV_BLOCK_SIZE=16 ENGINE_DRAFT_TOKENS=3 \
+    "ENGINE_KV_DEVICE_BYTES=$(deployed ENGINE_KV_DEVICE_BYTES)" \
     "ENGINE_WEIGHTS_DIR=$T/work-node/checkpoint" "ENGINE_KERNELS_DIR=$T/kernels" \
     ENGINE_WEIGHTS_STORAGE=dev-writable ENGINE_GPU_CC=not-required ENGINE_BIND_ADDR=127.0.0.1:8091; do
     check "the node would boot with $v" grep -q -- " $v " "$T/log-node"
@@ -127,6 +142,46 @@ check "WHOLE_PATH reaches the whole-model checks" grep -q -- "--example qwen4_wh
 
 PROMPTS="$T/prompts.json" dry prompts qwen4_perf_session.sh serve_c || true
 check "PROMPTS reaches the bench" grep -q -- "--prompts $T/prompts.json" "$T/log-prompts"
+
+MAX_MODEL_LEN=262144 dry context qwen4_perf_session.sh serve_c serve_profile || true
+check "MAX_MODEL_LEN reaches the bench" grep -q -- "serve_c.jsonl C --executor cuda .* --max-model-len 262144$" "$T/log-context"
+check "MAX_MODEL_LEN reaches the profile" grep -q -- "serve_c_d3_c64.jsonl C .* --max-model-len 262144$" "$T/log-context"
+
+SERVE_ARGS="--kv-blocks 144300 --state-buffers 321" dry sizing qwen4_perf_session.sh serve_b serve_profile || true
+check "SERVE_ARGS reach the bench" grep -q -- "serve_b.jsonl B --executor cuda .* --kv-blocks 144300 --state-buffers 321$" "$T/log-sizing"
+check "SERVE_ARGS reach the profile" grep -q -- "serve_b_d0_c256.jsonl B .* --kv-blocks 144300 --state-buffers 321$" "$T/log-sizing"
+
+# The node check's client: it asks for the stream with its usage (the only answer the node
+# gives) and joins it back, padding and all; an error event or a cut stream is a failure.
+cat > "$T/stream.py" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import qwen4_node as q
+sent = {}
+def fake(method, url, token, body=None, headers=None, timeout=3600):
+    sent.update(body)
+    return 200, sent["reply"]
+q.request = fake
+def chat(reply):
+    sent.clear()
+    sent["reply"] = reply
+    return q.Node("http://n", "t", "w", "m").chat("hi", 8)
+ok = (b'data: {"choices":[{"delta":{"reasoning_content":"thi"},"finish_reason":null}]}\n\n'
+      b':      \n\ndata: {"choices":[{"delta":{"reasoning_content":"nk"},"finish_reason":null}]}  \n\n'
+      b'data: {"choices":[{"delta":{"content":"Paris"},"finish_reason":"stop"}]}\n\n'
+      b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":3}}\n\n'
+      b'data: [DONE]\n\n\n\n')
+r = chat(ok)
+assert sent["stream"] is True and sent["stream_options"] == {"include_usage": True}, sent
+assert (r["status"], r["reasoning"], r["content"], r["finish"]) == (200, "think", "Paris", "stop"), r
+assert (r["prompt_tokens"], r["completion_tokens"]) == (5, 3), r
+r = chat(b'data: {"choices":[{"delta":{"content":"P"}}]}\n\nevent: error\ndata: {"error":{"type":"x"}}\n\n')
+assert r["status"] is None and r["error"] == {"error": {"type": "x"}}, r
+r = chat(b'data: {"choices":[{"delta":{"content":"P"}}]}\n\n')
+assert r["status"] is None and "without [DONE]" in r["error"]["error"]["message"], r
+print("stream ok")
+EOF
+check "the node check streams and joins the node's answer" python3 -I "$T/stream.py" "$HERE"
 
 ! dry unknown qwen4_probe_session.sh nonesuch
 check "an unknown step fails" grep -q "unknown step nonesuch" "$T/log-unknown"

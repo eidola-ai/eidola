@@ -5,20 +5,23 @@
 //!
 //! The fast profile's BF16 GEMMs have no host body. A device planning as the fast
 //! profile does ([`HostDevice::planning_fast`]) refuses what the GPU's forms refuse and
-//! computes each as the exact linear: its rows, or for a split of `s` parts each value
+//! computes each (and the router logits' GEMM of the fused router, before its router) as
+//! the exact linear: its rows, or for a split of `s` parts each value
 //! `v` of those rows as `(2 − s) · v` in the first part and `v` in every other, so that a
 //! consumer's sum of the parts is exactly `v` and a consumer that misses a part or
 //! misreads its rows does not get it. The fast profile's launches then compute the exact
 //! profile's values, which is what its plans' tests compare. The routed pairs' placement
 //! is MiMo's host form of it (`expert_placement`), and the grouped expert GEMM the exact
 //! expert GEMM over the placed rows, after the same reading of the placement's groups
-//! the GPU makes.
+//! the GPU makes. The fast DeltaNet recurrence is the exact one (both forms the general
+//! form's body); its own body runs on the host in `tests/qwen4_kernels_host.rs`.
 
 use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::*;
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
+use crate::deltanet::{DnRecParams, dn_rec_grid};
 use crate::mimo::attention::AttnLayer;
 use crate::mimo::engine_ops::{expert_placement, permute_grid};
 use crate::mimo::gemm::GemmKind;
@@ -54,13 +57,22 @@ impl Qwen4Kernels for HostDevice {
         if p.rows == 0 {
             return Ok(());
         }
-        self.run("qwen4_mix_in", p, mix_in_grid(p))
+        self.run("qwen4_mix_in_vec", p, mix_in_vec_grid(p))
     }
     unsafe fn q4_mix_act(&self, p: &MixActParams) -> Result<()> {
         if p.rows == 0 {
             return Ok(());
         }
         self.run("qwen4_mix_act", p, mix_act_grid(p))
+    }
+    unsafe fn q4_mixer_up(&self, p: &MixerUpParams) -> Result<()> {
+        if p.act.rows == 0 {
+            return Ok(());
+        }
+        if self.profile() != QwenProfile::Fast {
+            return Err(CudaError::new("the fused mixer is the fast profile's"));
+        }
+        self.run("qwen4_mixer_up", p, mixer_up_grid(p))
     }
     unsafe fn q4_mix_out(&self, p: &MixOutParams) -> Result<()> {
         if p.rows == 0 {
@@ -73,6 +85,30 @@ impl Qwen4Kernels for HostDevice {
             return Ok(());
         }
         self.run("qwen4_dn_norm", p, dn_norm_grid(p))
+    }
+    unsafe fn q4_dn_in(&self, p: &DnInParams) -> Result<()> {
+        let grid = dn_in_vec_grid(p);
+        if matches!(grid, Ok([0, _, _])) {
+            return Ok(());
+        }
+        self.run("qwen4_dn_in_vec", p, grid)
+    }
+    unsafe fn q4_dn_out(&self, p: &DnOutParams) -> Result<()> {
+        let grid = dn_out_vec_grid(p);
+        if matches!(grid, Ok([0, _, _])) {
+            return Ok(());
+        }
+        self.run("qwen4_dn_out_vec", p, grid)
+    }
+    unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()> {
+        if p.seq_count == 0 {
+            return Ok(());
+        }
+        self.run("dn_rec", p, dn_rec_grid(p))
+    }
+    unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.q4_dn_rec(p) }
     }
     unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()> {
         if p.heads == 0 {
@@ -108,13 +144,19 @@ impl Qwen4Kernels for HostDevice {
         if p.rows == 0 {
             return Ok(());
         }
-        self.run("qwen4_moe_finalize", p, moe_finalize_grid(p))
+        self.run("qwen4_moe_finalize_vec", p, moe_finalize_vec_grid(p))
     }
     unsafe fn q4_moe_groups(&self, p: &MoeGroupsParams) -> Result<()> {
         if p.experts == 0 {
             return Ok(());
         }
         self.run("qwen4_moe_groups", p, moe_groups_grid(p))
+    }
+    unsafe fn q4_quant_gather_groups(&self, p: &GatherGroupsParams) -> Result<()> {
+        if p.groups.experts == 0 {
+            return Ok(());
+        }
+        self.run("qwen4_quant_gather_groups", p, quant_gather_groups_grid(p))
     }
     unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()> {
         if p.rows == 0 {
@@ -132,7 +174,11 @@ impl Qwen4Kernels for HostDevice {
         if p.rows == 0 {
             return Ok(());
         }
-        self.run("qwen4_index_score", p, index_score_grid(p))
+        if index_score_takes_groups(p) {
+            self.run("qwen4_index_score_groups", p, index_score_groups_grid(p))
+        } else {
+            self.run("qwen4_index_score", p, index_score_grid(p))
+        }
     }
     unsafe fn q4_index_select(&self, p: &IndexSelectParams) -> Result<()> {
         if p.rows == 0 {
@@ -178,6 +224,66 @@ impl Qwen4Kernels for HostDevice {
                 }
             }
             Ok(())
+        })
+    }
+    unsafe fn q4_skinny_route(&self, p: &SkinnyRouteParams) -> Result<()> {
+        if self.record(p, |d, p| unsafe { d.q4_skinny_route(p) }) {
+            return Ok(());
+        }
+        self.nested("q4_skinny_route", p, || {
+            if p.gemm.rows == 0 {
+                return Ok(());
+            }
+            skinny_route_grid(p)?;
+            if self.profile() != QwenProfile::Fast {
+                return Err(CudaError::new("the fused router is the fast profile's"));
+            }
+            let g = &p.gemm;
+            let linear = LinearParams {
+                x: g.x,
+                w: g.w,
+                out: g.out,
+                rows: g.rows,
+                n: g.n,
+                k: g.k,
+                x_stride: g.k,
+                out_stride: g.n,
+                out_f32: 0,
+            };
+            // SAFETY: the caller's rows, weight, logits and router outputs.
+            unsafe {
+                self.q4_gemm_bf16(&linear, GemmKind::Bf16Out)?;
+                self.q4_route(&p.route)
+            }
+        })
+    }
+    unsafe fn q4_permute_gather(&self, p: &PermuteGatherParams) -> Result<()> {
+        if self.record(p, |d, p| unsafe { d.q4_permute_gather(p) }) {
+            return Ok(());
+        }
+        self.nested("q4_permute_gather", p, || {
+            permute_gather_grid(p)?;
+            let pairs = p.gather.rows as usize * p.gather.top_k as usize;
+            // SAFETY: the caller's pairs of expert IDs and rows and 256 expert ends.
+            let (ids, row_of, ends) = unsafe {
+                (
+                    std::slice::from_raw_parts(p.experts as *const i32, pairs),
+                    std::slice::from_raw_parts_mut(p.gather.row_of as *mut i32, pairs),
+                    std::slice::from_raw_parts_mut(
+                        p.ends as *mut i32,
+                        crate::mimo::support::EXPERTS,
+                    ),
+                )
+            };
+            let (rows, grouped) = expert_placement(ids);
+            for (r, &x) in row_of.iter_mut().zip(&rows) {
+                if x >= 0 {
+                    *r = x;
+                }
+            }
+            ends.copy_from_slice(&grouped);
+            // SAFETY: the placement above and the caller's quantiser arrays.
+            unsafe { self.q4_quant_gather(&p.gather) }
         })
     }
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {

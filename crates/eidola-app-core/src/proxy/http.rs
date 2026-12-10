@@ -965,6 +965,7 @@ mod tests {
             max_output_tokens: None,
             output_budget_class: None,
             capabilities: Default::default(),
+            prompt_tiers: Vec::new(),
             prompt_credits_per_token: 0.0,
             completion_credits_per_token: 0.0,
             request_credits: None,

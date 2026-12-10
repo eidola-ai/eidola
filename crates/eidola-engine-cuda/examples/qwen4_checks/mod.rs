@@ -686,6 +686,61 @@ impl<D: Qwen4Device> Setup<'_, D> {
         Ok((Value::Object(report), fails))
     }
 
+    /// Fixed greedy requests with every returned target logit's raw bits saved for
+    /// comparison across kernel builds. Both profiles and draft widths run through
+    /// the selected decode path; the report records tokens separately from logits.
+    #[allow(
+        dead_code,
+        reason = "The device example uses this phase; host suites use the other phases."
+    )]
+    pub fn fingerprint(&self, health: &WeightSet, out: &std::path::Path) -> Res<Outcome> {
+        use std::io::Write;
+
+        let prompt = ids(health, "capital.prompt")?;
+        let long = ids(health, "long.tokens")?;
+        let past = self.sparse_from.saturating_sub(8).clamp(1, long.len());
+        let mut report = serde_json::Map::new();
+        for profile in [QwenProfile::Fast, QwenProfile::Exact] {
+            for k in [0, 3] {
+                let ex = Tap::new(self.executor(profile, k, false)?);
+                let mut eng = self.engine(ex, k)?;
+                for (name, tokens, count, requests) in [
+                    ("capital", prompt.as_slice(), 24, 1),
+                    ("long", &long[..past], 24, 1),
+                    ("batch", &long[..16], 2, 128),
+                ] {
+                    let (outputs, steps) = drive(
+                        &mut eng,
+                        (1..=requests)
+                            .map(|id| request(id, tokens, SamplingParams::greedy(), count))
+                            .collect(),
+                    )?;
+                    let rows = eng.executor().take();
+                    let label = format!("{}_{k}_{name}", profile.name());
+                    let mut file = std::io::BufWriter::new(
+                        std::fs::File::create(out.join(format!("{label}.bits")))
+                            .map_err(|e| e.to_string())?,
+                    );
+                    for (position, row) in &rows {
+                        file.write_all(&position.to_le_bytes())
+                            .map_err(|e| e.to_string())?;
+                        for value in row {
+                            file.write_all(&value.to_bits().to_le_bytes())
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                    file.flush().map_err(|e| e.to_string())?;
+                    report.insert(
+                        label,
+                        json!({"outputs": outputs, "steps": steps,
+                        "logit_rows": rows.len(), "vocab": self.sampleable}),
+                    );
+                }
+            }
+        }
+        Ok((Value::Object(report), Vec::new()))
+    }
+
     /// Each profile, greedily at draft widths 0 to 3: the same tokens at every width.
     pub fn generate(&self, health: &WeightSet) -> Res<Outcome> {
         let mut fails = Vec::new();

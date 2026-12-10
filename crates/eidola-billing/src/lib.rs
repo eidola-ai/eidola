@@ -1,4 +1,5 @@
-//! Account billing operations shared by the gateway and private support tooling.
+//! Account billing operations shared by the account service, the billing worker
+//! and the private support CLI.
 //!
 //! No account credentials, ACT proofs, nullifiers or inference data belong here.
 //! Database transactions own credit effects; Stripe observations reconcile them.
@@ -6,6 +7,7 @@
 pub mod connection;
 pub mod error;
 pub mod metrics;
+pub mod runtime;
 pub mod service;
 pub mod store;
 pub mod stripe;

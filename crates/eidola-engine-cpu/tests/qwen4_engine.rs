@@ -1,5 +1,5 @@
 //! The Qwen4 CPU executor through the real engine on the committed fixture: every row's
-//! target logits, drafter rows, chain rows and draft draws, every produced token and
+//! target logits, drafter rows, chain rows and greedy drafts, every produced token and
 //! every stored state (DeltaNet and n-gram parts) equal to the dense oracle, bit for bit,
 //! across chunk sizes, step budgets, interleavings, prefix hits at state snapshots,
 //! contexts past the indexer's budget, preemption and drafting.
@@ -200,6 +200,22 @@ fn drafts_accepted_and_rejected_in_every_pattern_match_the_oracle() {
         for (c, n) in counts.iter_mut().zip(sum.accepted_counts) {
             *c += n;
         }
+        // The engine's counts by depth are the oracle's.
+        let stats = h.eng.stats();
+        for (d, &(drafted, accepted)) in sum.by_depth.iter().enumerate() {
+            assert_eq!(
+                stats.drafted_by_depth[d] as usize,
+                drafted,
+                "depth {}",
+                d + 1
+            );
+            assert_eq!(
+                stats.accepted_by_depth[d] as usize,
+                accepted,
+                "depth {}",
+                d + 1
+            );
+        }
     }
     assert!(
         counts[..4].iter().all(|&n| n > 0),
@@ -233,6 +249,47 @@ fn greedy_drafting_equals_plain_decoding() {
             outs.push(o);
         }
         assert_eq!(outs[0], outs[1], "sampleable {sampleable}");
+    }
+}
+
+/// Sampled output is the same at every draft width, alone or interleaved, prefilled whole
+/// or in chunks of one: a draft is kept only when it equals the target's ordinary sample
+/// at its position. Every proposal is also checked against the dense drafter's argmax.
+#[test]
+fn sampled_drafting_equals_plain_across_widths_batches_and_splits() {
+    let mut plain = None;
+    for width in 0..=3 {
+        for chunk in [1, 7] {
+            for batched in [false, true] {
+                let mut cfg = exec_config(512, 128, width);
+                cfg.sampleable_vocab_size = 3;
+                let mut h = Harness::new(fixture(), cfg, chunked(chunk, width > 0));
+                for (id, seed) in [0, 42, u64::MAX].into_iter().enumerate() {
+                    let params = SamplingParams::new(1.3, 3, 0.95, 0.05, seed).unwrap();
+                    h.submit(request(
+                        id as u64,
+                        vec![0, 1, 2, 1, 0, 2, 1, 2, 0],
+                        params,
+                        16,
+                        CacheScope::Private,
+                    ));
+                    if !batched {
+                        h.run();
+                    }
+                }
+                h.run();
+                let outputs: Vec<_> = (0..3).map(|id| h.outputs[&id].clone()).collect();
+                assert_eq!(
+                    plain.get_or_insert(outputs.clone()),
+                    &outputs,
+                    "width {width}, chunk {chunk}, batched {batched}"
+                );
+                let sum = h.check_all(width > 0);
+                if width > 0 {
+                    assert!(sum.chain_rows > 0, "width {width}: nothing drafted");
+                }
+            }
+        }
     }
 }
 

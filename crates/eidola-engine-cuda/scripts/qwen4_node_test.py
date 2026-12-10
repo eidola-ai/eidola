@@ -75,18 +75,22 @@ class Chat(unittest.TestCase):
         self.assertEqual(result["prompt_tokens"], 12)
         self.assertEqual(result["completion_tokens"], 7)
 
-    def test_chat_rejects_stream_errors_and_incomplete_streams(self):
+    def test_chat_fails_stream_errors_and_incomplete_streams(self):
+        # A failed stream is a failed request (no status, the error kept), never an
+        # answer: the check records it and carries on.
         full = events()
         streams = [
-            sse(full[:-1]),
-            sse(full[:-2] + full[-1:]),
-            sse(full[:6] + full[7:]),
-            sse(full[:6]) + b'event: error\ndata: {"error":{"message":"unavailable"}}\n\n',
+            (sse(full[:-1]), "without [DONE]"),
+            (sse(full[:-2] + full[-1:]), "without its final usage"),
+            (sse(full[:6] + full[7:]), "without a finish reason"),
+            (sse(full[:6]) + b'event: error\ndata: {"error":{"message":"unavailable"}}\n\n', "unavailable"),
         ]
-        for raw in streams:
+        for raw, why in streams:
             with self.subTest(raw=raw), patch.object(node, "request", return_value=(200, raw)):
-                with self.assertRaises(ValueError):
-                    self.client.chat("hi", 32)
+                result = self.client.chat("hi", 32)
+            self.assertIsNone(result["status"])
+            self.assertIn(why, result["error"]["error"]["message"])
+            self.assertNotIn("content", result)
 
     def test_chat_preserves_http_errors(self):
         error = {"error": {"message": "overloaded"}}

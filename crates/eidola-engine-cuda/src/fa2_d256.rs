@@ -33,7 +33,7 @@ pub const MAX_TILE: u32 = 64;
 /// Bytes of one partial row per query head: the BF16 output and its f32 log-sum-exp.
 pub const PARTIAL_BYTES_PER_HEAD: usize = HEAD_DIM as usize * 2 + 4;
 /// The merge's launch-contract record.
-const MERGE_META: &str = "eidola_fa2_merge_states_bf16_d256_meta";
+const MERGE_META: &str = "eidola_fa2_merge_direct_bf16_d256_meta";
 /// Blocks of the persistent merge, at most.
 const MERGE_BLOCKS: u32 = 148 * 4;
 
@@ -138,11 +138,33 @@ pub struct Fa2Geometry {
 /// The split of Qwen4's attention over the indexer's selections: one query a request,
 /// the GQA group packed into the 16-row tile, over a list of at most the budget's groups
 /// and the open one. Each request's attention is as many CTAs a KV head as its list has
-/// chunks, each one warp; at [`SPLIT_KEYS`] a decode query at 1,024 keys would be two,
-/// at this split eight. The chunks fall at fixed list indices, so a query's bits stay a
-/// function of its list alone; its partial rows are one per this many keys of its list.
-/// Qwen3.8's attention keeps [`SPLIT_KEYS`].
-pub const LIST_SPLIT_KEYS: u32 = 128;
+/// chunks, each one warp; at [`SPLIT_KEYS`] a query at the budget's 2,052 keys is five,
+/// at this split nine. The split is one for every batch (a query's bits must not depend
+/// on what shares its launch): the least worst over 1 to 256 rows, within a few
+/// microseconds of 128 keys at one row and of 512 at 256 rows. The chunks fall at fixed
+/// list indices, so a query's bits stay a function of its list alone; its partial rows
+/// are one per this many keys of its list. Qwen3.8's attention keeps [`SPLIT_KEYS`].
+pub const LIST_SPLIT_KEYS: u32 = 256;
+
+/// Persistent CTAs per KV head for captured single-query list attention. Each CTA owns
+/// independent partials; the absolute KV partitions and merge order are unchanged.
+pub const LIST_CTAS: u32 = 148 * 64;
+
+/// Consecutive list requests that may share a chunk ([`Fa2D256::run_shared`]): the
+/// 64-row tile holds this many queries of a group of eight query heads.
+pub const SHARED_ROWS: u32 = 8;
+/// The list chunks a group may share, the first of each list: nine of
+/// [`LIST_SPLIT_KEYS`] cover the budget's 2,052 keys. The kernel's `kSharedChunks`.
+pub const SHARED_CHUNKS: u32 = 9;
+
+/// Expand a captured list pass's grid at a 16-row query tile.
+/// The reservation's work arrays and partial rows retain their original layout.
+pub fn list_schedule(mut caps: PassCaps) -> PassCaps {
+    if caps.shape.tile == 16 {
+        caps.shape.grid = caps.work_items.clamp(1, LIST_CTAS);
+    }
+    caps
+}
 
 /// The FA2 plan of `requests` at [`SPLIT_KEYS`], in passes whose partial rows fit the
 /// scratch.
@@ -224,11 +246,48 @@ pub fn partial_rows(rows: u32, decode_rows: u32, positions: u32) -> u32 {
         .max(decode_rows.saturating_mul(positions.div_ceil(SPLIT_KEYS).max(1)))
 }
 
+/// How a 16-row pass stages each 64-key tile's keys and values in shared memory. Both
+/// stagings run the same arithmetic over the same tiles in the same order, so a pass's
+/// bits do not depend on which one runs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvStaging {
+    /// V loaded into K's buffer once Q·K^T has read it: five one-warp CTAs an SM.
+    TimeShared,
+    /// K and V in buffers of their own, each tile's V load overlapping Q·K^T: three
+    /// one-warp CTAs an SM.
+    Separate,
+}
+
+/// The most CTAs (grid × KV heads) a 16-row pass launches for which
+/// [`KvStaging::Separate`] runs it: two an SM. A pass this small reads its keys and
+/// values from device memory with every CTA resident in either staging, and a tile's V
+/// load overlapping Q·K^T is worth more than the residency time-sharing buys; past it,
+/// [`KvStaging::TimeShared`]'s residency wins (list passes of 1 to 2,048 rows read
+/// from device memory: separate staging 10 to 18 % faster up to 288 CTAs, 6 to 80 %
+/// slower from 432).
+pub const SEPARATE_KV_CTAS: u32 = 148 * 2;
+
+/// The staging [`Fa2D256::run`] gives a 16-row pass of `ctas` CTAs.
+pub fn kv_staging(ctas: u32) -> KvStaging {
+    if ctas <= SEPARATE_KV_CTAS {
+        KvStaging::Separate
+    } else {
+        KvStaging::TimeShared
+    }
+}
+
 /// The d256 instances and their merge.
 pub struct Fa2D256 {
     _module: KernelModule,
     /// Split instances at query tiles 16 and 64.
     split: [Kernel; 2],
+    /// The 16-row split instance with K and V in buffers of their own.
+    split_separate: Kernel,
+    /// The list passes' shared chunks ([`Fa2D256::run_shared`]) and the 16-row tile
+    /// over the work items they leave, in each staging.
+    list_shared: Kernel,
+    list_residual: Kernel,
+    list_residual_separate: Kernel,
     merge: Kernel,
 }
 
@@ -261,6 +320,12 @@ impl Fa2D256 {
                 get("eidola_fa2_sink_paged_d256_bf16_q16")?,
                 get("eidola_fa2_sink_paged_d256_bf16_q64")?,
             ],
+            split_separate: get("eidola_fa2_sink_paged_d256_bf16_q16_separate_kv")?,
+            list_shared: get("eidola_fa2_sink_paged_d256_bf16_list_shared")?,
+            list_residual: get("eidola_fa2_sink_paged_d256_bf16_list_residual")?,
+            list_residual_separate: get(
+                "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv",
+            )?,
             merge,
             _module: module,
         })
@@ -273,6 +338,52 @@ impl Fa2D256 {
     /// The view's arrays hold a pass `HostPlan` made for its shape when the launches
     /// run; `q`, `o`, the layer's pool and its sinks cover what its requests address.
     pub unsafe fn run(&self, gpu: &Gpu, a: &Fa2Args) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.run_impl(gpu, a, false, None) }
+    }
+
+    /// [`Self::run`] for a list pass (one single-query request a row, 16-row tile,
+    /// [`LIST_SPLIT_KEYS`] chunks) whose aligned groups of [`SHARED_ROWS`] consecutive
+    /// requests may hold identical chunks. The device takes a group's chunk once, as
+    /// one request of [`SHARED_ROWS`] queries through the 64-row tile, when the chunk
+    /// lies below every query's causal edge, the rows are consecutive queries whose
+    /// partial rows are laid out alike, and their page lists over the chunk are the
+    /// same words; the 16-row tile runs every other work item. Each row's keys, 64-key
+    /// tiles, chunk boundaries and partial rows are the ones [`Self::run`] uses, so the
+    /// output is the same bits. Any other pass runs as [`Self::run`].
+    ///
+    /// # Safety
+    ///
+    /// The same as [`Self::run`].
+    pub unsafe fn run_shared(&self, gpu: &Gpu, a: &Fa2Args) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.run_impl(gpu, a, true, None) }
+    }
+
+    /// [`Self::run`] (or [`Self::run_shared`] when `share`) with a 16-row pass in
+    /// `staging` whatever its size, for comparing the two stagings.
+    ///
+    /// # Safety
+    ///
+    /// The same as [`Self::run`].
+    pub unsafe fn run_staged(
+        &self,
+        gpu: &Gpu,
+        a: &Fa2Args,
+        share: bool,
+        staging: KvStaging,
+    ) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { self.run_impl(gpu, a, share, Some(staging)) }
+    }
+
+    unsafe fn run_impl(
+        &self,
+        gpu: &Gpu,
+        a: &Fa2Args,
+        share: bool,
+        staging: Option<KvStaging>,
+    ) -> Result<()> {
         let shape = &a.view.shape;
         if shape.grid == 0 {
             return Ok(());
@@ -301,12 +412,18 @@ impl Fa2D256 {
                 shape.partial_rows, a.partials.rows
             )));
         }
+        let shared = share && shape.tile == 16 && shape.num_requests == shape.merge_rows;
+        let h = layer.num_kv_heads;
+        let separate = staging.unwrap_or_else(|| kv_staging(shape.grid.saturating_mul(h)))
+            == KvStaging::Separate;
         let kernel = match shape.tile {
+            16 if shared && separate => &self.list_residual_separate,
+            16 if shared => &self.list_residual,
+            16 if separate => &self.split_separate,
             16 => &self.split[0],
             64 => &self.split[1],
             t => return Err(CudaError::new(format!("d256 attention: no {t}-row tile"))),
         };
-        let h = layer.num_kv_heads;
         let v = &a.view;
         let mut params = AttnParams {
             paged: PagedParams {
@@ -351,6 +468,17 @@ impl Fa2D256 {
             work_items: v.work_items,
         };
         let mut args = [(&mut params as *mut AttnParams).cast::<c_void>()];
+        if shared {
+            // SAFETY: as below; a group's shared chunk writes the partial rows its
+            // requests' own work items would, and the residual launch skips those.
+            unsafe {
+                self.list_shared.launch(
+                    gpu.stream(),
+                    [shape.num_requests.div_ceil(SHARED_ROWS), SHARED_CHUNKS, h],
+                    &mut args,
+                )?;
+            }
+        }
         // SAFETY: the kernel's by-value `EidolaAttnParamsD256` (size checked at load);
         // the addresses are the caller's.
         unsafe { kernel.launch(gpu.stream(), [shape.grid, 1, h], &mut args)? };
@@ -420,9 +548,9 @@ mod tests {
             partial_rows: 64,
         };
         let items = |r: &[AttnRequest], split| fa2_plan_split(r, &g, split).unwrap().work_items();
-        // A work item a chunk of a query's list: one per 128 keys, the budget's 2,052
-        // keys seventeen; Qwen3.8's split leaves a query at 1,024 keys two.
-        for (keys, chunks) in [(128, 1), (129, 2), (1024, 8), (2052, 17)] {
+        // A work item a chunk of a query's list: one per 256 keys, the budget's 2,052
+        // keys nine; Qwen3.8's split leaves a query at 1,024 keys two.
+        for (keys, chunks) in [(256, 1), (257, 2), (1024, 4), (2052, 9)] {
             assert_eq!(items(&[list(keys)], LIST_SPLIT_KEYS), chunks, "{keys} keys");
         }
         assert_eq!(items(&[list(1024)], SPLIT_KEYS), 2);
@@ -430,7 +558,7 @@ mod tests {
         // Each query's chunks are its own, whatever else the step holds.
         let mut both = [list(1024), list(2052)];
         both[1].q_start = 1;
-        assert_eq!(items(&both, LIST_SPLIT_KEYS), 8 + 17);
+        assert_eq!(items(&both, LIST_SPLIT_KEYS), 4 + 9);
         assert!(fa2_plan_split(&[list(1024)], &g, 96).is_err());
     }
 

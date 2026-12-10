@@ -8,7 +8,8 @@
 // What it checks: it includes the kernels crate's own CUTLASS translation units
 // (csrc/cutlass_fp8_blockwise_gemm.cu, csrc/cutlass_bf16_gemm.cu,
 // csrc/cutlass_fp8_blockwise_swap.cu, csrc/cutlass_fp8_blockwise_split.cu,
-// csrc/cutlass_bf16_gemm_bf16out.cu, csrc/cutlass_fp8_blockwise_grouped.cu), so its types
+// csrc/cutlass_bf16_gemm_bf16out.cu, csrc/cutlass_fp8_blockwise_grouped.cu,
+// csrc/cutlass_bf16_gemm_swap.cu), so its types
 // are exactly the AOT kernels' types, and for a list of problem shapes and
 // fixed fake device addresses runs CUTLASS's own host path
 // (`GemmKernel::to_underlying_arguments`, `get_grid_shape`, `can_implement`,
@@ -64,6 +65,7 @@ CUresult oracle_encode(CUtensorMap* map, CUtensorMapDataType dtype, cuuint32_t r
 #include "cutlass_fp8_blockwise_split.cu"
 #include "cutlass_bf16_gemm_bf16out.cu"
 #include "cutlass_fp8_blockwise_grouped.cu"
+#include "cutlass_bf16_gemm_swap.cu"
 
 #undef cuTensorMapEncodeTiled
 
@@ -376,6 +378,38 @@ static void bf16_split(int m, int n, int k, int splits) {
   emit<K>("bf16_split", m, n, k, 1.0, args, splits);
 }
 
+// The swapped BF16 GEMM (`cutlass_bf16_gemm_swap`), recorded in the executor's
+// terms as `fp8_swap` is: `m` activation rows at kA, the weight `[n, k]` at kB.
+// CUTLASS sees the transposed problem (n, m, k / splits) over `splits` batches,
+// as `bf16_split` splits K: its A the weight, its B the activations, its D
+// column-major.
+template <class K>
+static void bf16_swap(const char* name, int m, int n, int k, int splits, float alpha) {
+  using StrideA = typename K::StrideA;
+  using StrideB = typename K::StrideB;
+  using StrideD = typename K::StrideD;
+  using StrideC = typename K::StrideC;
+  using EA = typename K::ElementA;
+  using EB = typename K::ElementB;
+  using ED = typename K::ElementD;
+  const int ks = k / splits;
+  auto sa = cutlass::make_cute_packed_stride(StrideA{}, cute::make_shape(n, ks, splits));
+  auto sb = cutlass::make_cute_packed_stride(StrideB{}, cute::make_shape(m, ks, splits));
+  cute::get<0>(sa) = k;
+  cute::get<2>(sa) = ks;
+  cute::get<0>(sb) = k;
+  cute::get<2>(sb) = ks;
+  auto sd = cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(n, m, splits));
+  auto sc = cutlass::make_cute_packed_stride(StrideC{}, cute::make_shape(n, m, splits));
+  typename K::Arguments args{
+      cutlass::gemm::GemmUniversalMode::kGemm,
+      {n, m, ks, splits},
+      {reinterpret_cast<EA*>(kB), sa, reinterpret_cast<EB*>(kA), sb},
+      {{alpha, 0.0f}, nullptr, sc, reinterpret_cast<ED*>(kD), sd},
+      hw()};
+  emit<K>(name, m, n, k, alpha, args, splits);
+}
+
 // The grouped FP8 GEMM (`cutlass_fp8_blockwise_grouped`) over `groups`
 // experts at `sm_count` SMs. Every per-group array (problem shapes, pointers,
 // strides, scale layouts) is a device array, so the Params hold only their
@@ -524,6 +558,14 @@ int main() {
            {1, 2048, 4096, 4}, {37, 2048, 4096, 4}, {300, 260, 8192, 16}, {4, 2048, 512, 1},
            {2048, 2048, 4096, 4}})
     bf16_split(m, n, k, s);
+  for (auto [m, n, k, a] : std::vector<std::tuple<int, int, int, float>>{
+           {1, 12352, 2048, 1.0f}, {16, 9856, 2048, 1.0f}, {3, 1288, 2048, 0.5f},
+           {1, 8192, 256, 1.0f}, {7, 2048, 512, 1.0f}, {1, 260, 2048, 1.0f}})
+    bf16_swap<EidolaBf16Swap16Bf16>("bf16_swap16", m, n, k, 1, a);
+  for (auto [m, n, k, s] : std::vector<std::tuple<int, int, int, int>>{
+           {1, 2048, 4096, 4}, {16, 2048, 4096, 4}, {1, 260, 8192, 16}, {5, 260, 8192, 16},
+           {1, 151936, 2048, 1}, {12, 256, 512, 1}})
+    bf16_swap<EidolaBf16Swap16F32>("bf16_swap16_split", m, n, k, s, 1.0f);
   for (auto [g, n, k, rows, sms] : std::vector<std::tuple<int, int, int, int, int>>{
            {256, 1024, 2048, 37, 148}, {256, 2048, 512, 300, 148}, {3, 256, 128, 1, 132}})
     fp8_grouped(g, n, k, rows, sms);

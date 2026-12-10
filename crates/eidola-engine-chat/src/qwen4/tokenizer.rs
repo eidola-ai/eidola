@@ -60,6 +60,10 @@ pub const PATTERN: &str = concat!(
     r"|\s+",
 );
 
+/// The longest token a vocabulary may hold, in bytes: merging keeps part lengths in
+/// 16 bits.
+pub const MAX_TOKEN_BYTES: usize = u16::MAX as usize;
+
 /// Base tokens in `tiktoken.model`.
 pub const BASE_TOKENS: u32 = 248_044;
 /// Special and reserved slots after the base tokens.
@@ -143,6 +147,12 @@ impl Qwen4Tokenizer {
             return Err(invalid(
                 TIKTOKEN_FILE,
                 format!("{} base tokens, expected {BASE_TOKENS}", token_bytes.len()),
+            ));
+        }
+        if token_bytes.iter().any(|t| t.len() > MAX_TOKEN_BYTES) {
+            return Err(invalid(
+                TIKTOKEN_FILE,
+                format!("a token is longer than {MAX_TOKEN_BYTES} bytes"),
             ));
         }
         let mut ranks = HashMap::with_capacity(token_bytes.len());
@@ -285,7 +295,11 @@ impl Qwen4Tokenizer {
             let piece = &text.as_bytes()[start..end];
             match self.ranks.get(piece) {
                 Some(&id) => out.push(id),
-                None => byte_pair_encode(piece, &self.ranks, out),
+                None => {
+                    if !byte_pair_encode(piece, &self.ranks, out, limit) {
+                        return Ok(false);
+                    }
+                }
             }
             covered = end;
             if out.len() >= limit {
@@ -402,56 +416,116 @@ fn base64_decode(text: &str) -> Option<Vec<u8>> {
 ///
 /// `tiktoken` starts from single bytes and repeatedly merges the adjacent
 /// pair whose concatenated bytes have the lowest rank, the leftmost on a tie,
-/// until no pair is a token. Parts are kept as a linked list over the
-/// piece's byte offsets (a part's start never moves), and the candidate pairs
-/// in a min-heap keyed by (rank, start), which yields them in exactly that
-/// order; an entry whose pair has since changed is skipped when popped.
-fn byte_pair_encode(piece: &[u8], ranks: &HashMap<Box<[u8]>, u32>, out: &mut Vec<u32>) {
+/// until no pair is a token. Parts are kept by length over the piece's byte
+/// offsets (a part's start never moves, and a part is a token, so its length
+/// fits [`MAX_TOKEN_BYTES`]), and the candidate pairs in a min-heap keyed by
+/// (rank, start), which yields them in exactly that order. A popped entry is
+/// merged when the pair now starting there has its rank: every current pair
+/// has an entry, none ranked below the popped one, so that pair is the one
+/// `tiktoken` merges next; any other entry is stale and skipped.
+///
+/// The heap holds at most an eighth more entries than the piece has bytes:
+/// when it is full, the stale entries are dropped (the current pairs, fewer
+/// than the parts, are what is left), and the room that leaves at least
+/// doubles from one time to the next. Memory is two lengths and nine eighths
+/// of a heap entry a byte, 13 bytes, whatever the piece; the parts' ids go
+/// onto `out` only until it holds `limit` (`false` then, as for
+/// [`Qwen4Tokenizer::encode_ordinary_into`]).
+fn byte_pair_encode(
+    piece: &[u8],
+    ranks: &HashMap<Box<[u8]>, u32>,
+    out: &mut Vec<u32>,
+    limit: usize,
+) -> bool {
+    byte_pair_encode_in(piece, ranks, out, limit, piece.len() / 8)
+}
+
+/// [`byte_pair_encode`] with a heap of `piece.len() - 1 + slack` entries.
+fn byte_pair_encode_in(
+    piece: &[u8],
+    ranks: &HashMap<Box<[u8]>, u32>,
+    out: &mut Vec<u32>,
+    limit: usize,
+    slack: usize,
+) -> bool {
     let n = piece.len();
     if n == 1 {
         out.push(ranks[piece]);
-        return;
+        return true;
     }
-    // `next[i]` is the start of the part after the one starting at `i` (`n`
-    // past the last); `prev[i]` the one before. `alive[i]` marks part starts.
-    let mut next: Vec<usize> = (1..=n).collect();
-    let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
-    let mut alive = vec![true; n];
-    let mut heap = BinaryHeap::new();
+    assert!(
+        u32::try_from(n).is_ok(),
+        "a piece is shorter than 4 GiB (a request body is far shorter)"
+    );
+    // `len[i]` is the length of the part starting at `i`, 0 where none starts;
+    // `back[i]` the length of the part before it, 0 for the first.
+    let mut len: Vec<u16> = vec![1; n];
+    let mut back: Vec<u16> = vec![1; n];
+    back[0] = 0;
     let rank_of = |start: usize, end: usize| ranks.get(&piece[start..end]).copied();
+    // The rank of the pair of parts starting at `start`, if it is a token.
+    let pair_rank = |len: &[u16], start: usize| {
+        let second = start + usize::from(len[start]);
+        if len[start] == 0 || second >= n {
+            return None;
+        }
+        rank_of(start, second + usize::from(len[second]))
+    };
+    let key = |rank: u32, start: usize| Reverse((u64::from(rank) << 32) | start as u64);
+    let unkey = |Reverse(k): Reverse<u64>| ((k >> 32) as u32, (k & u64::from(u32::MAX)) as usize);
+    let capacity = n - 1 + slack;
+    let mut heap = BinaryHeap::with_capacity(capacity);
     for i in 0..n - 1 {
         if let Some(rank) = rank_of(i, i + 2) {
-            heap.push(Reverse((rank, i, i + 2)));
+            heap.push(key(rank, i));
         }
     }
-    while let Some(Reverse((_, start, end))) = heap.pop() {
-        // Still the pair of two parts starting at `start`?
-        if !alive[start] || next[start] >= n || next[next[start]] != end {
+    let push = |heap: &mut BinaryHeap<Reverse<u64>>, len: &[u16], entry: Reverse<u64>| {
+        if heap.len() == capacity {
+            let mut entries = std::mem::take(heap).into_vec();
+            entries.retain(|&e| {
+                let (rank, start) = unkey(e);
+                pair_rank(len, start) == Some(rank)
+            });
+            entries.sort_unstable();
+            entries.dedup();
+            *heap = BinaryHeap::from(entries);
+        }
+        heap.push(entry);
+    };
+    while let Some(entry) = heap.pop() {
+        let (rank, start) = unkey(entry);
+        if pair_rank(&len, start) != Some(rank) {
             continue;
         }
-        let second = next[start];
-        alive[second] = false;
-        next[start] = end;
+        let second = start + usize::from(len[start]);
+        let end = second + usize::from(len[second]);
+        let merged = u16::try_from(end - start).expect("a merged part is a token");
+        len[start] = merged;
+        len[second] = 0;
         if end < n {
-            prev[end] = start;
+            back[end] = merged;
+            if let Some(rank) = pair_rank(&len, start) {
+                push(&mut heap, &len, key(rank, start));
+            }
         }
-        if end < n
-            && let Some(rank) = rank_of(start, next[end])
-        {
-            heap.push(Reverse((rank, start, next[end])));
-        }
-        let before = prev[start];
-        if before != usize::MAX
-            && let Some(rank) = rank_of(before, end)
-        {
-            heap.push(Reverse((rank, before, end)));
+        if back[start] != 0 {
+            let before = start - usize::from(back[start]);
+            if let Some(rank) = pair_rank(&len, before) {
+                push(&mut heap, &len, key(rank, before));
+            }
         }
     }
     let mut at = 0;
     while at < n {
-        out.push(ranks[&piece[at..next[at]]]);
-        at = next[at];
+        if out.len() >= limit {
+            return false;
+        }
+        let end = at + usize::from(len[at]);
+        out.push(ranks[&piece[at..end]]);
+        at = end;
     }
+    true
 }
 
 #[cfg(test)]
@@ -513,6 +587,26 @@ mod tests {
     }
 
     proptest! {
+        /// Long pieces of few bytes, with a heap of every slack down to none:
+        /// dropping stale entries never changes a merge.
+        #[test]
+        fn heap_merge_with_compaction_is_tiktokens_scan(
+            extra in proptest::collection::vec(proptest::collection::vec(b'a'..b'd', 2..6), 0..30),
+            piece in proptest::collection::vec(b'a'..b'd', 2..400),
+            slack in 0usize..40,
+        ) {
+            let ranks = toy_ranks(&extra);
+            let mut heap = Vec::new();
+            prop_assert!(byte_pair_encode_in(&piece, &ranks, &mut heap, usize::MAX, slack));
+            let scan = byte_pair_encode_by_scan(&piece, &ranks);
+            prop_assert_eq!(&heap, &scan);
+            // Stopped at a limit, the ids are the first ones.
+            let limit = scan.len() / 2;
+            let mut first = Vec::new();
+            prop_assert!(!byte_pair_encode_in(&piece, &ranks, &mut first, limit, slack));
+            prop_assert_eq!(&first[..], &scan[..limit]);
+        }
+
         #[test]
         fn heap_merge_is_tiktokens_scan(
             extra in proptest::collection::vec(proptest::collection::vec(b'a'..b'e', 2..5), 0..40),
@@ -520,7 +614,7 @@ mod tests {
         ) {
             let ranks = toy_ranks(&extra);
             let mut heap = Vec::new();
-            byte_pair_encode(&piece, &ranks, &mut heap);
+            prop_assert!(byte_pair_encode(&piece, &ranks, &mut heap, usize::MAX));
             prop_assert_eq!(heap, byte_pair_encode_by_scan(&piece, &ranks));
         }
     }

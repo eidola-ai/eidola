@@ -20,9 +20,9 @@ pub const TOKEN: &str = "test-gateway-token";
 
 /// The test client. It speaks plain HTTP, but reqwest's features are unified across the
 /// workspace, where other crates select TLS without a built-in crypto provider, so the
-/// same RustCrypto provider they use is installed before a client is built.
+/// same provider they use is installed before a client is built.
 pub fn http_client() -> reqwest::Client {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     reqwest::Client::new()
 }
 
@@ -300,6 +300,8 @@ pub struct TestNode {
     pub weights: String,
     pub engine: EngineHandle,
     pub admission: Arc<eidola_server_engine::worker::Admission>,
+    /// The node's preparation slots.
+    pub preparing: Arc<tokio::sync::Semaphore>,
     pub client: reqwest::Client,
     /// What the node's telemetry instruments observe when they are read.
     pub telemetry: eidola_server_engine::telemetry::Source,
@@ -406,6 +408,7 @@ impl TestNode {
             weights,
             engine: node.engine,
             admission: node.admission,
+            preparing: node.preparing,
             client: http_client(),
             telemetry: node.telemetry,
             server,

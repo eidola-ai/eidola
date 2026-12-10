@@ -572,7 +572,7 @@ pub enum PreAdmission {
     /// The node does not serve what the gateway asked for: the gateway's
     /// token, the pinned weights, or the model.
     Misconfigured,
-    /// Every read or admission slot is taken.
+    /// Every admission permit is taken.
     Overloaded,
 }
 
@@ -947,6 +947,13 @@ pub fn check_stop<S: AsRef<str>>(stops: &[S]) -> Result<(), SubsetError> {
     }
     Ok(())
 }
+
+/// The most tokens a node generates for one request: a request asking for more, or for
+/// no limit, is given at most this many (and at most what its context window leaves).
+/// A catalog row's `max_output_tokens` is no higher (`model_catalog`), so a request the
+/// gateway holds and prices is never cut short by it. It bounds what a live request's
+/// output can make a node hold (`engine_deployment::live_request_bytes`).
+pub const MAX_COMPLETION_TOKENS: u32 = 65_536;
 
 /// The node's completion-limit rule: absent, or at least 1.
 pub fn check_max_completion_tokens(limit: Option<u32>) -> Result<(), SubsetError> {

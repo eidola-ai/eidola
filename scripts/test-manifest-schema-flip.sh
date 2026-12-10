@@ -12,21 +12,21 @@
 #
 #   * the flip is exactly one line, and the committed script differs from
 #     the flipped copy in that line alone;
-#   * while the script emits a lower schema, the mobile producer records
-#     nothing;
+#   * while the script emits a schema below the mobile app's, the mobile
+#     producer records nothing;
 #   * flipped, the mobile producer records the fixture bundle and APK
 #     (scripts/fixtures/manifest-flip/: a small bundle, stand-in APK bytes),
 #     and the script's own `verify-full` composes them with every other row
 #     the schema requires (fixture values, `rows.json`), a fixture enclave
 #     and fixture release fields, holds the result to the complete artifact
-#     set, and requires it to equal the committed `good-schema-6-emitted.json`,
-#     byte for byte;
+#     set, and requires it to equal the committed
+#     `good-schema-${FLIP_TO}-emitted.json`, byte for byte;
 #   * that manifest passes `scripts/check-manifest-determinism.sh`, and
 #     `scripts/release-assets.sh` publishes the bundle container the
 #     producer wrote, under the name its row has.
 #
 # The same committed manifest is read by app-core's claims check (no claims
-# change at schema 6, and the bundle row parses) and by `release-tool`
+# change at that schema, and the bundle row parses) and by `release-tool`
 # (`updates::tests`, `updater::mobile::row::tests`, `apple_verify::tests`),
 # so the bytes the emitter writes are the bytes the readers are tested on.
 # `--update` rewrites it after a deliberate change to the producers or the
@@ -40,8 +40,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT="$REPO_ROOT/scripts/artifact-manifest.sh"
 FIXTURES="$REPO_ROOT/scripts/fixtures/manifest-flip"
-EMITTED="$REPO_ROOT/scripts/fixtures/manifest-determinism/good-schema-6-emitted.json"
-FLIP_TO=6
+FLIP_TO=7
+EMITTED="$REPO_ROOT/scripts/fixtures/manifest-determinism/good-schema-${FLIP_TO}-emitted.json"
 UPDATE=0
 case "${1:-}" in
   "") ;;
@@ -80,7 +80,8 @@ echo "emitted today: $current; flipped copy: $FLIP_TO"
 # producers they call are this tree's.
 cd "$REPO_ROOT"
 
-if [[ "$current" -lt "$FLIP_TO" ]]; then
+mobile_schema="$(grep -E '^MOBILE_ARTIFACT_SET_SCHEMA=[0-9]+$' "$SCRIPT" | cut -d= -f2)"
+if [[ "$current" -lt "$mobile_schema" ]]; then
   echo "── as committed, the mobile producer records nothing ──"
   "$SCRIPT" record-mobile --bundle-dir "$FIXTURES/bundle" --apk "$FIXTURES/unsigned.apk" \
     --output "$TMP_ROOT/below.json" 2> "$TMP_ROOT/below.err"

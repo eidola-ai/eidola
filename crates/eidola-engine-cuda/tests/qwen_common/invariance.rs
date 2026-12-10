@@ -1,7 +1,7 @@
-//! Reproducibility between calls, asserted: a request's greedy tokens and every logit it
+//! Reproducibility between calls, asserted: a request's tokens and every logit it
 //! is sampled from are the same bits whatever else shares its steps, however its prompt is
 //! chunked, whether a position was decoded or prefilled, whether its prompt came from a
-//! cache hit, and (greedy) at every draft width. Run on any device and profile; this is
+//! cache hit, and at every draft width. Run on any device and profile; this is
 //! the contract the fast profile serves under.
 //!
 //! A [`Recorder`] wraps the executor: every step asks for logits, and each produced
@@ -376,11 +376,10 @@ pub fn long_context<D: QwenDevice>(make: &dyn Fn() -> D) -> Result<String, Strin
     Ok(format!("{n} prefixes past 1,800 positions"))
 }
 
-/// With drafting on (width 3): a greedy and a seeded sampled request each alone, beside
+/// With drafting at every width: a greedy and a seeded sampled request each alone, beside
 /// traffic arriving at varied steps and prefilled in chunks, and a second turn resumed
 /// from a snapshot against the same turn computed fresh: the same tokens and logits bits.
-/// A sampled row's tokens at a fixed width are a function of its prefix and seed alone,
-/// since its drafts and their draws are.
+/// A sampled row's tokens equal undrafted decoding under every schedule.
 fn drafting<D: QwenDevice>(
     make: &dyn Fn() -> D,
     prompt: &[u32],
@@ -396,48 +395,50 @@ fn drafting<D: QwenDevice>(
     let alone: Vec<Run<D>> = reqs
         .iter()
         .map(|(id, p, s)| {
-            let mut r = Run::new(make(), k, 256);
+            let mut r = Run::new(make(), 0, 256);
             r.submit(*id, p.clone(), *s, 12, keyed(1));
             r.run();
             r
         })
         .collect();
     let mut total = 0;
-    for chunk in [3u32, 5] {
-        let mut r = Run::new(make(), k, chunk);
-        for (i, c) in crowd.iter().enumerate() {
-            let id = 10 + u64::try_from(i).expect("small");
-            r.submit(
-                id,
-                c.clone(),
-                super::pair::params(id),
-                6 + u32::try_from(i).expect("small"),
-                keyed(2),
-            );
-            if i == 1 {
-                let (id, p, s) = &reqs[0];
-                r.submit(*id, p.clone(), *s, 12, keyed(1));
+    for width in 0..=k {
+        for chunk in [3u32, 5] {
+            let mut r = Run::new(make(), width, chunk);
+            for (i, c) in crowd.iter().enumerate() {
+                let id = 10 + u64::try_from(i).expect("small");
+                r.submit(
+                    id,
+                    c.clone(),
+                    super::pair::params(id),
+                    6 + u32::try_from(i).expect("small"),
+                    keyed(2),
+                );
+                if i == 1 {
+                    let (id, p, s) = &reqs[0];
+                    r.submit(*id, p.clone(), *s, 12, keyed(1));
+                }
+                if i == 3 {
+                    let (id, p, s) = &reqs[1];
+                    r.submit(*id, p.clone(), *s, 12, keyed(3));
+                }
+                for e in r.eng.step(r.now).expect("step") {
+                    r.outputs.entry(e.id).or_default().extend(&e.tokens);
+                }
+                r.now += 1;
             }
-            if i == 3 {
-                let (id, p, s) = &reqs[1];
-                r.submit(*id, p.clone(), *s, 12, keyed(3));
+            r.run();
+            for (a, (id, _, _)) in alone.iter().zip(&reqs) {
+                ensure(
+                    r.outputs[id] == a.outputs[id],
+                    format!("request {id}: tokens differ beside traffic at chunk {chunk}"),
+                )?;
+                total += agree(
+                    &format!("request {id} at chunk {chunk}"),
+                    a.book(),
+                    r.book(),
+                )?;
             }
-            for e in r.eng.step(r.now).expect("step") {
-                r.outputs.entry(e.id).or_default().extend(&e.tokens);
-            }
-            r.now += 1;
-        }
-        r.run();
-        for (a, (id, _, _)) in alone.iter().zip(&reqs) {
-            ensure(
-                r.outputs[id] == a.outputs[id],
-                format!("request {id}: tokens differ beside traffic at chunk {chunk}"),
-            )?;
-            total += agree(
-                &format!("request {id} at chunk {chunk}"),
-                a.book(),
-                r.book(),
-            )?;
         }
     }
     ensure(total >= 40, format!("only {total} prefixes compared"))?;

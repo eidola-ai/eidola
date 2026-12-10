@@ -85,6 +85,10 @@ impl Harness {
         let kv = self.eng.kv();
         kv.check_invariants();
         kv.check_no_reservations();
+        // A claim on a snapshot is a waiting request's: none outlives the queue.
+        if self.eng.waiting() == 0 {
+            assert_eq!(kv.outstanding_claims(), 0, "a claim outlived its request");
+        }
         let pending = kv.pending_zeros();
         for (g, b) in kv.free_block_set() {
             if !pending.contains(&(g, b)) {
@@ -133,7 +137,11 @@ impl Harness {
                 continue;
             }
             let want = idle.contains(&(*g, *b));
-            let device = self.eng.executor().block_is_encrypted(*g, *b);
+            // A queued zero runs before the step's crypts: a block reused with one
+            // queued (a reclaimed snapshot's buffer taking a state saved at release)
+            // is plaintext by then, whatever it held.
+            let device =
+                self.eng.executor().block_is_encrypted(*g, *b) && !pending.contains(&(*g, *b));
             match crypts.get(&(*g, *b)) {
                 Some(&encrypt) => assert!(
                     encrypt == want && device != want,

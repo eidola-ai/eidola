@@ -11,6 +11,7 @@ If you are looking for conceptual docs, user guides, or privacy guarantees, star
 | [`release-attestant-yubikey.md`](release-attestant-yubikey.md) | Release officers | Provisioning a YubiKey 5 as a **human-presence** release-attestation signing key (touch required), capturing Yubico hardware provenance, and signing releases via `just release-attest`. |
 | [`release-apple-signing-yubikey.md`](release-apple-signing-yubikey.md) | Release & CI maintainers | Policy, custody boundaries, and hand-off requirements for the separate **unattended** Apple Developer ID CI signing YubiKey (no touch). |
 | [`rebuilding-platform-images.md`](rebuilding-platform-images.md) | Maintainers & auditors | Rebuilding Tinfoil's confidential-VM boot images (`cvmimage`) from public source, verifying byte-for-byte parity with pinned releases, and recording each rebuild. |
+| [`build-input-mirror.md`](build-input-mirror.md) | Contributors & CI maintainers | How release builds fetch their pinned inputs (Containerfile `ADD`s, base images) through the build-input mirror proxy and its R2 bucket: modes, the cold `main` rehearsal, and mirror-only tags. |
 
 ## Quick orientation for contributors
 
@@ -27,5 +28,5 @@ Before opening a pull request:
 - **[`README.md`](../../README.md#developing)** — Local dev prerequisites (`rustup`, `direnv`, `docker`), container vs. host-mode server loops, local client trust overrides (`just client-local`), GUI/CLI builds, and website builds.
 - **[`releases/README.md`](../../releases/README.md)** — Trust-root build inputs, attestant-key rotation, CI workflow rotation, template updates, and document schema rotations.
 - **[`deploy/engine/README.md`](../../deploy/engine/README.md)** — Committed inference-engine deployment configs, platform-endorsement vendoring, and launch-identity pinning.
-- **[`crates/eidola-billing-cli/README.md`](../../crates/eidola-billing-cli/README.md)** — Billing receiver/worker deployment and private support CLI playbook.
+- **[`crates/eidola-billing-worker/README.md`](../../crates/eidola-billing-worker/README.md)** — Account service and billing worker deployment, and private support CLI playbook.
 - **[`AGENTS.md`](../../AGENTS.md)** — Workspace architecture map and index of area-specific engineering docs (`crates/*/AGENTS.md`).

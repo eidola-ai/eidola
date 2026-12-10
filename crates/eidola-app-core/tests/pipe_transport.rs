@@ -51,7 +51,7 @@ struct Stack {
 /// `trusted` — every value through the profile's own override surface, as
 /// `eidola configure` writes it.
 fn stack(misbind: Option<Misbinding>, trusted: [u8; 48]) -> Stack {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let cert_dir = dir.path().join("certs");
     tinfoil_shim_mock::ensure_persistent_material(&cert_dir).expect("shim roots");

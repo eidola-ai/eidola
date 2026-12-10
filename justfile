@@ -102,7 +102,7 @@ db-reset:
 
 # --- Build (local toolchain, fast iteration) ---
 
-# Build a system: gateway, billing, cli, gui, notepad, www, or engine-server
+# Build a system: gateway, accounts, billing, cli, gui, notepad, www, or engine-server
 build system:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -110,8 +110,11 @@ build system:
       gateway)
         cargo build -p eidola-server-gateway
         ;;
+      accounts)
+        cargo build -p eidola-server-accounts
+        ;;
       billing)
-        cargo build -p eidola-billing-cli
+        cargo build -p eidola-billing-worker
         ;;
       cli)
         cargo build -p eidola-cli
@@ -143,7 +146,7 @@ build system:
         cargo build -p eidola-server-engine
         ;;
       *)
-        echo "error: unknown system '{{ system }}' (expected: gateway, billing, cli, gui, notepad, www, engine-server)" >&2
+        echo "error: unknown system '{{ system }}' (expected: gateway, accounts, billing, cli, gui, notepad, www, engine-server)" >&2
         exit 1
         ;;
     esac
@@ -244,7 +247,7 @@ mobile-android-ui-test *args:
 mobile-android-repro *args:
     mobile/android/repro.sh {{args}}
 
-# Build and run a system: gateway, billing, cli, gui, notepad, www, or engine-server
+# Build and run a system: gateway, accounts, billing, cli, gui, notepad, www, or engine-server
 run system *args:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -252,8 +255,11 @@ run system *args:
       gateway)
         cargo run -p eidola-server-gateway -- {{ args }}
         ;;
+      accounts)
+        cargo run -p eidola-server-accounts -- {{ args }}
+        ;;
       billing)
-        cargo run -p eidola-billing-cli -- {{ args }}
+        cargo run -p eidola-billing-worker -- {{ args }}
         ;;
       cli)
         cargo run -p eidola-cli -- {{ args }}
@@ -288,7 +294,8 @@ run system *args:
       engine-server)
         # An inference node on 127.0.0.1:8090 serving the synthetic dev model (random
         # weights, gibberish output) through the CPU executor: MiMo-V2.6's, or with
-        # `qwen` (`qwen35`) as the first argument Qwen3.8's (Qwen3.5's). Gateway token: `dev-gateway-token`;
+        # `qwen` (`qwen35`, `qwen4`) as the first argument Qwen3.8's (Qwen3.5's, Qwen4's).
+        # Gateway token: `dev-gateway-token`;
         # the weights hash is printed below and served by GET /v1/engine/info. No
         # EIDOLA_ENV_PREFIX, so the names are read as written. See
         # crates/eidola-server-engine/AGENTS.md.
@@ -299,6 +306,9 @@ run system *args:
           shift
         elif [ "${1:-}" = qwen35 ]; then
           dir=target/engine-dev-model-qwen35 id=qwen35-dev family=--qwen35
+          shift
+        elif [ "${1:-}" = qwen4 ]; then
+          dir=target/engine-dev-model-qwen4 id=qwen4-dev family=--qwen4
           shift
         fi
         hash=$(cargo run -q -p eidola-server-engine --example dev_model -- ${family:+"$family"} "$dir")
@@ -325,7 +335,7 @@ run system *args:
           cargo run -p eidola-server-engine -- "$@"
         ;;
       *)
-        echo "error: unknown system '{{ system }}' (expected: gateway, billing, cli, gui, notepad, www, engine-server)" >&2
+        echo "error: unknown system '{{ system }}' (expected: gateway, accounts, billing, cli, gui, notepad, www, engine-server)" >&2
         exit 1
         ;;
     esac
@@ -343,6 +353,8 @@ check:
     ./scripts/check-server-crate-versions.py
     ./scripts/check-rust-toolchain.sh
     ./scripts/test-check-rust-toolchain.sh
+    python3 -I scripts/check-containerfile-fetch.py
+    python3 -I scripts/check-containerfile-fetch.py --self-test
     ./scripts/test-require-needs-success.sh
     ./scripts/artifact-manifest.sh check-complete
     ./scripts/test-release-assets.sh
@@ -393,8 +405,8 @@ test-billing:
         export DATABASE_SSL_CERT
     fi
     cargo test -p eidola-billing -- --ignored --test-threads=1
-    cargo test -p eidola-billing-cli -- --ignored --test-threads=1
-    cargo test -p eidola-server-gateway --test billing_support -- --ignored --test-threads=1
+    cargo test -p eidola-billing-worker -- --ignored --test-threads=1
+    cargo test -p eidola-server-accounts -- --ignored --test-threads=1
 
 # Run E2E webhook smoke tests (requires STRIPE_API_KEY)
 test-webhook-smoke:
@@ -589,20 +601,22 @@ release-verify tag:
 
 # Interactive, with the release tool that attests the tag (see
 # release-tool-for): render each claim, prompt to type 'yes' to affirm, sign
-# with cosign (local PEM, PKCS#11 URI for a YubiKey/SmartCard, or any
-# cosign-supported KMS URI), upload attestation + release.json, mark
-# release as latest. Reads attestant identity from
-# EIDOLA_ATTESTANT_COSIGN_KEY / _ID / _NAME / _JURISDICTION env vars
-# (preferred — set once in your shell profile or .envrc). For local
-# PEM keys, also set COSIGN_PASSWORD (empty string is OK for passphrase-
-# less throwaway keys). For a YubiKey-PIV key, get a PIN-free URI from
-# `just release-list-keys` and set it as EIDOLA_ATTESTANT_COSIGN_KEY; the
-# PIN is prompted for automatically when COSIGN_PKCS11_PIN is unset (never
+# with cosign v3 (local PEM, PKCS#11 URI for a YubiKey/SmartCard, or any
+# cosign-supported KMS URI) and the ML-DSA-87 key file, upload attestation +
+# signatures + release.json, and mark the release as latest. Reads attestant
+# identity from EIDOLA_ATTESTANT_COSIGN_KEY / _ML_DSA_KEY / _ID / _NAME /
+# _JURISDICTION env vars (preferred — set once in your shell profile or
+# .envrc). For local PEM keys, also set COSIGN_PASSWORD (empty string is OK
+# for passphrase-less throwaway keys). For a YubiKey-PIV key, get a PIN-free
+# URI from `just release-list-keys` and set it as EIDOLA_ATTESTANT_COSIGN_KEY;
+# the PIN is prompted for automatically when COSIGN_PKCS11_PIN is unset (never
 # put the PIN in the URI — cosign's own prompt fails against a YubiKey, so
 # release-tool supplies it via the env var for the cosign child processes).
-# Trailing args are forwarded to `release-tool
-# attest`, so per-invocation overrides also work, e.g.
+# The ML-DSA-87 key file's passphrase is prompted for before any claim.
+# Trailing args are forwarded to `release-tool attest`, so per-invocation
+# overrides also work, e.g.
 #   just release-attest v0.1.1 --cosign-key /path/to/cosign.key \
+#       --ml-dsa-key ~/eidola-attestant.ml-dsa-87.json \
 #       --attestant-id mike-marcacci \
 #       --attestant-name "Michael Marcacci" \
 #       --jurisdiction "the State of California, United States"
@@ -614,7 +628,7 @@ release-verify tag:
 # (`pkcs11:slot-id=…`), build cosign from source with the pivkey/pkcs11key
 # tags (cgo, so a C toolchain is required):
 #   CGO_ENABLED=1 go install -tags=pivkey,pkcs11key \
-#       github.com/sigstore/cosign/v2/cmd/cosign@latest
+#       github.com/sigstore/cosign/v3/cmd/cosign@latest
 # (this is the `go install` equivalent of cosign's `cosign-pivkey-pkcs11key`
 # Makefile target) and ensure $(go env GOPATH)/bin precedes Homebrew on
 # PATH. Alternatively use a KMS URI instead: KMS-backed keys (`awskms:`,

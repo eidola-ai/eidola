@@ -25,7 +25,7 @@
 
 use super::{MockConfig, MockExecutor, logits_from_state};
 use crate::executor::{ExecutorError, SeqEntry, StepInput};
-use crate::sampling::{self, SamplingParams, Stream, mix64};
+use crate::sampling::{self, mix64};
 use crate::spec::{AttentionKind, Coverage, KvRole, ModelSpec};
 
 /// Bank entries a query attends to.
@@ -434,7 +434,7 @@ impl MockExecutor {
         let k = e.num_drafts as usize;
         let context = self.drafter_context(e.slot, last)?;
         let mut states = vec![top];
-        let (mut drafts, mut q_rows) = (Vec::with_capacity(k), Vec::with_capacity(k));
+        let mut drafts = Vec::with_capacity(k);
         let mut prev = known[h + e.num_tokens as usize - 1];
         for j in 0..k {
             let q = last + j as u32;
@@ -442,13 +442,12 @@ impl MockExecutor {
             let p = sampling::processed_probs(self.spec.logits(&l), &params);
             let noise = draft_noise(context, j as u32, prev);
             let qd = self.mix_draft(noise, &p, &params);
-            let d = draw_draft(&qd, &params, q);
+            let d = draw_draft(&qd);
             known.push(d);
             let hist = before(&known, q + 1);
             let c = self.chain_position(e.slot, q + 1, d, &hist, chain_start, true)?;
             states.push(c.top_out.expect("a verified position's top output"));
             drafts.push(d);
-            q_rows.push(qd);
             prev = d;
         }
         let mut row_logits = Vec::with_capacity(k + 1);
@@ -458,20 +457,19 @@ impl MockExecutor {
             p_rows.push(sampling::processed_probs(self.spec.logits(&l), &params));
             row_logits.push(l);
         }
-        let accepted = sampling::chain_accept(&p_rows, &q_rows, &drafts, &params, last as u64 + 1);
+        let accepted = sampling::chain_accept(&p_rows, &drafts, &params, last as u64 + 1);
         row_logits.truncate(accepted.len());
         Ok((accepted, row_logits))
     }
 }
 
-/// The drafted token for the position after `q` from its distribution.
-pub(super) fn draw_draft(qd: &[f64], params: &SamplingParams, q: u32) -> u32 {
-    if params.is_greedy() {
-        qd.iter().position(|&v| v == 1.0).expect("one-hot") as u32
-    } else {
-        sampling::sample_from(
-            qd,
-            sampling::uniform(params.seed(), q as u64 + 1, Stream::Draft),
-        )
+/// Lowest-id argmax of the mock drafter distribution.
+pub(super) fn draw_draft(qd: &[f64]) -> u32 {
+    let mut best = 0;
+    for (i, &p) in qd.iter().enumerate() {
+        if p > qd[best] {
+            best = i;
+        }
     }
+    best as u32
 }

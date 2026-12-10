@@ -6,11 +6,11 @@
 //! | `GET /v1/engine/info` | gateway token | model id, weights hash, build, executor, device, instance id |
 //! | `GET /healthz` | none | content-free liveness/readiness |
 //!
-//! A chat request is refused, in this order and before anything is admitted: a missing
+//! A chat request is refused, in this order and before anything is computed: a missing
 //! or wrong gateway token; a missing or different `X-Eidola-Weights-Sha256` (checked
-//! before the body is read); a full read bound (checked before the body is read); a body
-//! that is too large, malformed, outside the subset, or for another model; a full
-//! admission bound. Only then is the prompt rendered, tokenized and submitted. A request
+//! before the body is read); a full admission bound (checked before the body is read); a
+//! body that is too large, malformed, outside the subset, or for another model. Only then
+//! is the prompt rendered, tokenized and submitted. A request
 //! that declares a cached prefix (`cached_prefix`) is refused with `409` after that, and
 //! before anything of it is computed: `prompt_budget_exceeded` when its prompt has more
 //! tokens than the declaration allows, `cached_prefix_missing` when the engine's prefix
@@ -25,12 +25,19 @@
 //! how long a response ran and a padded one's bucket, not the size or timing of its
 //! steps.
 //!
-//! **Memory before the engine is bounded.** A request holds a slot of the read bound
-//! (`AppState::reading`, as many slots as the admission bound) from before its first
-//! body byte is read until it holds an admission permit or is refused, so at most
-//! `MAX_REQUESTS` bodies (each at most [`MAX_BODY_BYTES`]) and their parses
-//! exist outside admission at once, and at most as many parsed requests inside it. With
-//! no read slot free a request is refused at once (`overloaded`), unread.
+//! **Memory is bounded at every stage.** A request takes an admission permit
+//! (`AppState::admission`, `MAX_REQUESTS` of them) before its first body byte is read,
+//! and keeps it until its last token; with none free it is refused at once
+//! (`overloaded`), unread. It then waits for a preparation slot
+//! (`AppState::preparing`, `eidola_common::engine_deployment::preparation_slots`), which
+//! it holds while its body (at most [`MAX_BODY_BYTES`]) is read and parsed and its prompt
+//! rendered and tokenized, and gives back once it is prepared: at most that many bodies,
+//! parses and preparations exist at once, and every other admitted request holds only
+//! what a prepared request keeps (`eidola_common::engine_deployment::live_request_bytes`).
+//! A request waits for a preparation slot holding only its permit and its connection, so
+//! the waiters are bounded by the admission bound; a body that has not arrived within
+//! [`BODY_READ_DEADLINE`] of its slot is refused, so a stalled upload holds a slot for
+//! that long at most.
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -95,9 +102,12 @@ pub struct AppState {
     pub salts: SaltDeriver,
     pub engine: EngineHandle,
     pub admission: Arc<Admission>,
-    /// The read bound: requests whose body is being read or parsed (module docs).
-    pub reading: Arc<Admission>,
-    /// Requests refused `overloaded` (no read or admission slot free), since boot.
+    /// The preparation slots: requests whose body is being read or parsed, or whose
+    /// prompt is being rendered and tokenized (module docs).
+    pub preparing: Arc<tokio::sync::Semaphore>,
+    /// How long a body may take to arrive once its preparation slot is held.
+    pub body_read_deadline: std::time::Duration,
+    /// Requests refused `overloaded` (no admission permit free), since boot.
     pub overloaded: AtomicU64,
     /// Requests answered with `engine_unavailable` or an internal error before any
     /// stream opened, since boot.
@@ -121,8 +131,17 @@ impl AppState {
 /// frames, which bounds the latency it queues, and memory per stream rather than the
 /// whole answer. Past it the request's event buffer fills, and the engine cuts it off as
 /// it cuts off a reader that has stopped (`worker::EVENT_BUFFER`). One event larger than
-/// this on its own is still taken, and cut across frames.
+/// this on its own (a long call's arguments, given out when it closes) is still taken,
+/// and cut across frames; the host sizing counts it with the output it carries
+/// (`eidola_common::architecture::Shape::output_bytes_per_token`, measured with the
+/// chunks encoded and queued by `tests/live_memory.rs`).
 pub const STREAM_BACKLOG_BYTES: usize = 1 << 20;
+
+/// How long a request's body may take to arrive once it holds a preparation slot. The
+/// gateway forwards a body it already holds whole, so a legitimate one arrives in well
+/// under this; an upload that stalls past it is refused as a broken upload (400) and
+/// gives its slot to the requests waiting for one.
+pub const BODY_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The node's router, every response shaped ([`shape_response`]).
 pub fn router(state: Arc<AppState>) -> Router {
@@ -267,55 +286,64 @@ async fn chat_completions(State(state): State<Arc<AppState>>, request: Request) 
 
 async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiError> {
     check_weights_header(&state, request.headers())?;
-    // Held from before the first body byte until the request is admitted or refused, so
-    // the bodies and parses outside admission are bounded too.
-    // `Overloaded` only where nothing has been admitted: a gateway sends it to another
-    // node (`eidola_common::engine_protocol::refused_before_admission`).
-    let reading = state
-        .reading
-        .try_acquire()
-        .ok_or_else(|| state.refuse_overloaded())?;
-    // Read through axum's own extractor, which tells a body past the limit (413) from one
-    // that failed to arrive whole (a broken upload: 400).
-    let mut request = request;
-    axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES).apply(&mut request);
-    let body = axum::body::Bytes::from_request(request, &())
-        .await
-        .map_err(|rejection| {
-            if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
-                ApiError::PayloadTooLarge
-            } else {
-                ApiError::invalid("the request body could not be read")
-            }
-        })?;
-    // Parsing a dense body takes long enough to stall the runtime's workers (and with
-    // them every stream's tick), so it runs on the blocking pool. The read slot goes with
-    // the body and its parses and comes back with the result: a handler dropped meanwhile
-    // leaves the parse to finish inside the slot.
-    let parse_state = state.clone();
-    let (req, reading) = tokio::task::spawn_blocking(move || {
-        let req = api::parse_request(&body, &parse_state.model_id);
-        drop(body);
-        (req, reading)
-    })
-    .await
-    .map_err(|_| ApiError::Internal("request parsing panicked"))?;
-    let req = req?;
+    // Held from before the first body byte until the request's last token, so it bounds
+    // the requests waiting for a preparation slot too. `Overloaded` only where nothing
+    // has been read or computed: a gateway sends it to another node
+    // (`eidola_common::engine_protocol::refused_before_admission`).
     let permit = state
         .admission
         .try_acquire()
         .ok_or_else(|| state.refuse_overloaded())?;
-    drop(reading);
+    // Held while the body is read and parsed and the prompt prepared, and no longer.
+    let preparing = state
+        .preparing
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::Internal("the preparation slots are closed"))?;
+    // Read through axum's own extractor, which tells a body past the limit (413) from one
+    // that failed to arrive whole (a broken upload: 400).
+    let mut request = request;
+    axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES).apply(&mut request);
+    // A body that has not arrived by the deadline is a broken upload too.
+    let body = tokio::time::timeout(
+        state.body_read_deadline,
+        axum::body::Bytes::from_request(request, &()),
+    )
+    .await
+    .map_err(|_| ApiError::invalid("the request body could not be read"))?
+    .map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::PayloadTooLarge
+        } else {
+            ApiError::invalid("the request body could not be read")
+        }
+    })?;
+    // Parsing a dense body takes long enough to stall the runtime's workers (and with
+    // them every stream's tick), so it runs on the blocking pool. The preparation slot
+    // goes with the body and its parses and comes back with the result: a handler dropped
+    // meanwhile leaves the parse to finish inside the slot.
+    let parse_state = state.clone();
+    let (req, preparing) = tokio::task::spawn_blocking(move || {
+        let req = api::parse_request(&body, &parse_state.model_id);
+        drop(body);
+        (req, preparing)
+    })
+    .await
+    .map_err(|_| ApiError::Internal("request parsing panicked"))?;
+    let req = req?;
 
     let id = state.engine.next_id();
     let prep_state = state.clone();
-    // The permit bounds the work, so the work owns it: it moves into the blocking task
-    // (which runs to completion even if this handler is dropped by a disconnect), comes
-    // back with the prepared request, and goes on into the engine with the submission.
-    // It is released only when the work it admitted has ended.
-    let (prepared, permit) = spawn_preparation(permit, move || prepare(&prep_state, id, req))
-        .await
-        .map_err(|_| ApiError::Internal("request preparation panicked"))??;
+    // The permit and the slot bound the work, so the work owns them: they move into the
+    // blocking task (which runs to completion even if this handler is dropped by a
+    // disconnect). The slot is released there once the request is prepared; the permit
+    // comes back with the prepared request and goes on into the engine with the
+    // submission, released only when the work it admitted has ended.
+    let (prepared, permit) =
+        spawn_preparation(permit, preparing, move || prepare(&prep_state, id, req))
+            .await
+            .map_err(|_| ApiError::Internal("request preparation panicked"))??;
     let Prepared {
         request,
         prompt_tokens,
@@ -371,14 +399,20 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
     Ok(stream_response(run, decoder))
 }
 
-/// The blocking work owns its admission permit, including when its caller
-/// drops the join handle. Success returns the permit with the prepared value;
-/// refusal or an abandoned result releases it when the work finishes.
+/// The blocking work owns its admission permit and its preparation slot, including when
+/// its caller drops the join handle. The slot is released as soon as the work finishes.
+/// Success returns the permit with the prepared value; refusal or an abandoned result
+/// releases it when the work finishes.
 fn spawn_preparation<T: Send + 'static>(
     permit: crate::worker::Permit,
+    preparing: tokio::sync::OwnedSemaphorePermit,
     work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
 ) -> tokio::task::JoinHandle<Result<(T, crate::worker::Permit), ApiError>> {
-    tokio::task::spawn_blocking(move || work().map(|prepared| (prepared, permit)))
+    tokio::task::spawn_blocking(move || {
+        let prepared = work();
+        drop(preparing);
+        prepared.map(|prepared| (prepared, permit))
+    })
 }
 
 fn prepare(state: &AppState, id: u64, req: ValidRequest) -> Result<Prepared, ApiError> {
@@ -410,11 +444,12 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-struct ResponseMeta {
-    id: String,
-    created: u64,
-    model: String,
-    prompt_tokens: u32,
+/// What every chunk of one response names.
+pub struct ResponseMeta {
+    pub id: String,
+    pub created: u64,
+    pub model: String,
+    pub prompt_tokens: u32,
 }
 
 /// One admitted request in flight.
@@ -487,6 +522,19 @@ fn finish_choice(mut choice: Value, continuable: Option<bool>) -> Value {
         choice["continuable"] = Value::Bool(c);
     }
     choice
+}
+
+/// The chunk that gives out `delta`, with the running `usage`.
+pub fn delta_event(
+    r: &ResponseMeta,
+    delta: &eidola_engine_chat::ChatDelta,
+    usage: Value,
+) -> StreamEvent {
+    chunk(
+        r,
+        json!([{"index": 0, "delta": delta.to_openai_delta(), "finish_reason": null}]),
+        Some(usage),
+    )
 }
 
 fn chunk(r: &ResponseMeta, choices: Value, usage: Option<Value>) -> StreamEvent {
@@ -582,11 +630,7 @@ impl Events {
             Polled::Step(step) => {
                 if !step.delta.is_empty() {
                     let running = self.running_usage();
-                    framer.push(&chunk(
-                        &self.run.response,
-                        json!([{"index": 0, "delta": step.delta.to_openai_delta(), "finish_reason": null}]),
-                        Some(running),
-                    ));
+                    framer.push(&delta_event(&self.run.response, &step.delta, running));
                 } else if step.finish.is_none() && self.decoder.completion_tokens() != self.reported
                 {
                     // The count moved and nothing was given out: the count alone.
@@ -676,11 +720,13 @@ mod tests {
     async fn abandoned_preparation_holds_its_permit_until_the_work_finishes() {
         for refused in [false, true] {
             let admission = Admission::new(1);
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
             let permit = admission.try_acquire().unwrap();
+            let slot = slots.clone().acquire_owned().await.unwrap();
             let (started_tx, started) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
             let handler = tokio::spawn(async move {
-                spawn_preparation(permit, move || {
+                spawn_preparation(permit, slot, move || {
                     let _ = started_tx.send(());
                     let _ = wait.recv();
                     if refused {
@@ -694,13 +740,13 @@ mod tests {
             started.await.unwrap();
             handler.abort();
             assert!(handler.await.unwrap_err().is_cancelled());
-            let held = admission.in_flight();
+            let held = (admission.in_flight(), slots.available_permits());
             let unavailable = admission.try_acquire().is_none();
             release.send(()).unwrap();
-            assert_eq!(held, 1);
+            assert_eq!(held, (1, 0));
             assert!(unavailable);
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while admission.in_flight() != 0 {
+                while admission.in_flight() != 0 || slots.available_permits() != 1 {
                     tokio::task::yield_now().await;
                 }
             })
@@ -708,5 +754,24 @@ mod tests {
             .unwrap();
             assert!(admission.try_acquire().is_some());
         }
+    }
+
+    /// A prepared request gives its preparation slot back and keeps its permit: the slot
+    /// bounds preparation, not the request's life.
+    #[tokio::test]
+    async fn preparation_releases_its_slot_and_keeps_its_permit() {
+        let admission = Admission::new(1);
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = admission.try_acquire().unwrap();
+        let slot = slots.clone().acquire_owned().await.unwrap();
+        let (prepared, permit) = spawn_preparation(permit, slot, || Ok(7))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared, 7);
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(admission.in_flight(), 1);
+        drop(permit);
+        assert_eq!(admission.in_flight(), 0);
     }
 }

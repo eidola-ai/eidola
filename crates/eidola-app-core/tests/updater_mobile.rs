@@ -7,8 +7,9 @@
 //! Two halves, as the desktop's install suite is split:
 //!
 //! - **Verification** runs for real against the captured `v0.0.8` release
-//!   (its genuine CI-signed manifest and a throwaway-key attestation, the
-//!   fixtures `tests/updates_check.rs` uses), so `prepare` is shown to be
+//!   (its manifest, CI-signed by the local P-384 Fulcio leaf, and a
+//!   throwaway-key attestation, the fixtures `tests/updates_check.rs`
+//!   uses), so `prepare` is shown to be
 //!   `verify_release` and nothing less. That release predates the mobile
 //!   bundle and its manifest is schema 1, outside the accepted set, so the
 //!   furthest a genuine release gets is that refusal, which the bundle
@@ -43,7 +44,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn fetcher() -> Fetcher {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     Fetcher::Network(reqwest::Client::builder().build().unwrap().into())
 }
 
@@ -848,7 +849,7 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
     assert!(err.contains("does not have it"), "{err}");
     // A schema this build does not accept: refused, never read, whether or
     // not a row that looks right is there; and one with no schema at all.
-    for schema in [1, 7, 99] {
+    for schema in [1, 8, 99] {
         let err = from_evidence(
             &release(&server, true),
             evidence(manifest(schema, Some(row.clone()))),
@@ -884,18 +885,13 @@ async fn the_manifest_is_held_to_the_schema_it_declares() {
 // ---------------------------------------------------------------------------
 
 const FIXTURE_MANIFEST: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json");
-const FIXTURE_BUNDLE: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json.sigstore");
 const FIXTURE_ATTESTATION: &[u8] = include_bytes!("fixtures/v0.0.8/attestation-throwaway.json");
-const FIXTURE_ATTESTATION_BUNDLE: &[u8] =
-    include_bytes!("fixtures/v0.0.8/attestation-throwaway.bundle.json");
-const THROWAWAY_FINGERPRINT: &str =
-    "9f2103792a8007816eb963d1b284d139ac3cf69f3d6ab7cb93878bb654d70915";
 const FIXTURE_CI_IDENTITY_PATTERN: &str =
     "https://github.com/eidola-ai/eidola/.github/workflows/tinfoil-build.yml@refs/tags/v*";
 
 fn fixture_pins() -> ReleasePins {
     let mut pins = ReleasePins::embedded();
-    pins.trusted_attestant_fingerprints = vec![THROWAWAY_FINGERPRINT.into()];
+    pins.trusted_attestants = vec![];
     pins.ci_identity_pattern = FIXTURE_CI_IDENTITY_PATTERN.into();
     release_chain::pin(&mut pins);
     pins
@@ -930,26 +926,30 @@ async fn serve_v0_0_8(manifest: &[u8]) -> MockServer {
         &mut index,
         FIXTURE_MANIFEST,
         format!("{base}/release.bundle.json"),
+        format!("{base}/release.ml-dsa-87.sig"),
     );
     let signature = release_chain::sign(&index);
-    Mock::given(method("GET"))
-        .and(path("/download/v0.0.8/release.bundle.json"))
-        .respond_with(ResponseTemplate::new(200).set_body_bytes(signature))
-        .mount(&server)
-        .await;
+    let attestation = release_chain::attest(FIXTURE_ATTESTATION);
     Mock::given(method("GET"))
         .and(path("/latest/download/release.json"))
         .respond_with(ResponseTemplate::new(200).set_body_json(index))
         .mount(&server)
         .await;
+    let ci_bundle = release_chain::ci_sign(FIXTURE_MANIFEST, "v0.0.8");
     for (name, bytes) in [
         ("artifact-manifest.json", manifest),
-        ("artifact-manifest.json.sigstore", FIXTURE_BUNDLE),
+        ("artifact-manifest.json.sigstore", ci_bundle.as_slice()),
         ("attestation-throwaway.json", FIXTURE_ATTESTATION),
         (
             "attestation-throwaway.bundle.json",
-            FIXTURE_ATTESTATION_BUNDLE,
+            attestation.bundle.as_slice(),
         ),
+        (
+            "attestation-throwaway.ml-dsa-87.sig",
+            attestation.ml_dsa.as_slice(),
+        ),
+        ("release.bundle.json", signature.bundle.as_slice()),
+        ("release.ml-dsa-87.sig", signature.ml_dsa.as_slice()),
     ] {
         Mock::given(method("GET"))
             .and(path(format!("/download/v0.0.8/{name}")))
@@ -994,7 +994,7 @@ async fn prepare_refuses_a_manifest_its_signatures_do_not_cover() {
 async fn prepare_refuses_a_release_attested_by_nobody_it_trusts() {
     let server = serve_v0_0_8(FIXTURE_MANIFEST).await;
     let mut pins = fixture_pins();
-    pins.trusted_attestant_fingerprints = vec!["0".repeat(64)];
+    pins.trusted_attestants = vec![];
     let err = mobile::prepare(&fetcher(), &server.uri(), "0.0.6", &pins)
         .await
         .unwrap_err();

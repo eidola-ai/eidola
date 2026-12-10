@@ -29,7 +29,7 @@ fs-mistrust = { git = "https://github.com/eidola-ai/arti", rev = "8b007d372fd6a6
 turso = { git = "https://github.com/eidola-ai/turso", branch = "wasm-web-time-clock", default-features = false, features = ["pure-rust-crypto"] }
 # The process-default TLS provider Arti's rustls runtime reads.
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "0.1.0-pre.0"
+eidola-tls = { path = "../eidola-tls" }
 # The dialer seam TLS and attestation run over.
 tinfoil-verifier = { path = "../tinfoil-verifier" }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }

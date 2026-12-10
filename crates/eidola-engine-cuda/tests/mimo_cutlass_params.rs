@@ -77,6 +77,8 @@ fn cases() -> Vec<Case> {
                 "bf16" => GemmKind::Bf16,
                 "bf16_out" => GemmKind::Bf16Out,
                 "bf16_split" => GemmKind::Bf16Split(splits),
+                "bf16_swap16" => GemmKind::Bf16Swap,
+                "bf16_swap16_split" => GemmKind::Bf16SwapSplit(splits),
                 "fp8_swap16" => GemmKind::Fp8Swap(SwapTile::T16),
                 "fp8_swap32" => GemmKind::Fp8Swap(SwapTile::T32),
                 "fp8_swap64" => GemmKind::Fp8Swap(SwapTile::T64),
@@ -228,6 +230,10 @@ fn params_match_cutlass_with_recorded_descriptors() {
     assert!(has(&|k| k == GemmKind::Bf16Out));
     assert!(has(&|k| k == GemmKind::Bf16Split(1)));
     assert!(has(&|k| matches!(k, GemmKind::Bf16Split(s) if s > 1)));
+    // The swapped BF16 instances: BF16 out, and f32 at one range and at several.
+    assert!(has(&|k| k == GemmKind::Bf16Swap));
+    assert!(has(&|k| k == GemmKind::Bf16SwapSplit(1)));
+    assert!(has(&|k| matches!(k, GemmKind::Bf16SwapSplit(s) if s > 1)));
 }
 
 /// The arrays' buffer the oracle's grouped records point into, and their workspace.

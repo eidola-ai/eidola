@@ -621,8 +621,8 @@ fn a_flat_priced_model_is_held_at_its_flat_price() {
 }
 
 /// **A hold past what the wallet and one denomination pay is the request's
-/// problem, refused before anything is issued.** On the MiMo-priced row a long
-/// prompt holds about 1.4 denominations and the wallet is empty: paying it
+/// problem, refused before anything is issued.** On MiMo's rates in a window
+/// wider than MiMo's a long prompt holds about 1.4 denominations and the wallet is empty: paying it
 /// would need an issuance sized to the request. The tool is answered `400`
 /// with a code it can act on (a smaller request), not the funding refusal no
 /// balance would lift, and the figures stay home; nothing reached the account
@@ -632,6 +632,7 @@ fn a_hold_past_one_denomination_is_refused_as_the_requests_problem() {
     run(|| {
         let (mock, core, _dir) = core_for(MockConfig {
             mimo_priced: true,
+            context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
             ..Default::default()
         });
         with_account(&core);
@@ -5474,9 +5475,17 @@ fn a_direct_engines_refusals_reach_a_tool_as_what_they_are() {
                             None,
                         ),
                     );
-                    core.test_set_engine_liveness(fake_engine::short_liveness(
-                        std::time::Duration::from_millis(800),
-                    ));
+                    // Only a node that pads forever is ended by the whole-exchange
+                    // bound. Every other reply is answered well inside it, so a
+                    // slow attested connect on a loaded machine cannot turn its
+                    // refusal into a timeout; the padding node's head arrives
+                    // inside it too, as its streamed case reads `200`.
+                    let bound = if matches!(reply, NodeReply::PadForever) {
+                        std::time::Duration::from_secs(3)
+                    } else {
+                        std::time::Duration::from_secs(20)
+                    };
+                    core.test_set_engine_liveness(fake_engine::short_liveness(bound));
                     let key = core.runtime().block_on(async {
                         core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
                             .await

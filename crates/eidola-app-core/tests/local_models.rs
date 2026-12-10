@@ -43,7 +43,7 @@ fn drain(rx: &mut tokio::sync::broadcast::Receiver<ChangeEvent>) -> Vec<Change> 
 
 /// A bare core (no chat mock) with a plain HTTP client for download tests.
 fn bare_core() -> (AppCore, tempfile::TempDir) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let config_dir = dir.path().to_path_buf();
     let data_dir = dir.path().join("data");
@@ -1487,7 +1487,7 @@ fn the_supervisors_shutdown_arm_emits_nothing() {
 fn core_with_a_hanging_health_endpoint(
     dir: &std::path::Path,
 ) -> (std::sync::Arc<AppCore>, tokio::runtime::Runtime) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
 
     // A listener that accepts and never responds. Sockets are held so the
     // connection stays open rather than being closed under the client.
@@ -1620,15 +1620,17 @@ fn a_load_in_flight_when_its_backend_is_retired_registers_nothing() {
             .unwrap();
         core.test_set_engine_ready_timeout(std::time::Duration::from_millis(1500));
         // Widen the window the retirement has to race; the race itself is
-        // real, this only makes it reachable on purpose.
-        core.test_pause_at_load_checkpoints(std::time::Duration::from_millis(800));
+        // real, this only makes it reachable on purpose. Wide enough that a
+        // load first run late on a loaded machine has reached the pause by
+        // the time the retirement lands, and is still in it.
+        core.test_pause_at_load_checkpoints(std::time::Duration::from_secs(3));
 
         let handle = core.runtime().spawn({
             let core = core.clone();
             async move { core.load_local_model("sleeper@local".into()).await }
         });
         // The load has read its configuration and is inside the pause.
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_secs(1));
         core.runtime()
             .block_on(core.set_backend_enabled("local".into(), false))
             .expect("disable");

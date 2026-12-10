@@ -110,22 +110,38 @@ jobs:
           persist-credentials: false
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       - name: Sign artifact-manifest.json (Fulcio keyless via OIDC)
         id: sign
         run: |
           set -euo pipefail
           # Produces a Sigstore bundle binding the workflow's Fulcio OIDC
-          # identity to sha256(artifact-manifest.json), with a Rekor
+          # identity to sha384(artifact-manifest.json), with a Rekor
           # inclusion proof embedded. Clients pin both the OIDC issuer and
           # the workflow path; any cert SAN that doesn't match is rejected
-          # on verification.
+          # on verification. Clients accept only an ECDSA P-384 leaf signing
+          # SHA-384, which `--signing-algorithm` asks cosign for (its default
+          # is P-256 over SHA-256).
           cosign sign-blob \
             artifact-manifest.json \
+            --signing-algorithm ecdsa-sha2-384-nistp384 \
             --bundle "$RUNNER_TEMP/artifact-manifest.json.sigstore" \
             --yes
           test -s "$RUNNER_TEMP/artifact-manifest.json.sigstore"
+          # Refuse to publish a signature no client accepts.
+          python3 - "$RUNNER_TEMP/artifact-manifest.json.sigstore" <<'PY'
+          import base64, json, subprocess, sys
+          bundle = json.load(open(sys.argv[1]))
+          digest = bundle["messageSignature"]["messageDigest"]["algorithm"]
+          if digest != "SHA2_384":
+              sys.exit(f"cosign signed over {digest}, not SHA2_384")
+          leaf = base64.b64decode(bundle["verificationMaterial"]["certificate"]["rawBytes"])
+          text = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout", "-text"],
+                                input=leaf, capture_output=True, check=True).stdout.decode()
+          if "NIST CURVE: P-384" not in text:
+              sys.exit("the Fulcio leaf is not an ECDSA P-384 key")
+          PY
           # Handed to `attach-signature` as an output, so attaching needs no
           # artifact store and this job runs no action past cosign.
           echo "bundle=$(base64 -w0 "$RUNNER_TEMP/artifact-manifest.json.sigstore")" >> "$GITHUB_OUTPUT"

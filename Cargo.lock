@@ -324,16 +324,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "anonymous-credit-tokens"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fea70ed03c306ceb5073021dc5a54658a28f8101ca10c8264b3b3e30a0a29ee2"
+name = "anonymous-credits"
+version = "0.0.0"
 dependencies = [
+ "anonymous-credits",
  "blake3",
  "ciborium",
  "curve25519-dalek 4.1.3",
  "group 0.13.0",
+ "p384 0.13.1",
+ "proptest",
+ "rand 0.8.8",
+ "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "sha2 0.10.9",
  "subtle",
  "zeroize",
 ]
@@ -455,6 +459,7 @@ dependencies = [
  "blake2",
  "cpufeatures 0.3.1",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -1561,6 +1566,7 @@ dependencies = [
  "cipher 0.5.2",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+ "zeroize",
 ]
 
 [[package]]
@@ -1573,6 +1579,7 @@ dependencies = [
  "chacha20",
  "cipher 0.5.2",
  "poly1305",
+ "zeroize",
 ]
 
 [[package]]
@@ -1745,7 +1752,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.1.14",
+ "unicode-width 0.2.3",
 ]
 
 [[package]]
@@ -2179,6 +2186,7 @@ checksum = "914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82"
 dependencies = [
  "cpubits",
  "ctutils",
+ "getrandom 0.4.3",
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
@@ -2320,7 +2328,6 @@ dependencies = [
  "cpufeatures 0.2.17",
  "curve25519-dalek-derive",
  "digest 0.10.7",
- "ff 0.13.1",
  "fiat-crypto 0.2.9",
  "group 0.13.0",
  "rand_core 0.6.4",
@@ -2708,13 +2715,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17933e749f2502cfcd1c27519292fbbea22e8fc64ce680e863f855e8cd8cce23"
 dependencies = [
  "heck 0.5.0",
- "indexmap 1.9.3",
+ "indexmap 2.14.2",
  "itertools 0.15.0",
  "proc-macro-crate",
  "proc-macro2",
  "quote",
  "sha3",
- "strum 0.26.3",
+ "strum 0.28.0",
  "syn 3.0.6",
  "unicode-ident",
  "void",
@@ -3128,7 +3135,7 @@ dependencies = [
 name = "eidola-app-core"
 version = "0.1.0"
 dependencies = [
- "anonymous-credit-tokens",
+ "anonymous-credits",
  "base64 0.23.1",
  "blake3",
  "bytes",
@@ -3143,6 +3150,7 @@ dependencies = [
  "eidola-common",
  "eidola-server-engine",
  "eidola-server-gateway",
+ "eidola-tls",
  "eidola-tor",
  "flate2",
  "fs4",
@@ -3157,6 +3165,7 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "libc",
+ "ml-dsa",
  "p256 0.13.2",
  "p384 0.13.1",
  "percent-encoding",
@@ -3166,7 +3175,6 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
- "rustls-rustcrypto",
  "semver",
  "serde",
  "serde_json",
@@ -3209,6 +3217,9 @@ name = "eidola-attestation"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
+ "ml-dsa",
+ "p384 0.13.1",
  "regex",
  "serde",
  "serde_json",
@@ -3221,13 +3232,13 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "deadpool-postgres",
+ "eidola-tls",
  "hex",
  "hmac 0.13.0",
  "opentelemetry",
  "reqwest",
  "rustls",
  "rustls-pki-types",
- "rustls-rustcrypto",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3241,24 +3252,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "eidola-billing-cli"
+name = "eidola-billing-worker"
 version = "0.0.0"
 dependencies = [
- "axum",
  "clap",
  "deadpool-postgres",
  "eidola-billing",
  "eidola-common",
  "eidola-telemetry",
- "hex",
- "hmac 0.13.0",
+ "eidola-tls",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry_sdk",
- "reqwest",
- "rustls-rustcrypto",
  "serde_json",
- "sha2 0.11.1",
  "tokio",
  "tokio-postgres",
  "tracing",
@@ -3285,6 +3291,7 @@ name = "eidola-common"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
+ "hmac 0.13.0",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -3380,6 +3387,7 @@ dependencies = [
  "eidola-gui-common",
  "eidola-i18n",
  "eidola-theme",
+ "eidola-tls",
  "gpui-base",
  "gpui-component",
  "gpui-kit-assets",
@@ -3393,7 +3401,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "objc2-service-management",
  "rustls",
- "rustls-rustcrypto",
  "serde",
  "serde_json",
  "tempfile",
@@ -3431,6 +3438,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "eidola-input-mirror"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "bytes",
+ "clap",
+ "eidola-tls",
+ "futures-util",
+ "hex",
+ "hmac 0.13.0",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "webpki-roots",
+]
+
+[[package]]
 name = "eidola-mobile"
 version = "0.1.0"
 dependencies = [
@@ -3440,6 +3471,7 @@ dependencies = [
  "eidola-i18n",
  "eidola-mobile",
  "eidola-theme",
+ "eidola-tls",
  "fluent-bundle",
  "futures-util",
  "gpui-component",
@@ -3453,7 +3485,6 @@ dependencies = [
  "log",
  "reqwest",
  "rustls",
- "rustls-rustcrypto",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3486,6 +3517,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "eidola-server-accounts"
+version = "0.0.0"
+dependencies = [
+ "anonymous-credits",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "deadpool-postgres",
+ "eidola-billing",
+ "eidola-common",
+ "eidola-telemetry",
+ "eidola-tls",
+ "hex",
+ "hmac 0.13.0",
+ "opentelemetry",
+ "opentelemetry-appender-tracing",
+ "opentelemetry_sdk",
+ "rand_core 0.6.4",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "subtle",
+ "tokio",
+ "tokio-postgres",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "utoipa",
+ "utoipa-axum",
+ "uuid",
+]
+
+[[package]]
 name = "eidola-server-engine"
 version = "0.0.0"
 dependencies = [
@@ -3498,6 +3564,7 @@ dependencies = [
  "eidola-engine-cuda",
  "eidola-engine-model",
  "eidola-telemetry",
+ "eidola-tls",
  "flate2",
  "futures-util",
  "getrandom 0.4.3",
@@ -3510,7 +3577,6 @@ dependencies = [
  "reqwest",
  "rustix 1.1.6",
  "rustls",
- "rustls-rustcrypto",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3528,16 +3594,15 @@ name = "eidola-server-gateway"
 version = "0.0.0"
 dependencies = [
  "aes-gcm 0.11.1",
- "anonymous-credit-tokens",
+ "anonymous-credits",
  "arc-swap",
- "argon2",
  "axum",
  "base64 0.23.1",
  "bytes",
  "deadpool-postgres",
- "eidola-billing",
  "eidola-common",
  "eidola-telemetry",
+ "eidola-tls",
  "futures-util",
  "hex",
  "hkdf 0.13.0",
@@ -3549,7 +3614,7 @@ dependencies = [
  "regex",
  "reqwest",
  "rustls",
- "rustls-rustcrypto",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -3557,6 +3622,7 @@ dependencies = [
  "tinfoil-verifier",
  "tokio",
  "tokio-postgres",
+ "tokio-postgres-rustls",
  "tower",
  "tracing",
  "tracing-opentelemetry",
@@ -3592,15 +3658,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "eidola-tls"
+version = "0.0.0"
+dependencies = [
+ "getrandom 0.4.3",
+ "hex",
+ "ml-kem",
+ "p256 0.14.0",
+ "p384 0.14.0",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-rustcrypto",
+ "sha2 0.11.1",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "eidola-tor"
 version = "0.1.0"
 dependencies = [
  "arti-client",
+ "eidola-tls",
  "fs-mistrust",
  "futures-util",
  "rustls",
  "rustls-native-certs",
- "rustls-rustcrypto",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -3871,7 +3954,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4496,9 +4579,10 @@ checksum = "0b32dfe1fdfc0bbde1f22a5da25355514b5e450c33a6af6770884c8750aedfbc"
 name = "generate-openapi"
 version = "0.1.0"
 dependencies = [
+ "eidola-server-accounts",
  "eidola-server-gateway",
+ "eidola-tls",
  "rustls",
- "rustls-rustcrypto",
 ]
 
 [[package]]
@@ -5767,6 +5851,7 @@ version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
+ "ctutils",
  "subtle",
  "typenum",
  "zeroize",
@@ -6611,6 +6696,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common 0.2.2",
+ "rand_core 0.10.1",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7347,10 +7442,54 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "const-oid 0.10.2",
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "shake",
+ "signature 3.0.0",
+ "zeroize",
+]
+
+[[package]]
+name = "ml-kem"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84ca78b66f46050d49fa21693ae8adab2081d8101b65d8067316b6b70b64a0d1"
+dependencies = [
+ "hybrid-array",
+ "kem",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "rand_core 0.10.1",
+ "sha3",
+ "shake",
+]
+
+[[package]]
 name = "mobile-licences"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+]
+
+[[package]]
+name = "module-lattice"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155"
+dependencies = [
+ "ctutils",
+ "hybrid-array",
+ "num-traits",
+ "zeroize",
 ]
 
 [[package]]
@@ -8558,7 +8697,6 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aab41826031698d6ffcd9cff78ef56ef998e39dc7e5067cdfebe373842d4723b"
 dependencies = [
- "getrandom 0.4.3",
  "phc",
 ]
 
@@ -8686,7 +8824,6 @@ checksum = "44dc769b75f93afdddd8c7fa12d685292ddeff1e66f7f0f3a234cf1818afe892"
 dependencies = [
  "base64ct",
  "ctutils",
- "getrandom 0.4.3",
 ]
 
 [[package]]
@@ -9186,7 +9323,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
  "elliptic-curve 0.14.1",
+ "once_cell",
  "primefield",
+ "serdect",
  "wnaf",
 ]
 
@@ -9277,7 +9416,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.11.0",
+ "itertools 0.14.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -9450,7 +9589,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9936,17 +10075,20 @@ name = "release-tool"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "argon2",
  "base64 0.23.1",
+ "chacha20poly1305",
  "clap",
  "cryptoki",
  "der 0.7.10",
  "eidola-app-core",
  "eidola-apple",
  "eidola-attestation",
+ "eidola-tls",
+ "ml-dsa",
  "reqwest",
  "rpassword",
  "rustls",
- "rustls-rustcrypto",
  "semver",
  "serde",
  "serde_json",
@@ -9956,6 +10098,7 @@ dependencies = [
  "time",
  "toml 1.2.3+spec-1.1.0",
  "x509-cert 0.2.5",
+ "zeroize",
  "zip",
 ]
 
@@ -10335,7 +10478,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.4.15",
- "windows-sys 0.52.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10348,7 +10491,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10415,7 +10558,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -10748,7 +10891,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
 dependencies = [
  "annotate-snippets",
- "base64 0.22.1",
+ "base64 0.23.1",
  "encoding_rs_io",
  "granit-parser 1.3.0",
  "nohash-hasher",
@@ -11344,6 +11487,9 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "ssh-cipher-fork-arti"
@@ -11753,7 +11899,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.6",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -11886,6 +12032,7 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "der 0.7.10",
+ "eidola-tls",
  "hex",
  "hyper",
  "hyper-util",
@@ -11895,7 +12042,6 @@ dependencies = [
  "reqwest",
  "rsa 0.9.10",
  "rustls",
- "rustls-rustcrypto",
  "serde",
  "serde_json",
  "sev",
@@ -11919,6 +12065,7 @@ dependencies = [
  "dcap-qvl",
  "der 0.7.10",
  "eidola-common",
+ "eidola-tls",
  "getrandom 0.2.17",
  "getrandom 0.4.3",
  "hex",
@@ -11933,7 +12080,6 @@ dependencies = [
  "rsa 0.9.10",
  "rustls",
  "rustls-pki-types",
- "rustls-rustcrypto",
  "serde",
  "serde_json",
  "sev",
@@ -14523,7 +14669,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

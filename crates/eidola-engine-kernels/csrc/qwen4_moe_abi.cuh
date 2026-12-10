@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "qwen4_abi.cuh"
 #include "qwen_abi.cuh"
 
 // A pair placed at or past `m_pad` (its row is not written).
@@ -24,7 +25,7 @@ constexpr uint32_t QW4_STATUS_BAD_GROUPS = 0x4000u;
 constexpr uint32_t QW4_EXPERTS_MAX = 256;
 constexpr uint32_t QW4_TOP_K_MAX = 16;
 
-// The router (`moe::route`), a row a thread: `p = softmax(l)` in f32 over the
+// The router (`moe::route`), a row a block: `p = softmax(l)` in f32 over the
 // row's BF16 logits (the maximum subtracted, `exp32`, the normaliser summed in
 // the pinned order, each divided by it); the `top_k` largest `p` by
 // `f32::total_cmp`, ties to the lower expert, in rank order into `experts`;
@@ -66,6 +67,17 @@ struct Qw4QuantGatherParams {
 QW_ABI_STRUCT(Qw4QuantGatherParams, 64);
 QW_ABI_FIELD(Qw4QuantGatherParams, rows, 40);
 QW_ABI_FIELD(Qw4QuantGatherParams, m_pad, 56);
+
+// The small-row placement and input quantiser in one launch. Stable expert
+// runs are padded to 128 rows, as eidola_moe_permute; gather.row_of is written.
+// At most 128 routed pairs, each expert id in 0..256 (invalid ids are unplaced).
+struct Qw4PermuteGatherParams {
+  Qw4QuantGatherParams gather;
+  const int32_t* experts;
+  int32_t* ends;
+};
+QW_ABI_STRUCT(Qw4PermuteGatherParams, 80);
+QW_ABI_FIELD(Qw4PermuteGatherParams, experts, 64);
 
 // The experts' SwiGLU and the down projection's quantiser (`moe::swiglu`,
 // `act_quant`): for each pair's row `row_of[i]`, from that row of the gate and
@@ -196,3 +208,29 @@ struct Qw4MoeGroupsParams {
 QW_ABI_STRUCT(Qw4MoeGroupsParams, 160);
 QW_ABI_FIELD(Qw4MoeGroupsParams, gemm, 16);
 QW_ABI_FIELD(Qw4MoeGroupsParams, experts, 144);
+
+// The experts' input quantiser and the grouped GEMM's per-group arrays in one
+// launch (`eidola_qwen4_quant_gather_groups`): what `gather` and `groups` each
+// write, alone. The two read and write disjoint arrays, both after the
+// permutation.
+struct Qw4GatherGroupsParams {
+  Qw4QuantGatherParams gather;
+  Qw4MoeGroupsParams groups;
+};
+QW_ABI_STRUCT(Qw4GatherGroupsParams, 224);
+QW_ABI_FIELD(Qw4GatherGroupsParams, groups, 64);
+
+// The router's logits by the skinny GEMM and the router over them, in one
+// launch (`eidola_qwen4_skinny_route`, `qwen4_skinny.cu`, up to 8 rows):
+// `gemm` writes BF16 rows (one range of K) that `route` reads as its logits;
+// `done` is a word that is zero before the launch and is zero again after it,
+// the blocks' count of those finished, by which the last runs the router.
+struct Qw4SkinnyRouteParams {
+  Qw4SkinnyParams gemm;
+  Qw4RouteParams route;
+  uint32_t* done;
+  uint64_t reserved;
+};
+QW_ABI_STRUCT(Qw4SkinnyRouteParams, 112);
+QW_ABI_FIELD(Qw4SkinnyRouteParams, route, 48);
+QW_ABI_FIELD(Qw4SkinnyRouteParams, done, 96);

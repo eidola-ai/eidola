@@ -10,6 +10,7 @@ use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::Result;
+use crate::deltanet::DnRecParams;
 use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
 use crate::qwen::abi::LinearParams;
@@ -35,10 +36,26 @@ pub trait Qwen4Kernels {
     unsafe fn q4_mix_act(&self, p: &MixActParams) -> Result<()>;
     /// The mixer's block input.
     unsafe fn q4_mix_out(&self, p: &MixOutParams) -> Result<()>;
+    /// The fast profile's mixer up projection of up to [`super::kernels::MIXER_UP_ROWS`]
+    /// rows with the activations before it and the block input after it: what
+    /// [`Qwen4Kernels::q4_mix_act`], the up projection's [`Qwen4Kernels::q4_gemm_bf16`]
+    /// and [`Qwen4Kernels::q4_mix_out`] leave, but `a` and `u`.
+    unsafe fn q4_mixer_up(&self, p: &MixerUpParams) -> Result<()>;
     /// The DeltaNet's sigmoid-gated norm.
     unsafe fn q4_dn_norm(&self, p: &DnNormParams) -> Result<()>;
     /// The DeltaNet's gate parameters widened to f32.
     unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()>;
+    /// The DeltaNet's staging and per-position work before its recurrence (`qwen4_dn`):
+    /// `eidola_qwen_dn_prep`'s values from the sources of the staged rows, and the staged
+    /// rows.
+    unsafe fn q4_dn_in(&self, p: &DnInParams) -> Result<()>;
+    /// The DeltaNet's copies and gated norm after its recurrence (`qwen4_dn`).
+    unsafe fn q4_dn_out(&self, p: &DnOutParams) -> Result<()>;
+    /// The fast profile's DeltaNet recurrence (`qwen4_dn_rec`): the shared recurrence with
+    /// each product fused into the sum it joins.
+    unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()>;
+    /// [`Qwen4Kernels::q4_dn_rec`]'s bits in the form for runs of a few positions.
+    unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()>;
     /// The router.
     unsafe fn q4_route(&self, p: &RouteParams) -> Result<()>;
     /// The experts' input quantised into its pairs' rows.
@@ -51,6 +68,9 @@ pub trait Qwen4Kernels {
     unsafe fn q4_moe_finalize(&self, p: &MoeFinalizeParams) -> Result<()>;
     /// The grouped expert GEMM's per-group arrays from the permutation's layout.
     unsafe fn q4_moe_groups(&self, p: &MoeGroupsParams) -> Result<()>;
+    /// [`Qwen4Kernels::q4_quant_gather`] and [`Qwen4Kernels::q4_moe_groups`] in one
+    /// launch.
+    unsafe fn q4_quant_gather_groups(&self, p: &GatherGroupsParams) -> Result<()>;
     /// The rows' raw index keys into the X region.
     unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()>;
     /// The group keys the rows close.
@@ -65,8 +85,17 @@ pub trait Qwen4Kernels {
     /// [`GemmKind::Bf16Split`]`(s)` `s` arrays of `rows · n` f32 from `p.out`, array `j`
     /// the product over K's `j`-th `k / s` columns, which its consumer sums in order.
     unsafe fn q4_gemm_bf16(&self, p: &LinearParams, kind: GemmKind) -> Result<()>;
+    /// The fast profile's router logits by the skinny GEMM (`p.gemm`, BF16 rows) and the
+    /// router over them (`p.route`) in one launch: the values of
+    /// [`Qwen4Kernels::q4_gemm_bf16`] on [`GemmKind::Bf16Out`] then
+    /// [`Qwen4Kernels::q4_route`]. `p.done` is a word of this device's, zero before the
+    /// launch and after it.
+    unsafe fn q4_skinny_route(&self, p: &SkinnyRouteParams) -> Result<()>;
     /// The routed pairs' placement in the experts' row space ([`PermuteArgs`]).
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()>;
+    /// Small-row placement and input quantisation, with the same arrays as the two
+    /// launches.
+    unsafe fn q4_permute_gather(&self, p: &PermuteGatherParams) -> Result<()>;
     /// The fast profile's grouped FP8 expert GEMM over the placement ([`ExpertGemmArgs`]):
     /// each placed pair's row of `gemm.a` against its expert's weight into its row of
     /// `gemm.out`, BF16; rows no pair holds are computed and read by nothing.

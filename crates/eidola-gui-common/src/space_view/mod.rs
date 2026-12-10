@@ -761,6 +761,13 @@ pub struct SpaceView {
     pub(crate) h_scroll_owner: Option<SharedString>,
     /// The axis the current gesture is locked to (`None` between gestures).
     pub(crate) scroll_axis: Option<ScrollAxis>,
+    /// Every branch strip's horizontal offset as the scroll event being
+    /// dispatched arrived — recorded in the capture phase, before any strip's
+    /// built-in scroller has run. The strip listener places its strip from this
+    /// rather than correcting whatever the built-in did: gpui filters each
+    /// gesture to its own dominant axis (per strip, with its own timeout and
+    /// unlock rule), so what it applied is not knowable from the event.
+    pub(crate) strip_x_at_scroll: HashMap<SharedString, Pixels>,
     /// The most recent non-zero horizontal step, used as the release velocity
     /// for the snap's flick decision.
     pub(crate) last_h_delta: Pixels,
@@ -1227,6 +1234,7 @@ impl SpaceView {
             scroller_counts: HashMap::new(),
             h_scroll_owner: None,
             scroll_axis: None,
+            strip_x_at_scroll: HashMap::new(),
             last_h_delta: px(0.),
             snap: None,
             snap_pin: None,
@@ -1575,6 +1583,18 @@ impl SpaceView {
     #[doc(hidden)]
     pub fn page_glide_target_for_test(&self) -> Option<f32> {
         self.page_glide.get().map(|g| g.to_y)
+    }
+
+    /// A branch strip's horizontal offset (≤ 0), keyed by its parent node.
+    #[doc(hidden)]
+    pub fn strip_offset_x_for_test(&self, node_id: &str) -> Option<f32> {
+        self.scrolls.get(node_id).map(|h| h.offset().x.as_f32())
+    }
+
+    /// The branch strip gliding to a snap point, and the offset it lands at.
+    #[doc(hidden)]
+    pub fn branch_snap_target_for_test(&self) -> Option<(String, f32)> {
+        self.snap.as_ref().map(|a| (a.node_id.to_string(), a.to_x))
     }
 
     /// Advance the navigation glide to progress `t` — the frame loop's body
@@ -3367,6 +3387,7 @@ impl Render for SpaceView {
                 scroll.style().restrict_scroll_to_axis = Some(true);
                 scroll
             })
+            .child(self.strip_scroll_capture(cx))
             // The title band paints **after** the page it covers: gpui's
             // BoundsTree draw order is paint order, and a hitbox only blocks
             // what was painted before it — so as a *first* child the band both
@@ -3938,6 +3959,10 @@ impl SpaceView {
                         TouchPhase::Ended | TouchPhase::Cancelled => {}
                     }
                     let locked = this.scroll_axis;
+                    // Where this strip stood before the event: its built-in
+                    // scroller has already run, so the listener places the
+                    // strip from here rather than adjusting what it did.
+                    let before = this.strip_x_at_scroll.get(&node_id).copied();
                     match this.resolve_scroll_axis(ev.touch_phase, delta) {
                         ScrollAxis::Horizontal => {
                             cx.stop_propagation();
@@ -3953,33 +3978,26 @@ impl SpaceView {
                                 .get_or_insert_with(|| node_id.clone())
                                 .clone();
                             if owner == node_id {
-                                // The owning strip: the built-in scroller already
-                                // applied this step; just reassert any glide/pin.
+                                // The owning strip follows the gesture's whole
+                                // horizontal step, then any glide/pin reasserts.
+                                this.place_strip_x(&node_id, before.map(|x| x + delta.x));
                                 this.reassert_horizontal(&node_id);
                             } else {
                                 // A different strip drifted under the cursor as the
                                 // owner's branches slid (siblings differ in height).
-                                // Undo the step the built-in scroller applied to it
-                                // and forward the delta to the owner instead.
-                                if !delta.x.is_zero() {
-                                    if let Some(handle) = this.scrolls.get(&node_id) {
-                                        Self::undo_horizontal_nudge(handle, delta.x);
-                                    }
-                                    if let Some(handle) = this.scrolls.get(&owner) {
-                                        let off = handle.offset();
-                                        handle.set_offset(gpui::point(off.x + delta.x, off.y));
-                                    }
+                                // It stays put; the owner takes the step instead.
+                                this.place_strip_x(&node_id, before);
+                                if !delta.x.is_zero()
+                                    && let Some(handle) = this.scrolls.get(&owner)
+                                {
+                                    let off = handle.offset();
+                                    handle.set_offset(gpui::point(off.x + delta.x, off.y));
                                 }
                                 this.reassert_horizontal(&owner);
                             }
                         }
-                        ScrollAxis::Vertical => {
-                            if !delta.x.is_zero()
-                                && let Some(handle) = this.scrolls.get(&node_id)
-                            {
-                                Self::undo_horizontal_nudge(handle, delta.x);
-                            }
-                        }
+                        // A vertical gesture never moves a strip sideways.
+                        ScrollAxis::Vertical => this.place_strip_x(&node_id, before),
                     }
                     if matches!(ev.touch_phase, TouchPhase::Ended)
                         && locked == Some(ScrollAxis::Horizontal)

@@ -1,10 +1,13 @@
 //! The released Qwen4 checkpoint served through the engine (dev-only): the throughput and
 //! latency workloads a reference serving stack is measured on.
 //!
-//!     qwen4_serve_bench <kernel dir> <checkpoint dir> <out.jsonl> <B|C>
+//!     qwen4_serve_bench <kernel dir> <checkpoint dir> <out.jsonl> <B|C|L|X|XH|XS|XB>
 //!         [--executor cuda|cpu] [--concurrency 1,8,32,64] [--draft K]
 //!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
-//!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N]
+//!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N] [--step-tokens N]
+//!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
+//!         [--host-state-buffers N] [--layers N] [--output-spread S] [--overlap on|off]
+//!         [--seats N] [--idle-clock on|off] [--pinned-tables on|off]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -16,31 +19,78 @@
 //!   tokens, 27.5 a generated token, and three quarters of all input is a previous
 //!   turn's prompt (the prefix cache's to hit, with the output after it). Sampled at temperature 1,
 //!   top-p 0.95, top-k 20, a seed per turn.
+//! - **L**: long contexts: unique prompts of four lengths (3,700 to 30,900 tokens) and ten
+//!   output lengths (25 to 16,384 tokens, one for each tenth of the outputs), the length
+//!   mix of a long-context quality set (prompts of 4k to 32k, thinking at effort high) as
+//!   the node served it. Request `i` takes the `i mod 4`-th prompt length and the
+//!   `(i div 4) mod 10`-th output length; `max(40, 6c)` requests at concurrency `c`,
+//!   sampled as C. Its prompts are seeded ids, so drafts are accepted at another rate than
+//!   over the set's text.
+//! - **X**: the longest context, alone: one prompt of 1,048,000 tokens, 64 output tokens,
+//!   greedy (the time to a fresh long prompt's first token). **XH**: X at 524,288.
+//! - **XS**: one prompt of 1,048,000 tokens among 63 of 2,048, 256 output tokens each,
+//!   greedy, at concurrency 64: the step cost of a batch that shares a long prompt.
+//! - **XB**: XS without its long prompt (64 prompts of 2,048): its steps' cost alone.
+//!
+//! Every request of a workload generates its whole output, so the requests of a run start
+//! and end together, turn by turn. `--output-spread S` gives each request instead an
+//! output of `out - S` to `out + S` tokens (uniform, fixed by its seed; the mean is
+//! unchanged), so they start and end apart, as served traffic does.
 //!
 //! `--executor` picks what serves: `cuda` (the default) is the CUDA executor on GPU 0 in
 //! `--profile`, its uniform decode steps replayed from graphs (`--graphs on`, the
 //! default), run eagerly (`off`), or by `--path` (`direct`: the graphs' launches without
-//! the graphs); its KV pool takes `--kv-gb` (by default 60) GB. `cpu` is the reference
+//! the graphs); its KV pool takes `--kv-gb` (by default 60) GB, or `--kv-blocks` blocks of
+//! 16 positions, and its state pool `--state-buffers` buffers (by default a seat's one
+//! more, two in conversations, and 8); a deployment's sizing is its blocks and state
+//! buffers as the node derives them from its KV budget. `--host-blocks` and
+//! `--host-state-buffers` give it a host tier of that many KV blocks and state buffers
+//! (by default none), as the node derives them from its host budget: the core then
+//! demotes idle blocks and snapshots there under pressure rather than dropping them, and
+//! promotes them back on a hit. `cpu` is the reference
 //! executor on this machine's CPU, which runs the bench's whole flow on a small
-//! checkpoint (the model crate's `tests/fixtures/qwen4_tiny/`) without a GPU. Profile,
-//! graphs and path are recorded in each line.
+//! checkpoint (the model crate's `tests/fixtures/qwen4_tiny/`) without a GPU, its KV pool
+//! every seat's longest sequence (twice in conversations) unless `--kv-blocks`.
+//! `--overlap off` has the CUDA executor build every table of an eager step before its
+//! first launch, rather than launch each pass as its table is built (`on`, the default).
+//! `--pinned-tables off` copies each table to the device from pageable memory as it is
+//! built, rather than through the table ring's page-locked mirror (`on`, the default).
+//! `--idle-clock on` times the device's waits on the host (the executor's idle clock):
+//! each line's `device_idle` is the device's idle time by the host stage it waited on
+//! (and `between`, the engine's time between steps) and `device_idle_ms` their sum.
+//! `--seats N` (by default the highest concurrency, and at least 2) is the sequences a
+//! step may hold, as a node's `MAX_SEQS`: at a concurrency above it the requests past
+//! the seats wait in the engine's queue. Profile, graphs, path, overlap and seats are
+//! recorded in each line.
 //!
-//! The scheduler takes a step of 2,048 tokens and prefill chunks of `--prefill-chunk`
-//! positions (by default 256). Prompts come from `--prompts` (`{"b": [[ids]],
+//! The scheduler takes steps of `--step-tokens` tokens (by default 2,048, the
+//! deployment's) and prefill chunks of `--prefill-chunk` positions (by default 256). The
+//! executor is configured for sequences of `--max-model-len` positions (by default the
+//! workload's longest to a power of two; the deployment's is 262,144), which sizes the
+//! tables a step builds. Prompts come from `--prompts` (`{"b": [[ids]],
 //! "conversations": [{"first": [ids], "later": [[ids]]}]}`, text tokenised as the
 //! reference's runs were: acceptance of drafts depends on the text), else seeded random
-//! ids below the model's vocabulary. One executor and engine serve every concurrency in
+//! ids below the model's vocabulary. `--layers N` keeps only the checkpoint's first `N`
+//! layers (the model crate's truncation): the step's cost a layer of each kind, from runs
+//! at counts that differ by one layer of that kind (the fourth is the first attention
+//! layer), its tokens meaningless. One executor and engine serve every concurrency in
 //! turn. Each run is one JSON line: output and input tokens per second, the time to the
-//! first token, the decode rate per stream, the drafted tokens per step, the steps each
-//! path ran, and the CUDA executor's graph captures and steps that fit a rung but ran
-//! eagerly.
+//! first token, the decode rate per stream, the time between a stream's deliveries of
+//! tokens (`itl_median_ms`, `itl_p99_ms`, `itl_max_ms`), the drafted tokens per step, the drafts
+//! proposed and accepted at each depth and the share accepted, the steps each path ran,
+//! and the CUDA executor's graph captures and steps that fit a rung but ran eagerly. The
+//! CUDA executor's lines also carry the host's CPU model and cores (`host_cpu`), the
+//! engine's step wall summed (`step_wall_ms`), and the executor's host time in each stage
+//! of its steps during the run, by the steps' target rows (`host_times`: per bucket and
+//! stage the steps, the sum and the 50th, 90th and 99th percentiles and the most, in
+//! microseconds; `HostTimes`).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use eidola_engine::engine::{CacheScope, Engine, Request, SchedulerConfig};
+use eidola_engine::engine::{CacheScope, DRAFT_DEPTHS, Engine, Request, SchedulerConfig};
 use eidola_engine::executor::Executor;
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
@@ -48,12 +98,14 @@ use eidola_engine::secret::{BootKey, CacheKey, SaltDeriver};
 use eidola_engine::spec::Bucket;
 use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
 use eidola_engine_cuda::KernelDir;
+use eidola_engine_cuda::memory::{IDLE_KINDS, IdleTimes};
 use eidola_engine_cuda::mimo::graph::CudaGraphs;
 use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
 use eidola_engine_cuda::qwen4::executor::{
     DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
 };
+use eidola_engine_cuda::qwen4::host_times::{HostTimes, idle_kind_name};
 use eidola_engine_cuda::rungs::DecodeStats;
 use eidola_engine_model::WeightSet;
 use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model, Qwen4Weights, config_of};
@@ -62,15 +114,19 @@ use serde_json::json;
 /// The yardstick workloads.
 const WORKLOADS: &str = include_str!("../scripts/qwen4_workloads.json");
 
-/// Positions a scheduler step takes.
-const STEP_TOKENS: u32 = 2048;
-
 /// One workload of the file.
 #[derive(Debug)]
 struct Workload {
-    /// A unique prompt's tokens (B), or a turn's tokens past the last (C).
+    /// A unique prompt's tokens (B), or a turn's tokens past the last (C); the first of
+    /// `prompts`.
     prompt: usize,
+    /// The output's tokens; the first of `outs`.
     out: u32,
+    /// The prompt lengths requests take in turn (one but in L).
+    prompts: Vec<usize>,
+    /// The output lengths requests take in turn, each over every prompt length (one but
+    /// in L).
+    outs: Vec<u32>,
     turns: usize,
     concurrency: Vec<usize>,
     per_concurrent: usize,
@@ -86,10 +142,41 @@ impl Workload {
         (self.per_concurrent * c).max(self.at_least)
     }
 
-    /// The longest sequence a turn reaches: the last turn's prompt and its output.
-    fn longest(&self) -> usize {
-        self.prompt * self.turns + self.out as usize
+    /// Request (or conversation) `i`'s prompt length: a unique prompt's, or a turn's past
+    /// the last.
+    fn prompt_of(&self, i: usize) -> usize {
+        self.prompts[i % self.prompts.len()]
     }
+
+    /// Request (or conversation) `i`'s output length before any spread.
+    fn out_of(&self, i: usize) -> u32 {
+        self.outs[(i / self.prompts.len()) % self.outs.len()]
+    }
+
+    /// The shortest output a request takes, which a spread must stay below.
+    fn shortest_out(&self) -> u32 {
+        self.outs.iter().copied().min().unwrap_or(self.out)
+    }
+
+    /// The longest sequence a turn reaches: the last turn's prompt and its output, each
+    /// turn's output at most `spread` longer than the workload's.
+    fn longest(&self, spread: u32) -> usize {
+        let prompt = self.prompts.iter().copied().max().unwrap_or(self.prompt);
+        let out = self.outs.iter().copied().max().unwrap_or(self.out);
+        prompt * self.turns + out as usize + self.turns * spread as usize
+    }
+}
+
+/// A request's output length: `out` with no spread, else `out - spread ..= out + spread`
+/// by its `seed`.
+fn output_of(out: u32, spread: u32, seed: u64) -> u32 {
+    if spread == 0 {
+        return out;
+    }
+    let mixed = seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    #[allow(clippy::cast_possible_truncation)]
+    let offset = (mixed % (2 * u64::from(spread) + 1)) as u32;
+    out - spread + offset
 }
 
 fn load_workload(name: &str) -> Result<Workload, String> {
@@ -117,14 +204,39 @@ fn load_workload(name: &str) -> Result<Workload, String> {
                 .ok_or("qwen4_workloads.json: a concurrency")
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let out = u32::try_from(count("output_tokens")?).map_err(|e| e.to_string())?;
+    // A count, or a list of counts that requests take in turn.
+    let counts = |k: &str| -> Result<Vec<usize>, String> {
+        let one = |v: &serde_json::Value| {
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| format!("qwen4_workloads.json: {name}.{k}: counts above 0"))
+        };
+        match w[k].as_array() {
+            Some(list) if !list.is_empty() => list.iter().map(one).collect(),
+            Some(_) => Err(format!("qwen4_workloads.json: {name}.{k} is empty")),
+            None => one(&w[k]).map(|n| vec![n]),
+        }
+    };
+    let prompts = counts(if conversation {
+        "turn_tokens"
+    } else {
+        "prompt_tokens"
+    })?;
+    let outs = counts("output_tokens")?
+        .into_iter()
+        .map(|n| u32::try_from(n).map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if conversation && (prompts.len() > 1 || outs.len() > 1) {
+        return Err(format!(
+            "qwen4_workloads.json: {name}: a conversation takes one turn and output length"
+        ));
+    }
     let wl = Workload {
-        prompt: count(if conversation {
-            "turn_tokens"
-        } else {
-            "prompt_tokens"
-        })?,
-        out,
+        prompt: prompts[0],
+        out: outs[0],
+        prompts,
+        outs,
         turns: if conversation { count("turns")? } else { 1 },
         concurrency,
         per_concurrent: count(if conversation {
@@ -211,10 +323,15 @@ struct Bench {
     graphs: CudaGraphs,
     path: DecodePath,
     prefill_chunk: u32,
+    step_tokens: u32,
+    max_model_len: u32,
     executor: String,
     prompts: Option<serde_json::Value>,
     vocab: u32,
     out: PathBuf,
+    layers: Option<usize>,
+    output_spread: u32,
+    seats: u32,
 }
 
 fn ids_of(v: &serde_json::Value) -> Vec<u32> {
@@ -237,12 +354,11 @@ fn serve<E: Executor>(
     stats: impl Fn(&E) -> DecodeStats,
     extra: impl Fn(&E) -> serde_json::Value,
 ) {
-    let seats = u32::try_from(b.conc.iter().copied().max().unwrap_or(1).max(2))
-        .unwrap_or_else(|_| fail("concurrency"));
+    let seats = b.seats;
     let mut eng = Engine::new(
         ex,
         SchedulerConfig {
-            max_batched_tokens: STEP_TOKENS,
+            max_batched_tokens: b.step_tokens,
             max_seqs: seats,
             max_prefill_chunk: b.prefill_chunk,
             eos_token_ids: Vec::new(),
@@ -289,7 +405,7 @@ fn serve<E: Executor>(
                         .collect();
                     (ids_of(&cv["first"]), rest)
                 }
-                (None, false) => (rng.ids(wl.prompt, b.vocab), Vec::new()),
+                (None, false) => (rng.ids(wl.prompt_of(conv), b.vocab), Vec::new()),
                 (None, true) => (
                     rng.ids(wl.prompt, b.vocab),
                     (1..wl.turns)
@@ -305,10 +421,17 @@ fn serve<E: Executor>(
             });
         }
         let stats0 = stats(eng.executor());
+        let (core0, tier0, stripped0) = (
+            eng.stats(),
+            eng.kv().tier_stats(),
+            eng.kv().stripped_states(),
+        );
         let t0 = Instant::now();
         let mut live: HashMap<u64, Live> = HashMap::new();
         let mut done: Vec<Live> = Vec::new();
         let (mut steps, mut step_s, mut produced_steps) = (0u64, Vec::new(), 0u64);
+        // Seconds between a stream's successive deliveries of tokens.
+        let mut gaps: Vec<f64> = Vec::new();
         while !queue.is_empty() || !live.is_empty() {
             while live.len() < c
                 && let Some(p) = queue.pop_front()
@@ -325,7 +448,7 @@ fn serve<E: Executor>(
                     id,
                     prompt: p.prompt.clone(),
                     sampling,
-                    max_tokens: wl.out,
+                    max_tokens: output_of(wl.out_of(p.conv), b.output_spread, seed),
                     required_cached_tokens: 0,
                     stop_token_ids: Vec::new(),
                     cache: CacheScope::Keyed(key),
@@ -357,6 +480,9 @@ fn serve<E: Executor>(
                     .unwrap_or_else(|| fail("an unknown request"));
                 if !e.tokens.is_empty() {
                     any = true;
+                    if l.first.is_some() {
+                        gaps.push(at - l.last);
+                    }
                     l.first.get_or_insert(at);
                     l.last = at;
                     l.tokens.extend(&e.tokens);
@@ -380,6 +506,20 @@ fn serve<E: Executor>(
         }
         let wall = t0.elapsed().as_secs_f64();
         let st = stats(eng.executor());
+        // Hash complete streams in conversation/turn order outside the timed region.
+        let mut ordered: Vec<&Live> = done.iter().collect();
+        ordered.sort_unstable_by_key(|l| (l.conv, l.turn));
+        let mut token_bytes = Vec::new();
+        for l in ordered {
+            for n in [l.conv, l.turn, l.tokens.len()] {
+                token_bytes
+                    .extend_from_slice(&u64::try_from(n).unwrap_or_else(|e| fail(e)).to_le_bytes());
+            }
+            for token in &l.tokens {
+                token_bytes.extend_from_slice(&token.to_le_bytes());
+            }
+        }
+        let output_tokens_sha256 = eidola_engine_kernels::sha256_hex(&token_bytes);
         let output: usize = done.iter().map(|l| l.tokens.len()).sum();
         let input: usize = done.iter().map(|l| l.prompt.len()).sum();
         let mut ttft: Vec<f64> = done
@@ -396,20 +536,62 @@ fn serve<E: Executor>(
         let mut line = json!({
             "workload": b.workload, "executor": b.executor, "profile": b.profile.name(),
             "graphs": b.graphs.as_str(), "prefill_chunk": b.prefill_chunk,
+            "step_tokens": b.step_tokens, "max_model_len": b.max_model_len, "layers": b.layers,
             "draft": b.draft, "concurrency": c, "requests": done.len(),
+            "output_spread": b.output_spread, "seats": b.seats,
             "wall_seconds": wall, "output_tokens": output, "input_tokens": input,
+            "output_tokens_sha256": output_tokens_sha256,
             "output_tokens_per_second": output as f64 / wall,
             "input_tokens_per_second": input as f64 / wall,
             "ttft_median": pct(&mut ttft, 0.5), "ttft_p90": pct(&mut ttft, 0.9),
             "decode_median": pct(&mut decode, 0.5), "decode_p10": pct(&mut decode, 0.1),
             "ms_per_token_c1": if c == 1 { 1000.0 / pct(&mut decode, 0.5).max(1e-9) } else { 0.0 },
-            "steps": steps, "median_step_ms": 1000.0 * pct(&mut step_s, 0.5),
+            "itl_median_ms": 1000.0 * pct(&mut gaps, 0.5),
+            "itl_p99_ms": 1000.0 * pct(&mut gaps, 0.99),
+            "itl_max_ms": 1000.0 * pct(&mut gaps, 1.0),
+            "steps": steps, "step_wall_ms": 1000.0 * step_s.iter().sum::<f64>(),
+            "median_step_ms": 1000.0 * pct(&mut step_s, 0.5),
             "tokens_per_producing_step": output as f64 / produced_steps.max(1) as f64,
             "eager_steps": st.eager - stats0.eager,
             "direct_steps": st.direct - stats0.direct,
             "replayed_steps": st.replay - stats0.replay,
             "path": format!("{:?}", b.path),
         });
+        // What pressure on the pools cost the run: preemptions and the positions they
+        // recomputed, the prefix cache's hits, and the host tier's moves.
+        let (core, tier) = (eng.stats(), eng.kv().tier_stats());
+        let pressure = json!({
+            "preemptions": core.preemptions - core0.preemptions,
+            "prefill_tokens": core.prefill_tokens - core0.prefill_tokens,
+            "prefix_hit_tokens": core.prefix_hit_tokens - core0.prefix_hit_tokens,
+            "prefix_miss_tokens": core.prefix_miss_tokens - core0.prefix_miss_tokens,
+            "stripped_states": eng.kv().stripped_states() - stripped0,
+            "demoted_blocks": tier.demoted_blocks - tier0.demoted_blocks,
+            "promoted_blocks": tier.promoted_blocks - tier0.promoted_blocks,
+            "host_drops": tier.host_drops - tier0.host_drops,
+            "device_drops": tier.device_drops - tier0.device_drops,
+        });
+        if let (Some(l), serde_json::Value::Object(x)) = (line.as_object_mut(), pressure) {
+            l.extend(x);
+        }
+        // The drafts by depth from 1: proposed, accepted, and the share accepted.
+        let depths = (b.draft as usize).min(DRAFT_DEPTHS);
+        let by = |now: &[u64], then: &[u64]| -> Vec<u64> {
+            now[..depths].iter().zip(then).map(|(n, t)| n - t).collect()
+        };
+        let drafted = by(&core.drafted_by_depth, &core0.drafted_by_depth);
+        let accepted = by(&core.accepted_by_depth, &core0.accepted_by_depth);
+        #[allow(clippy::cast_precision_loss)]
+        let share: Vec<f64> = drafted
+            .iter()
+            .zip(&accepted)
+            .map(|(&d, &a)| if d == 0 { 0.0 } else { a as f64 / d as f64 })
+            .collect();
+        if let Some(l) = line.as_object_mut() {
+            l.insert("drafted_by_depth".into(), json!(drafted));
+            l.insert("accepted_by_depth".into(), json!(accepted));
+            l.insert("acceptance_by_depth".into(), json!(share));
+        }
         if let (Some(l), serde_json::Value::Object(x)) =
             (line.as_object_mut(), extra(eng.executor()))
         {
@@ -422,14 +604,49 @@ fn serve<E: Executor>(
     eng.flush().unwrap_or_else(|e| fail(e.0));
 }
 
+/// The host's CPU model (Linux's `/proc/cpuinfo`, else unknown) and the threads this
+/// process may run on.
+fn host_cpu() -> serde_json::Value {
+    let model = std::fs::read_to_string("/proc/cpuinfo")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("model name"))
+                .and_then(|l| l.split_once(':'))
+                .map(|(_, m)| m.trim().to_string())
+        })
+        .unwrap_or_else(|| "unknown".into());
+    let cores = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
+    json!({ "model": model, "cores": cores })
+}
+
+/// A run's step timers as JSON: one entry per row bucket and stage.
+fn host_times_json(t: &HostTimes) -> serde_json::Value {
+    let round = |x: f64| (x * 100.0).round() / 100.0;
+    t.summary()
+        .iter()
+        .map(|s| {
+            json!({
+                "rows": [s.rows.0, s.rows.1], "stage": s.stage, "steps": s.steps,
+                "sum_us": round(s.sum_us), "p50_us": round(s.p50_us),
+                "p90_us": round(s.p90_us), "p99_us": round(s.p99_us),
+                "max_us": round(s.max_us),
+            })
+        })
+        .collect()
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
         fail(
-            "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C> \
+            "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C|L|X|XH|XS|XB> \
              [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
              [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
-             [--prefill-chunk N]",
+             [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
+             [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N] \
+             [--output-spread S] [--overlap on|off] [--seats N] [--idle-clock on|off] \
+             [--pinned-tables on|off]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -463,10 +680,32 @@ fn main() {
         .unwrap_or_else(|| fail("profile: fast or exact"));
     let graphs = CudaGraphs::parse(opt.get("graphs").map_or("on", String::as_str))
         .unwrap_or_else(|e| fail(e));
+    let overlap = match opt.get("overlap").map_or("on", String::as_str) {
+        "on" => true,
+        "off" => false,
+        _ => fail("overlap: on or off"),
+    };
+    let pinned_tables = match opt.get("pinned-tables").map_or("on", String::as_str) {
+        "on" => true,
+        "off" => false,
+        _ => fail("pinned-tables: on or off"),
+    };
+    let idle_clock = match opt.get("idle-clock").map_or("off", String::as_str) {
+        "on" => true,
+        "off" => false,
+        _ => fail("idle-clock: on or off"),
+    };
     let prefill_chunk: u32 = opt
         .get("prefill-chunk")
         .map_or(Ok(256), |s| s.parse())
         .unwrap_or_else(|_| fail("prefill-chunk"));
+    let step_tokens: u32 = opt
+        .get("step-tokens")
+        .map_or(Ok(2048), |s| s.parse())
+        .unwrap_or_else(|_| fail("step-tokens"));
+    if step_tokens < prefill_chunk {
+        fail("step-tokens below prefill-chunk");
+    }
     let executor = opt
         .get("executor")
         .map_or("cuda", String::as_str)
@@ -475,6 +714,9 @@ fn main() {
         serde_json::from_slice(&std::fs::read(p).unwrap_or_else(|e| fail(e)))
             .unwrap_or_else(|e| fail(e))
     });
+    if prompts.is_some() && wl.prompts.len() > 1 {
+        fail("--prompts: a workload of several prompt lengths takes seeded ids");
+    }
     let path = match opt.get("path").map(String::as_str) {
         None if graphs == CudaGraphs::On => DecodePath::Replay,
         None => DecodePath::Eager,
@@ -493,22 +735,56 @@ fn main() {
 
     let t = Instant::now();
     let store = Arc::new(WeightSet::open_dir(&ckpt).unwrap_or_else(|e| fail(e)));
-    let cfg = config_of(&store).unwrap_or_else(|e| fail(e));
+    let layers: Option<usize> = opt
+        .get("layers")
+        .map(|s| s.parse().unwrap_or_else(|_| fail("layers")));
+    let mut cfg = config_of(&store).unwrap_or_else(|e| fail(e));
+    if let Some(n) = layers {
+        cfg = cfg.truncated(n).unwrap_or_else(|e| fail(e));
+    }
     let vocab = u32::try_from(cfg.vocab_size).unwrap_or_else(|_| fail("vocabulary"));
     let model = Arc::new(Qwen4Model::new(
         Qwen4Weights::load(store, cfg).unwrap_or_else(|e| fail(e)),
     ));
     let max_c = conc.iter().copied().max().unwrap_or(1);
-    let seats = u32::try_from(max_c.max(2)).unwrap_or_else(|_| fail("concurrency"));
-    let max_model_len = u32::try_from(wl.longest().next_power_of_two().max(2048))
-        .unwrap_or_else(|_| fail("a sequence length"));
+    let seats: u32 = match opt.get("seats") {
+        Some(n) => n.parse().unwrap_or_else(|_| fail("seats")),
+        None => u32::try_from(max_c.max(2)).unwrap_or_else(|_| fail("concurrency")),
+    };
+    if seats < 2 {
+        fail("seats: at least 2");
+    }
+    let output_spread: u32 = opt
+        .get("output-spread")
+        .map_or(Ok(0), |s| s.parse())
+        .unwrap_or_else(|_| fail("output-spread"));
+    if output_spread >= wl.shortest_out() {
+        fail("output-spread must be below the workload's shortest output");
+    }
+    let longest = wl.longest(output_spread);
+    let max_model_len = match opt.get("max-model-len") {
+        Some(n) => n.parse().unwrap_or_else(|_| fail("max-model-len")),
+        None => u32::try_from(longest.next_power_of_two().max(2048))
+            .unwrap_or_else(|_| fail("a sequence length")),
+    };
+    if (max_model_len as usize) < longest {
+        fail("max-model-len below the workload's longest sequence");
+    }
     let block_size = 16u32;
     let conversation = wl.turns > 1;
-    let state_buffers = if conversation {
-        2 * seats + 8
-    } else {
-        seats + 8
+    let state_buffers = match opt.get("state-buffers") {
+        Some(n) => n.parse().unwrap_or_else(|_| fail("state-buffers")),
+        None if conversation => 2 * seats + 8,
+        None => seats + 8,
     };
+    let kv_blocks: Option<u32> = opt
+        .get("kv-blocks")
+        .map(|n| n.parse().unwrap_or_else(|_| fail("kv-blocks")));
+    let count = |name: &str| -> u32 {
+        opt.get(name)
+            .map_or(0, |n| n.parse().unwrap_or_else(|_| fail(name)))
+    };
+    let (host_blocks, host_state_buffers) = (count("host-blocks"), count("host-state-buffers"));
     let bench = Bench {
         workload,
         wl,
@@ -518,26 +794,31 @@ fn main() {
         graphs,
         path,
         prefill_chunk,
+        step_tokens,
+        max_model_len,
         executor: executor.clone(),
         prompts,
         vocab,
         out,
+        layers,
+        output_spread,
+        seats,
     };
     if executor == "cuda" {
         let blocks = kv_gb * 1e9 / block_bytes(model.config(), block_size, draft > 0) as f64;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let num_blocks = (blocks as u32).max(2);
+        let num_blocks = kv_blocks.unwrap_or((blocks as u32).max(2));
         let cfg = Qwen4CudaExecutorConfig {
             block_size,
             num_blocks,
-            host_blocks: 0,
+            host_blocks,
             state_buffers,
-            host_state_buffers: 0,
+            host_state_buffers,
             num_state_slots: seats,
             max_model_len,
             buckets: vec![Bucket {
                 max_seqs: seats,
-                max_tokens: STEP_TOKENS,
+                max_tokens: step_tokens,
             }],
             draft_tokens: draft,
             sampleable_vocab_size: vocab,
@@ -550,16 +831,49 @@ fn main() {
             .unwrap_or_else(|e| fail(e));
         let mut ex = Qwen4CudaExecutor::new(dev, &model, cfg).unwrap_or_else(|e| fail(e));
         ex.set_decode_path(path).unwrap_or_else(|e| fail(e));
+        ex.set_overlap(overlap);
+        ex.set_pinned_tables(pinned_tables);
+        ex.set_idle_clock(idle_clock).unwrap_or_else(|e| fail(e));
         eprintln!(
             "cuda executor ({}, {path:?}), draft {draft}, {num_blocks} KV blocks: loaded in {:.0} s",
             bench.profile.name(),
             t.elapsed().as_secs_f64()
         );
+        let cpu = host_cpu();
+        // The timers at the end of the run before: runs follow one another with no step
+        // between them.
+        let last = std::cell::RefCell::new(HostTimes::default());
+        let last_idle = std::cell::RefCell::new(IdleTimes::default());
         serve(&bench, ex, Qwen4CudaExecutor::decode_stats, |e| {
+            let now = e.host_times().clone();
+            let run = now.since(&last.replace(now.clone()));
+            let idle = e.idle_times();
+            let was = last_idle.replace(idle);
+            let mut by_stage = serde_json::Map::new();
+            let mut idle_ms = 0.0;
+            for k in 0..IDLE_KINDS {
+                #[allow(clippy::cast_precision_loss)]
+                let ms = (idle.ns[k] - was.ns[k]) as f64 / 1e6;
+                idle_ms += ms;
+                by_stage.insert(
+                    idle_kind_name(k).into(),
+                    json!({ "ms": ms, "intervals": idle.intervals[k] - was.intervals[k] }),
+                );
+            }
             json!({
+                "host_cpu": cpu,
+                "host_times": host_times_json(&run),
+                "overlap": if overlap { "on" } else { "off" },
+                "pinned_tables": if pinned_tables { "on" } else { "off" },
+                "idle_clock": if idle_clock { "on" } else { "off" },
+                "device_idle": by_stage,
+                "device_idle_ms": idle_ms,
                 "graph_captures": e.graph_captures(),
                 "rung_misfits": e.rung_misfits(),
                 "kv_blocks": num_blocks,
+                "state_buffers": state_buffers,
+                "host_blocks": host_blocks,
+                "host_state_buffers": host_state_buffers,
             })
         });
         return;
@@ -567,15 +881,17 @@ fn main() {
     let ex_cfg = Qwen4CpuExecutorConfig {
         block_size,
         // Every seat's longest sequence, the cached turns of a conversation besides.
-        num_blocks: (1 + u32::from(conversation)) * seats * max_model_len.div_ceil(block_size) + 1,
-        host_blocks: 0,
+        num_blocks: kv_blocks.unwrap_or(
+            (1 + u32::from(conversation)) * seats * max_model_len.div_ceil(block_size) + 1,
+        ),
+        host_blocks,
         state_buffers,
-        host_state_buffers: 0,
+        host_state_buffers,
         num_state_slots: seats,
         max_model_len,
         buckets: vec![Bucket {
             max_seqs: seats,
-            max_tokens: STEP_TOKENS,
+            max_tokens: step_tokens,
         }],
         draft_tokens: draft,
         sampleable_vocab_size: vocab,
@@ -586,7 +902,18 @@ fn main() {
         "{executor} executor, draft {draft}: loaded in {:.0} s",
         t.elapsed().as_secs_f64()
     );
-    serve(&bench, ex, |_| DecodeStats::default(), |_| json!({}));
+    serve(
+        &bench,
+        ex,
+        |_| DecodeStats::default(),
+        |_| {
+            json!({
+                "state_buffers": state_buffers,
+                "host_blocks": host_blocks,
+                "host_state_buffers": host_state_buffers,
+            })
+        },
+    );
 }
 
 /// The device bytes of a KV block: the target's attention layers' keys and values and
@@ -649,7 +976,51 @@ mod tests {
         assert_eq!(input / c.turns, 7040);
         assert!((input as f64 / (c.turns * out) as f64 - 27.5).abs() < 1e-9);
         assert!((reused as f64 / input as f64 - 0.75).abs() < 1e-9);
-        assert_eq!(c.longest(), prompts[c.turns - 1] + out);
+        assert_eq!(c.longest(0), prompts[c.turns - 1] + out);
+        // Each turn's output up to the spread longer, the next turn's prompt with it.
+        assert_eq!(c.longest(16), prompts[c.turns - 1] + out + 16 * c.turns);
+    }
+
+    /// A spread output stays within `out ± spread`, is fixed by the seed, reaches both
+    /// ends, and keeps the mean over the bench's seeds; no spread is the workload's own.
+    #[test]
+    fn a_spread_output_keeps_the_mean() {
+        assert!((0..1000).all(|seed| output_of(256, 0, seed) == 256));
+        let outs: Vec<u32> = (0..64u64)
+            .flat_map(|conv| (0..7u64).map(move |turn| 7919 * 64 + 31 * conv + turn))
+            .map(|seed| output_of(256, 192, seed))
+            .collect();
+        assert!(outs.iter().all(|o| (64..=448).contains(o)));
+        assert_eq!(output_of(256, 192, 99), output_of(256, 192, 99));
+        let mut all: Vec<u32> = (0..20_000).map(|s| output_of(256, 192, s)).collect();
+        all.sort_unstable();
+        assert_eq!((all[0], all[all.len() - 1]), (64, 448));
+        #[allow(clippy::cast_precision_loss)]
+        let mean = outs.iter().map(|&o| f64::from(o)).sum::<f64>() / outs.len() as f64;
+        assert!((mean - 256.0).abs() < 12.0, "{mean}");
+    }
+
+    /// Workload L: every prompt length with every output length, the mix's means, and its
+    /// longest sequence.
+    #[test]
+    fn the_long_context_workload_covers_its_length_mix() {
+        let l = load_workload("L").expect("L");
+        assert_eq!(l.turns, 1);
+        assert_eq!(l.prompts, [3700, 7500, 15_400, 30_900]);
+        assert_eq!(l.outs, [25, 41, 62, 90, 139, 276, 667, 2445, 8616, 16_384]);
+        assert_eq!((l.runs_at(1), l.runs_at(64)), (40, 384));
+        let pairs: std::collections::BTreeSet<(usize, u32)> =
+            (0..40).map(|i| (l.prompt_of(i), l.out_of(i))).collect();
+        assert_eq!(pairs.len(), 40);
+        assert_eq!((l.prompt_of(41), l.out_of(41)), (7500, 25));
+        assert_eq!(l.shortest_out(), 25);
+        assert_eq!(l.longest(0), 30_900 + 16_384);
+        #[allow(clippy::cast_precision_loss)]
+        let mean_out = (0..40).map(|i| f64::from(l.out_of(i))).sum::<f64>() / 40.0;
+        assert!((mean_out - 2874.5).abs() < 1e-9, "{mean_out}");
+        // B and C keep their one length.
+        let b = load_workload("B").expect("B");
+        assert_eq!((b.prompt_of(5), b.out_of(5)), (1024, 256));
     }
 
     /// Drafting adds the drafter's one attention layer (keys, values and indexer keys) and

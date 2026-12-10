@@ -35,9 +35,11 @@
 //! > **A dependency is admissible here only if it is already in every
 //! > consumer's graph and is required for contract fidelity.** Today that
 //! > set is `serde_json`, plus `serde_yaml`, `serde` (derive) and
-//! > `unsafe-libyaml` behind the optional `deployment` feature, and `base64`
-//! > and `serde` behind the optional `spend-credentials` feature. Any
-//! > addition needs the same argument written down.
+//! > `unsafe-libyaml` behind the optional `deployment` feature, `base64`
+//! > and `serde` behind the optional `spend-credentials` feature, and
+//! > `hmac`, `sha2` and `base64` behind the optional
+//! > `issuance-authorization` feature. Any addition needs the same argument
+//! > written down.
 //!
 //! [`env`] adds no dependency (it is `std` alone), and belongs here because
 //! how a prefix applies is a contract between a measured config and the code
@@ -55,6 +57,12 @@
 //! the gateway, both of which depend on `base64 0.23` and `serde` (derive)
 //! directly, so one function writes the padded base64url a Token travels as,
 //! and one strict element type and one function refuse every other spelling.
+//! `issuance-authorization` is enabled by the two sides of an issuance
+//! authorization, the account service that makes one and the gateway that
+//! honours it: one function computes the request digest both compare, and one
+//! the message both authenticate. Both already carry `hmac 0.13` (the
+//! gateway through `hkdf`, the account service through `eidola-billing`),
+//! `sha2 0.11` and `base64 0.23`.
 //!
 //! `serde_json` qualifies on both counts: every consumer (app-core, gateway,
 //! inference node, gui; cli via app-core) already carries it, so admitting it
@@ -67,32 +75,25 @@
 //! Each inference turn is paid with an anonymous credit token (ACT): the
 //! client *holds* (spends) a worst-case charge estimate up front, the server
 //! computes the actual charge from real token usage, and refunds the
-//! difference. Two defects motivated this contract:
+//! difference. Content bytes and per-message allowances bound the chargeable
+//! prompt count without tokenizing at the client or gateway. Both sides use
+//! the same integer arithmetic in [`pricing`].
 //!
-//! 1. **Bytes-as-tokens is not an upper bound.** The old prompt-side hold
-//!    treated content bytes as tokens (`total_prompt_bytes × per-token
-//!    rate`). That over-holds ~4× for prose, but chat templates add
-//!    per-message tokens (role markers, BOS/EOS, scaffolding) beyond content
-//!    bytes, so a context of many tiny messages can have *more* real prompt
-//!    tokens than content bytes. The server's charge could then exceed the
-//!    hold — a rough failure, and with unlinkable ACTs an under-allocation
-//!    is an abuse vector.
-//! 2. **No shared, enforced formula.** The go/no-go logic must be
-//!    bit-identical on the client and the server; two independent
-//!    implementations drift.
+//! [`chargeable_prompt_tokens`] is the single shared formula. Capped at the
+//! model's context length ([`pricing::Prompt::counted`]), since no engine
+//! computes a longer prompt, it is simultaneously:
 //!
-//! [`chargeable_prompt_tokens`] is the single shared formula. It is
-//! simultaneously:
-//!
-//! - **(a) the client's prompt-side hold**: the client sizes the prompt
-//!   component of its ACT spend as
-//!   `chargeable_prompt_tokens(bytes, count) × prompt_rate`;
-//! - **(b) the server's pre-flight minimum**: before calling upstream, the
-//!   server recomputes the same function of the same request and rejects any
-//!   spend that presents less;
+//! - **(a) the client's prompt-side hold bound**: every candidate rate
+//!   schedule prices this whole count. The client holds the maximum complete
+//!   candidate, including the output ceiling and fee;
+//! - **(b) the server's pre-flight hold bound**: before calling upstream, the
+//!   server recomputes that hold and rejects any spend that differs;
 //! - **(c) the server's cap on charged prompt tokens**:
 //!   `charged_prompt_tokens = min(actual_prompt_tokens,
-//!   chargeable_prompt_tokens(...))`.
+//!   chargeable_prompt_tokens(...), context_length)`.
+//!   That capped real count also selects the settlement tier. A declared
+//!   prefix instead bounds the prompt by its cached tokens plus new-token
+//!   budget, while fixing the number of tokens priced at the cached rate.
 //!
 //! # Safety invariants
 //!
@@ -135,6 +136,8 @@ pub mod embed;
 pub mod engine_deployment;
 pub mod engine_protocol;
 pub mod env;
+#[cfg(feature = "issuance-authorization")]
+pub mod issuance_authorization;
 pub mod issuer_calendar;
 #[cfg(feature = "catalog")]
 pub mod model_catalog;
@@ -240,7 +243,7 @@ pub const PER_REQUEST_TOKENS: u64 = 32;
 /// ```
 ///
 /// See the crate docs for the three roles this value plays (client hold,
-/// server pre-flight minimum, server charge cap) and the safety invariants.
+/// server hold check, server charge cap) and the safety invariants.
 /// Integer-exact: computed in `u128` internally (no intermediate overflow for
 /// any `u64` inputs) and saturated to `u64::MAX` on return — saturation can
 /// only ever *raise* the hold/cap, never open an under-charge.

@@ -269,6 +269,8 @@ impl CudaDevice {
             GemmKind::Bf16
             | GemmKind::Bf16Out
             | GemmKind::Bf16Split(_)
+            | GemmKind::Bf16Swap
+            | GemmKind::Bf16SwapSplit(_)
             | GemmKind::Fp8Split(..) => {
                 return Err(CudaError::new("not an unsplit FP8 GEMM"));
             }
@@ -321,6 +323,26 @@ impl CudaDevice {
         let f = self.fast()?;
         // SAFETY: the caller's.
         unsafe { self.go(&f.split_sum, p, grid) }
+    }
+
+    /// A Qwen4 list pass: [`Fa2D256::run_shared`] when `shared`, else [`Fa2D256::run`].
+    ///
+    /// # Safety
+    ///
+    /// The plan, pool and buffers [`Fa2D256::run`] requires.
+    pub(crate) unsafe fn fa2_list(&self, a: &Fa2Args, shared: bool) -> Result<()> {
+        let f = self
+            .fast
+            .as_ref()
+            .ok_or_else(|| CudaError::new("FA2 runs in the fast profile"))?;
+        // SAFETY: the caller's plan, pool and buffers.
+        unsafe {
+            if shared {
+                f.attention.run_shared(self.gpu(), a)
+            } else {
+                f.attention.run(self.gpu(), a)
+            }
+        }
     }
 
     fn fast(&self) -> Result<&Fast> {

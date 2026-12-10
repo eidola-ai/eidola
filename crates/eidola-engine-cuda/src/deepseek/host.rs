@@ -965,7 +965,6 @@ impl Device for HostDevice {
                     .map(|i| dist(a.target, us(target_row[r]) + i))
                     .collect();
                 let at = |i: usize| us(draft_row[r]) + i * us(a.draft_step);
-                let draft: Vec<Vec<f64>> = (0..k).map(|i| dist(a.draft, at(i))).collect();
                 let drafts: Vec<u32> = (0..k)
                     .map(|i| rd::<u32>(a.drafts + (at(i) * 4) as u64, 1)[0])
                     .collect();
@@ -975,13 +974,8 @@ impl Device for HostDevice {
                     counts[0] = 0;
                     continue;
                 }
-                let out = sampling::chain_accept(
-                    &target,
-                    &draft,
-                    &drafts,
-                    &params,
-                    u64::from(row.position),
-                );
+                let out =
+                    sampling::chain_accept(&target, &drafts, &params, u64::from(row.position));
                 wr::<u32>(a.out + (r * us(a.stride) * 4) as u64, out.len()).copy_from_slice(&out);
                 counts[0] = u32::try_from(out.len()).expect("at most k + 1 tokens");
             }

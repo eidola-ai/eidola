@@ -361,6 +361,7 @@ fn a_model_of_one_layer_kind_is_refused() {
 }
 
 on_each_fixture!(
+    sampled_drafting_equals_plain_across_widths_batches_and_splits,
     a_model_of_one_layer_kind_is_refused,
     vision_placeholders_run_as_any_other_token,
     requests_match_the_oracle_at_every_chunking,
@@ -374,3 +375,39 @@ on_each_fixture!(
     shedding_under_pressure_ends_as_the_engine_says,
     a_required_prefix_resumes_at_a_snapshot_or_is_refused,
 );
+
+/// The same requests, alone or interleaved, with every draft width and split
+/// prefill. Every proposal is also checked against the dense drafter's argmax.
+fn sampled_drafting_equals_plain_across_widths_batches_and_splits() {
+    let mut plain = None;
+    for width in 0..=3 {
+        for chunk in [1, 7] {
+            for batched in [false, true] {
+                let mut cfg = exec_config(256, 128, width);
+                cfg.sampleable_vocab_size = 3;
+                let mut h = Harness::new(fixture(), cfg, chunked(chunk, width > 0));
+                for (id, seed) in [0, 42, u64::MAX].into_iter().enumerate() {
+                    let params = SamplingParams::new(1.3, 3, 0.95, 0.05, seed).unwrap();
+                    h.submit(request(
+                        id as u64,
+                        vec![0, 1, 2, 1, 0, 2, 1, 2, 0],
+                        params,
+                        16,
+                        CacheScope::Private,
+                    ));
+                    if !batched {
+                        h.run();
+                    }
+                }
+                h.run();
+                let outputs: Vec<_> = (0..3).map(|id| h.outputs[&id].clone()).collect();
+                assert_eq!(
+                    plain.get_or_insert(outputs.clone()),
+                    &outputs,
+                    "width {width}, chunk {chunk}, batched {batched}"
+                );
+                h.check_all(width > 0);
+            }
+        }
+    }
+}

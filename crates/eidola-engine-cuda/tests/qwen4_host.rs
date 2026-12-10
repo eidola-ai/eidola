@@ -46,6 +46,18 @@ fn drafts_across_flushes_match_the_reference() {
     }
 }
 
+/// Drafts accepted in every pattern, and seeded sampled output equal to undrafted
+/// decoding at every width, batching and chunking, in both profiles.
+#[test]
+fn coupled_acceptance_matches_the_reference() {
+    if let Some(lib) = qwen4_common::library() {
+        scenarios::draft_patterns(&|| pair::host_device(lib.clone()));
+        scenarios::sampled_drafting_equals_plain(&|| pair::host_device(lib.clone()));
+        scenarios::draft_patterns(&|| pair::host_device_fast(lib.clone()));
+        scenarios::sampled_drafting_equals_plain(&|| pair::host_device_fast(lib.clone()));
+    }
+}
+
 /// The fast profile's launches (its dense linears on their GEMM forms, split products
 /// read as parts, the router's padded weight, the experts' placement and grouped GEMMs,
 /// FA2 over the selections' lists) planned on the host, each fast form computing the
@@ -70,13 +82,15 @@ fn fast_profile_invariance_on_the_host() {
         qwen4_common::fast::batch_chunk_and_width(&|| pair::host_device_fast(lib.clone()));
         qwen4_common::fast::hits_and_scrubs(&|| pair::host_device_fast(lib.clone()));
         qwen4_common::fast::widened_matches_the_reference(&|| pair::host_device_fast(lib.clone()));
+        qwen4_common::fast::overlap_on_and_off(&|| pair::host_device_fast(lib.clone()));
+        qwen4_common::fast::wide_steps(&|| pair::host_device_fast(lib.clone()));
     }
 }
 
 /// Steady decode steps never drain the device: every table goes up in stream order and
 /// the drafts stay on the device, so the only wait is the read-back's; on the eager path
-/// and replaying graphs alike. A rung's graph is captured once and replayed by every
-/// later step on it.
+/// and replaying graphs alike. A rung's graph is captured once a table width, which
+/// grows with the sequence, and replayed by every later step on it at that width.
 #[test]
 fn steady_decode_steps_do_not_drain_the_device() {
     if let Some(lib) = qwen4_common::library() {
@@ -111,7 +125,62 @@ fn steady_decode_steps_do_not_drain_the_device() {
                 let ex = &h.pair().cuda;
                 if path == DecodePath::Replay {
                     assert!(ex.decode_stats().replay >= 5, "{:?}", ex.decode_stats());
-                    assert_eq!(ex.graph_captures(), 1, "the rung captured again");
+                    assert_eq!(
+                        ex.graph_captures(),
+                        ex.captured_rungs(),
+                        "the rung captured again at a width"
+                    );
+                    assert!(ex.captured_rungs() >= 2, "one table width");
+                }
+            });
+        }
+    }
+}
+
+/// The step timers, eager and replaying graphs: a 9-token prompt's step counted in its
+/// row bucket and each drafted decode step (a token and three drafts) in its own, every
+/// stage once a step, and every step's stages adding up to its time, to the nanosecond.
+#[test]
+fn host_times_account_for_every_step() {
+    if let Some(lib) = qwen4_common::library() {
+        for path in [DecodePath::Eager, DecodePath::Replay] {
+            pair::on_path(path, || {
+                let mut h = pair::Harness::new(
+                    pair::host_device(lib.clone()),
+                    &pair::Geometry::plain(3),
+                    pair::sched(256, true),
+                );
+                h.submit(pair::request(
+                    1,
+                    pair::TestRng(5).tokens(9, pair::VOCAB),
+                    eidola_engine::sampling::SamplingParams::greedy(),
+                    24,
+                    eidola_engine::engine::CacheScope::Private,
+                ));
+                h.run();
+                let t = h.pair().cuda.host_times().summary();
+                let steps_in = |rows: u32| {
+                    t.iter()
+                        .find(|x| x.stage == "step" && x.rows.0 <= rows && rows <= x.rows.1)
+                        .map_or(0, |x| x.steps)
+                };
+                assert!(steps_in(9) >= 1, "{path:?}: the prompt's step: {t:?}");
+                assert!(steps_in(4) >= 5, "{path:?}: drafted decode steps: {t:?}");
+                for bucket in t.iter().filter(|x| x.stage == "step") {
+                    let stages: Vec<_> = t
+                        .iter()
+                        .filter(|x| x.rows == bucket.rows && x.stage != "step")
+                        .collect();
+                    assert_eq!(stages.len(), 7, "{path:?}: {t:?}");
+                    assert!(stages.iter().all(|x| x.steps == bucket.steps), "{t:?}");
+                    let sum: u64 = stages.iter().map(|x| x.sum_ns).sum();
+                    assert_eq!(
+                        sum, bucket.sum_ns,
+                        "{path:?}, rows {:?}: the stages against the steps",
+                        bucket.rows
+                    );
+                    let launch = stages.iter().find(|x| x.stage == "launch").expect("launch");
+                    assert!(launch.sum_ns > 0, "{path:?}: {t:?}");
                 }
             });
         }
@@ -232,8 +301,27 @@ fn fast_rung_steps_match_the_reference() {
     }
 }
 
-/// Wide page and KV tables (a long context in small blocks), in both profiles and on the
-/// decode rungs: every table within the configuration's bound.
+/// Sequences of different widths sharing steps, in both profiles, eagerly and on the
+/// decode rungs: every row reads its own sequence's tables.
+#[test]
+fn sequences_of_different_widths_share_a_step() {
+    if let Some(lib) = qwen4_common::library() {
+        let exact = || pair::host_device(lib.clone());
+        let fast = || pair::host_device_fast(lib.clone());
+        scenarios::mixed_widths(&exact);
+        scenarios::mixed_widths(&fast);
+        for path in [DecodePath::Direct, DecodePath::Replay] {
+            let n = pair::on_path(path, || scenarios::mixed_widths(&exact));
+            assert!(n >= 20, "{path:?}: {n} rung steps");
+        }
+        let n = pair::on_path(DecodePath::Replay, || scenarios::mixed_widths(&fast));
+        assert!(n >= 20, "fast: {n} rung steps");
+    }
+}
+
+/// A context of 1,048,576 positions, in both profiles and on the decode rungs: every row
+/// reads its seat's resident tables, every step the reference's, the step tables within
+/// the configuration's bound, which does not grow with a page and a KV table a sequence.
 #[test]
 fn long_context_tables_stay_within_the_bound() {
     if let Some(lib) = qwen4_common::library() {
@@ -243,6 +331,476 @@ fn long_context_tables_stay_within_the_bound() {
             scenarios::long_context(pair::host_device_fast(lib.clone()));
         });
         assert!(n >= 1, "{n} rung steps");
+    }
+}
+
+/// Drafts shed under KV pressure, in both profiles, eagerly and on the decode rungs:
+/// every step equals the reference's, and every step without drafts runs on a rung of
+/// width 0 when decode steps run on rungs.
+#[test]
+fn drafts_shed_under_pressure_match_the_reference() {
+    if let Some(lib) = qwen4_common::library() {
+        let exact = || pair::host_device(lib.clone());
+        let fast = || pair::host_device_fast(lib.clone());
+        scenarios::drafts_shed_under_pressure(&exact);
+        scenarios::drafts_shed_under_pressure(&fast);
+        for path in [DecodePath::Direct, DecodePath::Replay] {
+            pair::on_path(path, || scenarios::drafts_shed_under_pressure(&exact));
+        }
+        pair::on_path(DecodePath::Replay, || {
+            scenarios::drafts_shed_under_pressure(&fast);
+        });
+    }
+}
+
+/// Each kernel with more than one form takes its form for each row count: the MoE
+/// finalize and the residual combine their vector forms at every row count; the
+/// indexer's scores 16 lanes a group up to 15 rows and a thread a group from 16 where its
+/// keys are aligned. The host device's dispatch, which is the CUDA wrappers'
+/// (`qwen4::kernels`), logged and launching nothing.
+#[test]
+fn forms_follow_their_measured_rows() {
+    use eidola_engine_cuda::qwen::host::HostDevice;
+    use eidola_engine_cuda::qwen4::abi::{
+        IndexScoreParams, MIX_BF16, MixInParams, MoeFinalizeParams,
+    };
+    use eidola_engine_cuda::qwen4::device::Qwen4Kernels;
+
+    let dev = HostDevice::new(Box::new(|_, _, _, _| {}));
+    let entry = |run: &dyn Fn()| {
+        dev.start_log();
+        run();
+        let log = dev.take_log();
+        assert_eq!(log.len(), 1, "{log:?}");
+        log[0].split(' ').next().expect("a name").to_owned()
+    };
+    let (hidden, streams) = (2048u32, 4u32);
+    let finalize = |rows: u32| MoeFinalizeParams {
+        h: 0x1000,
+        y: 0x2000,
+        row_of: 0x3000,
+        weights: 0x4000,
+        z: 0x5000,
+        gate: 0x6000,
+        beta: 0x7000,
+        norm: 0x8000,
+        hn: 0x9000,
+        status: 0xa000,
+        rows,
+        streams,
+        hidden,
+        top_k: 8,
+        h_stride: streams * hidden,
+        y_stride: hidden,
+        z_stride: hidden,
+        gate_stride: 1,
+        beta_stride: streams,
+        hn_stride: streams * hidden,
+        m_pad: (rows * 8).next_multiple_of(128),
+        eps: 1e-6,
+    };
+    let mix_in = |rows: u32| MixInParams {
+        h: 0x1000,
+        y: 0x2000,
+        beta: 0x3000,
+        norm: 0x4000,
+        hn: 0x5000,
+        rows,
+        streams,
+        hidden,
+        source: MIX_BF16,
+        h_stride: streams * hidden,
+        y_stride: hidden,
+        beta_stride: streams,
+        hn_stride: streams * hidden,
+        eps: 1e-6,
+        ..MixInParams::default()
+    };
+    let score = |rows: u32, x: u64| IndexScoreParams {
+        q: 0x1000,
+        x,
+        tables: 0x3000,
+        positions: 0x4000,
+        scores: 0x5000,
+        status: 0x6000,
+        rows,
+        heads: 4,
+        dim: 128,
+        q_stride: 512,
+        table_stride: 2048,
+        layer: 0,
+        layers: 1,
+        block_size: 64,
+        group: 4,
+        score_stride: 2048,
+        root: 128f32.sqrt(),
+        budget: 512,
+        row_table: 0x7000,
+    };
+    for rows in [1u32, 4, 16, 64, 256, 1023, 1024, 2048] {
+        let p = finalize(rows);
+        // SAFETY: the host device launches nothing.
+        let name = entry(&|| unsafe { dev.q4_moe_finalize(&p) }.expect("finalize"));
+        assert_eq!(name, "qwen4_moe_finalize_vec", "finalize at {rows} rows");
+        let p = mix_in(rows);
+        // SAFETY: as above.
+        let name = entry(&|| unsafe { dev.q4_mix_in(&p) }.expect("mix in"));
+        assert_eq!(name, "qwen4_mix_in_vec", "mix in at {rows} rows");
+    }
+    for (rows, groups) in [
+        (1u32, false),
+        (4, false),
+        (8, false),
+        (15, false),
+        (16, true),
+        (64, true),
+        (256, true),
+    ] {
+        for (x, aligned) in [(0x2000u64, true), (0x2008, false)] {
+            let p = score(rows, x);
+            // SAFETY: as above.
+            let name = entry(&|| unsafe { dev.q4_index_score(&p) }.expect("score"));
+            let want = if groups && aligned {
+                "qwen4_index_score_groups"
+            } else {
+                "qwen4_index_score"
+            };
+            assert_eq!(name, want, "scores at {rows} rows, aligned {aligned}");
+        }
+    }
+}
+
+/// The fast profile fuses the mixer's three launches at one row only, and the router's
+/// two at none: a decode step of one request takes `qwen4_mixer_up` and the router's
+/// own launch, a step decoding two requests the separate launches of both.
+#[test]
+fn the_fused_launches_take_one_row() {
+    if let Some(lib) = qwen4_common::library() {
+        pair::on_path(DecodePath::Eager, || {
+            let mut h = pair::Harness::new(
+                pair::host_device_fast(lib.clone()),
+                &pair::Geometry::plain(3),
+                pair::sched(256, false),
+            );
+            let logged = |h: &mut pair::Harness<eidola_engine_cuda::qwen::host::HostDevice>| {
+                h.pair().cuda.device().start_log();
+                h.step();
+                h.now += 1;
+                h.pair().cuda.device().take_log()
+            };
+            let has =
+                |log: &[String], name: &str| log.iter().any(|l| l.split(' ').next() == Some(name));
+            let mut rng = pair::TestRng(7);
+            let request = |id: u64, rng: &mut pair::TestRng| {
+                pair::request(
+                    id,
+                    rng.tokens(9, pair::VOCAB),
+                    eidola_engine::sampling::SamplingParams::greedy(),
+                    6,
+                    eidola_engine::engine::CacheScope::Private,
+                )
+            };
+            h.submit(request(1, &mut rng));
+            logged(&mut h);
+            let one = logged(&mut h);
+            for name in ["qwen4_mixer_up", "qwen4_route"] {
+                assert!(has(&one, name), "one row without {name}: {one:?}");
+            }
+            assert!(
+                !has(&one, "q4_skinny_route"),
+                "one row with the fused router: {one:?}"
+            );
+            h.run();
+            h.submit(request(2, &mut rng));
+            h.submit(request(3, &mut rng));
+            logged(&mut h);
+            let two = logged(&mut h);
+            for name in ["qwen4_mixer_up", "q4_skinny_route"] {
+                assert!(!has(&two, name), "two rows with {name}: {two:?}");
+            }
+            for name in ["qwen4_mix_act", "qwen4_route"] {
+                assert!(has(&two, name), "two rows without {name}: {two:?}");
+            }
+        });
+    }
+}
+
+/// What a drafted run of the eager path asks of the device: every launch with its
+/// arguments, every request's tokens, the waits, and the uploads that rewrote a table
+/// the queue might still read.
+struct EagerRun {
+    /// Each engine step's launches.
+    launches: Vec<Vec<String>>,
+    outputs: std::collections::HashMap<u64, Vec<u32>>,
+    synchronizes: u64,
+    rewrites: u64,
+    eager: u64,
+}
+
+/// Prompts prefilled in chunks, a prefix hit and drafted decode, on the eager path, each
+/// step held to the reference executor's: launching each pass as its table is built
+/// (`overlap`) or after every table is built.
+fn eager_run(lib: &std::sync::Arc<libloading::Library>, overlap: bool) -> EagerRun {
+    use eidola_engine::engine::CacheScope;
+    let mut run = None;
+    pair::with_overlap(overlap, || {
+        let dev = pair::host_device(lib.clone());
+        let counters = dev.counters();
+        let mut h = pair::Harness::new(dev, &pair::Geometry::plain(3), pair::sched(7, true));
+        let mut launches = Vec::new();
+        let mut step = |h: &mut pair::Harness<eidola_engine_cuda::qwen::host::HostDevice>| {
+            h.pair().cuda.device().start_log();
+            h.step();
+            h.now += 1;
+            launches.push(h.pair().cuda.device().take_log());
+        };
+        let mut rng = pair::TestRng(91);
+        let shared = rng.tokens(17, pair::VOCAB);
+        for (id, extra) in [3usize, 8, 13, 18].into_iter().enumerate() {
+            let id = u64::try_from(id).expect("a small id");
+            let mut prompt = shared.clone();
+            prompt.extend(rng.tokens(extra, pair::VOCAB));
+            let scope = if id == 0 {
+                pair::keyed(1)
+            } else {
+                CacheScope::Private
+            };
+            h.submit(pair::request(id, prompt, pair::params(id), 9, scope));
+            step(&mut h);
+        }
+        while h.eng.unfinished() > 0 {
+            step(&mut h);
+        }
+        h.flush();
+        let mut turn = shared.clone();
+        turn.extend(h.outputs[&0].clone());
+        turn.extend(rng.tokens(4, pair::VOCAB));
+        h.submit(pair::request(
+            9,
+            turn,
+            eidola_engine::sampling::SamplingParams::greedy(),
+            7,
+            pair::keyed(1),
+        ));
+        while h.eng.unfinished() > 0 {
+            step(&mut h);
+        }
+        h.flush();
+        let ex = &h.pair().cuda;
+        run = Some(EagerRun {
+            launches,
+            outputs: h.outputs.clone(),
+            synchronizes: counters.synchronizes(),
+            rewrites: counters.rewrites_before_drain(),
+            eager: ex.decode_stats().eager,
+        });
+    });
+    run.expect("the run")
+}
+
+/// A step's `log` with every address (a number past 32 bits) named by its first
+/// appearance, so that two runs' steps compare equal when their launches read and write
+/// the same places of their own allocations (a step allocates before its first launch
+/// and frees nothing until it ends).
+fn named(log: &[String]) -> Vec<String> {
+    let mut names = std::collections::HashMap::new();
+    let mut name = |digits: &str| -> String {
+        match digits.parse::<u64>() {
+            Ok(v) if v > u64::from(u32::MAX) => {
+                let n = names.len();
+                format!("@{}", names.entry(v).or_insert(n))
+            }
+            _ => digits.to_string(),
+        }
+    };
+    log.iter()
+        .map(|line| {
+            let mut out = String::new();
+            let mut digits = String::new();
+            for c in line.chars() {
+                if c.is_ascii_digit() {
+                    digits.push(c);
+                } else {
+                    if !digits.is_empty() {
+                        out.push_str(&name(&std::mem::take(&mut digits)));
+                    }
+                    out.push(c);
+                }
+            }
+            if !digits.is_empty() {
+                out.push_str(&name(&digits));
+            }
+            out
+        })
+        .collect()
+}
+
+/// Launching each eager pass as soon as its table is built asks the device for exactly
+/// the launches, with exactly the arguments (its tables at the same addresses), of
+/// building every table first, and drains it no more often; no upload rewrites a table
+/// before the queue drains; and both equal the reference executor step for step.
+#[test]
+fn overlapped_steps_launch_what_unoverlapped_steps_do() {
+    if let Some(lib) = qwen4_common::library() {
+        let on = eager_run(&lib, true);
+        let off = eager_run(&lib, false);
+        assert!(on.eager > 10, "{} eager steps", on.eager);
+        let total: usize = on.launches.iter().map(Vec::len).sum();
+        assert!(total > 1000, "{total} launches");
+        assert_eq!(on.launches.len(), off.launches.len(), "steps");
+        for (n, (a, b)) in on.launches.iter().zip(&off.launches).enumerate() {
+            assert_eq!(a.len(), b.len(), "step {n}: launch counts");
+            let (a, b) = (named(a), named(b));
+            for (i, (x, y)) in a.iter().zip(&b).enumerate() {
+                assert_eq!(x, y, "step {n}: launch {i}");
+            }
+        }
+        assert_eq!(on.outputs, off.outputs);
+        assert_eq!(on.synchronizes, off.synchronizes, "waits");
+        assert_eq!(on.rewrites, 0, "a table rewritten before the queue drained");
+        assert_eq!(off.rewrites, 0);
+    }
+}
+
+/// The scenarios rewrite no uploaded table before the queue drains, on the eager path
+/// and replaying graphs, a drafted step's tail left running.
+#[test]
+fn no_table_is_rewritten_before_the_queue_drains() {
+    if let Some(lib) = qwen4_common::library() {
+        for path in [DecodePath::Eager, DecodePath::Replay] {
+            pair::on_path(path, || {
+                let counters = std::cell::RefCell::new(Vec::new());
+                let make = || {
+                    let d = pair::host_device(lib.clone());
+                    counters.borrow_mut().push(d.counters());
+                    d
+                };
+                scenarios::hits_and_pressure(&make);
+                scenarios::drafts_across_flushes(&make);
+                scenarios::past_the_budget(&make);
+                for c in counters.borrow().iter() {
+                    assert_eq!(c.rewrites_before_drain(), 0, "{path:?}");
+                }
+            });
+        }
+    }
+}
+
+/// What reads the status word after a drafted step's tail: the next step's read-back,
+/// a step that grows the scratch (zeroing the old buffers, the status word's among them)
+/// before its own, and the idle scrub.
+#[derive(Clone, Copy, Debug)]
+enum NextRead {
+    Step,
+    Growth,
+    Scrub,
+}
+
+/// A drafted step leaves its tail (the drafter's rewrite of the accepted drafts and the
+/// kept streams) running and returns; an error the tail raises is reported by the next
+/// read of the status word, and never zeroed before it.
+#[test]
+fn a_tail_error_is_reported_by_the_next_read() {
+    use eidola_engine::engine::CacheScope;
+    use eidola_engine::sampling::SamplingParams;
+    if let Some(lib) = qwen4_common::library() {
+        for next in [NextRead::Step, NextRead::Growth, NextRead::Scrub] {
+            let dev = pair::host_device(lib.clone());
+            let mut h = pair::Harness::new(dev, &pair::Geometry::plain(3), pair::sched(256, true));
+            let mut rng = pair::TestRng(13);
+            let max = if matches!(next, NextRead::Scrub) {
+                4
+            } else {
+                40
+            };
+            h.submit(pair::request(
+                1,
+                rng.tokens(9, pair::VOCAB),
+                SamplingParams::greedy(),
+                max,
+                CacheScope::Private,
+            ));
+            let mut steps = 0;
+            loop {
+                let done = matches!(next, NextRead::Scrub) && h.eng.unfinished() == 0;
+                if done || !matches!(next, NextRead::Scrub) && h.pair().cuda.status_unread() {
+                    break;
+                }
+                h.step();
+                h.now += 1;
+                steps += 1;
+                assert!(steps < 40, "{next:?}: no progress");
+            }
+            assert!(
+                h.pair().cuda.status_unread(),
+                "{next:?}: no drafted step left its tail running"
+            );
+            let word = h.pair().cuda.status_word();
+            // SAFETY: the host device's status word, a live allocation's first word; the
+            // host device has run every call it was asked.
+            unsafe { *(word as *mut u32) = 0x40 };
+            let err = match next {
+                NextRead::Step => h.eng.step(h.now).map(drop),
+                NextRead::Growth => {
+                    // Twenty more sampled rows: the read-back itself grows.
+                    for id in 2..22 {
+                        h.submit(pair::request(
+                            id,
+                            rng.tokens(11, pair::VOCAB),
+                            SamplingParams::greedy(),
+                            2,
+                            CacheScope::Private,
+                        ));
+                    }
+                    h.eng.step(h.now).map(drop)
+                }
+                NextRead::Scrub => h.eng.flush().map(drop),
+            }
+            .expect_err("the tail's error unreported");
+            assert!(err.to_string().contains("tail"), "{next:?}: {err}");
+        }
+    }
+}
+
+/// The device's idle clock opens an interval only where the executor queues nothing: over
+/// the scenarios, eager and replaying graphs, no launch lands inside an open interval;
+/// every host stage that queues nothing, and the time between steps, is timed; and the
+/// steps equal the reference executor's with the clock on.
+#[test]
+fn the_idle_clock_times_only_what_queues_nothing() {
+    use eidola_engine_cuda::qwen4::host_times::{IDLE_BETWEEN, Stage};
+    if let Some(lib) = qwen4_common::library() {
+        for path in [DecodePath::Eager, DecodePath::Replay] {
+            pair::on_path(path, || {
+                pair::with_idle_clock(|| {
+                    let counters = std::cell::RefCell::new(Vec::new());
+                    let make = || {
+                        let d = pair::host_device(lib.clone());
+                        counters.borrow_mut().push(d.counters());
+                        d
+                    };
+                    scenarios::hits_and_pressure(&make);
+                    scenarios::drafts_across_flushes(&make);
+                    let mut timed = [0u64; eidola_engine_cuda::memory::IDLE_KINDS];
+                    for c in counters.borrow().iter() {
+                        let t = c.idle_times();
+                        assert_eq!(t.faults, 0, "{path:?}: a launch inside an idle interval");
+                        for (k, n) in t.intervals.iter().enumerate() {
+                            timed[k] += n;
+                        }
+                    }
+                    for k in [
+                        Stage::Maintain as usize,
+                        Stage::Rows as usize,
+                        Stage::Build as usize,
+                        Stage::Post as usize,
+                        IDLE_BETWEEN,
+                    ] {
+                        assert!(timed[k] > 0, "{path:?}: no interval of kind {k}: {timed:?}");
+                    }
+                });
+            });
+        }
     }
 }
 

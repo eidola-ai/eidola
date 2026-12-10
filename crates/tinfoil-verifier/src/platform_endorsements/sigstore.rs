@@ -409,36 +409,43 @@ impl TrustedRoot {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        // A key of a type this verifier cannot use is skipped, not refused:
+        // the trusted root may add a log under a new algorithm (a
+        // post-quantum one, say) without stopping verification against the
+        // logs this build knows.
         let rekor_keys = raw
             .tlogs
             .into_iter()
-            .map(|t| {
-                Ok(RekorKey {
-                    log_id: b64_array::<32>(&t.log_id.key_id, "trusted root tlog keyId")?,
-                    spki_der: b64(&t.public_key.raw_bytes, "trusted root tlog key")?,
-                    key: match t.public_key.key_details.as_str() {
-                        "PKIX_ECDSA_P256_SHA_256" => KeyDetails::EcdsaP256Sha256,
-                        "PKIX_ECDSA_P384_SHA_384" => KeyDetails::EcdsaP384Sha384,
-                        "PKIX_ED25519" => KeyDetails::Ed25519,
-                        other => {
-                            return Err(format!(
-                                "the trusted root names an unknown key type {other:?}"
-                            ));
-                        }
-                    },
-                    valid_from: rfc3339_unix(&t.public_key.valid_for.start)?,
-                    valid_until: t
-                        .public_key
-                        .valid_for
-                        .end
-                        .as_deref()
-                        .map(rfc3339_unix)
-                        .transpose()?,
-                })
+            .filter_map(|t| {
+                let key = match t.public_key.key_details.as_str() {
+                    "PKIX_ECDSA_P256_SHA_256" => KeyDetails::EcdsaP256Sha256,
+                    "PKIX_ECDSA_P384_SHA_384" => KeyDetails::EcdsaP384Sha384,
+                    "PKIX_ED25519" => KeyDetails::Ed25519,
+                    _ => return None,
+                };
+                Some((|| {
+                    Ok(RekorKey {
+                        log_id: b64_array::<32>(&t.log_id.key_id, "trusted root tlog keyId")?,
+                        spki_der: b64(&t.public_key.raw_bytes, "trusted root tlog key")?,
+                        key,
+                        valid_from: rfc3339_unix(&t.public_key.valid_for.start)?,
+                        valid_until: t
+                            .public_key
+                            .valid_for
+                            .end
+                            .as_deref()
+                            .map(rfc3339_unix)
+                            .transpose()?,
+                    })
+                })())
             })
             .collect::<Result<Vec<_>>>()?;
         if fulcio_cas.is_empty() || rekor_keys.is_empty() {
-            return Err("the Sigstore trusted root names no Fulcio CA or no Rekor key".into());
+            return Err(
+                "the Sigstore trusted root names no Fulcio CA, or no Rekor key of a type this \
+                 verifier can use"
+                    .into(),
+            );
         }
         Ok(Self {
             fulcio_cas,
@@ -919,6 +926,29 @@ mod tests {
             dsse_pae("application/vnd.in-toto+json", b"{}"),
             b"DSSEv1 28 application/vnd.in-toto+json 2 {}"
         );
+    }
+
+    #[test]
+    fn a_log_key_of_an_unknown_type_is_skipped() {
+        let committed: &[u8] =
+            include_bytes!("../../../../releases/trust/sigstore-trusted-root.json");
+        let known = TrustedRoot::parse(committed).unwrap();
+        let mut root: serde_json::Value = serde_json::from_slice(committed).unwrap();
+        let mut unknown = root["tlogs"][0].clone();
+        unknown["publicKey"]["keyDetails"] = "ML_DSA_87".into();
+        unknown["publicKey"]["rawBytes"] = "AA==".into();
+        root["tlogs"].as_array_mut().unwrap().push(unknown);
+        let loaded = TrustedRoot::parse(root.to_string().as_bytes()).unwrap();
+        assert_eq!(loaded.rekor_keys.len(), known.rekor_keys.len());
+
+        // A root whose only log keys are of unknown types has none to use.
+        for tlog in root["tlogs"].as_array_mut().unwrap() {
+            tlog["publicKey"]["keyDetails"] = "ML_DSA_87".into();
+        }
+        let err = TrustedRoot::parse(root.to_string().as_bytes())
+            .err()
+            .unwrap();
+        assert!(err.contains("no Rekor key"), "{err}");
     }
 
     #[test]

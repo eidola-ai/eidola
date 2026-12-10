@@ -16,9 +16,13 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
+use eidola_engine_cuda::deltanet::{DnRecParams, dn_rec_grid};
 use eidola_engine_cuda::launch::dptr;
+use eidola_engine_cuda::qwen::abi::CopyGroup;
 use eidola_engine_cuda::qwen4::abi::*;
-use eidola_engine_cuda::qwen4::kernels::{self as k, Qwen4Index, Qwen4Moe, Qwen4Ops};
+use eidola_engine_cuda::qwen4::kernels::{
+    self as k, Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Ops, Qwen4Skinny,
+};
 use eidola_engine_cuda::{Gpu, ImageArch, ImageSource, KernelDir, KernelModule};
 
 /// The address a job's parameters give its buffer's first byte.
@@ -36,8 +40,12 @@ pub enum Call {
     MixIn(MixInParams),
     MixAct(MixActParams),
     MixOut(MixOutParams),
+    MixerUp(MixerUpParams),
     DnNorm(DnNormParams),
     DnWiden(DnWidenParams),
+    DnIn(DnInParams),
+    DnOut(DnOutParams),
+    DnRec(DnRecParams),
     Route(RouteParams),
     QuantGather(QuantGatherParams),
     SwigluQuant(SwigluQuantParams),
@@ -51,6 +59,23 @@ pub enum Call {
     AttendPages(AttendPagesParams),
 }
 
+/// A form of the residual combine and norm (`eidola_qwen4_mix_in*`) and of the MoE
+/// finalize (`eidola_qwen4_moe_finalize*`): a block a (row, stream) or a cluster a row
+/// (`Block`), the many-row form (`Rows`), a block a row eight elements a thread (`Vec`,
+/// the executor's). For the DeltaNet's step around its recurrence (`eidola_qwen4_dn_in*`,
+/// `eidola_qwen4_dn_out*`) `Vec` is the vector form and either other the form a block a
+/// (position, key head) and a warp a (row, head).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowForm {
+    Block,
+    Rows,
+    Vec,
+}
+
+impl RowForm {
+    pub const ALL: [RowForm; 3] = [RowForm::Block, RowForm::Rows, RowForm::Vec];
+}
+
 fn at(a: u64, from: u64, to: u64) -> u64 {
     if a == 0 { 0 } else { a - from + to }
 }
@@ -58,22 +83,42 @@ fn at(a: u64, from: u64, to: u64) -> u64 {
 impl Call {
     /// The grid the wrapper launches it over.
     pub fn grid(&self) -> [u32; 3] {
+        self.grid_in(RowForm::Vec)
+    }
+
+    /// [`Call::grid`] with the combine and the finalize in `form`.
+    pub fn grid_in(&self, form: RowForm) -> [u32; 3] {
         match self {
             Call::NgramGather(p) => k::ngram_gather_grid(p),
             Call::NgramGate(p) => k::ngram_gate_grid(p),
             Call::NgramInject(p) => k::ngram_inject_grid(p),
-            Call::MixIn(p) => k::mix_in_grid(p),
+            Call::MixIn(p) => match form {
+                RowForm::Block => k::mix_in_grid(p),
+                RowForm::Rows => k::mix_in_rows_grid(p),
+                RowForm::Vec => k::mix_in_vec_grid(p),
+            },
             Call::MixAct(p) => k::mix_act_grid(p),
             Call::MixOut(p) => k::mix_out_grid(p),
+            Call::MixerUp(p) => k::mixer_up_grid(p),
             Call::DnNorm(p) => k::dn_norm_grid(p),
             Call::DnWiden(p) => k::dn_widen_grid(p),
+            Call::DnIn(p) if form == RowForm::Vec => k::dn_in_vec_grid(p),
+            Call::DnIn(p) => k::dn_in_grid(p),
+            Call::DnOut(p) if form == RowForm::Vec => k::dn_out_vec_grid(p),
+            Call::DnOut(p) => k::dn_out_grid(p),
+            Call::DnRec(p) => dn_rec_grid(p),
             Call::Route(p) => k::route_grid(p),
             Call::QuantGather(p) => k::quant_gather_grid(p),
             Call::SwigluQuant(p) => k::swiglu_quant_grid(p),
             Call::Lin8Expert(p) => k::lin8_expert_grid(p),
-            Call::MoeFinalize(p) => k::moe_finalize_grid(p),
+            Call::MoeFinalize(p) => match form {
+                RowForm::Block => k::moe_finalize_grid(p),
+                RowForm::Rows => k::moe_finalize_rows_grid(p),
+                RowForm::Vec => k::moe_finalize_vec_grid(p),
+            },
             Call::IndexRaw(p) => k::index_raw_grid(p),
             Call::IndexCompress(p) => k::index_compress_grid(p),
+            Call::IndexScore(p) if k::index_score_takes_groups(p) => k::index_score_groups_grid(p),
             Call::IndexScore(p) => k::index_score_grid(p),
             Call::IndexSelect(p) => k::index_select_grid(p),
             Call::ListPages(p) => k::list_pages_grid(p),
@@ -82,8 +127,9 @@ impl Call {
         .unwrap_or_else(|e| panic!("{self:?}: {e}"))
     }
 
-    /// The host library's function for it, and its parameters' address.
-    fn host(&self) -> (&'static str, *const c_void) {
+    /// The host library's function for it, and its parameters' address, the combine and
+    /// the finalize in `form`.
+    fn host(&self, form: RowForm) -> (&'static str, *const c_void) {
         fn p<T>(x: &T) -> *const c_void {
             (x as *const T).cast()
         }
@@ -91,18 +137,35 @@ impl Call {
             Call::NgramGather(x) => ("qwen4_host_ngram_gather", p(x)),
             Call::NgramGate(x) => ("qwen4_host_ngram_gate", p(x)),
             Call::NgramInject(x) => ("qwen4_host_ngram_inject", p(x)),
-            Call::MixIn(x) => ("qwen4_host_mix_in", p(x)),
+            Call::MixIn(x) => match form {
+                RowForm::Block => ("qwen4_host_mix_in", p(x)),
+                RowForm::Rows => ("qwen4_host_mix_in_rows", p(x)),
+                RowForm::Vec => ("qwen4_host_mix_in_vec", p(x)),
+            },
             Call::MixAct(x) => ("qwen4_host_mix_act", p(x)),
             Call::MixOut(x) => ("qwen4_host_mix_out", p(x)),
+            Call::MixerUp(x) => ("qwen4_host_mixer_up", p(x)),
             Call::DnNorm(x) => ("qwen4_host_dn_norm", p(x)),
             Call::DnWiden(x) => ("qwen4_host_dn_widen", p(x)),
+            Call::DnIn(x) if form == RowForm::Vec => ("qwen4_host_dn_in_vec", p(x)),
+            Call::DnIn(x) => ("qwen4_host_dn_in", p(x)),
+            Call::DnOut(x) if form == RowForm::Vec => ("qwen4_host_dn_out_vec", p(x)),
+            Call::DnOut(x) => ("qwen4_host_dn_out", p(x)),
+            Call::DnRec(x) => ("qwen4_host_dn_rec", p(x)),
             Call::Route(x) => ("qwen4_host_route", p(x)),
             Call::QuantGather(x) => ("qwen4_host_quant_gather", p(x)),
             Call::SwigluQuant(x) => ("qwen4_host_swiglu_quant", p(x)),
             Call::Lin8Expert(x) => ("qwen4_host_lin8_expert", p(x)),
-            Call::MoeFinalize(x) => ("qwen4_host_moe_finalize", p(x)),
+            Call::MoeFinalize(x) => match form {
+                RowForm::Block => ("qwen4_host_moe_finalize", p(x)),
+                RowForm::Rows => ("qwen4_host_moe_finalize_rows", p(x)),
+                RowForm::Vec => ("qwen4_host_moe_finalize_vec", p(x)),
+            },
             Call::IndexRaw(x) => ("qwen4_host_index_raw", p(x)),
             Call::IndexCompress(x) => ("qwen4_host_index_compress", p(x)),
+            Call::IndexScore(x) if k::index_score_takes_groups(x) => {
+                ("qwen4_host_index_score_groups", p(x))
+            }
             Call::IndexScore(x) => ("qwen4_host_index_score", p(x)),
             Call::IndexSelect(x) => ("qwen4_host_index_select", p(x)),
             Call::ListPages(x) => ("qwen4_host_list_pages", p(x)),
@@ -167,6 +230,22 @@ impl Call {
                 x: m(p.x),
                 ..p
             }),
+            Call::MixerUp(p) => Call::MixerUp(MixerUpParams {
+                act: MixActParams {
+                    x: m(p.act.x),
+                    parts: m(p.act.parts),
+                    a: m(p.act.a),
+                    beta: m(p.act.beta),
+                    ..p.act
+                },
+                out: MixOutParams {
+                    u: m(p.out.u),
+                    hn: m(p.out.hn),
+                    x: m(p.out.x),
+                    ..p.out
+                },
+                w: m(p.w),
+            }),
             Call::DnNorm(p) => Call::DnNorm(DnNormParams {
                 o: m(p.o),
                 z: m(p.z),
@@ -179,6 +258,58 @@ impl Call {
                 dt_bias: m(p.dt_bias),
                 exp_a_log: m(p.exp_a_log),
                 dt_bias_f32: m(p.dt_bias_f32),
+                ..p
+            }),
+            Call::DnIn(p) => Call::DnIn(DnInParams {
+                prep: eidola_engine_cuda::deltanet::DnPrepParams {
+                    window: m(p.prep.window),
+                    conv_w: m(p.prep.conv_w),
+                    exp_a_log: m(p.prep.exp_a_log),
+                    dt_bias: m(p.prep.dt_bias),
+                    q: m(p.prep.q),
+                    k: m(p.prep.k),
+                    v: m(p.prep.v),
+                    beta: m(p.prep.beta),
+                    alpha: m(p.prep.alpha),
+                    ..p.prep
+                },
+                conv: DnRows {
+                    g: group_moved(&p.conv.g, &m),
+                    ..p.conv
+                },
+                ab: DnRows {
+                    g: group_moved(&p.ab.g, &m),
+                    ..p.ab
+                },
+                status: m(p.status),
+            }),
+            Call::DnOut(p) => {
+                let mut copy = p.copy;
+                for g in &mut copy.group {
+                    *g = group_moved(g, &m);
+                }
+                copy.status = m(p.copy.status);
+                Call::DnOut(DnOutParams {
+                    copy,
+                    norm: DnNormParams {
+                        o: m(p.norm.o),
+                        z: m(p.norm.z),
+                        weight: m(p.norm.weight),
+                        out: m(p.norm.out),
+                        ..p.norm
+                    },
+                    o_rows: m(p.o_rows),
+                    ..p
+                })
+            }
+            Call::DnRec(p) => Call::DnRec(DnRecParams {
+                seqs: m(p.seqs),
+                q: m(p.q),
+                k: m(p.k),
+                v: m(p.v),
+                beta: m(p.beta),
+                alpha: m(p.alpha),
+                out: m(p.out),
                 ..p
             }),
             Call::Route(p) => Call::Route(RouteParams {
@@ -233,6 +364,7 @@ impl Call {
                 q: m(p.q),
                 x: m(p.x),
                 tables: m(p.tables),
+                row_table: m(p.row_table),
                 positions: m(p.positions),
                 scores: m(p.scores),
                 status: m(p.status),
@@ -251,6 +383,7 @@ impl Call {
                 counts: m(p.counts),
                 positions: m(p.positions),
                 tables: m(p.tables),
+                row_table: m(p.row_table),
                 indptr: m(p.indptr),
                 indices: m(p.indices),
                 status: m(p.status),
@@ -272,11 +405,25 @@ impl Call {
     }
 }
 
+/// A copy group with its buffers and item arrays moved.
+fn group_moved(g: &CopyGroup, m: &impl Fn(u64) -> u64) -> CopyGroup {
+    let mut out = *g;
+    for b in &mut out.buf {
+        *b = m(*b);
+    }
+    out.src_buf = m(g.src_buf);
+    out.src_row = m(g.src_row);
+    out.dst_buf = m(g.dst_buf);
+    out.dst_row = m(g.dst_row);
+    out
+}
+
 fn key_moved(p: &IndexKeyParams, m: impl Fn(u64) -> u64) -> IndexKeyParams {
     IndexKeyParams {
         raw: m(p.raw),
         x: m(p.x),
         tables: m(p.tables),
+        row_table: m(p.row_table),
         positions: m(p.positions),
         norm: m(p.norm),
         rope_cos: m(p.rope_cos),
@@ -347,6 +494,9 @@ pub struct Job {
     pub outputs: Vec<Output>,
     /// Byte ranges the launches may leave anything in (a kernel's scratch).
     pub scratch: Vec<(usize, usize)>,
+    /// Whether its outputs hold on the host alone: a launch with a tensor-core GEMM, which
+    /// the host computes as the exact linear (`tests/qwen4_cutlass.rs` holds the device's).
+    pub host_only: bool,
 }
 
 impl Job {
@@ -359,6 +509,7 @@ impl Job {
             arena: arena.bytes,
             outputs: Vec::new(),
             scratch: Vec::new(),
+            host_only: false,
         }
     }
 
@@ -410,6 +561,16 @@ impl Job {
 }
 
 // ---- the host run ----
+
+/// Whether a device suite runs its part `name`: every part, unless
+/// `EIDOLA_QWEN4_DEVICE_ONLY` lists the parts to run (comma-separated; `rungs` for the
+/// rung paths), as a sanitizer's run over a few parts does.
+pub fn device_part(name: &str) -> bool {
+    match std::env::var("EIDOLA_QWEN4_DEVICE_ONLY") {
+        Ok(list) if !list.trim().is_empty() => list.split(',').any(|p| p.trim() == name),
+        _ => true,
+    }
+}
 
 /// The kernels' bodies compiled for the host, or `None` (after saying why) without a C++
 /// compiler. Built once per test process, always afresh.
@@ -481,35 +642,56 @@ pub unsafe fn call_host<P>(lib: &libloading::Library, symbol: &str, params: &P, 
 
 /// Runs every job on the host and verifies each. Returns `false` without a C++ compiler.
 pub fn run_on_host(jobs: &[Job]) -> bool {
+    run_on_host_with(jobs, Call::grid)
+}
+
+/// [`run_on_host`] with each call over the grid `grid` gives it.
+pub fn run_on_host_with(jobs: &[Job], grid: impl Fn(&Call) -> [u32; 3]) -> bool {
     let Some(lib) = library() else {
         return false;
     };
     for job in jobs {
-        // 16-aligned host memory holding the job's buffer.
-        let mut words = vec![0u128; job.arena.len().div_ceil(16)];
-        // SAFETY: `words` is at least `arena.len()` bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), job.arena.len())
-        };
-        bytes.copy_from_slice(&job.arena);
-        let base = bytes.as_mut_ptr() as u64;
-        for call in &job.calls {
-            let grid = call.grid();
-            let moved = call.moved_to(base);
-            let (symbol, params) = moved.host();
-            let name = format!("{symbol}\0");
-            // SAFETY: every array of the call lies in `bytes`, which outlives it.
-            unsafe {
-                let f: libloading::Symbol<HostFn> = lib.get(name.as_bytes()).expect("a host body");
-                f(params, grid[0], grid[1]);
-            }
-        }
-        // SAFETY: as above.
-        let got =
-            unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), job.arena.len()) };
-        job.verify(got, "host");
+        job.verify(&host_bytes(&lib, job, &grid), "host");
     }
     true
+}
+
+/// The job's buffer after its launches on the host, each over the grid `grid` gives it.
+pub fn host_bytes(
+    lib: &libloading::Library,
+    job: &Job,
+    grid: &impl Fn(&Call) -> [u32; 3],
+) -> Vec<u8> {
+    host_bytes_in(lib, job, grid, RowForm::Vec)
+}
+
+/// [`host_bytes`] with the combine and the finalize in `form` (over `grid`'s grids, which
+/// must be that form's).
+pub fn host_bytes_in(
+    lib: &libloading::Library,
+    job: &Job,
+    grid: &impl Fn(&Call) -> [u32; 3],
+    form: RowForm,
+) -> Vec<u8> {
+    // 16-aligned host memory holding the job's buffer.
+    let mut words = vec![0u128; job.arena.len().div_ceil(16)];
+    // SAFETY: `words` is at least `arena.len()` bytes.
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut(words.as_mut_ptr().cast::<u8>(), job.arena.len()) };
+    bytes.copy_from_slice(&job.arena);
+    let base = bytes.as_mut_ptr() as u64;
+    for call in &job.calls {
+        let grid = grid(call);
+        let moved = call.moved_to(base);
+        let (symbol, params) = moved.host(form);
+        let name = format!("{symbol}\0");
+        // SAFETY: every array of the call lies in `bytes`, which outlives it.
+        unsafe {
+            let f: libloading::Symbol<HostFn> = lib.get(name.as_bytes()).expect("a host body");
+            f(params, grid[0], grid[1]);
+        }
+    }
+    bytes.to_vec()
 }
 
 // ---- the device run ----
@@ -547,9 +729,24 @@ pub fn setup(test: &str) -> Option<Setup> {
 /// The kernels of one image architecture.
 pub struct Ops {
     pub arch: ImageArch,
+    /// Whether the launches take the `_fast` entries (the fast profile's logistic
+    /// functions) where an entry has one.
+    pub fast: bool,
+    /// The residual combine and norm's form, or the executor's (`None`).
+    pub mix_in_form: Option<RowForm>,
+    /// The MoE finalize's form, or the executor's (`None`).
+    pub finalize_form: Option<RowForm>,
+    /// The DeltaNet step's forms around its recurrence, or the executor's (`None`).
+    pub dn_form: Option<RowForm>,
+    /// The indexer's scores' form: 16 lanes a group (`Some(false)`), a thread a group
+    /// (`Some(true)`), or the executor's choice by rows.
+    pub score_groups: Option<bool>,
     pub ops: Qwen4Ops,
     pub moe: Qwen4Moe,
     pub index: Qwen4Index,
+    pub skinny: Qwen4Skinny,
+    pub dn: Qwen4Dn,
+    pub dn_rec: Qwen4DnRec,
 }
 
 impl Ops {
@@ -560,9 +757,17 @@ impl Ops {
         };
         Ops {
             arch,
+            fast: false,
+            mix_in_form: None,
+            finalize_form: None,
+            dn_form: None,
+            score_groups: None,
             ops: Qwen4Ops::from_module(module(Qwen4Ops::IMAGE)).unwrap(),
             moe: Qwen4Moe::from_module(module(Qwen4Moe::IMAGE)).unwrap(),
             index: Qwen4Index::from_module(module(Qwen4Index::IMAGE)).unwrap(),
+            skinny: Qwen4Skinny::from_module(module(Qwen4Skinny::IMAGE)).unwrap(),
+            dn: Qwen4Dn::from_module(module(Qwen4Dn::IMAGE)).unwrap(),
+            dn_rec: Qwen4DnRec::from_module(module(Qwen4DnRec::IMAGE)).unwrap(),
         }
     }
 
@@ -572,26 +777,63 @@ impl Ops {
     ///
     /// The call's arrays must be live device memory holding what its parameters say.
     pub unsafe fn launch(&self, gpu: &Gpu, call: &Call) {
-        let (o, e, x) = (&self.ops, &self.moe, &self.index);
+        let (o, e, x, f) = (&self.ops, &self.moe, &self.index, self.fast);
         // SAFETY: the caller's contract.
         unsafe {
             match call {
                 Call::NgramGather(p) => o.ngram_gather(gpu, p),
                 Call::NgramGate(p) => o.ngram_gate(gpu, p),
+                Call::NgramInject(p) if f => o.ngram_inject_fast(gpu, p),
                 Call::NgramInject(p) => o.ngram_inject(gpu, p),
-                Call::MixIn(p) => o.mix_in(gpu, p),
+                Call::MixIn(p) => match self.mix_in_form {
+                    Some(RowForm::Block) => o.mix_in_block(gpu, p),
+                    Some(RowForm::Rows) => o.mix_in_rows(gpu, p),
+                    Some(RowForm::Vec) => o.mix_in_vec(gpu, p),
+                    None => o.mix_in(gpu, p),
+                },
+                Call::MixAct(p) if f => o.mix_act_fast(gpu, p),
                 Call::MixAct(p) => o.mix_act(gpu, p),
+                Call::MixOut(p) if f => o.mix_out_fast(gpu, p),
                 Call::MixOut(p) => o.mix_out(gpu, p),
+                Call::MixerUp(p) => self.skinny.mixer_up(gpu, p),
+                Call::DnNorm(p) if f => o.dn_norm_fast(gpu, p),
                 Call::DnNorm(p) => o.dn_norm(gpu, p),
                 Call::DnWiden(p) => o.dn_widen(gpu, p),
+                Call::DnIn(p) => match (self.dn_form, f) {
+                    (None, true) => self.dn.dn_in_fast(gpu, p),
+                    (None, false) => self.dn.dn_in(gpu, p),
+                    (Some(RowForm::Vec), true) => self.dn.dn_in_vec_fast(gpu, p),
+                    (Some(RowForm::Vec), false) => self.dn.dn_in_vec(gpu, p),
+                    (Some(_), true) => self.dn.dn_in_heads_fast(gpu, p),
+                    (Some(_), false) => self.dn.dn_in_heads(gpu, p),
+                },
+                Call::DnOut(p) => match (self.dn_form, f) {
+                    (None, true) => self.dn.dn_out_fast(gpu, p),
+                    (None, false) => self.dn.dn_out(gpu, p),
+                    (Some(RowForm::Vec), true) => self.dn.dn_out_vec_fast(gpu, p),
+                    (Some(RowForm::Vec), false) => self.dn.dn_out_vec(gpu, p),
+                    (Some(_), true) => self.dn.dn_out_warps_fast(gpu, p),
+                    (Some(_), false) => self.dn.dn_out_warps(gpu, p),
+                },
+                Call::DnRec(p) => self.dn_rec.rec(gpu, p),
                 Call::Route(p) => e.route(gpu, p),
                 Call::QuantGather(p) => e.quant_gather(gpu, p),
+                Call::SwigluQuant(p) if f => e.swiglu_quant_fast(gpu, p),
                 Call::SwigluQuant(p) => e.swiglu_quant(gpu, p),
                 Call::Lin8Expert(p) => e.lin8_expert(gpu, p),
-                Call::MoeFinalize(p) => e.moe_finalize(gpu, p),
+                Call::MoeFinalize(p) => match self.finalize_form {
+                    Some(RowForm::Block) => e.moe_finalize_block(gpu, p),
+                    Some(RowForm::Rows) => e.moe_finalize_rows(gpu, p),
+                    Some(RowForm::Vec) => e.moe_finalize_vec(gpu, p),
+                    None => e.moe_finalize(gpu, p),
+                },
                 Call::IndexRaw(p) => x.index_raw(gpu, p),
                 Call::IndexCompress(p) => x.index_compress(gpu, p),
-                Call::IndexScore(p) => x.index_score(gpu, p),
+                Call::IndexScore(p) => match self.score_groups {
+                    Some(true) => x.index_score_groups(gpu, p),
+                    Some(false) => x.index_score_lanes(gpu, p),
+                    None => x.index_score(gpu, p),
+                },
                 Call::IndexSelect(p) => x.index_select(gpu, p),
                 Call::ListPages(p) => x.list_pages(gpu, p),
                 Call::AttendPages(p) => x.attend_pages(gpu, p),
@@ -603,18 +845,25 @@ impl Ops {
 
 /// Runs every job on the device with one image's kernels and verifies each.
 pub fn run_on_device(gpu: &Gpu, ops: &Ops, jobs: &[Job]) {
-    let s = gpu.stream();
-    for job in jobs {
-        let buffer = s.clone_htod(&job.arena).unwrap();
-        let base = dptr(&buffer, s);
-        for call in &job.calls {
-            // SAFETY: every array of the call lies in `buffer` (the job's buffer, moved),
-            // which lives until the read-back below has synchronised.
-            unsafe { ops.launch(gpu, &call.moved_to(base)) };
-        }
-        let got = s.clone_dtoh(&buffer).unwrap();
-        job.verify(&got, &format!("device, {:?}", ops.arch));
+    for job in jobs.iter().filter(|j| !j.host_only) {
+        job.verify(
+            &device_bytes(gpu, ops, job),
+            &format!("device, {:?}", ops.arch),
+        );
     }
+}
+
+/// The job's buffer after its launches on the device, one after another on its stream.
+pub fn device_bytes(gpu: &Gpu, ops: &Ops, job: &Job) -> Vec<u8> {
+    let s = gpu.stream();
+    let buffer = s.clone_htod(&job.arena).unwrap();
+    let base = dptr(&buffer, s);
+    for call in &job.calls {
+        // SAFETY: every array of the call lies in `buffer` (the job's buffer, moved),
+        // which lives until the read-back below has synchronised.
+        unsafe { ops.launch(gpu, &call.moved_to(base)) };
+    }
+    s.clone_dtoh(&buffer).unwrap()
 }
 
 /// A seeded LCG, drawing from the state's high bits.

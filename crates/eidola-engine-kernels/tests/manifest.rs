@@ -180,7 +180,9 @@ fn sass_uses_the_intended_tensor_core_path() {
 /// A profile that turns contraction off is held to it: every cubin built under
 /// one records its floating-point operations, its PTX holds no fused
 /// multiply-add and no multiply, add or subtract left for ptxas to fuse, and
-/// no other cubin carries the record. The numerics probe without division is
+/// no other cubin carries the record; the one image built so that writes its
+/// fused multiply-adds out (Qwen4's fast recurrence) holds those and still no
+/// operation left to fuse. The numerics probe without division is
 /// what shows ptxas fuses none itself: hundreds of rounded operations (the
 /// exponential's Horner steps, the pinned dots, the rotations) and not one
 /// fused multiply-add in its SASS; the full probe's are its divisions'.
@@ -201,7 +203,11 @@ fn exact_profiles_fuse_no_multiply_add() {
             continue;
         };
         assert!(unfused, "{} {}", cubin.name, cubin.arch);
-        assert_eq!(ops.ptx_fma, 0, "{} {}", cubin.name, cubin.arch);
+        if cubin.name == FUSED_RECURRENCE {
+            assert!(ops.ptx_fma > 0, "{}", cubin.arch);
+        } else {
+            assert_eq!(ops.ptx_fma, 0, "{} {}", cubin.name, cubin.arch);
+        }
         assert_eq!(ops.ptx_unrounded, 0, "{} {}", cubin.name, cubin.arch);
         exact += 1;
     }
@@ -532,13 +538,26 @@ fn qwen4_kernels_fuse_nothing() {
             true,
             &[
                 "eidola_qwen4_dn_norm",
+                "eidola_qwen4_dn_norm_fast",
                 "eidola_qwen4_dn_widen",
                 "eidola_qwen4_mix_act",
+                "eidola_qwen4_mix_act_fast",
+                "eidola_qwen4_mix_act_fast_reference",
+                "eidola_qwen4_mix_act_reference",
                 "eidola_qwen4_mix_in",
+                "eidola_qwen4_mix_in_model",
+                "eidola_qwen4_mix_in_model_large",
+                "eidola_qwen4_mix_in_rows",
+                "eidola_qwen4_mix_in_vec",
+                "eidola_qwen4_mix_in_vec_reference",
                 "eidola_qwen4_mix_out",
+                "eidola_qwen4_mix_out_fast",
+                "eidola_qwen4_mix_out_fast_reference",
+                "eidola_qwen4_mix_out_reference",
                 "eidola_qwen4_ngram_gate",
                 "eidola_qwen4_ngram_gather",
                 "eidola_qwen4_ngram_inject",
+                "eidola_qwen4_ngram_inject_fast",
             ],
         ),
         (
@@ -547,10 +566,21 @@ fn qwen4_kernels_fuse_nothing() {
             &[
                 "eidola_qwen4_lin8_expert",
                 "eidola_qwen4_moe_finalize",
+                "eidola_qwen4_moe_finalize_model",
+                "eidola_qwen4_moe_finalize_model_large",
+                "eidola_qwen4_moe_finalize_rows",
+                "eidola_qwen4_moe_finalize_vec",
+                "eidola_qwen4_moe_finalize_vec_reference",
                 "eidola_qwen4_moe_groups",
+                "eidola_qwen4_permute_gather",
                 "eidola_qwen4_quant_gather",
+                "eidola_qwen4_quant_gather_groups",
                 "eidola_qwen4_route",
+                "eidola_qwen4_route_reference",
                 "eidola_qwen4_swiglu_quant",
+                "eidola_qwen4_swiglu_quant_fast",
+                "eidola_qwen4_swiglu_quant_fast_reference",
+                "eidola_qwen4_swiglu_quant_reference",
             ],
         ),
         (
@@ -559,10 +589,15 @@ fn qwen4_kernels_fuse_nothing() {
             &[
                 "eidola_qwen4_attend_pages",
                 "eidola_qwen4_index_compress",
+                "eidola_qwen4_index_compress_reference",
                 "eidola_qwen4_index_raw",
                 "eidola_qwen4_index_score",
+                "eidola_qwen4_index_score_groups",
+                "eidola_qwen4_index_score_groups_reference",
+                "eidola_qwen4_index_score_mispaired",
                 "eidola_qwen4_index_select",
                 "eidola_qwen4_list_pages",
+                "eidola_qwen4_list_pages_reference",
             ],
         ),
     ];
@@ -585,13 +620,19 @@ fn qwen4_kernels_fuse_nothing() {
 }
 
 /// The Qwen4 images are launched with programmatic dependent launch: every entry of
-/// theirs waits on the grids before it as its first statement, and no other source
-/// does (the kernels Qwen4 shares with Qwen3.8 are launched and built as before).
+/// theirs waits on the grids before it as its first statement. The d256 merge
+/// also retains FlashInfer's explicit wait and dependent-grid release.
 #[test]
 fn only_qwen4_entries_wait_on_their_predecessor() {
     let enter = "  q4k::pdl_enter();\n";
     let mut waiting = 0;
-    for name in ["qwen4_ops.cu", "qwen4_moe.cu", "qwen4_index.cu"] {
+    for name in [
+        "qwen4_ops.cu",
+        "qwen4_moe.cu",
+        "qwen4_index.cu",
+        "qwen4_dn_rec.cu",
+        "qwen4_dn.cu",
+    ] {
         let src = crate_file(&format!("csrc/{name}"));
         let entries: Vec<&str> = src.split("extern \"C\" __global__").skip(1).collect();
         assert!(!entries.is_empty(), "{name}");
@@ -604,7 +645,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 8 + 6 + 6);
+    assert_eq!(waiting, 21 + 17 + 11 + 6 + 16);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -612,9 +653,16 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         if name.starts_with("qwen4_") && (name.ends_with(".cu") || name == "qwen4_pdl.cuh") {
             continue;
         }
-        let Ok(src) = std::fs::read_to_string(&path) else {
+        let Ok(mut src) = std::fs::read_to_string(&path) else {
             continue;
         };
+        if name == "flashinfer_fa2_sink_paged_d256.cu" {
+            for instruction in ["griddepcontrol.wait;", "griddepcontrol.launch_dependents;"] {
+                let statement = format!("asm volatile(\"{instruction}\");");
+                assert_eq!(src.matches(&statement).count(), 1, "{name}: {instruction}");
+                src = src.replace(&statement, "");
+            }
+        }
         assert!(
             !src.contains("pdl_enter")
                 && !src.contains("griddepcontrol")
@@ -625,7 +673,9 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
 }
 
 /// The fast profile's attention at head dimension 256: FlashInfer's FA2 (`HMMA`, no
-/// tcgen05), its split instances at query tiles 16 and 64 and the d256 merge.
+/// tcgen05), its split instances at query tiles 16 (in both K/V stagings) and 64, the
+/// list passes' shared and residual instances (the residual in both stagings), and the
+/// d256 merge.
 #[test]
 fn qwen_fa2_d256_is_the_mma_sync_path() {
     let manifest = Manifest::embedded();
@@ -639,8 +689,13 @@ fn qwen_fa2_d256_is_the_mma_sync_path() {
         assert_eq!(
             metas,
             [
+                "eidola_fa2_merge_direct_bf16_d256_meta",
                 "eidola_fa2_merge_states_bf16_d256_meta",
+                "eidola_fa2_sink_paged_d256_bf16_list_residual_meta",
+                "eidola_fa2_sink_paged_d256_bf16_list_residual_separate_kv_meta",
+                "eidola_fa2_sink_paged_d256_bf16_list_shared_meta",
                 "eidola_fa2_sink_paged_d256_bf16_q16_meta",
+                "eidola_fa2_sink_paged_d256_bf16_q16_separate_kv_meta",
                 "eidola_fa2_sink_paged_d256_bf16_q64_meta",
             ],
             "{arch}"
@@ -653,7 +708,7 @@ fn qwen_fa2_d256_is_the_mma_sync_path() {
 /// entries (the gates, the small-N GEMM's two forms and the split FP8 GEMM's sum); the
 /// swapped FP8 GEMM's image exactly its three tile instances, and the split one its four
 /// (the three swapped tiles and the unswapped); the grouped FP8 and BF16-output
-/// images exactly their single instances; and Qwen's
+/// images (programmatic dependent launches) exactly their single instances; and Qwen's
 /// sampler, in both profiles, the `own` profile (every f64 operation it means rounded is
 /// an explicit round-to-nearest intrinsic, as the shared sampler's), its four sample and
 /// three acceptance kernels.
@@ -693,12 +748,12 @@ fn qwen_fast_images_hold_their_entries() {
             ),
             (
                 "cutlass_fp8_blockwise_grouped",
-                "cutlass",
+                "cutlass_pdl",
                 &["eidola_cutlass_fp8_blockwise_grouped32_bf16"][..],
             ),
             (
                 "cutlass_bf16_gemm_bf16out",
-                "cutlass",
+                "cutlass_pdl",
                 &["eidola_cutlass_bf16_gemm_bf16"][..],
             ),
             (
@@ -710,8 +765,15 @@ fn qwen_fast_images_hold_their_entries() {
                     "eidola_qwen_accept_sums",
                     "eidola_qwen_sample_exp",
                     "eidola_qwen_sample_norm",
+                    "eidola_qwen_sample_norm_reference",
+                    "eidola_qwen_sample_norm_total",
                     "eidola_qwen_sample_pick",
+                    "eidola_qwen_sample_pick_gather",
+                    "eidola_qwen_sample_pick_histogram",
+                    "eidola_qwen_sample_pick_prepare",
+                    "eidola_qwen_sample_pick_prepared",
                     "eidola_qwen_sample_top",
+                    "eidola_qwen_sample_total",
                 ][..],
             ),
         ] {
@@ -722,6 +784,336 @@ fn qwen_fast_images_hold_their_entries() {
             let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
             symbols.sort_unstable();
             assert_eq!(symbols, entries, "{name} {arch}");
+        }
+    }
+}
+
+/// Qwen4's expert GEMM at a few rows an expert (`qwen4_moe_narrow`): FP8 tcgen05
+/// (`UTCQMMA`), no warp-level MMA, each entry a programmatic dependent launch, and the
+/// two entries of another arithmetic the device test holds unequal beside the product.
+#[test]
+fn the_narrow_expert_gemm_is_tcgen05() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "qwen4_moe_narrow";
+        assert!(mma(manifest, name, arch, "UTCQMMA") > 0, "{arch}");
+        assert_eq!(mma(manifest, name, arch, "HMMA"), 0, "{arch}");
+        let cubin = manifest.cubin(name, arch).expect("cubin");
+        assert_eq!(cubin.profile, "cutlass_pdl");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_moe_narrow",
+                "eidola_qwen4_moe_narrow_poisoned_hint",
+                "eidola_qwen4_moe_narrow_reversed",
+                "eidola_qwen4_moe_narrow_unfused"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// Qwen4's fast DeltaNet recurrence.
+const FUSED_RECURRENCE: &str = "qwen4_dn_rec";
+
+/// Qwen4's fast DeltaNet recurrence (`qwen4_dn_rec`): built without contraction, its
+/// fused multiply-adds the ones its source writes (`__fmaf_rn`, in its PTX and SASS),
+/// no multiply, add or subtract left to fuse, no tensor cores, each entry a programmatic
+/// dependent launch, and the reversed entry the device test holds unequal beside the
+/// two forms.
+#[test]
+fn the_fast_recurrence_fuses_what_it_writes() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin(FUSED_RECURRENCE, arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        let ops = cubin.float_ops.as_ref().expect("float_ops");
+        assert!(ops.ptx_fma > 0, "{arch}");
+        assert_eq!(ops.ptx_unrounded, 0, "{arch}");
+        assert!(ops.sass_fma > 0, "{arch}");
+        assert!(cubin.mma_sass.is_empty(), "{arch}");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_dn_rec",
+                "eidola_qwen4_dn_rec_columns",
+                "eidola_qwen4_dn_rec_reference",
+                "eidola_qwen4_dn_rec_reversed",
+                "eidola_qwen4_dn_rec_short",
+                "eidola_qwen4_dn_rec_short_reference"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// Qwen4's DeltaNet step around its recurrence (`qwen4_dn`): the exact profile, no
+/// tensor cores, each entry a programmatic dependent launch.
+#[test]
+fn the_deltanet_step_is_exact_and_waits() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin("qwen4_dn", arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        assert!(cubin.mma_sass.is_empty(), "{arch}");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_dn_in",
+                "eidola_qwen4_dn_in_fast",
+                "eidola_qwen4_dn_in_vec",
+                "eidola_qwen4_dn_in_vec_fast",
+                "eidola_qwen4_dn_in_vec_fast_reference",
+                "eidola_qwen4_dn_in_vec_reference",
+                "eidola_qwen4_dn_in_vec_wide",
+                "eidola_qwen4_dn_in_vec_wide_fast",
+                "eidola_qwen4_dn_out",
+                "eidola_qwen4_dn_out_fast",
+                "eidola_qwen4_dn_out_model",
+                "eidola_qwen4_dn_out_model_fast",
+                "eidola_qwen4_dn_out_vec",
+                "eidola_qwen4_dn_out_vec_fast",
+                "eidola_qwen4_dn_out_wide",
+                "eidola_qwen4_dn_out_wide_fast"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// The device check of the logistic functions and the BF16 conversion
+/// (`qwen4_fn_probe`): built like the images it checks (the exact profile, no fused
+/// multiply-add in its PTX), no tensor cores, no part in a launch chain, exactly its four
+/// entries.
+#[test]
+fn the_logistic_probe_is_exact() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin("qwen4_fn_probe", arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        let ops = cubin.float_ops.as_ref().expect("float_ops");
+        assert_eq!(ops.ptx_fma, 0, "{arch}");
+        assert!(cubin.mma_sass.is_empty(), "{arch}");
+        assert_eq!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0),
+            0,
+            "{arch} waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_fn_probe_gate",
+                "eidola_qwen4_fn_probe_round",
+                "eidola_qwen4_fn_probe_table",
+                "eidola_qwen4_fn_probe_unary"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// Qwen4's BF16 projections at a few rows (`qwen4_skinny`): `mma.sync` (`HMMA`), no
+/// tcgen05, each entry a programmatic dependent launch, the reordered entry the device
+/// test holds unequal beside the production one, the mixer's fused up projection, and the
+/// router fused after the GEMM of its logits.
+#[test]
+fn the_skinny_gemm_is_the_mma_sync_path() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "qwen4_skinny";
+        assert!(mma(manifest, name, arch, "HMMA") > 0, "{arch}");
+        assert_eq!(mma(manifest, name, arch, "UTC"), 0, "{arch}");
+        let cubin = manifest.cubin(name, arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_skinny",
+                "eidola_qwen4_skinny_mixer",
+                "eidola_qwen4_skinny_reordered",
+                "eidola_qwen4_skinny_route"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// The tensor-core equality probe (`examples/qwen4_mma_probe.rs` in
+/// `eidola-engine-cuda`) holds both tensor-core paths: tcgen05's 16-bit and f8f6f4
+/// MMAs, one CTA and a pair, beside `mma.sync`; it takes no part in a launch chain
+/// (no grid-dependency instructions) and fuses nothing of its own.
+#[test]
+fn the_mma_probe_spans_both_tensor_core_paths() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "qwen4_mma_probe";
+        assert!(mma(manifest, name, arch, "UTCHMMA") > 0, "{arch}");
+        assert!(mma(manifest, name, arch, "UTCQMMA") > 0, "{arch}");
+        assert!(mma(manifest, name, arch, "HMMA") > 0, "{arch}");
+        let cubin = manifest.cubin(name, arch).expect("cubin");
+        assert_eq!(cubin.profile, "cutlass");
+        assert!(cubin.grid_sass.is_empty(), "{arch}");
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        let mut want: Vec<String> = ["bf16", "e4m3"]
+            .iter()
+            .flat_map(|t| {
+                let shapes: &[&str] = if *t == "bf16" {
+                    &[
+                        "m64n8", "m64n64", "m64n256", "m128n16", "m128n64", "m128n128", "m128n256",
+                    ]
+                } else {
+                    &["m64n8", "m128n16", "m128n128", "m128n256"]
+                };
+                shapes
+                    .iter()
+                    .map(move |s| format!("eidola_qwen4_probe_{t}_{s}"))
+                    .chain([
+                        format!("eidola_qwen4_probe_{t}_pair_m256n128"),
+                        format!("eidola_qwen4_probe_{t}_sync"),
+                    ])
+            })
+            .collect();
+        want.sort_unstable();
+        assert_eq!(symbols, want, "{arch}");
+    }
+}
+
+/// The persistent-kernel handoff probe (`examples/qwen4_pk_probe.rs` in
+/// `eidola-engine-cuda`): exactly its three entries, no tensor cores, and its one-launch
+/// stage waiting on the grid before it.
+#[test]
+fn the_handoff_probe_is_its_three_entries() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin("qwen4_pk_probe", arch).expect("cubin");
+        assert_eq!(cubin.profile, "own");
+        assert!(cubin.mma_sass.is_empty(), "{arch}");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_pk_pingpong",
+                "eidola_qwen4_pk_stage",
+                "eidola_qwen4_pk_stages"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// Qwen4's build of the f32 BF16 GEMM carries, beside its entry (which prefetches each
+/// CTA's weight before the grid-dependency wait), the same kernel without the prefetch,
+/// for the tests and the bench; the shared build is the one entry, as Qwen3.8 and MiMo
+/// load it. The swapped BF16 build carries its two outputs' instances.
+#[test]
+fn the_qwen4_bf16_build_carries_its_unprefetched_entry() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        for (name, entries) in [
+            (
+                "qwen4_cutlass_bf16_gemm",
+                &[
+                    "eidola_cutlass_bf16_gemm_f32",
+                    "eidola_cutlass_bf16_gemm_f32_unprefetched",
+                ][..],
+            ),
+            ("cutlass_bf16_gemm", &["eidola_cutlass_bf16_gemm_f32"][..]),
+            (
+                "cutlass_bf16_gemm_bf16out",
+                &["eidola_cutlass_bf16_gemm_bf16"][..],
+            ),
+            (
+                "qwen4_cutlass_bf16_swap",
+                &[
+                    "eidola_cutlass_bf16_swap16_bf16",
+                    "eidola_cutlass_bf16_swap16_f32",
+                ][..],
+            ),
+        ] {
+            let cubin = manifest.cubin(name, arch).expect("cubin");
+            let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+            symbols.sort_unstable();
+            assert_eq!(symbols, entries, "{name} {arch}");
+        }
+    }
+}
+
+/// The images `eidola-engine-cuda` launches as programmatic dependent launches (Qwen4's
+/// own and its CUTLASS instances, `cutlass_pdl` builds) wait on the grids before them in
+/// every target; the CUTLASS images Qwen4 shares with Qwen3.8 and MiMo, launched plainly,
+/// carry no grid-dependency instructions.
+#[test]
+fn dependent_launches_wait_on_their_grids() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        for name in [
+            "qwen4_ops",
+            "qwen4_moe",
+            "qwen4_index",
+            "qwen4_cutlass_bf16_gemm",
+            "qwen4_cutlass_bf16_swap",
+            "cutlass_bf16_gemm_bf16out",
+            "cutlass_fp8_blockwise_grouped",
+        ] {
+            let cubin = manifest
+                .cubin(name, arch)
+                .unwrap_or_else(|| panic!("no cubin {name} {arch}"));
+            assert!(
+                cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+                "{name} {arch} never waits"
+            );
+        }
+        for name in [
+            "cutlass_bf16_gemm",
+            "cutlass_fp8_blockwise_gemm",
+            "cutlass_fp8_blockwise_swap",
+            "cutlass_fp8_blockwise_split",
+        ] {
+            let cubin = manifest
+                .cubin(name, arch)
+                .unwrap_or_else(|| panic!("no cubin {name} {arch}"));
+            assert!(cubin.grid_sass.is_empty(), "{name} {arch}");
+        }
+        for name in [
+            "qwen4_cutlass_bf16_gemm",
+            "qwen4_cutlass_bf16_swap",
+            "cutlass_bf16_gemm_bf16out",
+            "cutlass_fp8_blockwise_grouped",
+        ] {
+            let cubin = manifest.cubin(name, arch).expect("cubin");
+            assert_eq!(cubin.profile, "cutlass_pdl", "{name}");
         }
     }
 }

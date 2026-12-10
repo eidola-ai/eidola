@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use eidola_engine_model::attention::{apply_rope, attend, inv_freq_of, rope_cos_sin};
-use eidola_engine_model::deltanet::gated_norm_with;
+use eidola_engine_model::deltanet::{conv_step, gated_norm_with, gates, l2_normalise, scale_query};
 use eidola_engine_model::linear::{
     Bf16Matrix, Fp8Linear, Stored, act_quant, lin8_rows, linear_bf16_dense, linear_bf16_rows,
 };
@@ -23,7 +23,9 @@ use eidola_engine_model::qwen4::norm::{zrms, zrms_grouped, zrms_into};
 use eidola_engine_model::rounding::{bf16_round, exp32, pinned_sum, sigmoid32, silu32};
 use eidola_engine_model::tensor::{Matrix, dot};
 
+use eidola_engine_cuda::deltanet::{DnRecParams, DnSeq};
 use eidola_engine_cuda::mimo::engine_ops::expert_placement;
+use eidola_engine_cuda::qwen::abi::CopyGroup;
 
 use super::*;
 
@@ -724,16 +726,199 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
         jobs.push(job);
     }
 
+    // Steps 2 to 4 in one launch, the fast profile's fused up projection (its GEMM on
+    // the host the exact linear): from BF16 rows, from BF16 rows without injection,
+    // and from partial sums over more splits than one read takes.
+    if rank.is_multiple_of(16) && rank <= 256 && rows <= 8 {
+        let mut fused = |what: &str,
+                         x: Option<&[f32]>,
+                         parts: Option<(&[f32], usize, usize)>,
+                         inject: usize,
+                         hn: &Matrix,
+                         want_x: &Matrix,
+                         want_beta: &[u16]| {
+            let width_in = rank + inject;
+            let mut a = Arena::default();
+            let x_at = x.map_or(0, |x| a.put(&strided_bits(x, width_in, width_in + 4)));
+            let parts_at = parts.map_or(0, |(p, _, _)| a.put(p));
+            let beta_at = if inject > 0 {
+                a.put(&vec![0x3333u16; rows * (inject + 1)])
+            } else {
+                0
+            };
+            let w_at = a.put(&bits(&up));
+            let hn_at = a.put(&bits(&hn.data));
+            let xo = a.put(&vec![0x4444u16; rows * (hidden + 8)]);
+            let (splits, part_rows) = parts.map_or((0, 0), |(_, s, r)| (s, r));
+            let p = MixerUpParams {
+                act: MixActParams {
+                    x: x_at,
+                    parts: parts_at,
+                    beta: beta_at,
+                    rows: u32_of(rows),
+                    rank: u32_of(rank),
+                    inject: u32_of(inject),
+                    streams: u32_of(streams),
+                    x_stride: if x.is_some() { u32_of(width_in + 4) } else { 0 },
+                    beta_stride: if inject > 0 { u32_of(inject + 1) } else { 0 },
+                    splits: u32_of(splits),
+                    part_rows: u32_of(part_rows),
+                    ..MixActParams::default()
+                },
+                out: MixOutParams {
+                    hn: hn_at,
+                    x: xo,
+                    rows: u32_of(rows),
+                    streams: u32_of(streams),
+                    hidden: u32_of(hidden),
+                    hn_stride: u32_of(width),
+                    x_stride: u32_of(hidden + 8),
+                    ..MixOutParams::default()
+                },
+                w: w_at,
+            };
+            let mut job = Job::new(format!("{label}: {what}, fused"), a);
+            job.host_only = true;
+            job.calls.push(Call::MixerUp(p));
+            if inject > 0 {
+                let mut want = Vec::new();
+                for row in want_beta.chunks_exact(inject) {
+                    want.extend_from_slice(row);
+                    want.push(0x3333);
+                }
+                job.expect("beta", beta_at, &want);
+            }
+            let mut want = Vec::new();
+            for r in 0..rows {
+                want.extend(bits(want_x.row(r)));
+                want.resize(want.len() + 8, 0x4444);
+            }
+            job.expect("x", xo, &want);
+            jobs.push(job);
+        };
+        fused(
+            "the activations and the block input",
+            Some(&x_cat),
+            None,
+            streams,
+            &hn,
+            &mixed.x,
+            &beta_want,
+        );
+        let fw = MixerWeights {
+            norm: w.norm.clone(),
+            down: bf16_matrix(rank, width, &down),
+            up: bf16_matrix(width, rank, &up),
+            inject: None,
+        };
+        let fin = mix(&fw, &h, hidden, EPS);
+        fused("the final mixer", Some(&dn.data), None, 0, &hn, &fin.x, &[]);
+        let splits = 17;
+        let part_rows = rows + 2;
+        let parts = split_parts(g, splits, part_rows * cat, 3.0);
+        let mut av = Matrix::zeros(rows, rank);
+        let mut bw = Vec::new();
+        for r in 0..rows {
+            for col in 0..cat {
+                let i = r * cat + col;
+                let mut acc = parts[i];
+                for sp in 1..splits {
+                    acc += parts[sp * part_rows * cat + i];
+                }
+                let q = bf16_round(bf16_round(acc) / sf);
+                if col < rank {
+                    av.row_mut(r)[col] = bf16_round(silu32(q));
+                } else {
+                    bw.push(bf16_round(2.0 * bf16_round(sigmoid32(q))));
+                }
+            }
+        }
+        // The rest of `mix` from those activations, over streams whose terms cancel:
+        // stream 1's `Hn` scaled by 2^20 and the last stream's chosen so that its term
+        // is stream 1's negated, where a BF16 value gives it. The sum then differs in
+        // any other order than the pinned one.
+        let mut m = linear_bf16_rows(&av, &w.up);
+        for v in &mut m.data {
+            *v = bf16_round(sigmoid32(*v));
+        }
+        let mut hw = hn.clone();
+        if streams >= 3 {
+            let last = streams - 1;
+            for r in 0..rows {
+                for i in 0..hidden {
+                    let (big, neg) = (hidden + i, last * hidden + i);
+                    let row = hw.row_mut(r);
+                    row[big] *= 1_048_576.0;
+                    let t1 = bf16_round(m.row(r)[big] * row[big]);
+                    let m3 = m.row(r)[neg];
+                    let near = bf16_round(-t1 / m3).to_bits() >> 16;
+                    if let Some(v) = (near.saturating_sub(8)..=near + 8)
+                        .map(|b| f32::from_bits(b << 16))
+                        .find(|&v| bf16_round(m3 * v) == -t1)
+                    {
+                        row[neg] = v;
+                    }
+                }
+            }
+        }
+        let mut xp = Matrix::zeros(rows, hidden);
+        for r in 0..rows {
+            for i in 0..hidden {
+                let terms: Vec<f32> = (0..streams)
+                    .map(|s| bf16_round(m.row(r)[s * hidden + i] * hw.row(r)[s * hidden + i]))
+                    .collect();
+                xp.row_mut(r)[i] = bf16_round(pinned_sum(&terms) / sf);
+            }
+        }
+        fused(
+            "from 17 partial sums",
+            None,
+            Some((&parts, splits, part_rows)),
+            streams,
+            &hw,
+            &xp,
+            &bits(&bw),
+        );
+    }
+
+    jobs.extend(combine_jobs(g, &label, &h, &mixed.beta, streams, hidden));
+    jobs
+}
+
+/// The combine and the next norm over random streams and stream weights at `rows` rows.
+pub fn mixer_combine_rows(g: &mut Lcg, streams: usize, hidden: usize, rows: usize) -> Vec<Job> {
+    let width = streams * hidden;
+    let label = format!("mixer combine, {rows} rows of {streams} x {hidden}");
+    let h = Matrix::from_vec(rows, width, g.bf16s(rows * width, 4.0));
+    let beta = Matrix::from_vec(rows, streams, g.bf16s(rows * streams, 2.0));
+    let mut jobs = combine_jobs(g, &label, &h, &beta, streams, hidden);
+    jobs.push(mixer_norm_rows(g, streams, hidden, rows));
+    jobs
+}
+
+/// The combine into `h` with weights `beta`: from BF16 rows with the next norm, and from
+/// partial sums with and without it.
+fn combine_jobs(
+    g: &mut Lcg,
+    label: &str,
+    h: &Matrix,
+    beta: &Matrix,
+    streams: usize,
+    hidden: usize,
+) -> Vec<Job> {
+    let rows = h.rows;
+    let width = streams * hidden;
+    let mut jobs = Vec::new();
     // The combine: from BF16 rows with the next norm, and from partial sums alone.
     let y = Matrix::from_vec(rows, hidden, g.bf16s(rows * hidden, 2.0));
     {
         let mut h2 = h.clone();
-        combine(&mut h2, &y, &mixed.beta);
+        combine(&mut h2, &y, beta);
         let norm2 = norm_weight(g, width);
         let mut a = Arena::default();
         let h_at = a.put(&strided_bits(&h.data, width, width + 8));
         let y_at = a.put(&strided_bits(&y.data, hidden, hidden + 8));
-        let beta_at = a.put(&strided_bits(&mixed.beta.data, streams, streams + 2));
+        let beta_at = a.put(&strided_bits(&beta.data, streams, streams + 2));
         let norm = a.put(&norm2);
         let hn_at = a.put(&vec![0x1111u16; rows * width]);
         let p = MixInParams {
@@ -766,8 +951,9 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
         job.expect("Hn", hn_at, &want_hn);
         jobs.push(job);
     }
-    {
-        let splits = 4;
+    // Four partial sums (one read of each), and six (a second, partial read) with
+    // the next norm.
+    for (splits, normed) in [(4usize, false), (6, true)] {
         let part_rows = rows + 1;
         let parts = split_parts(g, splits, part_rows * hidden, 2.0);
         let mut yv = vec![0.0f32; rows * hidden];
@@ -780,28 +966,45 @@ pub fn mixer(g: &mut Lcg, streams: usize, hidden: usize, rank: usize, rows: usiz
         }
         let y2 = Matrix::from_vec(rows, hidden, yv);
         let mut h2 = h.clone();
-        combine(&mut h2, &y2, &mixed.beta);
+        combine(&mut h2, &y2, beta);
+        let norm2 = norm_weight(g, width);
         let mut a = Arena::default();
         let h_at = a.put(&bits(&h.data));
         let parts_at = a.put(&parts);
-        let beta_at = a.put(&bits(&mixed.beta.data));
+        let beta_at = a.put(&bits(&beta.data));
+        let norm = a.put(&norm2);
+        let hn_at = a.put(&vec![0x1111u16; rows * width]);
         let p = MixInParams {
             h: h_at,
             y_parts: parts_at,
             beta: beta_at,
+            norm: if normed { norm } else { 0 },
+            hn: if normed { hn_at } else { 0 },
             rows: u32_of(rows),
             streams: u32_of(streams),
             hidden: u32_of(hidden),
             source: MIX_PARTS,
             h_stride: u32_of(width),
             beta_stride: u32_of(streams),
+            hn_stride: if normed { u32_of(width) } else { 0 },
             splits: u32_of(splits),
             part_rows: u32_of(part_rows),
+            eps: EPS,
             ..MixInParams::default()
         };
-        let mut job = Job::new(format!("{label}: the combine from partial sums"), a);
+        let mut job = Job::new(
+            format!("{label}: the combine from {splits} partial sums"),
+            a,
+        );
         job.calls.push(Call::MixIn(p));
         job.expect("H", h_at, &bits(&h2.data));
+        if normed {
+            let mut want_hn = Vec::new();
+            for r in 0..rows {
+                want_hn.extend(bits(&zrms_grouped(h2.row(r), &norm2, hidden, EPS)));
+            }
+            job.expect("Hn", hn_at, &want_hn);
+        }
         jobs.push(job);
     }
     jobs
@@ -886,6 +1089,9 @@ pub fn ops(seed: u64) -> Vec<Job> {
     jobs.extend(mixer(&mut g, 4, 2048, 256, 3));
     jobs.extend(mixer(&mut g, 3, 200, 20, 2));
     jobs.extend(mixer(&mut g, 2, 7, 5, 1));
+    jobs.extend(mixer(&mut g, 2, 2500, 24, 2));
+    jobs.extend(mixer(&mut g, 3, 203, 128, 2));
+    jobs.extend(mixer(&mut g, 8, 40, 48, 1));
     jobs.push(mixer_norm_rows(&mut g, 4, 2048, 96));
     jobs.push(mixer_norm_rows(&mut g, 4, 1000, 400));
     jobs.push(dn_norm(&mut g, 3, 32, 128));
@@ -893,6 +1099,11 @@ pub fn ops(seed: u64) -> Vec<Job> {
     jobs.push(dn_norm(&mut g, 1, 5, 7));
     jobs.push(dn_widen(&mut g, 32));
     jobs.push(dn_widen(&mut g, 300));
+    jobs.extend(dn_step(&mut g));
+    jobs.extend(mixer_combine_rows(&mut g, 4, 2048, 1025));
+    jobs.extend(mixer_combine_rows(&mut g, 3, 203, 1024));
+    // The widest row: two pieces a thread in the vector form.
+    jobs.extend(mixer_combine_rows(&mut g, 2, 4096, 3));
     jobs
 }
 
@@ -963,11 +1174,38 @@ fn route_job(label: &str, spec: &MoeSpec, logits: &[f32]) -> Job {
     job
 }
 
-/// `route` with its normaliser summed in index order rather than the pinned order.
-fn route_index_order(spec: &MoeSpec, logits: &[f32]) -> Vec<f32> {
+/// The normaliser summed in index order.
+fn index_order_sum(p: &[f32]) -> f32 {
+    p.iter().fold(0.0f32, |acc, &v| acc + v)
+}
+
+/// The normaliser summed in the pinned order's 16 lanes and tree, but each lane over a
+/// contiguous run of the full chunks rather than every 16th value.
+fn contiguous_lanes_sum(p: &[f32]) -> f32 {
+    let full = p.len() / 16 * 16;
+    let run = full / 16;
+    let mut acc = [0.0f32; 16];
+    for (j, a) in acc.iter_mut().enumerate() {
+        for &v in &p[j * run..(j + 1) * run] {
+            *a += v;
+        }
+    }
+    let mut w = 8;
+    while w > 0 {
+        for j in 0..w {
+            acc[j] += acc[j + w];
+        }
+        w /= 2;
+    }
+    acc[0] + index_order_sum(&p[full..])
+}
+
+/// `route`'s weights (without the top-k norm) with its normaliser summed by `sum` rather
+/// than in the pinned order.
+fn route_sum_order(spec: &MoeSpec, logits: &[f32], sum: fn(&[f32]) -> f32) -> Vec<f32> {
     let m = logits.iter().fold(f32::NEG_INFINITY, |m, &v| m.max(v));
     let p: Vec<f32> = logits.iter().map(|&l| exp32(l - m)).collect();
-    let s = p.iter().fold(0.0f32, |acc, &v| acc + v);
+    let s = sum(&p);
     let chosen = route(spec, logits).experts;
     chosen.iter().map(|&e| bf16_round(p[e] / s)).collect()
 }
@@ -975,8 +1213,13 @@ fn route_index_order(spec: &MoeSpec, logits: &[f32]) -> Vec<f32> {
 /// Rows whose weights the normaliser's summation order decides: a certain first
 /// expert, the other picks at scattered magnitudes, and the rest each just under half
 /// a unit in the last place of 1, which a sum in index order drops and the pinned
-/// order keeps (searched for among such rows).
-fn order_sensitive_rows(g: &mut Lcg, spec: &MoeSpec, want: usize) -> Vec<f32> {
+/// order keeps (searched for among such rows, each against the order `sum`).
+fn order_sensitive_rows(
+    g: &mut Lcg,
+    spec: &MoeSpec,
+    want: usize,
+    sum: fn(&[f32]) -> f32,
+) -> Vec<f32> {
     let e = spec.num_experts;
     let mut out = Vec::new();
     let mut found = 0;
@@ -992,7 +1235,7 @@ fn order_sensitive_rows(g: &mut Lcg, spec: &MoeSpec, want: usize) -> Vec<f32> {
             row[1 + usize::try_from(g.below(e as u64 - 1)).unwrap()] =
                 bf16_round(5.0 + g.f32() * 7.0);
         }
-        if route(spec, &row).weights != route_index_order(spec, &row) {
+        if route(spec, &row).weights != route_sum_order(spec, &row, sum) {
             out.extend(row);
             found += 1;
         }
@@ -1030,7 +1273,8 @@ pub fn router(g: &mut Lcg) -> Vec<Job> {
         // Logits past the exponential's range: only the maximum subtracted keeps them.
         logits.extend((0..e).map(|_| bf16_round(96.0 + g.bf16(2.0))));
         if !norm {
-            logits.extend(order_sensitive_rows(g, &spec, 4));
+            logits.extend(order_sensitive_rows(g, &spec, 4, index_order_sum));
+            logits.extend(order_sensitive_rows(g, &spec, 4, contiguous_lanes_sum));
         }
         // Exactly tied probabilities across signs of zero.
         let mut row = vec![-0.0f32; e];
@@ -1331,11 +1575,13 @@ pub fn moe_block(
 }
 
 /// The block output's sum alone over expert outputs that cancel: large terms of both
-/// signs around small ones, distinguishing rank order from reverse and pairwise sums.
-/// The expectation is `moe`'s step 3 and 4 (`routed`, `σ`, the output) and
-/// `combine`, written out.
-pub fn moe_sum_order(g: &mut Lcg) -> Job {
-    let (rows, hidden, top_k, streams) = (5usize, 256usize, 6usize, 2usize);
+/// signs around small ones, distinguishing rank order from pairwise sums and, under
+/// sixteen terms, from the reverse.
+/// The expectation is `moe`'s step 3 and 4 (`routed`, `σ`, the output) and `combine`,
+/// written out, and the next norm. At the widest rows (eight streams of 4,096) the kernel
+/// stages the streams in two groups; at sixteen experts their terms fill the pinned
+/// order's lanes.
+pub fn moe_sum_order(g: &mut Lcg, rows: usize, hidden: usize, top_k: usize, streams: usize) -> Job {
     let width = streams * hidden;
     let m_pad = rows * top_k + 3;
     let mut y = vec![0.0f32; m_pad * hidden];
@@ -1388,8 +1634,16 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
             pairwise_differs |= routed != pairwise;
             out.row_mut(r)[i] = bf16_round(routed + bf16_round(sigma * z[r * hidden + i]));
         }
-        assert!(reverse_differs, "row {r} must distinguish a reverse sum");
-        assert!(pairwise_differs, "row {r} must distinguish a pairwise sum");
+        // Sixteen terms take the pinned order's halving tree, which a reversal mirrors
+        // onto itself: only a left-to-right sum (fewer terms) has a distinct reverse.
+        assert!(
+            reverse_differs || top_k == 16,
+            "top {top_k}, {streams} x {hidden}: row {r} must distinguish a reverse sum"
+        );
+        assert!(
+            pairwise_differs,
+            "top {top_k}, {streams} x {hidden}: row {r} must distinguish a pairwise sum"
+        );
     }
     let mut h1 = Matrix::from_vec(rows, width, h0.clone());
     combine(
@@ -1405,8 +1659,14 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
     let z_at = a.put(&bits(&z));
     let gate_at = a.put(&bits(&gate));
     let beta_at = a.put(&bits(&beta));
+    let norm: Vec<f32> = g.bf16s(width, 1.0).iter().map(|v| 1.0 + v).collect();
+    let norm_at = a.put(&norm);
+    let hn_at = a.put(&vec![0x5555u16; rows * width]);
     let status = a.put(&[0u32]);
-    let mut job = Job::new("moe, the output's sum over cancelling experts", a);
+    let mut job = Job::new(
+        format!("moe, the output's sum over cancelling experts, top {top_k}, {streams} x {hidden}"),
+        a,
+    );
     job.calls.push(Call::MoeFinalize(MoeFinalizeParams {
         h: h_at,
         y: y_at,
@@ -1415,6 +1675,9 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
         z: z_at,
         gate: gate_at,
         beta: beta_at,
+        norm: norm_at,
+        hn: hn_at,
+        hn_stride: u32_of(width),
         status,
         rows: u32_of(rows),
         streams: u32_of(streams),
@@ -1427,9 +1690,13 @@ pub fn moe_sum_order(g: &mut Lcg) -> Job {
         beta_stride: u32_of(streams),
         m_pad: u32_of(m_pad),
         eps: EPS,
-        ..MoeFinalizeParams::default()
     }));
     job.expect("H", h_at, &bits(&h1.data));
+    let mut hn = Vec::new();
+    for r in 0..rows {
+        hn.extend(bits(&zrms_grouped(h1.row(r), &norm, hidden, EPS)));
+    }
+    job.expect("Hn", hn_at, &hn);
     job.expect("status", status, &[0u32]);
     job
 }
@@ -1607,9 +1874,23 @@ pub fn moe_cases(seed: u64) -> Vec<Job> {
     jobs.push(moe_block(&mut g, 256, 256, 12, 4, 7));
     jobs.push(moe_block(&mut g, 2048, 512, 16, 8, 3));
     jobs.push(moe_block(&mut g, 128, 384, 3, 3, 40));
-    jobs.push(moe_sum_order(&mut g));
+    jobs.push(moe_sum_order(&mut g, 5, 256, 6, 2));
+    jobs.push(moe_sum_order(&mut g, 3, 4096, 16, 8));
+    jobs.push(moe_sum_order(&mut g, 2, 2048, 8, 4));
     jobs.extend(moe_invalid_pairs());
+    jobs.extend(moe_finalize_rows_cases(&mut g, 1025));
     jobs
+}
+
+/// The MoE finalize's cases at `rows` rows: the sum's order over the model's shape and
+/// over every lane of the pinned order with eight streams of 4,096, and an odd width
+/// whose norm has a tail.
+pub fn moe_finalize_rows_cases(g: &mut Lcg, rows: usize) -> Vec<Job> {
+    vec![
+        moe_sum_order(g, rows, 2048, 8, 4),
+        moe_sum_order(g, rows, 4096, 16, 8),
+        moe_sum_order(g, rows, 203, 6, 3),
+    ]
 }
 
 // ---- the sparse-attention indexer ----
@@ -1785,7 +2066,9 @@ fn index_chain(
     for (step, (start, rows, qk, q, sel, keys)) in steps.iter().enumerate() {
         let (start, rows) = (*start, *rows);
         let positions: Vec<u32> = (start..start + rows).map(u32_of).collect();
-        let tables: Vec<i32> = (0..rows).flat_map(|_| table.clone()).collect();
+        // The sequence's table after one that maps nothing, every row naming the second.
+        let mut tables = vec![-1i32; table.len()];
+        tables.extend_from_slice(&table);
         let raw_stride = (heads + 1) * dim + 8;
         let mut raw = vec![0x7777u16; rows * raw_stride];
         for r in 0..rows {
@@ -1796,6 +2079,7 @@ fn index_chain(
         let list_stride = ig.budget + 2;
         let pos_at = a.put(&positions);
         let tab_at = a.put(&tables);
+        let row_table_at = a.put(&vec![1u32; rows]);
         let raw_at = a.put(&raw);
         let q_at = a.put(&bits(q));
         let scores_at = a.put(&vec![f32::NAN; rows * score_stride]);
@@ -1820,6 +2104,7 @@ fn index_chain(
             group: u32_of(group),
             rotary: u32_of(ig.rotary),
             eps: EPS,
+            row_table: row_table_at,
         };
         calls.push(Call::IndexRaw(key));
         calls.push(Call::IndexCompress(key));
@@ -1843,7 +2128,8 @@ fn index_chain(
             group: u32_of(group),
             score_stride: u32_of(score_stride),
             root,
-            reserved: 0,
+            budget: u32_of(ig.budget),
+            row_table: row_table_at,
         }));
         calls.push(Call::IndexSelect(IndexSelectParams {
             scores: scores_at,
@@ -1871,7 +2157,10 @@ fn index_chain(
                 dim,
                 n,
             );
-            scores[r * score_stride..r * score_stride + n].copy_from_slice(&s);
+            // A dense row (its complete groups within the budget) is not scored.
+            if n > ig.budget {
+                scores[r * score_stride..r * score_stride + n].copy_from_slice(&s);
+            }
             let want = groups_of(&sel[r], group);
             let chosen: Vec<usize> = want
                 .iter()
@@ -2102,9 +2391,11 @@ impl KvPool {
         self.physical(pos / bs) * ig.layers * 2 * bs + pos % bs
     }
 
-    fn tables(&self, a: &mut Arena, rows: usize) -> u64 {
-        let all: Vec<i32> = (0..rows).flat_map(|_| self.table.clone()).collect();
-        a.put(&all)
+    /// The pool's table after one that maps nothing, and `rows` rows naming the second.
+    fn tables(&self, a: &mut Arena, rows: usize) -> (u64, u64) {
+        let mut all = vec![-1i32; self.table.len()];
+        all.extend_from_slice(&self.table);
+        (a.put(&all), a.put(&vec![1u32; rows]))
     }
 
     /// The layer's K plane in block 0 (its V plane a plane later) and the pool rows
@@ -2153,7 +2444,7 @@ impl KvPool {
         before[3..indices.len() - 2].fill(0xeeee_eeee);
         let indices_at = a.put(&before);
         let last_at = a.put(&last);
-        let tables = self.tables(a, rows);
+        let (tables, row_table) = self.tables(a, rows);
         let call = Call::ListPages(ListPagesParams {
             groups: at.groups,
             counts: at.counts,
@@ -2170,6 +2461,7 @@ impl KvPool {
             block_size: u32_of(ig.block_size),
             layers: u32_of(ig.layers),
             status: at.status,
+            row_table,
         });
         PagesAt {
             call,
@@ -2358,7 +2650,9 @@ pub fn index_unmapped(g: &mut Lcg) -> Job {
     let x_at = a.put(&vec![0x2b2bu16; 2 * per_block]);
     // Positions 11 (block 1, unmapped) and 3.
     let pos_at = a.put(&[11u32, 3]);
-    let tab_at = a.put(&[0i32, -1, 0, -1]);
+    // Both rows' sequence's table.
+    let tab_at = a.put(&[0i32, -1]);
+    let row_table_at = a.put(&[0u32, 0]);
     let raw = bits(&g.bf16s(rows * dim, 1.0));
     let raw_at = a.put(&raw);
     let norm = norm_weight(g, dim);
@@ -2389,6 +2683,7 @@ pub fn index_unmapped(g: &mut Lcg) -> Job {
         group: u32_of(group),
         rotary: 64,
         eps: EPS,
+        row_table: row_table_at,
     };
     job.calls.push(Call::IndexRaw(key));
     job.calls.push(Call::IndexCompress(key));
@@ -2410,7 +2705,8 @@ pub fn index_unmapped(g: &mut Lcg) -> Job {
         group: u32_of(group),
         score_stride: 4,
         root: 128f32.sqrt(),
-        reserved: 0,
+        budget: 0,
+        row_table: row_table_at,
     }));
     // Row 0 (position 11) writes nothing: its block is unmapped. Row 1 (position 3)
     // writes its raw key at slot 3 and closes group 0.
@@ -2453,6 +2749,7 @@ pub fn index_raw_unmapped(g: &mut Lcg) -> Job {
     let x_at = a.put(&vec![0x2b2bu16; per_block]);
     let pos_at = a.put(&[10u32]);
     let tab_at = a.put(&[0i32, -1]);
+    let a_row_table = a.put(&[0u32]);
     let raw_at = a.put(&bits(&g.bf16s(dim, 1.0)));
     let norm_at = a.put(&norm_weight(g, dim));
     let cos_at = a.put(&vec![1.0f32; 16 * 64]);
@@ -2478,6 +2775,7 @@ pub fn index_raw_unmapped(g: &mut Lcg) -> Job {
         group: 4,
         rotary: 64,
         eps: EPS,
+        row_table: a_row_table,
     }));
     job.expect("status", status, &[STATUS_BAD_INDEX]);
     job
@@ -2533,11 +2831,67 @@ pub fn index_cases(seed: u64) -> Vec<Job> {
             None,
         ),
     ];
+    // A prefill wide enough that its last rows' groups outnumber a block's threads, so
+    // that on one block a row (`index_scores_do_not_depend_on_the_blocks_a_row_takes`)
+    // a thread takes two of a row's groups; and five heads of 72 (each head's dot with
+    // a tail past its 16-wide chunks).
+    jobs.push(index_chain(
+        &mut g,
+        "index, a wide prefill",
+        &model,
+        &[1100, 1],
+        false,
+        None,
+    ));
+    jobs.push(index_chain(
+        &mut g,
+        "index, five heads of 72",
+        &IndexGeometry {
+            heads: 5,
+            dim: 72,
+            rotary: 24,
+            ..model
+        },
+        &[9, 1, 22],
+        false,
+        None,
+    ));
     jobs.extend(index_selections(&mut g));
     jobs.push(index_unmapped(&mut g));
     jobs.push(index_raw_unmapped(&mut g));
     jobs.extend(attend_cases(&mut g, &model));
     jobs
+}
+
+/// The indexer's chain at the model's heads, a prefill of 300 positions and then a step
+/// of `rows` rows for each of `rows_list`: the scores' forms side by side
+/// (`the_score_forms_are_one_on_the_device`).
+pub fn index_score_rows(seed: u64, rows_list: &[usize]) -> Vec<Job> {
+    let mut g = Lcg(seed);
+    let model = IndexGeometry {
+        hidden: 128,
+        heads: 4,
+        dim: 128,
+        group: 4,
+        budget: 3,
+        rotary: 64,
+        block_size: 8,
+        layer: 1,
+        layers: 3,
+    };
+    rows_list
+        .iter()
+        .map(|&rows| {
+            index_chain(
+                &mut g,
+                &format!("index, 300 positions then {rows} rows"),
+                &model,
+                &[300, rows],
+                false,
+                None,
+            )
+        })
+        .collect()
 }
 
 /// The attention over the indexer's selections: through `attention_mix` over prefill
@@ -2738,15 +3092,17 @@ fn attend_refused(g: &mut Lcg) -> Job {
     // Row 5's block 4 (positions 32 ..) unmapped, its group 9 there; row 11's block 0
     // mapped to the block just past the pool, row 12's to one whose pages are past
     // 32 bits.
-    let mut tables = Vec::new();
-    for r in 0..rows {
+    // Every other row shares the pool's table (table 0); rows 5, 11 and 12 have their own.
+    let mut tables = kv.table.clone();
+    let mut row_table = vec![0u32; rows];
+    for (r, (j, b)) in [
+        (5, (4, -1)),
+        (11, (0, i32::try_from(kv.blocks).unwrap())),
+        (12, (0, i32::MAX)),
+    ] {
         let mut t = kv.table.clone();
-        match r {
-            5 => t[4] = -1,
-            11 => t[0] = i32::try_from(kv.blocks).unwrap(),
-            12 => t[0] = i32::MAX,
-            _ => {}
-        }
+        t[j] = b;
+        row_table[r] = u32_of(tables.len() / t.len());
         tables.extend(t);
     }
     let at = SelectionAt {
@@ -2791,6 +3147,7 @@ fn attend_refused(g: &mut Lcg) -> Job {
             block_size: 8,
             layers: 1,
             status: at.status,
+            row_table: a.put(&row_table),
         }),
         indptr: indptr_at,
         indices: indices_at,
@@ -2820,5 +3177,971 @@ fn attend_refused(g: &mut Lcg) -> Job {
     job.expect("attention", out_at, &bits(&core));
     job.scratch(scores_at, rows * 2 * lcap * 4);
     job.expect("status", at.status, &[STATUS_BAD_INDEX]);
+    job
+}
+
+// ---- the DeltaNet's step around its recurrence ----
+
+/// The DeltaNet step's widths: key heads of 128, value heads of `v_dim`; `proj_pad`
+/// values end a projection row after its gates (5 leaves the rows off 16-byte words, 0
+/// keeps them on them when the rest is a multiple of 8).
+#[derive(Clone, Copy, Debug)]
+pub struct DnShape {
+    pub k_heads: usize,
+    pub v_heads: usize,
+    pub v_dim: usize,
+    pub proj_pad: usize,
+}
+
+impl DnShape {
+    fn key_dim(&self) -> usize {
+        self.k_heads * 128
+    }
+    fn cd(&self) -> usize {
+        2 * self.key_dim() + self.v_heads * self.v_dim
+    }
+    fn vdim(&self) -> usize {
+        self.v_heads * self.v_dim
+    }
+    fn ab(&self) -> usize {
+        2 * self.v_heads
+    }
+    /// The projection's row: the new rows (`cd`), `z` (`vdim`), the gates, and a few more.
+    fn proj(&self) -> usize {
+        self.cd() + self.vdim() + self.ab() + self.proj_pad
+    }
+}
+
+/// Where a run's three history rows lie.
+#[derive(Clone, Copy, Debug)]
+pub enum DnHist {
+    Zero,
+    Live(u32),
+    State(u32),
+}
+
+/// A run of the step: its history, its fold rows (tail rows) and its new rows' count.
+#[derive(Clone, Debug)]
+pub struct DnRun {
+    pub hist: DnHist,
+    pub fold: Vec<u32>,
+    pub new: u32,
+}
+
+// The plan's copy buffers (`program::buf`).
+const C_STATES: u32 = 0;
+const C_LIVE: u32 = 1;
+const C_TAIL: u32 = 2;
+const C_CONV: u32 = 3;
+const C_NEW: u32 = 4;
+const C_ZERO: u32 = 5;
+const A_TAIL: u32 = 0;
+const A_STAGED: u32 = 1;
+const A_NEW: u32 = 2;
+const PAD: u32 = 7;
+const BAD_INDEX: u32 = 4;
+const DN_STATE_ROWS: usize = 12;
+const DN_LIVE_ROWS: usize = 9;
+const DN_TAIL_ROWS: usize = 16;
+const DN_PAD_ROWS: usize = 64;
+
+/// A copy item: its source `(buffer, row)` and destination `(buffer, row)`.
+pub type CopyItem = ((u32, u32), (u32, u32));
+
+/// A step's buffers and lists in one arena, laid out as the plan lays them out.
+pub struct DnStep {
+    pub shape: DnShape,
+    pub arena: Arena,
+    /// Rows of each conv buffer and each gate buffer (host copies), by buffer.
+    conv_rows: Vec<Vec<Vec<f32>>>,
+    ab_rows: Vec<Vec<Vec<f32>>>,
+    /// The staging lists: (source, destination) items, and the window.
+    pub conv_items: Vec<CopyItem>,
+    pub ab_items: Vec<CopyItem>,
+    pub window: Vec<u32>,
+    /// Per run: its first staged position, its fold rows and new rows, and its first
+    /// token row.
+    pub runs: Vec<(u32, u32, u32, u32)>,
+    pub conv_w: Vec<f32>,
+    pub a_log: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    /// Addresses of the conv buffers and gate buffers (0 for none), and the projection.
+    pub conv_at: [u64; 8],
+    pub ab_at: [u64; 8],
+    pub proj_at: u64,
+    pub tokens: u32,
+}
+
+fn dn_rows_of(n: usize, width: usize, g: &mut Lcg, scale: f32) -> Vec<Vec<f32>> {
+    (0..n).map(|_| g.bf16s(width, scale)).collect()
+}
+
+fn flat(rows: &[Vec<f32>]) -> Vec<f32> {
+    rows.iter().flatten().copied().collect()
+}
+
+impl DnStep {
+    /// The step's buffers and staging lists for `runs`, the lists padded to `pad` more
+    /// items and positions (a rung's inert padding). `bad`: a conv item whose source is
+    /// set to a staged row.
+    pub fn new(
+        g: &mut Lcg,
+        shape: DnShape,
+        runs: &[DnRun],
+        pad: usize,
+        bad: Option<usize>,
+    ) -> DnStep {
+        let (cd, ab) = (shape.cd(), shape.ab());
+        let tokens: u32 = runs.iter().map(|r| r.new).sum();
+        let mut conv_items = Vec::new();
+        let mut ab_items = Vec::new();
+        let mut window = Vec::new();
+        let mut spans = Vec::new();
+        let (mut t, mut st, mut cv) = (0u32, 0u32, 0u32);
+        for r in runs {
+            let f = u32_of(r.fold.len());
+            for j in 0..3 {
+                let src = match r.hist {
+                    DnHist::Zero => (C_ZERO, j),
+                    DnHist::Live(s) => (C_LIVE, s * 3 + j),
+                    DnHist::State(b) => (C_STATES, b * 3 + j),
+                };
+                conv_items.push((src, (C_CONV, cv + j)));
+            }
+            for (j, &ti) in r.fold.iter().enumerate() {
+                let j = u32_of(j);
+                conv_items.push(((C_TAIL, ti), (C_CONV, cv + 3 + j)));
+                ab_items.push(((A_TAIL, ti), (A_STAGED, st + j)));
+            }
+            for j in 0..r.new {
+                conv_items.push(((C_NEW, t + j), (C_CONV, cv + 3 + f + j)));
+                ab_items.push(((A_NEW, t + j), (A_STAGED, st + f + j)));
+            }
+            window.extend((0..f + r.new).map(|j| cv + j));
+            spans.push((st, f, r.new, t));
+            t += r.new;
+            st += f + r.new;
+            cv += 3 + f + r.new;
+        }
+        if let Some(i) = bad {
+            conv_items[i].0 = (C_CONV, 0);
+        }
+        let real_conv = conv_items.len();
+        let real_ab = ab_items.len();
+        for _ in 0..pad {
+            let i = u32_of(conv_items.len());
+            conv_items.push(((PAD, i), (PAD, i)));
+            let i = u32_of(ab_items.len());
+            ab_items.push(((PAD, i), (PAD, i)));
+            window.push(0);
+        }
+        assert_eq!(real_ab, st as usize);
+        let mut conv_rows = vec![Vec::new(); 8];
+        conv_rows[C_STATES as usize] = dn_rows_of(DN_STATE_ROWS, cd, g, 4.0);
+        conv_rows[C_LIVE as usize] = dn_rows_of(DN_LIVE_ROWS, cd, g, 4.0);
+        conv_rows[C_TAIL as usize] = dn_rows_of(DN_TAIL_ROWS, cd, g, 4.0);
+        conv_rows[C_CONV as usize] = vec![vec![f32::from_bits(0x7f80_1234); cd]; real_conv];
+        conv_rows[C_ZERO as usize] = vec![vec![0.0; cd]; 3];
+        conv_rows[PAD as usize] = vec![vec![0.0; cd]; DN_PAD_ROWS];
+        let mut ab_rows = vec![Vec::new(); 8];
+        ab_rows[A_TAIL as usize] = dn_rows_of(DN_TAIL_ROWS, ab, g, 3.0);
+        ab_rows[A_STAGED as usize] = vec![vec![f32::from_bits(0x7f80_4321); ab]; real_ab];
+        let proj: Vec<f32> = g.bf16s(tokens as usize * shape.proj(), 4.0);
+        let conv_w = g.bf16s(cd * 4, 0.5);
+        let a_log = g.bf16s(shape.v_heads, 1.0);
+        let dt_bias = g.bf16s(shape.v_heads, 2.0);
+        let mut a = Arena::default();
+        let mut conv_at = [0u64; 8];
+        let mut ab_at = [0u64; 8];
+        for (b, rows) in conv_rows.iter().enumerate() {
+            if !rows.is_empty() && b != C_NEW as usize {
+                conv_at[b] = a.put(&flat(rows));
+            }
+        }
+        for (b, rows) in ab_rows.iter().enumerate() {
+            if !rows.is_empty() {
+                ab_at[b] = a.put(&flat(rows));
+            }
+        }
+        // The pad rows are one buffer at every width.
+        ab_at[PAD as usize] = conv_at[PAD as usize];
+        let proj_at = a.put(&bits(&proj));
+        conv_at[C_NEW as usize] = proj_at;
+        ab_at[A_NEW as usize] = proj_at + ((cd + shape.vdim()) * 2) as u64;
+        // Host copies of the new rows, as f32 (the widened values).
+        conv_rows[C_NEW as usize] = (0..tokens as usize)
+            .map(|r| proj[r * shape.proj()..r * shape.proj() + cd].to_vec())
+            .collect();
+        ab_rows[A_NEW as usize] = (0..tokens as usize)
+            .map(|r| {
+                let at = r * shape.proj() + cd + shape.vdim();
+                proj[at..at + ab].to_vec()
+            })
+            .collect();
+        ab_rows[PAD as usize] = vec![vec![0.0; ab]; DN_PAD_ROWS * cd / ab];
+        DnStep {
+            shape,
+            arena: a,
+            conv_rows,
+            ab_rows,
+            conv_items,
+            ab_items,
+            window,
+            runs: spans,
+            conv_w,
+            a_log,
+            dt_bias,
+            conv_at,
+            ab_at,
+            proj_at,
+            tokens,
+        }
+    }
+
+    /// Item `i`'s source row of `rows` (none: out of range or staged).
+    fn source(
+        rows: &[Vec<Vec<f32>>],
+        items: &[CopyItem],
+        staged: u32,
+        i: usize,
+    ) -> Option<Vec<f32>> {
+        let ((b, r), _) = *items.get(i)?;
+        if b == staged {
+            return None;
+        }
+        rows.get(b as usize)?.get(r as usize).cloned()
+    }
+
+    fn group(
+        &mut self,
+        items: &[CopyItem],
+        at: &[u64; 8],
+        rows: [u64; 8],
+        width: usize,
+    ) -> CopyGroup {
+        let col = |f: fn(&CopyItem) -> u32| items.iter().map(f).collect::<Vec<u32>>();
+        let src_buf = self.arena.put(&col(|it| it.0.0));
+        let src_row = self.arena.put(&col(|it| it.0.1));
+        let dst_buf = self.arena.put(&col(|it| it.1.0));
+        let dst_row = self.arena.put(&col(|it| it.1.1));
+        CopyGroup {
+            buf: *at,
+            rows,
+            src_buf,
+            src_row,
+            dst_buf,
+            dst_row,
+            width: u32_of(width),
+            items: u32_of(items.len()),
+        }
+    }
+
+    fn row_counts(rows: &[Vec<Vec<f32>>], new_rows: usize, new: u32) -> [u64; 8] {
+        let mut r = [0u64; 8];
+        for (b, v) in rows.iter().enumerate() {
+            r[b] = v.len() as u64;
+        }
+        r[new as usize] = new_rows as u64;
+        r
+    }
+
+    /// `eidola_qwen4_dn_in`'s launch over the step, writing its outputs into fresh arrays
+    /// (filled with `fill`), and what it must leave: the model crate's per-position values
+    /// and the staged rows.
+    pub fn dn_in(&mut self, fill: f32) -> (DnInParams, Vec<(String, u64, Vec<u8>)>) {
+        let s = self.shape;
+        let (cd, kd, vh) = (s.cd(), s.key_dim(), s.v_heads);
+        let positions = self.window.len();
+        let status = self.arena.put(&[0u32]);
+        let window = self.arena.put(&self.window.clone());
+        let conv_w = self.arena.put(&self.conv_w.clone());
+        let exp_a_log: Vec<f32> = self.a_log.iter().map(|&x| exp32(x)).collect();
+        let exp_at = self.arena.put(&exp_a_log);
+        let dt_at = self.arena.put(&self.dt_bias.clone());
+        let q_at = self.arena.put(&vec![fill; positions * kd]);
+        let k_at = self.arena.put(&vec![fill; positions * kd]);
+        let v_at = self.arena.put(&vec![fill; positions * s.vdim()]);
+        let beta_at = self.arena.put(&vec![fill; positions * vh]);
+        let alpha_at = self.arena.put(&vec![fill; positions * vh]);
+        let conv_items = self.conv_items.clone();
+        let ab_items = self.ab_items.clone();
+        let mut conv_counts = Self::row_counts(&self.conv_rows, self.tokens as usize, C_NEW);
+        conv_counts[PAD as usize] = DN_PAD_ROWS as u64;
+        let ab_counts = Self::row_counts(&self.ab_rows, self.tokens as usize, A_NEW);
+        let (conv_at, ab_at) = (self.conv_at, self.ab_at);
+        let conv = self.group(&conv_items, &conv_at, conv_counts, cd);
+        let abg = self.group(&ab_items, &ab_at, ab_counts, s.ab());
+        let p = DnInParams {
+            prep: eidola_engine_cuda::deltanet::DnPrepParams {
+                conv_in: 0,
+                window,
+                ab: 0,
+                conv_w,
+                exp_a_log: exp_at,
+                dt_bias: dt_at,
+                q: q_at,
+                k: k_at,
+                v: v_at,
+                beta: beta_at,
+                alpha: alpha_at,
+                positions: u32_of(positions),
+                k_heads: u32_of(s.k_heads),
+                v_heads: u32_of(vh),
+                k_dim: 128,
+                v_dim: u32_of(s.v_dim),
+                reserved: 0,
+            },
+            conv: DnRows {
+                g: conv,
+                half: C_NEW,
+                stride: u32_of(s.proj()),
+                staged: C_CONV,
+                reserved: 0,
+            },
+            ab: DnRows {
+                g: abg,
+                half: A_NEW,
+                stride: u32_of(s.proj()),
+                staged: A_STAGED,
+                reserved: 0,
+            },
+            status,
+        };
+        // The model crate's values at every position, padding included.
+        let (mut q, mut k, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut beta, mut alpha) = (Vec::new(), Vec::new());
+        let mut bad = false;
+        let zero_cd = vec![0.0f32; cd];
+        for pos in 0..positions {
+            let taps: Vec<Vec<f32>> = (0..4)
+                .map(|j| {
+                    let i = (self.window[pos] + j) as usize;
+                    Self::source(&self.conv_rows, &self.conv_items, C_CONV, i).unwrap_or_else(
+                        || {
+                            bad = true;
+                            zero_cd.clone()
+                        },
+                    )
+                })
+                .collect();
+            let mut hist: Vec<f32> = taps[..3].iter().flatten().copied().collect();
+            let mut c = vec![0.0f32; cd];
+            conv_step(&mut hist, &taps[3], &self.conv_w, &mut c);
+            for h in 0..s.k_heads {
+                let mut qh = c[h * 128..(h + 1) * 128].to_vec();
+                l2_normalise(&mut qh);
+                scale_query(&mut qh);
+                q.extend(qh);
+            }
+            for h in 0..s.k_heads {
+                let mut kh = c[kd + h * 128..kd + (h + 1) * 128].to_vec();
+                l2_normalise(&mut kh);
+                k.extend(kh);
+            }
+            v.extend_from_slice(&c[2 * kd..]);
+            let gate =
+                Self::source(&self.ab_rows, &self.ab_items, A_STAGED, pos).expect("a gate row");
+            for h in 0..vh {
+                let (b, a) = gates(gate[h], gate[vh + h], self.a_log[h], self.dt_bias[h]);
+                beta.push(b);
+                alpha.push(a);
+            }
+        }
+        let le32 = |x: &[f32]| le_bytes(x);
+        let mut want = vec![
+            ("queries".to_string(), q_at, le32(&q)),
+            ("keys".to_string(), k_at, le32(&k)),
+            ("values".to_string(), v_at, le32(&v)),
+            ("beta".to_string(), beta_at, le32(&beta)),
+            ("alpha".to_string(), alpha_at, le32(&alpha)),
+            (
+                "status".to_string(),
+                status,
+                le_bytes(&[
+                    if bad || self.conv_items.iter().any(|it| it.0.0 == C_CONV) {
+                        BAD_INDEX
+                    } else {
+                        0
+                    },
+                ]),
+            ),
+        ];
+        // The staged rows: each item's source, or (a staged source) what the row held.
+        let mut conv_staged = Vec::new();
+        for (i, it) in self.conv_items.iter().enumerate() {
+            if it.1.0 != C_CONV {
+                continue;
+            }
+            assert_eq!(it.1.1 as usize, i);
+            conv_staged.extend(
+                Self::source(&self.conv_rows, &self.conv_items, C_CONV, i)
+                    .unwrap_or_else(|| self.conv_rows[C_CONV as usize][i].clone()),
+            );
+        }
+        let ab_staged: Vec<f32> = (0..self.ab_rows[A_STAGED as usize].len())
+            .flat_map(|i| Self::source(&self.ab_rows, &self.ab_items, A_STAGED, i).unwrap())
+            .collect();
+        want.push((
+            "staged convolution rows".into(),
+            self.conv_at[C_CONV as usize],
+            le32(&conv_staged),
+        ));
+        want.push((
+            "staged gate rows".into(),
+            self.ab_at[A_STAGED as usize],
+            le32(&ab_staged),
+        ));
+        (p, want)
+    }
+}
+
+/// Runs of every kind: a live state's run of more than four positions with fold rows, a
+/// prefix hit resumed from a stored state with fold rows and new rows, a fresh sequence,
+/// a fold alone, and a run of no positions (its history staged alone).
+pub fn dn_runs() -> Vec<DnRun> {
+    vec![
+        DnRun {
+            hist: DnHist::Live(1),
+            fold: vec![5, 6],
+            new: 5,
+        },
+        DnRun {
+            hist: DnHist::State(2),
+            fold: vec![9, 10, 11],
+            new: 4,
+        },
+        DnRun {
+            hist: DnHist::Zero,
+            fold: vec![],
+            new: 6,
+        },
+        DnRun {
+            hist: DnHist::State(0),
+            fold: vec![1, 2],
+            new: 0,
+        },
+        DnRun {
+            hist: DnHist::Live(2),
+            fold: vec![],
+            new: 0,
+        },
+        DnRun {
+            hist: DnHist::Live(0),
+            fold: vec![14],
+            new: 1,
+        },
+    ]
+}
+
+/// `eidola_qwen4_dn_in` over `runs` against the model crate.
+pub fn dn_in(g: &mut Lcg, shape: DnShape, runs: &[DnRun], pad: usize, bad: Option<usize>) -> Job {
+    let mut step = DnStep::new(g, shape, runs, pad, bad);
+    let (p, want) = step.dn_in(f32::from_bits(0x7fc0_0bad));
+    let mut job = Job::new(
+        format!(
+            "DeltaNet step in, {shape:?}, {} positions, {pad} padding{}",
+            step.window.len(),
+            if bad.is_some() {
+                ", a staged source"
+            } else {
+                ""
+            }
+        ),
+        step.arena,
+    );
+    job.calls.push(Call::DnIn(p));
+    for (what, at, bytes) in want {
+        job.outputs.push(Output {
+            what,
+            at: usize::try_from(at - BASE).unwrap(),
+            want: bytes,
+        });
+    }
+    job
+}
+
+/// `eidola_qwen4_dn_out`: the copies (staged rows onto tail, live and state rows, a row
+/// onto itself) and the gated norm of output rows from scattered rows of `o`, against
+/// the copies and `gated_norm_with`. `bad`: an output row past `o`'s rows.
+pub fn dn_out(g: &mut Lcg, shape: DnShape, rows: usize, bad: bool) -> Job {
+    let (cd, ab, vd, vh) = (shape.cd(), shape.ab(), shape.v_dim, shape.v_heads);
+    let width = shape.vdim();
+    let staged = 10usize;
+    let conv_rows: Vec<Vec<Vec<f32>>> = vec![
+        dn_rows_of(DN_STATE_ROWS, cd, g, 4.0),
+        dn_rows_of(DN_LIVE_ROWS, cd, g, 4.0),
+        dn_rows_of(DN_TAIL_ROWS, cd, g, 4.0),
+        dn_rows_of(staged, cd, g, 4.0),
+    ];
+    let ab_rows: Vec<Vec<Vec<f32>>> = vec![
+        dn_rows_of(DN_TAIL_ROWS, ab, g, 3.0),
+        dn_rows_of(staged, ab, g, 3.0),
+    ];
+    let conv_items: Vec<CopyItem> = vec![
+        ((C_CONV, 4), (C_TAIL, 3)),
+        ((C_CONV, 5), (C_TAIL, 4)),
+        ((C_CONV, 0), (C_LIVE, 6)),
+        ((C_CONV, 1), (C_LIVE, 7)),
+        ((C_CONV, 2), (C_LIVE, 8)),
+        ((C_CONV, 7), (C_STATES, 9)),
+        ((C_TAIL, 2), (C_TAIL, 2)),
+    ];
+    let ab_items: Vec<CopyItem> = vec![((A_STAGED, 3), (A_TAIL, 3)), ((A_STAGED, 6), (A_TAIL, 4))];
+    let o: Vec<f32> = g.bf16s(staged * width, 3.0);
+    let o_rows: Vec<u32> = (0..rows).map(|r| u32_of((r * 3 + 2) % staged)).collect();
+    let zs = shape.proj();
+    let z = g.bf16s(rows * zs, 4.0);
+    let weight: Vec<f32> = (0..vd).map(|_| 1.0 + g.bf16(0.5)).collect();
+    let mut a = Arena::default();
+    let mut conv_at = [0u64; 8];
+    for (b, r) in conv_rows.iter().enumerate() {
+        conv_at[b] = a.put(&flat(r));
+    }
+    let mut ab_at = [0u64; 8];
+    ab_at[A_TAIL as usize] = a.put(&flat(&ab_rows[0]));
+    ab_at[A_STAGED as usize] = a.put(&flat(&ab_rows[1]));
+    let o_at = a.put(&o);
+    let mut o_rows_put = o_rows.clone();
+    if bad {
+        o_rows_put[rows / 2] = u32_of(staged);
+    }
+    let o_rows_at = a.put(&o_rows_put);
+    let z_at = a.put(&bits(&z));
+    let w_at = a.put(&weight);
+    let out_at = a.put(&vec![0x7777u16; rows * width]);
+    let status = a.put(&[0u32]);
+    let mut put_group = |items: &[CopyItem], at: [u64; 8], counts: [u64; 8], w: usize| {
+        let col = |f: fn(&CopyItem) -> u32| items.iter().map(f).collect::<Vec<u32>>();
+        CopyGroup {
+            buf: at,
+            rows: counts,
+            src_buf: a.put(&col(|it| it.0.0)),
+            src_row: a.put(&col(|it| it.0.1)),
+            dst_buf: a.put(&col(|it| it.1.0)),
+            dst_row: a.put(&col(|it| it.1.1)),
+            width: u32_of(w),
+            items: u32_of(items.len()),
+        }
+    };
+    let counts = |rows: &[Vec<Vec<f32>>]| {
+        let mut c = [0u64; 8];
+        for (b, r) in rows.iter().enumerate() {
+            c[b] = r.len() as u64;
+        }
+        c
+    };
+    let mut copy = eidola_engine_cuda::qwen::abi::CopyParams {
+        status,
+        groups: 2,
+        ..Default::default()
+    };
+    copy.group[0] = put_group(&conv_items, conv_at, counts(&conv_rows), cd);
+    copy.group[1] = put_group(&ab_items, ab_at, counts(&ab_rows), ab);
+    let p = DnOutParams {
+        copy,
+        norm: DnNormParams {
+            o: o_at,
+            z: z_at,
+            weight: w_at,
+            out: out_at,
+            rows: u32_of(rows),
+            v_heads: u32_of(vh),
+            v_dim: u32_of(vd),
+            z_stride: u32_of(zs),
+            eps: EPS,
+            reserved: 0,
+        },
+        o_rows: o_rows_at,
+        o_count: staged as u64,
+    };
+    let mut job = Job::new(
+        format!(
+            "DeltaNet step out, {shape:?}, {rows} rows{}",
+            if bad { ", an output row past o" } else { "" }
+        ),
+        a,
+    );
+    job.calls.push(Call::DnOut(p));
+    // The copies.
+    let mut conv_after = conv_rows.clone();
+    for &((sb, sr), (db, dr)) in &conv_items {
+        conv_after[db as usize][dr as usize] = conv_rows[sb as usize][sr as usize].clone();
+    }
+    for b in [C_STATES, C_LIVE, C_TAIL] {
+        job.expect(
+            format!("conv buffer {b}"),
+            conv_at[b as usize],
+            &flat(&conv_after[b as usize]),
+        );
+    }
+    let mut ab_after = ab_rows[0].clone();
+    for &((_, sr), (_, dr)) in &ab_items {
+        ab_after[dr as usize] = ab_rows[1][sr as usize].clone();
+    }
+    job.expect("gate tail", ab_at[A_TAIL as usize], &flat(&ab_after));
+    // The norm, a row from its position's row of `o` (a bad row's left as it was).
+    let mut want = vec![0.0f32; rows * width];
+    let mut out_bits = vec![0x7777u16; rows * width];
+    for r in 0..rows {
+        if bad && r == rows / 2 {
+            continue;
+        }
+        let from = o_rows[r] as usize;
+        for h in 0..vh {
+            let at = r * width + h * vd;
+            gated_norm_with(
+                &o[from * width + h * vd..from * width + (h + 1) * vd],
+                &z[r * zs + h * vd..r * zs + (h + 1) * vd],
+                &weight,
+                EPS,
+                sigmoid32,
+                &mut want[at..at + vd],
+            );
+        }
+        out_bits[r * width..(r + 1) * width]
+            .copy_from_slice(&bits(&want[r * width..(r + 1) * width]));
+    }
+    job.expect("out", out_at, &out_bits);
+    job.expect("status", status, &[if bad { BAD_INDEX } else { 0 }]);
+    job
+}
+
+/// Every case of the DeltaNet's step around its recurrence.
+pub fn dn_step(g: &mut Lcg) -> Vec<Job> {
+    let small = DnShape {
+        k_heads: 2,
+        v_heads: 4,
+        v_dim: 16,
+        proj_pad: 5,
+    };
+    let odd = DnShape {
+        k_heads: 1,
+        v_heads: 3,
+        v_dim: 100,
+        proj_pad: 5,
+    };
+    let model = DnShape {
+        k_heads: 16,
+        v_heads: 32,
+        v_dim: 128,
+        proj_pad: 5,
+    };
+    // The vector forms' 16-byte paths: rows on whole words.
+    let model_words = DnShape {
+        proj_pad: 0,
+        ..model
+    };
+    // Six key heads and twelve value heads: a short last block in each vector form.
+    let six = DnShape {
+        k_heads: 6,
+        v_heads: 12,
+        v_dim: 16,
+        proj_pad: 0,
+    };
+    let runs = dn_runs();
+    vec![
+        dn_in(g, small, &runs, 0, None),
+        dn_in(g, small, &runs, 5, None),
+        dn_in(g, odd, &runs, 2, None),
+        dn_in(g, model, &runs[..2], 1, None),
+        dn_in(g, model_words, &runs[..2], 0, None),
+        dn_in(g, six, &runs, 0, None),
+        dn_in(g, small, &runs, 0, Some(7)),
+        dn_out(g, small, 5, false),
+        dn_out(g, odd, 3, false),
+        dn_out(g, model, 2, false),
+        dn_out(g, model_words, 3, false),
+        dn_out(g, six, 4, false),
+        dn_out(g, small, 4, true),
+    ]
+}
+
+/// A sequence record's words (`QwDnSeq`).
+fn seq_words(s: &DnSeq) -> Vec<u32> {
+    let mut w = Vec::new();
+    let wide = |x: u64, w: &mut Vec<u32>| {
+        w.push(u32::try_from(x & 0xffff_ffff).unwrap());
+        w.push(u32::try_from(x >> 32).unwrap());
+    };
+    wide(s.src, &mut w);
+    wide(s.live, &mut w);
+    for &d in &s.write_dst {
+        wide(d, &mut w);
+    }
+    w.extend([s.first, s.count, s.out_from, s.live_after]);
+    w.extend(s.write_after);
+    w.extend([s.writes, s.reserved]);
+    w
+}
+
+/// A whole step around the recurrence: `eidola_qwen4_dn_in`, the fast recurrence, then
+/// `eidola_qwen4_dn_out`, whose copies rewrite the live rows and tail rows the same step
+/// read (each run's history after it onto its live rows, its new rows onto tail rows
+/// among those it folded), and whose norm reads the recurrence's output. No expected
+/// bytes: the device test holds the device's run to the host's.
+pub fn dn_chain(g: &mut Lcg) -> Job {
+    let shape = DnShape {
+        k_heads: 2,
+        v_heads: 4,
+        v_dim: 128,
+        proj_pad: 0,
+    };
+    let runs = vec![
+        DnRun {
+            hist: DnHist::Live(1),
+            fold: vec![5, 6],
+            new: 5,
+        },
+        DnRun {
+            hist: DnHist::State(2),
+            fold: vec![10, 11],
+            new: 4,
+        },
+        DnRun {
+            hist: DnHist::Live(0),
+            fold: vec![],
+            new: 6,
+        },
+    ];
+    let tails: [&[u32]; 3] = [&[5, 6, 7, 8, 9], &[10, 11, 12, 13], &[0, 1, 2, 3, 4, 14]];
+    let mut step = DnStep::new(g, shape, &runs, 0, None);
+    let (inp, _) = step.dn_in(f32::from_bits(0x7fc0_0bad));
+    let (cd, width) = (shape.cd(), shape.vdim());
+    let positions = step.window.len();
+    let mut seqs = Vec::new();
+    let (mut conv_items, mut ab_items, mut o_rows) = (Vec::new(), Vec::new(), Vec::new());
+    let mut cv = 0u32;
+    for (r, &(st, f, n, _)) in step.runs.clone().iter().enumerate() {
+        seqs.extend(seq_words(&DnSeq {
+            first: st,
+            count: f + n,
+            out_from: f,
+            live_after: f + n + 1,
+            ..DnSeq::default()
+        }));
+        if let DnHist::Live(slot) = runs[r].hist {
+            for j in 0..3 {
+                conv_items.push(((C_CONV, cv + f + n + j), (C_LIVE, slot * 3 + j)));
+            }
+        }
+        for j in 0..n {
+            let ti = tails[r][j as usize];
+            conv_items.push(((C_CONV, cv + 3 + f + j), (C_TAIL, ti)));
+            ab_items.push(((A_STAGED, st + f + j), (A_TAIL, ti)));
+            o_rows.push(st + f + j);
+        }
+        cv += 3 + f + n;
+    }
+    let seqs_at = step.arena.put(&seqs);
+    let o_at = step
+        .arena
+        .put(&vec![f32::from_bits(0x7fc0_0bad); positions * width]);
+    let rec = DnRecParams {
+        seqs: seqs_at,
+        q: inp.prep.q,
+        k: inp.prep.k,
+        v: inp.prep.v,
+        beta: inp.prep.beta,
+        alpha: inp.prep.alpha,
+        out: o_at,
+        state_offset: 0,
+        seq_count: u32_of(runs.len()),
+        k_heads: inp.prep.k_heads,
+        v_heads: inp.prep.v_heads,
+        k_dim: 128,
+        v_dim: inp.prep.v_dim,
+        reserved: 0,
+    };
+    let rows = o_rows.len();
+    let o_rows_at = step.arena.put(&o_rows);
+    let weight: Vec<f32> = (0..shape.v_dim).map(|_| 1.0 + g.bf16(0.5)).collect();
+    let w_at = step.arena.put(&weight);
+    let out_at = step.arena.put(&vec![0x7777u16; rows * width]);
+    let mut conv_at = step.conv_at;
+    conv_at[C_NEW as usize] = 0;
+    let mut conv_counts = DnStep::row_counts(&step.conv_rows, 0, C_NEW);
+    conv_counts[PAD as usize] = DN_PAD_ROWS as u64;
+    let mut ab_at = step.ab_at;
+    ab_at[A_NEW as usize] = 0;
+    let ab_counts = DnStep::row_counts(&step.ab_rows, 0, A_NEW);
+    let mut copy = eidola_engine_cuda::qwen::abi::CopyParams {
+        status: inp.status,
+        groups: 2,
+        ..Default::default()
+    };
+    copy.group[0] = step.group(&conv_items, &conv_at, conv_counts, cd);
+    copy.group[1] = step.group(&ab_items, &ab_at, ab_counts, shape.ab());
+    let out = DnOutParams {
+        copy,
+        norm: DnNormParams {
+            o: o_at,
+            z: step.proj_at + (cd * 2) as u64,
+            weight: w_at,
+            out: out_at,
+            rows: u32_of(rows),
+            v_heads: inp.prep.v_heads,
+            v_dim: inp.prep.v_dim,
+            z_stride: u32_of(shape.proj()),
+            eps: EPS,
+            reserved: 0,
+        },
+        o_rows: o_rows_at,
+        o_count: positions as u64,
+    };
+    let mut job = Job::new(
+        format!("DeltaNet step, {positions} positions, read and rewritten"),
+        step.arena,
+    );
+    job.calls
+        .extend([Call::DnIn(inp), Call::DnRec(rec), Call::DnOut(out)]);
+    job
+}
+
+/// Raw and group keys at independent, permuted blocks, including rows that do
+/// not close groups, inactive rows, invalid tables and non-finite values.
+pub fn index_compress_retained(dim: usize, group: usize, rows: usize) -> Job {
+    let mut a = Arena::default();
+    let mut g = Lcg(0x1c04);
+    let block_size = group * 2;
+    let layers = 3;
+    let x_len = rows * layers * (block_size + 2) * dim;
+    let mut values = bits(&g.bf16s(x_len, 2.0));
+    for (i, v) in values.iter_mut().enumerate() {
+        match i % 257 {
+            0 => *v = 0x8000,
+            1 => *v = 0x0001,
+            2 => *v = 0x7f80,
+            3 => *v = 0x7fc1,
+            _ => {}
+        }
+    }
+    let x = a.put(&values);
+    let raw = a.put(&vec![0u16; rows * (dim + 3)]);
+    let tables: Vec<i32> = (0..rows)
+        .map(|r| {
+            if r % 17 == 0 {
+                -1
+            } else {
+                i32::try_from(rows - 1 - r).unwrap()
+            }
+        })
+        .collect();
+    let positions: Vec<u32> = (0..rows)
+        .map(|r| {
+            if r % 13 == 0 {
+                u32::MAX
+            } else if r % 5 == 0 {
+                0
+            } else {
+                u32_of(group - 1)
+            }
+        })
+        .collect();
+    let rotary = dim / 2 * 2;
+    let p = IndexKeyParams {
+        raw,
+        x,
+        tables: a.put(&tables),
+        positions: a.put(&positions),
+        norm: a.put(&norm_weight(&mut g, dim)),
+        rope_cos: a.put(&g.bf16s(block_size * rotary.max(1), 1.0)),
+        rope_sin: a.put(&g.bf16s(block_size * rotary.max(1), 1.0)),
+        status: a.put(&[0u32]),
+        rows: u32_of(rows),
+        dim: u32_of(dim),
+        raw_stride: u32_of(dim + 3),
+        table_stride: 1,
+        layer: 1,
+        layers: u32_of(layers),
+        block_size: u32_of(block_size),
+        group: u32_of(group),
+        rotary: u32_of(rotary),
+        eps: EPS,
+        row_table: a.put(&(0..rows).map(u32_of).collect::<Vec<_>>()),
+    };
+    let mut job = Job::new(
+        format!("index compression dim {dim} group {group} rows {rows}"),
+        a,
+    );
+    job.calls.push(Call::IndexCompress(p));
+    job.expect("raw and compressed keys", x, &values);
+    job.expect("status", p.status, &[0u32]);
+    job
+}
+
+/// Selected page lists with malformed rows, missing mappings and overflow pages.
+pub fn list_pages_retained(rows: usize, groups: usize, page_size: usize) -> Job {
+    let mut a = Arena::default();
+    let key_off = usize::from(page_size == 1);
+    let end = 8 * (groups - 1) + 3;
+    let blocks = (end + key_off + 1).div_ceil(256);
+    let mut lists = Vec::new();
+    let mut counts = Vec::new();
+    for r in 0..rows {
+        let mut list: Vec<i32> = (0..groups).map(|g| i32::try_from(2 * g).unwrap()).collect();
+        if r % 11 == 2 {
+            list[0] = -1;
+        }
+        if r % 11 == 3 && groups > 1 {
+            list[groups - 1] = list[groups - 2];
+        }
+        lists.extend(list);
+        counts.push(u32_of(match r % 11 {
+            0 => 0,
+            1 => groups + 1,
+            _ => groups,
+        }));
+    }
+    let pages = groups * 4 / page_size;
+    let groups_at = a.put(&lists);
+    let counts_at = a.put(&counts);
+    let positions = a.put(&vec![u32_of(end); rows]);
+    let tables = a.put(
+        &(0..3 * blocks)
+            .map(|b| match b / blocks {
+                0 => i32::try_from(blocks - b - 1).unwrap(),
+                1 => -1,
+                _ => i32::MAX,
+            })
+            .collect::<Vec<_>>(),
+    );
+    let row_table = a.put(
+        &(0..rows)
+            .map(|r| {
+                if r % 17 == 0 {
+                    1u32
+                } else if r % 19 == 0 {
+                    2
+                } else {
+                    0
+                }
+            })
+            .collect::<Vec<_>>(),
+    );
+    let indptr = a.put(&(0..=rows).map(|r| u32_of(r * pages)).collect::<Vec<_>>());
+    let initial = vec![0x55555555u32; rows * pages];
+    let indices = a.put(&initial);
+    let status = a.put(&[0u32]);
+    let mut job = Job::new(format!("pages {rows} x {groups}, page {page_size}"), a);
+    job.calls.push(Call::ListPages(ListPagesParams {
+        groups: groups_at,
+        counts: counts_at,
+        positions,
+        tables,
+        indptr,
+        indices,
+        rows: u32_of(rows),
+        list_stride: u32_of(groups),
+        table_stride: u32_of(blocks),
+        group: 4,
+        key_off: u32_of(key_off),
+        page_size: u32_of(page_size),
+        block_size: 256,
+        layers: 10,
+        status,
+        row_table,
+    }));
+    job.expect("indices", indices, &initial);
+    job.expect("status", status, &[0u32]);
     job
 }

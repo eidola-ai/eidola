@@ -142,8 +142,16 @@ pub fn run(args: Args) -> Result<()> {
                 println!("    label       : {label}");
             }
             println!("    id          : {}", hex_lower(&id));
-            if let Some(fp) = &analysis.fingerprint {
-                println!("    fingerprint : {fp}");
+            if let Some(spki) = &analysis.spki {
+                use base64::Engine;
+                println!(
+                    "    fingerprint : {}",
+                    hex_lower(Sha256::digest(spki).as_slice())
+                );
+                println!(
+                    "    spki        : {}",
+                    base64::engine::general_purpose::STANDARD.encode(spki)
+                );
             }
             println!("    uri         : {uri}");
         }
@@ -159,30 +167,31 @@ pub fn run(args: Args) -> Result<()> {
 
     println!();
     println!("Next:");
-    println!("  1. pin the `fingerprint` of your signing key in");
-    println!("     releases/trust/trust-constants.json (trusted_attestant_fingerprints)");
-    println!("  2. export EIDOLA_ATTESTANT_COSIGN_KEY='<uri above>' and run `just release-attest`");
-    println!("     (it prompts for the PIN; the PIN never goes in the URI)");
+    println!("  1. pin the `spki` of your ECDSA-P384 signing key as `ecdsa_p384_spki` of your");
+    println!("     entry in releases/trust/trust-constants.json (trusted_attestants), beside the");
+    println!("     `ml_dsa_87_spki` that `release-tool ml-dsa public-key <key file>` prints");
+    println!("  2. export EIDOLA_ATTESTANT_COSIGN_KEY='<uri above>' and");
+    println!("     EIDOLA_ATTESTANT_ML_DSA_KEY='<key file>', then run `just release-attest`");
+    println!("     (it prompts for the PIN and the passphrase; neither goes in an argument)");
     Ok(())
 }
 
 struct Analysis {
     /// Human-readable algorithm name. The updater's canonical name
-    /// (`ECDSA-P256` / `ECDSA-P384` / `Ed25519`) when the key is
-    /// supported, else a descriptive label.
+    /// (`ECDSA-P384`) when the key is supported, else a descriptive label.
     algorithm: String,
-    /// `sha256(SPKI DER)` as lowercase hex — the value to pin in
-    /// `trusted_attestant_fingerprints`. `None` for keys whose algorithm
-    /// the updater rejects (pinning them would be useless).
-    fingerprint: Option<String>,
+    /// SubjectPublicKeyInfo DER — the value to pin as `ecdsa_p384_spki`.
+    /// `None` for keys whose algorithm the updater rejects (pinning them
+    /// would be useless).
+    spki: Option<Vec<u8>>,
     /// Whether the updater's verifier accepts this algorithm. Advisory;
     /// `attest` is authoritative.
     supported: bool,
 }
 
-/// Reconstruct the public key's SubjectPublicKeyInfo, classify it with the
-/// same routine the updater and `attest` use, and (for supported keys)
-/// compute the sha256 SPKI fingerprint to pin.
+/// Reconstruct the public key's SubjectPublicKeyInfo and classify it with
+/// the same routine the updater and `attest` use. Only an ECDSA-P384 key can
+/// be the hardware half of an attestant.
 fn analyze(
     key_type: Option<KeyType>,
     ec_params: &[u8],
@@ -194,20 +203,23 @@ fn analyze(
         None => {
             return Analysis {
                 algorithm: descriptive_label(key_type),
-                fingerprint: None,
+                spki: None,
                 supported: false,
             };
         }
     };
-    match eidola_app_core::updater::human_attestation::classify_attestant_spki_algorithm(&spki) {
-        Ok(algo) => Analysis {
-            algorithm: algo.name().to_string(),
-            fingerprint: Some(hex_lower(Sha256::digest(&spki).as_slice())),
+    use eidola_app_core::updater::human_attestation::{
+        AttestantKeyAlgorithm, classify_attestant_spki_algorithm,
+    };
+    match classify_attestant_spki_algorithm(&spki) {
+        Ok(AttestantKeyAlgorithm::EcdsaP384) => Analysis {
+            algorithm: AttestantKeyAlgorithm::EcdsaP384.name().to_string(),
+            spki: Some(spki),
             supported: true,
         },
-        Err(_) => Analysis {
+        _ => Analysis {
             algorithm: descriptive_label(key_type),
-            fingerprint: None,
+            spki: None,
             supported: false,
         },
     }
@@ -216,8 +228,8 @@ fn analyze(
 /// Best-effort label for keys we cannot offer as attestant keys.
 fn descriptive_label(key_type: Option<KeyType>) -> String {
     match key_type {
-        Some(KeyType::EC) => "ECDSA (unsupported curve)".into(),
-        Some(KeyType::EC_EDWARDS) => "Ed25519 (unreadable)".into(),
+        Some(KeyType::EC) => "ECDSA on a curve other than P-384 (unsupported)".into(),
+        Some(KeyType::EC_EDWARDS) => "Ed25519 (unsupported)".into(),
         Some(KeyType::RSA) => "RSA (unsupported)".into(),
         _ => "unknown / unsupported".into(),
     }
@@ -400,15 +412,16 @@ mod tests {
         assert!(uri.contains(";id=%0a%ff;"));
     }
 
-    /// The P-256 SPKI fixture committed for the human-attestation tests,
-    /// originally emitted by cosign/OpenSSL. Decoding it gives the
-    /// canonical DER our reconstruction must reproduce byte-for-byte.
-    fn fixture_spki_der() -> Vec<u8> {
+    /// A P-384 public key cosign emitted (the attestation crate's cosign
+    /// vector). Decoding it gives the canonical DER our reconstruction must
+    /// reproduce byte-for-byte.
+    const P384_PUB: &str = "../eidola-attestation/tests/fixtures/cosign-p384/key.pub";
+    /// A P-256 public key cosign emitted.
+    const P256_PUB: &str = "../eidola-app-core/tests/fixtures/human_attestation/cosign.pub";
+
+    fn fixture_spki_der(path: &str) -> Vec<u8> {
         use base64::Engine;
-        let pem = std::fs::read_to_string(
-            "../eidola-app-core/tests/fixtures/human_attestation/cosign.pub",
-        )
-        .expect("reading cosign.pub fixture");
+        let pem = std::fs::read_to_string(path).expect("reading a cosign public key fixture");
         let b64: String = pem
             .lines()
             .filter(|l| !l.starts_with("-----"))
@@ -423,7 +436,7 @@ mod tests {
         use der::{Any, Decode, Encode, asn1::BitString};
         use spki::SubjectPublicKeyInfo;
 
-        let reference = fixture_spki_der();
+        let reference = fixture_spki_der(P384_PUB);
         let parsed =
             SubjectPublicKeyInfo::<Any, BitString>::from_der(&reference).expect("parse fixture");
         let point = parsed.subject_public_key.raw_bytes();
@@ -443,21 +456,23 @@ mod tests {
     }
 
     #[test]
-    fn analyze_classifies_and_fingerprints_p256() {
-        let reference = fixture_spki_der();
+    fn analyze_offers_p384_keys_for_pinning() {
+        let reference = fixture_spki_der(P384_PUB);
         // Feed the SPKI via the CKA_PUBLIC_KEY_INFO path.
         let a = analyze(Some(KeyType::EC), &[], &[], &reference);
         assert!(a.supported);
-        assert_eq!(a.algorithm, "ECDSA-P256");
-        let expected_fp = hex_lower(Sha256::digest(&reference).as_slice());
-        assert_eq!(a.fingerprint.as_deref(), Some(expected_fp.as_str()));
+        assert_eq!(a.algorithm, "ECDSA-P384");
+        assert_eq!(a.spki.as_deref(), Some(reference.as_slice()));
     }
 
     #[test]
-    fn analyze_rejects_rsa() {
+    fn analyze_rejects_p256_and_rsa() {
+        let a = analyze(Some(KeyType::EC), &[], &[], &fixture_spki_der(P256_PUB));
+        assert!(!a.supported);
+        assert!(a.spki.is_none());
         let a = analyze(Some(KeyType::RSA), &[], &[], &[]);
         assert!(!a.supported);
-        assert!(a.fingerprint.is_none());
+        assert!(a.spki.is_none());
     }
 
     #[test]

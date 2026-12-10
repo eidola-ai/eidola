@@ -767,8 +767,8 @@ fn a_new_credential_fills_what_the_wallet_cannot() {
 // Issuance sizing)
 // ---------------------------------------------------------------------------
 
-/// A prompt whose hold on [`MockConfig::mimo_priced`]'s row is about
-/// 1,225,000 credits: past one denomination, so no single credential this
+/// A prompt whose hold on [`MockConfig::mimo_priced`]'s rates, in
+/// [`chat_harness::WIDE_CONTEXT_LENGTH`]'s window, is about 1,225,000 credits: past one denomination, so no single credential this
 /// client issues pays it. Each byte is about half a credit there (two thirds
 /// of a chargeable token at 0.75 credits a token), and the completion side
 /// holds the ladder's lowest rung, 24,576: a turn's ceiling is lowered as far
@@ -792,8 +792,8 @@ fn wallet_states(core: &AppCore) -> Vec<(String, i64)> {
 }
 
 /// REGRESSION: **a hold past one denomination is issued one denomination,
-/// never its own size, and is paid by a drain and a fill.** On the shipped
-/// MiMo row a long prompt holds about 1.2 denominations. The wallet holds
+/// never its own size, and is paid by a drain and a fill.** On MiMo's rates
+/// in a window wider than MiMo's a long prompt holds about 1.2 denominations. The wallet holds
 /// 100,000 and 600,000: no pair of them pays, and a credential sized to fill
 /// beside the first (the hold less 100,000) would be issued for exactly the
 /// share its spend then shows, linking the account to the request by amount.
@@ -804,6 +804,7 @@ fn a_large_hold_is_issued_one_denomination_and_paid_by_a_drain_and_a_fill() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             mimo_priced: true,
+            context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -899,6 +900,7 @@ fn a_hold_past_a_residual_and_one_denomination_is_refused_before_anything_is_iss
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             mimo_priced: true,
+            context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -951,6 +953,7 @@ fn an_empty_wallets_hold_past_one_denomination_is_refused() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             mimo_priced: true,
+            context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
             balance: 100 * DEFAULT_ALLOCATION_CREDITS,
             ..MockConfig::default()
         });
@@ -969,9 +972,57 @@ fn an_empty_wallets_hold_past_one_denomination_is_refused() {
     });
 }
 
-/// **A hold is fitted under one denomination before it is refused.** On the
-/// shipped MiMo row this prompt held at the model's whole output limit passes
-/// one denomination, which an empty wallet could not pay. The ceiling ladder
+/// **A prompt the byte contract counts past the model's window is held at the
+/// window**, as the gateway holds it, so it is payable. On a row priced and
+/// sized as Qwen4-35B-A3B (a 1,048,576-token window, a 65,536-token output
+/// limit, two prompt tiers), about 900,000 real tokens of prompt count more
+/// than three windows by bytes; held there the request would need more than
+/// two denominations and could never be paid. Held at the window with the
+/// whole output limit it is under one denomination: an empty wallet converts
+/// one and pays it, and the mock gateway's own worst case agrees.
+#[test]
+fn a_prompt_counted_past_the_window_is_held_at_the_window_and_paid() {
+    run(|| {
+        let tier = |gte: u64, prompt: u64, completion: u64| {
+            serde_json::json!({
+                "prompt_tokens_gte": gte,
+                "per_prompt_token": { "value": prompt, "scale_factor": 1_000_000u64 },
+                "per_completion_token": { "value": completion, "scale_factor": 1_000_000u64 },
+            })
+        };
+        let window = 1_048_576u64;
+        let (mock, core, _dir) = setup(MockConfig {
+            token_rates: Some((60_000, 360_000)),
+            prompt_tiers: vec![
+                tier(131_072, 410_000, 910_000),
+                tier(524_288, 630_000, 1_630_000),
+            ],
+            context_length: Some(window),
+            declared_max_output: Some(65_536),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        turn(&core, &"hello ".repeat(900_000), None, None);
+
+        let body = &mock.chat_bodies()[0];
+        let bound = contract_prompt_tokens(body);
+        assert!(bound > 3 * window, "{bound}");
+        assert_eq!(body["max_completion_tokens"], 65_536);
+        // 1,048,576 × 0.63 = 660,603; 65,536 × 1.63 = 106,824.
+        let hold = chat_harness::REQUEST_FEE + 660_603 + 106_824;
+        assert_eq!(mock.chat_charges()[0], Some(hold));
+        assert!(hold < DEFAULT_ALLOCATION_CREDITS as u128);
+        // Uncapped, the top tier alone would price the prompt past two
+        // denominations.
+        assert!(u128::from(bound) * 630_000 / 1_000_000 > 2 * DEFAULT_ALLOCATION_CREDITS as u128);
+        assert_eq!(mock.issued_amounts(), vec![DEFAULT_ALLOCATION_CREDITS]);
+        assert_eq!(mock.hold_mismatches(), 0);
+    });
+}
+
+/// **A hold is fitted under one denomination before it is refused.** On
+/// MiMo's rates in a window wider than MiMo's this prompt held at the model's
+/// whole output limit passes one denomination, which an empty wallet could not pay. The ceiling ladder
 /// lowers the ceiling a rung at a time while the hold would pass the
 /// denomination, so the turn asks for less output, holds less than one
 /// denomination, and is paid by the one issued for it: the ladder's fit and
@@ -981,6 +1032,7 @@ fn a_long_prompt_is_fitted_under_one_denomination_instead_of_refused() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             mimo_priced: true,
+            context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -2056,11 +2108,20 @@ fn a_credential_issued_just_before_its_key_stops_issuing_stays_spendable() {
         let deadline = config.key_deadline.clone();
         let (mock, core, _dir) = setup(config);
         with_account(&core);
-        let (issue_until, _) = deadline.issuing_ends_in(&core, 2, WEEK_SECS as u64, true);
+        // The first turn reads the key list before `issue_until`, which is
+        // whole seconds from a clock read: four seconds leaves at least three
+        // for a turn on a loaded machine.
+        let (issue_until, _) = deadline.issuing_ends_in(&core, 4, WEEK_SECS as u64, true);
 
+        let first = std::time::Instant::now();
         core.runtime()
             .block_on(core.chat("first".into(), MODEL.into(), None))
-            .expect("the first turn provisions and spends");
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the first turn provisions and spends ({:?} in): {e:?}",
+                    first.elapsed()
+                )
+            });
         assert_eq!(allocations(&core), 1);
 
         sleep_past_unix_secs(issue_until);
@@ -2096,9 +2157,11 @@ fn a_credential_lapses_its_spend_margin_before_the_keys_acceptance_deadline() {
         let deadline = config.key_deadline.clone();
         let (mock, core, _dir) = setup(config);
         with_account(&core);
-        // Issuing ends two seconds from now and acceptance one epoch later, at
-        // the spend deadline plus the margin: an epoch of margin + 1 seconds.
-        let (issue_until, _) = deadline.issuing_ends_in(&core, 2, (margin_secs() + 1) as u64, true);
+        // Issuing ends four seconds from now (whole seconds from a clock read,
+        // so at least three for the first turn on a loaded machine) and
+        // acceptance one epoch later, at the spend deadline plus the margin:
+        // an epoch of margin + 1 seconds.
+        let (issue_until, _) = deadline.issuing_ends_in(&core, 4, (margin_secs() + 1) as u64, true);
         let spend_until = issue_until + 1;
 
         core.runtime()
@@ -2248,9 +2311,11 @@ fn a_second_key_for_a_seen_epoch_is_refused_until_the_next_epoch() {
         let deadline = config.key_deadline.clone();
         let (mock, core, _dir) = setup(config);
         with_account(&core);
-        // An epoch boundary a few seconds from now, on week-long epochs (a
-        // key's acceptance has to outlast the spend margin).
-        let (boundary, calendar) = deadline.issuing_ends_in(&core, 6, WEEK_SECS as u64, false);
+        // An epoch boundary ten seconds from now, on week-long epochs (a
+        // key's acceptance has to outlast the spend margin): whole seconds
+        // from a clock read, so at least nine for the four requests below
+        // that must all land inside the epoch on a loaded machine.
+        let (boundary, calendar) = deadline.issuing_ends_in(&core, 10, WEEK_SECS as u64, false);
 
         let first = core
             .runtime()
@@ -12373,7 +12438,7 @@ fn a_request_that_never_left_releases_its_hold() {
 
 fn never_left_releases_its_hold(streaming: bool, socks: bool) {
     {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = tempfile::tempdir().expect("tempdir");
         let switch = std::sync::Arc::new(DialSwitch {
             armed: false.into(),
@@ -16149,11 +16214,12 @@ fn a_model_without_a_prefix_cache_attests_a_connection_per_turn() {
     });
 }
 
-/// **The chores, stranded-spend recovery, issuance and account calls each
-/// attest a connection of their own**, never riding the lineage's pooled ones,
-/// which carry the lineage's next turn as before.
+/// **The chores, stranded-spend recovery and issuance each attest a
+/// connection of their own**, never riding the lineage's pooled ones, which
+/// carry the lineage's next turn as before; an account call reaches the
+/// account service and attests nothing at the gateway.
 #[test]
-fn chores_recovery_issuance_and_account_calls_attest_connections_of_their_own() {
+fn chores_recovery_and_issuance_attest_connections_of_their_own() {
     run(|| {
         let (mock, shim, core, _dir) = shim_cache_setup(MockConfig {
             chat: ChatBehavior::OkBlockingNoInlineRefund,
@@ -16177,11 +16243,20 @@ fn chores_recovery_issuance_and_account_calls_attest_connections_of_their_own() 
                 "{what} attested a connection of its own"
             );
         };
-        opens("the account call", &|| {
-            core.runtime()
-                .block_on(core.account_balances("eidola"))
-                .expect("an account call");
-        });
+        let (attested, billed) = (shim.attestations(), mock.account_service_requests());
+        core.runtime()
+            .block_on(core.account_balances("eidola"))
+            .expect("an account call");
+        assert_eq!(
+            shim.attestations(),
+            attested,
+            "the account call left the gateway alone"
+        );
+        assert_eq!(
+            mock.account_service_requests(),
+            billed + 1,
+            "it reached the account service"
+        );
         opens("the recovery", &|| {
             let recovered = core
                 .runtime()
@@ -17234,4 +17309,361 @@ fn a_summary_header_timeout_keeps_a_recoverable_spend() {
         });
         assert_settled(&core);
     });
+}
+
+// ---------------------------------------------------------------------------
+// The account service, apart from the gateway
+// ---------------------------------------------------------------------------
+
+/// **Account requests reach only the account service the gateway names, and
+/// spends only the gateway**: an account call, an explicit conversion (debited
+/// at the account service, signed at the gateway) and a paid turn leave no
+/// account credentials at the gateway, no spend at the account service and
+/// nothing at the wrong host; and the gateway is asked where its account
+/// service is once, then the answer is kept.
+#[test]
+fn account_requests_reach_only_the_account_service_and_spends_only_the_gateway() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        rt.block_on(core.account_balances("eidola"))
+            .expect("an account call");
+        rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect("a conversion");
+        assert_eq!(mock.issuance_debits(), 1, "debited at the account service");
+        assert_eq!(mock.signature_requests(), 1, "signed at the gateway");
+        assert_eq!(
+            active_credentials(&core),
+            vec![(DEFAULT_ALLOCATION_CREDITS, 0)]
+        );
+        rt.block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
+            .expect("a paid turn");
+        assert!(mock.chat_spends().iter().any(Option::is_some), "it spent");
+        rt.block_on(core.account_portal("eidola"))
+            .expect("a portal link");
+        assert_eq!(
+            rt.block_on(core.account_service_url("eidola"))
+                .expect("named"),
+            mock.accounts_base_url
+        );
+        assert_eq!(mock.account_service_lookups(), 1, "asked once, then kept");
+        assert!(mock.account_service_requests() >= 3);
+        mock.assert_hosts_kept_apart();
+    });
+}
+
+/// **An account service the gateway names at an address this app will not
+/// use is refused before anything is sent to it**: plain `http` off this
+/// machine. Nothing is kept of the refusal: once the gateway names a usable
+/// one, it is used.
+#[test]
+fn an_account_service_named_at_an_unusable_address_is_refused() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        mock.advertise_account_service("http://accounts.example");
+        match rt.block_on(core.account_balances("eidola")) {
+            Err(AppError::Network { message }) => {
+                assert!(message.contains("will not use"), "{message}")
+            }
+            other => panic!("expected the address refused, got {other:?}"),
+        }
+        assert_eq!(
+            rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+                .map(|_| ())
+                .map_err(|e| matches!(e, AppError::Network { .. })),
+            Err(true),
+            "no conversion either"
+        );
+        assert_eq!(mock.account_service_requests(), 0, "nothing was sent to it");
+        assert_eq!(mock.issuance_requests(), 0);
+        assert!(credential_states(&core).is_empty(), "nothing was written");
+
+        mock.advertise_account_service(&mock.accounts_base_url.clone());
+        rt.block_on(core.account_balances("eidola"))
+            .expect("the usable one is used");
+        assert_eq!(mock.account_service_lookups(), 3);
+    });
+}
+
+/// **A gateway with no account service (`GET /v1/accounts` answers `503`)
+/// stops account calls and conversions before anything is written or sent
+/// to an account service**, and once it names one, it is asked again.
+#[test]
+fn a_gateway_without_an_account_service_stops_conversion_before_anything_is_written() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        mock.set_account_service_down(true);
+        assert!(matches!(
+            rt.block_on(core.account_balances("eidola")),
+            Err(AppError::Server { status: 503, .. })
+        ));
+        assert!(matches!(
+            rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS)),
+            Err(AppError::Server { status: 503, .. })
+        ));
+        assert_eq!(mock.account_service_requests(), 0);
+        assert!(credential_states(&core).is_empty(), "no pre-credential");
+
+        mock.set_account_service_down(false);
+        rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect("named now, the conversion goes through");
+        assert_eq!(mock.issuance_debits(), 1);
+    });
+}
+
+/// **A kept account service is forgotten when a request to it fails**, and
+/// the gateway is asked again before the next one.
+#[test]
+fn a_kept_account_service_is_asked_for_again_after_a_failure() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        let dead = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            format!("http://{}", listener.local_addr().expect("addr"))
+        };
+        mock.advertise_account_service(&dead);
+        rt.block_on(core.account_balances("eidola"))
+            .expect_err("nothing listens there");
+        assert_eq!(mock.account_service_lookups(), 1);
+
+        mock.advertise_account_service(&mock.accounts_base_url.clone());
+        rt.block_on(core.account_balances("eidola"))
+            .expect("asked again, and answered");
+        assert_eq!(
+            mock.account_service_lookups(),
+            2,
+            "the failed one was forgotten"
+        );
+        rt.block_on(core.account_balances("eidola"))
+            .expect("and kept");
+        assert_eq!(mock.account_service_lookups(), 2);
+    });
+}
+
+/// **The gateway's signature lost after the account was debited is recovered
+/// without a second debit**: the issuance stays pending, nothing new is
+/// converted beside it, and recovery asks both again under the same
+/// idempotency key, the account service answering from what it stored.
+#[test]
+fn a_lost_signature_is_recovered_without_a_second_debit() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        mock.issuance_knobs().lose_signature_next(1);
+        rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect_err("the signature never arrived");
+        assert_eq!(mock.issuance_debits(), 1);
+        assert_eq!(mock.signature_requests(), 1);
+        assert!(credential_states(&core).is_empty());
+
+        core.test_set_issuance_settle_age(std::time::Duration::ZERO);
+        let recovered = rt
+            .block_on(core.recover_pending_issuances("eidola"))
+            .expect("recovery")
+            .recovered;
+        assert_eq!(recovered.len(), 1, "the lost issuance came back");
+        assert_eq!(mock.issuance_requests(), 2, "authorized again");
+        assert_eq!(mock.issuance_debits(), 1, "and not debited again");
+        assert_eq!(mock.signature_requests(), 2, "signed again");
+        assert_eq!(
+            active_credentials(&core),
+            vec![(DEFAULT_ALLOCATION_CREDITS, 0)]
+        );
+        mock.assert_hosts_kept_apart();
+    });
+}
+
+/// **A signature the gateway refuses because the key no longer accepts
+/// spends (`409`) settles the issuance**: abandoned, never asked for again,
+/// and no bar to the next conversion.
+#[test]
+fn a_signature_refused_for_a_retired_key_is_abandoned() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        core.test_set_issuance_settle_age(std::time::Duration::ZERO);
+        mock.issuance_knobs().refuse_signing_with(Some(409));
+        assert!(matches!(
+            rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS)),
+            Err(AppError::Server { status: 409, .. })
+        ));
+        assert_eq!(mock.issuance_debits(), 1, "the debit had happened");
+        assert!(
+            rt.block_on(core.recover_pending_issuances("eidola"))
+                .expect("recovery")
+                .recovered
+                .is_empty()
+        );
+        assert_eq!(mock.issuance_requests(), 1, "never asked for again");
+
+        mock.issuance_knobs().refuse_signing_with(None);
+        rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect("the next conversion");
+        assert_eq!(mock.issuance_debits(), 2);
+        assert_eq!(
+            active_credentials(&core),
+            vec![(DEFAULT_ALLOCATION_CREDITS, 0)]
+        );
+    });
+}
+
+/// **A signature the gateway refuses at the authorization (`401`), for a
+/// request or authorization it cannot read (`400`, a disagreement with the
+/// account service that read and made them before it debited), or for now
+/// (`503`) is kept**, and signed once the gateway accepts it, with no second
+/// debit.
+#[test]
+fn a_signature_refused_for_now_is_kept_until_it_is_signed() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        core.test_set_issuance_settle_age(std::time::Duration::ZERO);
+        for status in [400, 401, 503] {
+            mock.issuance_knobs().refuse_signing_with(Some(status));
+            let _ = rt.block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS));
+            let _ = rt.block_on(core.recover_pending_issuances("eidola"));
+        }
+        assert_eq!(mock.issuance_debits(), 1, "one conversion, kept pending");
+        assert!(credential_states(&core).is_empty());
+
+        mock.issuance_knobs().refuse_signing_with(None);
+        let recovered = rt
+            .block_on(core.recover_pending_issuances("eidola"))
+            .expect("recovery")
+            .recovered;
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(mock.issuance_debits(), 1);
+        assert_eq!(
+            active_credentials(&core),
+            vec![(DEFAULT_ALLOCATION_CREDITS, 0)]
+        );
+    });
+}
+
+/// **Only Stripe's hosted checkout and billing pages are handed back to
+/// open**: a link to anywhere else, or to those hosts but not over plain
+/// `https` on its default port, is refused.
+#[test]
+fn only_stripes_hosted_payment_pages_are_handed_back() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        for refused in [
+            "https://evil.example/c/pay/cs_test",
+            "http://checkout.stripe.com/c/pay/cs_test",
+            "https://checkout.stripe.com.evil.example/c/pay",
+            "https://checkout.stripe.com:8443/c/pay",
+        ] {
+            mock.set_payment_url(refused);
+            assert!(
+                matches!(
+                    rt.block_on(core.account_checkout("eidola", "price_1".into())),
+                    Err(AppError::Network { .. })
+                ),
+                "checkout {refused}"
+            );
+            assert!(
+                matches!(
+                    rt.block_on(core.account_portal("eidola")),
+                    Err(AppError::Network { .. })
+                ),
+                "portal {refused}"
+            );
+        }
+        for allowed in [
+            "https://checkout.stripe.com/c/pay/cs_test_a1#fid=x",
+            "https://billing.stripe.com/p/session/test_1",
+        ] {
+            mock.set_payment_url(allowed);
+            let checkout = rt
+                .block_on(core.account_checkout("eidola", "price_1".into()))
+                .expect("checkout");
+            assert_eq!(checkout.url, allowed);
+            let portal = rt.block_on(core.account_portal("eidola")).expect("portal");
+            assert_eq!(portal.url, allowed);
+        }
+    });
+}
+
+/// Every request holds the maximum across its reachable schedules, including
+/// an undeclared resend. Both chat entry points present the exact hold.
+#[test]
+fn tiered_turns_and_refused_prefix_retries_hold_the_public_request_price() {
+    for streaming in [false, true] {
+        run(move || {
+            let mut fixture: serde_json::Value = serde_json::from_str(include_str!(
+                "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
+            ))
+            .unwrap();
+            // A declaration must lower the hold to be offered by the client.
+            fixture["prompt_tiers"][1]["per_completion_token"]["value"] = 16_000_000.into();
+            let config = MockConfig {
+                prompt_tiers: fixture["prompt_tiers"].as_array().unwrap().clone(),
+                context_length: Some(32768),
+                declared_max_output: Some(32768),
+                ..declaring_config(ChatBehavior::StreamingWithMetadataRefund)
+            };
+            let (mock, core, _dir) = setup(config);
+            with_account(&core);
+            let first = turn(&core, &"x".repeat(7000), None, None);
+            let issuances = mock.issuance_requests();
+            mock.refuse_next_declared("cached_prefix_missing");
+            let mut rx = core.subscribe_changes();
+            if streaming {
+                turn(&core, "Why?", Some(first.space_id.clone()), None);
+            } else {
+                core.runtime()
+                    .block_on(core.chat("Why?".into(), MODEL.into(), Some(first.space_id.clone())))
+                    .unwrap();
+            }
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 3);
+            assert!(contract_prompt_tokens(&bodies[0]) >= 4001);
+            let (cached, new) = declared_prefix(&bodies[1]).unwrap();
+            assert!(
+                cached + new < 4001,
+                "the declaration excludes the highest tier from its hold"
+            );
+            assert!(contract_prompt_tokens(&bodies[2]) >= 4001);
+            assert_eq!(declared_prefix(&bodies[2]), None);
+            let charges = mock.chat_charges();
+            for index in [0, 2] {
+                let bound = u128::from(contract_prompt_tokens(&bodies[index]));
+                let output = u128::from(bodies[index]["max_completion_tokens"].as_u64().unwrap());
+                assert_eq!(
+                    charges[index],
+                    Some(chat_harness::REQUEST_FEE + bound * 4 + output * 16)
+                );
+            }
+            assert_declarations_exact(&mock);
+            assert_eq!(mock.issuance_requests(), issuances);
+            assert!(spending_credentials(&core).is_empty());
+            let changes = drain(&mut rx);
+            for change in [
+                Change::Space(first.space_id),
+                Change::Record,
+                Change::Wallet("eidola".into()),
+            ] {
+                assert!(changes.contains(&change));
+            }
+            let models = core
+                .runtime()
+                .block_on(core.available_models("eidola"))
+                .unwrap();
+            let model = models.iter().find(|m| m.id == MODEL).unwrap();
+            assert_eq!(model.prompt_tiers.len(), 2);
+            assert_eq!(model.prompt_tiers[1].completion_credits_per_token, 16.0);
+        });
+    }
 }

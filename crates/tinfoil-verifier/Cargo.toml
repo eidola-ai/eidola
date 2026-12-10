@@ -42,6 +42,9 @@ getrandom = "0.4"
 # enclave, CLI on developer machine, etc.) can pick the source that fits its
 # environment without dragging the wrong dep into the others.
 rustls = { version = "0.23", default-features = false, features = ["std"] }
+# The provider attested connections are built on (`tls`), independent of the
+# process default.
+eidola-tls = { path = "../eidola-tls" }
 
 # Hashing. Pinned to 0.10 because the rsa crate's `VerifyingKey<D>`
 # bounds require `D: rsa::sha2::Digest`, which only resolves when our
@@ -129,9 +132,6 @@ platform-endorsements = ["dep:eidola-common", "dep:const-oid", "dep:spki", "dep:
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
 # The byte-pipe tests run against in-process shims (`tests/pipe.rs`).
 tinfoil-shim-mock = { path = "../tinfoil-shim-mock" }
-# The live and mock-shim tests install the RustCrypto provider, as production
-# callers do.
-rustls-rustcrypto = "0.1.0-pre.0"
 # Live integration tests pull in WebPKI roots so they can talk to a live
 # Tinfoil enclave. Production callers (eidola-server-gateway) bring their own.
 webpki-roots = "1"

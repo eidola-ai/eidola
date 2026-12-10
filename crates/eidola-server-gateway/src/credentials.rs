@@ -1,4 +1,8 @@
 //! Credential issuance: key management and credential endpoints.
+//!
+//! The gateway holds the issuer keys and signs, and keeps no account data:
+//! an issuance arrives with an authorization from the account service
+//! (`POST /v1/credentials/issue`), which did the debiting.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -6,7 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use anonymous_credit_tokens::{IssuanceRequest, Params, PrivateKey, Scalar, credit_to_scalar};
+use anonymous_credits::p384::{
+    IssuanceRequest, Params, PrivateKey, Scalar, credit_to_scalar, scalar_from_digest,
+};
 use axum::Json;
 use axum::extract::State;
 use base64::Engine;
@@ -19,12 +25,17 @@ use tracing::{info, warn};
 use utoipa::ToSchema;
 
 use crate::AppState;
-use crate::auth::{BasicAuth, RefundKey};
+use crate::auth::RefundKey;
 use crate::db;
 use crate::error::ServerError;
 use crate::helpers::system_time_to_iso_lossy;
 use crate::response::RefundInfo;
-use eidola_common::issuer_calendar::{EpochWindows, ISSUER_CALENDAR, rfc3339_utc};
+use eidola_common::issuance_authorization::{
+    AuthorizationError, IssuanceAuthorization, decode_issuance_request,
+};
+use eidola_common::issuer_calendar::{
+    EpochWindows, ISSUER_CALENDAR, RETENTION_PAST_ACCEPT_SECS, rfc3339_utc,
+};
 use eidola_common::spend_credentials::ACT_L;
 
 // ---------------------------------------------------------------------------
@@ -73,7 +84,7 @@ pub type KeyCache = Arc<RwLock<HashMap<[u8; 32], DecryptedIssuerKey>>>;
 /// window ends inside this one. A refund signed after `accept_until` carries
 /// no spendable value (it is a credential under the same, now-refusing key);
 /// signing it only keeps a response that began in time well-formed.
-pub const RETENTION_PAST_ACCEPT: Duration = Duration::from_secs(3600);
+pub const RETENTION_PAST_ACCEPT: Duration = Duration::from_secs(RETENTION_PAST_ACCEPT_SECS);
 
 const _: () = assert!(
     RETENTION_PAST_ACCEPT.as_secs() > 2 * db::MAX_CLOCK_SKEW.as_secs(),
@@ -414,7 +425,7 @@ impl LiveSpends {
     pub fn serve(self: &Arc<Self>, act: &crate::auth::ActSpend) -> LiveSpend {
         let entry = (
             hex::encode(act.issuer_key_hash),
-            act.spend_proof.nullifier().as_bytes().to_vec(),
+            act.spend_proof.nullifier().to_bytes().to_vec(),
         );
         *self
             .0
@@ -473,8 +484,8 @@ const SEALED_REFUND_NONCE_LEN: usize = 12;
 ///
 /// Layout: `version (1) || nonce (12) || ciphertext || tag (16)`, the
 /// plaintext being `stage (1) || CBOR` ([`RefundStage`]). The ciphertext is
-/// exactly as long as that, and the CBOR is fixed-size (four 32-byte scalars
-/// and a 32-byte point), so the length says nothing, and a provisional token
+/// exactly as long as that, and the CBOR is fixed-size (four 48-byte scalars
+/// and a 49-byte point), so the length says nothing, and a provisional token
 /// and a final one are the same length.
 pub struct SealedRefundToken(Vec<u8>);
 
@@ -622,7 +633,7 @@ pub async fn store_sealed_refund(
     issuer_key_id: &str,
     refund_cbor: &[u8],
 ) -> Result<(), ServerError> {
-    let nullifier = act.spend_proof.nullifier().as_bytes().to_vec();
+    let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
     let sealed = seal_refund_token(
         &act.refund_key,
         issuer_key_id,
@@ -686,7 +697,7 @@ pub async fn record_spends(
 ) -> Result<Option<Vec<SealedRefundToken>>, ServerError> {
     let nullifiers: Vec<Vec<u8>> = inputs
         .iter()
-        .map(|(act, _)| act.spend_proof.nullifier().as_bytes().to_vec())
+        .map(|(act, _)| act.spend_proof.nullifier().to_bytes().to_vec())
         .collect();
     let sealed = inputs
         .iter()
@@ -836,11 +847,11 @@ pub fn compute_request_context(key_hash: &[u8; 32]) -> Vec<u8> {
     ctx
 }
 
-/// Hash request_context bytes to a Scalar for use as the `ctx` parameter
-/// in ACT cryptographic operations.
+/// The `ctx` scalar of ACT operations under a key: the SHA-256 digest of its
+/// request_context bytes, read as a big-endian integer (always below the
+/// P-384 group order, so distinct digests give distinct scalars).
 pub fn request_context_to_scalar(request_context: &[u8]) -> Scalar {
-    let hash: [u8; 32] = Sha256::digest(request_context).into();
-    Scalar::from_bytes_mod_order(hash)
+    scalar_from_digest(&Sha256::digest(request_context).into())
 }
 
 /// Serialize a TokenChallenge structure.
@@ -1217,7 +1228,7 @@ fn verify_and_refund(
     key: &DecryptedIssuerKey,
     act: &crate::auth::ActSpend,
     t: Scalar,
-) -> Result<anonymous_credit_tokens::Refund, anonymous_credit_tokens::ErrorCode> {
+) -> Result<anonymous_credits::p384::Refund, anonymous_credits::p384::ErrorCode> {
     #[cfg(test)]
     verification_count::record(&act.spend_proof);
     key.secret_key
@@ -1273,7 +1284,7 @@ pub struct SignedRefund {
 impl SignedRefund {
     fn encode(
         act: &crate::auth::ActSpend,
-        refund: anonymous_credit_tokens::Refund,
+        refund: anonymous_credits::p384::Refund,
     ) -> Result<Self, ServerError> {
         let cbor = refund
             .to_cbor()
@@ -1305,7 +1316,7 @@ pub fn verify_and_sign_refused_refund(
     check_presented_context(key, act)?;
     // A charge that does not fit the credential's `L` bits (`ACT_L`) is no
     // valid proof's, and is refused unverified like one.
-    let share = anonymous_credit_tokens::scalar_to_credit::<ACT_L>(&act.spend_proof.charge())
+    let share = anonymous_credits::p384::scalar_to_credit::<ACT_L>(&act.spend_proof.charge())
         .map_err(|_| invalid_spend_proof())?;
     let t = credit_to_scalar::<ACT_L>(share - eidola_common::pricing::refused_charge(share))
         .map_err(|_| invalid_spend_proof())?;
@@ -1347,10 +1358,10 @@ pub(crate) mod verification_count {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
-    use anonymous_credit_tokens::SpendProof;
+    use anonymous_credits::p384::SpendProof;
 
-    fn counts() -> &'static Mutex<HashMap<[u8; 32], usize>> {
-        static COUNTS: OnceLock<Mutex<HashMap<[u8; 32], usize>>> = OnceLock::new();
+    fn counts() -> &'static Mutex<HashMap<Vec<u8>, usize>> {
+        static COUNTS: OnceLock<Mutex<HashMap<Vec<u8>, usize>>> = OnceLock::new();
         COUNTS.get_or_init(Default::default)
     }
 
@@ -1358,7 +1369,7 @@ pub(crate) mod verification_count {
         *counts()
             .lock()
             .unwrap()
-            .entry(proof.nullifier().to_bytes())
+            .entry(proof.nullifier().to_bytes().to_vec())
             .or_default() += 1;
     }
 
@@ -1367,7 +1378,7 @@ pub(crate) mod verification_count {
         counts()
             .lock()
             .unwrap()
-            .get(&proof.nullifier().to_bytes())
+            .get(proof.nullifier().to_bytes().as_slice())
             .copied()
             .unwrap_or(0)
     }
@@ -1423,13 +1434,6 @@ pub fn spawn_key_rotation_task(
                 Ok(n) => info!("pruned {n} nullifier(s) of retired issuer keys"),
                 Err(e) => warn!("nullifier pruning failed: {}", e),
             }
-            // A stored issuance response is useful only while a credential
-            // built from it could be spent, so it goes on the same deadline.
-            match db::prune_expired_issuances(&pool, RETENTION_PAST_ACCEPT).await {
-                Ok(0) => {}
-                Ok(n) => info!("pruned {n} stored issuance(s) of retired issuer keys"),
-                Err(e) => warn!("issuance pruning failed: {}", e),
-            }
         }
     });
 }
@@ -1443,7 +1447,7 @@ pub fn spawn_key_rotation_task(
 pub struct IssuerKeyResponse {
     /// Issuer key ID: hex-encoded SHA-256(pkI_serialized).
     pub id: String,
-    /// Base64url-encoded CBOR public key (compressed Ristretto255 point).
+    /// Base64url-encoded CBOR public key (compressed SEC1 P-384 point).
     pub public_key: String,
     /// Domain separator used for parameter generation.
     pub domain_separator: String,
@@ -1461,115 +1465,27 @@ pub struct ListKeysResponse {
     pub data: Vec<IssuerKeyResponse>,
 }
 
-/// Request body for `POST /v1/account/credentials`.
+/// Request body for `POST /v1/credentials/issue`.
 #[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
 pub struct IssueCredentialsRequest {
-    /// Base64-encoded CBOR `IssuanceRequest`.
+    /// Base64url-encoded (unpadded) CBOR `IssuanceRequest`: the blinded
+    /// request, exactly as it was sent to the account service.
     pub issuance_request: String,
-    /// Number of credits to issue.
-    pub credits: i64,
-    /// 64 lowercase hex digits (32 random bytes) the client chose for this
-    /// issuance and kept before sending it. A retry under the same key and the
-    /// same request receives the response the first attempt was given, with no
-    /// second debit; the same key with any other request is refused (`409`).
-    pub idempotency_key: String,
-    /// The issuer key the client expects to be signed under: the current
-    /// issuing key it read from `GET /v1/keys`. Refused (`409`) before any
-    /// debit when it is not the current key, so a credential is never paid for
-    /// under a key the client would not accept.
-    pub issuer_key_id: String,
+    /// The account service's issuance authorization for this request
+    /// (unpadded base64url), as it returned it.
+    pub authorization: String,
 }
 
-/// Response for `POST /v1/account/credentials`.
+/// Response for `POST /v1/credentials/issue`.
 #[derive(Serialize, ToSchema)]
 pub struct IssueCredentialsResponse {
-    /// Base64-encoded CBOR `IssuanceResponse`.
+    /// Base64url-encoded (unpadded) CBOR `IssuanceResponse`.
     pub issuance_response: String,
     /// Issuer key identifier: hex-encoded SHA-256(pkI_serialized).
     pub issuer_key_id: String,
     /// Number of credits issued.
     pub credits: i64,
-    /// Stable identity of this issuance and all ledger allocations funding it.
-    pub issuance_id: String,
-}
-
-/// Length in bytes of an issuance idempotency key.
-pub const IDEMPOTENCY_KEY_BYTES: usize = 32;
-
-/// An idempotency key from its wire form: exactly 64 lowercase hex digits.
-fn decode_idempotency_key(text: &str) -> Option<[u8; IDEMPOTENCY_KEY_BYTES]> {
-    if text.len() != IDEMPOTENCY_KEY_BYTES * 2
-        || !text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    let mut out = [0u8; IDEMPOTENCY_KEY_BYTES];
-    hex::decode_to_slice(text, &mut out).ok()?;
-    Some(out)
-}
-
-/// The digest an idempotent issuance is matched on: SHA-256 over a version
-/// tag, the CBOR issuance request (length-prefixed), the credit amount and the
-/// issuer key the client named. A retry under one idempotency key must agree
-/// on all of them to be answered from the stored response.
-pub fn issuance_request_digest(
-    issuance_cbor: &[u8],
-    credits: i64,
-    issuer_key_id: &str,
-) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"eidola-issuance-request-v1");
-    h.update((issuance_cbor.len() as u64).to_be_bytes());
-    h.update(issuance_cbor);
-    h.update(credits.to_be_bytes());
-    h.update(issuer_key_id.as_bytes());
-    h.finalize().into()
-}
-
-/// The response to return for an issuance already stored under the request's
-/// idempotency key, or the refusal when the stored one answered a different
-/// request.
-/// The refusal of an issuance whose named key has stopped issuing, decided
-/// under the account lock on the database clock: nothing was or will be
-/// debited under its idempotency key.
-fn key_retired() -> ServerError {
-    ServerError::Conflict {
-        message: "the named issuer key has stopped issuing".to_string(),
-    }
-}
-
-/// [`answer_stored`], setting `outcome` to `replayed`, or to `mismatch`
-/// when the idempotency key was used for another request.
-fn replay(
-    stored: db::StoredIssuance,
-    digest: &[u8; 32],
-    outcome: &mut &'static str,
-) -> Result<Json<IssueCredentialsResponse>, ServerError> {
-    let answer = answer_stored(stored, digest);
-    *outcome = if answer.is_ok() {
-        "replayed"
-    } else {
-        "mismatch"
-    };
-    answer
-}
-
-fn answer_stored(
-    stored: db::StoredIssuance,
-    digest: &[u8; 32],
-) -> Result<Json<IssueCredentialsResponse>, ServerError> {
-    if stored.request_digest.as_slice() != digest.as_slice() {
-        return Err(ServerError::Conflict {
-            message: "this idempotency key was already used for a different issuance request"
-                .to_string(),
-        });
-    }
-    Ok(Json(IssueCredentialsResponse {
-        issuance_response: URL_SAFE_NO_PAD.encode(&stored.issuance_response),
-        issuer_key_id: stored.issuer_key_id,
-        credits: stored.credits,
-        issuance_id: stored.issuance_id.to_string(),
-    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1627,161 +1543,131 @@ pub async fn list_keys(
     Ok(Json(ListKeysResponse { data }))
 }
 
-/// `POST /v1/account/credentials` — issue anonymous credentials (authenticated).
+/// `POST /v1/credentials/issue` — sign a blinded issuance request the
+/// account service authorized.
 ///
-/// Idempotent per `(account, idempotency_key)`: the first request debits and
-/// stores the signed response in one transaction, and a retry with the same
-/// key and request is answered from what was stored, so a response lost on the
-/// way back costs nothing. A stored issuance is answered before the terms gate
-/// and the current-key check, because it was already paid for. A key that is
-/// not current is refused with `409` only once the database, under the account
-/// lock, has it no longer issuing, so no attempt under the idempotency key can
-/// debit afterwards; otherwise `503`.
+/// The account service authenticates the account, applies its checks and
+/// debits it, then authenticates an authorization over the issuer key, the
+/// credits and the digest of the blinded request with HMAC-SHA256
+/// (`eidola_common::issuance_authorization`). This endpoint checks the tag
+/// under the one of `ISSUANCE_AUTHORIZATION_KEYS` the authorization names,
+/// recomputes the digest from the request presented, and signs under the
+/// named key while it still accepts spends. Nothing is stored: a replay of
+/// one authorization can only be answered for the same commitment, so it
+/// yields a credential with the same nullifier, which spends once.
 #[utoipa::path(
     post,
-    path = "/v1/account/credentials",
+    path = "/v1/credentials/issue",
     tag = "Linked",
     request_body = IssueCredentialsRequest,
-    security(("basic" = [])),
     responses(
-        (status = 200, description = "Credential issued, or the stored response to an earlier attempt under the same idempotency key", body = IssueCredentialsResponse),
-        (status = 400, description = "Invalid request", body = crate::types::ErrorResponse),
-        (status = 401, description = "Invalid credentials", body = crate::types::ErrorResponse),
-        (status = 402, description = "Insufficient credit balance", body = crate::types::ErrorResponse),
-        (status = 409, description = "The idempotency key was used for a different request, the named issuer key has stopped issuing, or the account is closing or closed; no new debit can occur under this key", body = crate::types::ErrorResponse),
-        (status = 428, description = "Terms acceptance required", body = crate::types::ErrorResponse),
-        (status = 503, description = "Credential issuance not configured, or the named issuer key is not yet this gateway's current issuing key; try again", body = crate::types::ErrorResponse),
+        (status = 200, description = "Credential issued", body = IssueCredentialsResponse),
+        (status = 400, description = "Malformed request or authorization", body = crate::types::ErrorResponse),
+        (status = 401, description = "The authorization is not made under an accepted key for this request", body = crate::types::ErrorResponse),
+        (status = 409, description = "The named issuer key no longer accepts spends", body = crate::types::ErrorResponse),
+        (status = 503, description = "Issuance is not configured, or the named issuer key does not issue yet; try again", body = crate::types::ErrorResponse),
     )
 )]
 pub async fn issue_credentials(
-    BasicAuth(account_id): BasicAuth,
     State(state): State<AppState>,
     Json(request): Json<IssueCredentialsRequest>,
 ) -> Result<Json<IssueCredentialsResponse>, ServerError> {
-    // Counted, never logged: an issuance is a per-request event on a linked
-    // route, and a timestamped line for each could be matched by time
-    // against the anonymous spends that follow.
+    // Counted, never logged: a timestamped line per issuance could be matched
+    // by time against the anonymous spends that follow.
     let mut outcome = "invalid";
-    let result = issue(&state, account_id, request, &mut outcome).await;
+    let result = issue(&state, request, &mut outcome).await;
     crate::telemetry::metrics::CREDENTIAL_ISSUANCE
         .add(1, &[opentelemetry::KeyValue::new("outcome", outcome)]);
+    if let Ok(Json(issued)) = &result {
+        crate::telemetry::metrics::CREDENTIAL_ISSUED_CREDITS.add(issued.credits as u64, &[]);
+    }
     result
 }
 
-/// [`issue_credentials`] for one authenticated request, setting `outcome` to
-/// the `credentials.issuance` label its answer is counted under.
+/// [`issue_credentials`] for one request, setting `outcome` to the
+/// `credentials.issuance` label its answer is counted under.
 async fn issue(
     state: &AppState,
-    account_id: uuid::Uuid,
     request: IssueCredentialsRequest,
     outcome: &mut &'static str,
 ) -> Result<Json<IssueCredentialsResponse>, ServerError> {
-    let master_key = &state.credential_master_key;
+    let Some(keys) = state.issuance_keys.as_ref() else {
+        *outcome = "unconfigured";
+        return Err(ServerError::ServiceUnavailable(
+            "credential issuance is not configured".to_string(),
+        ));
+    };
 
-    if request.credits <= 0 {
-        return Err(ServerError::BadRequest {
-            message: "credits must be greater than 0".to_string(),
-        });
-    }
-
-    // Like the refund key, the idempotency key's decode error says only what
-    // the wire form is, never anything about the value presented.
-    let idempotency_key = decode_idempotency_key(&request.idempotency_key).ok_or_else(|| {
+    // Bounded before it is decoded, and authorized before it is parsed: a
+    // request nobody paid for costs one HMAC over at most
+    // `MAX_ISSUANCE_REQUEST_LEN` bytes. Decode errors are discarded, not
+    // interpolated: their Display quotes the offending byte, its offset and
+    // the input length, all derived from the client-supplied blob.
+    let issuance_cbor = decode_issuance_request(&request.issuance_request).ok_or_else(|| {
         ServerError::BadRequest {
-            message: format!(
-                "idempotency_key must be {} lowercase hex digits",
-                IDEMPOTENCY_KEY_BYTES * 2
-            ),
+            message: "issuance_request is not a bounded base64url string".to_string(),
+        }
+    })?;
+    let authorization = IssuanceAuthorization::decode(&request.authorization).map_err(|_| {
+        ServerError::BadRequest {
+            message: "malformed issuance authorization".to_string(),
         }
     })?;
 
-    // Both decode errors are discarded, not interpolated: their Display
-    // quotes the offending byte, its offset, and the input length — all
-    // derived from the client-supplied blob (`auth.rs` sets the same
-    // pattern for the spend-proof decode).
-    let issuance_cbor = URL_SAFE_NO_PAD
-        .decode(&request.issuance_request)
-        .map_err(|_| ServerError::BadRequest {
-            message: "invalid base64 in issuance_request".to_string(),
+    authorization
+        .verify(keys, &issuance_cbor)
+        .map_err(|e| match e {
+            AuthorizationError::Malformed => ServerError::BadRequest {
+                message: "malformed issuance authorization".to_string(),
+            },
+            AuthorizationError::UnknownKey | AuthorizationError::BadTag => {
+                *outcome = "unauthorized";
+                ServerError::Unauthorized {
+                    message: "issuance authorization does not cover this request".to_string(),
+                }
+            }
         })?;
-
     let issuance_request =
         IssuanceRequest::from_cbor(&issuance_cbor).map_err(|_| ServerError::BadRequest {
             message: "invalid CBOR issuance request".to_string(),
         })?;
 
-    let credit_scalar = credit_to_scalar::<ACT_L>(request.credits as u128).map_err(|e| {
-        ServerError::BadRequest {
-            message: format!("invalid credit amount: {}", e),
-        }
-    })?;
-
-    let digest = issuance_request_digest(&issuance_cbor, request.credits, &request.issuer_key_id);
+    let credits = authorization.credits();
+    let credit_scalar =
+        credit_to_scalar::<ACT_L>(credits as u128).map_err(|_| ServerError::BadRequest {
+            message: "invalid credit amount".to_string(),
+        })?;
     *outcome = "failed";
 
-    // A retry of an issuance already paid for is answered from what was
-    // stored, whatever has changed since: the terms in force, the current key.
-    if let Some(stored) =
-        db::find_credential_issuance(&state.db_pool, account_id, &idempotency_key).await?
-    {
-        return replay(stored, &digest, outcome);
-    }
-
-    let key_hash = ensure_keys(&state.credential_key_cache, master_key, &state.db_pool).await?;
-
-    let key_id = hex::encode(key_hash);
-
-    // The client verifies the response against the key it named and refuses
-    // any other, so signing under another key would debit for a credential it
-    // will never store. An attempt under this idempotency key may still be in
-    // flight past this check (it passed while the key was current and stalled
-    // since), so the refusal is decided under the account lock, on the
-    // database clock `record_credential_issuance` debits on: a key that has
-    // stopped issuing there can never again be debited for, which makes the
-    // `409` final for the client and a retry arriving after its stored
-    // response was pruned safe. A key the database still has issuing is a
-    // disagreement of clocks or caches, and is answered as one to try again.
-    if request.issuer_key_id != key_id {
-        return match db::resolve_issuance_off_current_key(
-            &state.db_pool,
-            account_id,
-            &idempotency_key,
-            &request.issuer_key_id,
-        )
-        .await?
-        {
-            db::OffCurrentKey::Stored(stored) => replay(stored, &digest, outcome),
-            db::OffCurrentKey::Retired => {
-                *outcome = "key_retired";
-                Err(key_retired())
-            }
-            db::OffCurrentKey::Issuing => {
-                *outcome = "key_pending";
-                Err(ServerError::ServiceUnavailable(
-                    "the named issuer key is not this gateway's current issuing key yet"
-                        .to_string(),
-                ))
-            }
-        };
-    }
-
-    // Conversion is a gated operation: the account must have accepted the
-    // currently required terms/privacy versions (no-op when unconfigured).
-    // After the key check, so a retry under a retired key is answered with
-    // the final refusal whatever the terms in force.
-    crate::account::ensure_terms_accepted(state, account_id)
-        .await
-        .inspect_err(|e| {
-            if matches!(e, ServerError::TermsAcceptanceRequired { .. }) {
-                *outcome = "terms_required";
-            }
-        })?;
+    let key_hash = authorization.issuer_key_id();
+    hold_issuing_key(state, &key_hash, outcome).await?;
 
     let issuance_response = {
+        let now = SystemTime::now();
         let cache = state.credential_key_cache.read().await;
-        let key = cache.get(&key_hash).ok_or_else(|| {
-            ServerError::Internal("current key evicted from cache unexpectedly".to_string())
+        let key = usable_key(&cache, &key_hash, KeyUse::Spend, now).map_err(|_| {
+            *outcome = "key_retired";
+            key_no_longer_accepts_spends()
         })?;
+        // Only a key whose issue window has opened: the account service checks
+        // that on the database clock before it debits, and the gateway holds
+        // the next epoch's key, listed a whole epoch early, which signing under
+        // would give a credential spendable for that much longer. Past the
+        // window is allowed, so a retry that crosses into the next epoch still
+        // completes what was paid for.
+        if now + db::MAX_CLOCK_SKEW < key.issue_from {
+            *outcome = "key_pending";
+            return Err(ServerError::ServiceUnavailable(
+                "the named issuer key does not issue yet".to_string(),
+            ));
+        }
+        // Never a key that shares its epoch with another: see
+        // `sole_key_for_epoch`.
+        if sole_key_for_epoch(&cache, key.epoch)? != Some(key_hash) {
+            return Err(ServerError::Internal(
+                "the named issuer key is not its epoch's only key".to_string(),
+            ));
+        }
         key.secret_key
             .issue::<ACT_L>(
                 &key.params,
@@ -1790,68 +1676,66 @@ async fn issue(
                 key.request_context_scalar,
                 OsRng,
             )
-            .map_err(|e| {
+            .map_err(|_| {
                 *outcome = "invalid";
                 ServerError::BadRequest {
-                    message: format!("issuance failed: {}", e),
+                    message: "issuance failed".to_string(),
                 }
             })?
     };
-
     let response_cbor = issuance_response
         .to_cbor()
         .map_err(|e| ServerError::Internal(format!("failed to encode issuance response: {}", e)))?;
 
-    // The decision that debits, under the account lock: an attempt under the
-    // same key that committed while this one was signing is found here, and
-    // its response returned instead of a second debit.
-    let issuance_id = match db::record_credential_issuance(
-        &state.db_pool,
-        account_id,
-        &idempotency_key,
-        &digest,
-        &key_id,
-        request.credits,
-        &response_cbor,
-    )
-    .await?
-    {
-        db::IssuanceRecord::Issued { issuance_id } => issuance_id,
-        db::IssuanceRecord::Stored(stored) => return replay(stored, &digest, outcome),
-        db::IssuanceRecord::Retired => {
-            *outcome = "key_retired";
-            return Err(key_retired());
-        }
-        db::IssuanceRecord::Closed => {
-            *outcome = "closed";
-            return Err(ServerError::Conflict {
-                message: "account is closing or closed".into(),
-            });
-        }
-        db::IssuanceRecord::Insufficient => {
-            *outcome = "insufficient";
-            let available = match db::get_available_balance(&state.db_pool, account_id).await {
-                Ok(v) => v,
-                Err(e) => {
-                    warn!("failed to fetch balance for 402 response: {e}");
-                    0
-                }
-            };
-            return Err(ServerError::PaymentRequired {
-                message: "insufficient balance".to_string(),
-                available,
-            });
-        }
-    };
-
     *outcome = "issued";
-
     Ok(Json(IssueCredentialsResponse {
         issuance_response: URL_SAFE_NO_PAD.encode(&response_cbor),
-        issuer_key_id: key_id,
-        credits: request.credits,
-        issuance_id: issuance_id.to_string(),
+        issuer_key_id: hex::encode(key_hash),
+        credits,
     }))
+}
+
+fn key_no_longer_accepts_spends() -> ServerError {
+    ServerError::Conflict {
+        message: "the named issuer key no longer accepts spends".to_string(),
+    }
+}
+
+/// Make sure the key an authorization names is cached here and still accepts
+/// spends: from the cache, or else read from the database and authenticated
+/// ([`cache_key`]) before its deadline is read. A key the database does not
+/// hold has been pruned (the account service authorizes only keys it reads
+/// there, and pruning comes only after a key stops accepting spends), so it is
+/// refused as retired.
+async fn hold_issuing_key(
+    state: &AppState,
+    key_hash: &[u8; 32],
+    outcome: &mut &'static str,
+) -> Result<(), ServerError> {
+    let now = SystemTime::now();
+    let accept_until = {
+        let cache = state.credential_key_cache.read().await;
+        cache.get(key_hash).map(|key| key.accept_until)
+    };
+    let accept_until = match accept_until {
+        Some(accept_until) => accept_until,
+        None => {
+            let Some(row) =
+                db::get_issuer_key_by_hash(&state.db_pool, key_hash, RETENTION_PAST_ACCEPT).await?
+            else {
+                *outcome = "key_retired";
+                return Err(key_no_longer_accepts_spends());
+            };
+            let mut cache = state.credential_key_cache.write().await;
+            let hash = cache_key(&mut cache, &state.credential_master_key, &row)?;
+            cache[&hash].accept_until
+        }
+    };
+    if !key_usable(accept_until, KeyUse::Spend, now) {
+        *outcome = "key_retired";
+        return Err(key_no_longer_accepts_spends());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1979,7 +1863,7 @@ pub(crate) async fn recover_presented_refund(
     };
 
     let key_id = hex::encode(act.issuer_key_hash);
-    let nullifier_bytes = act.spend_proof.nullifier().as_bytes().to_vec();
+    let nullifier_bytes = act.spend_proof.nullifier().to_bytes().to_vec();
 
     // Check if the nullifier was already recorded (original request arrived).
     if let Some(sealed) = db::get_refund_token(&state.db_pool, &key_id, &nullifier_bytes).await? {
@@ -2466,7 +2350,7 @@ pub(crate) mod tests {
 
     // --- Key deadlines ---
 
-    use anonymous_credit_tokens::{CreditToken, PreIssuance, PublicKey, scalar_to_credit};
+    use anonymous_credits::p384::{CreditToken, PreIssuance, PublicKey, scalar_to_credit};
 
     const HOUR: Duration = Duration::from_secs(3600);
     pub(crate) const DAY: Duration = Duration::from_secs(86400);
@@ -2526,7 +2410,7 @@ pub(crate) mod tests {
         key: &DecryptedIssuerKey,
         credits: u128,
         charge: u128,
-    ) -> (crate::auth::ActSpend, anonymous_credit_tokens::PreRefund) {
+    ) -> (crate::auth::ActSpend, anonymous_credits::p384::PreRefund) {
         let token = credential(key, credits);
         let (spend_proof, pre_refund) = token
             .prove_spend::<ACT_L>(
@@ -2697,7 +2581,7 @@ pub(crate) mod tests {
         for at in [now, now + HOUR + Duration::from_secs(60)] {
             let (refund_cbor, key_id) = sign_refund(&cache, &act, 7, at).unwrap();
             assert_eq!(key_id, hex::encode(old_hash));
-            let refund = anonymous_credit_tokens::Refund::from_cbor(&refund_cbor).unwrap();
+            let refund = anonymous_credits::p384::Refund::from_cbor(&refund_cbor).unwrap();
             let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
             let token = pre_refund
                 .to_credit_token::<ACT_L>(&params, &act.spend_proof, &refund, &old_public)
@@ -2814,7 +2698,7 @@ pub(crate) mod tests {
 
     // --- Refund-token sealing ---
 
-    use anonymous_credit_tokens::{PreRefund, Refund, SpendProof};
+    use anonymous_credits::p384::{PreRefund, Refund, SpendProof};
 
     /// A real refund for a real spend: a credential of `credits`, spending
     /// `charge` and refunding `t`. Returns what the client holds (the spend
@@ -2882,7 +2766,7 @@ pub(crate) mod tests {
     fn a_sealed_refund_token_opens_to_the_token_the_client_completes() {
         let ck = client_key(7);
         let (sk, params, proof, prerefund, cbor) = refund_fixture(1000, 300, 117);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
 
         let sealed = seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Final, &cbor).unwrap();
         let (stage, opened) = open_refund_token(&ck, KEY_ID, &nullifier, &sealed).unwrap();
@@ -2904,12 +2788,12 @@ pub(crate) mod tests {
     fn a_sealed_refund_token_opens_only_on_its_own_row() {
         let ck = client_key(7);
         let (_, _, proof, _, cbor) = refund_fixture(1000, 300, 117);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let sealed = seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Final, &cbor).unwrap();
 
         // Moved to another nullifier under the same key.
         let (_, _, other_proof, _, _) = refund_fixture(1000, 300, 117);
-        let other_nullifier = other_proof.nullifier().as_bytes().to_vec();
+        let other_nullifier = other_proof.nullifier().to_bytes().to_vec();
         assert!(open_refund_token(&ck, KEY_ID, &other_nullifier, &sealed).is_none());
 
         // Moved to the same nullifier value under another issuer key.
@@ -2941,7 +2825,7 @@ pub(crate) mod tests {
         // As wide an amount as `L` allows, so its bytes are distinctive.
         let t: u128 = 0x89ab_cdef;
         let (_, _, proof, _, cbor) = refund_fixture((1 << ACT_L) - 1, t, t);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let t_bytes = credit_to_scalar::<ACT_L>(t).unwrap().to_bytes();
         // The bare token does carry the amount: that is what is being hidden.
         assert!(contains(&cbor, &t_bytes));
@@ -2958,7 +2842,7 @@ pub(crate) mod tests {
         let s0 = seal_refund_token(
             &ck,
             KEY_ID,
-            p0.nullifier().as_bytes(),
+            &p0.nullifier().to_bytes(),
             RefundStage::Final,
             &c0,
         )
@@ -2991,7 +2875,7 @@ pub(crate) mod tests {
     fn a_sealed_refund_token_opens_only_with_its_clients_key() {
         let ck = client_key(7);
         let (_, _, proof, _, cbor) = refund_fixture(1000, 300, 117);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let sealed = seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Final, &cbor).unwrap();
 
         // A recovery presenting any other key opens nothing.
@@ -3012,7 +2896,7 @@ pub(crate) mod tests {
     fn a_refunds_stage_travels_inside_the_seal() {
         let ck = client_key(7);
         let (_, _, proof, _, cbor) = refund_fixture(1000, 300, 117);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let provisional =
             seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Provisional, &cbor).unwrap();
         let final_ = seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Final, &cbor).unwrap();
@@ -3037,7 +2921,7 @@ pub(crate) mod tests {
         let hash = add_key(&mut keys, SystemTime::now() + DAY);
         let (act, _) = spend(&keys[&hash], 1000, 300);
         let key_id = hex::encode(act.issuer_key_hash);
-        let nullifier = act.spend_proof.nullifier().as_bytes().to_vec();
+        let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
         let live = Arc::new(LiveSpends::default());
         assert!(!live.is_live(&key_id, &nullifier));
         let first = Arc::new(live.serve(&act));
@@ -3098,7 +2982,7 @@ pub(crate) mod tests {
         );
 
         // Each successor's next spend reveals the same nullifier...
-        let next = |token: &anonymous_credit_tokens::CreditToken| {
+        let next = |token: &anonymous_credits::p384::CreditToken| {
             token
                 .prove_spend::<ACT_L>(&key.params, credit_to_scalar::<ACT_L>(10).unwrap(), OsRng)
                 .unwrap()
@@ -3109,8 +2993,8 @@ pub(crate) mod tests {
         // ...which is what the nullifier table refuses the second time
         // (`db::record_nullifier`: the `(issuer_key_id, value)` primary key).
         let mut recorded = std::collections::HashSet::new();
-        assert!(recorded.insert(next(&from_final).as_bytes().to_vec()));
-        assert!(!recorded.insert(next(&from_provisional).as_bytes().to_vec()));
+        assert!(recorded.insert(next(&from_final).to_bytes().to_vec()));
+        assert!(!recorded.insert(next(&from_provisional).to_bytes().to_vec()));
     }
 
     /// **No forks, for every input.** Each input of a two-input request is
@@ -3166,13 +3050,13 @@ pub(crate) mod tests {
             assert!(complete(&final_cbor, other).is_err());
             // The two successors of this input share one nullifier, which no
             // other input's successor has.
-            let next = |token: &anonymous_credit_tokens::CreditToken| {
+            let next = |token: &anonymous_credits::p384::CreditToken| {
                 token
                     .prove_spend::<ACT_L>(&key.params, Scalar::ZERO, OsRng)
                     .unwrap()
                     .0
                     .nullifier()
-                    .as_bytes()
+                    .to_bytes()
                     .to_vec()
             };
             assert_eq!(next(&from_provisional), next(&from_final));
@@ -3389,7 +3273,7 @@ pub(crate) mod tests {
         drop(settling);
 
         let key_id = hex::encode(hash);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let until = std::time::Instant::now() + Duration::from_secs(10);
         while verification_count::of(&proof) < 2 || state.live_spends.is_live(&key_id, &nullifier) {
             assert!(
@@ -3470,7 +3354,7 @@ pub(crate) mod tests {
         use crate::auth::ActSpend;
         use crate::backend::Catalog;
 
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let pool = db::create_pool(
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
@@ -3498,9 +3382,10 @@ pub(crate) mod tests {
             Catalog::new(None).unwrap(),
             None,
             pool.clone(),
-            None,
             master_key,
             cache.clone(),
+            None,
+            None,
         );
         let input = |key_hash: [u8; 32], credits: u128, charge: u128, fill: u8| {
             let cache = cache.clone();
@@ -3523,7 +3408,7 @@ pub(crate) mod tests {
                     "SELECT 1 FROM nullifier WHERE issuer_key_id = $1 AND value = $2",
                     &[
                         &hex::encode(act.issuer_key_hash),
-                        &act.spend_proof.nullifier().as_bytes().to_vec(),
+                        &act.spend_proof.nullifier().to_bytes().to_vec(),
                     ],
                 )
                 .await
@@ -3689,9 +3574,10 @@ pub(crate) mod tests {
             crate::backend::Catalog::new(None).unwrap(),
             None,
             pool,
-            None,
             [0u8; 32],
             Arc::new(RwLock::new(keys)),
+            None,
+            None,
         )
     }
 
@@ -3844,7 +3730,7 @@ pub(crate) mod tests {
         };
         let ck = random_key();
         let (_, _, proof, _, cbor) = refund_fixture(1000, 300, 117);
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let sealed = seal_refund_token(&ck, KEY_ID, &nullifier, RefundStage::Final, &cbor).unwrap();
         let row = sealed.as_bytes();
 
@@ -3899,7 +3785,7 @@ pub(crate) mod tests {
         use crate::auth::ActSpend;
         use crate::backend::Catalog;
 
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let pool = db::create_pool(
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
@@ -3917,9 +3803,10 @@ pub(crate) mod tests {
             Catalog::new(None).unwrap(),
             None,
             pool.clone(),
-            None,
             master_key,
             cache.clone(),
+            None,
+            None,
         );
         let key_id = hex::encode(key_hash);
 
@@ -3981,7 +3868,7 @@ pub(crate) mod tests {
             let answer = &answer;
             async move { answer(proof, refund_key).await.map(|(refund, _)| refund) }
         };
-        let nullifier_of = |proof: &SpendProof<ACT_L>| proof.nullifier().as_bytes().to_vec();
+        let nullifier_of = |proof: &SpendProof<ACT_L>| proof.nullifier().to_bytes().to_vec();
         let client = pool.get().await.unwrap();
         let stored_row = async |nullifier: &[u8]| -> Vec<u8> {
             client
@@ -3997,7 +3884,7 @@ pub(crate) mod tests {
         };
 
         let (proof, prerefund) = spend(5_000, 3_000).await;
-        let nullifier = proof.nullifier().as_bytes().to_vec();
+        let nullifier = proof.nullifier().to_bytes().to_vec();
         let ck = client_key(7);
 
         // The original request never arrived: the refund of a refused request
@@ -4165,7 +4052,7 @@ pub(crate) mod tests {
         // Another spend whose row exists: the first row's sealed token copied
         // onto it, or a plaintext token, recovers nothing.
         let (other, _) = spend(1000, 50).await;
-        let other_nullifier = other.nullifier().as_bytes().to_vec();
+        let other_nullifier = other.nullifier().to_bytes().to_vec();
         let placeholder = seal_refund_token(
             &client_key(9),
             &key_id,
@@ -4256,9 +4143,10 @@ pub(crate) mod tests {
             crate::backend::Catalog::new(None).unwrap(),
             None,
             pool,
-            None,
             [0u8; 32],
             cache,
+            None,
+            None,
         );
         let recover = |act: crate::auth::ActSpend| {
             let state = state.clone();
@@ -4372,9 +4260,10 @@ pub(crate) mod tests {
             crate::backend::Catalog::new(None).unwrap(),
             None,
             pool,
-            None,
             [0u8; 32],
             Arc::new(RwLock::new(keys)),
+            None,
+            None,
         );
 
         crate::handlers::check_presented_spends(&state, std::slice::from_ref(&own))
@@ -4414,7 +4303,7 @@ pub(crate) mod tests {
             let signed = verify_and_sign_refused_refund(&keys, &act, SystemTime::now()).unwrap();
             assert_eq!(verification_count::of(&act.spend_proof), 1);
             assert_eq!(signed.issuer_key_id, hex::encode(hash));
-            let refund = anonymous_credit_tokens::Refund::from_cbor(&signed.cbor).unwrap();
+            let refund = anonymous_credits::p384::Refund::from_cbor(&signed.cbor).unwrap();
             let next = pre_refund
                 .to_credit_token(
                     &key.params,
@@ -4429,91 +4318,6 @@ pub(crate) mod tests {
                 "a share of {share}"
             );
         }
-    }
-
-    /// Two issuances of one account's whole balance cannot both pass the
-    /// balance check: the second waits for the first, then sees the balance it
-    /// spent. Without that, a client sending issuances in parallel converts its
-    /// balance into anonymous credentials once per request. Needs
-    /// `DATABASE_URL` with `schema.sql` applied.
-    #[tokio::test]
-    #[ignore]
-    async fn concurrent_issuances_cannot_spend_one_balance_twice() {
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
-        let master_key = [0u8; 32];
-        // Any key the ledger can name; a far-future epoch of its own, so it
-        // cannot collide with the epoch's real key in a shared database.
-        let epoch = 10_000 + u64::from(OsRng.next_u32() % 1_000_000);
-        let key = generate_key(&master_key, epoch).unwrap();
-        let client = pool.get().await.unwrap();
-        client
-            .execute(
-                "INSERT INTO issuer_key (id, private_key_enc, public_key, domain_separator, \
-                 issue_from, issue_until, accept_until) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-                &[
-                    &key.id,
-                    &key.private_key_enc,
-                    &key.public_key,
-                    &key.domain_separator,
-                    &key.issue_from,
-                    &key.issue_until,
-                    &key.accept_until,
-                ],
-            )
-            .await
-            .unwrap();
-        let account = uuid::Uuid::new_v4();
-        db::insert_account(&pool, account, "unused").await.unwrap();
-        let event = format!("evt_test_{}", account.simple());
-        assert!(
-            db::insert_credit_ledger(&pool, account, 1000, "purchase", &event, None, None)
-                .await
-                .unwrap()
-        );
-
-        // The first issuance takes the whole balance and has not committed.
-        let mut first = pool.get().await.unwrap();
-        let tx = first.transaction().await.unwrap();
-        let ids: Option<Vec<uuid::Uuid>> = tx
-            .query_one(
-                "SELECT debit_account($1, 1000, 'credential_issuance', NULL, $2, TRUE)",
-                &[&account, &key.id],
-            )
-            .await
-            .unwrap()
-            .get(0);
-        assert!(ids.is_some_and(|ids| !ids.is_empty()));
-
-        // The second must wait for it rather than read the same balance.
-        let second = {
-            let pool = pool.clone();
-            let key_id = key.id.clone();
-            tokio::spawn(async move {
-                db::record_credential_issuance(
-                    &pool,
-                    account,
-                    &[3u8; 32],
-                    &[0u8; 32],
-                    &key_id,
-                    1000,
-                    b"response",
-                )
-                .await
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(
-            !second.is_finished(),
-            "a second debit of the same account ran while the first was open"
-        );
-        tx.commit().await.unwrap();
-        let second = second.await.unwrap().unwrap();
-        assert!(
-            second == db::IssuanceRecord::Insufficient,
-            "the second issuance was granted out of a balance already spent"
-        );
-        assert_eq!(db::get_available_balance(&pool, account).await.unwrap(), 0);
     }
 
     /// Keys land on the calendar however often the gateway restarts, one per
@@ -4604,475 +4408,345 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn an_idempotency_key_has_exactly_one_wire_form() {
-        let good = "ab".repeat(32);
-        assert_eq!(decode_idempotency_key(&good), Some([0xab; 32]));
-        for bad in [
-            "AB".repeat(32),
-            "ab".repeat(31),
-            "ab".repeat(33),
-            format!("{}zz", "ab".repeat(31)),
-            String::new(),
-        ] {
-            assert_eq!(decode_idempotency_key(&bad), None, "{bad:?} was accepted");
-        }
+    // --- Issuance relayed with an authorization ---
+
+    use eidola_common::issuance_authorization::{
+        AuthorizationKey, AuthorizationKeys, MAX_ISSUANCE_REQUEST_LEN, issuance_request_digest,
+    };
+
+    /// A gateway state holding `keys` that accepts authorizations made under
+    /// `accepted`, whose database is unreachable: issuance under a cached
+    /// key must not need it.
+    fn issuing_state(keys: Cache, accepted: Option<&AuthorizationKey>) -> AppState {
+        let pool = db::create_pool(
+            "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
+            None,
+            None,
+        )
+        .unwrap();
+        AppState::new(
+            crate::backend::Catalog::new(None).unwrap(),
+            None,
+            pool,
+            [0u8; 32],
+            Arc::new(RwLock::new(keys)),
+            None,
+            accepted.map(|key| AuthorizationKeys::from(key.clone())),
+        )
     }
 
-    #[test]
-    fn the_issuance_digest_covers_every_part_of_the_request() {
-        let base = issuance_request_digest(b"request", 1000, "key");
-        assert_eq!(base, issuance_request_digest(b"request", 1000, "key"));
-        assert_ne!(base, issuance_request_digest(b"requesT", 1000, "key"));
-        assert_ne!(base, issuance_request_digest(b"request", 1001, "key"));
-        assert_ne!(base, issuance_request_digest(b"request", 1000, "kez"));
-        // The request is length-prefixed, so bytes cannot move between it and
-        // the key id without changing the digest.
-        assert_ne!(
-            issuance_request_digest(b"ab", 1, "c"),
-            issuance_request_digest(b"a", 1, "bc")
-        );
+    /// A client's blinded request under `key`, and its encoded CBOR.
+    fn blinded_request(key: &DecryptedIssuerKey) -> (PreIssuance, IssuanceRequest, Vec<u8>) {
+        let pre = PreIssuance::random(OsRng);
+        let request = pre.request(&key.params, OsRng);
+        let cbor = request.to_cbor().unwrap();
+        (pre, request, cbor)
     }
 
-    /// Issuance end to end against Postgres: a retry under the same
-    /// idempotency key gets the first attempt's response and is not debited
-    /// again, a retry naming the key with a different request is refused, a
-    /// request naming a key that is not current is refused before any debit,
-    /// and the stored response still completes the client's credential.
-    /// `DATABASE_URL` and `CREDENTIAL_MASTER_KEY` as `just test-integration`
-    /// sets them; on a large stack for the same reason as the recovery test.
-    #[test]
-    #[ignore]
-    fn a_retried_issuance_is_answered_once_and_debited_once() {
+    /// What the account service returns for `cbor`: `authorization_key`'s authorization
+    /// of `credits` under `key_hash`.
+    fn authorize(
+        authorization_key: &AuthorizationKey,
+        key_hash: [u8; 32],
+        credits: i64,
+        cbor: &[u8],
+    ) -> String {
+        let digest = issuance_request_digest(cbor, credits, &hex::encode(key_hash));
+        authorization_key
+            .authorize(key_hash, credits, digest)
+            .unwrap()
+            .encode()
+    }
+
+    /// Run `test` on a thread whose stack holds the issuer key's `Params`.
+    fn run_on_large_stack<F, Fut>(test: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()>,
+    {
         std::thread::Builder::new()
-            .stack_size(16 << 20)
+            .stack_size(64 << 20)
             .spawn(|| {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(retried_issuance())
+                    .block_on(test())
             })
             .unwrap()
             .join()
             .unwrap();
     }
 
-    async fn retried_issuance() {
-        use crate::backend::Catalog;
-
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
-        let pool = db::create_pool(
-            &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
-            None,
-            db::test_ssl_cert().as_deref(),
-        )
-        .unwrap();
-        let master_key: [u8; 32] =
-            hex::decode(std::env::var("CREDENTIAL_MASTER_KEY").unwrap_or_else(|_| "00".repeat(32)))
-                .unwrap()
-                .try_into()
-                .unwrap();
-        let cache: KeyCache = Arc::new(RwLock::new(HashMap::new()));
-        let key_hash = ensure_keys(&cache, &master_key, &pool).await.unwrap();
-        let key_id = hex::encode(key_hash);
-        let state = AppState::new(
-            Catalog::new(None).unwrap(),
-            None,
-            pool.clone(),
-            None,
-            master_key,
-            cache.clone(),
-        );
-
-        let account = uuid::Uuid::new_v4();
-        db::insert_account(&pool, account, "unused").await.unwrap();
-        let event = format!("evt_test_{}", account.simple());
-        assert!(
-            db::insert_credit_ledger(&pool, account, 5_000, "purchase", &event, None, None)
-                .await
-                .unwrap()
-        );
-
-        let (params, public_key) = {
-            let cache = cache.read().await;
-            let key = cache.get(&key_hash).unwrap();
-            (key.params.clone(), key.secret_key.public().clone())
-        };
-        let pre = PreIssuance::random(OsRng);
-        let request = pre.request(&params, OsRng);
-        let request_b64 = URL_SAFE_NO_PAD.encode(request.to_cbor().unwrap());
-        let idem = "5a".repeat(32);
-        let body =
-            |credits: i64, issuance_request: &str, idem: &str, key: &str| IssueCredentialsRequest {
-                issuance_request: issuance_request.to_string(),
-                credits,
-                idempotency_key: idem.to_string(),
-                issuer_key_id: key.to_string(),
-            };
-        let issue = |req: IssueCredentialsRequest| {
-            let state = state.clone();
-            async move { issue_credentials(BasicAuth(account), State(state), Json(req)).await }
-        };
-
-        let first = issue(body(1_000, &request_b64, &idem, &key_id))
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(
-            db::get_available_balance(&pool, account).await.unwrap(),
-            4_000
-        );
-
-        // The same request again: the same response, and no second debit.
-        let again = issue(body(1_000, &request_b64, &idem, &key_id))
-            .await
-            .unwrap()
-            .0;
-        assert_eq!(again.issuance_response, first.issuance_response);
-        assert_eq!(again.issuance_id, first.issuance_id);
-        assert_eq!(again.issuer_key_id, key_id);
-        assert_eq!(again.credits, 1_000);
-        assert_eq!(
-            db::get_available_balance(&pool, account).await.unwrap(),
-            4_000
-        );
-
-        // The stored response completes the client's credential.
-        let response = anonymous_credit_tokens::IssuanceResponse::from_cbor(
-            &URL_SAFE_NO_PAD.decode(&again.issuance_response).unwrap(),
-        )
-        .unwrap();
-        pre.to_credit_token::<ACT_L>(&params, &public_key, &request, &response)
-            .expect("the stored response completes the credential");
-
-        // The same key with a different request is refused, debiting nothing.
-        let other = URL_SAFE_NO_PAD.encode(
-            PreIssuance::random(OsRng)
-                .request(&params, OsRng)
-                .to_cbor()
-                .unwrap(),
-        );
-        for mismatched in [
-            body(2_000, &request_b64, &idem, &key_id),
-            body(1_000, &other, &idem, &key_id),
-        ] {
-            match issue(mismatched).await {
-                Err(ServerError::Conflict { .. }) => {}
-                Err(e) => panic!("a mismatched retry was refused with {e:?}"),
-                Ok(_) => panic!("a mismatched retry was answered"),
-            }
+    fn relay(cbor: &[u8], authorization: String) -> IssueCredentialsRequest {
+        IssueCredentialsRequest {
+            issuance_request: URL_SAFE_NO_PAD.encode(cbor),
+            authorization,
         }
-        assert_eq!(
-            db::get_available_balance(&pool, account).await.unwrap(),
-            4_000
-        );
-
-        // A fresh key naming an issuer key the database does not have issuing
-        // is refused, finally, before the debit.
-        match issue(body(1_000, &other, &"6b".repeat(32), &"00".repeat(32))).await {
-            Err(ServerError::Conflict { .. }) => {}
-            Err(e) => panic!("a stale key was refused with {e:?}"),
-            Ok(_) => panic!("an issuance under a key that is not current was answered"),
-        }
-        // One the database still has issuing, but that is not this gateway's
-        // current key, is told to try again: an attempt under it may still
-        // debit, so the refusal must not read as final.
-        let future = generate_key(
-            &master_key,
-            10_000 + u64::from(OsRng.next_u32() % 1_000_000),
-        )
-        .unwrap();
-        insert_key_row(&pool, &future).await;
-        match issue(body(1_000, &other, &"6c".repeat(32), &future.id)).await {
-            Err(ServerError::ServiceUnavailable(_)) => {}
-            Err(e) => panic!("a key still issuing elsewhere was refused with {e:?}"),
-            Ok(_) => panic!("an issuance under a key that is not current was answered"),
-        }
-        assert_eq!(
-            db::get_available_balance(&pool, account).await.unwrap(),
-            4_000
-        );
-
-        // A fresh idempotency key is a fresh issuance.
-        let fresh = issue(body(1_000, &other, &"7c".repeat(32), &key_id))
-            .await
-            .unwrap()
-            .0;
-        assert_ne!(fresh.issuance_id, first.issuance_id);
-        assert_eq!(
-            db::get_available_balance(&pool, account).await.unwrap(),
-            3_000
-        );
     }
 
-    /// A retry racing its own original: two attempts under one idempotency
-    /// key, released together, debit once and both answer with the one stored
-    /// response. Needs `DATABASE_URL` with `schema.sql` applied.
-    #[tokio::test]
-    #[ignore]
-    async fn an_issuance_racing_its_own_retry_is_debited_once() {
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
-        let master_key = [0u8; 32];
-        // A far-future epoch of its own, clear of the real current key.
-        let key = generate_key(
-            &master_key,
-            10_000 + u64::from(OsRng.next_u32() % 1_000_000),
-        )
-        .unwrap();
-        insert_key_row(&pool, &key).await;
-        let account = uuid::Uuid::new_v4();
-        db::insert_account(&pool, account, "unused").await.unwrap();
-        let event = format!("evt_test_{}", account.simple());
-        assert!(
-            db::insert_credit_ledger(&pool, account, 5_000, "purchase", &event, None, None)
-                .await
-                .unwrap()
-        );
+    async fn relayed(
+        state: &AppState,
+        request: IssueCredentialsRequest,
+    ) -> (Result<IssueCredentialsResponse, ServerError>, &'static str) {
+        let mut outcome = "invalid";
+        let result = issue(state, request, &mut outcome).await.map(|Json(r)| r);
+        (result, outcome)
+    }
 
-        // Hold the account lock so both attempts queue behind it.
-        let mut holder = pool.get().await.unwrap();
-        let tx = holder.transaction().await.unwrap();
-        tx.execute(
-            "SELECT 1 FROM account WHERE id = $1 FOR UPDATE",
-            &[&account],
-        )
-        .await
-        .unwrap();
-        let attempt = |response: &'static [u8]| {
-            let pool = pool.clone();
-            let key_id = key.id.clone();
-            tokio::spawn(async move {
-                db::record_credential_issuance(
-                    &pool, account, &[9u8; 32], &[1u8; 32], &key_id, 1_000, response,
+    #[test]
+    fn an_authorized_request_completes_to_the_credential_the_client_asked_for() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
+            let (pre, request, cbor) = blinded_request(&keys[&key_hash]);
+            let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
+            let public = PublicKey::from_cbor(&keys[&key_hash].public_key).unwrap();
+            let state = issuing_state(keys, Some(&authorization_key));
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&authorization_key, key_hash, 250, &cbor)),
+            )
+            .await;
+            let response = result.unwrap();
+            assert_eq!(outcome, "issued");
+            assert_eq!(response.issuer_key_id, hex::encode(key_hash));
+            assert_eq!(response.credits, 250);
+
+            let issuance = anonymous_credits::p384::IssuanceResponse::from_cbor(
+                &URL_SAFE_NO_PAD.decode(&response.issuance_response).unwrap(),
+            )
+            .unwrap();
+            let token = pre
+                .to_credit_token::<ACT_L>(&params, &public, &request, &issuance)
+                .expect("the client verifies the issuer's signature");
+            assert_eq!(scalar_to_credit::<ACT_L>(&token.credits()).unwrap(), 250);
+        });
+    }
+
+    #[test]
+    fn a_replayed_authorization_yields_a_credential_with_the_same_nullifier() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
+            let (pre, request, cbor) = blinded_request(&keys[&key_hash]);
+            let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
+            let public = PublicKey::from_cbor(&keys[&key_hash].public_key).unwrap();
+            let state = issuing_state(keys, Some(&authorization_key));
+            let authorization = authorize(&authorization_key, key_hash, 100, &cbor);
+
+            let mut nullifiers = Vec::new();
+            for _ in 0..2 {
+                let (result, _) = relayed(&state, relay(&cbor, authorization.clone())).await;
+                let issuance = anonymous_credits::p384::IssuanceResponse::from_cbor(
+                    &URL_SAFE_NO_PAD
+                        .decode(result.unwrap().issuance_response)
+                        .unwrap(),
                 )
-                .await
-            })
-        };
-        let a = attempt(b"first");
-        let b = attempt(b"second");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        tx.commit().await.unwrap();
-        let outcomes = [a.await.unwrap().unwrap(), b.await.unwrap().unwrap()];
-
-        let issued: Vec<_> = outcomes
-            .iter()
-            .filter_map(|o| match o {
-                db::IssuanceRecord::Issued { issuance_id } => Some(*issuance_id),
-                _ => None,
-            })
-            .collect();
-        let stored: Vec<_> = outcomes
-            .iter()
-            .filter_map(|o| match o {
-                db::IssuanceRecord::Stored(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(issued.len(), 1, "exactly one attempt debits: {outcomes:?}");
-        assert_eq!(
-            stored.len(),
-            1,
-            "the other finds what it stored: {outcomes:?}"
-        );
-        assert_eq!(stored[0].issuance_id, issued[0]);
-        assert_eq!(
-            db::get_available_balance(&pool, account).await.unwrap(),
-            4_000
-        );
+                .unwrap();
+                let token = pre
+                    .to_credit_token::<ACT_L>(&params, &public, &request, &issuance)
+                    .unwrap();
+                nullifiers.push(token.nullifier());
+            }
+            // The commitment fixes the nullifier: the second credential spends
+            // only if the first never did, so a replay adds no value.
+            assert_eq!(nullifiers[0], nullifiers[1]);
+        });
     }
 
-    /// Stored responses go with their key's nullifiers, and not before. Needs
-    /// `DATABASE_URL` with `schema.sql` applied.
-    #[tokio::test]
+    #[test]
+    fn an_authorization_for_another_request_is_refused() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
+            let (_, _, paid_for) = blinded_request(&keys[&key_hash]);
+            let (_, _, presented) = blinded_request(&keys[&key_hash]);
+            let state = issuing_state(keys, Some(&authorization_key));
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(
+                    &presented,
+                    authorize(&authorization_key, key_hash, 100, &paid_for),
+                ),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::Unauthorized { .. })));
+            assert_eq!(outcome, "unauthorized");
+        });
+    }
+
+    #[test]
+    fn an_authorization_under_an_unknown_key_is_refused() {
+        run_on_large_stack(|| async {
+            let accepted_key = AuthorizationKey::from_bytes([7; 32]);
+            let unknown_key = AuthorizationKey::from_bytes([8; 32]);
+            let mut keys = Cache::new();
+            let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
+            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let state = issuing_state(keys, Some(&accepted_key));
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&unknown_key, key_hash, 100, &cbor)),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::Unauthorized { .. })));
+            assert_eq!(outcome, "unauthorized");
+        });
+    }
+
+    #[test]
+    fn a_key_that_no_longer_accepts_spends_issues_nothing() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            // Past accept_until, still inside retention: held, but a
+            // credential signed under it could never be spent.
+            let key_hash = add_key(&mut keys, SystemTime::now() - Duration::from_secs(60));
+            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let state = issuing_state(keys, Some(&authorization_key));
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor)),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::Conflict { .. })));
+            assert_eq!(outcome, "key_retired");
+        });
+    }
+
+    #[test]
+    fn a_key_whose_issue_window_has_not_opened_issues_nothing() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            // The next epoch's key, listed and held a whole epoch early.
+            let key_hash = add_key(&mut keys, SystemTime::now() + 21 * DAY);
+            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let state = issuing_state(keys, Some(&authorization_key));
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor)),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::ServiceUnavailable(_))));
+            assert_eq!(outcome, "key_pending");
+        });
+    }
+
+    #[test]
+    fn a_key_sharing_its_epoch_with_another_issues_nothing() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
+            // A second key for the same epoch: a database that hid one key
+            // from some instance until it minted another.
+            add_key(&mut keys, SystemTime::now() + DAY);
+            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let state = issuing_state(keys, Some(&authorization_key));
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor)),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::Internal(_))));
+            assert_eq!(outcome, "failed");
+        });
+    }
+
+    #[test]
+    fn an_oversized_request_is_refused_before_it_is_read() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
+            let state = issuing_state(keys, Some(&authorization_key));
+            // Authorized, even: the bound comes first.
+            let oversized = vec![0u8; MAX_ISSUANCE_REQUEST_LEN + 1];
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(
+                    &oversized,
+                    authorize(&authorization_key, key_hash, 100, &oversized),
+                ),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::BadRequest { .. })));
+            assert_eq!(outcome, "invalid");
+        });
+    }
+
+    /// A key the database does not hold has been pruned (or never existed):
+    /// the gateway answers that it no longer accepts spends, which settles
+    /// the issuance, rather than leaving it pending until its client gives
+    /// up. Needs `DATABASE_URL` with `schema.sql` applied.
+    #[test]
     #[ignore]
-    async fn stored_issuances_are_pruned_on_their_keys_deadline() {
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
-        let master_key = [0u8; 32];
-        // One key of an epoch in the 1970s, long retired, and one of an epoch far
-        // in the future, still accepting; each its own, clear of the real keys.
-        let retired = generate_key(&master_key, 1 + u64::from(OsRng.next_u32() % 1_000)).unwrap();
-        let live = generate_key(
-            &master_key,
-            10_000 + u64::from(OsRng.next_u32() % 1_000_000),
-        )
-        .unwrap();
-        // The retired key is inserted still issuing, so an issuance can be
-        // recorded under it, and then given its own 1970s windows.
-        let open_until = SystemTime::now() + Duration::from_secs(3_600);
-        let issuing = db::IssuerKeyRow {
-            id: retired.id.clone(),
-            private_key_enc: retired.private_key_enc.clone(),
-            public_key: retired.public_key.clone(),
-            domain_separator: retired.domain_separator.clone(),
-            issue_from: retired.issue_from,
-            issue_until: open_until,
-            accept_until: open_until,
-        };
-        insert_key_row(&pool, &issuing).await;
-        insert_key_row(&pool, &live).await;
-        let account = uuid::Uuid::new_v4();
-        db::insert_account(&pool, account, "unused").await.unwrap();
-        let event = format!("evt_test_{}", account.simple());
-        assert!(
-            db::insert_credit_ledger(&pool, account, 5_000, "purchase", &event, None, None)
-                .await
-                .unwrap()
-        );
-        for (idem, key) in [([1u8; 32], &retired), ([2u8; 32], &live)] {
-            let outcome = db::record_credential_issuance(
-                &pool,
-                account,
-                &idem,
-                &[0u8; 32],
-                &key.id,
-                100,
-                b"response",
+    fn a_key_the_database_does_not_hold_is_retired() {
+        run_on_large_stack(|| async {
+            let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+            let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut held = Cache::new();
+            let params_key = add_key(&mut held, SystemTime::now() + DAY);
+            let (_, _, cbor) = blinded_request(&held[&params_key]);
+            let state = AppState::new(
+                crate::backend::Catalog::new(None).unwrap(),
+                None,
+                pool,
+                [0u8; 32],
+                Arc::new(RwLock::new(Cache::new())),
+                None,
+                Some(AuthorizationKeys::from(authorization_key.clone())),
+            );
+            let mut unheld = [0u8; 32];
+            OsRng.fill_bytes(&mut unheld);
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&authorization_key, unheld, 100, &cbor)),
             )
-            .await
-            .unwrap();
-            assert!(matches!(outcome, db::IssuanceRecord::Issued { .. }));
-        }
-        pool.get()
-            .await
-            .unwrap()
-            .execute(
-                "UPDATE issuer_key SET issue_until = $2, accept_until = $3 WHERE id = $1",
-                &[&retired.id, &retired.issue_until, &retired.accept_until],
-            )
-            .await
-            .unwrap();
-        assert!(
-            db::prune_expired_issuances(&pool, RETENTION_PAST_ACCEPT)
-                .await
-                .unwrap()
-                >= 1
-        );
-        assert!(
-            db::find_credential_issuance(&pool, account, &[1u8; 32])
-                .await
-                .unwrap()
-                .is_none(),
-            "a retired key's stored issuance survived pruning"
-        );
-        assert!(
-            db::find_credential_issuance(&pool, account, &[2u8; 32])
-                .await
-                .unwrap()
-                .is_some(),
-            "a live key's stored issuance was pruned"
-        );
+            .await;
+            assert!(matches!(result, Err(ServerError::Conflict { .. })));
+            assert_eq!(outcome, "key_retired");
+        });
     }
 
-    /// An attempt that passed the current-key check and then stalled across
-    /// its key's issue window never debits once a retry has been refused for
-    /// that key: the client abandons on that refusal, so a later debit would
-    /// charge the account for a credential it never receives. Both decisions
-    /// are taken under the account lock on the database clock. Needs
-    /// `DATABASE_URL` with `schema.sql` applied.
-    #[tokio::test]
-    #[ignore]
-    async fn an_attempt_stalled_past_its_keys_window_never_debits_after_a_retry_is_refused() {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
-        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
-        // A key of its own whose issue window closes two seconds from now,
-        // on an issue_from no calendar key uses.
-        let mut public_key = [0u8; 32];
-        OsRng.fill_bytes(&mut public_key);
-        let key_id = hex::encode(Sha256::digest(public_key));
-        pool.get()
-            .await
-            .unwrap()
-            .execute(
-                "INSERT INTO issuer_key (id, private_key_enc, public_key, domain_separator, \
-                 issue_from, issue_until, accept_until) VALUES ($1, '\\x00', $2, 'test', \
-                 clock_timestamp() - make_interval(secs => 86400 + $3::float8), \
-                 clock_timestamp() + interval '2 seconds', \
-                 clock_timestamp() + interval '1 day')",
-                &[
-                    &key_id,
-                    &public_key.as_slice(),
-                    &f64::from(OsRng.next_u32()),
-                ],
+    #[test]
+    fn issuance_without_authorization_keys_is_unavailable() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
+            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let state = issuing_state(keys, None);
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor)),
             )
-            .await
-            .unwrap();
-        let account = uuid::Uuid::new_v4();
-        db::insert_account(&pool, account, "unused").await.unwrap();
-        let event = format!("evt_test_{}", account.simple());
-        assert!(
-            db::insert_credit_ledger(&pool, account, 5_000, "purchase", &event, None, None)
-                .await
-                .unwrap()
-        );
-        let idem = [7u8; 32];
-
-        // While the window is open, nothing is final: the original may land.
-        assert_eq!(
-            db::resolve_issuance_off_current_key(&pool, account, &idem, &key_id)
-                .await
-                .unwrap(),
-            db::OffCurrentKey::Issuing
-        );
-
-        tokio::time::sleep(Duration::from_millis(2_500)).await;
-
-        // The retry, refused for the retired key: the verdict the client
-        // abandons the issuance on.
-        assert_eq!(
-            db::resolve_issuance_off_current_key(&pool, account, &idem, &key_id)
-                .await
-                .unwrap(),
-            db::OffCurrentKey::Retired
-        );
-        // The original, arriving at the debit only now, debits nothing.
-        assert_eq!(
-            db::record_credential_issuance(
-                &pool,
-                account,
-                &idem,
-                &[1u8; 32],
-                &key_id,
-                1_000,
-                b"response",
-            )
-            .await
-            .unwrap(),
-            db::IssuanceRecord::Retired
-        );
-        assert_eq!(
-            db::get_available_balance(&pool, account).await.unwrap(),
-            5_000
-        );
-        assert!(
-            db::find_credential_issuance(&pool, account, &idem)
-                .await
-                .unwrap()
-                .is_none()
-        );
+            .await;
+            assert!(matches!(result, Err(ServerError::ServiceUnavailable(_))));
+            assert_eq!(outcome, "unconfigured");
+        });
     }
 
-    async fn insert_key_row(pool: &deadpool_postgres::Pool, key: &db::IssuerKeyRow) {
-        pool.get()
-            .await
-            .unwrap()
-            .execute(
-                "INSERT INTO issuer_key (id, private_key_enc, public_key, domain_separator, \
-                 issue_from, issue_until, accept_until) VALUES ($1,$2,$3,$4,$5,$6,$7)",
-                &[
-                    &key.id,
-                    &key.private_key_enc,
-                    &key.public_key,
-                    &key.domain_separator,
-                    &key.issue_from,
-                    &key.issue_until,
-                    &key.accept_until,
-                ],
-            )
-            .await
-            .unwrap();
+    #[test]
+    fn the_relayed_body_admits_no_other_member() {
+        let refused = serde_json::from_str::<IssueCredentialsRequest>(
+            r#"{"issuance_request":"","authorization":"","credits":5}"#,
+        );
+        assert!(refused.is_err());
     }
 }

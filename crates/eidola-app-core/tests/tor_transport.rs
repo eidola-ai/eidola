@@ -150,8 +150,14 @@ impl TorCore {
         (before + 1..=self.net.groups()).collect()
     }
 
-    fn ports(&self) -> [u16; 2] {
-        [self.shim.local_addr.port(), self.mock.port()]
+    /// The shim, the update feed (the mock) and the account service's TLS
+    /// front.
+    fn ports(&self) -> [u16; 3] {
+        [
+            self.shim.local_addr.port(),
+            self.mock.port(),
+            self.mock.advertised_account_service_port(),
+        ]
     }
 }
 
@@ -239,7 +245,7 @@ fn every_request_to_a_tor_backend_goes_over_tor() {
             for (_, port) in &dials {
                 assert!(
                     ports.contains(port),
-                    "{what} dialed {port}, not the shim or the feed"
+                    "{what} dialed {port}, not the shim, the feed or the account service"
                 );
             }
         };
@@ -531,6 +537,50 @@ fn a_failed_tor_dial_fails_with_its_reason_and_sends_nothing() {
     });
 }
 
+/// **An issuance reaches the account service and the gateway on isolation
+/// groups apart**: its debit and its signature never share a circuit, and an
+/// account call takes a group of its own that never dials the gateway.
+#[test]
+fn the_account_service_and_the_gateway_never_share_a_circuit() {
+    run(|| {
+        let t = tor_core(MockConfig::default());
+        let accounts = t.mock.advertised_account_service_port();
+        let shim = t.shim.local_addr.port();
+        let dials = t.dials_during(|| {
+            t.block_on(t.core.account_allocate("eidola", 100_000))
+                .expect("an issuance");
+        });
+        let groups_to = |port: u16| -> BTreeSet<u64> {
+            dials
+                .iter()
+                .filter(|(_, p)| *p == port)
+                .map(|(group, _)| *group)
+                .collect()
+        };
+        let (account, gateway) = (groups_to(accounts), groups_to(shim));
+        assert!(!account.is_empty() && !gateway.is_empty(), "{dials:?}");
+        assert!(account.is_disjoint(&gateway), "{dials:?}");
+
+        let dials = t.dials_during(|| {
+            t.block_on(t.core.account_balances("eidola"))
+                .expect("balances");
+        });
+        assert!(!dials.is_empty());
+        assert!(
+            dials.iter().all(|(group, port)| *port == accounts
+                && !account.contains(group)
+                && !gateway.contains(group)),
+            "an account call dials only the account service, on a group of its own: {dials:?}"
+        );
+        assert_eq!(
+            t.direct.load(Ordering::SeqCst),
+            0,
+            "nothing dialed directly"
+        );
+        t.mock.assert_hosts_kept_apart();
+    });
+}
+
 /// **Changing the transport retires every pooled client and every key**: a
 /// lineage's pooled client and its prefix-cache key, made over the direct
 /// route, are gone at the write that moves the backend to Tor, and the
@@ -700,7 +750,7 @@ fn a_direct_backend_never_constructs_tor() {
 #[test]
 fn tor_is_refused_where_the_core_cannot_carry_it() {
     run(|| {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = tempfile::tempdir().expect("tempdir");
         let core = AppCore::with_host_network(
             dir.path().to_path_buf(),

@@ -11,7 +11,15 @@ description = "Shared attestation template loading + rendering. Used by release-
 
 [dependencies]
 anyhow = "1"
+base64 = "0.23"
+# The attestant keys a trust policy pins: parsed and checked here so the
+# client's build script, the client and the release tool share one reading.
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+
+[dev-dependencies]
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pem"] }

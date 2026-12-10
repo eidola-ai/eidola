@@ -1,20 +1,26 @@
-//! The Qwen4 fast profile's CUTLASS choices: each BF16 projection's split of K,
-//! fixed by its weight's shape; the expert GEMM's groups over the experts' row
-//! space; and the launch that writes those groups' arrays on the device.
+//! The Qwen4 fast profile's GEMM choices: each BF16 projection's split of K, fixed by
+//! its weight's shape, and its kernel by row count; the expert GEMM's kernel by row
+//! count, its groups over the experts' row space, and the launch that writes those
+//! groups' arrays on the device.
 
-use super::abi::{GROUP_GEMMS_MAX, GroupGemm, MoeGroupsParams};
+use super::abi::{
+    EXPERTS_MAX, GROUP_GEMMS_MAX, GroupGemm, MoeGroupsParams, MoeNarrowParams, NARROW_K_BLOCKS_MAX,
+    SkinnyParams,
+};
 use super::kernels::moe_groups_grid;
-use crate::mimo::gemm::{GemmArgs, GemmKind};
+use super::kernels::{NARROW_ROWS, NARROW_TILE_N, SKINNY_ROWS, SKINNY_STAGE_K};
+use crate::mimo::gemm::{BF16_SWAP_ROWS, GemmArgs, GemmKind};
 use crate::mimo::gemm_grouped::Group;
+use crate::mimo::tma::{TmaL2, TmaSpec, TmaSwizzle, TmaType};
 use crate::qwen::abi::LinearParams;
 use crate::{CudaError, Result};
 
 /// The BF16 projections whose f32 parts their consumer sums in split order, by
 /// weight shape `(n, k)`, and their splits: the attention and DeltaNet output
-/// projections (`[2048, 4096]`), the mixer's stacked down‖inject
-/// (`[260, 8192]`), and the shared expert's down (`[2048, 512]`).
-pub const BF16_SPLITS: [((u32, u32), u32); 3] =
-    [((2048, 4096), 4), ((260, 8192), 16), ((2048, 512), 1)];
+/// projections (`[2048, 4096]`) and the mixer's stacked down‖inject
+/// (`[260, 8192]`). The shared expert's down (`[2048, 512]`), read as BF16, runs on the
+/// BF16-output instance, its every element the f32 product rounded once.
+pub const BF16_SPLITS: [((u32, u32), u32); 2] = [((2048, 4096), 4), ((260, 8192), 16)];
 
 /// The BF16 GEMM a weight of shape `(n, k)` runs on: a split product into f32
 /// parts for the shapes of [`BF16_SPLITS`]; else the BF16-output instance, which reads
@@ -34,14 +40,91 @@ pub fn bf16_kind_in(splits: &[((u32, u32), u32)], n: u32, k: u32) -> GemmKind {
     }
 }
 
+/// The GEMM form of the fast BF16 projection of a weight `(n, k)` on the split shapes
+/// `splits`: the f32 instance for a consumer of f32 rows (`out_f32`, the head), else the
+/// weight's own ([`bf16_kind_in`]).
+pub fn bf16_form_in(splits: &[((u32, u32), u32)], n: u32, k: u32, out_f32: bool) -> GemmKind {
+    if out_f32 {
+        GemmKind::Bf16
+    } else {
+        bf16_kind_in(splits, n, k)
+    }
+}
+
+/// The kernel a fast BF16 projection runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bf16Route {
+    /// `qwen4_skinny`'s `mma.sync` GEMM.
+    Skinny,
+    /// A CUTLASS instance.
+    Cutlass(GemmKind),
+}
+
+/// The row bands of the fast BF16 projections, by the most rows each takes: the skinny
+/// `mma.sync` GEMM, then the swapped CUTLASS instance of the form's output; past the
+/// last band the form's own instance. A shape a band's kernel cannot take (the skinny
+/// GEMM's K in whole 64-wide stages a range, the swapped BF16 output's `n` a multiple
+/// of 8) runs on the next band's. Every route of a form gives each element the same
+/// bits (`tests/qwen4_cutlass.rs`), so the bands set only how fast it runs.
+pub const BF16_ROW_BANDS: [(u32, Band); 2] =
+    [(SKINNY_ROWS, Band::Skinny), (BF16_SWAP_ROWS, Band::Swap)];
+
+/// A band of [`BF16_ROW_BANDS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Band {
+    Skinny,
+    Swap,
+}
+
+/// Where the fast BF16 projection of form `kind` (its weight `[n, k]`) runs at `rows`
+/// rows ([`BF16_ROW_BANDS`]).
+pub fn bf16_route(kind: GemmKind, n: u32, k: u32, rows: u32) -> Bf16Route {
+    let splits = kind.splits();
+    for (most, band) in BF16_ROW_BANDS {
+        if rows > most {
+            continue;
+        }
+        match band {
+            Band::Skinny if k.is_multiple_of(splits * SKINNY_STAGE_K) => return Bf16Route::Skinny,
+            Band::Swap => {
+                let swapped = match kind {
+                    GemmKind::Bf16Out if n.is_multiple_of(8) => GemmKind::Bf16Swap,
+                    GemmKind::Bf16 => GemmKind::Bf16SwapSplit(1),
+                    GemmKind::Bf16Split(s) => GemmKind::Bf16SwapSplit(s),
+                    _ => continue,
+                };
+                return Bf16Route::Cutlass(swapped);
+            }
+            Band::Skinny => {}
+        }
+    }
+    Bf16Route::Cutlass(kind)
+}
+
+/// The skinny GEMM's parameters for the fast BF16 linear `p` on the form `kind`.
+pub fn skinny_params(p: &LinearParams, kind: GemmKind) -> SkinnyParams {
+    SkinnyParams {
+        x: p.x,
+        w: p.w,
+        out: p.out,
+        rows: p.rows,
+        n: p.n,
+        k: p.k,
+        splits: kind.splits(),
+        out_f32: p.out_f32,
+        reserved: 0,
+    }
+}
+
 /// The GEMM arguments of the fast BF16 linear `p` on the form `kind`
 /// ([`crate::qwen4::device::Qwen4Kernels::q4_gemm_bf16`]), refused unless its rows are
-/// dense, its output is the form's (BF16 rows for [`GemmKind::Bf16Out`], f32 for
-/// [`GemmKind::Bf16`] and the split's parts) and CUTLASS accepts the shape.
+/// dense, its output is the form's (BF16 rows for [`GemmKind::Bf16Out`] and
+/// [`GemmKind::Bf16Swap`], f32 for [`GemmKind::Bf16`] and the splits' parts) and
+/// CUTLASS accepts the shape.
 pub fn gemm_args(p: &LinearParams, kind: GemmKind) -> Result<GemmArgs> {
     let f32_out = match kind {
-        GemmKind::Bf16Out => false,
-        GemmKind::Bf16 | GemmKind::Bf16Split(_) => true,
+        GemmKind::Bf16Out | GemmKind::Bf16Swap => false,
+        GemmKind::Bf16 | GemmKind::Bf16Split(_) | GemmKind::Bf16SwapSplit(_) => true,
         k => return Err(CudaError::new(format!("{k:?} is not a BF16 GEMM"))),
     };
     if p.x_stride != p.k || p.out_stride != p.n || (p.out_f32 != 0) != f32_out {
@@ -143,6 +226,11 @@ pub struct PermuteArgs {
 /// the groups the placement's expert ends (`ends`, [`PermuteArgs`]) describe for the
 /// first `num_experts` experts, the status word, and the GPU's group arrays
 /// (`GroupArrays::bytes` for `num_experts` groups) and workspace (`workspace_bytes`).
+///
+/// The arrays are written by the launch before the GEMM's (`eidola_qwen4_moe_groups`),
+/// with those of `then`, a later GEMM over the same groups, alongside; a GEMM whose
+/// arrays an earlier one wrote so (`written`) launches the GEMM alone. Arrays name
+/// operands, never read them, so they may be written before the operands are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExpertGemmArgs {
     pub gemm: ExpertGemm,
@@ -151,6 +239,108 @@ pub struct ExpertGemmArgs {
     pub status: u64,
     pub arrays: u64,
     pub workspace: u64,
+    pub then: Option<(ExpertGemm, u64)>,
+    pub written: bool,
+    /// The step's rows, the most any expert holds (each row's experts are distinct).
+    pub rows: u32,
+    /// The step's routed pairs, the most experts with rows.
+    pub pairs: u32,
+}
+
+/// The kernel an expert GEMM of a step runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertRoute {
+    /// `qwen4_moe_narrow` over `slots` experts with rows at most.
+    Narrow { slots: u32 },
+    /// The grouped CUTLASS instance over the arrays.
+    Grouped,
+}
+
+/// The row bands of the expert GEMMs, by the most rows of a step each takes: the
+/// narrow tcgen05 GEMM (an expert's rows one 16-wide MMA tile), past it the grouped
+/// CUTLASS instance. Both give each routed row the same bits
+/// (`tests/qwen4_cutlass.rs`), so the bands set only how fast it runs.
+pub const EXPERT_ROW_BANDS: [(u32, ExpertBand); 1] = [(NARROW_ROWS, ExpertBand::Narrow)];
+
+/// A band of [`EXPERT_ROW_BANDS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertBand {
+    Narrow,
+}
+
+impl ExpertGemmArgs {
+    /// Where this GEMM runs ([`EXPERT_ROW_BANDS`]); a shape the narrow GEMM cannot take
+    /// runs grouped.
+    pub fn route(&self) -> ExpertRoute {
+        let g = &self.gemm;
+        let narrow_shape = g.n.is_multiple_of(NARROW_TILE_N)
+            && g.k.is_multiple_of(128)
+            && (1..=NARROW_K_BLOCKS_MAX).contains(&(g.k / 128))
+            && (1..=EXPERTS_MAX).contains(&self.num_experts);
+        for (most, band) in EXPERT_ROW_BANDS {
+            match band {
+                ExpertBand::Narrow if self.rows <= most && narrow_shape => {
+                    return ExpertRoute::Narrow {
+                        slots: self.pairs.clamp(1, self.num_experts),
+                    };
+                }
+                ExpertBand::Narrow => {}
+            }
+        }
+        ExpertRoute::Grouped
+    }
+
+    /// The narrow GEMM's parameters over `slots` experts, a block a multiprocessor of
+    /// `sm_count` at most, its TMA descriptors zero: [`ExpertGemmArgs::narrow_maps`]
+    /// gives what to encode into them.
+    pub fn narrow_params(&self, slots: u32, sm_count: u32) -> MoeNarrowParams {
+        let g = &self.gemm;
+        let tiles = slots * (g.n / NARROW_TILE_N);
+        MoeNarrowParams {
+            w_map: [0; 128],
+            a_map: [0; 128],
+            w_scales: g.w_scales,
+            a_scales: g.a_scales,
+            out: g.out,
+            ends: self.ends,
+            status: self.status,
+            n: g.n,
+            k: g.k,
+            out_stride: g.out_stride,
+            m_pad: g.m_pad,
+            experts: self.num_experts,
+            slots,
+            ctas: tiles.min(sm_count).max(1),
+        }
+    }
+
+    /// The narrow GEMM's TMA descriptors, as `Qw4MoeNarrowParams` documents them: the
+    /// weights as bytes `[num_experts · n, k]` in boxes of 128 rows, the activations
+    /// `[m_pad, k]` in boxes of 16, 128 bytes of K each, 128-byte swizzle.
+    pub fn narrow_maps(&self) -> [TmaSpec; 2] {
+        let g = &self.gemm;
+        let k = u64::from(g.k);
+        let spec = |addr, rows, box_rows| TmaSpec {
+            dtype: TmaType::U8,
+            addr,
+            dims: vec![k, rows],
+            strides: vec![k],
+            box_dims: vec![128, box_rows],
+            swizzle: TmaSwizzle::B128,
+            l2: TmaL2::B256,
+        };
+        [
+            spec(g.w, u64::from(self.num_experts) * u64::from(g.n), 128),
+            spec(g.a, u64::from(g.m_pad), 16),
+        ]
+    }
+
+    /// The launch that writes this GEMM's arrays, and [`ExpertGemmArgs::then`]'s.
+    pub fn groups_params(&self) -> Result<MoeGroupsParams> {
+        let mut gemms = vec![(self.gemm, self.arrays)];
+        gemms.extend(self.then);
+        groups_params(&gemms, self.ends, self.status, self.num_experts)
+    }
 }
 
 /// Each expert's row count from the placement's end rows: expert `e`'s run starts at

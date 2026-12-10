@@ -378,7 +378,9 @@ impl GroupedArgs {
     }
 }
 
-/// The loaded grouped GEMM kernel.
+/// The loaded grouped GEMM kernel, launched as a programmatic dependent launch: its
+/// image waits on the grids before it ahead of its first global read, the group arrays
+/// included (CUTLASS's grid-dependency control, recorded in the manifest's `grid_sass`).
 pub struct GroupedGemm {
     kernel: Kernel,
 }
@@ -386,6 +388,7 @@ pub struct GroupedGemm {
 impl GroupedGemm {
     pub fn from_module(module: &KernelModule) -> Result<GroupedGemm> {
         let (image, entry) = GROUPED_KERNEL;
+        module.expect_waits()?;
         let kernel = module.bound_kernel(image, entry)?;
         if kernel.meta().params_bytes as usize != GROUPED_PARAMS_BYTES {
             return Err(CudaError::new(format!(
@@ -409,7 +412,7 @@ impl GroupedGemm {
         let mut args = [params.as_mut_ptr() as *mut c_void];
         // SAFETY: the single argument is the kernel's by-value Params, whose
         // size the launch contract confirmed; the arrays and workspace are the
-        // caller's.
-        unsafe { self.kernel.launch(gpu.stream(), grid, &mut args) }
+        // caller's; the image waits on the grids before it.
+        unsafe { self.kernel.launch_dependent(gpu.stream(), grid, &mut args) }
     }
 }

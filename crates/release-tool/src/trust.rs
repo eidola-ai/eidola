@@ -18,9 +18,9 @@ pub fn load(workspace_root: &Path) -> Result<TrustConstants> {
     let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let parsed: TrustConstants =
         serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
-    if parsed.schema_version != 1 {
+    if parsed.schema_version != 2 {
         anyhow::bail!(
-            "trust-constants.json schema_version `{}` not supported by this release-tool (expected `1`)",
+            "trust-constants.json schema_version `{}` not supported by this release-tool (expected `2`)",
             parsed.schema_version
         );
     }

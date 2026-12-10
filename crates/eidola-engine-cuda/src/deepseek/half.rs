@@ -65,15 +65,13 @@ pub struct SampleArgs<'a> {
 
 /// One chain-acceptance launch (`sampling::chain_accept`, a sequence per row): row `r`
 /// has `num_drafts[r] = k` drafts, target distributions `target_row[r] ..= + k` of
-/// `target`, and draft `i`'s distribution and id at row `draft_row[r] + i · draft_step`
-/// of `draft` and of `drafts`. It writes `1 ..= k + 1` tokens to `out[r · stride ..]` and
+/// `target`, and draft `i`'s id at `draft_row[r] + i · draft_step`
+/// of `drafts`. It writes `1 ..= k + 1` tokens to `out[r · stride ..]` and
 /// their count to `counts[r]`.
 #[derive(Clone, Copy, Debug)]
 pub struct AcceptArgs {
     /// f64 `[*, n]`.
     pub target: u64,
-    /// f64 `[*, n]`.
-    pub draft: u64,
     pub n: u32,
     /// `[rows]` [`SampleRow`]s, `position` the first drafted position.
     pub rows: u64,
@@ -83,8 +81,6 @@ pub struct AcceptArgs {
     pub num_drafts: u64,
     pub drafts: u64,
     pub stride: u32,
-    /// f64 `[rows, n]`.
-    pub scratch: u64,
     pub out: u64,
     pub counts: u64,
     pub status: u64,
@@ -425,7 +421,6 @@ impl Device for CudaDevice {
                 &self.gpu,
                 crate::sampler::AcceptLaunch {
                     target: a.target,
-                    draft: a.draft,
                     n: a.n,
                     rows: a.rows,
                     target_row: a.target_row,
@@ -434,7 +429,7 @@ impl Device for CudaDevice {
                     num_drafts: a.num_drafts,
                     drafts: a.drafts,
                     stride: a.stride,
-                    scratch: a.scratch,
+                    scratch: 0,
                     out: a.out,
                     counts: a.counts,
                     status: a.status,

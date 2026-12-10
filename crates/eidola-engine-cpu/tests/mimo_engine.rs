@@ -65,11 +65,7 @@ fn chunked_prefill_is_identical_to_unchunked() {
         }
         for r in &results[1..] {
             for (i, out) in r.iter().enumerate() {
-                // Seeded speculative sampling is exact only in distribution: the first
-                // sample is speculative or not depending on how the prompt was chunked.
-                if !spec_on || params(i as u64).is_greedy() {
-                    assert_eq!(out, &results[0][i], "request {i}");
-                }
+                assert_eq!(out, &results[0][i], "request {i}");
             }
         }
     }
@@ -104,6 +100,24 @@ fn greedy_speculation_equals_plain_decoding() {
         assert_eq!(spec, plain, "depths {depths:?}");
         assert_eq!(stats.drafted as usize, sum.drafted);
         assert_eq!(stats.accepted as usize, sum.accepted);
+        for (d, &(drafted, accepted)) in sum.per_depth[..depths.len()].iter().enumerate() {
+            assert_eq!(
+                stats.drafted_by_depth[d] as usize,
+                drafted,
+                "depth {}",
+                d + 1
+            );
+            assert_eq!(
+                stats.accepted_by_depth[d] as usize,
+                accepted,
+                "depth {}",
+                d + 1
+            );
+        }
+        assert_eq!(
+            stats.drafted_by_depth[depths.len()..].iter().sum::<u64>(),
+            0
+        );
         eprintln!(
             "depths {depths:?}: accepted {}/{} drafts ({:.1} %), per depth {:?}",
             sum.accepted,
@@ -200,15 +214,7 @@ fn divergent_turns_after_a_shared_prefix_hit_at_the_branch() {
                 t
             })
             .collect();
-        // Seeded speculative sampling is exact only in distribution (the first sample is
-        // speculative or not depending on where the prefill starts), so it runs greedy.
-        let sampling = |i: usize| {
-            if spec_on {
-                SamplingParams::greedy()
-            } else {
-                params(i as u64)
-            }
-        };
+        let sampling = |i: usize| params(i as u64);
 
         let mut h = Harness::fixture(512, vec![0, 1], sched(spec_on));
         let mut hits = Vec::new();
@@ -730,5 +736,51 @@ fn padded_head_rows_are_never_sampled_drafted_or_accepted() {
         );
         let sum = h.check_all(spec_on);
         assert_eq!(sum.drafted > 0, spec_on);
+    }
+}
+
+/// The same requests, alone or interleaved, with every draft width and split
+/// prefill. Every proposal is also checked against the dense drafter's argmax.
+#[test]
+fn sampled_drafting_equals_plain_across_widths_batches_and_splits() {
+    let mut plain = None;
+    for width in 0..=3 {
+        for chunk in [1, 7] {
+            for batched in [false, true] {
+                let mut cfg = exec_config(
+                    256,
+                    if width == 0 {
+                        vec![0]
+                    } else {
+                        (0..width).map(|i| i as usize % 2).collect()
+                    },
+                );
+                cfg.sampleable_vocab_size = 3;
+                let mut schedule = sched(width > 0);
+                schedule.max_prefill_chunk = chunk;
+                let mut h = Harness::new(fixture(), cfg, schedule);
+                for (id, seed) in [0, 42, u64::MAX].into_iter().enumerate() {
+                    let params = SamplingParams::new(1.3, 3, 0.95, 0.05, seed).unwrap();
+                    h.submit(request(
+                        id as u64,
+                        vec![0, 1, 2, 1, 0, 2, 1, 2, 0],
+                        params,
+                        16,
+                        CacheScope::Private,
+                    ));
+                    if !batched {
+                        h.run();
+                    }
+                }
+                h.run();
+                let outputs: Vec<_> = (0..3).map(|id| h.outputs[&id].clone()).collect();
+                assert_eq!(
+                    plain.get_or_insert(outputs.clone()),
+                    &outputs,
+                    "width {width}, chunk {chunk}, batched {batched}"
+                );
+                h.check_all(width > 0);
+            }
+        }
     }
 }

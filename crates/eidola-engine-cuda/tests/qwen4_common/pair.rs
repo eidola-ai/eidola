@@ -415,6 +415,8 @@ pub fn cuda_config_for(g: &Geometry, model: &Qwen4Model) -> Qwen4CudaExecutorCon
 thread_local! {
     static PATH: std::cell::Cell<DecodePath> = const { std::cell::Cell::new(DecodePath::Eager) };
     static RUNG_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static OVERLAP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static IDLE_CLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Runs `f` with every device executor this thread's harnesses build taking uniform
@@ -428,9 +430,34 @@ pub fn on_path(path: DecodePath, f: impl FnOnce()) -> u64 {
     RUNG_STEPS.get()
 }
 
-/// The executor on this thread's decode path ([`on_path`]).
+/// This thread's decode path ([`on_path`]).
+pub fn thread_path() -> DecodePath {
+    PATH.get()
+}
+
+/// Runs `f` with every executor it builds launching each eager pass as its table is
+/// built (`on`, the default) or after every table is built.
+pub fn with_overlap(on: bool, f: impl FnOnce()) {
+    OVERLAP.set(on);
+    f();
+    OVERLAP.set(true);
+}
+
+/// Runs `f` with every executor it builds running the device's idle clock.
+pub fn with_idle_clock(f: impl FnOnce()) {
+    IDLE_CLOCK.set(true);
+    f();
+    IDLE_CLOCK.set(false);
+}
+
+/// The executor on this thread's decode path ([`on_path`]), overlap ([`with_overlap`])
+/// and idle clock ([`with_idle_clock`]).
 pub fn on_thread_path<D: Qwen4Device>(ex: &mut Qwen4CudaExecutor<D>) {
     ex.set_decode_path(PATH.get()).expect("the decode path");
+    ex.set_overlap(OVERLAP.get());
+    if IDLE_CLOCK.get() {
+        ex.set_idle_clock(true).expect("the idle clock");
+    }
 }
 
 /// After a step of `ex`: no step that fit a rung ran eagerly, and the rung steps counted.
@@ -536,6 +563,10 @@ pub struct Pair<D: Qwen4Device> {
     pub compared_drafts: u64,
     /// Drafting rows by the tokens they produced (index 1 to `k + 1`).
     pub accepted: [u64; 8],
+    /// Uniform decode steps of a drafting executor that drafted nothing.
+    pub plain_steps: u64,
+    /// Those of [`Pair::plain_steps`] that ran on a rung.
+    pub plain_rung_steps: u64,
 }
 
 impl<D: Qwen4Device> Executor for Pair<D> {
@@ -551,6 +582,16 @@ impl<D: Qwen4Device> Executor for Pair<D> {
         let before = rung_steps(&self.cuda);
         let b = self.cuda.execute(&s)?;
         count_rung_steps(&self.cuda, before);
+        let plain = self.cpu.spec().max_draft_tokens > 0
+            && !step.seqs.is_empty()
+            && step
+                .seqs
+                .iter()
+                .all(|e| e.num_tokens == 1 && e.sample && e.num_drafts == 0 && e.context_len >= 1);
+        if plain {
+            self.plain_steps += 1;
+            self.plain_rung_steps += rung_steps(&self.cuda) - before;
+        }
         let n = self.steps;
         assert_eq!(a.num_tokens, b.num_tokens, "step {n}: token counts");
         assert_eq!(a.tokens, b.tokens, "step {n}: tokens");
@@ -686,6 +727,8 @@ impl<D: Qwen4Device> Harness<D> {
             compared_images: 0,
             compared_drafts: 0,
             accepted: [0; 8],
+            plain_steps: 0,
+            plain_rung_steps: 0,
         };
         Harness {
             eng: Engine::new(pair, sched).expect("a valid configuration"),
@@ -753,10 +796,15 @@ impl<D: Qwen4Device> Harness<D> {
     }
 }
 
-/// The memory scan of `ex` against the engine's KV manager: free blocks, slots and host
-/// blocks zero unless a zero is pending, held host blocks ciphertext.
+/// The memory scan of `ex` against the engine's KV manager: every seat's resident page
+/// and KV tables its block tables', free blocks, slots and host blocks zero unless a zero
+/// is pending, held host blocks ciphertext.
 pub fn scan<D: Qwen4Device>(kv: &KvManager, ex: &Qwen4CudaExecutor<D>) {
     kv.check_invariants();
+    assert!(
+        ex.seat_tables_are_the_block_tables(),
+        "a seat's resident tables differ from its block tables"
+    );
 
     let pending = kv.pending_zeros();
     for (g, b) in kv.free_block_set() {

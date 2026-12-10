@@ -269,7 +269,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             p_plain: a(c.plain.max(1) * n * 8)?,
             p_target: a(c.targets.max(1) * n * 8)?,
             q_draft: a((c.drafting * c.depth).max(1) * n * 8)?,
-            accept_scratch: a(accept_work_bytes(c.drafting))?,
+            accept_scratch: a(accept_work_bytes(c.drafting, c.depth + 1))?,
             sample_work: a(sample_work_bytes(sample_rows(&c)))?,
             lanes: a((c.drafting * c.depth).max(1) * 4)?,
             pad_c: a(c.pad_conv.max(1) * cd * 4)?,
@@ -371,7 +371,10 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             (s.p_plain.addr, c.plain.max(1) * vocab * 8),
             (s.p_target.addr, c.targets.max(1) * vocab * 8),
             (s.q_draft.addr, (c.drafting * c.depth).max(1) * vocab * 8),
-            (s.accept_scratch.addr, accept_work_bytes(c.drafting)),
+            (
+                s.accept_scratch.addr,
+                accept_work_bytes(c.drafting, c.depth + 1),
+            ),
             (s.sample_work.addr, sample_work_bytes(sample_rows(c))),
             (s.lanes.addr, (c.drafting * c.depth).max(1) * 4),
             (s.pad_c.addr, c.pad_conv.max(1) * cd * 4),
@@ -538,7 +541,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                     n: self.spec.sampleable_vocab_size,
                     rows: self.tw(d.draws),
                     num_rows: n32(draws),
-                    draw: Some(Stream::Draft),
+                    draw: Some(Stream::Sample),
                     probs: s.q_draft.addr + (off * self.n_sample() * 8) as u64,
                     tokens: s.lanes.addr + (off * 4) as u64,
                     status: self.status_addr(),
@@ -586,7 +589,6 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             let out = s.readback.addr + 4 + (plain * 4) as u64;
             let a = AcceptLaunch {
                 target: s.p_target.addr,
-                draft: s.q_draft.addr,
                 n: self.spec.sampleable_vocab_size,
                 rows: self.tw(l.accept_rows),
                 target_row: self.tw(l.accept_target),

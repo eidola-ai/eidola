@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eidola_engine::executor::{Executor, ExecutorError, Maintenance, Slot, StepInput, StepOutput};
-use eidola_engine::sampling::Stream;
+use eidola_engine::sampling::{SamplingParams, Stream};
 use eidola_engine::spec::{
     AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK, WindowChain,
 };
@@ -1205,10 +1205,10 @@ impl DsCudaExecutor {
 
     /// The draft pass of the step's drafting rows, on the decoder's device before the
     /// forward, from context KV earlier steps wrote: the pass, then the slots sampled
-    /// left to right on the draft stream, each slot's logits conditioned on the token
+    /// greedily left to right, each slot's logits conditioned on the token
     /// before it through the Markov head (the previous slot's tokens are read on the
     /// device). Returns each drafting row's drafts, read back for the encoder's device.
-    fn draft(&mut self, plan: &DraftPlan, step: &StepInput, last: &[u32]) -> Result<Vec<Vec<u32>>> {
+    fn draft(&mut self, plan: &DraftPlan, last: &[u32]) -> Result<Vec<Vec<u32>>> {
         let count = plan.count();
         if count == 0 {
             return Ok(Vec::new());
@@ -1272,7 +1272,7 @@ impl DsCudaExecutor {
             let samples: Vec<SampleRow> = plan.rows[..rows as usize]
                 .iter()
                 .zip(0u32..)
-                .map(|(r, at)| SampleRow::new(&step.seqs[r.0 as usize].sampling, r.2 + 1 + i, at))
+                .map(|(r, at)| SampleRow::new(&SamplingParams::greedy(), r.2 + 1 + i, at))
                 .collect();
             // SAFETY: `rows` rows of one slot's logits; the slot's lane of the
             // distributions and of the tokens.
@@ -1287,7 +1287,7 @@ impl DsCudaExecutor {
                     probs: ds.probs.at(lane(i) * sampleable as usize * 8, 0),
                     tokens: ds.tokens.at(lane(i) * 4, 0),
                     status: n.s.status.addr,
-                    draw: Some(Stream::Draft),
+                    draw: Some(Stream::Sample),
                 })?;
             }
         }
@@ -1311,8 +1311,8 @@ impl DsCudaExecutor {
     }
 
     /// The decoder: [`DsCudaExecutor::decode_half`], then the sampler and, for the
-    /// drafting rows, chain acceptance over the target's distributions at the drafted
-    /// positions and the conditionals the drafts were drawn from. Returns each row's
+    /// drafting rows, coupled acceptance against the ordinary target samples at the
+    /// drafted positions. Returns each row's
     /// produced tokens and, when asked, the logits each was drawn from.
     #[allow(clippy::type_complexity)]
     fn decode(
@@ -1415,7 +1415,6 @@ impl DsCudaExecutor {
                 })?;
                 dev.accept(&AcceptArgs {
                     target: n.s.probs.addr,
-                    draft: ds.probs.addr,
                     n: sampleable,
                     rows: ds.accept_rows.addr,
                     target_row: ds.target_row.addr,
@@ -1424,7 +1423,6 @@ impl DsCudaExecutor {
                     num_drafts: ds.num_drafts.addr,
                     drafts: ds.tokens.addr,
                     stride,
-                    scratch: ds.residual.addr,
                     out: ds.out.addr,
                     counts: ds.counts.addr,
                     status: n.s.status.addr,
@@ -1513,7 +1511,7 @@ impl DsCudaExecutor {
             })
             .collect();
         self.check_tokens(&last)?;
-        let drafts = self.draft(&dplan, step, &last)?;
+        let drafts = self.draft(&dplan, &last)?;
         let mut known = known;
         for (r, tokens) in dplan.rows.iter().zip(&drafts) {
             known[r.0 as usize].1.extend(tokens);

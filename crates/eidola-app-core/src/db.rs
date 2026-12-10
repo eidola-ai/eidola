@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 31;
+const LATEST_VERSION: i64 = 32;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -16116,8 +16116,9 @@ mod tests {
                 });
 
                 // Let the grant reach its `BEGIN IMMEDIATE` and block there, then let
-                // the promotion land.
-                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                // the promotion land: long beside the wait asserted below, so a grant
+                // task first run late on a loaded machine still waits that long.
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                 holder
                     .execute("COMMIT", ())
                     .await

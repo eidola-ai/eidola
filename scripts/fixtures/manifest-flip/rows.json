@@ -1,7 +1,7 @@
 {
   "artifacts": {
-    "eidola-billing": {
-      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "eidola-billing-worker": {
+      "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
       "platform": "linux/amd64",
       "type": "oci"
     },
@@ -54,6 +54,11 @@
     },
     "eidola-server": {
       "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "platform": "linux/amd64",
+      "type": "oci"
+    },
+    "eidola-server-accounts": {
+      "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
       "platform": "linux/amd64",
       "type": "oci"
     },

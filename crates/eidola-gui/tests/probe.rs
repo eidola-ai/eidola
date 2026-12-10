@@ -1211,6 +1211,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
                 max_output_tokens: None,
                 output_budget_class: None,
                 capabilities: ModelCapabilities::default(),
+                prompt_tiers: Vec::new(),
                 prompt_credits_per_token: 0.53,
                 completion_credits_per_token: 1.5,
                 request_credits: None,
@@ -1223,6 +1224,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
                 max_output_tokens: None,
                 output_budget_class: None,
                 capabilities: ModelCapabilities::default(),
+                prompt_tiers: Vec::new(),
                 prompt_credits_per_token: 3.0,
                 completion_credits_per_token: 9.0,
                 request_credits: None,
@@ -1235,6 +1237,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
                 max_output_tokens: None,
                 output_budget_class: None,
                 capabilities: ModelCapabilities::default(),
+                prompt_tiers: Vec::new(),
                 prompt_credits_per_token: 1.05,
                 completion_credits_per_token: 5.25,
                 request_credits: None,
@@ -4094,6 +4097,7 @@ fn each_gateways_models_are_grouped_under_its_name(cx: &mut TestAppContext) {
         max_output_tokens: None,
         output_budget_class: None,
         capabilities: ModelCapabilities::default(),
+        prompt_tiers: Vec::new(),
         prompt_credits_per_token: 0.53,
         completion_credits_per_token: 1.5,
         request_credits: None,
@@ -6113,6 +6117,7 @@ fn the_model_picker_offers_a_pin_and_shows_the_weights(cx: &mut TestAppContext) 
                 max_output_tokens: None,
                 output_budget_class: None,
                 capabilities: ModelCapabilities::default(),
+                prompt_tiers: Vec::new(),
                 prompt_credits_per_token: 0.53,
                 completion_credits_per_token: 1.5,
                 request_credits: None,
@@ -6125,6 +6130,7 @@ fn the_model_picker_offers_a_pin_and_shows_the_weights(cx: &mut TestAppContext) 
                 max_output_tokens: None,
                 output_budget_class: None,
                 capabilities: ModelCapabilities::default(),
+                prompt_tiers: Vec::new(),
                 prompt_credits_per_token: 0.53,
                 completion_credits_per_token: 1.5,
                 request_credits: None,
@@ -6393,6 +6399,7 @@ fn model_picker_options_name_their_backend(cx: &mut TestAppContext) {
             max_output_tokens: None,
             output_budget_class: None,
             capabilities: ModelCapabilities::default(),
+            prompt_tiers: Vec::new(),
             prompt_credits_per_token: 0.53,
             completion_credits_per_token: 1.5,
             request_credits: None,
@@ -8620,7 +8627,7 @@ fn each_failed_section_gets_a_retry_of_its_own(cx: &mut TestAppContext) {
 
     let _guard = probes_on();
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         eidola_app_core::AppCore::new(dir.path().to_path_buf(), dir.path().join("data"))
@@ -8660,7 +8667,14 @@ fn each_failed_section_gets_a_retry_of_its_own(cx: &mut TestAppContext) {
         stores
             .participants
             .read_with(cx, |s, _| !s.list(&space).is_empty())
+            && stores
+                .space_settings
+                .read_with(cx, |s, _| s.settings(&space).has_value())
     });
+    // Nothing either section asked for may still be travelling: a read that
+    // landed after the staging below would replace the failure with its
+    // answer, taking a panel (and its Retry) away before the press.
+    backing.settle();
 
     // Both reads fail — two panels, two Retrys.
     cx.update(|cx| {
@@ -13445,6 +13459,7 @@ fn engine_model(id: &str) -> ModelInfo {
         max_output_tokens: Some(8_192),
         output_budget_class: None,
         capabilities: ModelCapabilities::default(),
+        prompt_tiers: Vec::new(),
         prompt_credits_per_token: 0.0,
         completion_credits_per_token: 0.0,
         request_credits: None,
