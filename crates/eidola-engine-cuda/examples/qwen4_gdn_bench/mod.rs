@@ -22,7 +22,11 @@
 //!
 //! each recurrence in the form the executor picks (the short form when its runs average
 //! at most `DN_SHORT_RUN` positions);
-//! - `hybrid`: `chunk` at the widest slice then `rec_rest`, the two launches back to back.
+//! - `hybrid`: `chunk` at the widest slice then `rec_rest`, the two launches back to back;
+//! - `hybrid_overlap`: as the executor runs a layer of such a step with its recurrence
+//!   overlapped, `rec_rest` on a side stream forked after the inputs and joined before the
+//!   outputs, `chunk` beside it at the slice the executor picks for the step's pieces
+//!   (`gdn_chunk::slice_for`).
 //!
 //! Then per mix the mean of each over its steps (`"step":"mean"`), and the chunked
 //! outputs' distance from the serial recurrence's over every piece of the mix's first
@@ -31,6 +35,7 @@
 
 use std::path::Path;
 
+use eidola_engine_cuda::SideStream;
 use eidola_engine_cuda::deltanet::{DN_SHORT_RUN, DnRecParams, DnSeq, KEY_DIM};
 use eidola_engine_cuda::memory::{DeviceMemory, GpuMemory};
 use eidola_engine_cuda::qwen4::gdn_chunk::{
@@ -204,6 +209,7 @@ pub fn gdn_chunk(dir: &KernelDir, it: u32, files: &[String]) {
     // three serves.
     let mem = GpuMemory::new(gpu, dir).unwrap_or_else(|e| fail(e));
     let gpu = mem.gpu();
+    let side = SideStream::new(gpu).unwrap_or_else(|e| fail(e));
     for slice in Slice::ALL {
         println!(
             "{{\"bench\":\"gdn_chunk_entry\",\"slice\":\"{}\",\"shared_bytes\":{}}}",
@@ -397,9 +403,31 @@ pub fn gdn_chunk(dir: &KernelDir, it: u32, files: &[String]) {
                     });
                 println!("{{{head},\"variant\":\"hybrid\",\"us\":{us_pair:.2}}}");
                 add("hybrid".into(), us_pair);
+                let slice = gc::slice_for(r.pieces.len());
+                let us_overlap = replayed(&mem, it, 20, &mut |_| {
+                    side.fork(gpu).unwrap_or_else(|e| fail(e));
+                    // SAFETY: as above; the side stream's runs and the pieces read the same
+                    // inputs and write disjoint seats and outputs.
+                    unsafe {
+                        if short {
+                            rec.rec_short(side.gpu(), &pr)
+                        } else {
+                            rec.rec(side.gpu(), &pr)
+                        }
+                        .unwrap_or_else(|e| fail(e));
+                        chunk.forward(gpu, &p, slice).unwrap_or_else(|e| fail(e));
+                    }
+                    side.join(gpu).unwrap_or_else(|e| fail(e));
+                });
+                println!(
+                    "{{{head},\"variant\":\"hybrid_overlap\",\"slice\":\"{}\",\"us\":{us_overlap:.2}}}",
+                    slice.name()
+                );
+                add("hybrid_overlap".into(), us_overlap);
             } else {
                 add("rec_rest".into(), 0.0);
                 add("hybrid".into(), 0.0);
+                add("hybrid_overlap".into(), 0.0);
             }
             if si == 0 {
                 let pp = rec_params(&r.pieces, &mut a, out_rec);
