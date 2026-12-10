@@ -69,6 +69,26 @@ impl Harness {
         }
     }
 
+    /// A harness whose mock declares chunk grid `grid`.
+    pub fn with_grid(spec: ModelSpec, sched: SchedulerConfig, cfg: MockConfig, grid: u32) -> Self {
+        let eos = sched.eos_token_ids.clone();
+        Self {
+            eng: Engine::new(
+                MockExecutor::new(spec.clone(), cfg).with_chunk_grid(grid),
+                sched,
+            )
+            .expect("valid configuration"),
+            spec,
+            cfg,
+            now: 0,
+            outputs: HashMap::new(),
+            finished: HashMap::new(),
+            cached: HashMap::new(),
+            eos,
+            checks: true,
+        }
+    }
+
     pub fn submit(&mut self, req: Request) {
         self.outputs.insert(req.id, Vec::new());
         self.eng.submit(req).expect("submit");
@@ -212,6 +232,7 @@ pub fn request(
         sampling: params,
         max_tokens,
         required_cached_tokens: 0,
+        generated_spans: Vec::new(),
         stop_token_ids: Vec::new(),
         cache,
     }

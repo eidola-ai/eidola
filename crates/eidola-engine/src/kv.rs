@@ -170,13 +170,21 @@
 //! - **Nonces.** A snapshot is handed to its entry rather than sealed with it, so its
 //!   nonce comes from its attachment, as a chain-covered block's does; within one
 //!   attachment the buffer is never written.
+//! - **Chunked spans.** With a chunk grid ([`crate::span`]) a sequence's cache keys carry
+//!   its positions' methods, a hit resumes only from a boundary legal under the
+//!   requester's own map (a chunked span's end is not a state of a request whose span runs
+//!   on), and branch and regeneration points are the last legal boundaries at or before
+//!   where they would be: the same number of snapshots, at most `grid - 1` positions
+//!   earlier. Rows end a chunked run only at legal boundaries, so every base, write and
+//!   continuation point is one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::executor::{Maintenance, Slot, StateRow, TableUpdate};
-use crate::hash::{BlockHash, extend_chain};
+use crate::hash::{BlockHash, extend_chain_with};
 use crate::kv_cipher::KvNonce;
 use crate::secret::{KvKey, Lineage};
+use crate::span::MethodMap;
 use crate::spec::{AttentionKind, Coverage, ModelSpec, NULL_BLOCK, NULL_STATE};
 
 /// Milliseconds on a monotonic clock supplied by the caller.
@@ -447,6 +455,9 @@ struct SeqKv {
     deep_from: u32,
     /// With a recurrent state: its base, plan and retention.
     state: Option<SeqState>,
+    /// With a chunk grid: its method map, which its cache keys carry and its retention
+    /// points and hits respect.
+    methods: Option<MethodMap>,
 }
 
 /// A sequence's recurrent state as the host tracks it.
@@ -475,6 +486,11 @@ struct Chain {
     top: u32,
     /// Where the bottom layer starts.
     reach: u32,
+}
+
+/// The last boundary at or before block boundary `b` (in blocks) legal under `methods`.
+fn legal_block(methods: Option<&MethodMap>, bs: u32, b: u32) -> u32 {
+    methods.map_or(b, |m| m.legal_at_or_before(b * bs) / bs)
 }
 
 /// The paged KV manager. See the module documentation.
@@ -755,12 +771,31 @@ impl KvManager {
         prompt_len: u32,
         now: Millis,
     ) -> Option<u32> {
+        self.admit_with(id, lineage, retain, tokens, prompt_len, None, now)
+    }
+
+    /// [`KvManager::admit`] for a sequence with a method map ([`crate::span`]): its cache
+    /// keys carry its positions' methods, its hit resumes only from a boundary legal under
+    /// its map, and its branch and regeneration points are the last legal boundaries at or
+    /// before where they would be.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_with(
+        &mut self,
+        id: SeqId,
+        lineage: Lineage,
+        retain: bool,
+        tokens: &[u32],
+        prompt_len: u32,
+        methods: Option<MethodMap>,
+        now: Millis,
+    ) -> Option<u32> {
         assert!(!tokens.is_empty(), "a sequence needs at least one token");
         assert!(!self.seqs.contains_key(&id), "sequence admitted twice");
         let slot = self.free_slots.pop()?;
         self.reset_slot(slot);
         let groups = self.kv_groups;
         let bs = self.block_size;
+        let regen = legal_block(methods.as_ref(), bs, (prompt_len.max(1) - 1) / bs);
         let mut seq = SeqKv {
             slot,
             lineage,
@@ -779,18 +814,19 @@ impl KvManager {
                 base_len: 0,
                 plan: Vec::new(),
                 attached: Vec::new(),
-                regen: (prompt_len.max(1) - 1) / bs,
+                regen,
             }),
+            methods,
         };
 
         if self.policy.enabled {
             let (mut hashes, mut chain, expired) =
-                self.match_chain(&seq.lineage, tokens, Some(now));
+                self.match_chain(&seq.lineage, tokens, seq.methods.as_ref(), Some(now));
             if let Some(eid) = expired {
                 self.remove_subtree(eid);
             }
-            let branch = chain.len() as u32;
-            let mut m = self.covered_hit(&chain);
+            let branch = legal_block(seq.methods.as_ref(), bs, chain.len() as u32);
+            let mut m = self.covered_hit(&chain, seq.methods.as_ref());
             if self.has_host_tier()
                 && let Some(&deepest) = chain.last()
             {
@@ -800,7 +836,7 @@ impl KvManager {
                 self.protect(deepest);
                 while m > 0 && !self.promote_hit(&chain, m) {
                     m -= 1;
-                    while m > 0 && !self.window_covered(&chain, m) {
+                    while m > 0 && !self.hit_at(&chain, m, seq.methods.as_ref()) {
                         m -= 1;
                     }
                 }
@@ -859,7 +895,6 @@ impl KvManager {
             // keyed sequence's entries outlive it, and only sliding groups need them.
             let sliding = self.attention.iter().any(|a| *a != AttentionKind::Full);
             if retain && (sliding || self.state.is_some()) {
-                let regen = (prompt_len.max(1) - 1) / bs;
                 let mut points: Vec<u32> = [branch, regen].into_iter().filter(|&p| p > m).collect();
                 points.sort_unstable();
                 points.dedup();
@@ -878,11 +913,22 @@ impl KvManager {
     /// mapped, promoted, decrypted or computed, so a request refused for a short hit
     /// leaves the cache exactly as it found it.
     pub fn lookup(&self, lineage: &Lineage, tokens: &[u32], now: Millis) -> u32 {
+        self.lookup_with(lineage, tokens, None, now)
+    }
+
+    /// [`KvManager::lookup`] for a sequence with a method map.
+    pub fn lookup_with(
+        &self,
+        lineage: &Lineage,
+        tokens: &[u32],
+        methods: Option<&MethodMap>,
+        now: Millis,
+    ) -> u32 {
         if !self.policy.enabled || tokens.is_empty() {
             return 0;
         }
-        let (_, chain, _) = self.match_chain(lineage, tokens, Some(now));
-        self.covered_hit(&chain) * self.block_size
+        let (_, chain, _) = self.match_chain(lineage, tokens, methods, Some(now));
+        self.covered_hit(&chain, methods) * self.block_size
     }
 
     /// Marks the snapshot the hit [`KvManager::lookup`] would find for `tokens` resumes
@@ -891,12 +937,22 @@ impl KvManager {
     /// state or a prompt with no hit. Expiry is not checked: an expired entry is only
     /// ordered later until the next sweep removes it.
     pub fn await_snapshot(&mut self, lineage: &Lineage, tokens: &[u32]) -> Option<AwaitedSnapshot> {
+        self.await_snapshot_with(lineage, tokens, None)
+    }
+
+    /// [`KvManager::await_snapshot`] for a sequence with a method map.
+    pub fn await_snapshot_with(
+        &mut self,
+        lineage: &Lineage,
+        tokens: &[u32],
+        methods: Option<&MethodMap>,
+    ) -> Option<AwaitedSnapshot> {
         self.state?;
         if !self.policy.enabled || tokens.is_empty() {
             return None;
         }
-        let (_, chain, _) = self.match_chain(lineage, tokens, None);
-        let m = self.covered_hit(&chain);
+        let (_, chain, _) = self.match_chain(lineage, tokens, methods, None);
+        let m = self.covered_hit(&chain, methods);
         let eid = *chain.get((m as usize).checked_sub(1)?)?;
         self.entries
             .get_mut(&eid)
@@ -926,15 +982,17 @@ impl KvManager {
         &self,
         lineage: &Lineage,
         tokens: &[u32],
+        methods: Option<&MethodMap>,
         now: Option<Millis>,
     ) -> (Vec<BlockHash>, Vec<EntryId>, Option<EntryId>) {
         let bs = self.block_size;
         let cap_blocks = (tokens.len() as u32 - 1) / bs;
         let mut hashes = Vec::new();
-        extend_chain(
+        extend_chain_with(
             lineage.salt(),
             &tokens[..(cap_blocks * bs) as usize],
             bs as usize,
+            methods,
             &mut hashes,
         );
         let mut chain = Vec::new();
@@ -951,13 +1009,19 @@ impl KvManager {
     }
 
     /// The longest hit, in blocks, along a matched `chain` whose every sliding window is
-    /// attached.
-    fn covered_hit(&self, chain: &[EntryId]) -> u32 {
+    /// attached, at a boundary legal under `methods`.
+    fn covered_hit(&self, chain: &[EntryId], methods: Option<&MethodMap>) -> u32 {
         let mut m = chain.len() as u32;
-        while m > 0 && !self.window_covered(chain, m) {
+        while m > 0 && !self.hit_at(chain, m, methods) {
             m -= 1;
         }
         m
+    }
+
+    /// Whether `m` blocks of `chain` are a hit for a sequence with `methods`: a legal
+    /// boundary under its map, its windows (and snapshot) attached.
+    fn hit_at(&self, chain: &[EntryId], m: u32, methods: Option<&MethodMap>) -> bool {
+        methods.is_none_or(|map| map.is_legal(m * self.block_size)) && self.window_covered(chain, m)
     }
 
     /// Ensures blocks are mapped for positions `[0, upto)` in every group, evicting cache
@@ -1265,10 +1329,11 @@ impl KvManager {
         // block covers (the executor contract), so a full block is final in every group.
         let sealable = computed / bs;
         if self.policy.enabled && !seq.chain_broken {
-            extend_chain(
+            extend_chain_with(
                 seq.lineage.salt(),
                 &tokens[..(sealable * bs) as usize],
                 bs as usize,
+                seq.methods.as_ref(),
                 &mut seq.hashes,
             );
             while (seq.entries.len() as u32) < sealable {

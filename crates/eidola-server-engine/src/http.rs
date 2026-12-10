@@ -431,7 +431,7 @@ fn submit_error(e: SubmitError, prompt_tokens: u32) -> ApiError {
         SubmitError::UnsatisfiablePrefix => {
             ApiError::DeclaredPrefix(DeclaredPrefixRefusal::Missing)
         }
-        SubmitError::InvalidToken | SubmitError::DuplicateId => {
+        SubmitError::InvalidToken | SubmitError::DuplicateId | SubmitError::InvalidSpans => {
             ApiError::Internal("the engine refused the request")
         }
     }

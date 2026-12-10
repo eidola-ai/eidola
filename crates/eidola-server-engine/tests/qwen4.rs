@@ -116,6 +116,7 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
             sampling: SamplingParams::greedy(),
             max_tokens,
             required_cached_tokens: 0,
+            generated_spans: Vec::new(),
             stop_token_ids: Vec::new(),
             cache: CacheScope::Private,
         })
@@ -283,6 +284,50 @@ fn a_new_turns_prompt_begins_with_the_last_ones() {
         text.contains("Some thought.") && text.contains("More thought."),
         "{text}"
     );
+}
+
+/// The node reports each past answer's ids (from after the generation prompt through its
+/// `<|im_end|>`) as the engine request's generated spans, and a first turn none.
+#[test]
+fn past_answers_are_the_requests_generated_spans() {
+    let model = qwen4_loaded();
+    let spans = |messages: &Value| {
+        let mut body = body(messages.clone(), 4);
+        body["stream"] = json!(true);
+        body["stream_options"] = json!({"include_usage": true});
+        let body = body.to_string();
+        let valid =
+            eidola_server_engine::api::parse_request(body.as_bytes(), QWEN4_MODEL_ID).unwrap();
+        eidola_server_engine::pipeline::prepare(
+            &model,
+            &eidola_engine::secret::SaltDeriver::new(),
+            WINDOW as u32,
+            1,
+            valid,
+        )
+        .unwrap()
+        .request
+        .generated_spans
+    };
+    let first = json!([{"role": "user", "content": "First question?"}]);
+    assert_eq!(spans(&first), vec![]);
+    let next = json!([
+        {"role": "user", "content": "First question?"},
+        {"role": "assistant", "reasoning_content": "Some thought.", "content": "An answer."},
+        {"role": "user", "content": "A second question?"},
+    ]);
+    let (_, tokenizer) = served(&model);
+    let (ids, want) = tokenizer
+        .encode_prompt_spans(&prompt(&next, None), usize::MAX)
+        .unwrap()
+        .unwrap();
+    assert_eq!(spans(&next), want);
+    assert_eq!(want.len(), 1);
+    let answer = &ids[want[0].start as usize..want[0].end as usize];
+    let earlier = prompt_tokens(&first, None);
+    assert_eq!(want[0].start as usize, earlier.len());
+    let im_end = tokenizer.encode_with_specials("<|im_end|>").unwrap();
+    assert_eq!(answer.last(), im_end.last());
 }
 
 /// The stream has the node's shape whatever the model, and a length ending says it is

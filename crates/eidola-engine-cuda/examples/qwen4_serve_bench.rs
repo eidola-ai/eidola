@@ -450,6 +450,7 @@ fn serve<E: Executor>(
                     sampling,
                     max_tokens: output_of(wl.out_of(p.conv), b.output_spread, seed),
                     required_cached_tokens: 0,
+                    generated_spans: Vec::new(),
                     stop_token_ids: Vec::new(),
                     cache: CacheScope::Keyed(key),
                 })

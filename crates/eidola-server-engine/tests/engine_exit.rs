@@ -53,6 +53,7 @@ async fn an_engine_thread_panic_stops_the_node() {
                 sampling: SamplingParams::greedy(),
                 max_tokens: 4,
                 required_cached_tokens: 0,
+                generated_spans: Vec::new(),
                 stop_token_ids: Vec::new(),
                 cache: CacheScope::Private,
             },
@@ -95,6 +96,7 @@ fn request(id: u64) -> Request {
         sampling: SamplingParams::greedy(),
         max_tokens: 4,
         required_cached_tokens: 0,
+        generated_spans: Vec::new(),
         stop_token_ids: Vec::new(),
         cache: CacheScope::Private,
     }

@@ -614,6 +614,7 @@ fn drive(
                 sampling: SamplingParams::greedy(),
                 max_tokens: max_new,
                 required_cached_tokens: 0,
+                generated_spans: Vec::new(),
                 stop_token_ids: Vec::new(),
                 cache: CacheScope::Private,
             })

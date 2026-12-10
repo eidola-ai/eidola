@@ -36,7 +36,7 @@ mod chain;
 pub mod recurrent;
 
 pub use chain::Reference;
-pub use recurrent::{RecState, recurrent_state};
+pub use recurrent::{RecState, recurrent_state, recurrent_state_with};
 
 use crate::executor::{
     Executor, ExecutorError, Maintenance, SeqEntry, StateWrite, StepInput, StepOutput,
@@ -44,6 +44,7 @@ use crate::executor::{
 use crate::kv_cipher::{KvKeystream, KvNonce};
 use crate::sampling::{self, SamplingParams, mix64};
 use crate::secret::KvKey;
+use crate::span::MethodMap;
 use crate::spec::{
     AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK, NULL_STATE,
     StateGroupSpec, StateSpec, WindowChain,
@@ -329,6 +330,17 @@ fn logits_from_state(cfg: &MockConfig, vocab: u32, state: u64) -> Vec<f32> {
 /// The target logits for the token after position `q` given the full token history — the
 /// dense oracle the paged mock must reproduce.
 pub fn reference_logits(spec: &ModelSpec, cfg: &MockConfig, tokens: &[u32], q: u32) -> Vec<f32> {
+    reference_logits_with(spec, cfg, tokens, q, None)
+}
+
+/// [`reference_logits`] for a request with a method map ([`crate::span`]).
+pub fn reference_logits_with(
+    spec: &ModelSpec,
+    cfg: &MockConfig,
+    tokens: &[u32],
+    q: u32,
+    methods: Option<&MethodMap>,
+) -> Vec<f32> {
     if spec.window_chain.is_some() {
         let mut dense = Reference::new(spec, cfg);
         for &t in &tokens[..=q as usize] {
@@ -340,7 +352,7 @@ pub fn reference_logits(spec: &ModelSpec, cfg: &MockConfig, tokens: &[u32], q: u
         kv_value(cfg, tokens[p as usize], p, g)
     });
     let recurrent = match spec.state {
-        Some(_) => recurrent_state(cfg, &tokens[..=q as usize]).output(),
+        Some(_) => recurrent_state_with(cfg, &tokens[..=q as usize], methods).output(),
         None => 0,
     };
     let h = spec.token_history as usize;
@@ -376,6 +388,19 @@ pub fn reference_generate(
     max_tokens: u32,
     stop: &[u32],
 ) -> Vec<u32> {
+    reference_generate_with(spec, cfg, prompt, params, max_tokens, stop, None)
+}
+
+/// [`reference_generate`] for a request with a method map ([`crate::span`]).
+pub fn reference_generate_with(
+    spec: &ModelSpec,
+    cfg: &MockConfig,
+    prompt: &[u32],
+    params: &SamplingParams,
+    max_tokens: u32,
+    stop: &[u32],
+    methods: Option<&MethodMap>,
+) -> Vec<u32> {
     let mut tokens = prompt.to_vec();
     let mut out = Vec::new();
     let mut dense = spec.window_chain.map(|_| {
@@ -389,7 +414,7 @@ pub fn reference_generate(
         let q = tokens.len() as u32 - 1;
         let logits = match &dense {
             Some(dense) => dense.logits(q),
-            None => reference_logits(spec, cfg, &tokens, q),
+            None => reference_logits_with(spec, cfg, &tokens, q, methods),
         };
         let t = sampling::sample(spec.logits(&logits), params, q as u64 + 1);
         if let Some(dense) = &mut dense {
@@ -450,8 +475,12 @@ pub struct MockExecutor {
     steps: u64,
     buckets_used: Vec<Bucket>,
     rows_used: Vec<Vec<SeqEntry>>,
+    /// Per step, each row's method (`true`: chunked), with a chunk grid.
+    chunked_used: Vec<Vec<bool>>,
     /// The recurrent state, when the spec has one.
     recurrent: Option<recurrent::Pool>,
+    /// The chunk grid it declares ([`MockExecutor::with_chunk_grid`]).
+    grid: Option<u32>,
 }
 
 impl MockExecutor {
@@ -507,10 +536,23 @@ impl MockExecutor {
             steps: 0,
             buckets_used: Vec::new(),
             rows_used: Vec::new(),
+            chunked_used: Vec::new(),
             recurrent: recurrent::Pool::new(&spec),
+            grid: None,
             spec,
             cfg,
         }
+    }
+
+    /// The mock declaring chunk grid `grid`: rows marked chunked run their state a chunk
+    /// at a time ([`recurrent`]).
+    pub fn with_chunk_grid(mut self, grid: u32) -> Self {
+        assert!(
+            self.recurrent.is_some(),
+            "a chunk grid needs a recurrent state"
+        );
+        self.grid = Some(grid);
+        self
     }
 
     /// The recurrent state pool, if `group` names it.
@@ -633,6 +675,11 @@ impl MockExecutor {
     /// Rows of the executed steps, in order.
     pub fn rows_used(&self) -> &[Vec<SeqEntry>] {
         &self.rows_used
+    }
+
+    /// Per step, which rows ran chunked ([`StepAux::chunked`](crate::executor::StepAux)).
+    pub fn chunked_used(&self) -> &[Vec<bool>] {
+        &self.chunked_used
     }
 
     /// Whether every byte of a block (or state buffer) is zero.
@@ -1041,6 +1088,10 @@ impl Executor for MockExecutor {
         &self.spec
     }
 
+    fn chunk_grid(&self) -> Option<u32> {
+        self.grid
+    }
+
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         self.steps += 1;
         if step.seqs.len() as u32 > step.bucket.max_seqs
@@ -1050,6 +1101,7 @@ impl Executor for MockExecutor {
         }
         self.buckets_used.push(step.bucket);
         self.rows_used.push(step.seqs.clone());
+        self.chunked_used.push(step.aux.chunked.clone());
         for m in &step.maintenance {
             if self.state_maintenance(step, m)? {
                 continue;
@@ -1160,6 +1212,15 @@ impl Executor for MockExecutor {
             self.set_table(u.slot, u.group, u.index, u.block);
         }
         self.check_state_step(step)?;
+        let chunked_rows = match self.grid {
+            Some(_) if step.aux.chunked.len() != step.seqs.len() => {
+                return Err(ExecutorError("every row needs its method".into()));
+            }
+            None if !step.aux.chunked.is_empty() => {
+                return Err(ExecutorError("chunked rows without a chunk grid".into()));
+            }
+            _ => step.aux.chunked.clone(),
+        };
 
         let stride = self.spec.max_draft_tokens + 1;
         let mut out = StepOutput {
@@ -1197,15 +1258,28 @@ impl Executor for MockExecutor {
                 history_word(&cfg, &known[i..i + h])
             };
             let mut rec = self.begin_state_row(step, row, e)?;
+            let chunked = chunked_rows.get(row).copied().unwrap_or(false);
+            if chunked && e.num_drafts > 0 {
+                return Err(ExecutorError(format!("row {row}: a chunked row drafts")));
+            }
             for (i, &t) in toks.iter().enumerate() {
                 let pos = e.context_len + i as u32;
                 if step.positions[e.token_start as usize + i] != pos {
                     return Err(ExecutorError("positions disagree with context_len".into()));
                 }
                 self.write(e.slot, pos, t)?;
+                if chunked {
+                    continue;
+                }
                 if let (Some(pool), Some(rs)) = (self.recurrent.as_mut(), rec.as_mut()) {
                     pool.advance(&self.cfg, rs, t);
                 }
+            }
+            if chunked
+                && let (Some(pool), Some(rs), Some(g)) =
+                    (self.recurrent.as_mut(), rec.as_mut(), self.grid)
+            {
+                pool.chunk_row(&self.cfg, rs, toks, g)?;
             }
             // What the state at `last + 1` contributes, and the state the drafts run on.
             let mut spec_state = rec.as_ref().map(|rs| rs.state);

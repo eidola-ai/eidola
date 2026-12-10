@@ -107,13 +107,18 @@ pub fn prepare(
     // request's data is encoded as the text it is.
     let limit = max_model_len as usize;
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
-    let (tokens, output) = match model.served() {
+    // Qwen4's prompts report the spans earlier turns generated, which an engine that
+    // chunks prompt spans runs serially (`eidola_engine::span`).
+    let (tokens, generated_spans, output) = match model.served() {
         Served::Qwen4 { tokenizer, .. } => {
             let (prompt, output) = render_qwen4(messages, tools, parse_tools, continuation, &stop)?;
-            (
-                tokenizer.encode_prompt(&prompt, limit).map_err(invalid)?,
-                output,
-            )
+            match tokenizer
+                .encode_prompt_spans(&prompt, limit)
+                .map_err(invalid)?
+            {
+                Some((tokens, spans)) => (Some(tokens), spans, output),
+                None => (None, Vec::new(), output),
+            }
         }
         served => {
             let (prompt, output) = match served {
@@ -132,7 +137,7 @@ pub fn prepare(
                 .tokenizer()
                 .encode_prompt_with_limit(&prompt, limit)
                 .map_err(invalid)?;
-            (tokens, Decoding::Text(output))
+            (tokens, Vec::new(), Decoding::Text(output))
         }
     };
     // The window refusal precedes any cached-prefix budget refusal. A caller
@@ -165,6 +170,7 @@ pub fn prepare(
             stop_token_ids: Vec::new(),
             cache,
             required_cached_tokens: cached_prefix.map_or(0, |p| p.cached_tokens),
+            generated_spans,
         },
         prompt_tokens,
         output,
