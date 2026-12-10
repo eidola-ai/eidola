@@ -203,6 +203,155 @@ fn span_hybrid_configurations() {
     ));
 }
 
+/// The executor refuses a chunked row it cannot run chunked: one starting off the grid,
+/// one writing a state off the grid, one beside a flag per row missing, and one under an
+/// executor without the chunked spans; the well-formed steps beside them run.
+#[test]
+fn span_hybrid_refuses_ill_formed_chunked_rows() {
+    use eidola_engine::executor::{
+        Executor, SeqEntry, StateRow, StateWrite, StepAux, StepInput, TableUpdate,
+    };
+    use eidola_engine::sampling::SamplingParams;
+    use eidola_engine::spec::NULL_STATE;
+    let model = pair::fixture_hybrid();
+    let ok = hybrid::hybrid_config(&model, &hybrid::Setup::reference());
+    let exec = |cfg: &eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig| {
+        Qwen4CudaExecutor::new(
+            HostDevice::planning_fast(Box::new(|_, _, _, _| {})),
+            &model,
+            cfg.clone(),
+        )
+        .expect("the executor")
+    };
+    // `n` tokens of slot 0 from `c` over the state in `base`, chunked or not, writing
+    // states at `writes` (length, buffer).
+    let step = |ex: &Qwen4CudaExecutor<HostDevice>,
+                c: u32,
+                n: u32,
+                chunked: Vec<bool>,
+                writes: &[(u32, u32)],
+                (base, base_len): (u32, u32)| {
+        let bs = ok.block_size;
+        let groups = u32::try_from(ex.spec().kv_groups.len()).expect("small");
+        StepInput {
+            bucket: *ex.spec().buckets.last().expect("a bucket"),
+            maintenance: Vec::new(),
+            kv_keys: Vec::new(),
+            table_updates: (0..groups)
+                .flat_map(|group| {
+                    (c / bs..(c + n).div_ceil(bs)).map(move |index| TableUpdate {
+                        slot: 0,
+                        group,
+                        index,
+                        block: index + 1,
+                    })
+                })
+                .collect(),
+            seqs: vec![SeqEntry {
+                slot: 0,
+                token_start: 0,
+                num_tokens: n,
+                context_len: c,
+                num_drafts: 0,
+                sample: true,
+                sampling: SamplingParams::greedy(),
+            }],
+            token_ids: (c + 1..=c + n).collect(),
+            positions: (c..c + n).collect(),
+            return_logits: false,
+            aux: StepAux {
+                history_ids: vec![0; ex.spec().token_history as usize],
+                state_rows: vec![StateRow { base, base_len }],
+                state_writes: writes
+                    .iter()
+                    .map(|&(len, buffer)| StateWrite {
+                        row: 0,
+                        buffer,
+                        len,
+                    })
+                    .collect(),
+                chunked,
+                ..StepAux::default()
+            },
+        }
+    };
+    // A step's start, length, chunked flags and state writes (length, buffer).
+    type HandStep = (u32, u32, Vec<bool>, Vec<(u32, u32)>);
+    // Runs `steps` in order, each over the last state written before it.
+    let run = |ex: &mut Qwen4CudaExecutor<HostDevice>, steps: &[HandStep]| {
+        let mut base = (NULL_STATE, 0);
+        steps
+            .iter()
+            .map(|(c, n, chunked, writes)| {
+                let s = step(ex, *c, *n, chunked.clone(), writes, base);
+                if let Some(&(len, buffer)) = writes.last() {
+                    base = (buffer, len);
+                }
+                s
+            })
+            .collect::<Vec<_>>()
+    };
+    let refused = |cfg, steps: Vec<HandStep>, want: &str| {
+        let mut ex = exec(cfg);
+        let inputs = run(&mut ex, &steps);
+        let last = inputs.len() - 1;
+        for (i, s) in inputs.into_iter().enumerate() {
+            if i < last {
+                ex.execute(&s).expect("a well-formed step");
+                continue;
+            }
+            let e = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ex.execute(&s)))
+                .err()
+                .unwrap_or_else(|| panic!("ran: {want}"));
+            let msg = e
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| e.downcast_ref::<&str>().map(|m| (*m).to_string()))
+                .unwrap_or_default();
+            assert!(msg.contains(want), "{msg}");
+        }
+    };
+    let g = hybrid::GRID;
+    // Well formed: a chunk, then a chunked row from the grid writing at a grid point and
+    // at its end, then a serial row off the grid.
+    let mut ex = exec(&ok);
+    let steps = [
+        (0, g, vec![true], vec![(g, 1)]),
+        (g, g + 8, vec![true], vec![(2 * g, 2), (2 * g + 8, 3)]),
+        (2 * g + 8, 3, vec![false], vec![]),
+    ];
+    for s in run(&mut ex, &steps) {
+        ex.execute(&s).expect("a well-formed step");
+    }
+    refused(
+        &ok,
+        vec![
+            (0, 8, vec![false], vec![(8, 1)]),
+            (8, g, vec![true], vec![]),
+        ],
+        "a chunked row at 8",
+    );
+    refused(
+        &ok,
+        vec![(0, g, vec![true], vec![(8, 1), (g, 2)])],
+        "state write off the grid",
+    );
+    refused(
+        &ok,
+        vec![(0, g, vec![true, true], vec![])],
+        "chunked rows marked for some rows",
+    );
+    let plain = eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig {
+        span_hybrid: false,
+        ..ok.clone()
+    };
+    refused(
+        &plain,
+        vec![(0, g, vec![true], vec![])],
+        "a chunked row without a chunk grid",
+    );
+}
+
 /// The hybrid executor beside one running the same steps with no row chunked, each
 /// step's launches logged on each.
 struct Twin {
