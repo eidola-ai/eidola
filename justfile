@@ -451,6 +451,49 @@ verify-apple unsigned_archive signature_bundle:
 test-verify-apple:
     ./scripts/test-verify-apple.sh
 
+# Developer ID signing and notarization of a tag's macOS app, by hand on a
+# Mac: what release.yml's `macos-sign` and `macos-signed-assets` jobs do,
+# with the same APPLE_* variables in the environment
+# (docs/contributing/release-macos-signing.md). HEAD must be the tag, with a
+# clean tree, so the manifest the unsigned build is checked against is the
+# tagged one. Downloads the release's unsigned build, signs, notarizes,
+# staples, detaches and checks (scripts/sign-macos-release.sh all), then
+# attaches both files to the release; never replaces one already there.
+# Trailing args go to the script (e.g. --release-tool PATH).
+release-sign-macos tag *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag='{{ tag }}'
+    root="$(git rev-parse --show-toplevel)"
+    if [ "$(git rev-parse HEAD)" != "$(git rev-parse "$tag^{commit}")" ]; then
+      echo "error: HEAD is not $tag; check it out (git checkout $tag)" >&2
+      exit 1
+    fi
+    if [ -n "$(git status --porcelain)" ]; then
+      echo "error: the working tree has changes; the manifest must be the tagged one (git status)" >&2
+      exit 1
+    fi
+    version="${tag#v}"
+    shipped="Eidola-$version-macos-universal.zip"
+    sigbundle="eidola-gui-$version-macos-universal.sigbundle.zip"
+    attached="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+    for name in "$shipped" "$sigbundle"; do
+      if printf '%s\n' "$attached" | grep -qxF "$name"; then
+        echo "error: $tag already carries $name; delete both deliberately to sign again" >&2
+        exit 1
+      fi
+    done
+    input="$(mktemp -d "${TMPDIR:-/tmp}/eidola-macos-unsigned.XXXXXX")"
+    trap 'rm -rf "$input"' EXIT
+    gh release download "$tag" --pattern eidola-gui-macos-universal-unsigned.zip --dir "$input"
+    out="$root/target/macos-signing/$tag"
+    rm -rf "$out"
+    "$root/scripts/sign-macos-release.sh" all \
+      --unsigned "$input/eidola-gui-macos-universal-unsigned.zip" \
+      --manifest "$root/artifact-manifest.json" \
+      --version "$version" --out "$out" {{ args }}
+    gh release upload "$tag" "$out/$shipped" "$out/$sigbundle"
+
 # --- CI / Release ---
 
 # Assert no key-dependent value can reach artifact-manifest.json: the
