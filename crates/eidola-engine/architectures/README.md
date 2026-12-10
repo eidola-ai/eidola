@@ -2,7 +2,7 @@
 
 The engine implements one model architecture per entry in `eidola_common::architecture::Architecture`. The architectures are siblings: each has its own reference forward, chat format, CPU executor path and CUDA executor path, and shares the serving core, the seam, the kernels' build, the node and the trust chain.
 
-For a fixed model and executor profile, a request's output depends only on its prompt, seed and sampling parameters. Drafts are greedy proposals. Each is kept only if it equals the token ordinary target sampling chooses at that position; the first mismatch takes that target token and ends acceptance. Sampled and greedy outputs are therefore identical with and without drafting, regardless of batch composition, draft width, step splits or server load.
+For a fixed model and executor profile, a request's output depends only on its prompt, seed and sampling parameters. Drafts are the draft head's proposals: its argmax, or for Qwen4's sampled requests its own sample with the target's random value at that position. Each is kept only if it equals the token ordinary target sampling chooses at that position; the first mismatch takes that target token and ends acceptance. Sampled and greedy outputs are therefore identical with and without drafting, regardless of batch composition, draft width, step splits or server load.
 
 Each file here says, for one architecture (or a family of them sharing all their code):
 

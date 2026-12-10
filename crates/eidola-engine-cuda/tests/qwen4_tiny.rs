@@ -99,6 +99,10 @@ fn parts<'a>(make: &'a dyn Fn() -> CudaDevice) -> Vec<Part<'a>> {
             "sampled_drafting_equals_plain",
             Box::new(move || scenarios::sampled_drafting_equals_plain(make)),
         ),
+        (
+            "sampled_drafting_across_hits",
+            Box::new(move || scenarios::sampled_drafting_across_hits(make)),
+        ),
     ]
 }
 

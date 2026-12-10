@@ -33,7 +33,11 @@
 //!
 //! **The draft chain** after the last host position `p` is the drafter's row at `p`
 //! (draft 1), then the same layer recursing on its own output streams in a copy of its
-//! state; accepted drafts' rows are rewritten from the target's streams in the same step.
+//! state, each step consuming the draft before it; accepted drafts' rows are rewritten
+//! from the target's streams in the same step. The draft for position `p + i` is the
+//! shared-draw proposal there (`sampling::propose`): the drafter's distribution under the
+//! request's parameters, drawn with the uniform the target's sample at `p + i` uses
+//! (greedy requests: the argmax).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -1334,10 +1338,12 @@ impl Qwen4CpuExecutor {
         Ok(row)
     }
 
-    /// Takes the next draft from the drafter's argmax.
+    /// Takes the next draft: the shared-draw proposal (`sampling::propose`) for the
+    /// position it drafts, from the drafter's logits with the request's parameters.
     fn draw(&self, row: &mut Row, logits: &[f32]) {
         let logits = Logits::new(logits, self.spec.sampleable_vocab_size);
-        let d = sampling::argmax(logits);
+        let position = u64::from(row.p) + 1 + row.drafts.len() as u64;
+        let d = sampling::propose(logits, &row.params, position);
         row.drafts.push(d);
     }
 
