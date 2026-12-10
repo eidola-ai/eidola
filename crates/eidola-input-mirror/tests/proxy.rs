@@ -202,7 +202,8 @@ async fn start<S: Store>(mode: Mode, store: S, registry: Url) -> Running<S> {
         Upstreams {
             registry: registry.clone(),
             crates_index: registry.clone(),
-            crates_download: registry,
+            crates_download: registry.clone(),
+            nix_cache: registry,
         },
     )
     .await
@@ -526,6 +527,7 @@ fn crates_upstreams(addr: SocketAddr) -> Upstreams {
         registry: dead_registry(),
         crates_index: Url::parse(&format!("http://{addr}/index/")).unwrap(),
         crates_download: Url::parse(&format!("http://{addr}/crates/")).unwrap(),
+        nix_cache: dead_registry(),
     }
 }
 
@@ -659,6 +661,214 @@ async fn crates_unknown_names_are_not_found_and_mirror_only_misses_fail() {
     );
     let error = mo.check().unwrap_err();
     assert!(error.to_string().contains("2 inputs"), "{error}");
+}
+
+// ── /nix/ ───────────────────────────────────────────────────────────────────
+
+fn nix_upstreams(addr: SocketAddr) -> Upstreams {
+    Upstreams {
+        registry: dead_registry(),
+        crates_index: dead_registry(),
+        crates_download: dead_registry(),
+        nix_cache: Url::parse(&format!("http://{addr}/cache/")).unwrap(),
+    }
+}
+
+/// `bytes`' SHA-256 in Nix's base 32.
+fn nix32_sha256(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    let hash = sha2::Sha256::digest(bytes);
+    const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
+    (0..52)
+        .rev()
+        .map(|n| {
+            let (i, j) = (n * 5 / 8, n * 5 % 8);
+            let low = u16::from(hash[i]) >> j;
+            let high = hash.get(i + 1).map_or(0, |b| u16::from(*b) << (8 - j));
+            ALPHABET[usize::from((low | high) & 0x1f)] as char
+        })
+        .collect()
+}
+
+const STORE_HASH: &str = "184as4ansdrqycvrial4bzlpkc3942wi";
+
+/// A narinfo for `STORE_HASH` naming `nar` by its hash, with `extra` lines.
+fn narinfo(nar: &[u8], extra: &str) -> (String, String) {
+    let name = nix32_sha256(nar);
+    (
+        format!(
+            "StorePath: /nix/store/{STORE_HASH}-src\nURL: nar/{name}.nar\nCompression: none\nFileHash: sha256:{name}\n{extra}"
+        ),
+        name,
+    )
+}
+
+#[tokio::test]
+async fn nix_read_write_fills_the_mirror_and_mirror_only_replays_it() {
+    let (files, addr) = file_server().await;
+    let nar = b"a signed NAR";
+    let (info, name) = narinfo(nar, "Sig: cache.nixos.org-1:abc\n");
+    files.set(&format!("/cache/{STORE_HASH}.narinfo"), info.as_bytes());
+    files.set(&format!("/cache/nar/{name}.nar"), nar);
+    let mirror = tempfile::tempdir().unwrap();
+
+    let rw = start_with(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        nix_upstreams(addr),
+    )
+    .await;
+    let cache_info = rw.get("/nix/nix-cache-info").await.text().await.unwrap();
+    assert!(
+        cache_info.contains("StoreDir: /nix/store\n"),
+        "{cache_info}"
+    );
+    let response = rw.get(&format!("/nix/{STORE_HASH}.narinfo")).await;
+    assert_eq!(response.text().await.unwrap(), info);
+    let response = rw.get(&format!("/nix/nar/{name}.nar")).await;
+    assert_eq!(response.bytes().await.unwrap(), &nar[..]);
+    // A path no source has is an answer, not a miss.
+    let absent = "00000000000000000000000000000000";
+    assert_eq!(
+        rw.get(&format!("/nix/{absent}.narinfo")).await.status(),
+        404
+    );
+    rw.proxy.drain().await;
+    let summary = rw.check().unwrap();
+    assert_eq!((summary.absent, summary.misses.len()), (1, 0));
+
+    files.down.store(true, Ordering::SeqCst);
+    let mo = start_with(
+        Mode::MirrorOnly,
+        DirStore::new(mirror.path()),
+        nix_upstreams(addr),
+    )
+    .await;
+    let hits = files.hits.load(Ordering::SeqCst);
+    let response = mo.get(&format!("/nix/{STORE_HASH}.narinfo")).await;
+    assert_eq!(response.text().await.unwrap(), info);
+    let response = mo.get(&format!("/nix/nar/{name}.nar")).await;
+    assert_eq!(response.bytes().await.unwrap(), &nar[..]);
+    assert_eq!(
+        mo.get(&format!("/nix/{absent}.narinfo")).await.status(),
+        404
+    );
+    assert_eq!(files.hits.load(Ordering::SeqCst), hits);
+    let summary = mo.check().unwrap();
+    assert_eq!(
+        (summary.from_mirror, summary.absent, summary.misses.len()),
+        (2, 1, 0)
+    );
+}
+
+#[tokio::test]
+async fn nix_nars_are_served_by_their_urls_and_missing_ones_are_misses() {
+    let (files, addr) = file_server().await;
+    // cache.nixos.org names a NAR by the hash of what it decompresses to,
+    // which the proxy cannot check: Nix does.
+    let name = nix32_sha256(b"the NAR inside");
+    files.set(&format!("/cache/nar/{name}.nar.zst"), b"compressed");
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start_with(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        nix_upstreams(addr),
+    )
+    .await;
+    let response = rw.get(&format!("/nix/nar/{name}.nar.zst")).await;
+    assert_eq!(response.bytes().await.unwrap(), &b"compressed"[..]);
+    assert_eq!(
+        rw.get(&format!("/nix/nar/{name}.nar.xz")).await.status(),
+        404
+    );
+    rw.proxy.drain().await;
+
+    files.down.store(true, Ordering::SeqCst);
+    let mo = start_with(
+        Mode::MirrorOnly,
+        DirStore::new(mirror.path()),
+        nix_upstreams(addr),
+    )
+    .await;
+    let response = mo.get(&format!("/nix/nar/{name}.nar.zst")).await;
+    assert_eq!(response.bytes().await.unwrap(), &b"compressed"[..]);
+    // A missing NAR, unlike a missing narinfo, is a miss.
+    assert_eq!(
+        mo.get(&format!("/nix/nar/{name}.nar.xz")).await.status(),
+        404
+    );
+    let error = mo.check().unwrap_err();
+    assert!(error.to_string().contains("1 inputs"), "{error}");
+}
+
+#[tokio::test]
+async fn nix_uploads_hold_what_cache_nixos_org_does_not() {
+    let (_files, addr) = file_server().await;
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start_with(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        nix_upstreams(addr),
+    )
+    .await;
+    let put = |path: String, body: Vec<u8>| {
+        let url = format!("{}{path}", rw.base);
+        async move { client().put(url).body(body).send().await.unwrap().status() }
+    };
+    let nar = b"a fetched source".to_vec();
+    let (info, name) = narinfo(
+        &nar,
+        "CA: fixed:r:sha256:0addczm9fjxkwraq3rf9z66ndy1w8scg7pi05xdyf4rjpl2h73gj\n",
+    );
+    let upload = format!("/nix/upload/{STORE_HASH}.narinfo");
+
+    assert_eq!(rw.get("/nix/upload/nix-cache-info").await.status(), 200);
+    assert_eq!(rw.head(&upload).await.status(), 404);
+    // A narinfo before its NAR, a NAR not named by its hash, a narinfo for
+    // another path or that Nix could not check: all refused.
+    assert_eq!(put(upload.clone(), info.clone().into_bytes()).await, 400);
+    assert_eq!(
+        put(format!("/nix/upload/nar/{name}.nar"), b"other".to_vec()).await,
+        400
+    );
+    assert_eq!(
+        put(format!("/nix/upload/nar/{name}.nar"), nar.clone()).await,
+        200
+    );
+    let other = "0".repeat(32);
+    assert_eq!(
+        put(
+            format!("/nix/upload/{other}.narinfo"),
+            info.clone().into_bytes()
+        )
+        .await,
+        400
+    );
+    let (unsigned, _) = narinfo(&nar, "");
+    assert_eq!(put(upload.clone(), unsigned.into_bytes()).await, 400);
+    assert_eq!(put("/nix/upload/log/x".into(), b"log".to_vec()).await, 400);
+    assert_eq!(rw.head(&upload).await.status(), 404);
+
+    assert_eq!(put(upload.clone(), info.clone().into_bytes()).await, 200);
+    assert_eq!(rw.head(&upload).await.status(), 200);
+    // cache.nixos.org does not have it; the substituter serves the mirror's.
+    let response = rw.get(&format!("/nix/{STORE_HASH}.narinfo")).await;
+    assert_eq!(response.text().await.unwrap(), info);
+
+    let rt = start_with(
+        Mode::ReadThrough,
+        DirStore::new(mirror.path()),
+        nix_upstreams(addr),
+    )
+    .await;
+    let response = client()
+        .put(format!("{}/nix/upload/nar/{name}.nar", rt.base))
+        .body(nar.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    assert_eq!(rt.head(&upload).await.status(), 200);
 }
 
 // ── /v2/ ────────────────────────────────────────────────────────────────────

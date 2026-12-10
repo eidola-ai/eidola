@@ -22,13 +22,10 @@
 
 use std::sync::Arc;
 
+use super::{Lookup, Proxy, parse_hex_digest, serve};
+use crate::store::Store;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use reqwest::Url;
-
-use super::{Proxy, Tag, parse_hex_digest, serve};
-use crate::spool::Spooled;
-use crate::store::Store;
 
 impl<S: Store> Proxy<S> {
     /// `/crates/<rest>`. `host` is the request's `Host`, which the download
@@ -60,7 +57,7 @@ impl<S: Store> Proxy<S> {
                     format!("/crates/{rest}"),
                     url.to_string(),
                     url,
-                    Tag::Content,
+                    Lookup::Tagged,
                     head,
                 )
                 .await
@@ -89,7 +86,7 @@ impl<S: Store> Proxy<S> {
                 request,
                 hex,
                 Some(url.to_string()),
-                || self.fetch_package(url.clone()),
+                || self.fetch_or_status(url.clone()),
                 |status, why| (status, format!("{}\n", why.message())).into_response(),
             )
             .await;
@@ -97,20 +94,6 @@ impl<S: Store> Proxy<S> {
             Ok(content) => serve(&content, "application/octet-stream", None, head).await,
             Err(response) => response,
         }
-    }
-
-    /// The package at `url`, or the status upstream refused with.
-    async fn fetch_package(&self, url: Url) -> anyhow::Result<Result<Spooled, StatusCode>> {
-        let response = self.client.get(url).send().await?;
-        let status = response.status();
-        if !status.is_success() {
-            return Ok(Err(if status == StatusCode::NOT_FOUND {
-                status
-            } else {
-                StatusCode::BAD_GATEWAY
-            }));
-        }
-        Ok(Ok(self.spool.from_stream(response.bytes_stream()).await?))
     }
 }
 

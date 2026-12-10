@@ -30,6 +30,9 @@ pub trait Store: Send + Sync + 'static {
     /// Writes `content` at `key`.
     fn put(&self, key: &str, content: &Spooled) -> impl Future<Output = anyhow::Result<()>> + Send;
 
+    /// Whether an object is at `key`, without reading it.
+    fn exists(&self, key: &str) -> impl Future<Output = anyhow::Result<bool>> + Send;
+
     /// Whether [`Store::put`] can succeed at all (a public-read store without
     /// write credentials cannot).
     fn writable(&self) -> bool;
@@ -107,6 +110,15 @@ impl Store for HttpStore {
             bail!("the mirror has no write credentials");
         };
         writer.put(&self.client, key, content).await
+    }
+
+    async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+        let response = self.request(reqwest::Method::HEAD, key).await?;
+        match response.status() {
+            StatusCode::OK => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            status => bail!("HEAD {key} on the mirror: {status}"),
+        }
     }
 
     fn writable(&self) -> bool {
@@ -251,6 +263,10 @@ impl Store for DirStore {
         tokio::fs::copy(content.path(), &staged).await?;
         staged.persist(&path)?;
         Ok(())
+    }
+
+    async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+        Ok(tokio::fs::try_exists(self.path(key)?).await?)
     }
 
     fn writable(&self) -> bool {

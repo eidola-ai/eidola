@@ -1183,14 +1183,15 @@ jobs:
     # run, which skips the project cache below; warm runs typically
     # finish in <10.
     timeout-minutes: 90
-    # Only main pushes acquire the Cachix write token, gated by the
-    # branch-restricted `cachix-write` environment in repo settings —
-    # that push is what warms the cache. v* tag runs skip the cache step
-    # entirely (below), so they get no environment and no token: a
-    # release build has no use for a cache credential, and materializing
-    # one anyway would expose it to the entire build. Other runs (PRs,
-    # schedule, dispatch) likewise pull anonymously from the public cache.
-    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'cachix-write' || '' }}
+    # Only main pushes acquire write credentials, the Cachix token and the
+    # build-input mirror's, gated by the branch-restricted `mirror-write`
+    # environment in repo settings — that push is what warms both. v* tag
+    # runs skip the cache step and the mirror steps entirely (below), so
+    # they get no environment and no credential: a release build has no use
+    # for one, and materializing one anyway would expose it to the entire
+    # build. Other runs (PRs, schedule, dispatch) likewise pull anonymously
+    # from the public cache and read through the mirror.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
     permissions:
@@ -1248,6 +1249,30 @@ jobs:
           name: eidola
           authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
 
+      - name: Build the input mirror proxy
+        # A tool, not a release input, built with Nix (the runner has Nix,
+        # not necessarily cargo) before Nix is pointed at it, in a step that
+        # holds no mirror credential.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: nix build .#eidola-input-mirror --out-link "$RUNNER_TEMP/eidola-input-mirror"
+
+      - name: Start the input mirror proxy as Nix's substituter
+        # Read-write on main pushes, the only runs granted the mirror-write
+        # environment; read-through otherwise. Not yet on v* tags, whose Nix
+        # builds substitute from cache.nixos.org directly
+        # (docs/contributing/build-input-mirror.md).
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        id: input_mirror
+        env:
+          INPUT_MIRROR_BIN: ${{ runner.temp }}/eidola-input-mirror/bin/eidola-input-mirror
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: |
+          .github/scripts/input-mirror.sh start
+          .github/scripts/input-mirror.sh nix
+
       - name: Build and record the macOS artifacts
         # The `.app`, its archive, and the unsigned shipping zip built from
         # the same `.app`: the container a macOS download arrives in before
@@ -1282,6 +1307,28 @@ jobs:
       - name: Verify detached Apple signature contract
         run: ./scripts/apple-signature-differential.sh
 
+      - name: Upload what the Nix builds fetched to the input mirror
+        # Main pushes only: the sources, toolchains, crates and flake inputs
+        # the builds fetched rather than substituted. Content-addressed, so a
+        # later build takes them from the mirror without a signature.
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh nix-upload
+
+      - name: Stop the input mirror proxy and check its record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
   # ── Linux GUI (cheap ubuntu runner, Nix) ─────────────────────────────────────
   # The GUI's Linux release artifact is Nix-built (glibc dynamic binary; see
   # flake.nix's eidola-gui-linux-nix for why it can't be a static musl OCI
@@ -1295,11 +1342,11 @@ jobs:
     # 120 minutes covers a cold cachix miss (gpui is a large dep tree);
     # warm runs typically finish in a few minutes.
     timeout-minutes: 120
-    # Same Cachix write-token gating as the apple job: only main pushes get
-    # the branch-restricted `cachix-write` environment (v* tag runs skip
-    # the cache step, so they get no token); other runs pull anonymously
-    # from the public cache.
-    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'cachix-write' || '' }}
+    # Same write-credential gating as the apple job: only main pushes get
+    # the branch-restricted `mirror-write` environment (v* tag runs skip
+    # the cache and mirror steps, so they get no credential); other runs
+    # pull anonymously from the public cache and read through the mirror.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
     permissions:
@@ -1365,6 +1412,30 @@ jobs:
           name: eidola
           authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
 
+      - name: Build the input mirror proxy
+        # A tool, not a release input, built with Nix (the runner has Nix,
+        # not necessarily cargo) before Nix is pointed at it, in a step that
+        # holds no mirror credential.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: nix build .#eidola-input-mirror --out-link "$RUNNER_TEMP/eidola-input-mirror"
+
+      - name: Start the input mirror proxy as Nix's substituter
+        # Read-write on main pushes, the only runs granted the mirror-write
+        # environment; read-through otherwise. Not yet on v* tags, whose Nix
+        # builds substitute from cache.nixos.org directly
+        # (docs/contributing/build-input-mirror.md).
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        id: input_mirror
+        env:
+          INPUT_MIRROR_BIN: ${{ runner.temp }}/eidola-input-mirror/bin/eidola-input-mirror
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: |
+          .github/scripts/input-mirror.sh start
+          .github/scripts/input-mirror.sh nix
+
       - name: Build Linux GUI and the amd64 Debian package
         id: partial
         run: |
@@ -1386,6 +1457,28 @@ jobs:
           # artifact this attempt already uploaded.
           overwrite: true
 
+      - name: Upload what the Nix builds fetched to the input mirror
+        # Main pushes only: the sources, toolchains, crates and flake inputs
+        # the builds fetched rather than substituted. Content-addressed, so a
+        # later build takes them from the mirror without a signature.
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh nix-upload
+
+      - name: Stop the input mirror proxy and check its record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
   # ── Linux arm64 Debian package (native arm runner, Nix) ──────────────────────
   # The arm64 `.deb` has no Nix-installable sibling — it is one artifact row
   # and one release asset. It gets a *native* runner rather than emulation:
@@ -1404,8 +1497,8 @@ jobs:
     # aarch64-linux paths at all, so the first runs compile the whole gpui
     # tree and the static sidecar from source. Warm runs finish in minutes.
     timeout-minutes: 180
-    # Same Cachix write-token gating as the apple and linux-gui jobs.
-    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'cachix-write' || '' }}
+    # Same write-credential gating as the apple and linux-gui jobs.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
     permissions:
@@ -1461,6 +1554,30 @@ jobs:
           name: eidola
           authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
 
+      - name: Build the input mirror proxy
+        # A tool, not a release input, built with Nix (the runner has Nix,
+        # not necessarily cargo) before Nix is pointed at it, in a step that
+        # holds no mirror credential.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: nix build .#eidola-input-mirror --out-link "$RUNNER_TEMP/eidola-input-mirror"
+
+      - name: Start the input mirror proxy as Nix's substituter
+        # Read-write on main pushes, the only runs granted the mirror-write
+        # environment; read-through otherwise. Not yet on v* tags, whose Nix
+        # builds substitute from cache.nixos.org directly
+        # (docs/contributing/build-input-mirror.md).
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        id: input_mirror
+        env:
+          INPUT_MIRROR_BIN: ${{ runner.temp }}/eidola-input-mirror/bin/eidola-input-mirror
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: |
+          .github/scripts/input-mirror.sh start
+          .github/scripts/input-mirror.sh nix
+
       - name: Build the arm64 Debian package
         id: partial
         run: |
@@ -1480,6 +1597,28 @@ jobs:
           if-no-files-found: error
           # A job re-run reaches the original failure instead of dying on the
           # artifact this attempt already uploaded.
+          overwrite: true
+
+      - name: Upload what the Nix builds fetched to the input mirror
+        # Main pushes only: the sources, toolchains, crates and flake inputs
+        # the builds fetched rather than substituted. Content-addressed, so a
+        # later build takes them from the mirror without a signature.
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh nix-upload
+
+      - name: Stop the input mirror proxy and check its record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
           overwrite: true
 
   # A required check, so it must always reach a verdict of its own: with a

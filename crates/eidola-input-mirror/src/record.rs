@@ -46,6 +46,9 @@ pub enum Event {
     Passthrough { request: String, status: u16 },
     /// A request the proxy could not serve.
     Miss { request: String, reason: String },
+    /// A narinfo no source has: an answer, not a miss (Nix asks for every
+    /// store path before it builds it).
+    Absent { request: String },
     /// An object written to the mirror.
     Uploaded { key: String },
     /// An object the mirror refused or could not be reached for.
@@ -89,6 +92,7 @@ pub struct Summary {
     pub from_mirror: usize,
     pub from_upstream: usize,
     pub passthrough: usize,
+    pub absent: usize,
     pub uploaded: usize,
     pub misses: Vec<(String, String)>,
     pub upload_failures: Vec<(String, String)>,
@@ -117,6 +121,7 @@ impl Summary {
                     Source::Upstream => summary.from_upstream += 1,
                 },
                 Event::Passthrough { .. } => summary.passthrough += 1,
+                Event::Absent { .. } => summary.absent += 1,
                 Event::Miss { request, reason } => summary.misses.push((request, reason)),
                 Event::Uploaded { .. } => summary.uploaded += 1,
                 Event::UploadFailed { key, error } => summary.upload_failures.push((key, error)),
@@ -137,10 +142,11 @@ pub fn check(path: &Path) -> anyhow::Result<Summary> {
         anyhow::bail!("{} records no start event", path.display());
     };
     eprintln!(
-        "input mirror ({mode}): {} served from the mirror, {} from upstream, {} passed through, {} uploaded, {} upload failures, {} misses",
+        "input mirror ({mode}): {} served from the mirror, {} from upstream, {} passed through, {} absent, {} uploaded, {} upload failures, {} misses",
         summary.from_mirror,
         summary.from_upstream,
         summary.passthrough,
+        summary.absent,
         summary.uploaded,
         summary.upload_failures.len(),
         summary.misses.len(),

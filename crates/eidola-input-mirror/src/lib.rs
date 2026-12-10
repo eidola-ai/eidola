@@ -9,7 +9,7 @@
 //! refuses to serve or upload digest-addressed content whose bytes do not hash
 //! to the digest it was requested by.
 //!
-//! The proxy listens on `127.0.0.1` only and serves three interfaces:
+//! The proxy listens on `127.0.0.1` only and serves four interfaces:
 //!
 //! - `/http/<absolute URL>`, for Containerfile `ADD`s written as
 //!   `ADD --checksum=… ${FETCH}https://…`;
@@ -17,7 +17,10 @@
 //!   `docker.io` that BuildKit is configured to try first;
 //! - crates.io's sparse registry (`/crates/…`), which the image builds fetch
 //!   their `Cargo.lock` through (`oci/cargo-fetch.sh`): packages by the
-//!   SHA-256 the lockfile pins, index files like `/http/` URLs.
+//!   SHA-256 the lockfile pins, index files like `/http/` URLs;
+//! - Nix binary caches (`/nix/…`): a substituter in front of cache.nixos.org,
+//!   and `/nix/upload/`, which takes the content-addressed paths a Nix build
+//!   fetched itself (`proxy::nix`).
 //!
 //! # Mirror layout
 //!
@@ -38,10 +41,12 @@
 //! - [`Mode::MirrorOnly`]: nothing is fetched upstream; a miss is an error.
 //!
 //! Digest-addressed content (image manifests and blobs, crates.io packages)
-//! is looked up in the mirror first. A `/http/` URL or a crates.io index file
-//! is fetched upstream first (outside mirror-only), so the URL pointer follows
-//! the URL's current content and a URL re-pinned to new bytes never serves
-//! the old ones; the mirror is the fallback when upstream fails.
+//! and Nix's archives, whose URLs never change what they serve, are looked
+//! up in the mirror first. A `/http/` URL, a crates.io index file or a
+//! narinfo is fetched upstream first (outside mirror-only), so the URL
+//! pointer follows the URL's current content and a URL re-pinned to new bytes
+//! never serves the old ones; the mirror is the fallback when upstream
+//! fails.
 //!
 //! # Records
 //!
@@ -53,6 +58,7 @@
 //! (and URL), which is everything a later step needs to copy a release's
 //! inputs from `cache/` into `release/`.
 
+pub mod nix_uploads;
 pub mod proxy;
 pub mod record;
 pub mod registry;
