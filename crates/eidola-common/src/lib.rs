@@ -79,8 +79,9 @@
 //! prompt count without tokenizing at the client or gateway. Both sides use
 //! the same integer arithmetic in [`pricing`].
 //!
-//! [`chargeable_prompt_tokens`] is the single shared formula. It is
-//! simultaneously:
+//! [`chargeable_prompt_tokens`] is the single shared formula. Capped at the
+//! model's context length ([`pricing::Prompt::counted`]), since no engine
+//! computes a longer prompt, it is simultaneously:
 //!
 //! - **(a) the client's prompt-side hold bound**: every candidate rate
 //!   schedule prices this whole count. The client holds the maximum complete
@@ -89,7 +90,7 @@
 //!   server recomputes that hold and rejects any spend that differs;
 //! - **(c) the server's cap on charged prompt tokens**:
 //!   `charged_prompt_tokens = min(actual_prompt_tokens,
-//!   chargeable_prompt_tokens(...))`.
+//!   chargeable_prompt_tokens(...), context_length)`.
 //!   That capped real count also selects the settlement tier. A declared
 //!   prefix instead bounds the prompt by its cached tokens plus new-token
 //!   budget, while fixing the number of tokens priced at the cached rate.

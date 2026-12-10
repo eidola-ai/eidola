@@ -1250,7 +1250,7 @@ impl Inner {
                     padding: crate::Padding::of_route(true, engine_route.is_some()),
                     pricing: engine_route
                         .is_none()
-                        .then(|| ChargePricing::from_catalog(&entry.pricing)),
+                        .then(|| ChargePricing::from_catalog(&entry.pricing, entry.context_length)),
                     external_auth: engine_route.as_ref().map(|route| route.bearer()),
                     transport: eidola.transport.clone(),
                     connection_id,
@@ -1441,7 +1441,7 @@ impl Inner {
             // A direct engine bills nothing; its token is its authorization.
             pricing: engine_route
                 .is_none()
-                .then(|| ChargePricing::from_catalog(&entry.pricing)),
+                .then(|| ChargePricing::from_catalog(&entry.pricing, entry.context_length)),
             external_auth: engine_route.as_ref().map(|route| route.bearer()),
             transport: eidola.transport.clone(),
             connection_id,
@@ -1855,7 +1855,7 @@ impl Inner {
             max_completion_tokens,
         );
         let counted = pricing.hold(
-            crate::counted_prompt(messages, tools),
+            pricing.counted_prompt(messages, tools),
             max_completion_tokens,
         );
         (declared != 0 && declared < counted).then_some(prefix)
@@ -1886,7 +1886,7 @@ impl Inner {
                 cached_tokens: u64::from(prefix.cached_tokens),
                 new_tokens: u64::from(prefix.new_tokens),
             },
-            None => crate::counted_prompt(messages, tools),
+            None => pricing.counted_prompt(messages, tools),
         };
         let charge = pricing.hold(prompt, max_completion_tokens);
         if charge == 0 {

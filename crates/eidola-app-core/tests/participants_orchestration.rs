@@ -690,10 +690,12 @@ fn provisioning_fast_fails_when_no_covering_in_flight() {
     run(|| {
         // A tiny static balance (< a normal turn's charge) and a refund that
         // never lands, so the first turn leaves a credential mid-spend whose
-        // face value cannot cover the *second* (huge-prompt) turn's charge.
+        // face value cannot cover the *second* (huge-prompt) turn's charge. A
+        // window wide enough that the huge prompt is held at its own bound.
         let (_mock, core, _dir) = chat_harness::core_for(MockConfig {
             refund: RefundMode::Fail,
             balance: 20_000,
+            context_length: Some(262_144),
             ..MockConfig::default()
         });
         with_account(&core);
