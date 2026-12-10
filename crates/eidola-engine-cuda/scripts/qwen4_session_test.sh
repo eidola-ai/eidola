@@ -85,9 +85,12 @@ dry node qwen4_perf_session.sh node_equal node_serve || rc=$?
 check "the node steps dry-run" [ "$rc" -eq 0 ]
 check "it would run the node's device test on the checkpoint" grep -q -- "EIDOLA_TEST_QWEN4_WEIGHTS=$T/work-node/checkpoint EIDOLA_TEST_QWEN4_WEIGHTS_SHA256=[0-9a-f]\{64\} EIDOLA_ENGINE_CUDA_GRAPHS=on cargo test --release --locked -p eidola-server-engine --features cuda --test cuda real_qwen4_serves_what_the_executor_computes" "$T/log-node"
 check "it would build the node" grep -q -- "cargo build --release --locked -p eidola-server-engine --features cuda --bin eidola-server-engine" "$T/log-node"
-for v in EIDOLA_ENV_PREFIX=ENGINE_ ENGINE_EXECUTOR=cuda ENGINE_CUDA_GRAPHS=on ENGINE_MAX_SEQS=256 \
-    ENGINE_MAX_MODEL_LEN=262144 ENGINE_KV_BLOCK_SIZE=16 ENGINE_DRAFT_TOKENS=3 \
-    "ENGINE_KV_DEVICE_BYTES=$(sed -n 's/^ *- ENGINE_KV_DEVICE_BYTES: "\([0-9]*\)"$/\1/p' "$HERE/../../../deploy/engine/qwen4-35b-a3b/b200x1/tinfoil-config.yml")" \
+# The committed deployment's own values.
+deployed() { sed -n "s/^ *- $1: \"\([0-9]*\)\"\$/\1/p" "$HERE/../../../deploy/engine/qwen4-35b-a3b/b200x1/tinfoil-config.yml"; }
+for v in EIDOLA_ENV_PREFIX=ENGINE_ ENGINE_EXECUTOR=cuda ENGINE_CUDA_GRAPHS=on \
+    "ENGINE_MAX_SEQS=$(deployed ENGINE_MAX_SEQS)" "ENGINE_MAX_MODEL_LEN=$(deployed ENGINE_MAX_MODEL_LEN)" \
+    ENGINE_KV_BLOCK_SIZE=16 ENGINE_DRAFT_TOKENS=3 \
+    "ENGINE_KV_DEVICE_BYTES=$(deployed ENGINE_KV_DEVICE_BYTES)" \
     "ENGINE_WEIGHTS_DIR=$T/work-node/checkpoint" "ENGINE_KERNELS_DIR=$T/kernels" \
     ENGINE_WEIGHTS_STORAGE=dev-writable ENGINE_GPU_CC=not-required ENGINE_BIND_ADDR=127.0.0.1:8091; do
     check "the node would boot with $v" grep -q -- " $v " "$T/log-node"
