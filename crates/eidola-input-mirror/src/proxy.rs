@@ -1,8 +1,9 @@
 //! Request handling: the `/http/` fetch interface, the OCI pull API, the
-//! crates.io registry ([`crates`]), and the uploads that fill the mirror
-//! behind them.
+//! crates.io registry (`crates`), the Nix binary caches (`nix`), and the
+//! uploads that fill the mirror behind them.
 
 mod crates;
+mod nix;
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -75,16 +76,19 @@ pub struct Upstreams {
     /// Where crates.io serves packages, as
     /// `<crates_download><name>/<name>-<version>.crate`.
     pub crates_download: Url,
+    /// The Nix binary cache the `/nix/` substituter fronts.
+    pub nix_cache: Url,
 }
 
 impl Upstreams {
-    /// Docker Hub and crates.io.
+    /// Docker Hub, crates.io and cache.nixos.org.
     pub fn public() -> Self {
         let url = |s: &str| Url::parse(s).expect("a valid URL");
         Self {
             registry: url("https://registry-1.docker.io/"),
             crates_index: url("https://index.crates.io/"),
             crates_download: url("https://static.crates.io/crates/"),
+            nix_cache: url("https://cache.nixos.org/"),
         }
     }
 }
@@ -161,13 +165,28 @@ impl<S: Store> Proxy<S> {
         response
     }
 
+    /// `url`'s content, or the status upstream refused it with.
+    async fn fetch_or_status(&self, url: Url) -> anyhow::Result<Result<Spooled, StatusCode>> {
+        let response = self.client.get(url).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Ok(Err(if status == StatusCode::NOT_FOUND {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            }));
+        }
+        Ok(Ok(self.spool.from_stream(response.bytes_stream()).await?))
+    }
+
     // ── /http/ ───────────────────────────────────────────────────────────
 
     async fn http(self: &Arc<Self>, target: String, head: bool) -> Response {
         let request = format!("/http/{target}");
         match Url::parse(&target) {
             Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                self.serve_url(request, target, url, Tag::None, head).await
+                self.serve_url(request, target, url, Lookup::Plain, head)
+                    .await
             }
             _ => (StatusCode::BAD_REQUEST, "not an absolute http(s) URL\n").into_response(),
         }
@@ -177,13 +196,14 @@ impl<S: Store> Proxy<S> {
     /// mirror pointer is keyed by that spelling): fetched upstream outside
     /// mirror-only mode, from the URL's pointer in the mirror when that fails
     /// or in mirror-only mode. A miss answers `404` in mirror-only mode or
-    /// where upstream said the URL does not exist, `502` otherwise.
+    /// where upstream said the URL does not exist, `502` otherwise; `lookup`
+    /// says whether a `404` is a miss.
     async fn serve_url(
         self: &Arc<Self>,
         request: String,
         target: String,
         url: Url,
-        tag: Tag,
+        lookup: Lookup,
         head: bool,
     ) -> Response {
         let mut upstream_not_found = false;
@@ -202,10 +222,11 @@ impl<S: Store> Proxy<S> {
                     if self.mode == Mode::ReadWrite {
                         let this = self.clone();
                         let stored = content.clone();
-                        self.uploads
-                            .spawn(async move { this.store_url(&target, stored).await });
+                        self.uploads.spawn(async move {
+                            this.store_url(&target, stored).await;
+                        });
                     }
-                    return tag.apply(
+                    return lookup.apply(
                         &content,
                         serve(&content, "application/octet-stream", None, head).await,
                     );
@@ -244,10 +265,14 @@ impl<S: Store> Proxy<S> {
                     key,
                     url: Some(target),
                 });
-                tag.apply(
+                lookup.apply(
                     &content,
                     serve(&content, "application/octet-stream", None, head).await,
                 )
+            }
+            Ok(None) if lookup == Lookup::Optional && status == StatusCode::NOT_FOUND => {
+                self.record(Event::Absent { request });
+                (status, "absent\n").into_response()
             }
             Ok(None) => self.miss(request, missing.into(), (status, "miss\n").into_response()),
             Err(error) => self.miss(
@@ -281,15 +306,16 @@ impl<S: Store> Proxy<S> {
     }
 
     /// Uploads `content` and points `url` at it, unless the pointer already
-    /// does.
-    async fn store_url(&self, url: &str, content: Spooled) {
+    /// does; whether the pointer names it afterwards (or another request of
+    /// this process is pointing it there).
+    async fn store_url(&self, url: &str, content: Spooled) -> bool {
         let hex = content.sha256.clone();
         if !self.store_blob(&hex, content).await {
-            return;
+            return false;
         }
         let key = url_key("cache", url);
         if !self.uploads.claim(&format!("{key} {hex}")) {
-            return;
+            return true;
         }
         match self.store.fetch(&key, &self.spool).await {
             Ok(Some(pointer)) => {
@@ -301,7 +327,7 @@ impl<S: Store> Proxy<S> {
                     .and_then(|p| parse_hex_digest(&p))
                     == Some(hex.clone())
                 {
-                    return;
+                    return true;
                 }
             }
             Ok(None) => {}
@@ -310,10 +336,11 @@ impl<S: Store> Proxy<S> {
             }
         }
         match self.spool.from_bytes(hex.into_bytes()).await {
-            Ok(pointer) => {
-                self.put(key, pointer).await;
+            Ok(pointer) => self.put(key, pointer).await,
+            Err(error) => {
+                tracing::error!(error = format!("{error:#}"), "spooling a URL pointer");
+                false
             }
-            Err(error) => tracing::error!(error = format!("{error:#}"), "spooling a URL pointer"),
         }
     }
 
@@ -647,13 +674,15 @@ impl<S: Store> Proxy<S> {
 }
 
 async fn handle<S: Store>(State(proxy): State<Arc<Proxy<S>>>, request: Request) -> Response {
-    let method = request.method();
+    let (parts, body) = request.into_parts();
+    let (method, path, query) = (&parts.method, parts.uri.path(), parts.uri.query());
+    if let Some(rest) = path.strip_prefix("/nix/upload/") {
+        return proxy.nix_upload(rest, method, body).await;
+    }
     if method != Method::GET && method != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     let head = method == Method::HEAD;
-    let path = request.uri().path();
-    let query = request.uri().query();
     if path == "/-/health" {
         return "ok\n".into_response();
     }
@@ -671,15 +700,18 @@ async fn handle<S: Store>(State(proxy): State<Arc<Proxy<S>>>, request: Request) 
             .into_response();
     }
     if let Some(rest) = path.strip_prefix("/v2/") {
-        return proxy.oci(rest, query, request.headers(), head).await;
+        return proxy.oci(rest, query, &parts.headers, head).await;
     }
     if let Some(rest) = path.strip_prefix("/crates/") {
-        let host = request
-            .headers()
+        let host = parts
+            .headers
             .get(header::HOST)
             .and_then(|h| h.to_str().ok())
             .map(str::to_owned);
         return proxy.crates(rest, host.as_deref(), head).await;
+    }
+    if let Some(rest) = path.strip_prefix("/nix/") {
+        return proxy.nix(rest, head).await;
     }
     if let Some(rest) = path.strip_prefix("/http/") {
         let target = match query {
@@ -816,23 +848,25 @@ async fn manifest_media_type(content: &Spooled) -> String {
     }
 }
 
-/// Serves spooled content. Deliberately without `Last-Modified`, `ETag` or
-/// `Content-Disposition`: BuildKit takes an `ADD`ed file's name and time from
-/// those, and a response from the mirror must not differ from one from
-/// upstream in anything but where it came from.
-/// Whether a URL's content is served with an `ETag`.
+/// How a URL's content is served, and whether its absence is a miss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tag {
-    /// None: `ADD` keeps no header that varies between servers.
-    None,
-    /// `"<sha256>"`, the same from upstream and from the mirror. Cargo trusts
-    /// a cached sparse index file offline only if it was served with one.
-    Content,
+enum Lookup {
+    /// No header that varies between servers (`ADD` keeps them); absent is a
+    /// miss.
+    Plain,
+    /// With `ETag: "<sha256>"`, the same from upstream and from the mirror:
+    /// cargo trusts a cached sparse index file offline only if it was served
+    /// with one. Absent is a miss.
+    Tagged,
+    /// As [`Lookup::Plain`], but a URL that neither upstream nor the mirror
+    /// has is an answer, not a miss: a narinfo, asked for before Nix builds
+    /// what no substituter has.
+    Optional,
 }
 
-impl Tag {
+impl Lookup {
     fn apply(self, content: &Spooled, mut response: Response) -> Response {
-        if self == Tag::Content
+        if self == Lookup::Tagged
             && response.status() == StatusCode::OK
             && let Ok(value) = header::HeaderValue::from_str(&format!("\"{}\"", content.sha256))
         {
@@ -842,6 +876,10 @@ impl Tag {
     }
 }
 
+/// Serves spooled content. Deliberately without `Last-Modified`, `ETag` or
+/// `Content-Disposition`: BuildKit takes an `ADD`ed file's name and time from
+/// those, and a response from the mirror must not differ from one from
+/// upstream in anything but where it came from.
 async fn serve(
     content: &Spooled,
     content_type: &str,

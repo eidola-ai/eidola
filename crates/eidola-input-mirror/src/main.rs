@@ -1,5 +1,6 @@
 //! `eidola-input-mirror serve` runs the proxy; `eidola-input-mirror check`
-//! reads its record afterwards. See the library documentation and
+//! reads its record afterwards; `eidola-input-mirror nix-uploads` lists the
+//! store paths a Nix job uploads to it. See the library documentation and
 //! `docs/contributing/build-input-mirror.md`.
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -33,6 +34,16 @@ enum Command {
         #[arg(long)]
         record: PathBuf,
     },
+    /// Print the store paths a job's Nix builds fetched themselves, which
+    /// `nix copy` uploads through `/nix/upload/`, one per line.
+    NixUploads {
+        /// The output of `nix path-info --all --json`.
+        #[arg(long)]
+        path_info: PathBuf,
+        /// The output of `nix flake archive --json --dry-run`.
+        #[arg(long)]
+        flake_archive: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -61,6 +72,9 @@ struct ServeArgs {
     /// Where crates.io serves packages (`<URL><name>/<name>-<version>.crate`).
     #[arg(long, default_value = "https://static.crates.io/crates/")]
     crates_download: Url,
+    /// The Nix binary cache the `/nix/` substituter fronts.
+    #[arg(long, default_value = "https://cache.nixos.org/")]
+    nix_cache: Url,
     /// Directory for content in transit (default: a directory under the
     /// system temporary directory).
     #[arg(long)]
@@ -122,6 +136,23 @@ fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Serve(args) => tokio::runtime::Runtime::new()?.block_on(serve(*args)),
         Command::Check { record } => record::check(&record).map(drop),
+        Command::NixUploads {
+            path_info,
+            flake_archive,
+        } => {
+            let read = |path: &PathBuf| -> anyhow::Result<serde_json::Value> {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            };
+            for path in eidola_input_mirror::nix_uploads::select(
+                &read(&path_info)?,
+                &read(&flake_archive)?,
+            )? {
+                println!("{path}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -139,6 +170,7 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         registry: args.registry,
         crates_index: args.crates_index,
         crates_download: args.crates_download,
+        nix_cache: args.nix_cache,
     };
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, args.port)))
