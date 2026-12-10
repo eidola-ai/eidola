@@ -81,7 +81,8 @@ pub mod output;
 pub mod tokenizer;
 
 pub use encoding::{
-    EncodeOptions, Qwen4Prompt, ReasoningEffort, Segment, encode, normalize_tools, tool_schemas,
+    EncodeOptions, Qwen4Prompt, ReasoningEffort, Segment, SpannedIds, encode, normalize_tools,
+    tool_schemas,
 };
 pub use output::{OutputParser, ParsedResponse, parse_response_ids};
 pub use tokenizer::Qwen4Tokenizer;

@@ -145,12 +145,18 @@ pub struct Segment {
     pub scaffolding: bool,
 }
 
+/// A prompt's ids and its generated spans in them
+/// ([`Qwen4Tokenizer::encode_prompt_spans`]).
+pub type SpannedIds = (Vec<u32>, Vec<Range<u32>>);
+
 /// A rendered prompt: its text and segments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Qwen4Prompt {
     text: String,
     segments: Vec<Segment>,
     effort: ReasoningEffort,
+    /// Per assistant turn, the segments the model generated ([`Qwen4Prompt::generated`]).
+    generated: Vec<Range<usize>>,
 }
 
 impl Qwen4Prompt {
@@ -167,6 +173,14 @@ impl Qwen4Prompt {
     /// The effective reasoning effort it was rendered with.
     pub fn effort(&self) -> ReasoningEffort {
         self.effort
+    }
+
+    /// Per earlier assistant turn, the range of [`Qwen4Prompt::segments`] its model
+    /// generated after the template's generation prompt, through its closing
+    /// `<|im_end|>`: from its reasoning on when the effort thinks, from its content on
+    /// when it is off (that generation prompt closes the reasoning itself).
+    pub fn generated(&self) -> &[Range<usize>] {
+        &self.generated
     }
 
     fn push(&mut self, text: &str, scaffolding: bool) {
@@ -215,6 +229,47 @@ impl Qwen4Tokenizer {
             }
         }
         Ok(Some(out))
+    }
+
+    /// [`Qwen4Tokenizer::encode_prompt`] and the token ranges of the prompt's generated
+    /// segments ([`Qwen4Prompt::generated`]), ascending, disjoint and non-empty: what the
+    /// engine runs serially in a prompt it otherwise chunks.
+    pub fn encode_prompt_spans(
+        &self,
+        prompt: &Qwen4Prompt,
+        limit: usize,
+    ) -> Result<Option<SpannedIds>, ChatError> {
+        let mut out = Vec::new();
+        if limit == 0 {
+            return Ok(None);
+        }
+        // Token offset at each segment's start, and at the end.
+        let mut at = Vec::with_capacity(prompt.segments.len() + 1);
+        for segment in &prompt.segments {
+            at.push(out.len() as u32);
+            let text = &prompt.text[segment.range.clone()];
+            let more = if segment.scaffolding {
+                self.encode_with_specials_into(text, &mut out, limit)?
+            } else {
+                self.encode_ordinary_into(text, &mut out, limit)?
+            };
+            if !more {
+                return Ok(None);
+            }
+        }
+        at.push(out.len() as u32);
+        let mut spans: Vec<Range<u32>> = Vec::new();
+        for g in &prompt.generated {
+            let span = at[g.start]..at[g.end];
+            if span.is_empty() {
+                continue;
+            }
+            match spans.last_mut() {
+                Some(last) if last.end == span.start => last.end = span.end,
+                _ => spans.push(span),
+            }
+        }
+        Ok(Some((out, spans)))
     }
 }
 
@@ -439,6 +494,7 @@ pub fn encode(input: &ChatInput, options: &EncodeOptions) -> Result<Qwen4Prompt,
         text: String::new(),
         segments: Vec::new(),
         effort,
+        generated: Vec::new(),
     };
 
     // The effort's system turn comes first, and carries the tools.
@@ -468,7 +524,7 @@ pub fn encode(input: &ChatInput, options: &EncodeOptions) -> Result<Qwen4Prompt,
                 }
                 prompt.scaffolding(&format!("\n{IM_END}\n"));
             }
-            _ => render_assistant(&mut prompt, m, &at)?,
+            _ => render_assistant(&mut prompt, m, &at, effort.thinks())?,
         }
     }
 
@@ -584,7 +640,12 @@ fn reasoning_text(reasoning: Option<&Json>, at: &str) -> Result<String, ChatErro
     })
 }
 
-fn render_assistant(prompt: &mut Qwen4Prompt, m: &Message<'_>, at: &str) -> Result<(), ChatError> {
+fn render_assistant(
+    prompt: &mut Qwen4Prompt,
+    m: &Message<'_>,
+    at: &str,
+    thinks: bool,
+) -> Result<(), ChatError> {
     prompt.scaffolding(&format!("{IM_START}assistant\n"));
     let mut content = content_parts(m.get("content"), at)?;
     // Strip the content's outer whitespace, across parts that strip empty.
@@ -614,8 +675,14 @@ fn render_assistant(prompt: &mut Qwen4Prompt, m: &Message<'_>, at: &str) -> Resu
     }
 
     prompt.scaffolding(THINK_START);
+    let thought = prompt.segments.len();
     prompt.data(py_strip(&reasoning));
     prompt.scaffolding(THINK_END);
+    let from = if thinks {
+        thought
+    } else {
+        prompt.segments.len()
+    };
     for part in &content {
         prompt.data(part);
     }
@@ -625,6 +692,7 @@ fn render_assistant(prompt: &mut Qwen4Prompt, m: &Message<'_>, at: &str) -> Resu
         prompt.scaffolding(TOOL_CALL_END);
     }
     prompt.scaffolding(IM_END);
+    prompt.generated.push(from..prompt.segments.len());
     prompt.scaffolding("\n");
     Ok(())
 }
