@@ -513,6 +513,12 @@ void qwen4_host_sample(const Qw4SampleParams* p, uint32_t gx, uint32_t) {
   }
 }
 
+// The fast sampler's exponential over `n` inputs, for the tests that hold it to
+// `qwen4::sampler::fexp` bit for bit.
+void qwen4_host_sample_fexp(const float* x, float* out, uint32_t n) {
+  for (uint32_t i = 0; i < n; ++i) out[i] = q4s::fexp(x[i]);
+}
+
 // `eidola_qwen4_sample_decide`'s entry: a thread a sequence.
 void qwen4_host_sample_decide(const Qw4SampleDecideParams* p, uint32_t gx, uint32_t) {
   element_grid(gx, 1, q4s::kDecideThreads, [&](uint32_t x, uint32_t, uint32_t t) {

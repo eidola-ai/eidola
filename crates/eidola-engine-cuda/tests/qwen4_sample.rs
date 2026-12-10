@@ -1,5 +1,7 @@
 //! The Qwen4 fast profile's sampler (`qwen4_sample`, `qwen4::sampler`).
 //!
+//! - `body_exponential_is_the_reference_on_the_host`: the body's exponential is
+//!   `qwen4::sampler::fexp`'s bits.
 //! - `body_matches_the_definition_on_the_host`: the kernel's body compiled for the host
 //!   gives `qwen4::sampler::sample`'s token for every row of a sweep over logit shapes
 //!   (spread, narrow, tied at the top-k boundary, `-inf`-heavy, signed zeros, non-finite)
@@ -173,6 +175,11 @@ fn launch(
 
 // ---- rows ----
 
+/// Uniform below `n`, as an index.
+fn below(g: &mut Lcg, n: u64) -> usize {
+    usize::try_from(g.below(n)).unwrap()
+}
+
 /// Approximately standard normal.
 fn normal(g: &mut Lcg) -> f32 {
     (0..4).map(|_| g.f32()).sum::<f32>() * 0.866
@@ -187,10 +194,10 @@ fn exponential(g: &mut Lcg) -> f32 {
 fn lm_row(g: &mut Lcg, n: usize) -> Vec<f32> {
     let mut l: Vec<f32> = (0..n).map(|_| 2.5 * normal(g)).collect();
     let top = 12.0 + 10.0 * (0.5 * (g.f32() + 1.0));
-    let m = 1 + g.below(60) as usize;
+    let m = 1 + below(g, 60);
     let spread = 0.3 + 3.0 * (0.5 * (g.f32() + 1.0));
     for j in 0..m {
-        let i = g.below(n as u64) as usize;
+        let i = below(g, n as u64);
         l[i] = if j == 0 {
             top
         } else {
@@ -227,30 +234,30 @@ fn shaped(g: &mut Lcg, n: usize, s: Shape) -> Vec<f32> {
                 .map(|_| if g.below(3) == 0 { -1.0 + g.f32() } else { 0.5 })
                 .collect();
             for _ in 0..10 {
-                l[g.below(n as u64) as usize] = 1.0 + g.f32();
+                l[below(g, n as u64)] = 1.0 + g.f32();
             }
             l
         }
         Shape::MostlyNegInf => {
             let mut l = vec![f32::NEG_INFINITY; n];
             for _ in 0..12 {
-                l[g.below(n as u64) as usize] = 3.0 * g.f32();
+                l[below(g, n as u64)] = 3.0 * g.f32();
             }
             l
         }
         Shape::Zeros => (0..n)
-            .map(|_| [-0.0, 0.0, -0.0, 0.0, -1.0, 0.25][g.below(6) as usize])
+            .map(|_| [-0.0, 0.0, -0.0, 0.0, -1.0, 0.25][below(g, 6)])
             .collect(),
         Shape::AllEqual => vec![0.75; n],
         Shape::AllNegInf => vec![f32::NEG_INFINITY; n],
         Shape::Nan => {
             let mut l = lm_row(g, n);
-            l[g.below(n as u64) as usize] = f32::NAN;
+            l[below(g, n as u64)] = f32::NAN;
             l
         }
         Shape::PosInf => {
             let mut l = lm_row(g, n);
-            l[g.below(n as u64) as usize] = f32::INFINITY;
+            l[below(g, n as u64)] = f32::INFINITY;
             l
         }
     }
@@ -269,7 +276,9 @@ const SHAPES: [Shape; 9] = [
 ];
 
 /// `(temperature, top_k, top_p, min_p)`; `top_k` `u32::MAX` for the vocabulary.
-const PARAMS: [(f32, u32, f32, f32); 14] = [
+type Params = (f32, u32, f32, f32);
+
+const PARAMS: [Params; 14] = [
     (0.0, 0, 1.0, 0.0),
     (1.0, 0, 1.0, 0.0),
     (0.7, 20, 0.95, 0.0),
@@ -286,7 +295,7 @@ const PARAMS: [(f32, u32, f32, f32); 14] = [
     (0.3, 40, 0.5, 0.0),
 ];
 
-fn params_of((t, k, p, m): (f32, u32, f32, f32), n: usize, seed: u64) -> SamplingParams {
+fn params_of((t, k, p, m): Params, n: usize, seed: u64) -> SamplingParams {
     let k = if k == u32::MAX { u32_of(n) } else { k };
     SamplingParams::new(t, k, p, m, seed).unwrap()
 }
@@ -300,7 +309,7 @@ struct Case {
 }
 
 /// Every shape under every parameter set at vocabulary `n`, a few seeds each.
-fn sweep(seed: u64, n: usize, seeds: usize, params: &[(f32, u32, f32, f32)]) -> Case {
+fn sweep(seed: u64, n: usize, seeds: usize, params: &[Params]) -> Case {
     let mut g = Lcg(seed);
     let mut logits = Vec::new();
     let mut rows = Vec::new();
@@ -365,7 +374,59 @@ fn check_case(b: &mut dyn Backend, case: &Case, label: &str) {
     assert_eq!(status & !NON_FINITE, 0, "{label}: status {status:#x}");
 }
 
+/// `count` rows over one model-shaped logit row whose target `u · M` lies within two ulp
+/// of a prefix of the cumulative mass: draws that a change of the summation tree's
+/// rounding, or of the comparisons', is likely to move.
+fn near_boundaries(seed: u64, n: usize, set: Params, count: usize) -> Case {
+    let mut g = Lcg(seed);
+    let logits = lm_row(&mut g, n);
+    let p = params_of(set, n, g.next_u64());
+    let kept = fast::kept(Logits::new(&logits, u32_of(n)), &p).unwrap();
+    let mut m = fast::Mass::new();
+    let prefix: Vec<f32> = kept
+        .ids
+        .iter()
+        .zip(&kept.e)
+        .map(|(&i, &e)| {
+            m.add(i, e);
+            m.prefix()
+        })
+        .collect();
+    let ulp = |x: f32| f32::from_bits(x.to_bits() + 1) - x;
+    let mut rows = Vec::new();
+    for pos in 0..1u32 << 24 {
+        let target = fast::uniform(p.seed(), u64::from(pos)) * kept.total;
+        let j = prefix.partition_point(|&x| x <= target);
+        let Some(&hi) = prefix.get(j) else { continue };
+        let lo = if j > 0 { prefix[j - 1] } else { 0.0 };
+        if hi - target <= 2.0 * ulp(target) || target - lo <= 2.0 * ulp(target) {
+            rows.push(SampleRow::new(&p, pos, 0));
+            if rows.len() == count {
+                break;
+            }
+        }
+    }
+    assert_eq!(rows.len(), count, "{set:?}: too few draws near a boundary");
+    Case {
+        n,
+        logits,
+        params: vec![p; count],
+        rows,
+    }
+}
+
 fn check_definition(b: &mut dyn Backend, label: &str) {
+    // Draws decided within an ulp or two: plain and top-p rows over the vocabulary, and
+    // ranked candidates.
+    for (seed, set) in [
+        (20u64, (1.0, 0, 1.0, 0.0)),
+        (21, (2.5, 0, 0.95, 0.0)),
+        (22, (2.0, 1000, 1.0, 0.0)),
+        (23, (1.5, 20, 1.0, 0.0)),
+    ] {
+        let case = near_boundaries(seed, 70_001, set, 32);
+        check_case(b, &case, &format!("{label}, near a boundary, {set:?}"));
+    }
     // Vocabularies of a few ids, of fewer than a block's threads, of a few chunks (not a
     // whole one), and of several groups.
     for (seed, n, seeds) in [
@@ -481,7 +542,7 @@ fn decide_model(
 }
 
 fn check_decide(b: &mut dyn Backend, label: &str) {
-    let mut g = Lcg(5);
+    let g = &mut Lcg(5);
     let (n, k1, step) = (50u32, 4usize, 3usize);
     let seqs = 300usize;
     let mut tokens = Vec::new();
@@ -490,13 +551,13 @@ fn check_decide(b: &mut dyn Backend, label: &str) {
     let mut num_drafts = Vec::new();
     let mut drafts = vec![0u32; seqs * step * k1];
     for r in 0..seqs {
-        let k = g.below(k1 as u64) as usize;
+        let k = below(g, k1 as u64);
         target_row.push(u32_of(tokens.len()));
         draft_row.push(u32_of(r * k1 * step + r % step));
         num_drafts.push(u32_of(k));
-        let accept = g.below(k as u64 + 1) as usize;
+        let accept = below(g, k as u64 + 1);
         for i in 0..=k {
-            let t = u32_of(g.below(u64::from(n)) as usize);
+            let t = u32_of(below(g, u64::from(n)));
             tokens.push(t);
             if i < k {
                 let d = if i < accept { t } else { (t + 1) % n };
@@ -553,6 +614,39 @@ fn check_decide(b: &mut dyn Backend, label: &str) {
     }
     assert!(bad, "{label}: no bad draft exercised");
     assert_eq!(words(&b.read(si), 1)[0], BAD_TOKEN, "{label}: status");
+}
+
+/// The body's exponential is `qwen4::sampler::fexp` bit for bit over a dense sweep of its
+/// range, its floor, and the values at and below it.
+#[test]
+fn body_exponential_is_the_reference_on_the_host() {
+    let Some(lib) = library() else {
+        return;
+    };
+    let steps = 1u32 << 22;
+    let mut x: Vec<f32> = (0..steps)
+        .map(|s| -90.0 * (s as f32 / steps as f32))
+        .collect();
+    x.extend([
+        0.0,
+        -0.0,
+        -86.0,
+        f32::from_bits((-86.0f32).to_bits() + 1),
+        f32::from_bits((-86.0f32).to_bits() - 1),
+        f32::NEG_INFINITY,
+        -1e-30,
+        -f32::MIN_POSITIVE,
+    ]);
+    let mut out = vec![0f32; x.len()];
+    type Fexp = unsafe extern "C" fn(*const f32, *mut f32, u32);
+    // SAFETY: the library's exponential over `x.len()` inputs into as many outputs.
+    unsafe {
+        let f: libloading::Symbol<Fexp> = lib.get(b"qwen4_host_sample_fexp\0").unwrap();
+        f(x.as_ptr(), out.as_mut_ptr(), u32_of(x.len()));
+    }
+    for (&xi, &yi) in x.iter().zip(&out) {
+        assert_eq!(yi.to_bits(), fast::fexp(xi).to_bits(), "fexp({xi:e})");
+    }
 }
 
 #[test]
@@ -717,7 +811,7 @@ fn fast_sampler_distance_from_the_exact() {
     let n = 248_320usize;
     let mut g = Lcg(7);
     // (name, parameters, the most differing draws in a thousand).
-    let sets: [(&str, (f32, u32, f32, f32), usize); 5] = [
+    let sets: [(&str, Params, usize); 5] = [
         ("top-k 20, top-p 0.95, t 0.7", (0.7, 20, 0.95, 0.0), 1),
         ("top-k 20, top-p 0.95, t 1.0", (1.0, 20, 0.95, 0.0), 1),
         ("plain, t 1.0", (1.0, 0, 1.0, 0.0), 10),

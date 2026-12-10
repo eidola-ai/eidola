@@ -75,7 +75,8 @@ const EXP_C: [f32; 6] = [
 /// has 15 significant bits, so `n · ln2_hi` is exact), the degree-7 Taylor polynomial of
 /// `e^r` by Horner, times `2ⁿ` (exact: the result is normal). `fexp(0) = 1`.
 pub fn fexp(x: f32) -> f32 {
-    if !(x >= EXP_FLOOR) {
+    // Below the floor, or −inf or NaN.
+    if x.partial_cmp(&EXP_FLOOR).is_none_or(|o| o.is_lt()) {
         return 0.0;
     }
     let n = (x * LOG2E).round_ties_even();
@@ -426,6 +427,8 @@ mod tests {
         for s in 0..=steps {
             let x = -86.0 + 86.0 * (s as f32 / steps as f32);
             let y = fexp(x);
+            // The correctly rounded f32 of `e^x` (f64 rounds to f32 without loss of range).
+            #[allow(clippy::cast_possible_truncation)]
             let want = f64::from(x).exp() as f32;
             let ulps = y.to_bits().abs_diff(want.to_bits());
             worst = worst.max(ulps);
