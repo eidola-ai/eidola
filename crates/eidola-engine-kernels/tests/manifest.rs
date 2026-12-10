@@ -632,6 +632,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         "qwen4_index.cu",
         "qwen4_dn_rec.cu",
         "qwen4_dn.cu",
+        "qwen4_sample.cu",
     ] {
         let src = crate_file(&format!("csrc/{name}"));
         let entries: Vec<&str> = src.split("extern \"C\" __global__").skip(1).collect();
@@ -645,7 +646,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 21 + 17 + 11 + 6 + 16);
+    assert_eq!(waiting, 21 + 17 + 11 + 6 + 16 + 2);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();

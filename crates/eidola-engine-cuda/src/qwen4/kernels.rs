@@ -843,7 +843,12 @@ pub struct Qwen4Ops {
 
 /// Binds `symbol` of `image`, refused unless its launch contract is a block of `threads`
 /// taking a `P`.
-fn bound<P>(m: &KernelModule, image: &str, symbol: &str, threads: u32) -> Result<Kernel> {
+pub(super) fn bound<P>(
+    m: &KernelModule,
+    image: &str,
+    symbol: &str,
+    threads: u32,
+) -> Result<Kernel> {
     let k = m.bound_kernel(image, symbol)?;
     if k.meta().block != [threads, 1, 1]
         || k.meta().params_bytes as usize != std::mem::size_of::<P>()
@@ -1167,7 +1172,12 @@ impl Qwen4Skinny {
 ///
 /// `kernel` takes a `P` by value; every array `p` names holds what the kernel reads and
 /// writes until the launch completes.
-unsafe fn launch_q4<P: Copy>(gpu: &Gpu, kernel: &Kernel, grid: [u32; 3], p: &P) -> Result<()> {
+pub(super) unsafe fn launch_q4<P: Copy>(
+    gpu: &Gpu,
+    kernel: &Kernel,
+    grid: [u32; 3],
+    p: &P,
+) -> Result<()> {
     let mut value = *p;
     let mut args = [(&raw mut value).cast::<std::ffi::c_void>()];
     // SAFETY: the caller's.

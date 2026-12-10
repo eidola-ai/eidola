@@ -1,6 +1,6 @@
 //! The Qwen4 kernels' parameter structs: `repr(C)` mirrors of `eidola-engine-kernels`'
-//! `csrc/qwen4_abi.cuh`, `csrc/qwen4_moe_abi.cuh` and `csrc/qwen4_index_abi.cuh`, which
-//! are normative and state what
+//! `csrc/qwen4_abi.cuh`, `csrc/qwen4_moe_abi.cuh`, `csrc/qwen4_index_abi.cuh` and
+//! `csrc/qwen4_sample_abi.cuh`, which are normative and state what
 //! each kernel computes and how its arrays are laid out. A device address is a `u64`.
 //! Names are the headers' without their `Qw4` / `QW4_` prefix.
 //!
@@ -614,3 +614,44 @@ pub struct FnProbeParams {
     pub reserved: u32,
 }
 layout!(FnProbeParams, 40, { function: 24, poison: 32 });
+
+/// The most ids a row of the fast sampler's sums cover (`QW4_SAMPLE_MAX_VOCAB`).
+pub const SAMPLE_MAX_VOCAB: u32 = 262_144;
+
+/// `csrc/qwen4_sample_abi.cuh`'s `Qw4SampleParams`: the fast sampler over two sets of
+/// rows (`crate::sampler::SampleRow`s), each row's token into its set's `tokens`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SampleParams {
+    pub logits: u64,
+    pub rows: [u64; 2],
+    pub tokens: [u64; 2],
+    pub status: u64,
+    /// Elements.
+    pub logits_stride: u64,
+    /// The sampleable vocabulary.
+    pub n: u32,
+    pub num_rows: [u32; 2],
+    pub reserved: u32,
+}
+layout!(SampleParams, 72, { rows: 8, tokens: 24, status: 40, logits_stride: 48, n: 56, num_rows: 60 });
+
+/// `csrc/qwen4_sample_abi.cuh`'s `Qw4SampleDecideParams`: coupled acceptance over the
+/// target rows' samples.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SampleDecideParams {
+    pub tokens: u64,
+    pub target_row: u64,
+    pub draft_row: u64,
+    pub num_drafts: u64,
+    pub drafts: u64,
+    pub out: u64,
+    pub counts: u64,
+    pub status: u64,
+    pub n: u32,
+    pub draft_step: u32,
+    pub stride: u32,
+    pub rows: u32,
+}
+layout!(SampleDecideParams, 80, { status: 56, n: 64, rows: 76 });

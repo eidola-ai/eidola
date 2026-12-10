@@ -16,6 +16,7 @@
 #include "qwen4_index.cuh"
 #include "qwen4_moe.cuh"
 #include "qwen4_ops.cuh"
+#include "qwen4_sample.cuh"
 
 namespace {
 
@@ -500,6 +501,23 @@ void qwen4_host_dn_rec(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
 // `eidola_qwen4_dn_rec_reversed`'s entry.
 void qwen4_host_dn_rec_reversed(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
   host_dn_rec_fast<true>(p, gx, gy);
+}
+
+// `eidola_qwen4_sample`'s entry: a block a row.
+void qwen4_host_sample(const Qw4SampleParams* p, uint32_t gx, uint32_t) {
+  auto sh = std::make_unique<q4s::SampleShared>();
+  const ds::Par par{q4s::kThreads, true};
+  for (uint32_t x = gx; x-- > 0;) {
+    garbage(sh.get());
+    q4s::sample_block(*p, x, par, *sh);
+  }
+}
+
+// `eidola_qwen4_sample_decide`'s entry: a thread a sequence.
+void qwen4_host_sample_decide(const Qw4SampleDecideParams* p, uint32_t gx, uint32_t) {
+  element_grid(gx, 1, q4s::kDecideThreads, [&](uint32_t x, uint32_t, uint32_t t) {
+    q4s::decide_thread(*p, x * q4s::kDecideThreads + t);
+  });
 }
 
 }  // extern "C"
