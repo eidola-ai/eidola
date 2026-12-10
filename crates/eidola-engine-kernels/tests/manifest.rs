@@ -860,6 +860,33 @@ fn the_fast_recurrence_fuses_what_it_writes() {
     }
 }
 
+/// Qwen4's fast sampler (`qwen4_sample`): the exact profile (no contraction: its f32
+/// arithmetic is the definition's operation for operation), no tensor cores, each entry a
+/// programmatic dependent launch, and exactly its two entries.
+#[test]
+fn the_fast_sampler_is_exact_and_waits() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let cubin = manifest.cubin("qwen4_sample", arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        let ops = cubin.float_ops.as_ref().expect("float ops");
+        assert_eq!(ops.ptx_fma, 0, "{arch}");
+        assert_eq!(ops.ptx_unrounded, 0, "{arch}");
+        assert!(cubin.mma_sass.is_empty(), "{arch}");
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            ["eidola_qwen4_sample", "eidola_qwen4_sample_decide"],
+            "{arch}"
+        );
+    }
+}
+
 /// Qwen4's DeltaNet step around its recurrence (`qwen4_dn`): the exact profile, no
 /// tensor cores, each entry a programmatic dependent launch.
 #[test]
@@ -1083,6 +1110,7 @@ fn dependent_launches_wait_on_their_grids() {
             "qwen4_ops",
             "qwen4_moe",
             "qwen4_index",
+            "qwen4_sample",
             "qwen4_cutlass_bf16_gemm",
             "qwen4_cutlass_bf16_swap",
             "cutlass_bf16_gemm_bf16out",
