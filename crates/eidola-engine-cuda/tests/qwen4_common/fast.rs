@@ -30,8 +30,22 @@ pub struct Solo<D: Qwen4Device> {
 
 impl<D: Qwen4Device> Solo<D> {
     pub fn new(model: &Arc<Qwen4Model>, dev: D, k: u32, sched: SchedulerConfig) -> Self {
+        Self::sampling_from(model, dev, k, sched, None)
+    }
+
+    /// [`Solo::new`] sampling from the first `sampleable` ids, if given.
+    pub fn sampling_from(
+        model: &Arc<Qwen4Model>,
+        dev: D,
+        k: u32,
+        sched: SchedulerConfig,
+        sampleable: Option<u32>,
+    ) -> Self {
         let mut cfg = cuda_config_for(&Geometry::plain(k), model);
         cfg.record = false;
+        if let Some(n) = sampleable {
+            cfg.sampleable_vocab_size = n;
+        }
         let mut ex = Qwen4CudaExecutor::new(dev, model, cfg).expect("the executor");
         on_thread_path(&mut ex);
         Solo {
@@ -183,47 +197,57 @@ pub fn batch_chunk_and_width<D: Qwen4Device>(make: &dyn Fn() -> D) {
 }
 
 /// Seeded sampled requests' tokens independent of the draft width, the chunking and the
-/// batch, for each regime of the sampler: top-k within its candidate cap (the serving
-/// parameters among them), no top-k under top-p, min-p alone, and plain sampling. A
-/// drafted sequence's tokens are its target rows' samples, each at its own position, so
-/// they are its undrafted tokens.
+/// batch, for each regime of the sampler: top-k ranked as candidates, no top-k under
+/// top-p (the serving parameters' top-k reaching past the vocabulary among them), min-p
+/// alone, and plain sampling. The ids sampled from are the first three, so that drafts
+/// are often accepted and a drafted sequence's tokens come from its later target rows:
+/// those are its target rows' samples, each at its own position, so they are its
+/// undrafted tokens.
 pub fn sampled_widths_agree<D: Qwen4Device>(make: &dyn Fn() -> D) {
     let model = fixture_d256();
     let kinds = [
-        SamplingParams::new(0.7, 20, 0.95, 0.0, 11).expect("params"),
+        SamplingParams::new(1.3, 2, 0.95, 0.05, 11).expect("params"),
         SamplingParams::new(1.0, 0, 0.9, 0.0, 12).expect("params"),
-        SamplingParams::new(1.2, 0, 1.0, 0.05, 13).expect("params"),
+        SamplingParams::new(1.2, 0, 1.0, 0.3, 13).expect("params"),
         SamplingParams::random(1.0, 14).expect("params"),
+        SamplingParams::new(0.7, 20, 0.95, 0.0, 15).expect("params"),
     ];
-    let reqs = || {
-        kinds.iter().enumerate().map(|(i, p)| {
+    let prompt: Vec<u32> = [0, 1, 2, 1, 0, 2, 1, 2, 0].repeat(3);
+    let run = |k: u32, chunk: u32, batched: bool| {
+        let mut s = Solo::sampling_from(&model, make(), k, sched(chunk, k > 0), Some(3));
+        for (i, p) in kinds.iter().enumerate() {
             let id = SAMPLED + i as u64;
-            request(id, probe_prompt(), *p, PROBE_TOKENS, CacheScope::Private)
-        })
+            s.submit(request(id, prompt.clone(), *p, 16, CacheScope::Private));
+            if !batched {
+                s.run();
+            }
+        }
+        s.run();
+        let accepted = s.eng.stats().accepted_by_depth;
+        let out: Vec<Vec<u32>> = (0..kinds.len())
+            .map(|i| s.outputs[&(SAMPLED + i as u64)].clone())
+            .collect();
+        (out, accepted)
     };
-    let want: Vec<Vec<u32>> = reqs().map(|r| alone_with(&model, make, r)).collect();
+    let (want, _) = run(0, 256, false);
     for k in [1u32, 3] {
-        for (chunk, batched) in [(256u32, false), (7, true)] {
-            let mut s = Solo::new(&model, make(), k, sched(chunk, true));
-            for r in reqs() {
-                s.submit(r);
-                if !batched {
-                    s.run();
-                }
-            }
-            for r in others(&mut TestRng(u64::from(k) + 31), if batched { 4 } else { 0 }) {
-                s.submit(r);
-            }
-            s.run();
+        for (chunk, batched) in [(256u32, false), (1, true), (7, true)] {
+            let (got, accepted) = run(k, chunk, batched);
             for (i, w) in want.iter().enumerate() {
                 assert_eq!(
-                    &s.outputs[&(SAMPLED + i as u64)],
-                    w,
+                    &got[i], w,
                     "{:?}: width {k}, chunk {chunk}, batched {batched}",
                     kinds[i]
                 );
             }
-            assert!(s.eng.stats().drafted > 0, "width {k}: nothing drafted");
+            // Later target rows decided tokens.
+            assert!(
+                accepted[0] > 0,
+                "width {k}, chunk {chunk}: no draft accepted"
+            );
+            if k == 3 {
+                assert!(accepted[1] > 0, "chunk {chunk}: no second draft accepted");
+            }
         }
     }
 }

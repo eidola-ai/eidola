@@ -366,8 +366,15 @@ fn check_case(b: &mut dyn Backend, case: &Case, label: &str) {
 }
 
 fn check_definition(b: &mut dyn Backend, label: &str) {
-    // A vocabulary of a few chunks (not a whole one), several groups, and the model's.
-    for (seed, n, seeds) in [(1u64, 3_000usize, 3usize), (2, 70_001, 2)] {
+    // Vocabularies of a few ids, of fewer than a block's threads, of a few chunks (not a
+    // whole one), and of several groups.
+    for (seed, n, seeds) in [
+        (8u64, 2usize, 2usize),
+        (9, 3, 2),
+        (10, 300, 2),
+        (1, 3_000, 3),
+        (2, 70_001, 2),
+    ] {
         check_case(
             b,
             &sweep(seed, n, seeds, &PARAMS),
