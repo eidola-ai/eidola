@@ -14,6 +14,9 @@
 //!   head, the chunked form's outputs and state against the model's serial f32 recurrence
 //!   (`eidola_engine_model::deltanet::recurrent_step`) directly and with both measured from
 //!   an f64 recurrence; the distances are printed.
+//! - `committed_mixes_are_grid_pieces`: the bench's piece mixes (`scripts/qwen4_gdn_mix/`)
+//!   name pieces that start on their span's grid, at most a prefill chunk long in the
+//!   served workloads, beside serial runs and decoding seats.
 //! - `chunked_forward_on_the_device`: on a device, every slice width within a tensor-core
 //!   accumulation's distance of the reference, and batching and cutting at grid points
 //!   changing no bit. Skipped, saying so, without a device or `EIDOLA_ENGINE_KERNELS_DIR`.
@@ -229,13 +232,16 @@ impl Run {
     }
 }
 
+/// A head's outputs over a piece and its state stores `(image, state)`.
+type HeadRun = (Vec<f32>, Vec<(usize, Vec<f32>)>);
+
 /// `gdn_chunk::reference` over `pieces` from `run`, each piece reading the states as they
 /// were before it.
 fn reference_run(layer: &Layer, pieces: &[Piece], mut run: Run) -> Run {
     let before = run.states.clone();
     let inp = layer.inputs();
     for p in pieces {
-        let heads: Vec<(Vec<f32>, Vec<(usize, Vec<f32>)>)> = std::thread::scope(|scope| {
+        let heads: Vec<HeadRun> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..VH)
                 .map(|head| {
                     let (inp, before) = (&inp, &before);
@@ -349,7 +355,8 @@ fn host_body_is_the_reference() {
     let want = reference_run(&layer, &pieces, start.clone());
     assert!(want.first_difference(&start).is_some());
     for slice in Slice::ALL {
-        let Some(got) = host_run(&layer, &[pieces.clone()], slice, start.clone()) else {
+        let Some(got) = host_run(&layer, std::slice::from_ref(&pieces), slice, start.clone())
+        else {
             return;
         };
         if let Some(d) = got.first_difference(&want) {
@@ -365,7 +372,12 @@ fn pieces_and_slices_change_no_bit() {
     let start = Run::start(&layer, 10, 0x52);
     let pieces = mixed();
     let alone: Vec<Vec<Piece>> = pieces.iter().map(|p| vec![p.clone()]).collect();
-    let Some(batched) = host_run(&layer, &[pieces.clone()], Slice::V128, start.clone()) else {
+    let Some(batched) = host_run(
+        &layer,
+        std::slice::from_ref(&pieces),
+        Slice::V128,
+        start.clone(),
+    ) else {
         return;
     };
     for slice in Slice::ALL {
@@ -533,6 +545,40 @@ fn the_chunked_form_is_near_the_serial_recurrence() {
     assert!(worst(4).0 < 1.5e-2, "{:?}", worst(4));
 }
 
+#[test]
+fn committed_mixes_are_grid_pieces() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/qwen4_gdn_mix");
+    for (name, cap, steps) in [
+        ("b", 512, 16),
+        ("c", 512, 16),
+        ("one-512", 512, 1),
+        ("one-2k", 2048, 1),
+        ("eight-2k", 2048, 1),
+    ] {
+        let text = std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["draft"], 3, "{name}");
+        let list = v["steps"].as_array().unwrap();
+        assert_eq!(list.len(), steps, "{name}");
+        for step in list {
+            let pieces = step["pieces"].as_array().unwrap();
+            assert!(!pieces.is_empty(), "{name}");
+            for p in pieces {
+                let (offset, n) = (p[0].as_u64().unwrap(), p[1].as_u64().unwrap());
+                assert!(offset % 64 == 0 && n > 0 && n <= cap, "{name}: {p}");
+            }
+            assert!(
+                step["serial"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|n| n.as_u64().unwrap() > 0)
+            );
+            assert!(step["decode_seats"].as_u64().unwrap() <= 128, "{name}");
+        }
+    }
+}
+
 // ---- the device ----
 
 struct OnDevice<'a> {
@@ -640,7 +686,7 @@ fn chunked_forward_on_the_device() {
         };
         let mut by_slice = Vec::new();
         for slice in Slice::ALL {
-            let got = d.run(&layer, &[pieces.clone()], slice, &start);
+            let got = d.run(&layer, std::slice::from_ref(&pieces), slice, &start);
             let (rel, max) = written_distance(&got, &want, &start);
             println!(
                 "{arch:?} {slice:?}: from the reference rel. RMS {rel:.3e}, max |d| {max:.3e}"
