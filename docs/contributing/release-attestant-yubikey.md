@@ -5,7 +5,7 @@ This runbook is for a release officer provisioning a fresh YubiKey 5 (such as a 
 For how human attestations fit into Eidola's trust root, see [`docs/releases.md`](../releases.md#the-compiled-in-trust-root). For rotating a key that is already in service, see [`releases/README.md`](../../releases/README.md#rotating-an-attestant-key).
 
 > [!IMPORTANT]
-> **This is the human-presence key and must require physical touch.** Do not confuse it with the separate unattended [Apple CI signing YubiKey](release-apple-signing-yubikey.md), which must **not** require touch.
+> **This is the human-presence key and must require physical touch.** Never weaken its PIN or touch policy, and never connect it to an unattended machine.
 
 ## Why a YubiKey, and the four key decisions
 

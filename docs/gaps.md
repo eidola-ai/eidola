@@ -181,7 +181,7 @@ Running `eidola serve` between CLI invocations gives the headless wallet the sam
 
 **Where things stand today.** Eidola's gateway, static Linux CLI, and mobile WebAssembly bundle are built with a source-bootstrapped toolchain (StageX). Four parts of the stack still rely on hash-pinned, reproducible — but not fully source-bootstrapped — inputs:
 
-- **macOS desktop app:** built hermetically with Nix, relying on Apple's closed SDK/Xcode toolchain (and wrapped with Apple's non-reproducible Developer ID signature, bound via human attestation).
+- **macOS desktop app:** built hermetically with Nix, relying on Apple's closed SDK/Xcode toolchain (and wrapped with Apple's non-reproducible Developer ID signature, which changes no code and is checked by the updater against the Apple team and identity pinned in the app).
 - **Linux desktop app:** built reproducibly with Nix (using the open nixpkgs binary toolchain rather than StageX, because desktop GPU/Wayland integration requires glibc).
 - **Inference engine GPU kernels:** the engine binary itself is StageX-built, while its ahead-of-time GPU kernels are compiled with NVIDIA's closed CUDA toolkit and checked against a committed hash manifest on every build.
 - **Confidential-VM boot images (`cvmimage`):** built reproducibly with Nix by Tinfoil from pinned inputs that include binary Ubuntu packages, Docker runtime binaries, and NVIDIA's driver and firmware. We independently rebuild every pinned `cvmimage` release byte for byte from Tinfoil's public build definition ([rebuild log](contributing/rebuilding-platform-images.md)), confirming it matches its inputs — not what every binary input contains.
