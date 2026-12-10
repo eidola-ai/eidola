@@ -47,7 +47,7 @@ networks:
 
 containers:
   - name: "eidola-server-gateway"
-    image: "ghcr.io/eidola-ai/eidola-server-gateway@sha256:f58c48f773c9e1d231cd42039e8f0f502b265d71b46bbc362c7f6ef36bb36138"
+    image: "ghcr.io/eidola-ai/eidola-server-gateway@sha256:edc60931966e8b3e411a9fd65cf9a124f7aed5a0b1f71a3338a92a2ea458c1f3"
     networks:
       - egress
     secrets:
