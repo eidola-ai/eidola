@@ -869,6 +869,16 @@ async fn nix_uploads_hold_what_cache_nixos_org_does_not() {
         .unwrap();
     assert_eq!(response.status(), 403);
     assert_eq!(rt.head(&upload).await.status(), 200);
+
+    // A NAR whose pointer outlived its content is not held, and neither is
+    // the narinfo naming it.
+    std::fs::remove_file(
+        mirror
+            .path()
+            .join(format!("cache/sha256/{}", sha256_hex(&nar))),
+    )
+    .unwrap();
+    assert_eq!(rt.head(&upload).await.status(), 404);
 }
 
 // ── /v2/ ────────────────────────────────────────────────────────────────────
