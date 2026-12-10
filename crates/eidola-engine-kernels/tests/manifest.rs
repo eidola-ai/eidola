@@ -633,6 +633,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         "qwen4_dn_rec.cu",
         "qwen4_dn.cu",
         "qwen4_sample.cu",
+        "qwen4_gdn_chunk.cu",
     ] {
         let src = crate_file(&format!("csrc/{name}"));
         let entries: Vec<&str> = src.split("extern \"C\" __global__").skip(1).collect();
@@ -646,7 +647,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 21 + 17 + 11 + 6 + 16 + 2);
+    assert_eq!(waiting, 21 + 17 + 11 + 6 + 16 + 2 + 3);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -921,6 +922,39 @@ fn the_deltanet_step_is_exact_and_waits() {
                 "eidola_qwen4_dn_out_vec_fast",
                 "eidola_qwen4_dn_out_wide",
                 "eidola_qwen4_dn_out_wide_fast"
+            ],
+            "{arch}"
+        );
+    }
+}
+
+/// Qwen4's chunked DeltaNet forward over prompt pieces (`qwen4_gdn_chunk`): the exact
+/// profile (its gates' polynomials take no fused multiply-add), BF16 tcgen05 MMAs
+/// (`UTCHMMA`) and no other MMA form, each entry a programmatic dependent launch,
+/// and exactly its three value slice widths.
+#[test]
+fn the_chunked_deltanet_is_tcgen05_and_waits() {
+    let manifest = Manifest::embedded();
+    for arch in ["sm_100a", "sm_103a", "sm_100f"] {
+        let name = "qwen4_gdn_chunk";
+        let cubin = manifest.cubin(name, arch).expect("cubin");
+        assert_eq!(cubin.profile, "exact");
+        assert!(mma(manifest, name, arch, "UTCHMMA") > 0, "{arch}");
+        for (op, n) in &cubin.mma_sass {
+            assert!(!op.contains("MMA") || op == "UTCHMMA", "{arch}: {n} {op}");
+        }
+        assert!(
+            cubin.grid_sass.get("ACQBULK").copied().unwrap_or(0) > 0,
+            "{arch} never waits"
+        );
+        let mut symbols: Vec<&str> = cubin.entries.iter().map(|e| e.symbol.as_str()).collect();
+        symbols.sort_unstable();
+        assert_eq!(
+            symbols,
+            [
+                "eidola_qwen4_gdn_chunk_v128",
+                "eidola_qwen4_gdn_chunk_v32",
+                "eidola_qwen4_gdn_chunk_v64"
             ],
             "{arch}"
         );

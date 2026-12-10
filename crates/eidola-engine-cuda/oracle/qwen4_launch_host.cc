@@ -8,11 +8,13 @@
 
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <vector>
 
 #include "qwen4_dn.cuh"
 #include "qwen4_dn_rec.cuh"
+#include "qwen4_gdn_chunk.cuh"
 #include "qwen4_index.cuh"
 #include "qwen4_moe.cuh"
 #include "qwen4_ops.cuh"
@@ -135,6 +137,86 @@ void host_dn_rec_fast(const QwDnRecParams* p, uint32_t gx, uint32_t gy) {
         group_sum(out);
         emit(out);
       }
+    }
+}
+
+// The chunked forward's phase runner: every thread index of a phase,
+// descending.
+struct GdnPar {
+  template <class F>
+  void run(F&& f) const {
+    for (uint32_t t = gdnc::kThreads; t-- > 0;) f(t);
+  }
+};
+
+// The chunked forward's tensor-core device on the host: tensor memory as 128
+// lanes of 512 f32 columns, NaN until written; thread `t` reaches lane
+// `32 ((t / 32) mod 4) + t mod 32`. An MMA runs once, for thread 0: each
+// accumulator element takes its K steps of 16 in ascending order, each step
+// the exact products summed in f64 in ascending `k` onto the accumulator and
+// rounded once to f32. Fences, commits and waits have nothing to order.
+struct GdnTc {
+  std::vector<float> tm = std::vector<float>(128 * 512);
+
+  static uint32_t lane(uint32_t t) { return 32 * ((t / 32) % 4) + t % 32; }
+  static float half(const uint32_t* words, uint32_t i) {
+    uint16_t h;
+    std::memcpy(&h, reinterpret_cast<const unsigned char*>(words) + 2 * i, 2);
+    return gdnc::bf16_value(h);
+  }
+
+  template <class Par, class S>
+  void init(const Par&, S&, uint32_t) {
+    std::fill(tm.begin(), tm.end(), std::numeric_limits<float>::quiet_NaN());
+  }
+  template <class Par, class S>
+  void finish(const Par&, S&, uint32_t) {}
+  void before_sync() const {}
+  void after_sync() const {}
+  void proxy_fence() const {}
+  void st_done() const {}
+  void commit(uint32_t, uint64_t&) const {}
+  void wait(uint32_t, uint64_t&) const {}
+  void clock_start() const {}
+  void clock_mark(uint32_t) const {}
+  void clock_flush(uint64_t*, uint32_t, uint32_t) const {}
+
+  void ld16(uint32_t t, uint32_t col, float (&v)[16]) const {
+    for (uint32_t j = 0; j < 16; ++j) v[j] = tm[lane(t) * 512 + col + j];
+  }
+  void st16(uint32_t t, uint32_t col, const float (&v)[16]) {
+    for (uint32_t j = 0; j < 16; ++j) tm[lane(t) * 512 + col + j] = v[j];
+  }
+
+  template <uint32_t kM, uint32_t kN, uint32_t kK>
+  void mma(uint32_t t, uint32_t col, const uint32_t* a, const uint32_t* b, bool accumulate) {
+    if (t != 0) return;
+    for (uint32_t m = 0; m < kM; ++m)
+      for (uint32_t n = 0; n < kN; ++n) {
+        float& d = tm[gdnc::acc_lane<kM>(m) * 512 + col + n];
+        float acc = accumulate ? d : 0.0f;
+        for (uint32_t k0 = 0; k0 < kK; k0 += 16) {
+          double sum = acc;
+          for (uint32_t k = k0; k < k0 + 16; ++k)
+            sum += static_cast<double>(half(a, gdnc::half_at<kM>(m, k))) *
+                   static_cast<double>(half(b, gdnc::half_at<kN>(n, k)));
+          acc = static_cast<float>(sum);
+        }
+        d = acc;
+      }
+  }
+};
+
+template <uint32_t kNv>
+void host_gdn_chunk(const Qw4GdnChunkParams* p, uint32_t gx, uint32_t gy) {
+  auto sh = std::make_unique<gdnc::Shared<kNv>>();
+  std::unique_ptr<gdnc::Fetch<kNv>[]> f(new gdnc::Fetch<kNv>[gdnc::kThreads]);
+  GdnTc tc;
+  for (uint32_t y = gy; y-- > 0;)
+    for (uint32_t x = gx; x-- > 0;) {
+      garbage(sh.get());
+      gdnc::chunk_body<kNv>(*p, x, y, *sh, GdnPar{}, tc,
+                            [&](uint32_t t) -> gdnc::Fetch<kNv>& { return f[t]; });
     }
 }
 
@@ -524,6 +606,19 @@ void qwen4_host_sample_decide(const Qw4SampleDecideParams* p, uint32_t gx, uint3
   element_grid(gx, 1, q4s::kDecideThreads, [&](uint32_t x, uint32_t, uint32_t t) {
     q4s::decide_thread(*p, x * q4s::kDecideThreads + t);
   });
+}
+
+// `eidola_qwen4_gdn_chunk_v128`'s, `_v64`'s and `_v32`'s entries: the value
+// slice width is the grid's blocks a piece.
+void qwen4_host_gdn_chunk(const Qw4GdnChunkParams* p, uint32_t gx, uint32_t gy) {
+  const uint32_t slices = p->piece_count == 0 ? 1 : gx / p->piece_count;
+  if (slices == 4) {
+    host_gdn_chunk<32>(p, gx, gy);
+  } else if (slices == 2) {
+    host_gdn_chunk<64>(p, gx, gy);
+  } else {
+    host_gdn_chunk<128>(p, gx, gy);
+  }
 }
 
 }  // extern "C"
