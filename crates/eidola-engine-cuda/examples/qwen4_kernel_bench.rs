@@ -187,6 +187,22 @@ fn main() {
     });
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
+    if args.iter().any(|a| a == "--permute-quant") {
+        permute_quant(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if args.iter().any(|a| a == "--row-forms") {
+        row_forms(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if args.iter().any(|a| a == "--mixer-up") {
+        mixer_up(&dir, if quick { 3 } else { 20 });
+        return;
+    }
+    if args.iter().any(|a| a == "--gemms") {
+        qwen4_kernels(&dir, if quick { 3 } else { 20 });
+        return;
+    }
     if args.iter().any(|a| a == "--sample-passes") {
         sample_passes(&dir, if quick { 3 } else { 20 });
         return;
@@ -1073,9 +1089,12 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
     ];
     let pool_bytes = 320usize << 20;
     let pool = a.noise(pool_bytes, 31);
-    let x = a.noise(256 * 8192 * 2, 32);
-    let out = a.zeroed(16 << 20);
+    let x = a.noise(2048 * 8192 * 2, 32);
+    let out = a.zeroed(64 << 20);
     for (name, n, k) in shapes {
+        if std::env::var("GEMM_SHAPE").is_ok_and(|v| v != name) {
+            continue;
+        }
         let kind = bf16_kind(n, k);
         let (splits, out_f32) = match kind {
             GemmKind::Bf16Split(s) => (s, 1),
@@ -1086,10 +1105,15 @@ fn qwen4_kernels(dir: &KernelDir, it: u32) {
         // Every row count a projection's tile of 128 takes, in order and then 64 and 1
         // again (`"order"`), so that a dependence on the rows shows apart from drift
         // over the run.
-        for (order, rows) in [1u32, 2, 8, 16, 32, 48, 64, 96, 128, 256, 64, 1]
-            .into_iter()
-            .enumerate()
+        for (order, rows) in [
+            1u32, 2, 4, 8, 16, 32, 48, 64, 96, 128, 256, 512, 2048, 64, 1,
+        ]
+        .into_iter()
+        .enumerate()
         {
+            if std::env::var("GEMM_ROWS").is_ok_and(|v| v.parse() != Ok(rows)) {
+                continue;
+            }
             let p = LinearParams {
                 x,
                 w: pool,
@@ -1154,6 +1178,9 @@ fn row_forms(dir: &KernelDir, it: u32) {
     let (hidden, streams, top_k) = (2048u32, 4u32, 8u32);
     let width = hidden * streams;
     for rows in FORM_ROWS {
+        if std::env::var("BENCH_ROWS").is_ok_and(|v| v.parse() != Ok(rows)) {
+            continue;
+        }
         let pairs = rows * top_k;
         let m_pad = pairs.next_multiple_of(128);
         let row_of: Vec<i32> = (0..pairs)
@@ -2076,6 +2103,9 @@ fn moe_quant(dir: &KernelDir, it: u32) {
     };
     let status = a.zeroed(4);
     for rows in FORM_ROWS {
+        if std::env::var("BENCH_ROWS").is_ok_and(|v| v.parse() != Ok(rows)) {
+            continue;
+        }
         let pairs = rows * 8;
         let m_pad = pairs.next_multiple_of(128);
         let row_of: Vec<i32> = (0..pairs)
@@ -2365,7 +2395,9 @@ fn sample_norm(dir: &KernelDir, it: u32) {
         };
         let params = a.put(&bytes_of(&vec![SampleRow::default(); rows as usize]));
         let probs = a.zeroed(n as usize * rows as usize * 8);
-        let work = a.zeroed(SAMPLE_WORK_ROW * rows as usize);
+        let work = a.zeroed(
+            (SAMPLE_WORK_ROW + eidola_engine_cuda::qwen_sampler::PICK_WORK_ROW) * rows as usize,
+        );
         for name in [
             "eidola_qwen_sample_norm_reference",
             "eidola_qwen_sample_norm",
@@ -2925,6 +2957,8 @@ fn sample_passes(dir: &KernelDir, it: u32) {
             k("eidola_qwen_sample_norm_total"),
         )
     });
+    let parallel = std::env::var_os("SAMPLE_PICK_CHUNKS")
+        .map(|_| eidola_engine_cuda::qwen_sampler::QwenSampler::load(&gpu, dir).unwrap());
     let mem = GpuMemory::new(gpu, dir).unwrap();
     type MakeRow = fn(u32, u32) -> SampleRow;
     let settings: [(&str, MakeRow); 5] = [
@@ -2954,8 +2988,19 @@ fn sample_passes(dir: &KernelDir, it: u32) {
             logit_row: r,
         }
     }
+    let selected = |key: &str, value: u32| {
+        std::env::var(key)
+            .ok()
+            .is_none_or(|v| v.parse() == Ok(value))
+    };
     for n in [248_320u32, 151_936, 1_025] {
+        if !selected("SAMPLE_VOCAB", n) {
+            continue;
+        }
         for rows in [1u32, 4, 16, 128, 512, 2048] {
+            if !selected("SAMPLE_ROWS", rows) {
+                continue;
+            }
             if n != 248_320 && rows > 128 {
                 continue;
             }
@@ -2975,11 +3020,16 @@ fn sample_passes(dir: &KernelDir, it: u32) {
             let logits = a.put(&bytes_of(&logits));
             let probs_bytes = n as usize * rows as usize * 8;
             let probs = a.zeroed(probs_bytes);
-            let work = a.zeroed(SAMPLE_WORK_ROW * rows as usize);
+            let work = a.zeroed(
+                (SAMPLE_WORK_ROW + eidola_engine_cuda::qwen_sampler::PICK_WORK_ROW) * rows as usize,
+            );
             let tokens = a.zeroed(rows as usize * 4);
             let status = a.zeroed(4);
             let chunks = n.div_ceil(1024);
             for (label, make) in &settings {
+                if std::env::var("SAMPLE_SETTING").is_ok_and(|v| v != *label) {
+                    continue;
+                }
                 let params: Vec<SampleRow> = (0..rows).map(|r| make(r, n)).collect();
                 let params = a.put(&bytes_of(&params));
                 let gpu = mem.gpu();
@@ -3040,6 +3090,26 @@ fn sample_passes(dir: &KernelDir, it: u32) {
                         }
                     }
                     if passes >= 4 {
+                        if let Some(sampler) = &parallel {
+                            sampler
+                                .pick_chunks(
+                                    gpu,
+                                    &eidola_engine_cuda::qwen_sampler::SampleArgs {
+                                        logits,
+                                        logits_stride: u64::from(n),
+                                        n,
+                                        rows: params,
+                                        num_rows: rows,
+                                        draw: Some(eidola_engine::sampling::Stream::Sample),
+                                        probs,
+                                        tokens,
+                                        status,
+                                        work,
+                                    },
+                                )
+                                .unwrap();
+                            return;
+                        }
                         eidola_engine_cuda::launch!(
                             gpu,
                             pick,
@@ -3099,6 +3169,72 @@ fn sample_passes(dir: &KernelDir, it: u32) {
                     })
                 );
             }
+        }
+    }
+}
+
+/// Placement and input quantisation alone or fused at narrow expert row counts.
+fn permute_quant(dir: &KernelDir, it: u32) {
+    use eidola_engine_cuda::mimo::engine_ops::PERMUTE_SCRATCH_WORDS;
+    use eidola_engine_cuda::qwen4::abi::PermuteGatherParams;
+    use eidola_engine_cuda::qwen4::cutlass::PermuteArgs;
+    let q4 = eidola_engine_cuda::qwen4::cuda::open_profile(0, dir, QwenProfile::Fast)
+        .unwrap_or_else(|e| fail(e));
+    let moe = Qwen4Moe::load(q4.gpu(), dir).unwrap_or_else(|e| fail(e));
+    let mut a = Arena {
+        d: &q4,
+        keep: Vec::new(),
+    };
+    for rows in [1u32, 2, 4, 8, 16] {
+        let top_k = 8;
+        let pairs = rows * top_k;
+        let m_pad = pairs * 128;
+        let ids: Vec<i32> = (0..pairs)
+            .map(|i| i32::try_from((i * 37) % 256).unwrap())
+            .collect();
+        let placement = PermuteArgs {
+            ends: a.zeroed(256 * 4),
+            row_of: a.zeroed(pairs as usize * 4),
+            experts: a.put(&bytes_of(&ids)),
+            scratch: a.zeroed(PERMUTE_SCRATCH_WORDS * 4),
+            rows,
+            top_k,
+            m_pad,
+        };
+        let gather = QuantGatherParams {
+            x: a.noise(rows as usize * 2048 * 2, 19),
+            row_of: placement.row_of,
+            codes: a.zeroed(m_pad as usize * 2048),
+            scales: a.zeroed(m_pad as usize * 16 * 4),
+            status: a.zeroed(4),
+            rows,
+            k: 2048,
+            top_k,
+            x_stride: 2048,
+            m_pad,
+            reserved: 0,
+        };
+        let p = PermuteGatherParams {
+            gather,
+            experts: placement.experts,
+            ends: placement.ends,
+        };
+        for fused in [false, true] {
+            let us = replayed(&q4, it, 100, &mut |_| {
+                // SAFETY: the placement, input and quantised arrays cover every pair.
+                unsafe {
+                    if fused {
+                        moe.permute_gather(q4.gpu(), &p).unwrap_or_else(|e| fail(e));
+                    } else {
+                        q4.q4_permute(&placement).unwrap_or_else(|e| fail(e));
+                        q4.q4_quant_gather(&gather).unwrap_or_else(|e| fail(e));
+                    }
+                }
+            });
+            println!(
+                "{}",
+                serde_json::json!({"bench":"permute_quant","rows":rows,"fused":fused,"us":us})
+            );
         }
     }
 }

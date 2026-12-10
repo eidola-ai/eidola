@@ -23,8 +23,8 @@ use super::super::abi::{
     DnInParams, DnNormParams, DnOutParams, DnRows, GatherGroupsParams, IndexKeyParams,
     IndexScoreParams, IndexSelectParams, Lin8ExpertParams, MIX_BF16, MIX_NONE, MIX_PARTS,
     MixActParams, MixInParams, MixOutParams, MixerUpParams, MoeFinalizeParams, NgramGateParams,
-    NgramGatherParams, NgramInjectParams, QuantGatherParams, RouteParams, SkinnyRouteParams,
-    SwigluQuantParams,
+    NgramGatherParams, NgramInjectParams, PermuteGatherParams, QuantGatherParams, RouteParams,
+    SkinnyRouteParams, SwigluQuantParams,
 };
 use super::super::cutlass::{
     Bf16Route, ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_form_in, bf16_kind_in,
@@ -1387,16 +1387,18 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         // SAFETY: every buffer holds the pass's rows (`reserve`), the pairs `rows · top_k`
         // in rows below `m_pad`.
         unsafe {
-            if self.fast {
-                self.dev.q4_permute(&PermuteArgs {
-                    ends: self.s(B::Ends),
-                    row_of,
-                    experts: self.s(B::Exp),
-                    scratch: self.s(B::Place),
-                    rows: n32(rows),
-                    top_k: tk,
-                    m_pad,
-                })?;
+            let placement = PermuteArgs {
+                ends: self.s(B::Ends),
+                row_of,
+                experts: self.s(B::Exp),
+                scratch: self.s(B::Place),
+                rows: n32(rows),
+                top_k: tk,
+                m_pad,
+            };
+            let narrow_placement = self.fast && pairs <= 128;
+            if self.fast && !narrow_placement {
+                self.dev.q4_permute(&placement)?;
             }
             let gather = QuantGatherParams {
                 x: self.s(B::X),
@@ -1416,11 +1418,19 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             let down = Some((&w.down, self.s(B::Ey)));
             match self.expert_args(&w.gate_up, self.s(B::Gu), m_pad, pairs, down, false) {
                 Some(g) if g.route() == ExpertRoute::Grouped => {
+                    if narrow_placement {
+                        self.dev.q4_permute(&placement)?;
+                    }
                     self.dev.q4_quant_gather_groups(&GatherGroupsParams {
                         gather,
                         groups: g.groups_params()?,
                     })?
                 }
+                _ if narrow_placement => self.dev.q4_permute_gather(&PermuteGatherParams {
+                    gather,
+                    experts: placement.experts,
+                    ends: placement.ends,
+                })?,
                 _ => self.dev.q4_quant_gather(&gather)?,
             }
             self.experts(&w.gate_up, row_of, self.s(B::Gu), pairs, m_pad, down, false)?;

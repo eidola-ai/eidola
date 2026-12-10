@@ -506,6 +506,20 @@ fn serve<E: Executor>(
         }
         let wall = t0.elapsed().as_secs_f64();
         let st = stats(eng.executor());
+        // Hash complete streams in conversation/turn order outside the timed region.
+        let mut ordered: Vec<&Live> = done.iter().collect();
+        ordered.sort_unstable_by_key(|l| (l.conv, l.turn));
+        let mut token_bytes = Vec::new();
+        for l in ordered {
+            for n in [l.conv, l.turn, l.tokens.len()] {
+                token_bytes
+                    .extend_from_slice(&u64::try_from(n).unwrap_or_else(|e| fail(e)).to_le_bytes());
+            }
+            for token in &l.tokens {
+                token_bytes.extend_from_slice(&token.to_le_bytes());
+            }
+        }
+        let output_tokens_sha256 = eidola_engine_kernels::sha256_hex(&token_bytes);
         let output: usize = done.iter().map(|l| l.tokens.len()).sum();
         let input: usize = done.iter().map(|l| l.prompt.len()).sum();
         let mut ttft: Vec<f64> = done
@@ -526,6 +540,7 @@ fn serve<E: Executor>(
             "draft": b.draft, "concurrency": c, "requests": done.len(),
             "output_spread": b.output_spread, "seats": b.seats,
             "wall_seconds": wall, "output_tokens": output, "input_tokens": input,
+            "output_tokens_sha256": output_tokens_sha256,
             "output_tokens_per_second": output as f64 / wall,
             "input_tokens_per_second": input as f64 / wall,
             "ttft_median": pct(&mut ttft, 0.5), "ttft_p90": pct(&mut ttft, 0.9),

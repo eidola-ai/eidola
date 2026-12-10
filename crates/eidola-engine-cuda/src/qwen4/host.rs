@@ -257,6 +257,35 @@ impl Qwen4Kernels for HostDevice {
             }
         })
     }
+    unsafe fn q4_permute_gather(&self, p: &PermuteGatherParams) -> Result<()> {
+        if self.record(p, |d, p| unsafe { d.q4_permute_gather(p) }) {
+            return Ok(());
+        }
+        self.nested("q4_permute_gather", p, || {
+            permute_gather_grid(p)?;
+            let pairs = p.gather.rows as usize * p.gather.top_k as usize;
+            // SAFETY: the caller's pairs of expert IDs and rows and 256 expert ends.
+            let (ids, row_of, ends) = unsafe {
+                (
+                    std::slice::from_raw_parts(p.experts as *const i32, pairs),
+                    std::slice::from_raw_parts_mut(p.gather.row_of as *mut i32, pairs),
+                    std::slice::from_raw_parts_mut(
+                        p.ends as *mut i32,
+                        crate::mimo::support::EXPERTS,
+                    ),
+                )
+            };
+            let (rows, grouped) = expert_placement(ids);
+            for (r, &x) in row_of.iter_mut().zip(&rows) {
+                if x >= 0 {
+                    *r = x;
+                }
+            }
+            ends.copy_from_slice(&grouped);
+            // SAFETY: the placement above and the caller's quantiser arrays.
+            unsafe { self.q4_quant_gather(&p.gather) }
+        })
+    }
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()> {
         if self.record(p, |d, p| unsafe { d.q4_permute(p) }) {
             return Ok(());

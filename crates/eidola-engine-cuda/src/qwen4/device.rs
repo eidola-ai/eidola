@@ -93,6 +93,9 @@ pub trait Qwen4Kernels {
     unsafe fn q4_skinny_route(&self, p: &SkinnyRouteParams) -> Result<()>;
     /// The routed pairs' placement in the experts' row space ([`PermuteArgs`]).
     unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()>;
+    /// Small-row placement and input quantisation, with the same arrays as the two
+    /// launches.
+    unsafe fn q4_permute_gather(&self, p: &PermuteGatherParams) -> Result<()>;
     /// The fast profile's grouped FP8 expert GEMM over the placement ([`ExpertGemmArgs`]):
     /// each placed pair's row of `gemm.a` against its expert's weight into its row of
     /// `gemm.out`, BF16; rows no pair holds are computed and read by nothing.

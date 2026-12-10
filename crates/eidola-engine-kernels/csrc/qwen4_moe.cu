@@ -197,6 +197,78 @@ extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
 EIDOLA_KERNEL_META(eidola_qwen4_quant_gather, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4QuantGatherParams));
 
+// Every quantiser block derives the same small integer placement in shared
+// memory. Block zero publishes it; the other blocks need no global round trip.
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_permute_gather(const __grid_constant__ Qw4PermuteGatherParams p) {
+  q4k::pdl_enter();
+  __shared__ uint32_t counts[kWarps][256];
+  __shared__ uint32_t starts[256];
+  __shared__ uint32_t warp_sum[kWarps];
+  __shared__ int32_t row_of[128];
+  __shared__ q4k::QuantShared quant[kWarps];
+  const uint32_t t = threadIdx.x, warp = t / 32, lane = t % 32;
+  const uint32_t pairs = p.gather.rows * p.gather.top_k;
+#pragma unroll
+  for (uint32_t w = 0; w < kWarps; ++w) {
+    counts[w][t] = 0;
+    counts[w][t + 128] = 0;
+  }
+  const uint32_t id = t < pairs ? static_cast<uint32_t>(p.experts[t]) : 256;
+  const bool valid = id < 256;
+  const uint32_t same = __match_any_sync(0xffffffffu, valid ? id : 256u);
+  const uint32_t ahead = __popc(same & ((1u << lane) - 1u));
+  __syncthreads();
+  if (valid && ahead == 0) counts[warp][id] = __popc(same);
+  __syncthreads();
+  uint32_t count[2] = {};
+#pragma unroll
+  for (uint32_t w = 0; w < kWarps; ++w) {
+    count[0] += counts[w][2 * t];
+    count[1] += counts[w][2 * t + 1];
+  }
+  const uint32_t padded0 = (count[0] + 127) / 128 * 128;
+  const uint32_t padded1 = (count[1] + 127) / 128 * 128;
+  const uint32_t own = padded0 + padded1;
+  uint32_t sum = own;
+#pragma unroll
+  for (uint32_t d = 1; d < 32; d <<= 1) {
+    const uint32_t add = __shfl_up_sync(0xffffffffu, sum, d);
+    if (lane >= d) sum += add;
+  }
+  if (lane == 31) warp_sum[warp] = sum;
+  __syncthreads();
+  uint32_t start = sum - own;
+#pragma unroll
+  for (uint32_t w = 0; w < kWarps; ++w) if (w < warp) start += warp_sum[w];
+  starts[2 * t] = start;
+  starts[2 * t + 1] = start + padded0;
+  if (blockIdx.x == 0) {
+    p.ends[2 * t] = static_cast<int32_t>(start + count[0]);
+    p.ends[2 * t + 1] = static_cast<int32_t>(start + padded0 + count[1]);
+  }
+  __syncthreads();
+  if (t < pairs) {
+    int32_t dst;
+    if (valid) {
+      uint32_t pos = starts[id] + ahead;
+#pragma unroll
+      for (uint32_t w = 0; w < kWarps; ++w) if (w < warp) pos += counts[w][id];
+      dst = static_cast<int32_t>(pos);
+      if (blockIdx.x == 0) const_cast<int32_t*>(p.gather.row_of)[t] = dst;
+    } else {
+      dst = p.gather.row_of[t];
+    }
+    row_of[t] = dst;
+  }
+  __syncthreads();
+  Qw4QuantGatherParams gather = p.gather;
+  gather.row_of = row_of;
+  quant_gather_block(gather, blockIdx.x, quant);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_permute_gather, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4PermuteGatherParams));
+
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_quant_gather_groups(const __grid_constant__ Qw4GatherGroupsParams p) {
   q4k::pdl_enter();

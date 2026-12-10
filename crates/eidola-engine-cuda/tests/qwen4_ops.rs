@@ -136,6 +136,13 @@ fn the_mix_in_forms_equal_the_host() {
         .collect();
     for (seed, rows) in [
         (0x30u64, 1),
+        (0x35, 2),
+        (0x36, 4),
+        (0x37, 8),
+        (0x38, 16),
+        (0x39, 31),
+        (0x3a, 32),
+        (0x3b, 33),
         (0x34, 64),
         (0x31, 1023),
         (0x32, 1024),
@@ -2032,6 +2039,347 @@ fn shared_list_attention_matches_retained_bits() {
         }
         println!(
             "{arch:?}: shared list attention preserves output and partial bits in both stagings over serving and edge shapes"
+        );
+    }
+}
+
+/// Chunk histograms and unordered candidate gathering preserve the picker's key
+/// ordering, probability bits and draws, including tied and non-finite fallback rows.
+#[test]
+fn chunked_sampler_pick_matches_retained_bits() {
+    use eidola_engine::sampling::Stream;
+    use eidola_engine_cuda::qwen_sampler::{
+        PICK_WORK_ROW, QwenSampler, SAMPLE_WORK_ROW, SampleArgs, TOTAL_BLOCKS,
+    };
+    use eidola_engine_cuda::sampler::SampleRow;
+    let Some(su) = setup("chunked_sampler_pick_matches_retained_bits") else {
+        return;
+    };
+    let gpu = &su.gpu;
+    let s = gpu.stream();
+    for &arch in &su.archs {
+        let load = || {
+            eidola_engine_cuda::KernelModule::load_from(
+                gpu,
+                &su.dir,
+                "qwen_sampling",
+                eidola_engine_cuda::ImageSource::Cubin(arch),
+            )
+            .unwrap()
+        };
+        let module = load();
+        let sampler = QwenSampler::from_module(load()).unwrap();
+        let top = module.kernel("eidola_qwen_sample_top").unwrap();
+        let exp = module.kernel("eidola_qwen_sample_exp").unwrap();
+        let norm = module.kernel("eidola_qwen_sample_norm").unwrap();
+        let total = module.kernel("eidola_qwen_sample_total").unwrap();
+        let norm_total = module.kernel("eidola_qwen_sample_norm_total").unwrap();
+        let pick = module.kernel("eidola_qwen_sample_pick").unwrap();
+        let mut cases = 0;
+        for n in [
+            1u32, 1023, 1024, 1025, 4097, 16_383, 16_384, 151_936, 248_320, 262_144,
+        ] {
+            for rows in [1u32, 3, 16] {
+                let stride = n + 3;
+                let mut g = Lcg(0x5a18 + u64::from(n));
+                let logits: Vec<f32> = (0..rows * stride)
+                    .map(|at| {
+                        let (r, i) = (at / stride, at % stride);
+                        let v = g.f32() * 8.0;
+                        if i >= n {
+                            return 1000.0;
+                        }
+                        match r % 8 {
+                            1 => v.round(),
+                            2 => 0.0,
+                            3 if i.is_multiple_of(7) => f32::NEG_INFINITY,
+                            4 if i == n / 2 => f32::INFINITY,
+                            5 if i == n / 2 => f32::NAN,
+                            _ => v,
+                        }
+                    })
+                    .collect();
+                let params: Vec<SampleRow> = (0..rows)
+                    .map(|r| {
+                        let (temperature, top_k, top_p, min_p) = match r % 8 {
+                            0 => (1.0, 20, 0.95, 0.0),
+                            1 => (0.7, 1, 1.0, 0.0),
+                            2 => (1.3, 2048, 0.8, 0.05),
+                            3 => (0.5, 0, 0.95, 0.0),
+                            4 | 5 => (1.0, 20, 0.95, 0.0),
+                            6 => (0.0, 0, 1.0, 0.0),
+                            _ => (1.0, n + 1, 1.0, 0.1),
+                        };
+                        SampleRow {
+                            temperature,
+                            top_k,
+                            top_p,
+                            min_p,
+                            seed: 0x19a + u64::from(r),
+                            position: r * 7 + 3,
+                            logit_row: r,
+                        }
+                    })
+                    .collect();
+                let logits = s.clone_htod(&logits).unwrap();
+                let params = s.clone_htod(&params).unwrap();
+                for draw in [None, Some(Stream::Sample), Some(Stream::Draft)] {
+                    let stream = draw.map_or(u32::MAX, |d| d as u32);
+                    let chunks = n.div_ceil(1024);
+                    let words = rows as usize * (SAMPLE_WORK_ROW + PICK_WORK_ROW) / 8;
+                    let guard = 0xdead_beef_cafe_babeu64;
+                    let mut results = Vec::new();
+                    for form in 0..3 {
+                        let probs = s
+                            .clone_htod(&vec![guard; n as usize * rows as usize + 8])
+                            .unwrap();
+                        let work = s.clone_htod(&vec![guard; words + 8]).unwrap();
+                        let tokens = s
+                            .clone_htod(&vec![0x5555_5555u32; rows as usize + 8])
+                            .unwrap();
+                        let status = s.alloc_zeros::<u32>(1).unwrap();
+                        let a = SampleArgs {
+                            logits: dptr(&logits, s),
+                            logits_stride: u64::from(stride),
+                            n,
+                            rows: dptr(&params, s),
+                            num_rows: rows,
+                            draw,
+                            probs: dptr(&probs, s),
+                            tokens: dptr(&tokens, s),
+                            status: dptr(&status, s),
+                            work: dptr(&work, s),
+                        };
+                        // SAFETY: all operands include every row and a trailing guard;
+                        // the scratch includes both complete per-row work arrays.
+                        unsafe {
+                            if form == 2 {
+                                sampler.sample(gpu, &a).unwrap();
+                            } else {
+                                eidola_engine_cuda::launch!(
+                                    gpu,
+                                    top,
+                                    [rows, 1, 1],
+                                    a.logits,
+                                    a.logits_stride,
+                                    n,
+                                    a.rows,
+                                    stream,
+                                    a.tokens,
+                                    a.work,
+                                    a.status
+                                )
+                                .unwrap();
+                                eidola_engine_cuda::launch!(
+                                    gpu,
+                                    exp,
+                                    [chunks, rows, 1],
+                                    a.logits,
+                                    a.logits_stride,
+                                    n,
+                                    a.rows,
+                                    a.probs,
+                                    a.work
+                                )
+                                .unwrap();
+                                let norm = if chunks * rows >= TOTAL_BLOCKS {
+                                    eidola_engine_cuda::launch!(
+                                        gpu,
+                                        total,
+                                        [rows, 1, 1],
+                                        n,
+                                        a.rows,
+                                        a.work
+                                    )
+                                    .unwrap();
+                                    &norm_total
+                                } else {
+                                    &norm
+                                };
+                                eidola_engine_cuda::launch!(
+                                    gpu,
+                                    norm,
+                                    [chunks, rows, 1],
+                                    n,
+                                    a.rows,
+                                    a.probs,
+                                    a.work
+                                )
+                                .unwrap();
+                                if form == 1 {
+                                    sampler.pick_chunks(gpu, &a).unwrap();
+                                } else {
+                                    eidola_engine_cuda::launch!(
+                                        gpu,
+                                        pick,
+                                        [rows, 1, 1],
+                                        n,
+                                        a.rows,
+                                        stream,
+                                        a.probs,
+                                        a.tokens,
+                                        a.work,
+                                        a.status
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                        }
+                        let probs = s.clone_dtoh(&probs).unwrap();
+                        let work = s.clone_dtoh(&work).unwrap();
+                        let tokens = s.clone_dtoh(&tokens).unwrap();
+                        assert!(
+                            probs[n as usize * rows as usize..]
+                                .iter()
+                                .all(|v| *v == guard)
+                        );
+                        assert!(work[words..].iter().all(|v| *v == guard));
+                        assert!(tokens[rows as usize..].iter().all(|v| *v == 0x5555_5555));
+                        results.push((
+                            probs,
+                            tokens,
+                            s.clone_dtoh(&status).unwrap(),
+                            work[..rows as usize * SAMPLE_WORK_ROW / 8].to_vec(),
+                        ));
+                    }
+                    assert!(
+                        results[0] == results[1],
+                        "{arch:?}: chunked n {n}, rows {rows}, {draw:?}"
+                    );
+                    assert!(
+                        results[0] == results[2],
+                        "{arch:?}: selected n {n}, rows {rows}, {draw:?}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        println!(
+            "{arch:?}: {cases} sampler cases preserve probabilities, tokens, status, retained work and guards"
+        );
+    }
+}
+
+#[test]
+fn fused_placement_quantisation_matches_two_launches() {
+    use eidola_engine_cuda::mimo::engine_ops::PERMUTE_SCRATCH_WORDS;
+    use eidola_engine_cuda::qwen4::abi::{PermuteGatherParams, QuantGatherParams};
+    let Some(su) = setup("fused_placement_quantisation_matches_two_launches") else {
+        return;
+    };
+    let gpu = &su.gpu;
+    let s = gpu.stream();
+    for &arch in &su.archs {
+        let load = |name| {
+            eidola_engine_cuda::KernelModule::load_from(
+                gpu,
+                &su.dir,
+                name,
+                eidola_engine_cuda::ImageSource::Cubin(arch),
+            )
+            .unwrap()
+        };
+        let module = load("engine_ops");
+        let permute = module.kernel("eidola_moe_permute").unwrap();
+        let moe =
+            eidola_engine_cuda::qwen4::kernels::Qwen4Moe::from_module(load("qwen4_moe")).unwrap();
+        let mut cases = 0;
+        // No rows too: both forms still zero the experts' ends.
+        for rows in [0u32, 1, 2, 3, 4, 8, 16] {
+            for top_k in [1u32, 3, 8] {
+                for k in [128u32, 384, 2048] {
+                    for pattern in 0..3 {
+                        let pairs = rows * top_k;
+                        let m_pad = pairs.max(1) * 128;
+                        let ids: Vec<i32> = (0..pairs.max(1))
+                            .map(|i| match pattern {
+                                0 => i32::try_from(i * 37 % 256).unwrap(),
+                                1 => 255,
+                                _ => match i % 7 {
+                                    0 => -1,
+                                    1 => 256,
+                                    _ => i32::try_from(i % 5).unwrap(),
+                                },
+                            })
+                            .collect();
+                        let mut g = Lcg(0x501 + u64::from(k));
+                        let x: Vec<u16> = (0..rows.max(1) * (k + 4))
+                            .map(|_| {
+                                u16::try_from((g.f32() * 8.0).to_bits().wrapping_add(0x8000) >> 16)
+                                    .unwrap()
+                            })
+                            .collect();
+                        let x = s.clone_htod(&x).unwrap();
+                        let ids = s.clone_htod(&ids).unwrap();
+                        let scratch = s.alloc_zeros::<u32>(PERMUTE_SCRATCH_WORDS).unwrap();
+                        let mut results = Vec::new();
+                        for fused in [false, true] {
+                            let ends = s.clone_htod(&[0x5555_5555i32; 264]).unwrap();
+                            let row_of = s.clone_htod(&vec![-7i32; pairs as usize + 8]).unwrap();
+                            let codes = s
+                                .clone_htod(&vec![0x55u8; (m_pad * k) as usize + 32])
+                                .unwrap();
+                            let scales = s
+                                .clone_htod(&vec![0x5555_5555u32; (m_pad * k / 128) as usize + 8])
+                                .unwrap();
+                            let status = s.alloc_zeros::<u32>(1).unwrap();
+                            let p = PermuteGatherParams {
+                                gather: QuantGatherParams {
+                                    x: dptr(&x, s),
+                                    row_of: dptr(&row_of, s),
+                                    codes: dptr(&codes, s),
+                                    scales: dptr(&scales, s),
+                                    status: dptr(&status, s),
+                                    rows,
+                                    k,
+                                    top_k,
+                                    x_stride: k + 4,
+                                    m_pad,
+                                    reserved: 0,
+                                },
+                                experts: dptr(&ids, s),
+                                ends: dptr(&ends, s),
+                            };
+                            // SAFETY: all arrays cover the padded placement, its inputs
+                            // and outputs, with guards beyond every writable array.
+                            unsafe {
+                                if fused {
+                                    moe.permute_gather(gpu, &p).unwrap();
+                                } else {
+                                    eidola_engine_cuda::launch!(
+                                        gpu,
+                                        permute,
+                                        [1, 1, 1],
+                                        p.ends,
+                                        p.gather.row_of,
+                                        p.experts,
+                                        dptr(&scratch, s),
+                                        rows,
+                                        top_k
+                                    )
+                                    .unwrap();
+                                    moe.quant_gather(gpu, &p.gather).unwrap();
+                                }
+                            }
+                            results.push((
+                                s.clone_dtoh(&ends).unwrap(),
+                                s.clone_dtoh(&row_of).unwrap(),
+                                s.clone_dtoh(&codes).unwrap(),
+                                s.clone_dtoh(&scales).unwrap(),
+                                s.clone_dtoh(&status).unwrap(),
+                            ));
+                        }
+                        assert!(
+                            results[0] == results[1],
+                            "{arch:?}: rows {rows}, top_k {top_k}, k {k}, pattern {pattern}"
+                        );
+                        cases += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "{arch:?}: {cases} fused placement/quantisation cases preserve all arrays and guards"
         );
     }
 }

@@ -337,6 +337,16 @@ pub struct QuantGatherParams {
 }
 layout!(QuantGatherParams, 64, { rows: 40, m_pad: 56 });
 
+/// Stable placement into padded expert runs and input quantisation in one launch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PermuteGatherParams {
+    pub gather: QuantGatherParams,
+    pub experts: u64,
+    pub ends: u64,
+}
+layout!(PermuteGatherParams, 80, { gather: 0, experts: 64, ends: 72 });
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SwigluQuantParams {

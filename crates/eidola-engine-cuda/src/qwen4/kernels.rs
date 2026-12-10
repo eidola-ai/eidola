@@ -304,6 +304,20 @@ pub fn quant_gather_grid(p: &QuantGatherParams) -> Result<[u32; 3]> {
     )
 }
 
+pub fn permute_gather_grid(p: &PermuteGatherParams) -> Result<[u32; 3]> {
+    let grid = quant_gather_grid(&p.gather)?;
+    ensure(p.experts != 0 && p.ends != 0, "permute gather: null")?;
+    ensure(
+        u64::from(p.gather.rows) * u64::from(p.gather.top_k) <= 128,
+        "permute gather: at most 128 pairs",
+    )?;
+    ensure(
+        u64::from(p.gather.m_pad) >= u64::from(p.gather.rows) * u64::from(p.gather.top_k) * 128,
+        "permute gather: padded expert rows",
+    )?;
+    Ok(grid)
+}
+
 pub fn swiglu_quant_grid(p: &SwigluQuantParams) -> Result<[u32; 3]> {
     ensure(
         p.gu != 0 && p.row_of != 0 && p.codes != 0 && p.scales != 0 && p.status != 0,
@@ -930,6 +944,7 @@ pub struct Qwen4Moe {
     _module: KernelModule,
     route: Kernel,
     quant_gather: Kernel,
+    permute_gather: Kernel,
     swiglu_quant: Kernel,
     swiglu_quant_fast: Kernel,
     lin8_expert: Kernel,
@@ -955,6 +970,12 @@ impl Qwen4Moe {
         m.expect_waits()?;
         Ok(Qwen4Moe {
             route: bound::<RouteParams>(&m, i, "eidola_qwen4_route", ROUTE_THREADS)?,
+            permute_gather: bound::<PermuteGatherParams>(
+                &m,
+                i,
+                "eidola_qwen4_permute_gather",
+                BLOCK_THREADS,
+            )?,
             quant_gather: bound::<QuantGatherParams>(
                 &m,
                 i,
@@ -1216,15 +1237,26 @@ impl Qwen4Ops {
         unsafe { launch_q4(gpu, kernel, grid, p) }
     }
 
-    /// The residual combine and the streams' norm in the executor's form: the vector
-    /// form at every row count.
+    /// The residual combine and norm. Small four-split model rows use a block per
+    /// stream to overlap their input loads; larger passes share each row's output.
     ///
     /// # Safety
     ///
     /// [`Qwen4Ops::mix_in_block`]'s.
     pub unsafe fn mix_in(&self, gpu: &Gpu, p: &MixInParams) -> Result<()> {
         // SAFETY: the caller's.
-        unsafe { self.mix_in_vec(gpu, p) }
+        unsafe {
+            if p.rows <= 32
+                && p.hidden == 2048
+                && p.streams == 4
+                && p.source == MIX_PARTS
+                && p.splits == 4
+            {
+                self.mix_in_block(gpu, p)
+            } else {
+                self.mix_in_vec(gpu, p)
+            }
+        }
     }
     /// The mixer's bottleneck activations and stream weights. Larger batches
     /// share blocks across row boundaries to fill the short stream-weight tail.
@@ -1311,6 +1343,10 @@ impl Qwen4Moe {
     launcher!(
         /// The experts' input quantised into its pairs' rows.
         quant_gather, quant_gather, QuantGatherParams, quant_gather_grid, |p| p.rows);
+    launcher!(
+        /// Stable expert placement and input quantisation of at most 128 pairs; over no
+        /// pairs it still launches, so the experts' ends are zeroed as the host's are.
+        permute_gather, permute_gather, PermuteGatherParams, permute_gather_grid, |_| 1);
     launcher!(
         /// The experts' SwiGLU, quantised.
         swiglu_quant, swiglu_quant, SwigluQuantParams, swiglu_quant_grid, |p| p.pairs);

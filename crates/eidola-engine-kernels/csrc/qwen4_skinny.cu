@@ -162,6 +162,15 @@ __device__ __forceinline__ void skinny(const Qw4SkinnyParams& p, uint32_t lane, 
   for (uint32_t s = 0; s < stages; ++s) {
     cp_wait_oldest();
     __syncwarp();
+    // The freed stage starts loading before this stage's MMA chain. Its slot
+    // differs from the one read below; each accumulator keeps its K order.
+    const uint32_t t = s + kStages - 1;
+    if (t < stages) {
+      const uint32_t next = smem + (t % kStages) * kStageBytes;
+      load_weight(next, p, n0, kbase + t * kStageK, lane);
+      load_x(next, p, kbase + t * kStageK, lane);
+    }
+    cp_commit();
     const uint32_t buf = smem + (s % kStages) * kStageBytes;
 #pragma unroll
     for (uint32_t jj = 0; jj < 4; ++jj) {
@@ -172,14 +181,6 @@ __device__ __forceinline__ void skinny(const Qw4SkinnyParams& p, uint32_t lane, 
       mma(c, a, b[0], b[1]);
     }
     __syncwarp();
-    // Stage `s + kStages - 1` into the buffer the previous stage read.
-    const uint32_t t = s + kStages - 1;
-    if (t < stages) {
-      const uint32_t next = smem + (t % kStages) * kStageBytes;
-      load_weight(next, p, n0, kbase + t * kStageK, lane);
-      load_x(next, p, kbase + t * kStageK, lane);
-    }
-    cp_commit();
   }
   const uint32_t gid = lane >> 2, tig = lane & 3;
   // c0, c1: weight row `gid`, activation rows `2 tig`, `2 tig + 1`; c2, c3: weight

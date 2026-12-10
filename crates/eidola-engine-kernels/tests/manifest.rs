@@ -576,6 +576,7 @@ fn qwen4_kernels_fuse_nothing() {
                 "eidola_qwen4_moe_finalize_vec",
                 "eidola_qwen4_moe_finalize_vec_reference",
                 "eidola_qwen4_moe_groups",
+                "eidola_qwen4_permute_gather",
                 "eidola_qwen4_quant_gather",
                 "eidola_qwen4_quant_gather_groups",
                 "eidola_qwen4_route",
@@ -648,7 +649,7 @@ fn only_qwen4_entries_wait_on_their_predecessor() {
         }
         waiting += entries.len();
     }
-    assert_eq!(waiting, 21 + 16 + 11 + 6 + 16);
+    assert_eq!(waiting, 21 + 17 + 11 + 6 + 16);
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
     for entry in std::fs::read_dir(&dir).expect("csrc") {
         let path = entry.expect("csrc entry").path();
@@ -760,6 +761,10 @@ fn qwen_fast_images_hold_their_entries() {
                     "eidola_qwen_sample_norm_reference",
                     "eidola_qwen_sample_norm_total",
                     "eidola_qwen_sample_pick",
+                    "eidola_qwen_sample_pick_gather",
+                    "eidola_qwen_sample_pick_histogram",
+                    "eidola_qwen_sample_pick_prepare",
+                    "eidola_qwen_sample_pick_prepared",
                     "eidola_qwen_sample_top",
                     "eidola_qwen_sample_total",
                 ][..],

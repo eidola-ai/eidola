@@ -3,10 +3,11 @@
 //! sampler (`crate::sampler`) is, spread over the GPU and selecting top-k and top-p from a
 //! short list of candidates (`eidola-engine-cuda/AGENTS.md` → Qwen3.8).
 //!
-//! A sample launch is four kernels (five from [`TOTAL_BLOCKS`] norm blocks) over a work
-//! area of [`SAMPLE_WORK_ROW`] bytes a row ([`sample_work_bytes`]); chain acceptance is
-//! three over [`ACCEPT_WORK_ROW`] bytes a sequence ([`accept_work_bytes`]), in place of the
-//! shared kernel's residual rows.
+//! A sample launch uses chunked exponentials and normalization, then an ordered
+//! candidate picker. Small row counts spread the picker's integer histogram and gather
+//! over chunks; larger counts use one picker block a row. [`sample_work_bytes`] covers
+//! both schedules. Chain acceptance uses three launches and [`ACCEPT_WORK_ROW`] bytes
+//! per sequence ([`accept_work_bytes`]).
 
 use eidola_engine::sampling::Stream;
 
@@ -44,6 +45,12 @@ pub const MAX_VOCAB: u32 = 256 * 1024;
 /// Bytes of one sample row's work area (`QwSampleWork`).
 pub const SAMPLE_WORK_ROW: usize = 20_608;
 
+/// Integer selection scratch and candidates (`QwPickWork`).
+pub const PICK_WORK_ROW: usize = 41_000;
+
+/// Small launches spread the picker's histogram and gather over vocabulary chunks.
+pub const PICK_MAX_ROWS: u32 = 16;
+
 /// Bytes of one sequence's acceptance work (`QwAcceptWork`).
 pub const ACCEPT_WORK_ROW: usize = 2_064;
 
@@ -63,7 +70,8 @@ const DECIDE_THREADS: u32 = 128;
 
 /// The work area of a sample launch over `rows` rows.
 pub fn sample_work_bytes(rows: usize) -> usize {
-    rows.max(1) * SAMPLE_WORK_ROW
+    let rows = rows.max(1);
+    rows * SAMPLE_WORK_ROW + rows.min(PICK_MAX_ROWS as usize) * PICK_WORK_ROW
 }
 
 /// The work area of chain acceptance over `rows` sequences.
@@ -107,6 +115,10 @@ pub struct QwenSampler {
     total: Kernel,
     norm_total: Kernel,
     pick: Kernel,
+    pick_prepare: Kernel,
+    pick_histogram: Kernel,
+    pick_gather: Kernel,
+    pick_prepared: Kernel,
     decide: Kernel,
     sums: Kernel,
     finish: Kernel,
@@ -126,6 +138,10 @@ impl QwenSampler {
             total: k("eidola_qwen_sample_total")?,
             norm_total: k("eidola_qwen_sample_norm_total")?,
             pick: k("eidola_qwen_sample_pick")?,
+            pick_prepare: k("eidola_qwen_sample_pick_prepare")?,
+            pick_histogram: k("eidola_qwen_sample_pick_histogram")?,
+            pick_gather: k("eidola_qwen_sample_pick_gather")?,
+            pick_prepared: k("eidola_qwen_sample_pick_prepared")?,
             decide: k("eidola_qwen_accept_decide")?,
             sums: k("eidola_qwen_accept_sums")?,
             finish: k("eidola_qwen_accept_finish")?,
@@ -184,6 +200,9 @@ impl QwenSampler {
                 &self.norm
             };
             launch!(gpu, norm, [chunks, rows, 1], a.n, a.rows, a.probs, a.work)?;
+            if rows <= PICK_MAX_ROWS && a.n >= 16_384 {
+                return self.pick_chunks(gpu, a);
+            }
             launch!(
                 gpu,
                 self.pick,
@@ -195,6 +214,78 @@ impl QwenSampler {
                 a.tokens,
                 a.work,
                 a.status,
+            )
+        }
+    }
+
+    /// Select with chunk-parallel histogram and gather passes, then the same ordered
+    /// candidate calculation as the original picker. Rows requiring a deeper threshold
+    /// or another filtering mode fall back on the device.
+    ///
+    /// # Safety
+    ///
+    /// The allocation contract of [`Self::sample`], after its top, exp and norm passes;
+    /// `a.work` must additionally hold `num_rows * PICK_WORK_ROW` bytes after its
+    /// `num_rows * SAMPLE_WORK_ROW` records.
+    pub unsafe fn pick_chunks(&self, gpu: &Gpu, a: &SampleArgs) -> Result<()> {
+        sample_check(a)?;
+        if a.num_rows == 0 {
+            return Ok(());
+        }
+        let rows = a.num_rows;
+        let chunks = a.n.div_ceil(CHUNK);
+        let scratch = a.work + u64::from(rows) * SAMPLE_WORK_ROW as u64;
+        let stream = a.draw.map_or(u32::MAX, |d| d as u32);
+        // SAFETY: the caller supplies both work arrays and the completed distribution.
+        unsafe {
+            launch!(
+                gpu,
+                self.pick_prepare,
+                [rows, 1, 1],
+                a.n,
+                a.rows,
+                a.work,
+                scratch,
+                0u32
+            )?;
+            launch!(
+                gpu,
+                self.pick_histogram,
+                [chunks, rows, 1],
+                a.n,
+                a.probs,
+                scratch
+            )?;
+            launch!(
+                gpu,
+                self.pick_prepare,
+                [rows, 1, 1],
+                a.n,
+                a.rows,
+                a.work,
+                scratch,
+                1u32
+            )?;
+            launch!(
+                gpu,
+                self.pick_gather,
+                [chunks, rows, 1],
+                a.n,
+                a.probs,
+                scratch
+            )?;
+            launch!(
+                gpu,
+                self.pick_prepared,
+                [rows, 1, 1],
+                a.n,
+                a.rows,
+                stream,
+                a.probs,
+                a.tokens,
+                a.work,
+                a.status,
+                scratch
             )
         }
     }

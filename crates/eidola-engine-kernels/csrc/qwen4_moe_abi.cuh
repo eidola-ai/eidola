@@ -68,6 +68,17 @@ QW_ABI_STRUCT(Qw4QuantGatherParams, 64);
 QW_ABI_FIELD(Qw4QuantGatherParams, rows, 40);
 QW_ABI_FIELD(Qw4QuantGatherParams, m_pad, 56);
 
+// The small-row placement and input quantiser in one launch. Stable expert
+// runs are padded to 128 rows, as eidola_moe_permute; gather.row_of is written.
+// At most 128 routed pairs, each expert id in 0..256 (invalid ids are unplaced).
+struct Qw4PermuteGatherParams {
+  Qw4QuantGatherParams gather;
+  const int32_t* experts;
+  int32_t* ends;
+};
+QW_ABI_STRUCT(Qw4PermuteGatherParams, 80);
+QW_ABI_FIELD(Qw4PermuteGatherParams, experts, 64);
+
 // The experts' SwiGLU and the down projection's quantiser (`moe::swiglu`,
 // `act_quant`): for each pair's row `row_of[i]`, from that row of the gate and
 // up products `[g ‖ u]` (BF16, `inter` columns each),
