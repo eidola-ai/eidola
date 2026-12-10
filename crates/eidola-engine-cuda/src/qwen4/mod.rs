@@ -10,4 +10,5 @@ pub mod device;
 pub mod executor;
 pub mod host;
 pub mod kernels;
+pub mod list;
 pub mod weights;

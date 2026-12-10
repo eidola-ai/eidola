@@ -17,15 +17,15 @@ use std::sync::{Arc, OnceLock};
 
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
-use eidola_engine::kv::CachePolicy;
+use eidola_engine::kv::{CachePolicy, KvManager};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
-use eidola_engine_cuda::qwen::host::HostDevice;
+use eidola_engine_cuda::qwen::host::{HostDevice, HostLaunch};
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
 use eidola_engine_cuda::qwen4::executor::{
-    Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
+    CudaGraphs, DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
 };
 use eidola_engine_model::qwen4::{Qwen4Model, load_reference};
 
@@ -47,10 +47,70 @@ pub fn fixture() -> Arc<Qwen4Model> {
     static MODEL: OnceLock<Arc<Qwen4Model>> = OnceLock::new();
     MODEL
         .get_or_init(|| {
-            let dir = derive_fixture(None);
+            let dir = derive_fixture(None, None);
             Arc::new(load_reference(&dir, Ok).expect("the derived fixture"))
         })
         .clone()
+}
+
+/// The attention head width of the fast profile's attention (FA2 d256).
+pub const FAST_HEAD_DIM: usize = 256;
+
+/// [`fixture`] with its attention heads (target and drafter) widened to
+/// [`FAST_HEAD_DIM`], the width the fast profile attends at: each head's query, gate,
+/// key and value rows and its norms repeated from the fixture's own, each copy's columns
+/// rotated so the copies differ; each head's `o_proj` columns repeated the same way and
+/// scaled by 1/4 (exact), so the block output keeps its scale; the rotary width as it
+/// was, which the indexer's keys share.
+pub fn fixture_d256() -> Arc<Qwen4Model> {
+    static MODEL: OnceLock<Arc<Qwen4Model>> = OnceLock::new();
+    MODEL
+        .get_or_init(|| {
+            let dir = derive_fixture(Some(FAST_HEAD_DIM), None);
+            Arc::new(load_reference(&dir, Ok).expect("the derived fixture"))
+        })
+        .clone()
+}
+
+/// `t`'s rows (each `row` bytes of BF16) taken in blocks of `old` (a head's part),
+/// each block widened to `new` rows: row `r` is the block's row `r % old` with its
+/// columns rotated by `r / old`.
+fn widen_rows(t: &[u8], row: usize, old: usize, new: usize) -> Vec<u8> {
+    let cols = row / 2;
+    let blocks = t.len() / row / old;
+    let mut w = Vec::with_capacity(blocks * new * row);
+    for b in 0..blocks {
+        for r in 0..new {
+            let s = &t[(b * old + r % old) * row..(b * old + r % old + 1) * row];
+            let rot = (r / old) % cols;
+            for c in 0..cols {
+                let cc = (c + rot) % cols;
+                w.extend_from_slice(&s[cc * 2..cc * 2 + 2]);
+            }
+        }
+    }
+    w
+}
+
+/// `t`'s columns of every row (`cols` BF16) in blocks of `old`, each widened to `new`:
+/// column `c` is the block's column `(c % old + c / old) % old`, scaled by `old / new`
+/// (a power of two).
+fn widen_cols(t: &[u8], cols: usize, old: usize, new: usize) -> Vec<u8> {
+    let scale = old as f32 / new as f32;
+    let mut w = Vec::with_capacity(t.len() / old * new);
+    for s in t.chunks_exact(cols * 2) {
+        for b in 0..cols / old {
+            for c in 0..new {
+                let src = b * old + (c % old + c / old) % old;
+                let v = f32::from_bits(
+                    u32::from(u16::from_le_bytes([s[src * 2], s[src * 2 + 1]])) << 16,
+                );
+                let bits = u16::try_from((v * scale).to_bits() >> 16).expect("a BF16");
+                w.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+    }
+    w
 }
 
 fn fixture_dir() -> PathBuf {
@@ -59,16 +119,21 @@ fn fixture_dir() -> PathBuf {
 
 /// A model with an odd indexer width and matching projection and norm tensors.
 pub fn odd_indexer_fixture() -> Qwen4Model {
-    load_reference(&derive_fixture(Some(65)), Ok).expect("the odd-width fixture")
+    load_reference(&derive_fixture(None, Some(65)), Ok).expect("the odd-width fixture")
 }
 
-fn derive_fixture(index_dim: Option<usize>) -> PathBuf {
+/// The derived fixture's directory (`config.json`, `model.safetensors`): [`fixture`]'s,
+/// or with `head_dim` [`fixture_d256`]'s widening to it, and an optional indexer width.
+pub fn derive_fixture(head_dim: Option<usize>, index_dim: Option<usize>) -> PathBuf {
     let src = fixture_dir();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("qwen4_tiny_k128-{}-{nanos}", std::process::id()));
+    let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "qwen4_tiny_k128_d{}-{}-{nanos}",
+        head_dim.unwrap_or(0),
+        std::process::id()
+    ));
     std::fs::create_dir_all(&out).expect("the derived fixture's directory");
     let mut cfg: serde_json::Value =
         serde_json::from_slice(&std::fs::read(src.join("config.json")).expect("config.json"))
@@ -79,6 +144,18 @@ fn derive_fixture(index_dim: Option<usize>) -> PathBuf {
     let kh =
         usize::try_from(text["linear_num_key_heads"].as_u64().expect("key heads")).expect("small");
     text["linear_key_head_dim"] = KEY_DIM.into();
+    let old_hd = usize::try_from(text["head_dim"].as_u64().expect("a head dim")).expect("small");
+    let hd = head_dim.unwrap_or(old_hd);
+    if hd != old_hd {
+        // The rotary width as it was (the indexer's keys share it, and are no wider).
+        let factor = text["partial_rotary_factor"]
+            .as_f64()
+            .expect("a rotary factor");
+        let factor = factor * old_hd as f64 / hd as f64;
+        text["head_dim"] = hd.into();
+        text["partial_rotary_factor"] = factor.into();
+        text["rope_parameters"]["partial_rotary_factor"] = factor.into();
+    }
     let old_index_dim =
         usize::try_from(text["indexer_head_dim"].as_u64().expect("index dim")).expect("small");
     if let Some(dim) = index_dim {
@@ -142,6 +219,22 @@ fn derive_fixture(index_dim: Option<usize>) -> PathBuf {
             meta["shape"] = serde_json::json!(new_shape);
             t = w;
         }
+        if hd != old_hd {
+            let row = t.len() / shape[0];
+            let mut new_shape = shape.clone();
+            if ["q_proj", "k_proj", "v_proj", "q_norm", "k_norm"]
+                .iter()
+                .any(|p| name.ends_with(&format!("self_attn.{p}.weight")))
+            {
+                t = widen_rows(&t, row, old_hd, hd);
+                new_shape[0] = shape[0] / old_hd * hd;
+                meta["shape"] = serde_json::json!(new_shape);
+            } else if name.ends_with("self_attn.o_proj.weight") {
+                t = widen_cols(&t, shape[1], old_hd, hd);
+                new_shape[1] = shape[1] / old_hd * hd;
+                meta["shape"] = serde_json::json!(new_shape);
+            }
+        }
         if name.ends_with("mlp.experts.0.gate_proj.weight") {
             let row = t.len() / shape[0];
             t[..128 * row].fill(0);
@@ -195,8 +288,18 @@ fn derive_fixture(index_dim: Option<usize>) -> PathBuf {
 /// Qwen4 families (`qwen4_<family>`) through `qwen4_host_<family>`, the rest through
 /// `qwen_host_<family>`.
 pub fn host_device(lib: Arc<libloading::Library>) -> HostDevice {
+    HostDevice::new(host_launch(lib))
+}
+
+/// [`host_device`] planning as the fast profile does
+/// ([`HostDevice::planning_fast`]): every fast form computes the exact profile's values.
+pub fn host_device_fast(lib: Arc<libloading::Library>) -> HostDevice {
+    HostDevice::planning_fast(host_launch(lib))
+}
+
+fn host_launch(lib: Arc<libloading::Library>) -> Box<HostLaunch> {
     type HostFn = unsafe extern "C" fn(*const c_void, u32, u32);
-    HostDevice::new(Box::new(move |family, params, gx, gy| {
+    Box::new(move |family, params, gx, gy| {
         let name = match family.strip_prefix("qwen4_") {
             Some(f) => format!("qwen4_host_{f}\0"),
             None => format!("qwen_host_{family}\0"),
@@ -208,7 +311,7 @@ pub fn host_device(lib: Arc<libloading::Library>) -> HostDevice {
                 lib.get(name.as_bytes()).expect("a host body per family");
             f(params, gx, gy);
         }
-    }))
+    })
 }
 
 /// Deterministic test RNG (SplitMix64).
@@ -285,6 +388,11 @@ pub fn cpu_config(g: &Geometry) -> Qwen4CpuExecutorConfig {
 }
 
 pub fn cuda_config(g: &Geometry) -> Qwen4CudaExecutorConfig {
+    cuda_config_for(g, &fixture())
+}
+
+/// [`cuda_config`] for `model`'s widths.
+pub fn cuda_config_for(g: &Geometry, model: &Qwen4Model) -> Qwen4CudaExecutorConfig {
     Qwen4CudaExecutorConfig {
         block_size: 4,
         num_blocks: g.blocks,
@@ -297,8 +405,72 @@ pub fn cuda_config(g: &Geometry) -> Qwen4CudaExecutorConfig {
         draft_tokens: g.k,
         sampleable_vocab_size: SAMPLEABLE,
         strategy: g.strategy,
+        bf16_splits: splits_of(model),
+        graphs: CudaGraphs::Off,
         record: true,
     }
+}
+
+thread_local! {
+    static PATH: std::cell::Cell<DecodePath> = const { std::cell::Cell::new(DecodePath::Eager) };
+    static RUNG_STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with every device executor this thread's harnesses build taking uniform
+/// decode steps by `path`, and every step that fits a rung held to running on it; the
+/// steps that ran on a rung.
+pub fn on_path(path: DecodePath, f: impl FnOnce()) -> u64 {
+    PATH.set(path);
+    RUNG_STEPS.set(0);
+    f();
+    PATH.set(DecodePath::Eager);
+    RUNG_STEPS.get()
+}
+
+/// The executor on this thread's decode path ([`on_path`]).
+pub fn on_thread_path<D: Qwen4Device>(ex: &mut Qwen4CudaExecutor<D>) {
+    ex.set_decode_path(PATH.get()).expect("the decode path");
+}
+
+/// After a step of `ex`: no step that fit a rung ran eagerly, and the rung steps counted.
+pub fn count_rung_steps<D: Qwen4Device>(ex: &Qwen4CudaExecutor<D>, before: u64) {
+    assert_eq!(ex.rung_misfits(), 0, "a step fit a rung but ran eagerly");
+    let s = ex.decode_stats();
+    RUNG_STEPS.set(RUNG_STEPS.get() + s.direct + s.replay - before);
+}
+
+/// Steps `ex` ran on a rung so far.
+pub fn rung_steps<D: Qwen4Device>(ex: &Qwen4CudaExecutor<D>) -> u64 {
+    let s = ex.decode_stats();
+    s.direct + s.replay
+}
+
+/// Split shapes for the tiny model's projections, so that its fast plans read split
+/// products as the released model's do: each block's output projection in 2 parts, each
+/// mixer's `down`‖injection in 4.
+pub fn tiny_splits() -> Vec<((u32, u32), u32)> {
+    splits_of(&fixture())
+}
+
+/// [`tiny_splits`] for `m`'s widths.
+pub fn splits_of(m: &Qwen4Model) -> Vec<((u32, u32), u32)> {
+    let c = m.config();
+    let u = |x: usize| u32::try_from(x).expect("a small width");
+    let hidden = u(c.hidden_size);
+    vec![
+        (
+            (hidden, u(c.deltanet.num_v_heads * c.deltanet.v_head_dim)),
+            2,
+        ),
+        (
+            (hidden, u(c.attention.num_q_heads * c.attention.head_dim)),
+            2,
+        ),
+        (
+            (u(c.mixer_rank + c.streams), u(c.streams * c.hidden_size)),
+            4,
+        ),
+    ]
 }
 
 pub fn sched(chunk: u32, speculative: bool) -> SchedulerConfig {
@@ -375,7 +547,9 @@ impl<D: Qwen4Device> Executor for Pair<D> {
         let mut s = step.clone();
         s.return_logits = true;
         let a = self.cpu.execute(&s)?;
+        let before = rung_steps(&self.cuda);
         let b = self.cuda.execute(&s)?;
+        count_rung_steps(&self.cuda, before);
         let n = self.steps;
         assert_eq!(a.num_tokens, b.num_tokens, "step {n}: token counts");
         assert_eq!(a.tokens, b.tokens, "step {n}: tokens");
@@ -475,9 +649,20 @@ impl<D: Qwen4Device> Harness<D> {
         cuda: Qwen4CudaExecutorConfig,
         sched: SchedulerConfig,
     ) -> Self {
-        let model = fixture();
+        Self::with_model(fixture(), dev, cpu, cuda, sched)
+    }
+
+    /// [`Harness::with_configs`] over `model`.
+    pub fn with_model(
+        model: Arc<Qwen4Model>,
+        dev: D,
+        cpu: Qwen4CpuExecutorConfig,
+        cuda: Qwen4CudaExecutorConfig,
+        sched: SchedulerConfig,
+    ) -> Self {
         let cpu = Qwen4CpuExecutor::new(model.clone(), cpu);
-        let cuda = Qwen4CudaExecutor::new(dev, &model, cuda).expect("the executor");
+        let mut cuda = Qwen4CudaExecutor::new(dev, &model, cuda).expect("the executor");
+        on_thread_path(&mut cuda);
         assert_eq!(
             cpu.spec(),
             cuda.spec(),
@@ -507,50 +692,7 @@ impl<D: Qwen4Device> Harness<D> {
 
     /// The memory scan, on the device executor.
     pub fn check(&self) {
-        let kv = self.eng.kv();
-        let ex = &self.eng.executor().cuda;
-        kv.check_invariants();
-        let pending = kv.pending_zeros();
-        for (g, b) in kv.free_block_set() {
-            if !pending.contains(&(g, b)) {
-                assert!(
-                    ex.block_is_zero(g, b),
-                    "free block {g}/{b} holds data with no zero pending"
-                );
-            }
-        }
-        let resets = kv.pending_slot_resets();
-        for slot in kv.free_slot_set() {
-            if !resets.contains(&slot) {
-                assert!(
-                    ex.slot_state_is_zero(slot),
-                    "free slot {slot} holds state with no reset pending"
-                );
-            }
-        }
-        let host_zeros = kv.pending_host_zeros();
-        for (g, hb) in kv.free_host_set() {
-            if !host_zeros.contains(&(g, hb)) {
-                assert!(
-                    ex.host_block_is_zero(g, hb),
-                    "free host block {g}/{hb} holds data"
-                );
-            }
-        }
-        let demoting: std::collections::BTreeSet<(u32, u32)> = kv
-            .pending_transfers()
-            .iter()
-            .filter(|t| t.3)
-            .map(|t| (t.0, t.2))
-            .collect();
-        for (g, hb) in kv.host_cache_blocks() {
-            if !demoting.contains(&(g, hb)) {
-                assert!(
-                    ex.host_block_is_encrypted(g, hb),
-                    "held host block {g}/{hb} holds no ciphertext"
-                );
-            }
-        }
+        scan(self.eng.kv(), &self.eng.executor().cuda);
     }
 
     pub fn step(&mut self) {
@@ -589,5 +731,53 @@ impl<D: Qwen4Device> Harness<D> {
 
     pub fn pair(&self) -> &Pair<D> {
         self.eng.executor()
+    }
+}
+
+/// The memory scan of `ex` against the engine's KV manager: free blocks, slots and host
+/// blocks zero unless a zero is pending, held host blocks ciphertext.
+pub fn scan<D: Qwen4Device>(kv: &KvManager, ex: &Qwen4CudaExecutor<D>) {
+    kv.check_invariants();
+
+    let pending = kv.pending_zeros();
+    for (g, b) in kv.free_block_set() {
+        if !pending.contains(&(g, b)) {
+            assert!(
+                ex.block_is_zero(g, b),
+                "free block {g}/{b} holds data with no zero pending"
+            );
+        }
+    }
+    let resets = kv.pending_slot_resets();
+    for slot in kv.free_slot_set() {
+        if !resets.contains(&slot) {
+            assert!(
+                ex.slot_state_is_zero(slot),
+                "free slot {slot} holds state with no reset pending"
+            );
+        }
+    }
+    let host_zeros = kv.pending_host_zeros();
+    for (g, hb) in kv.free_host_set() {
+        if !host_zeros.contains(&(g, hb)) {
+            assert!(
+                ex.host_block_is_zero(g, hb),
+                "free host block {g}/{hb} holds data"
+            );
+        }
+    }
+    let demoting: std::collections::BTreeSet<(u32, u32)> = kv
+        .pending_transfers()
+        .iter()
+        .filter(|t| t.3)
+        .map(|t| (t.0, t.2))
+        .collect();
+    for (g, hb) in kv.host_cache_blocks() {
+        if !demoting.contains(&(g, hb)) {
+            assert!(
+                ex.host_block_is_encrypted(g, hb),
+                "held host block {g}/{hb} holds no ciphertext"
+            );
+        }
     }
 }

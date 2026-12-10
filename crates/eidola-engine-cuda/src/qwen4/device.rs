@@ -7,8 +7,12 @@
 //! ([`super::cuda`]) and [`crate::qwen::host::HostDevice`] ([`super::host`]).
 
 use super::abi::*;
+use super::cutlass::{ExpertGemmArgs, PermuteArgs};
+use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::Result;
+use crate::mimo::gemm::GemmKind;
 use crate::qwen::QwenDevice;
+use crate::qwen::abi::LinearParams;
 
 /// The Qwen4 kernel families, one launch each. Every launch runs its family's grid
 /// function ([`super::kernels`]) first; a launch over no rows launches nothing.
@@ -45,6 +49,8 @@ pub trait Qwen4Kernels {
     unsafe fn q4_lin8_expert(&self, p: &Lin8ExpertParams) -> Result<()>;
     /// The block output summed into the residual streams, and their next norm.
     unsafe fn q4_moe_finalize(&self, p: &MoeFinalizeParams) -> Result<()>;
+    /// The grouped expert GEMM's per-group arrays from the permutation's layout.
+    unsafe fn q4_moe_groups(&self, p: &MoeGroupsParams) -> Result<()>;
     /// The rows' raw index keys into the X region.
     unsafe fn q4_index_raw(&self, p: &IndexKeyParams) -> Result<()>;
     /// The group keys the rows close.
@@ -53,6 +59,31 @@ pub trait Qwen4Kernels {
     unsafe fn q4_index_score(&self, p: &IndexScoreParams) -> Result<()>;
     /// The groups each row reads.
     unsafe fn q4_index_select(&self, p: &IndexSelectParams) -> Result<()>;
+    /// The fast profile's BF16 GEMM of `p` (dense rows) on the form `kind`
+    /// ([`super::cutlass::bf16_kind`], [`super::cutlass::gemm_args`]):
+    /// [`GemmKind::Bf16Out`] writes BF16 rows; [`GemmKind::Bf16`] f32 rows;
+    /// [`GemmKind::Bf16Split`]`(s)` `s` arrays of `rows · n` f32 from `p.out`, array `j`
+    /// the product over K's `j`-th `k / s` columns, which its consumer sums in order.
+    unsafe fn q4_gemm_bf16(&self, p: &LinearParams, kind: GemmKind) -> Result<()>;
+    /// The routed pairs' placement in the experts' row space ([`PermuteArgs`]).
+    unsafe fn q4_permute(&self, p: &PermuteArgs) -> Result<()>;
+    /// The fast profile's grouped FP8 expert GEMM over the placement ([`ExpertGemmArgs`]):
+    /// each placed pair's row of `gemm.a` against its expert's weight into its row of
+    /// `gemm.out`, BF16; rows no pair holds are computed and read by nothing.
+    unsafe fn q4_expert_gemm(&self, g: &ExpertGemmArgs) -> Result<()>;
+    /// The bytes [`ExpertGemmArgs::workspace`] holds on this device.
+    fn q4_grouped_workspace(&self) -> usize;
+    /// The page indices of every query's selection for its FA2 request
+    /// ([`ListPagesArgs`]).
+    unsafe fn q4_list_pages(&self, p: &ListPagesArgs) -> Result<()>;
+    /// The fast profile's attention over the queries' lists: one FA2 pass
+    /// ([`ListAttnArgs`]).
+    unsafe fn q4_fa2(&self, a: &ListAttnArgs) -> Result<()>;
+    /// The exact profile's attention over the queries' lists ([`PagesAttnArgs`]).
+    unsafe fn q4_attend_pages(&self, p: &PagesAttnArgs) -> Result<()>;
+    /// Whether a graph captured over the executor's launches replays them: no launch
+    /// reads anything back to the host.
+    fn q4_graphs(&self) -> bool;
 }
 
 /// A device the Qwen4 executor runs on.

@@ -3,10 +3,10 @@
 //! Every family's `*_grid` function checks the struct's counts and widths against what its
 //! kernel body is written for and returns the grid: a pure function of the row count and
 //! the widths, tested without a device. The host check (`tests/qwen4_kernels_host.rs`)
-//! runs the bodies over the same grids. A launch over no rows launches nothing.
+//! runs the bodies over the same grids. A launch over no rows launches nothing. Every
+//! launch is a programmatic dependent launch ([`Kernel::launch_dependent`]).
 
 use super::abi::*;
-use crate::launch;
 use crate::{CudaError, Gpu, Kernel, KernelDir, KernelModule, Result};
 
 fn refuse(what: &str) -> CudaError {
@@ -317,6 +317,44 @@ pub fn lin8_expert_grid(p: &Lin8ExpertParams) -> Result<[u32; 3]> {
     rows_grid(p.n / BLOCK, p.pairs.div_ceil(EXPERT_PAIRS))
 }
 
+/// The checks `GroupArrays::write` makes of each group (`Group::check`), and the
+/// arrays' 16-byte alignment the kernel's 8-byte stores need.
+fn group_gemm_ok(g: &GroupGemm) -> bool {
+    [g.w, g.w_scales, g.a, g.a_scales, g.out, g.arrays]
+        .iter()
+        .all(|&a| a != 0)
+        && g.n > 0
+        && g.n.is_multiple_of(16)
+        && g.k > 0
+        && g.k.is_multiple_of(BLOCK)
+        && g.out_stride >= g.n
+        && g.out_stride.is_multiple_of(8)
+        && g.a.is_multiple_of(16)
+        && g.w.is_multiple_of(16)
+        && g.out.is_multiple_of(16)
+        && g.a_scales.is_multiple_of(4)
+        && g.w_scales.is_multiple_of(4)
+        && g.arrays.is_multiple_of(16)
+        && g.reserved == 0
+}
+
+pub fn moe_groups_grid(p: &MoeGroupsParams) -> Result<[u32; 3]> {
+    ensure(p.ends != 0 && p.status != 0, "moe groups: null")?;
+    let used = usize::try_from(p.gemms).unwrap_or(usize::MAX);
+    ensure(
+        (1..=GROUP_GEMMS_MAX).contains(&used) && p.reserved == 0,
+        "moe groups: gemms",
+    )?;
+    ensure(
+        p.gemm[..used].iter().all(group_gemm_ok)
+            && p.gemm[used..].iter().all(|g| *g == GroupGemm::default()),
+        "moe groups: a GEMM the grouped kernel cannot run",
+    )?;
+    ensure(p.m_pad > 0, "moe groups: rows")?;
+    let [x, ..] = items_grid(u64::from(p.experts), BLOCK_THREADS, "moe groups: experts")?;
+    Ok([x, p.gemms, 1])
+}
+
 pub fn moe_finalize_grid(p: &MoeFinalizeParams) -> Result<[u32; 3]> {
     ensure(
         p.h != 0
@@ -431,6 +469,76 @@ pub fn index_select_grid(p: &IndexSelectParams) -> Result<[u32; 3]> {
     items_grid(u64::from(p.rows), 1, "index select: rows")
 }
 
+pub fn list_pages_grid(p: &ListPagesParams) -> Result<[u32; 3]> {
+    ensure(
+        [
+            p.groups,
+            p.counts,
+            p.positions,
+            p.tables,
+            p.indptr,
+            p.indices,
+            p.status,
+        ]
+        .iter()
+        .all(|&a| a != 0),
+        "list pages: null",
+    )?;
+    ensure(
+        (1..=INDEX_GROUP_MAX).contains(&p.group)
+            && p.block_size > 0
+            && p.layers > 0
+            && p.list_stride > 0
+            && p.table_stride > 0,
+        "list pages: layout",
+    )?;
+    ensure(
+        p.page_size > 0
+            && p.group.is_multiple_of(p.page_size)
+            && p.block_size.is_multiple_of(p.page_size)
+            && p.key_off.is_multiple_of(p.page_size),
+        "list pages: a page's keys consecutive in one block",
+    )?;
+    items_grid(u64::from(p.rows), 1, "list pages: rows")
+}
+
+pub fn attend_pages_grid(p: &AttendPagesParams) -> Result<[u32; 3]> {
+    ensure(
+        [
+            p.q,
+            p.o,
+            p.k_base,
+            p.v_base,
+            p.indptr,
+            p.indices,
+            p.last_page_len,
+            p.scores,
+            p.status,
+        ]
+        .iter()
+        .all(|&a| a != 0),
+        "attend pages: null",
+    )?;
+    ensure(
+        p.kv_heads > 0 && p.q_heads.is_multiple_of(p.kv_heads),
+        "attend pages: whole query groups",
+    )?;
+    ensure(
+        p.head_dim > 0 && p.head_dim <= ELEMENT_THREADS,
+        "attend pages: head dim at most 256",
+    )?;
+    let width = u64::from(p.kv_heads) * u64::from(p.head_dim);
+    ensure(
+        p.page_size > 0
+            && u64::from(p.k_page_stride) == u64::from(p.page_size) * width
+            && p.v_page_stride == p.k_page_stride,
+        "attend pages: pages of consecutive pool rows",
+    )?;
+    ensure(p.list_cap > 0 && p.reserved == 0, "attend pages: layout")?;
+    ensure(p.scale.is_finite(), "attend pages: scale")?;
+    rows_grid(p.q_heads, p.rows)
+}
+
 /// Whether a grid launches anything: a launch over no rows is none.
 fn empty(grid: [u32; 3], rows: u32) -> bool {
     rows == 0 || grid.contains(&0)
@@ -496,7 +604,8 @@ impl Qwen4Ops {
 }
 
 /// The `qwen4_moe` image on a device: the router, the experts' quantisers and exact GEMM,
-/// and the block output's sum into the residual streams.
+/// the block output's sum into the residual streams, and the grouped expert GEMM's
+/// per-group arrays.
 pub struct Qwen4Moe {
     _module: KernelModule,
     route: Kernel,
@@ -504,6 +613,7 @@ pub struct Qwen4Moe {
     swiglu_quant: Kernel,
     lin8_expert: Kernel,
     moe_finalize: Kernel,
+    moe_groups: Kernel,
 }
 
 impl Qwen4Moe {
@@ -541,19 +651,23 @@ impl Qwen4Moe {
                 "eidola_qwen4_moe_finalize",
                 UNIT_THREADS,
             )?,
+            moe_groups: bound::<MoeGroupsParams>(&m, i, "eidola_qwen4_moe_groups", BLOCK_THREADS)?,
             _module: m,
         })
     }
 }
 
 /// The `qwen4_index` image on a device: the sparse-attention indexer's keys, scores and
-/// selection.
+/// selection, and the pages of the keys a selection names, for FA2 and for the exact
+/// attention over them in place.
 pub struct Qwen4Index {
     _module: KernelModule,
     index_raw: Kernel,
     index_compress: Kernel,
     index_score: Kernel,
     index_select: Kernel,
+    list_pages: Kernel,
+    attend_pages: Kernel,
 }
 
 impl Qwen4Index {
@@ -585,9 +699,32 @@ impl Qwen4Index {
                 "eidola_qwen4_index_select",
                 SELECT_THREADS,
             )?,
+            list_pages: bound::<ListPagesParams>(&m, i, "eidola_qwen4_list_pages", BLOCK_THREADS)?,
+            attend_pages: bound::<AttendPagesParams>(
+                &m,
+                i,
+                "eidola_qwen4_attend_pages",
+                ELEMENT_THREADS,
+            )?,
             _module: m,
         })
     }
+}
+
+/// Launches a Qwen4 entry over `grid` with its parameter struct by value, as a
+/// programmatic dependent launch: its blocks may start while the kernel before it on the
+/// stream finishes, the entry waiting on that grid before it reads anything
+/// (`csrc/qwen4_pdl.cuh`).
+///
+/// # Safety
+///
+/// `kernel` takes a `P` by value; every array `p` names holds what the kernel reads and
+/// writes until the launch completes.
+unsafe fn launch_q4<P: Copy>(gpu: &Gpu, kernel: &Kernel, grid: [u32; 3], p: &P) -> Result<()> {
+    let mut value = *p;
+    let mut args = [(&raw mut value).cast::<std::ffi::c_void>()];
+    // SAFETY: the caller's.
+    unsafe { kernel.launch_dependent(gpu.stream(), grid, &mut args) }
 }
 
 macro_rules! launcher {
@@ -605,8 +742,9 @@ macro_rules! launcher {
             if empty(grid, rows(p)) {
                 return Ok(());
             }
-            // SAFETY: the kernel takes `$params` by value, checked by its grid function.
-            unsafe { launch!(gpu, self.$kernel, grid, *p) }
+            // SAFETY: the kernel takes `$params` by value, checked by its grid function;
+            // every Qwen4 entry waits on the grids before it (`csrc/qwen4_pdl.cuh`).
+            unsafe { launch_q4(gpu, &self.$kernel, grid, p) }
         }
     };
 }
@@ -654,6 +792,9 @@ impl Qwen4Moe {
     launcher!(
         /// The block output summed into the residual streams, and their next norm.
         moe_finalize, moe_finalize, MoeFinalizeParams, moe_finalize_grid, |p| p.rows);
+    launcher!(
+        /// The grouped expert GEMM's per-group arrays from the permutation's layout.
+        moe_groups, moe_groups, MoeGroupsParams, moe_groups_grid, |p| p.experts);
 }
 
 impl Qwen4Index {
@@ -669,6 +810,14 @@ impl Qwen4Index {
     launcher!(
         /// The groups each row reads, after [`Qwen4Index::index_score`].
         index_select, index_select, IndexSelectParams, index_select_grid, |p| p.rows);
+    launcher!(
+        /// Each row's pages of the keys its selection names, after
+        /// [`Qwen4Index::index_select`]: FA2's page list, and the exact attention's.
+        list_pages, list_pages, ListPagesParams, list_pages_grid, |p| p.rows);
+    launcher!(
+        /// The exact attention of each row over the keys of its pages read in place,
+        /// after [`Qwen4Index::list_pages`].
+        attend_pages, attend_pages, AttendPagesParams, attend_pages_grid, |p| p.rows);
 }
 
 #[cfg(test)]
@@ -984,5 +1133,207 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn group_arrays_grid_refuses_what_the_grouped_gemm_cannot_run() {
+        let gemm = GroupGemm {
+            w: 1 << 20,
+            w_scales: 2 << 20,
+            a: 3 << 20,
+            a_scales: 4 << 20,
+            out: 5 << 20,
+            arrays: 6 << 20,
+            n: 1024,
+            k: 2048,
+            out_stride: 1024,
+            reserved: 0,
+        };
+        let p = MoeGroupsParams {
+            ends: 16,
+            status: 32,
+            gemm: [gemm, GroupGemm::default()],
+            experts: 256,
+            m_pad: 512,
+            gemms: 1,
+            reserved: 0,
+        };
+        assert_eq!(moe_groups_grid(&p).unwrap(), [2, 1, 1]);
+        let two = MoeGroupsParams {
+            gemm: [gemm; 2],
+            gemms: 2,
+            ..p
+        };
+        assert_eq!(moe_groups_grid(&two).unwrap(), [2, 2, 1]);
+        let with = |g: GroupGemm| MoeGroupsParams {
+            gemm: [g, GroupGemm::default()],
+            ..p
+        };
+        for bad in [
+            MoeGroupsParams { gemms: 0, ..p },
+            MoeGroupsParams { gemms: 3, ..p },
+            MoeGroupsParams { m_pad: 0, ..p },
+            MoeGroupsParams { status: 0, ..p },
+            // A GEMM past `gemms` must be empty.
+            MoeGroupsParams {
+                gemm: [gemm; 2],
+                ..p
+            },
+            with(GroupGemm { k: 2000, ..gemm }),
+            with(GroupGemm { n: 1000, ..gemm }),
+            with(GroupGemm {
+                out_stride: 1020,
+                ..gemm
+            }),
+            with(GroupGemm {
+                arrays: (6 << 20) + 8,
+                ..gemm
+            }),
+            with(GroupGemm {
+                a: (3 << 20) + 8,
+                ..gemm
+            }),
+            with(GroupGemm { out: 0, ..gemm }),
+        ] {
+            assert!(moe_groups_grid(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn list_grids_refuse_views_the_bodies_cannot_read() {
+        let pages = ListPagesParams {
+            groups: 1,
+            counts: 2,
+            positions: 3,
+            tables: 4,
+            indptr: 5,
+            indices: 6,
+            rows: 5,
+            list_stride: 514,
+            table_stride: 100,
+            group: 4,
+            key_off: 0,
+            page_size: 4,
+            block_size: 64,
+            layers: 3,
+            status: 7,
+        };
+        assert_eq!(list_pages_grid(&pages).unwrap(), [5, 1, 1]);
+        let drafter = ListPagesParams {
+            key_off: 1,
+            page_size: 1,
+            layers: 1,
+            ..pages
+        };
+        assert!(list_pages_grid(&drafter).is_ok());
+        for bad in [
+            // A page whose keys would straddle groups, blocks or the key offset.
+            ListPagesParams {
+                page_size: 8,
+                ..pages
+            },
+            ListPagesParams {
+                block_size: 66,
+                ..pages
+            },
+            ListPagesParams {
+                key_off: 1,
+                ..pages
+            },
+            ListPagesParams {
+                page_size: 0,
+                ..pages
+            },
+            ListPagesParams { group: 0, ..pages },
+            ListPagesParams {
+                group: 17,
+                page_size: 1,
+                ..pages
+            },
+            ListPagesParams { layers: 0, ..pages },
+            ListPagesParams {
+                list_stride: 0,
+                ..pages
+            },
+            ListPagesParams {
+                table_stride: 0,
+                ..pages
+            },
+            ListPagesParams { indptr: 0, ..pages },
+            ListPagesParams { status: 0, ..pages },
+        ] {
+            assert!(list_pages_grid(&bad).is_err(), "{bad:?}");
+        }
+        let attend = AttendPagesParams {
+            q: 1,
+            o: 2,
+            k_base: 3,
+            v_base: 4,
+            indptr: 5,
+            indices: 6,
+            last_page_len: 7,
+            scores: 8,
+            status: 9,
+            pool_rows: 1 << 20,
+            rows: 3,
+            q_heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            k_page_stride: 4 * 512,
+            v_page_stride: 4 * 512,
+            page_size: 4,
+            list_cap: 2052,
+            scale: 0.0625,
+            reserved: 0,
+        };
+        assert_eq!(attend_pages_grid(&attend).unwrap(), [16, 3, 1]);
+        for bad in [
+            AttendPagesParams {
+                kv_heads: 3,
+                ..attend
+            },
+            AttendPagesParams {
+                head_dim: 257,
+                k_page_stride: 4 * 2 * 257,
+                v_page_stride: 4 * 2 * 257,
+                ..attend
+            },
+            // Pages not of consecutive pool rows.
+            AttendPagesParams {
+                k_page_stride: 8 * 512,
+                ..attend
+            },
+            AttendPagesParams {
+                v_page_stride: 8 * 512,
+                ..attend
+            },
+            AttendPagesParams {
+                k_page_stride: 8 * 512,
+                v_page_stride: 8 * 512,
+                ..attend
+            },
+            AttendPagesParams {
+                page_size: 0,
+                ..attend
+            },
+            AttendPagesParams {
+                list_cap: 0,
+                ..attend
+            },
+            AttendPagesParams {
+                scores: 0,
+                ..attend
+            },
+            AttendPagesParams {
+                scale: f32::NAN,
+                ..attend
+            },
+            AttendPagesParams {
+                reserved: 1,
+                ..attend
+            },
+        ] {
+            assert!(attend_pages_grid(&bad).is_err(), "{bad:?}");
+        }
     }
 }

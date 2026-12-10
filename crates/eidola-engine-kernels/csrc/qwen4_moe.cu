@@ -7,6 +7,10 @@
 // in this image's SASS are ptxas's expansions of those; its PTX holds none
 // (`tests/manifest.rs`).
 //
+// Every entry first waits on the grids before it and then releases the
+// kernel after it (`qwen4_pdl.cuh`): the images are launched with
+// programmatic dependent launch.
+//
 // Grids (x, y):
 //
 // - `eidola_qwen4_route`: ⌈rows / 128⌉, a thread a row.
@@ -17,8 +21,11 @@
 // - `eidola_qwen4_lin8_expert`: (n / 128, ⌈pairs / 8⌉), a thread an output of
 //   eight pairs.
 // - `eidola_qwen4_moe_finalize`: (streams, rows), a block a stream of a row.
+// - `eidola_qwen4_moe_groups`: (⌈experts / 128⌉, gemms), a thread an expert
+//   of a GEMM.
 
 #include "eidola_kernel.cuh"
+#include "qwen4_pdl.cuh"
 #include "qwen4_moe.cuh"
 
 namespace {
@@ -27,6 +34,7 @@ constexpr uint32_t kWarps = q4k::kBlockThreads / q4k::kWarp;
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_route(const __grid_constant__ Qw4RouteParams p) {
+  q4k::pdl_enter();
   q4k::route_thread(p, blockIdx.x * q4k::kBlockThreads + threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_route, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
@@ -34,6 +42,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_route, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_quant_gather(const __grid_constant__ Qw4QuantGatherParams p) {
+  q4k::pdl_enter();
   __shared__ q4k::QuantShared sh[kWarps];
   const uint32_t w = threadIdx.x / q4k::kWarp;
   const uint64_t item = static_cast<uint64_t>(blockIdx.x) * kWarps + w;
@@ -48,6 +57,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_quant_gather, q4k::kBlockThreads, 1, 1, 0, 1, 1,
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_swiglu_quant(const __grid_constant__ Qw4SwigluQuantParams p) {
+  q4k::pdl_enter();
   __shared__ q4k::QuantShared sh[kWarps];
   const uint32_t w = threadIdx.x / q4k::kWarp;
   const uint64_t item = static_cast<uint64_t>(blockIdx.x) * kWarps + w;
@@ -62,6 +72,7 @@ EIDOLA_KERNEL_META(eidola_qwen4_swiglu_quant, q4k::kBlockThreads, 1, 1, 0, 1, 1,
 
 extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
     eidola_qwen4_lin8_expert(const __grid_constant__ Qw4Lin8ExpertParams p) {
+  q4k::pdl_enter();
   q4k::lin8_expert_thread(p, blockIdx.x, blockIdx.y, threadIdx.x);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_lin8_expert, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
@@ -69,8 +80,17 @@ EIDOLA_KERNEL_META(eidola_qwen4_lin8_expert, q4k::kBlockThreads, 1, 1, 0, 1, 1, 
 
 extern "C" __global__ void __launch_bounds__(q4k::kUnitThreads)
     eidola_qwen4_moe_finalize(const __grid_constant__ Qw4MoeFinalizeParams p) {
+  q4k::pdl_enter();
   __shared__ q4k::MixInShared sh;
   q4k::moe_finalize_block(p, blockIdx.y, blockIdx.x, ds::Par{}, sh);
 }
 EIDOLA_KERNEL_META(eidola_qwen4_moe_finalize, q4k::kUnitThreads, 1, 1, 0, 1, 1, 1,
                    sizeof(Qw4MoeFinalizeParams));
+
+extern "C" __global__ void __launch_bounds__(q4k::kBlockThreads)
+    eidola_qwen4_moe_groups(const __grid_constant__ Qw4MoeGroupsParams p) {
+  q4k::pdl_enter();
+  q4k::moe_groups_thread(p, blockIdx.y, blockIdx.x * q4k::kBlockThreads + threadIdx.x);
+}
+EIDOLA_KERNEL_META(eidola_qwen4_moe_groups, q4k::kBlockThreads, 1, 1, 0, 1, 1, 1,
+                   sizeof(Qw4MoeGroupsParams));

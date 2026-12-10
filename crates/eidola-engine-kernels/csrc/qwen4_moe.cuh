@@ -245,4 +245,68 @@ DS_DEV void moe_finalize_block(const Qw4MoeFinalizeParams& p, uint32_t row, uint
   });
 }
 
+// ---- the grouped expert GEMM's per-group arrays ----
+
+// Expert `e`'s entries in GEMM `gi`'s arrays, a thread's alone.
+DS_FN void moe_groups_thread(const Qw4MoeGroupsParams& p, uint32_t gi, uint32_t e) {
+  if (e >= p.experts) return;
+  const Qw4GroupGemm& g = p.gemm[gi];
+  const uint64_t groups = p.experts;
+  // Each array's offset: the arrays in order, each from a multiple of 16 bytes.
+  constexpr uint32_t kArrays = 11;
+  constexpr uint32_t kElement[kArrays] = {12, 8, 8, 8, 8, 8, 20, 8, 20, 8, 8};
+  uint64_t off[kArrays];
+  uint64_t o = 0;
+  for (uint32_t i = 0; i < kArrays; ++i) {
+    off[i] = o;
+    o = (o + kElement[i] * groups + 15) / 16 * 16;
+  }
+  // The gaps between the arrays, zero.
+  if (e == 0) {
+    for (uint32_t i = 0; i + 1 < kArrays; ++i) {
+      for (uint64_t at = off[i] + kElement[i] * groups; at < off[i + 1]; ++at) g.arrays[at] = 0;
+    }
+  }
+  int64_t start = 0;
+  if (e > 0) {
+    const int32_t prev = p.ends[e - 1];
+    start = prev < 0 ? -1 : (static_cast<int64_t>(prev) + 127) / 128 * 128;
+  }
+  const int64_t end = p.ends[e];
+  uint32_t rows = 0;
+  if (start < 0 || end < start || end > static_cast<int64_t>(p.m_pad)) {
+    ds::status_or(p.status, QW4_STATUS_BAD_GROUPS);
+    start = 0;
+  } else {
+    rows = static_cast<uint32_t>(end - start);
+  }
+  const uint64_t s = static_cast<uint64_t>(start);
+  const uint32_t kb = g.k / QW_BLOCK;
+  const uint32_t nb = (g.n + QW_BLOCK - 1) / QW_BLOCK;
+  uint8_t* b = g.arrays;
+  auto put32 = [&](uint32_t array, uint32_t j, uint32_t v) {
+    uint32_t* at = reinterpret_cast<uint32_t*>(b + off[array] + e * kElement[array]) + j;
+    *at = v;
+  };
+  auto put64 = [&](uint32_t array, uint64_t v) {
+    *reinterpret_cast<uint64_t*>(b + off[array] + e * kElement[array]) = v;
+  };
+  auto addr = [](const void* x) { return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(x)); };
+  put32(0, 0, g.n);
+  put32(0, 1, rows);
+  put32(0, 2, g.k);
+  put64(1, addr(g.w) + static_cast<uint64_t>(e) * g.n * g.k);
+  put64(2, g.k);
+  put64(3, addr(g.a) + s * g.k);
+  put64(4, g.k);
+  put64(5, addr(g.w_scales) + 4 * static_cast<uint64_t>(e) * kb * nb);
+  const uint32_t sfa[5] = {nb, kb, 1, nb, nb * kb};
+  for (uint32_t j = 0; j < 5; ++j) put32(6, j, sfa[j]);
+  put64(7, addr(g.a_scales) + 4 * s);
+  const uint32_t sfb[5] = {rows, kb, 1, p.m_pad, p.m_pad * kb};
+  for (uint32_t j = 0; j < 5; ++j) put32(8, j, sfb[j]);
+  put64(9, addr(g.out) + 2 * s * g.out_stride);
+  put64(10, g.out_stride);
+}
+
 }  // namespace q4k

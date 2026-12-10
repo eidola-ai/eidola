@@ -361,6 +361,7 @@ impl HostCounters {
 #[derive(Default)]
 pub struct HostMemory {
     counters: Arc<HostCounters>,
+    capturing: AtomicBool,
 }
 
 impl HostMemory {
@@ -377,9 +378,23 @@ impl HostMemory {
     pub fn live(&self) -> Result<()> {
         if self.counters.failed.load(Ordering::Relaxed) {
             Err(CudaError::new("the host device is failed"))
+        } else if self.capturing.load(Ordering::Relaxed) {
+            Err(CudaError::new(
+                "a host call that is not recorded, while capturing",
+            ))
         } else {
             Ok(())
         }
+    }
+
+    /// Refuses every memory call from now until [`Self::end_capture`]: a host device
+    /// capturing a graph records its launches and runs nothing else.
+    pub fn begin_capture(&self) {
+        self.capturing.store(true, Ordering::Relaxed);
+    }
+
+    pub fn end_capture(&self) {
+        self.capturing.store(false, Ordering::Relaxed);
     }
 }
 
@@ -495,9 +510,37 @@ impl DeviceMemory for HostMemory {
     }
 }
 
-/// Forwards every [`DeviceMemory`] method of `$t` to its field `$field`.
+/// Forwards every [`DeviceMemory`] method of `$t` to its field `$field`; with `graphs`,
+/// all but `capture` and `replay`, which go to `$t`'s own `capture_graph` and
+/// `replay_graph`.
 macro_rules! forward_memory {
     ($t:ty, $field:ident) => {
+        $crate::memory::forward_memory!(@impl $t, $field, {
+            fn capture(
+                &self,
+                run: &mut dyn FnMut() -> $crate::Result<()>,
+            ) -> $crate::Result<Box<dyn ::std::any::Any>> {
+                self.$field.capture(run)
+            }
+            fn replay(&self, graph: &dyn ::std::any::Any) -> $crate::Result<()> {
+                self.$field.replay(graph)
+            }
+        });
+    };
+    ($t:ty, $field:ident, graphs) => {
+        $crate::memory::forward_memory!(@impl $t, $field, {
+            fn capture(
+                &self,
+                run: &mut dyn FnMut() -> $crate::Result<()>,
+            ) -> $crate::Result<Box<dyn ::std::any::Any>> {
+                self.capture_graph(run)
+            }
+            fn replay(&self, graph: &dyn ::std::any::Any) -> $crate::Result<()> {
+                self.replay_graph(graph)
+            }
+        });
+    };
+    (@impl $t:ty, $field:ident, { $($graphs:tt)* }) => {
         impl $crate::memory::DeviceMemory for $t {
             fn alloc(&self, bytes: usize) -> $crate::Result<(u64, Box<dyn ::std::any::Any>)> {
                 self.$field.alloc(bytes)
@@ -563,15 +606,7 @@ macro_rules! forward_memory {
             fn synchronize(&self) -> $crate::Result<()> {
                 self.$field.synchronize()
             }
-            fn capture(
-                &self,
-                run: &mut dyn FnMut() -> $crate::Result<()>,
-            ) -> $crate::Result<Box<dyn ::std::any::Any>> {
-                self.$field.capture(run)
-            }
-            fn replay(&self, graph: &dyn ::std::any::Any) -> $crate::Result<()> {
-                self.$field.replay(graph)
-            }
+            $($graphs)*
             fn free_memory(&self) -> $crate::Result<i64> {
                 self.$field.free_memory()
             }

@@ -8,7 +8,9 @@
 //!   DeltaNet's `qkv`, `z`, `a` and `b`; the attention's `q`, `k`, `v` and the indexer's
 //!   `index_qk`; the router, the shared expert's `gate` and `up` and its scalar gate.
 //!   Weights the model crate holds in f32 (the injection weights, the DeltaNet's `a` and
-//!   `b`, the shared expert's gate) go back to their BF16 bits.
+//!   `b`, the shared expert's gate) go back to their BF16 bits. The MoE's stacked weight
+//!   ends in zero rows to a multiple of 8 rows (the fast profile's GEMM reads its weight
+//!   in 8-row groups); nothing reads their outputs.
 //! - Each expert's FP8 `gate` and `up` are stacked into one weight, and the experts of a
 //!   layer lie one after another (`[experts, n, k]` codes); their block scales become f32
 //!   `[k / 128][n / 128]` per expert, the layout the expert GEMM reads.
@@ -181,6 +183,8 @@ fn bf16_bits(m: &Matrix, out: &mut Vec<u8>) -> Result<()> {
 enum Part<'a> {
     Bf16(&'a Bf16Matrix),
     Dense(&'a Matrix),
+    /// `(rows, cols)` of zeros.
+    Zeros(usize, usize),
 }
 
 impl Part<'_> {
@@ -188,6 +192,7 @@ impl Part<'_> {
         match self {
             Part::Bf16(m) => (m.rows, m.cols),
             Part::Dense(m) => (m.rows, m.cols),
+            Part::Zeros(r, c) => (*r, *c),
         }
     }
 }
@@ -233,6 +238,7 @@ impl<D: Qwen4Device> Loader<'_, D> {
             match p {
                 Part::Bf16(m) => bytes.extend_from_slice(m.data.bytes()),
                 Part::Dense(m) => bf16_bits(m, &mut bytes)?,
+                Part::Zeros(r, c) => bytes.resize(bytes.len() + r * c * 2, 0),
             }
         }
         Ok(Bf16W {
@@ -331,12 +337,15 @@ impl<D: Qwen4Device> Loader<'_, D> {
         let gate_up: Vec<Vec<&Fp8Linear>> =
             m.experts.iter().map(|e| vec![&e.gate, &e.up]).collect();
         let down: Vec<Vec<&Fp8Linear>> = m.experts.iter().map(|e| vec![&e.down]).collect();
+        let rows =
+            m.router.rows + m.shared_gate.rows + m.shared_up.rows + m.shared_expert_gate.rows;
         Ok(MoeW {
             proj: self.stack(&[
                 Part::Bf16(&m.router),
                 Part::Bf16(&m.shared_gate),
                 Part::Bf16(&m.shared_up),
                 Part::Dense(&m.shared_expert_gate),
+                Part::Zeros(rows.next_multiple_of(8) - rows, m.router.cols),
             ])?,
             gate_up: self.experts(&gate_up)?,
             down: self.experts(&down)?,

@@ -291,6 +291,41 @@ pub struct MoeFinalizeParams {
 }
 layout!(MoeFinalizeParams, 128, { rows: 80, eps: 124 });
 
+/// Status bit: an expert's run of rows the permutation's layout cannot place.
+pub const STATUS_BAD_GROUPS: u32 = 0x4000;
+/// Most GEMMs one [`MoeGroupsParams`] launch writes the arrays of.
+pub const GROUP_GEMMS_MAX: usize = 2;
+
+/// One GEMM of [`MoeGroupsParams`]: the operands its per-group arrays point into.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GroupGemm {
+    pub w: u64,
+    pub w_scales: u64,
+    pub a: u64,
+    pub a_scales: u64,
+    pub out: u64,
+    pub arrays: u64,
+    pub n: u32,
+    pub k: u32,
+    pub out_stride: u32,
+    pub reserved: u32,
+}
+layout!(GroupGemm, 64, { n: 48 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoeGroupsParams {
+    pub ends: u64,
+    pub status: u64,
+    pub gemm: [GroupGemm; GROUP_GEMMS_MAX],
+    pub experts: u32,
+    pub m_pad: u32,
+    pub gemms: u32,
+    pub reserved: u32,
+}
+layout!(MoeGroupsParams, 160, { gemm: 16, experts: 144 });
+
 /// Status bit: an indexer row's block unmapped, or its score or list row too short.
 pub const STATUS_BAD_INDEX: u32 = 0x2000;
 /// Most index heads, the widest index head, and most positions a group compresses.
@@ -362,3 +397,50 @@ pub struct IndexSelectParams {
     pub reserved: u32,
 }
 layout!(IndexSelectParams, 64, { rows: 40, list_stride: 56 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ListPagesParams {
+    pub groups: u64,
+    pub counts: u64,
+    pub positions: u64,
+    pub tables: u64,
+    pub indptr: u64,
+    pub indices: u64,
+    pub rows: u32,
+    pub list_stride: u32,
+    pub table_stride: u32,
+    pub group: u32,
+    pub key_off: u32,
+    pub page_size: u32,
+    pub block_size: u32,
+    pub layers: u32,
+    pub status: u64,
+}
+layout!(ListPagesParams, 88, { rows: 48, status: 80 });
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AttendPagesParams {
+    pub q: u64,
+    pub o: u64,
+    pub k_base: u64,
+    pub v_base: u64,
+    pub indptr: u64,
+    pub indices: u64,
+    pub last_page_len: u64,
+    pub scores: u64,
+    pub status: u64,
+    pub pool_rows: u64,
+    pub rows: u32,
+    pub q_heads: u32,
+    pub kv_heads: u32,
+    pub head_dim: u32,
+    pub k_page_stride: u32,
+    pub v_page_stride: u32,
+    pub page_size: u32,
+    pub list_cap: u32,
+    pub scale: f32,
+    pub reserved: u32,
+}
+layout!(AttendPagesParams, 120, { pool_rows: 72, rows: 80, scale: 112 });

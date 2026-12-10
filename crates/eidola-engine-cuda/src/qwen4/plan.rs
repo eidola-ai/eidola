@@ -3,9 +3,14 @@
 //! keep the recurrences' inputs, the attention's positions and page tables), packed into
 //! one table per pass ([`program::Words`]), and the launches that take such a table.
 
-use super::program::{AttnAt, DrafterAt, Item, TargetAt, Words, ident};
+use super::super::list::{list_len, partials_per_query};
+use super::program::{
+    Arr, AttnAt, DrafterAt, Fa2ListAt, Item, ItemsAt, ListAt, SampleAt, TargetAt, Words, buf, ident,
+};
 use super::*;
 use crate::deltanet::{DnSeq, SEQ_WRITES};
+use crate::fa2_d256::{Fa2Geometry, LIST_SPLIT_KEYS, fa2_plan_split, own_passes};
+use crate::mimo::attention::{AttnRequest, PassCaps};
 use crate::qwen::abi::NO_TARGET;
 use crate::sampler::SampleRow;
 
@@ -44,7 +49,99 @@ impl Run {
     }
 }
 
-/// One drafter row at position `s`: the token there, the target's streams at `s - 1`
+/// What a decode rung reserves for one pass's lists: the page words, and in the fast
+/// profile the FA2 pass's reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ListCaps {
+    pub pages: usize,
+    pub fa2: Option<PassCaps>,
+}
+
+/// What a decode rung reserves for a target pass's lists that vary with its rows'
+/// positions and sources: staged positions, and the copies staging and keeping them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TargetCaps {
+    pub staged: usize,
+    pub stage_conv: usize,
+    pub stage_ab: usize,
+    pub post_conv: usize,
+    pub post_ab: usize,
+    pub ng_stage: usize,
+    pub ng_post: usize,
+    pub list: ListCaps,
+}
+
+/// What a decode rung reserves for a drafter pass's lists: the closing groups.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DrafterCaps {
+    pub close: usize,
+    pub list: ListCaps,
+}
+
+/// What a decode rung reserves for each pass: the target over the host tokens (`a`) and
+/// over the drafts (`b`), the drafter over the host positions (`lead`) and at each depth
+/// (`chain`), and the kept streams' copies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RungCaps {
+    pub a: TargetCaps,
+    pub b: TargetCaps,
+    pub lead: DrafterCaps,
+    pub chain: DrafterCaps,
+    pub keep: usize,
+}
+
+impl RungCaps {
+    /// Inert copies the largest padded list may hold, at `group` positions a group.
+    pub(super) fn pad(&self, group: usize) -> usize {
+        let t = |c: &TargetCaps| {
+            [
+                c.stage_conv,
+                c.stage_ab,
+                c.post_conv,
+                c.post_ab,
+                c.ng_stage,
+                c.ng_post,
+            ]
+            .into_iter()
+            .max()
+            .unwrap_or(0)
+        };
+        [
+            t(&self.a),
+            t(&self.b),
+            self.keep,
+            self.lead.close * group,
+            self.chain.close * group,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+    }
+}
+
+/// A token value naming lane `x - LANE` of the drafts (`[depth][drafting rows]` words
+/// of [`B::Lanes`]): its table word is written on the device, after the draw.
+pub(super) const LANE: u32 = 1 << 31;
+
+/// `toks` into `w` with each lane-named value zero, and the copies writing those lanes'
+/// drafts into it.
+fn lane_tokens(w: &mut Words, toks: &[u32]) -> (Arr, Vec<Item>) {
+    let arr = w.pod(
+        &toks
+            .iter()
+            .map(|&t| if t >= LANE { 0 } else { t })
+            .collect::<Vec<_>>(),
+    );
+    let items = toks
+        .iter()
+        .enumerate()
+        .filter(|&(_, &t)| t >= LANE)
+        .map(|(i, &t)| Item::new(buf::L_LANES, t - LANE, buf::L_TABLE, n32(arr.at + i)))
+        .collect();
+    (arr, items)
+}
+
+/// One drafter row at position `s`: the token there (or its lane, [`LANE`]), the target's streams at `s - 1`
 /// (a hidden-width buffer row), and its row of the head's logits, if drawn from.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct DraftRow {
@@ -109,6 +206,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             close: drafter,
             samples: 0,
             drafting: 0,
+            pad: 0,
         }
     }
 
@@ -130,7 +228,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     }
 
     /// A target pass over `runs`, its token rows consecutive from 0.
-    pub(super) fn target_at(&self, runs: &[Run]) -> (TargetAt, Words) {
+    pub(super) fn target_at(
+        &self,
+        runs: &[Run],
+        caps: Option<&TargetCaps>,
+    ) -> Result<(TargetAt, Words)> {
         let bs = self.cfg.block_size;
         let rpi = self.conv_rows_per_image();
         let nrpi = self.ng_rows_per_image();
@@ -142,6 +244,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let (mut seqs, mut window, mut ng_window) = (Vec::new(), Vec::new(), Vec::new());
         let (mut tokens, mut contexts) = (Vec::new(), Vec::new());
         let mut a = AttnAt::default();
+        let (mut slots, mut entries) = (Vec::new(), Vec::new());
         let (mut rope, mut targets, mut tx) = (Vec::new(), Vec::new(), Vec::new());
         let (mut t, mut st, mut cv, mut nv) = (0u32, 0u32, 0u32, 0u32);
         for r in runs {
@@ -245,8 +348,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     NO_TARGET
                 });
                 tx.extend(self.page_table(r.slot, TARGET));
-                a.slots.push(r.slot);
-                a.entries.push(pos);
+                slots.push(r.slot);
+                entries.push(pos);
             }
             tokens.extend_from_slice(&r.host);
             contexts.extend_from_slice(&r.contexts);
@@ -262,30 +365,148 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         a.epos = a.rope;
         a.tx = w.pod(&tx);
         a.ts = a.tx;
-        let at = TargetAt {
+        self.list_at(
+            &mut w,
+            &mut a,
+            (&slots, &entries),
+            TARGET,
+            caps.map(|c| &c.list),
+        )?;
+        let (tokens, mut lanes) = lane_tokens(&mut w, &tokens);
+        let (contexts, more) = lane_tokens(&mut w, &contexts);
+        lanes.extend(more);
+        let lanes = w.items(&lanes);
+        let mut at = TargetAt {
             rows,
-            tokens: w.pod(&tokens),
-            contexts: w.pod(&contexts),
+            tokens,
+            contexts,
+            lanes,
+            words: 0,
             runs: seqs.len(),
             seqs: w.pod(&seqs),
-            window: w.pod(&window),
-            staged: st as usize,
-            stage_conv: w.items(&stage_conv),
-            stage_ab: w.items(&stage_ab),
-            post_conv: w.items(&post_conv),
-            post_ab: w.items(&post_ab),
+            window: w.pod_to(&window, caps.map(|c| c.staged), "staged positions")?,
+            staged: caps.map_or(st as usize, |c| c.staged),
+            stage_conv: w.items_to(&stage_conv, caps.map(|c| c.stage_conv), "conv staging")?,
+            stage_ab: w.items_to(&stage_ab, caps.map(|c| c.stage_ab), "gate staging")?,
+            post_conv: w.items_to(&post_conv, caps.map(|c| c.post_conv), "conv keeping")?,
+            post_ab: w.items_to(&post_ab, caps.map(|c| c.post_ab), "gate keeping")?,
             o_rows: w.items(&o_rows),
             ng_window: w.pod(&ng_window),
-            ng_stage: w.items(&ng_stage),
-            ng_post: w.items(&ng_post),
+            ng_stage: w.items_to(&ng_stage, caps.map(|c| c.ng_stage), "n-gram staging")?,
+            ng_post: w.items_to(&ng_post, caps.map(|c| c.ng_post), "n-gram keeping")?,
             ident: w.pod(&ident(rows * self.dims.top_k as usize)),
             attn: a,
         };
-        (at, w)
+        at.words = w.w.len();
+        Ok((at, w))
+    }
+
+    /// The rows' lists as pages ([`super::super::list`]) and their KV tables into `w`:
+    /// each row's page count and last page from its list's length, its pages left for
+    /// each layer to write. The target's pages are its groups; the drafter's keys sit one
+    /// past its groups, a page a position. In the fast profile, the FA2 pass over them,
+    /// one request a row, planned from the lengths alone.
+    /// With `caps`, every array at the rung's reservation.
+    fn list_at(
+        &self,
+        w: &mut Words,
+        a: &mut AttnAt,
+        (slots, entries): (&[Slot], &[u32]),
+        group: usize,
+        caps: Option<&ListCaps>,
+    ) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let d = &self.dims;
+        let g = d.group;
+        let page_size = if a.key_off.is_multiple_of(g) { g } else { 1 };
+        let lens: Vec<u32> = entries.iter().map(|&e| list_len(e, g, d.budget)).collect();
+        let kv: Vec<i32> = slots
+            .iter()
+            .flat_map(|&s| self.kv_table(s, group))
+            .collect();
+        a.kv = w.pod(&kv);
+        if !self.fast {
+            let mut indptr = vec![0u32];
+            for &n in &lens {
+                indptr.push(indptr.last().copied().unwrap_or(0) + n.div_ceil(page_size));
+            }
+            let last: Vec<u32> = lens
+                .iter()
+                .map(|&n| n - (n - 1) / page_size * page_size)
+                .collect();
+            let pages = vec![0u32; *indptr.last().unwrap_or(&0) as usize];
+            a.list = Some(ListAt {
+                page_size,
+                indices: w.pod_to(&pages, caps.map(|c| c.pages), "list pages")?,
+                indptr: w.pod(&indptr),
+                last_page_len: w.pod(&last),
+                fa2: None,
+            });
+            return Ok(());
+        }
+        let requests: Vec<AttnRequest> = lens
+            .iter()
+            .enumerate()
+            .map(|(r, &n)| AttnRequest {
+                q_start: n32(r),
+                qo_len: 1,
+                pages: vec![0; n.div_ceil(page_size) as usize],
+                kv_start: 0,
+                kv_len: n,
+            })
+            .collect();
+        let geo = Fa2Geometry {
+            group_size: d.q_heads / d.kv_heads,
+            page_size,
+            partial_rows: n32(entries.len()) * partials_per_query(d.list_cap()),
+        };
+        let plan = fa2_plan_split(&requests, &geo, LIST_SPLIT_KEYS)?;
+        let [pass] = own_passes(&plan)?[..] else {
+            return Err(CudaError::new("a fast attention of more than one pass"));
+        };
+        let pass_caps = match caps.and_then(|c| c.fa2) {
+            Some(c) => c,
+            None if caps.is_some() => {
+                return Err(CudaError::new("a fast rung without its FA2 caps"));
+            }
+            None => pass.caps,
+        };
+        let p = plan.padded_pass(0, &pass_caps)?;
+        // On a rung, the arrays a pass's work varies in at their reservations.
+        let work = caps.map(|_| pass_caps.work_items as usize);
+        a.list = Some(ListAt {
+            page_size,
+            indptr: w.pod(&p.indptr),
+            indices: w.pod_to(&p.indices, caps.map(|_| pass_caps.pages as usize), "pages")?,
+            last_page_len: w.pod(&p.last_page_len),
+            fa2: Some(Fa2ListAt {
+                caps: pass_caps,
+                out_row: pass.out_row,
+                q_indptr: w.pod(&p.q_indptr),
+                request_indices: w.pod_to(&p.request_indices, work, "work items")?,
+                qo_tile_indices: w.pod_to(&p.qo_tile_indices, work, "work items")?,
+                kv_tile_indices: w.pod_to(&p.kv_tile_indices, work, "work items")?,
+                o_indptr: w.pod(&p.o_indptr),
+                merge_indptr: w.pod_to(
+                    &p.merge_indptr,
+                    caps.map(|_| pass_caps.merge_words()),
+                    "merge rows",
+                )?,
+                counts: w.pod(&[p.work_items, plan.split_keys()]),
+            }),
+        });
+        Ok(())
     }
 
     /// A drafter pass over `rows`, consecutive from 0.
-    fn drafter_at(&self, rows: &[DraftRow], kv_only: bool) -> (DrafterAt, Words) {
+    pub(super) fn drafter_at(
+        &self,
+        rows: &[DraftRow],
+        kv_only: bool,
+        caps: Option<&DrafterCaps>,
+    ) -> Result<(DrafterAt, Words)> {
         let bs = self.cfg.block_size;
         let g = self.dims.group;
         let tw = self.dims.table_width() as usize;
@@ -297,6 +518,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         };
         let (mut rope, mut targets, mut xpos, mut tx, mut ts) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut slots, mut entries) = (Vec::new(), Vec::new());
         let (mut stage_in, mut stage_out, mut ctab, mut cpos) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut hidden, mut head, mut tokens) = (Vec::new(), Vec::new(), Vec::new());
@@ -314,8 +536,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             xpos.push(s);
             tx.extend(self.page_table(r.slot, DRAFTER));
             ts.extend(self.drafter_score_table(r.slot));
-            a.slots.push(r.slot);
-            a.entries.push(s - 1);
+            slots.push(r.slot);
+            entries.push(s - 1);
             if s.is_multiple_of(g) {
                 // The entry group closing at `s - 1`: positions `s - g + 1 ..= s`.
                 let c = n32(cpos.len());
@@ -332,6 +554,21 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 cpos.push(s - 1);
             }
         }
+        if let Some(c) = caps {
+            // Inert closes: each compresses a staging page of its own into its own slot,
+            // its keys copied nowhere.
+            if cpos.len() > c.close {
+                return Err(super::program::past_cap("closes", cpos.len(), c.close));
+            }
+            for c in cpos.len()..c.close {
+                stage_in.extend((0..g as usize).map(|i| Item::pad(c * g as usize + i)));
+                stage_out.push(Item::pad(c));
+                let mut row = vec![-1i32; tw];
+                row[0] = i32::try_from(c).expect("a staging page");
+                ctab.extend(row);
+                cpos.push(g - 1);
+            }
+        }
         a.rope = w.pod(&rope);
         a.targets = w.pod(&targets);
         a.xpos = w.pod(&xpos);
@@ -343,77 +580,91 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         a.stage_out = w.items(&stage_out);
         a.ctab = w.pod(&ctab);
         a.cpos = w.pod(&cpos);
-        let at = DrafterAt {
+        self.list_at(
+            &mut w,
+            &mut a,
+            (&slots, &entries),
+            DRAFTER,
+            caps.map(|c| &c.list),
+        )?;
+        let (tokens, lanes) = lane_tokens(&mut w, &tokens);
+        let lanes = w.items(&lanes);
+        let mut at = DrafterAt {
             rows: rows.len(),
-            tokens: w.pod(&tokens),
+            tokens,
+            lanes,
+            words: 0,
             hidden: w.items(&hidden),
             ident: w.pod(&ident(rows.len() * self.dims.top_k as usize)),
             attn: a,
             kv_only,
             head: w.items(&head),
         };
-        (at, w)
+        at.words = w.w.len();
+        Ok((at, w))
     }
 
     /// The drafter over `rows`; unless `kv_only`, its logits at the rows' head rows.
     pub(super) fn drafter_rows(&mut self, rows: &[DraftRow], kv_only: bool) -> Result<()> {
-        let (at, words) = self.drafter_at(rows, kv_only);
-        let tb = self.upload_table(B::Tb, &words)?;
+        let (at, words) = self.drafter_at(rows, kv_only, None)?;
+        let tb = self.upload_table(&words)?;
         self.drafter_forward(&at, tb)
     }
 
-    /// The head over the target's final-mixer rows `rows` into logit rows `row0 ..`.
-    pub(super) fn head(&mut self, rows: &[u32], row0: u32) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
+    /// The head's table: the target's final-mixer rows `rows` into logit rows.
+    pub(super) fn head_words(&self, rows: &[u32]) -> (ItemsAt, Words) {
         let items: Vec<Item> = rows
             .iter()
             .enumerate()
             .map(|(i, &r)| Item::new(buf::X_TARGET, r, buf::X_HEAD, n32(i)))
             .collect();
         let mut w = Words::default();
-        let it = w.items(&items);
-        let tb = self.upload_table(B::Tb, &w)?;
-        self.target_head(&it, tb, row0)
+        (w.items(&items), w)
     }
 
     /// Row copies between the streams-wide buffers: `(src buffer, row, dst buffer, row)`.
-    pub(super) fn copy_hidden(&mut self, items: &[(u32, u32, u32, u32)]) -> Result<()> {
-        if items.is_empty() {
-            return Ok(());
-        }
+    pub(super) fn hidden_words(
+        &self,
+        items: &[(u32, u32, u32, u32)],
+        cap: Option<usize>,
+    ) -> Result<(ItemsAt, Words)> {
         let items: Vec<Item> = items
             .iter()
             .map(|&(sb, sr, db, dr)| Item::new(sb, sr, db, dr))
             .collect();
         let mut w = Words::default();
-        let it = w.items(&items);
-        let tb = self.upload_table(B::Tb, &w)?;
+        Ok((w.items_to(&items, cap, "kept streams")?, w))
+    }
+
+    /// [`Self::hidden_words`]'s copies, uploaded and run at once (after a step's
+    /// read-back).
+    pub(super) fn copy_hidden(&mut self, items: &[(u32, u32, u32, u32)]) -> Result<()> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let (it, w) = self.hidden_words(items, None)?;
+        let tb = self.upload_table(&w)?;
         let bufs = self.hid_bufs();
         self.copy_groups(tb, &[(&it, self.dims.sw() as usize / 2, &bufs)])
     }
 
-    /// One depth's draws for `drafting` rows from the drafter's logits.
-    pub(super) fn draw(&mut self, rows: &[SampleRow], depth: usize, drafting: usize) -> Result<()> {
+    /// One depth's draw rows.
+    pub(super) fn draw_words(&self, rows: &[SampleRow]) -> (Arr, Words) {
         let mut w = Words::default();
-        let at = w.pod(rows);
-        let tb = self.upload_table(B::Tb, &w)?;
-        self.draw_depth(at, drafting, depth, tb)
+        (w.pod(rows), w)
     }
 
     /// The plain draws and chain acceptance.
-    pub(super) fn sample(
-        &mut self,
+    pub(super) fn sample_words(
+        &self,
         plain: &[SampleRow],
         targets: &[SampleRow],
         accept: &[(SampleRow, u32, u32)],
-        drafting: usize,
-    ) -> Result<()> {
+    ) -> (SampleAt, Words) {
         let mut w = Words::default();
         let rows: Vec<SampleRow> = accept.iter().map(|a| a.0).collect();
         let draft: Vec<u32> = (0..accept.len()).map(n32).collect();
-        let s = super::program::SampleAt {
+        let s = SampleAt {
             plain: w.pod(plain),
             targets: w.pod(targets),
             accept_rows: w.pod(&rows),
@@ -422,7 +673,86 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             accept_drafts: w.pod(&accept.iter().map(|a| a.2).collect::<Vec<u32>>()),
             accepts: accept.len(),
         };
-        let tb = self.upload_table(B::Tb, &w)?;
-        self.sample_step(&s, tb, drafting)
+        (s, w)
+    }
+
+    /// Runs `prog`'s operations from its table, uploaded once into the table ring.
+    pub(super) fn run_program(
+        &mut self,
+        prog: &Program,
+        chain_logits: &mut [Vec<Vec<f32>>],
+    ) -> Result<()> {
+        let base = self.upload_words(&prog.words)?;
+        self.run_ops(&prog.ops, base, chain_logits)
+    }
+
+    /// `ops` in order over their tables in the program's table at `base`: the launches of
+    /// their passes and nothing else, but for the drafter's logits a recording executor
+    /// reads back.
+    pub(super) fn run_ops(
+        &self,
+        ops: &[(Op, usize)],
+        base: u64,
+        chain_logits: &mut [Vec<Vec<f32>>],
+    ) -> Result<()> {
+        for (op, at) in ops {
+            if let Op::Record(rows) = op {
+                for &(d, row) in rows {
+                    chain_logits[d].push(self.drafter_logits(row)?);
+                }
+            } else {
+                self.launch_op(op, base + 4 * *at as u64)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// A pass's launches over its table at `tb`.
+    pub(super) fn launch_op(&self, op: &Op, tb: u64) -> Result<()> {
+        match op {
+            Op::Target(t) => self.target_forward(t, tb),
+            Op::Head(it, row0) => self.target_head(it, tb, *row0),
+            Op::Drafter(d) => self.drafter_forward(d, tb),
+            Op::Draw(rows, depth, drafting) => self.draw_depth(*rows, *drafting, *depth, tb),
+            Op::Hidden(it) => {
+                let bufs = self.hid_bufs();
+                self.copy_groups(tb, &[(it, self.dims.sw() as usize / 2, &bufs)])
+            }
+            Op::Sample(s, drafting) => self.sample_step(s, tb, *drafting),
+            Op::Record(_) => Err(CudaError::new("a read-back is no launch")),
+        }
+    }
+}
+
+/// One operation of a step's program: a pass over its table, or (recording only) a
+/// read of the drafter's logits rows `(drafting row, logits row)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Op {
+    Target(Box<TargetAt>),
+    Head(ItemsAt, u32),
+    Drafter(Box<DrafterAt>),
+    Draw(Arr, usize, usize),
+    Hidden(ItemsAt),
+    Sample(SampleAt, usize),
+    Record(Vec<(usize, usize)>),
+}
+
+/// A step's operations and their tables, laid end to end: every table is built before
+/// any launch, and uploaded once.
+#[derive(Default)]
+pub(super) struct Program {
+    pub ops: Vec<(Op, usize)>,
+    pub words: Vec<u32>,
+}
+
+/// Tables start at multiples of this many words.
+const OP_ALIGN: usize = 64;
+
+impl Program {
+    pub(super) fn push(&mut self, op: Op, w: Words) {
+        let at = self.words.len().next_multiple_of(OP_ALIGN);
+        self.words.resize(at, 0);
+        self.words.extend_from_slice(&w.w);
+        self.ops.push((op, at));
     }
 }

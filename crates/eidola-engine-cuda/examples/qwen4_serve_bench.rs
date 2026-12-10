@@ -3,8 +3,8 @@
 //!
 //!     qwen4_serve_bench <kernel dir> <checkpoint dir> <out.jsonl> <B|C>
 //!         [--executor cuda|cpu] [--concurrency 1,8,32,64] [--draft K]
-//!         [--profile fast|exact] [--graphs on|off] [--prompts prompts.json]
-//!         [--prefill-chunk N]
+//!         [--profile fast|exact] [--graphs on|off] [--path eager|direct|replay]
+//!         [--kv-gb G] [--prompts prompts.json] [--prefill-chunk N]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -17,11 +17,13 @@
 //!   turn's prompt (the prefix cache's to hit, with the output after it). Sampled at temperature 1,
 //!   top-p 0.95, top-k 20, a seed per turn.
 //!
-//! `--executor` picks what serves: `cuda` (the default) is the CUDA executor, which this
-//! build does not have, so it refuses; `cpu` is the reference executor on this machine's
-//! CPU, which runs the bench's whole flow on a small checkpoint (the model crate's
-//! `tests/fixtures/qwen4_tiny/`) without a GPU. `--profile` and `--graphs` are the CUDA
-//! executor's and are recorded in each line.
+//! `--executor` picks what serves: `cuda` (the default) is the CUDA executor on GPU 0 in
+//! `--profile`, its uniform decode steps replayed from graphs (`--graphs on`, the
+//! default), run eagerly (`off`), or by `--path` (`direct`: the graphs' launches without
+//! the graphs); its KV pool takes `--kv-gb` (by default 60) GB. `cpu` is the reference
+//! executor on this machine's CPU, which runs the bench's whole flow on a small
+//! checkpoint (the model crate's `tests/fixtures/qwen4_tiny/`) without a GPU. Profile,
+//! graphs and path are recorded in each line.
 //!
 //! The scheduler takes a step of 2,048 tokens and prefill chunks of `--prefill-chunk`
 //! positions (by default 256). Prompts come from `--prompts` (`{"b": [[ids]],
@@ -29,8 +31,9 @@
 //! reference's runs were: acceptance of drafts depends on the text), else seeded random
 //! ids below the model's vocabulary. One executor and engine serve every concurrency in
 //! turn. Each run is one JSON line: output and input tokens per second, the time to the
-//! first token, the decode rate per stream, the drafted tokens per step, and the steps
-//! each path ran.
+//! first token, the decode rate per stream, the drafted tokens per step, the steps each
+//! path ran, and the CUDA executor's graph captures and steps that fit a rung but ran
+//! eagerly.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -44,11 +47,16 @@ use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, SaltDeriver};
 use eidola_engine::spec::Bucket;
 use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
+use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::mimo::graph::CudaGraphs;
 use eidola_engine_cuda::profile::QwenProfile;
+use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
+use eidola_engine_cuda::qwen4::executor::{
+    DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
+};
 use eidola_engine_cuda::rungs::DecodeStats;
 use eidola_engine_model::WeightSet;
-use eidola_engine_model::qwen4::{Qwen4Model, Qwen4Weights, config_of};
+use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model, Qwen4Weights, config_of};
 use serde_json::json;
 
 /// The yardstick workloads.
@@ -201,6 +209,7 @@ struct Bench {
     draft: u32,
     profile: QwenProfile,
     graphs: CudaGraphs,
+    path: DecodePath,
     prefill_chunk: u32,
     executor: String,
     prompts: Option<serde_json::Value>,
@@ -220,8 +229,14 @@ fn ids_of(v: &serde_json::Value) -> Vec<u32> {
         .collect()
 }
 
-/// Serves every concurrency of the bench on `ex`, `stats` reading its steps per path.
-fn serve<E: Executor>(b: &Bench, ex: E, stats: impl Fn(&E) -> DecodeStats) {
+/// Serves every concurrency of the bench on `ex`, `stats` reading its steps per path and
+/// `extra` what else each line records of it.
+fn serve<E: Executor>(
+    b: &Bench,
+    ex: E,
+    stats: impl Fn(&E) -> DecodeStats,
+    extra: impl Fn(&E) -> serde_json::Value,
+) {
     let seats = u32::try_from(b.conc.iter().copied().max().unwrap_or(1).max(2))
         .unwrap_or_else(|_| fail("concurrency"));
     let mut eng = Engine::new(
@@ -378,7 +393,7 @@ fn serve<E: Executor>(b: &Bench, ex: E, stats: impl Fn(&E) -> DecodeStats) {
                 (l.last > f).then(|| (l.tokens.len() - 1) as f64 / (l.last - f))
             })
             .collect();
-        let line = json!({
+        let mut line = json!({
             "workload": b.workload, "executor": b.executor, "profile": b.profile.name(),
             "graphs": b.graphs.as_str(), "prefill_chunk": b.prefill_chunk,
             "draft": b.draft, "concurrency": c, "requests": done.len(),
@@ -393,7 +408,13 @@ fn serve<E: Executor>(b: &Bench, ex: E, stats: impl Fn(&E) -> DecodeStats) {
             "eager_steps": st.eager - stats0.eager,
             "direct_steps": st.direct - stats0.direct,
             "replayed_steps": st.replay - stats0.replay,
+            "path": format!("{:?}", b.path),
         });
+        if let (Some(l), serde_json::Value::Object(x)) =
+            (line.as_object_mut(), extra(eng.executor()))
+        {
+            l.extend(x);
+        }
         println!("{line}");
         lines.push(line.to_string());
         std::fs::write(&b.out, lines.join("\n") + "\n").unwrap_or_else(|e| fail(e));
@@ -407,10 +428,11 @@ fn main() {
         fail(
             "usage: qwen4_serve_bench <kernels> <checkpoint> <out.jsonl> <B|C> \
              [--executor cuda|cpu] [--concurrency L] [--draft K] [--profile fast|exact] \
-             [--graphs on|off] [--prompts F] [--prefill-chunk N]",
+             [--graphs on|off] [--path eager|direct|replay] [--kv-gb G] [--prompts F] \
+             [--prefill-chunk N]",
         );
     }
-    let (_kdir, ckpt, out, workload) = (
+    let (kdir, ckpt, out, workload) = (
         PathBuf::from(&args[1]),
         PathBuf::from(&args[2]),
         PathBuf::from(&args[3]),
@@ -453,10 +475,19 @@ fn main() {
         serde_json::from_slice(&std::fs::read(p).unwrap_or_else(|e| fail(e)))
             .unwrap_or_else(|e| fail(e))
     });
-    if executor != "cpu" {
-        if executor == "cuda" {
-            fail("this build has no Qwen4 CUDA executor (--executor cpu serves on the CPU)");
-        }
+    let path = match opt.get("path").map(String::as_str) {
+        None if graphs == CudaGraphs::On => DecodePath::Replay,
+        None => DecodePath::Eager,
+        Some("eager") => DecodePath::Eager,
+        Some("direct") => DecodePath::Direct,
+        Some("replay") => DecodePath::Replay,
+        Some(p) => fail(format!("path {p}: eager, direct or replay")),
+    };
+    let kv_gb: f64 = opt
+        .get("kv-gb")
+        .map_or(Ok(60.0), |s| s.parse())
+        .unwrap_or_else(|_| fail("kv-gb"));
+    if executor != "cpu" && executor != "cuda" {
         fail(format!("executor {executor}: cuda or cpu"));
     }
 
@@ -473,16 +504,72 @@ fn main() {
         .unwrap_or_else(|_| fail("a sequence length"));
     let block_size = 16u32;
     let conversation = wl.turns > 1;
+    let state_buffers = if conversation {
+        2 * seats + 8
+    } else {
+        seats + 8
+    };
+    let bench = Bench {
+        workload,
+        wl,
+        conc,
+        draft,
+        profile,
+        graphs,
+        path,
+        prefill_chunk,
+        executor: executor.clone(),
+        prompts,
+        vocab,
+        out,
+    };
+    if executor == "cuda" {
+        let blocks = kv_gb * 1e9 / block_bytes(model.config(), block_size, draft > 0) as f64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let num_blocks = (blocks as u32).max(2);
+        let cfg = Qwen4CudaExecutorConfig {
+            block_size,
+            num_blocks,
+            host_blocks: 0,
+            state_buffers,
+            host_state_buffers: 0,
+            num_state_slots: seats,
+            max_model_len,
+            buckets: vec![Bucket {
+                max_seqs: seats,
+                max_tokens: STEP_TOKENS,
+            }],
+            draft_tokens: draft,
+            sampleable_vocab_size: vocab,
+            strategy: StateStrategy::Live,
+            bf16_splits: BF16_SPLITS.to_vec(),
+            graphs: CudaGraphs::Off,
+            record: false,
+        };
+        let dev = eidola_engine_cuda::qwen4::cuda::open_profile(0, &KernelDir::new(&kdir), profile)
+            .unwrap_or_else(|e| fail(e));
+        let mut ex = Qwen4CudaExecutor::new(dev, &model, cfg).unwrap_or_else(|e| fail(e));
+        ex.set_decode_path(path).unwrap_or_else(|e| fail(e));
+        eprintln!(
+            "cuda executor ({}, {path:?}), draft {draft}, {num_blocks} KV blocks: loaded in {:.0} s",
+            bench.profile.name(),
+            t.elapsed().as_secs_f64()
+        );
+        serve(&bench, ex, Qwen4CudaExecutor::decode_stats, |e| {
+            json!({
+                "graph_captures": e.graph_captures(),
+                "rung_misfits": e.rung_misfits(),
+                "kv_blocks": num_blocks,
+            })
+        });
+        return;
+    }
     let ex_cfg = Qwen4CpuExecutorConfig {
         block_size,
         // Every seat's longest sequence, the cached turns of a conversation besides.
         num_blocks: (1 + u32::from(conversation)) * seats * max_model_len.div_ceil(block_size) + 1,
         host_blocks: 0,
-        state_buffers: if conversation {
-            2 * seats + 8
-        } else {
-            seats + 8
-        },
+        state_buffers,
         host_state_buffers: 0,
         num_state_slots: seats,
         max_model_len,
@@ -499,20 +586,29 @@ fn main() {
         "{executor} executor, draft {draft}: loaded in {:.0} s",
         t.elapsed().as_secs_f64()
     );
-    let bench = Bench {
-        workload,
-        wl,
-        conc,
-        draft,
-        profile,
-        graphs,
-        prefill_chunk,
-        executor,
-        prompts,
-        vocab,
-        out,
+    serve(&bench, ex, |_| DecodeStats::default(), |_| json!({}));
+}
+
+/// The device bytes of a KV block: the target's attention layers' keys and values and
+/// their indexer keys (each group of positions' raw keys and its compressed one), and the
+/// drafter's layer alike with the block's tap (one stream-width row) when drafting.
+fn block_bytes(c: &Qwen4Config, block_size: u32, drafting: bool) -> usize {
+    let bs = block_size as usize;
+    let attn = c
+        .layers
+        .iter()
+        .filter(|l| l.kind == eidola_engine_model::qwen4::LayerKind::Attention)
+        .count();
+    let g = c.indexer.group;
+    let layer = |layers: usize| {
+        layers * 2 * bs * c.attention.num_kv_heads * c.attention.head_dim * 2
+            + bs / g * layers * (g + 1) * c.indexer.head_dim * 2
     };
-    serve(&bench, ex, |_| DecodeStats::default());
+    let mut b = layer(attn);
+    if drafting {
+        b += layer(1) + c.stream_width() * 2;
+    }
+    b
 }
 
 #[cfg(test)]
@@ -554,6 +650,25 @@ mod tests {
         assert!((input as f64 / (c.turns * out) as f64 - 27.5).abs() < 1e-9);
         assert!((reused as f64 / input as f64 - 0.75).abs() < 1e-9);
         assert_eq!(c.longest(), prompts[c.turns - 1] + out);
+    }
+
+    /// Drafting adds the drafter's one attention layer (keys, values and indexer keys) and
+    /// the block's tap, one stream-width row of BF16.
+    #[test]
+    fn a_drafting_block_holds_one_tap() {
+        let c = Qwen4Config::from_json_bytes(
+            include_bytes!("../../eidola-engine-model/tests/fixtures/qwen4_tiny/config.json"),
+            "config.json",
+        )
+        .expect("the fixture's config");
+        let bs = 8usize;
+        let g = c.indexer.group;
+        let layer = 2 * bs * c.attention.num_kv_heads * c.attention.head_dim * 2
+            + bs / g * (g + 1) * c.indexer.head_dim * 2;
+        assert_eq!(
+            block_bytes(&c, 8, true) - block_bytes(&c, 8, false),
+            layer + c.stream_width() * 2
+        );
     }
 
     #[test]

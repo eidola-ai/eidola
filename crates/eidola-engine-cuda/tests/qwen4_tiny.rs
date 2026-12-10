@@ -1,12 +1,14 @@
 //! The Qwen4 CUDA executor in its exact profile on a GPU, held to the CPU reference
 //! executor step for step through the real engine: the scenarios of `tests/qwen4_host.rs`
-//! (`qwen4_common::scenarios`). Skipped, saying why, without a device or
+//! (`qwen4_common::scenarios`), eagerly, and with uniform decode steps padded to their
+//! rungs both launched directly and replayed from graphs. Skipped, saying why, without a device or
 //! `EIDOLA_ENGINE_KERNELS_DIR`.
 
 mod qwen4_common;
 
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
+use eidola_engine_cuda::qwen4::executor::DecodePath;
 use qwen4_common::scenarios;
 
 fn device(dir: &str) -> CudaDevice {
@@ -41,4 +43,15 @@ fn qwen4_tiny_scenarios_on_the_device() {
     eprintln!("ok      drafts_across_flushes");
     scenarios::drafts_across_scrubs(&make);
     eprintln!("ok      drafts_across_scrubs");
+    for path in [DecodePath::Direct, DecodePath::Replay] {
+        let n = qwen4_common::pair::on_path(path, || {
+            scenarios::chunkings(&make);
+            scenarios::drafts_across_flushes(&make);
+            scenarios::drafts_across_scrubs(&make);
+            scenarios::past_the_budget(&make);
+            scenarios::hits_and_pressure(&make);
+        });
+        assert!(n > 0, "{path:?}: no step ran on a rung");
+        eprintln!("ok      the same on rungs, {path:?} ({n} rung steps)");
+    }
 }

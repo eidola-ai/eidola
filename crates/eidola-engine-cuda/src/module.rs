@@ -304,19 +304,41 @@ impl Kernel {
         grid: [u32; 3],
         args: &mut [*mut c_void],
     ) -> Result<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.launch_with(stream, grid, args, false) }
+    }
+
+    /// [`Kernel::launch`] with programmatic dependent launch: the kernel's blocks may
+    /// be scheduled before the kernel ahead of it on the stream has finished, so the
+    /// kernel must wait on that grid in its own code (`griddepcontrol.wait`) before it
+    /// reads anything the grid wrote.
+    ///
+    /// # Safety
+    ///
+    /// [`Kernel::launch`]'s, and every entry of the kernel waits on the grids it
+    /// depends on before reading their outputs.
+    pub unsafe fn launch_dependent(
+        &self,
+        stream: &CudaStream,
+        grid: [u32; 3],
+        args: &mut [*mut c_void],
+    ) -> Result<()> {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.launch_with(stream, grid, args, true) }
+    }
+
+    unsafe fn launch_with(
+        &self,
+        stream: &CudaStream,
+        grid: [u32; 3],
+        args: &mut [*mut c_void],
+        dependent: bool,
+    ) -> Result<()> {
         // The current context is per thread: whichever thread launches binds
         // the module's own.
         self.loaded.ctx.bind_to_thread()?;
         let m = &self.meta;
-        let mut attrs = Vec::with_capacity(1);
-        if m.cluster != [1, 1, 1] {
-            let mut attr: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
-            attr.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
-            attr.value.clusterDim.x = m.cluster[0];
-            attr.value.clusterDim.y = m.cluster[1];
-            attr.value.clusterDim.z = m.cluster[2];
-            attrs.push(attr);
-        }
+        let mut attrs = launch_attributes(m, dependent);
         let config = sys::CUlaunchConfig {
             gridDimX: grid[0],
             gridDimY: grid[1],
@@ -338,9 +360,69 @@ impl Kernel {
     }
 }
 
+/// A launch's attributes: the contract's cluster shape when it has one, and with
+/// `dependent` programmatic stream serialisation.
+fn launch_attributes(m: &KernelMeta, dependent: bool) -> Vec<sys::CUlaunchAttribute> {
+    let mut attrs = Vec::with_capacity(2);
+    if m.cluster != [1, 1, 1] {
+        // SAFETY: an all-zero attribute is a valid value of the C struct.
+        let mut attr: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
+        attr.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION;
+        attr.value.clusterDim.x = m.cluster[0];
+        attr.value.clusterDim.y = m.cluster[1];
+        attr.value.clusterDim.z = m.cluster[2];
+        attrs.push(attr);
+    }
+    if dependent {
+        // SAFETY: as above.
+        let mut attr: sys::CUlaunchAttribute = unsafe { std::mem::zeroed() };
+        attr.id = sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+        attr.value.programmaticStreamSerializationAllowed = 1;
+        attrs.push(attr);
+    }
+    attrs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dependent launch carries programmatic stream serialisation besides the
+    /// contract's cluster; an ordinary launch carries the cluster alone.
+    #[test]
+    fn dependent_launches_allow_programmatic_serialisation() {
+        let meta = |cluster| KernelMeta {
+            block: [128, 1, 1],
+            dynamic_smem_bytes: 0,
+            cluster,
+            params_bytes: 64,
+        };
+        let ids = |m: &KernelMeta, dependent| -> Vec<(sys::CUlaunchAttributeID, i32)> {
+            launch_attributes(m, dependent)
+                .iter()
+                .map(|a| {
+                    // SAFETY: the value read is the member the attribute's id names
+                    // (a cluster's first word, or the serialisation flag).
+                    let v = unsafe {
+                        if a.id == sys::CUlaunchAttributeID::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION {
+                            i32::try_from(a.value.clusterDim.x).unwrap()
+                        } else {
+                            a.value.programmaticStreamSerializationAllowed
+                        }
+                    };
+                    (a.id, v)
+                })
+                .collect()
+        };
+        use sys::CUlaunchAttributeID::{
+            CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION as CLUSTER,
+            CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION as PDL,
+        };
+        assert!(ids(&meta([1, 1, 1]), false).is_empty());
+        assert_eq!(ids(&meta([1, 1, 1]), true), [(PDL, 1)]);
+        assert_eq!(ids(&meta([2, 1, 1]), false), [(CLUSTER, 2)]);
+        assert_eq!(ids(&meta([2, 1, 1]), true), [(CLUSTER, 2), (PDL, 1)]);
+    }
 
     fn cubin(name: &str) -> &'static Cubin {
         Manifest::embedded()
