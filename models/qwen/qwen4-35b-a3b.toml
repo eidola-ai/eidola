@@ -212,5 +212,17 @@ input_per_m = 0.06
 output_per_m = 0.36
 cached_input_per_m = 0.003
 
+[[price.prompt_tiers]]
+prompt_tokens_gte = 131072
+input_per_m = 0.41
+cached_input_per_m = 0.0205
+output_per_m = 0.91
+
+[[price.prompt_tiers]]
+prompt_tokens_gte = 524288
+input_per_m = 0.63
+cached_input_per_m = 0.0315
+output_per_m = 1.63
+
 [lifecycle]
 status = "current"

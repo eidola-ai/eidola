@@ -52,7 +52,7 @@ Moving a tag is editing two files in one change: removing it from the old row an
 
 ## Prompt-length tiers
 
-A per-token price may include up to two `[[price.prompt_tiers]]` tables. No model in the current catalog declares tiers. For example, a tier has this shape:
+A per-token price may include up to two `[[price.prompt_tiers]]` tables. For example, a tier has this shape:
 
 ```toml
 [[price.prompt_tiers]]
@@ -61,6 +61,8 @@ input_per_m = 3.60
 cached_input_per_m = 0.90
 output_per_m = 11.50
 ```
+
+Qwen4-35B-A3B declares two tiers. A request whose prompt is below 131,072 tokens pays the base price: $0.06 per million input tokens, $0.003 per million cached input tokens and $0.36 per million output tokens. From 131,072 prompt tokens it pays $0.41, $0.0205 and $0.91; from 524,288, $0.63, $0.0315 and $1.63. The other models declare none.
 
 Thresholds are in real prompt tokens, as counted by the engine. They are inclusive, positive, strictly increasing and no greater than `capabilities.context_length`. Rates are finite and non-negative USD per million tokens. Each tier supplies its own input and output rates; it must supply a cached-input rate exactly when the base price does, and that rate cannot exceed the tier's input rate. Tiers are refused beside `per_request`. Unknown fields, missing rates, repeated or unordered thresholds, and more than two tiers are refused at build time. Rates need not increase across tiers.
 

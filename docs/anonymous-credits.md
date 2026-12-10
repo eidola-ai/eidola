@@ -98,7 +98,7 @@ An account-based service can run your prompt first and bill your account after i
 
 ### Prompt-length tiers
 
-A model can publish up to two prompt-length thresholds with replacement prompt, cached-prompt and completion rates. Thresholds are in real prompt tokens, as counted by the engine. The last inclusive threshold reached replaces all three rates for the whole request. These are whole-request prices, not marginal bands. The current catalog declares no tiers.
+A model can publish up to two prompt-length thresholds with replacement prompt, cached-prompt and completion rates. Thresholds are in real prompt tokens, as counted by the engine. The last inclusive threshold reached replaces all three rates for the whole request. These are whole-request prices, not marginal bands. In the current catalog, Qwen4-35B-A3B declares two tiers, from 131,072 and from 524,288 prompt tokens; the other models declare none.
 
 Both your app and the gateway compute the hold from the same request-fixed upper bound: the shared byte contract's chargeable prompt count (including messages, reasoning and tools), or, when the request declares a cached prefix, its cached tokens plus its new-token budget. They price the full bound and maximum output at the base rates and at each tier whose threshold is at or below that bound, then hold the largest result. Each candidate includes the request fee and rounds each token term up separately to whole credits. Rates from different tiers are never combined. This also covers tiers with decreasing rates.
 
