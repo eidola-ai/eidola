@@ -2350,8 +2350,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.linear(self.s(B::Hin), items.items, &self.weights.head, out, true)
     }
 
-    /// One depth's greedy proposals for every drafting row (`rows`, in the table) from the
-    /// drafter's logits, into that depth's lanes and draft distributions.
+    /// One depth's proposals for every drafting row (`rows`, in the table, each with the
+    /// drafted position and the parameters it is drawn with: the request's at the first
+    /// depth, `sampling::propose`, greedy deeper) from the drafter's logits, into that
+    /// depth's lanes and draft distributions.
     pub(super) fn draw_depth(
         &self,
         rows: Arr,

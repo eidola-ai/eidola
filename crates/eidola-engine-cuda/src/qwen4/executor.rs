@@ -13,7 +13,11 @@
 //!    row has one host token), from the target's streams at `p - 1` kept by an earlier
 //!    step; the first drafts drawn.
 //! 3. The draft chain, depth by depth over the drafting rows, each depth's drafts drawn on
-//!    the device into the target's table.
+//!    the device into the target's table. The first draft, for `p + 1`, is drawn from
+//!    the drafter's logits with the row's own sampling parameters at that position, the
+//!    shared sampler's draw with the uniform the target's sample there uses
+//!    (`sampling::propose`; greedy rows: the argmax); the deeper drafts are the
+//!    drafter's argmax.
 //! 4. **The target over every row's host tokens and drafts**, in one pass: per DeltaNet
 //!    layer the recurrence from each row's source, storing every named state write and
 //!    the state after the host tokens (not the drafts) into the slot's live image; per
@@ -1935,7 +1939,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 .enumerate()
                 .map(|(d, &i)| {
                     let r = &rows[i];
-                    crate::sampler::SampleRow::new(&SamplingParams::greedy(), r.p() + 1, n32(al(d)))
+                    crate::sampler::SampleRow::new(&r.params, r.p() + 1, n32(al(d)))
                 })
                 .collect();
             if self.cfg.record {

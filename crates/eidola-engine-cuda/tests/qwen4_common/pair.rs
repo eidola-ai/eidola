@@ -685,6 +685,8 @@ pub struct Harness<D: Qwen4Device> {
     pub now: u64,
     pub outputs: HashMap<u64, Vec<u32>>,
     pub finished: HashMap<u64, FinishReason>,
+    /// Each finished request's prompt tokens served from the prefix cache.
+    pub cached: HashMap<u64, u32>,
 }
 
 impl<D: Qwen4Device> Harness<D> {
@@ -742,6 +744,7 @@ impl<D: Qwen4Device> Harness<D> {
             now: 0,
             outputs: HashMap::new(),
             finished: HashMap::new(),
+            cached: HashMap::new(),
         }
     }
 
@@ -769,6 +772,7 @@ impl<D: Qwen4Device> Harness<D> {
             self.outputs.entry(e.id).or_default().extend(&e.tokens);
             if let Some(f) = e.finish {
                 assert!(self.finished.insert(e.id, f).is_none(), "finished twice");
+                self.cached.insert(e.id, e.cached_prompt_tokens);
             }
         }
         self.check();
