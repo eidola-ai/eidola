@@ -54,6 +54,19 @@
 //! ([`DecodePath::Replay`]), recaptured whenever a scratch buffer has moved. Padding rows
 //! write and read only the pad slot and the pad block, and their draws read the first
 //! row's logits, so a real row's values are the same on every path.
+//!
+//! **Chunked spans.** In the fast profile with [`Qwen4CudaExecutorConfig::span_hybrid`],
+//! the executor declares a chunk grid of [`CHUNK`] positions
+//! ([`Executor::chunk_grid`]), and the engine marks the rows of each request's chunked
+//! prompt spans. Such a row starts on the grid, from its source with nothing folded,
+//! stores its state only at grid points and its end, and never drafts; per DeltaNet layer
+//! its positions go to the chunked forward ([`super::gdn_chunk`]) as one piece, read
+//! where the staging left them, while every other row's go to the serial recurrence. The
+//! two launches write disjoint outputs and states, so with
+//! [`Qwen4CudaExecutorConfig::dn_overlap`] the recurrence runs on a side stream beside
+//! the chunked forward ([`super::device::Qwen4Kernels::q4_fork`]) with the same bits. A chunked piece's
+//! values depend only on its positions and the state at its grid point, not on how the
+//! step was cut or batched. Steps with chunked rows never run on a decode rung.
 
 #[path = "plan.rs"]
 mod plan;
@@ -83,6 +96,7 @@ use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model};
 use super::abi::{HIDDEN_MAX, TAPS_MAX};
 use super::cutlass::{bf16_form_in, bf16_kind_in};
 use super::device::Qwen4Device;
+use super::gdn_chunk::{self, CHUNK};
 use super::host_times::{HostTimes, IDLE_BETWEEN, Stage};
 use super::weights::{Bf16W, BlockW, DevWeights, LayerW, MixerW};
 use crate::deltanet::KEY_DIM;
@@ -142,6 +156,13 @@ pub struct Qwen4CudaExecutorConfig {
     /// ([`Qwen4CudaExecutor::take_records`]), for the tests against the reference
     /// executor's records.
     pub record: bool,
+    /// Runs requests' chunked prompt spans on the chunked DeltaNet forward (the module's
+    /// "Chunked spans"): the fast profile only, with the live state strategy, a block size
+    /// dividing [`CHUNK`] and the DeltaNet's widths the chunked forward takes.
+    pub span_hybrid: bool,
+    /// With [`Self::span_hybrid`], runs the serial recurrence on a side stream beside the
+    /// chunked forward in steps that have both.
+    pub dn_overlap: bool,
 }
 
 /// One drafting row of one step (with [`Qwen4CudaExecutorConfig::record`]).
@@ -389,6 +410,60 @@ fn check_fast(w: &DevWeights, splits: &[((u32, u32), u32)]) -> Result<usize> {
 /// The model's dimensions as the kernels take them, from its configuration alone: the
 /// stacked projections' widest rows ([`super::weights`]), and tables covering every group
 /// of a `max_model_len` sequence. The executor refuses weights whose shapes differ.
+/// Whether a model of `c` has the DeltaNet widths the chunked forward takes, so that its
+/// executor can run chunked spans ([`Qwen4CudaExecutorConfig::span_hybrid`]).
+pub fn chunked_widths(c: &Qwen4Config) -> bool {
+    let d = &c.deltanet;
+    (d.num_k_heads, d.num_v_heads, d.k_head_dim, d.v_head_dim)
+        == (
+            gdn_chunk::KEY_HEADS as usize,
+            gdn_chunk::VALUE_HEADS as usize,
+            KEY_DIM as usize,
+            gdn_chunk::VALUE_DIM as usize,
+        )
+}
+
+/// Refuses a chunk grid the executor cannot keep: [`Qwen4CudaExecutorConfig::span_hybrid`]
+/// outside the fast profile, without the live state strategy, with a block size that does
+/// not divide [`CHUNK`], or over DeltaNet widths the chunked forward does not take; and
+/// [`Qwen4CudaExecutorConfig::dn_overlap`] without it.
+fn check_hybrid(cfg: &Qwen4CudaExecutorConfig, d: &Dims, fast: bool) -> Result<()> {
+    if cfg.dn_overlap && !cfg.span_hybrid {
+        return Err(CudaError::new(
+            "the recurrence's overlap is the chunked spans'",
+        ));
+    }
+    if !cfg.span_hybrid {
+        return Ok(());
+    }
+    if !fast {
+        return Err(CudaError::new("chunked spans are the fast profile's"));
+    }
+    if cfg.strategy != StateStrategy::Live {
+        return Err(CudaError::new("chunked spans need the live state strategy"));
+    }
+    if cfg.block_size == 0 || !CHUNK.is_multiple_of(cfg.block_size) {
+        return Err(CudaError::new(format!(
+            "chunked spans need a block size dividing {CHUNK}, not {}",
+            cfg.block_size
+        )));
+    }
+    let widths = (d.k_heads, d.v_heads, d.k_dim, d.v_dim);
+    let want = (
+        gdn_chunk::KEY_HEADS,
+        gdn_chunk::VALUE_HEADS,
+        KEY_DIM,
+        gdn_chunk::VALUE_DIM,
+    );
+    if widths != want {
+        return Err(CudaError::new(format!(
+            "chunked spans need the DeltaNet's (key heads, value heads, key dim, value dim) \
+             {want:?}, not {widths:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn dims_of(c: &Qwen4Config, cfg: &Qwen4CudaExecutorConfig) -> Result<Dims> {
     let (a, d, ix, m, ng) = (&c.attention, &c.deltanet, &c.indexer, &c.moe, &c.ngram);
     let dn_layers = c
@@ -846,6 +921,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 0
             }
         );
+        check_hybrid(&cfg, &dims, fast)?;
         let need_bound = scratch::need_bound(&dims, &cfg, fast)?;
         let table_words_bound = scratch::step_table_words(&dims, &cfg, &need_bound);
         let ring_bytes = scratch::table_ring_bytes(table_words_bound);
@@ -1133,6 +1209,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             drafts: 0,
             tail_from: u32::MAX,
             kv: false,
+            chunked: false,
         };
         self.had_rows = true;
         let runs = [run];
@@ -1264,6 +1341,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 drafts: 0,
                 tail_from: 0,
                 kv: true,
+                chunked: step.aux.chunked.get(i).copied().unwrap_or(false),
             },
             context,
             toks,
@@ -1331,6 +1409,22 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         row.run.src = src;
         row.run.src_pos = src_pos;
         row.run.tail_from = row.new_base.1;
+        if row.run.chunked {
+            assert!(
+                row.c.is_multiple_of(CHUNK) && src_pos == row.c && row.k == 0,
+                "slot {slot}: a chunked row at {} from {src_pos} with {} drafts",
+                row.c,
+                row.k
+            );
+            let e = row.e();
+            assert!(
+                row.run
+                    .writes
+                    .iter()
+                    .all(|&(len, _)| len == e || len.is_multiple_of(CHUNK)),
+                "slot {slot}: a chunked row's state write off the grid"
+            );
+        }
         if self.cfg.draft_tokens > 0 && row.c >= 1 {
             row.hidden_before = Some(self.hidden_before(slot, row.c - 1));
         }
@@ -1470,6 +1564,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             step.seqs.len() * self.spec.token_history as usize,
             "every row carries its token history"
         );
+        assert!(
+            step.aux.chunked.is_empty() || step.aux.chunked.len() == step.seqs.len(),
+            "chunked rows marked for some rows"
+        );
+        assert!(
+            self.cfg.span_hybrid || !step.aux.chunked.contains(&true),
+            "a chunked row without a chunk grid"
+        );
         let mut by_row: HashMap<u32, Vec<StateWrite>> = HashMap::new();
         let mut written = HashSet::new();
         for w in &step.aux.state_writes {
@@ -1592,6 +1694,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 drafts: 0,
                 tail_from: u32::MAX,
                 kv: true,
+                chunked: false,
             },
             context,
             new_base: (NULL_STATE, u32::MAX),
@@ -1634,9 +1737,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     fn rung_for(&self, rows: &[Row]) -> Option<usize> {
         let drafting = self.cfg.draft_tokens > 0;
         let w = rows.first()?.k;
-        let uniform = rows
-            .iter()
-            .all(|r| r.toks.len() == 1 && r.sample && r.k == w && (!drafting || r.c >= 1));
+        let uniform = rows.iter().all(|r| {
+            r.toks.len() == 1 && r.sample && r.k == w && (!drafting || r.c >= 1) && !r.run.chunked
+        });
         if !uniform {
             return None;
         }
@@ -2401,6 +2504,10 @@ impl<D: Qwen4Device> Drop for Qwen4CudaExecutor<D> {
 impl<D: Qwen4Device> Executor for Qwen4CudaExecutor<D> {
     fn spec(&self) -> &ModelSpec {
         &self.spec
+    }
+
+    fn chunk_grid(&self) -> Option<u32> {
+        self.cfg.span_hybrid.then_some(CHUNK)
     }
 
     fn execute(&mut self, step: &StepInput) -> std::result::Result<StepOutput, ExecutorError> {

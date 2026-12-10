@@ -8,6 +8,7 @@
 //!         [--max-model-len N] [--kv-blocks N] [--state-buffers N] [--host-blocks N]
 //!         [--host-state-buffers N] [--layers N] [--output-spread S] [--overlap on|off]
 //!         [--seats N] [--idle-clock on|off] [--pinned-tables on|off]
+//!         [--hybrid on|off] [--dn-overlap on|off]
 //!
 //! The workloads are `scripts/qwen4_workloads.json`:
 //!
@@ -53,6 +54,11 @@
 //! every seat's longest sequence (twice in conversations) unless `--kv-blocks`.
 //! `--overlap off` has the CUDA executor build every table of an eager step before its
 //! first launch, rather than launch each pass as its table is built (`on`, the default).
+//! `--hybrid on` runs the CUDA executor's chunked prompt spans (fast profile only): every
+//! prompt position outside a turn's generated spans on the chunked DeltaNet forward, on
+//! the 64-position grid; `--dn-overlap off` keeps the serial recurrence in line with it
+//! rather than on a side stream (`on`, the default with `--hybrid on`). A later turn of a
+//! conversation marks the earlier turns' generated tokens as such, whatever `--hybrid`.
 //! `--pinned-tables off` copies each table to the device from pageable memory as it is
 //! built, rather than through the table ring's page-locked mirror (`on`, the default).
 //! `--idle-clock on` times the device's waits on the host (the executor's idle clock):
@@ -286,17 +292,20 @@ impl Lcg {
     }
 }
 
-/// A turn waiting to be submitted: its conversation, its turn index and its prompt.
+/// A turn waiting to be submitted: its conversation, its turn index, its prompt and the
+/// earlier turns' generated spans in it.
 struct Pending {
     conv: usize,
     turn: usize,
     prompt: Vec<u32>,
+    spans: Vec<std::ops::Range<u32>>,
 }
 
 struct Live {
     conv: usize,
     turn: usize,
     prompt: Vec<u32>,
+    spans: Vec<std::ops::Range<u32>>,
     submitted: f64,
     first: Option<f64>,
     last: f64,
@@ -418,6 +427,7 @@ fn serve<E: Executor>(
                 conv,
                 turn: 0,
                 prompt: first,
+                spans: Vec::new(),
             });
         }
         let stats0 = stats(eng.executor());
@@ -450,7 +460,7 @@ fn serve<E: Executor>(
                     sampling,
                     max_tokens: output_of(wl.out_of(p.conv), b.output_spread, seed),
                     required_cached_tokens: 0,
-                    generated_spans: Vec::new(),
+                    generated_spans: p.spans.clone(),
                     stop_token_ids: Vec::new(),
                     cache: CacheScope::Keyed(key),
                 })
@@ -461,6 +471,7 @@ fn serve<E: Executor>(
                         conv: p.conv,
                         turn: p.turn,
                         prompt: p.prompt,
+                        spans: p.spans,
                         submitted: t0.elapsed().as_secs_f64(),
                         first: None,
                         last: 0.0,
@@ -493,11 +504,15 @@ fn serve<E: Executor>(
                     if l.turn + 1 < wl.turns {
                         let mut prompt = l.prompt.clone();
                         prompt.extend(&l.tokens);
+                        let mut spans = l.spans.clone();
+                        let at = |n: usize| u32::try_from(n).unwrap_or_else(|_| fail("a position"));
+                        spans.push(at(l.prompt.len())..at(prompt.len()));
                         prompt.extend(&later[l.conv][l.turn]);
                         queue.push_back(Pending {
                             conv: l.conv,
                             turn: l.turn + 1,
                             prompt,
+                            spans,
                         });
                     }
                     done.push(l);
@@ -647,7 +662,7 @@ fn main() {
              [--prefill-chunk N] [--step-tokens N] [--max-model-len N] [--kv-blocks N] \
              [--state-buffers N] [--host-blocks N] [--host-state-buffers N] [--layers N] \
              [--output-spread S] [--overlap on|off] [--seats N] [--idle-clock on|off] \
-             [--pinned-tables on|off]",
+             [--pinned-tables on|off] [--hybrid on|off] [--dn-overlap on|off]",
         );
     }
     let (kdir, ckpt, out, workload) = (
@@ -686,6 +701,17 @@ fn main() {
         "off" => false,
         _ => fail("overlap: on or off"),
     };
+    let hybrid = match opt.get("hybrid").map_or("off", String::as_str) {
+        "on" => true,
+        "off" => false,
+        _ => fail("hybrid: on or off"),
+    };
+    let dn_overlap = hybrid
+        && match opt.get("dn-overlap").map_or("on", String::as_str) {
+            "on" => true,
+            "off" => false,
+            _ => fail("dn-overlap: on or off"),
+        };
     let pinned_tables = match opt.get("pinned-tables").map_or("on", String::as_str) {
         "on" => true,
         "off" => false,
@@ -732,6 +758,9 @@ fn main() {
         .unwrap_or_else(|_| fail("kv-gb"));
     if executor != "cpu" && executor != "cuda" {
         fail(format!("executor {executor}: cuda or cpu"));
+    }
+    if hybrid && (executor != "cuda" || profile != QwenProfile::Fast) {
+        fail("hybrid: the CUDA executor's fast profile only");
     }
 
     let t = Instant::now();
@@ -827,6 +856,8 @@ fn main() {
             bf16_splits: BF16_SPLITS.to_vec(),
             graphs: CudaGraphs::Off,
             record: false,
+            span_hybrid: hybrid,
+            dn_overlap,
         };
         let dev = eidola_engine_cuda::qwen4::cuda::open_profile(0, &KernelDir::new(&kdir), profile)
             .unwrap_or_else(|e| fail(e));
@@ -865,6 +896,8 @@ fn main() {
                 "host_cpu": cpu,
                 "host_times": host_times_json(&run),
                 "overlap": if overlap { "on" } else { "off" },
+                "hybrid": if hybrid { "on" } else { "off" },
+                "dn_overlap": if dn_overlap { "on" } else { "off" },
                 "pinned_tables": if pinned_tables { "on" } else { "off" },
                 "idle_clock": if idle_clock { "on" } else { "off" },
                 "device_idle": by_stage,

@@ -19,6 +19,7 @@
 use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
+use super::gdn_chunk::{GdnChunkParams, Slice, gdn_chunk_grid};
 use super::kernels::*;
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::deltanet::{DnRecParams, dn_rec_grid};
@@ -109,6 +110,31 @@ impl Qwen4Kernels for HostDevice {
     unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { self.q4_dn_rec(p) }
+    }
+    unsafe fn q4_gdn_chunk(&self, p: &GdnChunkParams, slice: Slice) -> Result<()> {
+        if p.piece_count == 0 {
+            return Ok(());
+        }
+        if self.profile() != QwenProfile::Fast {
+            return Err(CudaError::new("the chunked forward is the fast profile's"));
+        }
+        self.run("qwen4_gdn_chunk", p, gdn_chunk_grid(p, slice))
+    }
+    unsafe fn q4_fork(&self) -> Result<()> {
+        self.order("fork")
+    }
+    unsafe fn q4_dn_rec_side(&self, p: &DnRecParams, short: bool) -> Result<()> {
+        // SAFETY: the caller's; the host runs every launch in order.
+        unsafe {
+            if short {
+                self.q4_dn_rec_short(p)
+            } else {
+                self.q4_dn_rec(p)
+            }
+        }
+    }
+    unsafe fn q4_join(&self) -> Result<()> {
+        self.order("join")
     }
     unsafe fn q4_dn_widen(&self, p: &DnWidenParams) -> Result<()> {
         if p.heads == 0 {

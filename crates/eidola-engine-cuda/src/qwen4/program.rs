@@ -30,6 +30,7 @@ use super::super::cutlass::{
     Bf16Route, ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_form_in, bf16_kind_in,
     bf16_route, skinny_params,
 };
+use super::super::gdn_chunk::{GdnChunkParams, slice_for};
 use super::super::kernels::mixer_up_grid;
 use super::super::list::{
     Gather, ListAttnArgs, ListPagesArgs, PagesAttnArgs, list_layer, partials_per_query, pool_rows,
@@ -741,8 +742,13 @@ pub(super) struct TargetAt {
     pub rows: usize,
     pub tokens: Arr,
     pub contexts: Arr,
+    /// The serial recurrence's runs, and their staged positions.
     pub seqs: Arr,
     pub runs: usize,
+    pub rec_staged: usize,
+    /// The chunked rows' pieces for the chunked forward.
+    pub pieces: Arr,
+    pub piece_count: usize,
     pub window: Arr,
     pub staged: usize,
     pub stage_conv: ItemsAt,
@@ -1767,19 +1773,47 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             out.o_rows = a(at.o_rows.src_row);
             out.o_count = Self::rows_of(self.buf_bytes(B::Do), vdim * 4);
         }
+        let chunk = GdnChunkParams {
+            pieces: a(at.pieces),
+            q: rec.q,
+            k: rec.k,
+            v: rec.v,
+            beta: rec.beta,
+            alpha: rec.alpha,
+            out: rec.out,
+            state_offset: rec.state_offset,
+            piece_count: n32(at.piece_count),
+            ..GdnChunkParams::default()
+        };
         // SAFETY: the staged arrays hold the pass's positions; every state address in the
-        // sequences is a live image or a state buffer; the items name rows of their
-        // buffers, which the kernels bound. Both forms of each profile's recurrence
-        // compute the same bits. Each launch waits on the grid before it, so the copies
-        // after the recurrence write the rows the step read only once it has run.
+        // sequences and pieces is a live image or a state buffer; the items name rows of
+        // their buffers, which the kernels bound. Both forms of each profile's recurrence
+        // compute the same bits, and the chunked forward's bits are the same at every
+        // slice width. Each launch waits on the grid before it, so the copies after the
+        // recurrence write the rows the step read only once it has run; the recurrence and
+        // the chunked forward read the staged rows `dn_in` wrote and write disjoint output
+        // rows and states, so on a side stream the recurrence waits only for `dn_in`, and
+        // `dn_out` waits for both.
         unsafe {
             self.dev.q4_dn_in(&dn_in)?;
-            let short = at.staged <= DN_SHORT_RUN * at.runs;
-            match (self.fast, short) {
-                (false, true) => self.dev.dn_rec_short(&rec)?,
-                (false, false) => self.dev.dn_rec(&rec)?,
-                (true, true) => self.dev.q4_dn_rec_short(&rec)?,
-                (true, false) => self.dev.q4_dn_rec(&rec)?,
+            let short = at.rec_staged <= DN_SHORT_RUN * at.runs;
+            let side = self.cfg.dn_overlap && at.piece_count > 0 && at.runs > 0;
+            if side {
+                self.dev.q4_fork()?;
+                self.dev.q4_dn_rec_side(&rec, short)?;
+            } else {
+                match (self.fast, short) {
+                    (false, true) => self.dev.dn_rec_short(&rec)?,
+                    (false, false) => self.dev.dn_rec(&rec)?,
+                    (true, true) => self.dev.q4_dn_rec_short(&rec)?,
+                    (true, false) => self.dev.q4_dn_rec(&rec)?,
+                }
+            }
+            if at.piece_count > 0 {
+                self.dev.q4_gdn_chunk(&chunk, slice_for(at.piece_count))?;
+            }
+            if side {
+                self.dev.q4_join()?;
             }
             self.dev.q4_dn_out(&out)?;
         }

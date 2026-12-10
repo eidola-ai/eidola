@@ -101,6 +101,14 @@ impl Slice {
     }
 }
 
+/// The slice a launch of `pieces` pieces takes: a narrow one while the pieces' blocks all
+/// fit on the device at once at two a multiprocessor (at most two pieces), so a lone long
+/// piece spreads over more of it; the widest otherwise, one block a multiprocessor. Every
+/// slice computes the same bits.
+pub fn slice_for(pieces: usize) -> Slice {
+    if pieces <= 2 { Slice::V32 } else { Slice::V128 }
+}
+
 /// The launch's grid: a block a (piece, value slice) in x, a value head in y.
 pub fn gdn_chunk_grid(p: &GdnChunkParams, slice: Slice) -> Result<[u32; 3]> {
     ensure(

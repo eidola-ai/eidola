@@ -347,6 +347,8 @@ impl<D: Qwen4Device> Setup<'_, D> {
             bf16_splits: self.bf16_splits.clone(),
             graphs: CudaGraphs::Off,
             record,
+            span_hybrid: false,
+            dn_overlap: false,
         }
     }
 

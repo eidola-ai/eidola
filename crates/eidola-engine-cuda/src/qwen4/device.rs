@@ -8,6 +8,7 @@
 
 use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs};
+use super::gdn_chunk::{GdnChunkParams, Slice};
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
 use crate::Result;
 use crate::deltanet::DnRecParams;
@@ -56,6 +57,19 @@ pub trait Qwen4Kernels {
     unsafe fn q4_dn_rec(&self, p: &DnRecParams) -> Result<()>;
     /// [`Qwen4Kernels::q4_dn_rec`]'s bits in the form for runs of a few positions.
     unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()>;
+    /// The fast profile's chunked DeltaNet forward over `p.pieces` (`qwen4_gdn_chunk`), a
+    /// block owning `slice`'s value columns. Each piece must pass
+    /// [`super::gdn_chunk::check_piece`].
+    unsafe fn q4_gdn_chunk(&self, p: &GdnChunkParams, slice: Slice) -> Result<()>;
+    /// The side stream waits for the work queued so far: what
+    /// [`Qwen4Kernels::q4_dn_rec_side`] launches next runs beside what is launched after
+    /// this, until [`Qwen4Kernels::q4_join`]. Never inside a graph capture.
+    unsafe fn q4_fork(&self) -> Result<()>;
+    /// [`Qwen4Kernels::q4_dn_rec`] (or with `short` its short form) on the side stream,
+    /// after a [`Qwen4Kernels::q4_fork`].
+    unsafe fn q4_dn_rec_side(&self, p: &DnRecParams, short: bool) -> Result<()>;
+    /// What is launched next waits for the side stream's work queued so far.
+    unsafe fn q4_join(&self) -> Result<()>;
     /// The router.
     unsafe fn q4_route(&self, p: &RouteParams) -> Result<()>;
     /// The experts' input quantised into its pairs' rows.

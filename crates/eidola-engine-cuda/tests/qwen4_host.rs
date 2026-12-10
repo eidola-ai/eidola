@@ -9,7 +9,7 @@ mod qwen4_common;
 
 use eidola_engine_cuda::qwen::host::HostDevice;
 use eidola_engine_cuda::qwen4::executor::{DecodePath, Qwen4CudaExecutor, StateStrategy};
-use qwen4_common::{pair, scenarios};
+use qwen4_common::{hybrid, pair, scenarios};
 
 #[test]
 fn one_request_matches_the_reference() {
@@ -87,6 +87,285 @@ fn fast_profile_invariance_on_the_host() {
         qwen4_common::fast::widened_matches_the_reference(&|| pair::host_device_fast(lib.clone()));
         qwen4_common::fast::overlap_on_and_off(&|| pair::host_device_fast(lib.clone()));
         qwen4_common::fast::wide_steps(&|| pair::host_device_fast(lib.clone()));
+    }
+}
+
+/// The chunked spans on the planning host device, over the fixture widened to the
+/// chunked forward's DeltaNet widths (`qwen4_common::hybrid`): a request's logits the same
+/// bits whatever its batch, budget, chunk, arrival, draft width and overlap.
+#[test]
+fn span_hybrid_budgets_and_interleavings() {
+    if let Some(lib) = qwen4_common::library() {
+        hybrid::budgets_and_interleavings(&|| pair::host_device_fast(lib.clone()));
+    }
+}
+
+/// The chunked spans' recurrence overlap changes no bit, eagerly and with decode steps
+/// replayed from graphs (a step with chunked rows never runs on a rung, and the host
+/// device refuses a fork while it captures).
+#[test]
+fn span_hybrid_overlap_on_and_off() {
+    if let Some(lib) = qwen4_common::library() {
+        hybrid::overlap_on_and_off(&|| pair::host_device_fast(lib.clone()));
+        let n = pair::on_path(DecodePath::Replay, || {
+            hybrid::overlap_on_and_off(&|| pair::host_device_fast(lib.clone()));
+        });
+        assert!(n > 0, "no step ran on a rung");
+    }
+}
+
+/// The chunked spans across a conversation's continuation hit, a misreported span's
+/// miss and a branch's hit at a grid point.
+#[test]
+fn span_hybrid_hits_and_continuations() {
+    if let Some(lib) = qwen4_common::library() {
+        hybrid::hits_and_continuations(&|| pair::host_device_fast(lib.clone()));
+    }
+}
+
+/// The chunked spans are refused where the executor cannot keep them: outside the fast
+/// profile, with the lagging state strategy, with a block size that does not divide the
+/// grid, over DeltaNet widths the chunked forward does not take, and the overlap without
+/// them; the executor declares its grid only with them.
+#[test]
+fn span_hybrid_configurations() {
+    let model = pair::fixture_hybrid();
+    let fast = || HostDevice::planning_fast(Box::new(|_, _, _, _| {}));
+    let ok = hybrid::hybrid_config(&model, &hybrid::Setup::reference());
+    let ex = Qwen4CudaExecutor::new(fast(), &model, ok.clone()).expect("the executor");
+    assert_eq!(
+        eidola_engine::executor::Executor::chunk_grid(&ex),
+        Some(hybrid::GRID)
+    );
+    let plain = eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig {
+        span_hybrid: false,
+        ..ok.clone()
+    };
+    let ex = Qwen4CudaExecutor::new(fast(), &model, plain.clone()).expect("the executor");
+    assert_eq!(eidola_engine::executor::Executor::chunk_grid(&ex), None);
+    let refused = |dev: HostDevice,
+                   m: &eidola_engine_model::qwen4::Qwen4Model,
+                   cfg: eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig,
+                   want: &str| {
+        let e = Qwen4CudaExecutor::new(dev, m, cfg)
+            .err()
+            .unwrap_or_else(|| panic!("accepted: {want}"));
+        assert!(e.to_string().contains(want), "{e}");
+    };
+    refused(
+        HostDevice::new(Box::new(|_, _, _, _| {})),
+        &model,
+        ok.clone(),
+        "fast profile",
+    );
+    refused(
+        fast(),
+        &model,
+        eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig {
+            strategy: StateStrategy::Lagging,
+            ..ok.clone()
+        },
+        "live state strategy",
+    );
+    refused(
+        fast(),
+        &model,
+        eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig {
+            block_size: 24,
+            ..ok.clone()
+        },
+        "block size dividing",
+    );
+    let narrow = pair::fixture_d256();
+    refused(
+        fast(),
+        &narrow,
+        eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig {
+            bf16_splits: pair::splits_of(&narrow),
+            ..ok.clone()
+        },
+        "DeltaNet's",
+    );
+    refused(
+        fast(),
+        &model,
+        eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig {
+            dn_overlap: true,
+            ..plain
+        },
+        "overlap",
+    );
+    assert!(eidola_engine_cuda::qwen4::executor::chunked_widths(
+        model.config()
+    ));
+    assert!(!eidola_engine_cuda::qwen4::executor::chunked_widths(
+        narrow.config()
+    ));
+}
+
+/// The hybrid executor beside one running the same steps with no row chunked, each
+/// step's launches logged on each.
+struct Twin {
+    hybrid: Qwen4CudaExecutor<HostDevice>,
+    serial: Qwen4CudaExecutor<HostDevice>,
+    /// Per step: the hybrid launches, the serial ones, whether a row was chunked and one
+    /// was not.
+    steps: Vec<(Vec<String>, Vec<String>, bool, bool)>,
+}
+
+impl eidola_engine::executor::Executor for Twin {
+    fn spec(&self) -> &eidola_engine::spec::ModelSpec {
+        self.hybrid.spec()
+    }
+
+    fn chunk_grid(&self) -> Option<u32> {
+        self.hybrid.chunk_grid()
+    }
+
+    fn execute(
+        &mut self,
+        step: &eidola_engine::executor::StepInput,
+    ) -> Result<eidola_engine::executor::StepOutput, eidola_engine::executor::ExecutorError> {
+        self.hybrid.device().start_log();
+        let out = self.hybrid.execute(step)?;
+        let h = self.hybrid.device().take_log();
+        let mut plain = step.clone();
+        plain.aux.chunked.clear();
+        self.serial.device().start_log();
+        self.serial.execute(&plain)?;
+        let s = self.serial.device().take_log();
+        assert_eq!(
+            self.hybrid.scratch_held(),
+            self.serial.scratch_held(),
+            "the chunked spans' scratch differs from the serial steps'"
+        );
+        let chunked = step.aux.chunked.contains(&true);
+        let serial = step.aux.chunked.len() > step.aux.chunked.iter().filter(|&&c| c).count();
+        self.steps.push((h, s, chunked, serial));
+        Ok(out)
+    }
+}
+
+/// The chunked spans' launch budget, from the launches each step asks of the device beside
+/// the same step with no row chunked: per DeltaNet layer at most one launch more (the
+/// chunked forward), and with the overlap a fork and a join; every other launch the same,
+/// so no copy packs or unpacks the chunked rows (the chunked forward reads the staged
+/// rows where `dn_in` leaves them); and the scratch the same.
+#[test]
+fn span_hybrid_launch_budget() {
+    let Some(lib) = qwen4_common::library() else {
+        return;
+    };
+    let model = pair::fixture_hybrid();
+    let layers = model
+        .config()
+        .layers
+        .iter()
+        .filter(|l| l.kind == eidola_engine_model::qwen4::config::LayerKind::DeltaNet)
+        .count();
+    for overlap in [false, true] {
+        let s = hybrid::Setup {
+            overlap,
+            budget: 160,
+            chunk: 100,
+            ..hybrid::Setup::reference()
+        };
+        let cfg = hybrid::hybrid_config(&model, &s);
+        let serial_cfg = eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig {
+            span_hybrid: false,
+            dn_overlap: false,
+            ..cfg.clone()
+        };
+        let twin = Twin {
+            hybrid: Qwen4CudaExecutor::new(pair::host_device_fast(lib.clone()), &model, cfg)
+                .expect("the executor"),
+            serial: Qwen4CudaExecutor::new(pair::host_device_fast(lib.clone()), &model, serial_cfg)
+                .expect("the executor"),
+            steps: Vec::new(),
+        };
+        let sched = eidola_engine::engine::SchedulerConfig {
+            max_batched_tokens: s.budget,
+            max_seqs: 8,
+            max_prefill_chunk: s.chunk,
+            ..pair::sched(s.chunk, false)
+        };
+        let mut eng = eidola_engine::engine::Engine::new(twin, sched).expect("the engine");
+        eng.submit(hybrid::probe()).expect("submit");
+        for r in hybrid::others(&mut pair::TestRng(5), 4) {
+            eng.submit(r).expect("submit");
+        }
+        let mut now = 0;
+        while eng.unfinished() > 0 {
+            eng.step(now).expect("step");
+            now += 1;
+        }
+        let count = |log: &[String], f: &str| {
+            log.iter()
+                .filter(|l| l.split(' ').next() == Some(f))
+                .count()
+        };
+        let families = |log: &[String]| {
+            let mut m = std::collections::BTreeMap::new();
+            for l in log {
+                *m.entry(l.split(' ').next().unwrap_or("").to_string())
+                    .or_insert(0usize) += 1;
+            }
+            m
+        };
+        let mut mixed = 0;
+        for (i, (h, sl, chunked, serial)) in eng.executor().steps.iter().enumerate() {
+            let (mut fh, mut fs) = (families(h), families(sl));
+            for f in ["dn_rec", "qwen4_gdn_chunk", "fork", "join"] {
+                fh.remove(f);
+                fs.remove(f);
+            }
+            assert_eq!(fh, fs, "step {i}: launches besides the recurrences differ");
+            let chunks = count(h, "qwen4_gdn_chunk");
+            assert_eq!(
+                chunks,
+                if *chunked { layers } else { 0 },
+                "step {i}: chunked launches"
+            );
+            assert!(count(h, "dn_rec") <= count(sl, "dn_rec"), "step {i}");
+            assert!(
+                count(h, "dn_rec") + chunks <= count(sl, "dn_rec") + layers,
+                "step {i}: more than a launch a layer more"
+            );
+            let forks = if overlap && *chunked && *serial {
+                layers
+            } else {
+                0
+            };
+            assert_eq!(count(h, "fork"), forks, "step {i}: forks");
+            assert_eq!(count(h, "join"), forks, "step {i}: joins");
+            assert!(
+                h.len() <= sl.len() + layers + 2 * forks,
+                "step {i}: {} launches beside {}",
+                h.len(),
+                sl.len()
+            );
+            if *chunked && *serial && mixed == 0 {
+                eprintln!(
+                    "overlap {overlap}: a step of chunked and serial rows: {} launches beside \
+                     {} with no row chunked ({chunks} chunked forwards, {forks} forks and \
+                     joins each, {} DeltaNet layers); {} row copies in each",
+                    h.len(),
+                    sl.len(),
+                    layers,
+                    count(h, "copy_rows")
+                );
+            }
+            mixed += usize::from(*chunked && *serial);
+        }
+        assert!(mixed > 0, "no step had chunked and serial rows");
+    }
+}
+
+/// The chunked spans of preempted requests run again.
+#[test]
+fn span_hybrid_preemption() {
+    if let Some(lib) = qwen4_common::library() {
+        hybrid::preemption(&|| pair::host_device_fast(lib.clone()));
     }
 }
 

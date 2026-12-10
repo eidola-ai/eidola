@@ -29,7 +29,7 @@ use eidola_engine_cuda::qwen::{
 };
 use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
 use eidola_engine_cuda::qwen4::executor::{
-    Qwen4CudaExecutor, Qwen4CudaExecutorConfig, ScratchBound, scratch_bound,
+    Qwen4CudaExecutor, Qwen4CudaExecutorConfig, ScratchBound, chunked_widths, scratch_bound,
 };
 use eidola_engine_cuda::{Gpu, KernelDir};
 use eidola_engine_model::deepseek::DsConfig;
@@ -1017,6 +1017,14 @@ pub fn prepare_qwen(
 /// to batch and chunk invariance rather than to the CPU executor's bits.
 pub const QWEN4_PROFILE: QwenProfile = QwenProfile::Fast;
 
+// A declared cached prefix (a multiple of the quantum) is a grid point of the chunked
+// spans, so rounding a request's regeneration point down to a boundary its chunked spans
+// can stop at never drops below it.
+const _: () = assert!(
+    eidola_common::engine_protocol::CACHED_PREFIX_QUANTUM
+        .is_multiple_of(eidola_engine_cuda::qwen4::gdn_chunk::CHUNK)
+);
+
 pub use crate::model::qwen4_dims;
 
 /// The Qwen4 executor's device pools: every KV group (the target's attention layers and,
@@ -1108,8 +1116,10 @@ pub fn derive_qwen4_host_pools(
 /// from the device budget ([`derive_qwen4_pools`]) and the host tier's
 /// ([`derive_qwen4_host_pools`]); `DRAFT_TOKENS` drafts from the model's MTP layer; the live
 /// state strategy; the model's split BF16 projections; decode graphs as `graphs` says (the
-/// device must capture them, which the executor checks). A block size that is not a whole
-/// number of the indexer's groups is refused here, as the executor would.
+/// device must capture them, which the executor checks); in the fast profile, over a model
+/// of the chunked forward's DeltaNet widths, the chunked prompt spans with the serial
+/// recurrence overlapping them. A block size that is not a whole number of the indexer's
+/// groups is refused here, as the executor would.
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_config(
     qwen4: &Qwen4Config,
@@ -1135,6 +1145,7 @@ pub fn qwen4_config(
         )));
     }
     let dims = qwen4_dims(qwen4);
+    let hybrid = QWEN4_PROFILE == QwenProfile::Fast && chunked_widths(qwen4);
     let pools = derive_qwen4_pools(&dims, kv_device_bytes, sizing)?;
     let host = derive_qwen4_host_pools(&dims, kv_host_bytes, sizing)?;
     Ok(Qwen4CudaExecutorConfig {
@@ -1155,6 +1166,8 @@ pub fn qwen4_config(
         bf16_splits: BF16_SPLITS.to_vec(),
         graphs,
         record: false,
+        span_hybrid: hybrid,
+        dn_overlap: hybrid,
     })
 }
 
@@ -2813,5 +2826,32 @@ mod tests {
         assert!(e.0.contains("indexer's group"), "{e}");
         assert_eq!(QWEN4_PROFILE, QWEN_PROFILE);
         assert_eq!(QWEN4_PROFILE, QwenProfile::Fast);
+        // The tiny model's DeltaNet is narrower than the chunked forward's.
+        assert!(!c.span_hybrid && !c.dn_overlap);
+    }
+
+    /// The released model runs its prompts' chunked spans with the serial recurrence
+    /// overlapping them.
+    #[test]
+    fn the_released_qwen4_runs_chunked_spans() {
+        let sizing = Sizing {
+            kv_block_size: 16,
+            max_model_len: 262_144,
+            max_seqs: 128,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 512,
+            draft_tokens: 3,
+            max_requests: 128,
+        };
+        let c = qwen4_config(
+            &qwen4_released(),
+            &sizing,
+            80 << 30,
+            0,
+            CudaGraphs::On,
+            248_320,
+        )
+        .unwrap();
+        assert!(c.span_hybrid && c.dn_overlap);
     }
 }

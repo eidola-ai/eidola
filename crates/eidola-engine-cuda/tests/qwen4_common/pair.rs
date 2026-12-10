@@ -118,6 +118,26 @@ fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../eidola-engine-model/tests/fixtures/qwen4_tiny")
 }
 
+/// The DeltaNet widths the chunked forward takes: key heads, value heads, value head width
+/// (the key head width is [`KEY_DIM`]).
+pub const KERNEL_DN: (usize, usize, usize) = (16, 32, 128);
+
+/// [`fixture_d256`] with its DeltaNet widened to the chunked forward's widths
+/// ([`KERNEL_DN`]), for the chunked spans: each key head's query and key rows, each value
+/// head's value and `z` rows, `a` and `b` rows (and their `conv1d` taps) repeated from the
+/// fixture's own, each copy's columns rotated so the copies differ; `A_log`, `dt_bias` and
+/// the norm repeated; `out_proj`'s columns repeated the same way and scaled by the
+/// widening's inverse (a power of two, exact), so the block output keeps its scale.
+pub fn fixture_hybrid() -> Arc<Qwen4Model> {
+    static MODEL: OnceLock<Arc<Qwen4Model>> = OnceLock::new();
+    MODEL
+        .get_or_init(|| {
+            let dir = derive(Some(FAST_HEAD_DIM), None, true);
+            Arc::new(load_reference(&dir, Ok).expect("the derived fixture"))
+        })
+        .clone()
+}
+
 /// A model with an odd indexer width and matching projection and norm tensors.
 pub fn odd_indexer_fixture() -> Qwen4Model {
     load_reference(&derive_fixture(None, Some(65)), Ok).expect("the odd-width fixture")
@@ -126,13 +146,19 @@ pub fn odd_indexer_fixture() -> Qwen4Model {
 /// The derived fixture's directory (`config.json`, `model.safetensors`): [`fixture`]'s,
 /// or with `head_dim` [`fixture_d256`]'s widening to it, and an optional indexer width.
 pub fn derive_fixture(head_dim: Option<usize>, index_dim: Option<usize>) -> PathBuf {
+    derive(head_dim, index_dim, false)
+}
+
+/// [`derive_fixture`], with `kernel_dn` the DeltaNet widened as [`fixture_hybrid`] says.
+fn derive(head_dim: Option<usize>, index_dim: Option<usize>, kernel_dn: bool) -> PathBuf {
     let src = fixture_dir();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "qwen4_tiny_k128_d{}-{}-{nanos}",
+        "qwen4_tiny_k128_d{}{}-{}-{nanos}",
         head_dim.unwrap_or(0),
+        if kernel_dn { "_dn" } else { "" },
         std::process::id()
     ));
     std::fs::create_dir_all(&out).expect("the derived fixture's directory");
@@ -145,6 +171,22 @@ pub fn derive_fixture(head_dim: Option<usize>, index_dim: Option<usize>) -> Path
     let kh =
         usize::try_from(text["linear_num_key_heads"].as_u64().expect("key heads")).expect("small");
     text["linear_key_head_dim"] = KEY_DIM.into();
+    let old_vh = usize::try_from(
+        text["linear_num_value_heads"]
+            .as_u64()
+            .expect("value heads"),
+    )
+    .expect("small");
+    let old_vd = usize::try_from(text["linear_value_head_dim"].as_u64().expect("a value dim"))
+        .expect("small");
+    let (new_kh, new_vh, new_vd) = if kernel_dn {
+        KERNEL_DN
+    } else {
+        (kh, old_vh, old_vd)
+    };
+    text["linear_num_key_heads"] = new_kh.into();
+    text["linear_num_value_heads"] = new_vh.into();
+    text["linear_value_head_dim"] = new_vd.into();
     let old_hd = usize::try_from(text["head_dim"].as_u64().expect("a head dim")).expect("small");
     let hd = head_dim.unwrap_or(old_hd);
     if hd != old_hd {
@@ -201,12 +243,17 @@ pub fn derive_fixture(head_dim: Option<usize>, index_dim: Option<usize>) -> Path
             let elem = 2;
             let cols = row / elem;
             let old_qk = kh * old_k;
-            let new_qk = kh * KEY_DIM;
-            let mut w = Vec::with_capacity((2 * new_qk + shape[0] - 2 * old_qk) * row);
-            for part in 0..2 {
-                for r in 0..new_qk {
-                    let src_row = part * old_qk + r % old_qk;
-                    let rot = (r / old_qk) % cols;
+            let new_qk = new_kh * KEY_DIM;
+            let (old_v, new_v) = (old_vh * old_vd, new_vh * new_vd);
+            let mut w = Vec::with_capacity((2 * new_qk + new_v) * row);
+            for (from, old, new) in [
+                (0, old_qk, new_qk),
+                (old_qk, old_qk, new_qk),
+                (2 * old_qk, old_v, new_v),
+            ] {
+                for r in 0..new {
+                    let src_row = from + r % old;
+                    let rot = (r / old) % cols;
                     let s = &t[src_row * row..(src_row + 1) * row];
                     for c in 0..cols {
                         let cc = (c + rot) % cols;
@@ -214,11 +261,38 @@ pub fn derive_fixture(head_dim: Option<usize>, index_dim: Option<usize>) -> Path
                     }
                 }
             }
-            w.extend_from_slice(&t[2 * old_qk * row..]);
             let mut new_shape = shape.clone();
-            new_shape[0] = 2 * new_qk + shape[0] - 2 * old_qk;
+            new_shape[0] = 2 * new_qk + new_v;
             meta["shape"] = serde_json::json!(new_shape);
             t = w;
+        }
+        if kernel_dn {
+            let mut new_shape = shape.clone();
+            let la = |p: &str| name.ends_with(&format!("linear_attn.{p}"));
+            if la("in_proj_z.weight") || la("in_proj_a.weight") || la("in_proj_b.weight") {
+                let (old, new) = if la("in_proj_z.weight") {
+                    (old_vh * old_vd, new_vh * new_vd)
+                } else {
+                    (old_vh, new_vh)
+                };
+                t = widen_rows(&t, t.len() / shape[0], old, new);
+                new_shape[0] = new;
+            } else if la("A_log") || la("dt_bias") || la("norm.weight") {
+                let new = if la("norm.weight") { new_vd } else { new_vh };
+                t = (0..new)
+                    .flat_map(|i| {
+                        let j = i % shape[0];
+                        [t[2 * j], t[2 * j + 1]]
+                    })
+                    .collect();
+                new_shape[0] = new;
+            } else if la("out_proj.weight") {
+                t = widen_cols(&t, shape[1], old_vh * old_vd, new_vh * new_vd);
+                new_shape[1] = new_vh * new_vd;
+            }
+            if new_shape != shape {
+                meta["shape"] = serde_json::json!(new_shape);
+            }
         }
         if hd != old_hd {
             let row = t.len() / shape[0];
@@ -409,6 +483,8 @@ pub fn cuda_config_for(g: &Geometry, model: &Qwen4Model) -> Qwen4CudaExecutorCon
         bf16_splits: splits_of(model),
         graphs: CudaGraphs::Off,
         record: true,
+        span_hybrid: false,
+        dn_overlap: false,
     }
 }
 

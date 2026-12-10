@@ -8,6 +8,7 @@
 
 pub mod cases;
 pub mod fast;
+pub mod hybrid;
 pub mod pair;
 pub mod scenarios;
 

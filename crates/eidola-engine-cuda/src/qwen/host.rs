@@ -124,6 +124,14 @@ impl HostDevice {
         r
     }
 
+    /// A call that orders the launches around it (a fork or join of streams): logged, and
+    /// refused while the device captures (a graph holds no such call of this device's).
+    pub(crate) fn order(&self, what: &'static str) -> Result<()> {
+        self.live()?;
+        self.note(what, &());
+        Ok(())
+    }
+
     /// Refuses a device call while the device is failed ([`HostCounters::set_failed`]),
     /// and any call left unrecorded while it captures.
     fn live(&self) -> Result<()> {
