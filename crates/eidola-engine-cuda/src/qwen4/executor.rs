@@ -1935,7 +1935,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 .enumerate()
                 .map(|(d, &i)| {
                     let r = &rows[i];
-                    crate::sampler::SampleRow::new(&r.params, r.p() + 1, n32(al(d)))
+                    crate::sampler::SampleRow::new(&SamplingParams::greedy(), r.p() + 1, n32(al(d)))
                 })
                 .collect();
             if self.cfg.record {
@@ -1975,7 +1975,11 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     .map(|(d, &i)| {
                         let r = &rows[i];
                         let row = if r.k > j { now[al(d)] } else { 0 };
-                        crate::sampler::SampleRow::new(&r.params, r.p() + 1 + j, row)
+                        crate::sampler::SampleRow::new(
+                            &SamplingParams::greedy(),
+                            r.p() + 1 + j,
+                            row,
+                        )
                     })
                     .collect();
                 if self.cfg.record {

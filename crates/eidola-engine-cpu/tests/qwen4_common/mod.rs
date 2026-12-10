@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 
 use eidola_engine::engine::{CacheScope, Engine, FinishReason, Request, SchedulerConfig};
 use eidola_engine::kv::CachePolicy;
-use eidola_engine::sampling::{self, Logits, SamplingParams, Stream, mix64};
+use eidola_engine::sampling::{self, Logits, SamplingParams, mix64};
 use eidola_engine::secret::{BootKey, CacheKey, Lineage, SaltDeriver};
 use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cpu::qwen4::{
@@ -261,29 +261,15 @@ pub fn check_record(
             p as u64 + 1,
         )]
     } else {
-        let mut q_rows = Vec::new();
         for (i, &drafted) in r.drafts.iter().enumerate() {
             let drafter = logits(&r.chain_logits[i]);
-            let pos = p as u64 + 1 + i as u64;
-            let (d, q) = if params.is_greedy() {
-                let d = sampling::argmax(drafter);
-                let mut q = vec![0.0; drafter.len()];
-                q[d as usize] = 1.0;
-                (d, q)
-            } else {
-                let q = sampling::processed_probs(drafter, params);
-                (
-                    sampling::sample_from(&q, sampling::uniform(params.seed(), pos, Stream::Draft)),
-                    q,
-                )
-            };
+            let d = sampling::argmax(drafter);
             assert_eq!(d, drafted, "{ctx}: draft {i}");
-            q_rows.push(q);
         }
         let p_rows: Vec<Vec<f64>> = (0..=k as u32)
             .map(|i| sampling::processed_probs(logits(dense.target(p + i)), params))
             .collect();
-        let out = sampling::chain_accept(&p_rows, &q_rows, &r.drafts, params, p as u64 + 1);
+        let out = sampling::chain_accept(&p_rows, &r.drafts, params, p as u64 + 1);
         sum.drafted += k;
         sum.accepted += out.len() - 1;
         sum.accepted_counts[out.len() - 1] += 1;
@@ -508,10 +494,9 @@ impl Harness {
         self.outputs[&id].clone()
     }
 
-    /// Checks every finished output against dense generation (exactly when speculation is
-    /// off or the request is greedy), every recorded row and every stored state against
-    /// the dense oracle, bit for bit, and returns the counters.
-    pub fn check_all(&mut self, spec_on: bool) -> Checked {
+    /// Checks every finished output against dense generation, every recorded row and every
+    /// stored state against the dense oracle, bit for bit, and returns the counters.
+    pub fn check_all(&mut self, _spec_on: bool) -> Checked {
         let mut cache = DenseCache::default();
         let oracle = self.oracle();
         let mut ids: Vec<u64> = self.finished.keys().copied().collect();
@@ -525,14 +510,8 @@ impl Harness {
             let mut all = prompt.clone();
             all.extend(out);
             let dense = cache.get(&oracle, &all);
-            if (!spec_on || p.is_greedy())
-                && let Err(pos) = qwen4_check_generation(
-                    &dense,
-                    oracle.sampleable_vocab_size,
-                    prompt.len(),
-                    out,
-                    p,
-                )
+            if let Err(pos) =
+                qwen4_check_generation(&dense, oracle.sampleable_vocab_size, prompt.len(), out, p)
             {
                 panic!("request {id}: output diverges from dense generation at {pos}");
             }

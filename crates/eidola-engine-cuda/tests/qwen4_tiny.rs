@@ -91,6 +91,14 @@ fn parts<'a>(make: &'a dyn Fn() -> CudaDevice) -> Vec<Part<'a>> {
             "drafts_shed_under_pressure",
             Box::new(move || scenarios::drafts_shed_under_pressure(make)),
         ),
+        (
+            "draft_patterns",
+            Box::new(move || scenarios::draft_patterns(make)),
+        ),
+        (
+            "sampled_drafting_equals_plain",
+            Box::new(move || scenarios::sampled_drafting_equals_plain(make)),
+        ),
     ]
 }
 

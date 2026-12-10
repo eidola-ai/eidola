@@ -493,7 +493,7 @@ pub(super) fn buffer_bytes(d: &Dims, p: &ScratchParams, n: &Need) -> [(B, usize)
         (B::Qd, depth.max(1) * n.drafting.max(1) * ns * 8),
         (B::Lanes, depth.max(1) * n.drafting.max(1) * 4),
         (B::Swork, sample_work_bytes(n.samples.max(r))),
-        (B::Awork, accept_work_bytes(n.drafting)),
+        (B::Awork, accept_work_bytes(n.drafting, k1)),
         (B::Zc, 3 * cd * 4),
         (B::Zn, d.ng_hist.max(1) as usize * sw * 4),
         (B::Rb, (1 + n.samples + n.drafting * (k1 + 1)) * 4),
@@ -2350,8 +2350,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         self.linear(self.s(B::Hin), items.items, &self.weights.head, out, true)
     }
 
-    /// One depth's draws for every drafting row (`rows`, in the table) from the drafter's
-    /// logits, into that depth's lanes and draft distributions.
+    /// One depth's greedy proposals for every drafting row (`rows`, in the table) from the
+    /// drafter's logits, into that depth's lanes and draft distributions.
     pub(super) fn draw_depth(
         &self,
         rows: Arr,
@@ -2367,7 +2367,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             n: self.spec.sampleable_vocab_size,
             rows: tb + 4 * rows.at as u64,
             num_rows: n32(drafting),
-            draw: Some(Stream::Draft),
+            draw: Some(Stream::Sample),
             probs: self.s(B::Qd) + (off * ns * 8) as u64,
             tokens: self.s(B::Lanes) + (off * 4) as u64,
             status: self.status_addr(),
@@ -2417,7 +2417,6 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             let out = self.s(B::Rb) + 4 + (s.plain.len * 4) as u64;
             self.dev.accept(&AcceptLaunch {
                 target: self.s(B::Ptgt),
-                draft: self.s(B::Qd),
                 n: ns,
                 rows: a(s.accept_rows),
                 target_row: a(s.accept_target),

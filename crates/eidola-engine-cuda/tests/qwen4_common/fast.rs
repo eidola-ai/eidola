@@ -1,7 +1,8 @@
 //! The Qwen4 executor's fast profile alone through the real engine, over the fixture
 //! widened to the fast attention's head width ([`fixture_d256`]): one greedy request's
 //! tokens are the same whatever shares its batch, however its prompt is chunked, with a
-//! prefix-cache hit or without, at every draft width, and after an idle scrub; every
+//! prefix-cache hit or without, at every draft width, and after an idle scrub, and a
+//! seeded sampled request's whatever its batch, chunking and draft width; every
 //! request's logits are the same bits whatever the step's token budget and prefill
 //! chunk; the memory scan holds after every step. Generic over the device: the planning host device
 //! (`tests/qwen4_host.rs`) and a GPU (`tests/qwen4_fast.rs`).
@@ -86,6 +87,19 @@ fn probe(id: u64, cache: CacheScope) -> eidola_engine::engine::Request {
     )
 }
 
+/// The sampled probe: the probe's prompt, seeded, top-k, top-p and min-p.
+const SAMPLED: u64 = 2000;
+
+fn sampled_probe() -> eidola_engine::engine::Request {
+    request(
+        SAMPLED,
+        probe_prompt(),
+        SamplingParams::new(0.9, 8, 0.95, 0.02, 0x5eed).expect("params"),
+        PROBE_TOKENS,
+        CacheScope::Private,
+    )
+}
+
 /// Requests sharing the probe's batch: every sampling kind, short and past the budget.
 fn others(rng: &mut TestRng, n: u64) -> Vec<eidola_engine::engine::Request> {
     (0..n)
@@ -106,19 +120,31 @@ fn others(rng: &mut TestRng, n: u64) -> Vec<eidola_engine::engine::Request> {
 /// The probe's tokens alone, undrafted, prefilled whole: what every arrangement must
 /// produce.
 fn alone<D: Qwen4Device>(model: &Arc<Qwen4Model>, make: &dyn Fn() -> D) -> Vec<u32> {
+    alone_with(model, make, probe(PROBE, CacheScope::Private))
+}
+
+/// `req`'s tokens alone, undrafted, prefilled whole.
+fn alone_with<D: Qwen4Device>(
+    model: &Arc<Qwen4Model>,
+    make: &dyn Fn() -> D,
+    req: eidola_engine::engine::Request,
+) -> Vec<u32> {
     assert_eq!(model.config().attention.head_dim, FAST_HEAD_DIM);
+    let id = req.id;
     let mut s = Solo::new(model, make(), 0, sched(256, false));
-    s.submit(probe(PROBE, CacheScope::Private));
+    s.submit(req);
     s.run();
-    let out = s.outputs[&PROBE].clone();
+    let out = s.outputs[&id].clone();
     assert_eq!(out.len(), PROBE_TOKENS as usize);
     out
 }
 
-/// Greedy tokens independent of the batch, the chunking and the draft width.
+/// Greedy and seeded sampled tokens independent of the batch, the chunking and the draft
+/// width: a sampled request's drafts are kept only where they equal its ordinary samples.
 pub fn batch_chunk_and_width<D: Qwen4Device>(make: &dyn Fn() -> D) {
     let model = fixture_d256();
     let want = alone(&model, make);
+    let want_sampled = alone_with(&model, make, sampled_probe());
     for k in [0u32, 1, 2, 3] {
         for chunk in [256u32, 7, 1] {
             for (others_n, late) in [(0u64, false), (4, false), (4, true)] {
@@ -126,6 +152,7 @@ pub fn batch_chunk_and_width<D: Qwen4Device>(make: &dyn Fn() -> D) {
                 let mut rng = TestRng(u64::from(k) * 100 + u64::from(chunk) + others_n);
                 if !late {
                     s.submit(probe(PROBE, CacheScope::Private));
+                    s.submit(sampled_probe());
                 }
                 for r in others(&mut rng, others_n) {
                     s.submit(r);
@@ -136,11 +163,16 @@ pub fn batch_chunk_and_width<D: Qwen4Device>(make: &dyn Fn() -> D) {
                         s.step();
                     }
                     s.submit(probe(PROBE, CacheScope::Private));
+                    s.submit(sampled_probe());
                 }
                 s.run();
                 assert_eq!(
                     s.outputs[&PROBE], want,
                     "width {k}, chunk {chunk}, {others_n} others (late {late})"
+                );
+                assert_eq!(
+                    s.outputs[&SAMPLED], want_sampled,
+                    "sampled: width {k}, chunk {chunk}, {others_n} others (late {late})"
                 );
                 if k > 0 {
                     assert!(s.eng.stats().drafted > 0, "width {k}: nothing drafted");

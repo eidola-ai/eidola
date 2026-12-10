@@ -46,6 +46,18 @@ fn drafts_across_flushes_match_the_reference() {
     }
 }
 
+/// Drafts accepted in every pattern, and seeded sampled output equal to undrafted
+/// decoding at every width, batching and chunking, in both profiles.
+#[test]
+fn coupled_acceptance_matches_the_reference() {
+    if let Some(lib) = qwen4_common::library() {
+        scenarios::draft_patterns(&|| pair::host_device(lib.clone()));
+        scenarios::sampled_drafting_equals_plain(&|| pair::host_device(lib.clone()));
+        scenarios::draft_patterns(&|| pair::host_device_fast(lib.clone()));
+        scenarios::sampled_drafting_equals_plain(&|| pair::host_device_fast(lib.clone()));
+    }
+}
+
 /// The fast profile's launches (its dense linears on their GEMM forms, split products
 /// read as parts, the router's padded weight, the experts' placement and grouped GEMMs,
 /// FA2 over the selections' lists) planned on the host, each fast form computing the

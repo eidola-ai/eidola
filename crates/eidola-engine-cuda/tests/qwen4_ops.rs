@@ -2123,7 +2123,7 @@ fn chunked_sampler_pick_matches_retained_bits() {
                     .collect();
                 let logits = s.clone_htod(&logits).unwrap();
                 let params = s.clone_htod(&params).unwrap();
-                for draw in [None, Some(Stream::Sample), Some(Stream::Draft)] {
+                for draw in [None, Some(Stream::Sample)] {
                     let stream = draw.map_or(u32::MAX, |d| d as u32);
                     let chunks = n.div_ceil(1024);
                     let words = rows as usize * (SAMPLE_WORK_ROW + PICK_WORK_ROW) / 8;

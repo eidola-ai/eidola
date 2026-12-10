@@ -758,7 +758,7 @@ pub fn sparse_moe_seat_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u64 {
 /// `qwen_sampler::SAMPLE_WORK_ROW`).
 pub const SAMPLE_WORK_ROW_BYTES: u64 = 20_608;
 
-/// Bytes of an acceptance row's work area (`qwen_sampler::ACCEPT_WORK_ROW`).
+/// Bytes of one candidate position's acceptance work (`qwen_sampler::ACCEPT_WORK_ROW`).
 pub const ACCEPT_WORK_ROW_BYTES: u64 = 2_064;
 
 /// Rows the sparse attention gathers at once (`qwen4::program::ATTN_CHUNK`).
@@ -984,7 +984,10 @@ pub fn sparse_moe_step_scratch_bytes(dims: &SparseMoeDims, sizing: &Sizing) -> u
     add(k.max(1).saturating_mul(drafting).saturating_mul(v * 8));
     add(k.max(1).saturating_mul(drafting).saturating_mul(4));
     add(samples.max(r).saturating_mul(SAMPLE_WORK_ROW_BYTES));
-    add(drafting.saturating_mul(ACCEPT_WORK_ROW_BYTES));
+    // Acceptance's work: a row a candidate position, `k + 1` a drafting row.
+    add(drafting
+        .saturating_mul(k + 1)
+        .saturating_mul(ACCEPT_WORK_ROW_BYTES));
     // The zero rows, the read-back, the exact gather's table, a rung's inert
     // copies.
     add(3 * cd * 4);

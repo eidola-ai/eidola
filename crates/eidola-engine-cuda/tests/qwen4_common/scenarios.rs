@@ -75,11 +75,10 @@ pub fn chunkings<D: Qwen4Device>(make: &dyn Fn() -> D) {
         h.flush();
         let p = h.pair();
         assert!(p.compared_images > 0, "chunk {chunk}: no state stored");
+        // Over the whole vocabulary the fixture's greedy proposals rarely equal their
+        // targets' tokens; `draft_patterns` covers acceptance in every pattern.
         if speculative {
-            assert!(
-                p.accepted[2..].iter().sum::<u64>() > 0,
-                "chunk {chunk}: no draft accepted"
-            );
+            assert!(p.compared_drafts > 0, "chunk {chunk}: nothing drafted");
         }
     }
 }
@@ -314,6 +313,88 @@ pub fn mixed_widths<D: Qwen4Device>(make: &dyn Fn() -> D) {
             assert_eq!(h.outputs[&id].len(), max, "request {id}");
         }
         assert!(h.pair().compared_logits >= 28);
+    }
+}
+
+/// A harness over a model whose distributions have few outcomes (the sampleable
+/// vocabulary narrowed to `sampleable`), so drafts are accepted in every pattern.
+fn narrow<D: Qwen4Device>(dev: D, sampleable: u32, k: u32, chunk: u32) -> Harness<D> {
+    let g = Geometry::plain(k);
+    let (mut cpu, mut cuda) = (cpu_config(&g), cuda_config(&g));
+    cpu.sampleable_vocab_size = sampleable;
+    cuda.sampleable_vocab_size = sampleable;
+    Harness::with_configs(dev, cpu, cuda, sched(chunk, k > 0))
+}
+
+/// Drafts accepted and rejected in every pattern, from none of three to all three, for
+/// greedy and sampled rows: every step equal to the reference executor's.
+pub fn draft_patterns<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let mut seen = [0u64; 8];
+    for sampleable in [2u32, 3] {
+        let mut h = narrow(make(), sampleable, 3, 5);
+        let mut rng = TestRng(u64::from(sampleable));
+        for id in 0..10u64 {
+            let n = 2 + small(rng.below(11));
+            let prompt = rng.tokens(n, sampleable);
+            h.submit(request(
+                id,
+                prompt,
+                params(id),
+                24,
+                keyed(u8::try_from(id).expect("small")),
+            ));
+        }
+        h.run();
+        h.flush();
+        for (s, a) in seen.iter_mut().zip(h.pair().accepted) {
+            *s += a;
+        }
+    }
+    assert!(
+        seen[1..=4].iter().all(|&n| n > 0),
+        "drafting rows by tokens produced: {seen:?}"
+    );
+}
+
+/// Seeded sampled requests produce the tokens undrafted decoding gives, at every draft
+/// width, alone or sharing their steps, prefilled in chunks of one or seven: a draft is
+/// kept only when it equals the target's ordinary sample at its position. Every step
+/// equal to the reference executor's.
+pub fn sampled_drafting_equals_plain<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let mut plain = None;
+    for width in 0..=3u32 {
+        for chunk in [1u32, 7] {
+            for batched in [false, true] {
+                let mut h = narrow(make(), 3, width, chunk);
+                for (id, seed) in [0, 42, u64::MAX].into_iter().enumerate() {
+                    let params = SamplingParams::new(1.3, 3, 0.95, 0.05, seed).expect("params");
+                    h.submit(request(
+                        id as u64,
+                        vec![0, 1, 2, 1, 0, 2, 1, 2, 0],
+                        params,
+                        16,
+                        CacheScope::Private,
+                    ));
+                    if !batched {
+                        h.run();
+                    }
+                }
+                h.run();
+                h.flush();
+                let outputs: Vec<_> = (0..3u64).map(|id| h.outputs[&id].clone()).collect();
+                assert_eq!(
+                    plain.get_or_insert(outputs.clone()),
+                    &outputs,
+                    "width {width}, chunk {chunk}, batched {batched}"
+                );
+                if width > 0 {
+                    assert!(
+                        h.pair().compared_drafts > 0,
+                        "width {width}: nothing drafted"
+                    );
+                }
+            }
+        }
     }
 }
 
