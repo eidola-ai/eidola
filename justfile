@@ -526,9 +526,9 @@ release-provenance-enrich *args:
 release-provenance-check *args:
     cargo run -q -p release-tool -- provenance check {{ args }}
 
-# The release tool that attests `tag`, built from the release its manifest
-# names as `previous_release`, or from `tag` itself when it names none
-# (releases/README.md, "Who attests a release"). First asserts this
+# The release tool that attests and publishes `tag`, built from the release
+# its manifest names as `previous_release`, or from `tag` itself when it
+# names none (releases/README.md, "Who attests a release"). First asserts this
 # checkout is the tag GitHub has, with a clean tree, so the manifest
 # regenerated here is the tagged one. Builds in a detached worktree under
 # target/release-tool/ and prints the binary's path. EIDOLA_RELEASE_TOOL
@@ -598,8 +598,9 @@ release-verify tag:
 # Interactive, with the release tool that attests the tag (see
 # release-tool-for): render each claim, prompt to type 'yes' to affirm, sign
 # with cosign v3 (local PEM, PKCS#11 URI for a YubiKey/SmartCard, or any
-# cosign-supported KMS URI) and the ML-DSA-87 key file, upload attestation +
-# signatures + release.json, and mark the release as latest. Reads attestant
+# cosign-supported KMS URI) and the ML-DSA-87 key file, and upload the
+# attestation and release-statement signatures; `release-publish` then
+# offers the release to clients. Reads attestant
 # identity from EIDOLA_ATTESTANT_COSIGN_KEY / _ML_DSA_KEY / _ID / _NAME /
 # _JURISDICTION env vars (preferred — set once in your shell profile or
 # .envrc). For local PEM keys, also set COSIGN_PASSWORD (empty string is OK
@@ -635,3 +636,18 @@ release-attest tag *args:
     set -euo pipefail
     tool="$({{ just_executable() }} release-tool-for '{{ tag }}')"
     "$tool" attest '{{ tag }}' --release-checkout "$(git rev-parse --show-toplevel)" {{ args }}
+
+# With the release tool that attests the tag (see release-tool-for): verify
+# every attestation and release signature on the release as clients will,
+# check the signed macOS app against the pinned signature, then upload
+# release.json and mark the release latest. Needs `gh` able to edit the
+# release (GH_TOKEN with contents:write). Runs in the manually dispatched
+# publish workflow; `--rehearse --out <dir>` runs every check but the
+# attestation threshold and uploads nothing:
+#   just release-publish v0.1.1
+#   just release-publish v0.1.1-rc.1 --rehearse --out target/publish-rehearsal
+release-publish tag *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tool="$({{ just_executable() }} release-tool-for '{{ tag }}')"
+    "$tool" publish '{{ tag }}' {{ args }}

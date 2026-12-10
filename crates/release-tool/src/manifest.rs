@@ -3,7 +3,9 @@
 //! `attest` signs the sha256 of what this returns, and clients reject the
 //! release unless the asset they fetch hashes to that value, so the bytes
 //! signed are always these bytes, re-fetched and re-checked by every
-//! subcommand that relies on them.
+//! subcommand that relies on them. `verify` and `attest` also require them
+//! to be the manifest the operator reproduced; `publish` relies on the
+//! attestants having done so, and checks only CI's signature.
 
 use std::path::Path;
 
@@ -13,13 +15,18 @@ use eidola_app_core::trust_root;
 
 /// Download `tag`'s `artifact-manifest.json` and its Sigstore bundle,
 /// verify CI's signature as the clients this tool speaks for verify it,
-/// and require byte equality with `reproduced`, the manifest the attestant
-/// regenerated from the tagged source. Returns the published bytes.
+/// and, given `reproduced`, the manifest the attestant regenerated from the
+/// tagged source, require byte equality with it. Returns the published
+/// bytes.
 ///
 /// Byte equality is the bar, not JSON equivalence: the signed hash is of
 /// exact bytes. The JSON comparison only says which kind of divergence a
 /// mismatch is.
-pub fn fetch_verified_manifest(repo: &str, tag: &str, reproduced: &Path) -> Result<Vec<u8>> {
+pub fn fetch_verified_manifest(
+    repo: &str,
+    tag: &str,
+    reproduced: Option<&Path>,
+) -> Result<Vec<u8>> {
     println!("== fetching {tag}'s artifact-manifest.json ==");
     let manifest_bytes = crate::github::fetch_asset(repo, tag, "artifact-manifest.json")?;
     let bundle_bytes = crate::github::fetch_asset(repo, tag, "artifact-manifest.json.sigstore")?;
@@ -51,6 +58,9 @@ pub fn fetch_verified_manifest(repo: &str, tag: &str, reproduced: &Path) -> Resu
         verified.rekor_log_index
     );
 
+    let Some(reproduced) = reproduced else {
+        return Ok(manifest_bytes);
+    };
     println!("== comparing with the reproduced manifest ==");
     let reproduced_bytes = std::fs::read(reproduced)
         .with_context(|| format!("reading the reproduced manifest {}", reproduced.display()))?;

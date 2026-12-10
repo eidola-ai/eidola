@@ -37,6 +37,8 @@ spki = { version = "0.7", features = ["alloc"] }
 tempfile = "3"
 toml = "1"
 time = { version = "0.3", default-features = false, features = ["std", "formatting"] }
+# `publish` runs the updater's async verifier to completion on one thread.
+tokio = { version = "1", features = ["rt"] }
 x509-cert = { version = "0.2", features = ["pem"] }
 zeroize = "1"
 

@@ -1,5 +1,5 @@
-//! The GitHub reads `release-tool` makes, through the `gh` CLI: the commit a
-//! tag names, and a release's published assets.
+//! What `release-tool` reads from and writes to GitHub, through the `gh`
+//! CLI: the commit a tag names, a release's published assets, and uploads.
 
 use std::process::Command;
 
@@ -78,6 +78,50 @@ pub fn fetch_asset(repo: &str, tag: &str, name: &str) -> Result<Vec<u8>> {
 
     let dir = tempfile::tempdir().context("creating tempdir")?;
     let dest = dir.path().join(name);
+    download_asset(repo, tag, name, &dest)?;
+    std::fs::read(&dest).with_context(|| format!("reading the downloaded {name}"))
+}
+
+/// One asset published on a release.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GhAsset {
+    pub name: String,
+    pub url: String,
+}
+
+#[derive(Deserialize)]
+struct GhReleaseAssetsView {
+    assets: Vec<GhAsset>,
+}
+
+/// Every asset published on the release `tag`.
+pub fn list_assets(repo: &str, tag: &str) -> Result<Vec<GhAsset>> {
+    let out = Command::new("gh")
+        .args(["release", "view", tag, "--repo", repo, "--json", "assets"])
+        .output()
+        .context("running `gh release view`")?;
+    if !out.status.success() {
+        bail!(
+            "`gh release view {tag}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let parsed: GhReleaseAssetsView =
+        serde_json::from_slice(&out.stdout).context("parsing `gh release view` JSON")?;
+    Ok(parsed.assets)
+}
+
+/// The download URL of the asset `name`, which must be published.
+pub fn asset_url(assets: &[GhAsset], name: &str) -> Result<String> {
+    assets
+        .iter()
+        .find(|a| a.name == name)
+        .map(|a| a.url.clone())
+        .ok_or_else(|| anyhow::anyhow!("expected asset `{name}` not found on release"))
+}
+
+/// Download the asset `name` of release `tag` to `dest`.
+pub fn download_asset(repo: &str, tag: &str, name: &str, dest: &std::path::Path) -> Result<()> {
     let status = Command::new("gh")
         .args([
             "release",
@@ -89,12 +133,67 @@ pub fn fetch_asset(repo: &str, tag: &str, name: &str) -> Result<Vec<u8>> {
             name,
         ])
         .arg("--output")
-        .arg(&dest)
+        .arg(dest)
         .arg("--clobber")
         .status()
         .context("running `gh release download`")?;
     if !status.success() {
         bail!("`gh release download {tag} {name}` failed");
     }
-    std::fs::read(&dest).with_context(|| format!("reading the downloaded {name}"))
+    Ok(())
+}
+
+/// Upload `files` to the release `tag`, replacing assets of the same name.
+pub fn upload(repo: &str, tag: &str, files: &[&std::path::Path]) -> Result<()> {
+    let mut cmd = Command::new("gh");
+    cmd.args(["release", "upload", tag, "--repo", repo, "--clobber"]);
+    for f in files {
+        cmd.arg(f);
+    }
+    let status = cmd.status().context("running `gh release upload`")?;
+    if !status.success() {
+        bail!("`gh release upload` failed");
+    }
+    Ok(())
+}
+
+/// Whether GitHub marks the release `tag` a pre-release.
+pub fn is_prerelease(repo: &str, tag: &str) -> Result<bool> {
+    let out = Command::new("gh")
+        .args([
+            "release",
+            "view",
+            tag,
+            "--repo",
+            repo,
+            "--json",
+            "isPrerelease",
+            "--jq",
+            ".isPrerelease",
+        ])
+        .output()
+        .context("running `gh release view`")?;
+    if !out.status.success() {
+        bail!(
+            "`gh release view {tag}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    match String::from_utf8_lossy(&out.stdout).trim() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => bail!("unexpected `gh release view --json isPrerelease` output `{other}`"),
+    }
+}
+
+/// Mark the release `tag` the repository's latest.
+pub fn mark_latest(repo: &str, tag: &str) -> Result<()> {
+    let status = Command::new("gh")
+        .args(["release", "edit", tag, "--repo", repo, "--latest"])
+        .status()
+        .context("running `gh release edit --latest`")?;
+    if !status.success() {
+        bail!("`gh release edit --latest` failed");
+    }
+    Ok(())
 }
