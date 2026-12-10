@@ -37,6 +37,8 @@ pub type HostLaunch = dyn Fn(&'static str, *const c_void, u32, u32) + Send + Syn
 pub struct HostDevice {
     launch: Box<HostLaunch>,
     profile: QwenProfile,
+    /// Whether Qwen4's fast sampler runs its own body ([`HostDevice::fast_sampling`]).
+    fast_sampler: bool,
     mem: HostMemory,
     log: std::sync::Mutex<Log>,
 }
@@ -64,6 +66,7 @@ impl HostDevice {
         HostDevice {
             launch,
             profile: QwenProfile::Exact,
+            fast_sampler: false,
             mem: HostMemory::new(),
             log: std::sync::Mutex::default(),
         }
@@ -77,14 +80,30 @@ impl HostDevice {
     /// A device that plans as the fast profile does, for the plans' tests: every
     /// launch but FA2 computes as in the exact profile, and each FA2 launch is checked
     /// (its plan against its layer and scratch) and computes nothing, leaving its output
-    /// as it was.
+    /// as it was. Qwen4's fast sampler draws the serving core's tokens
+    /// (`eidola_engine::sampling`) through its launches.
     pub fn planning_fast(launch: Box<HostLaunch>) -> HostDevice {
         HostDevice {
             launch,
             profile: QwenProfile::Fast,
+            fast_sampler: false,
             mem: HostMemory::new(),
             log: std::sync::Mutex::default(),
         }
+    }
+
+    /// [`HostDevice::planning_fast`] whose Qwen4 fast sampler runs its own body
+    /// (`eidola_qwen4_sample`'s, through `launch`): the fast profile's tokens.
+    pub fn fast_sampling(launch: Box<HostLaunch>) -> HostDevice {
+        HostDevice {
+            fast_sampler: true,
+            ..HostDevice::planning_fast(launch)
+        }
+    }
+
+    /// Whether Qwen4's fast sampler runs its own body.
+    pub fn runs_fast_sampler(&self) -> bool {
+        self.fast_sampler
     }
 
     /// Starts logging the device calls asked of it (dropping any logged before).

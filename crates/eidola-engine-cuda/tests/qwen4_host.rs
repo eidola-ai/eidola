@@ -87,6 +87,21 @@ fn fast_profile_invariance_on_the_host() {
     }
 }
 
+/// The fast profile's own sampler (its kernel's body on the host) through the executor:
+/// greedy and sampled tokens independent of the batch, the chunking, the draft width and
+/// the overlap.
+#[test]
+fn fast_sampler_invariance_on_the_host() {
+    if let Some(lib) = qwen4_common::library() {
+        let make = || pair::host_device_fast_sampling(lib.clone());
+        qwen4_common::fast::batch_chunk_and_width(&make);
+        qwen4_common::fast::sampled_widths_agree(&make);
+        qwen4_common::fast::overlap_on_and_off(&make);
+        // The plans computing the exact values draw the same tokens at every width.
+        qwen4_common::fast::sampled_widths_agree(&|| pair::host_device_fast(lib.clone()));
+    }
+}
+
 /// Steady decode steps never drain the device: every table goes up in stream order and
 /// the drafts stay on the device, so the only wait is the read-back's; on the eager path
 /// and replaying graphs alike. A rung's graph is captured once a table width, which

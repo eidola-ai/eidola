@@ -182,6 +182,52 @@ pub fn batch_chunk_and_width<D: Qwen4Device>(make: &dyn Fn() -> D) {
     }
 }
 
+/// Seeded sampled requests' tokens independent of the draft width, the chunking and the
+/// batch, for each regime of the sampler: top-k within its candidate cap (the serving
+/// parameters among them), no top-k under top-p, min-p alone, and plain sampling. A
+/// drafted sequence's tokens are its target rows' samples, each at its own position, so
+/// they are its undrafted tokens.
+pub fn sampled_widths_agree<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let model = fixture_d256();
+    let kinds = [
+        SamplingParams::new(0.7, 20, 0.95, 0.0, 11).expect("params"),
+        SamplingParams::new(1.0, 0, 0.9, 0.0, 12).expect("params"),
+        SamplingParams::new(1.2, 0, 1.0, 0.05, 13).expect("params"),
+        SamplingParams::random(1.0, 14).expect("params"),
+    ];
+    let reqs = || {
+        kinds.iter().enumerate().map(|(i, p)| {
+            let id = SAMPLED + i as u64;
+            request(id, probe_prompt(), *p, PROBE_TOKENS, CacheScope::Private)
+        })
+    };
+    let want: Vec<Vec<u32>> = reqs().map(|r| alone_with(&model, make, r)).collect();
+    for k in [1u32, 3] {
+        for (chunk, batched) in [(256u32, false), (7, true)] {
+            let mut s = Solo::new(&model, make(), k, sched(chunk, true));
+            for r in reqs() {
+                s.submit(r);
+                if !batched {
+                    s.run();
+                }
+            }
+            for r in others(&mut TestRng(u64::from(k) + 31), if batched { 4 } else { 0 }) {
+                s.submit(r);
+            }
+            s.run();
+            for (i, w) in want.iter().enumerate() {
+                assert_eq!(
+                    &s.outputs[&(SAMPLED + i as u64)],
+                    w,
+                    "{:?}: width {k}, chunk {chunk}, batched {batched}",
+                    kinds[i]
+                );
+            }
+            assert!(s.eng.stats().drafted > 0, "width {k}: nothing drafted");
+        }
+    }
+}
+
 /// Every request's tokens, greedy and sampled, the same with the overlap on and off
 /// (`with_overlap`): a drafted batch prefilled in chunks, the probe among requests of
 /// every sampling kind.

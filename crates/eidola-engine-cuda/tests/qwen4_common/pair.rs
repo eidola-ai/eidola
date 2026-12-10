@@ -298,6 +298,12 @@ pub fn host_device_fast(lib: Arc<libloading::Library>) -> HostDevice {
     HostDevice::planning_fast(host_launch(lib))
 }
 
+/// [`host_device_fast`] whose sampler runs its kernel's body
+/// ([`HostDevice::fast_sampling`]): the fast profile's own tokens.
+pub fn host_device_fast_sampling(lib: Arc<libloading::Library>) -> HostDevice {
+    HostDevice::fast_sampling(host_launch(lib))
+}
+
 fn host_launch(lib: Arc<libloading::Library>) -> Box<HostLaunch> {
     type HostFn = unsafe extern "C" fn(*const c_void, u32, u32);
     Box::new(move |family, params, gx, gy| {

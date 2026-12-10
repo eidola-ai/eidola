@@ -2064,7 +2064,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 for j in 0..r.k {
                     targets.push(crate::sampler::SampleRow::new(
                         &r.params,
-                        r.p() + 1,
+                        r.p() + 2 + j,
                         hosts + first_draft[al(i)] + j,
                     ));
                 }

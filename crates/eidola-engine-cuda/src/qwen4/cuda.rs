@@ -12,6 +12,7 @@ use super::kernels::{
     Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny,
 };
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
+use super::sampler::Qwen4Sample;
 use crate::deltanet::DnRecParams;
 use crate::fa2_d256::HEAD_DIM;
 use crate::mimo::engine_ops::EngineOps;
@@ -34,8 +35,8 @@ pub struct Images {
 
 /// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K,
 /// each also swapped and on `mma.sync` for few rows; the grouped FP8 expert GEMM, its
-/// narrow form for few rows, and MiMo's placement of routed pairs; and its DeltaNet
-/// recurrence.
+/// narrow form for few rows, and MiMo's placement of routed pairs; its DeltaNet
+/// recurrence; and its sampler.
 struct Fast {
     bf16: Gemm,
     bf16_out: Gemm,
@@ -47,6 +48,7 @@ struct Fast {
     narrow: Qwen4Narrow,
     permute: EngineOps,
     dn_rec: Qwen4DnRec,
+    sample: Qwen4Sample,
     _modules: Vec<KernelModule>,
 }
 
@@ -66,7 +68,7 @@ pub const BF16_SWAP_IMAGE: &str = "qwen4_cutlass_bf16_swap";
 
 /// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
 /// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
-pub const DEPENDENT_IMAGES: [&str; 11] = [
+pub const DEPENDENT_IMAGES: [&str; 12] = [
     "qwen4_ops",
     "qwen4_moe",
     "qwen4_index",
@@ -78,6 +80,7 @@ pub const DEPENDENT_IMAGES: [&str; 11] = [
     Qwen4Narrow::IMAGE,
     Qwen4DnRec::IMAGE,
     Qwen4Dn::IMAGE,
+    Qwen4Sample::IMAGE,
 ];
 
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
@@ -86,8 +89,8 @@ pub fn open(ordinal: usize, dir: &KernelDir) -> Result<CudaDevice> {
     open_profile(ordinal, dir, QwenProfile::Exact)
 }
 
-/// GPU `ordinal` in `profile`, as [`open`] with, in the fast profile, the CUTLASS GEMMs
-/// and FA2 the fast profile runs.
+/// GPU `ordinal` in `profile`, as [`open`] with, in the fast profile, the CUTLASS GEMMs,
+/// FA2 and the sampler the fast profile runs.
 ///
 /// Either profile opens only after the functions its kernels compute in hardware
 /// conversions or approximations have equalled their exact references on this device over
@@ -123,6 +126,7 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 narrow: Qwen4Narrow::load(gpu, dir)?,
                 permute: EngineOps::load(gpu, dir)?,
                 dn_rec: Qwen4DnRec::load(gpu, dir)?,
+                sample: Qwen4Sample::load(gpu, dir)?,
                 _modules: vec![f32_out, bf16_out, swap, grouped],
             })
         }
@@ -384,6 +388,14 @@ impl Qwen4Kernels for CudaDevice {
         }
         // SAFETY: the caller's.
         unsafe { self.fa2_list(&a.fa2, a.shared) }
+    }
+    unsafe fn q4_sample(&self, p: &SampleParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { fast(self)?.sample.sample(self.gpu(), p) }
+    }
+    unsafe fn q4_sample_decide(&self, p: &SampleDecideParams) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { fast(self)?.sample.decide(self.gpu(), p) }
     }
     /// No launch reads anything back to the host.
     fn q4_graphs(&self) -> bool {

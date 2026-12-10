@@ -24,7 +24,7 @@ use super::super::abi::{
     IndexScoreParams, IndexSelectParams, Lin8ExpertParams, MIX_BF16, MIX_NONE, MIX_PARTS,
     MixActParams, MixInParams, MixOutParams, MixerUpParams, MoeFinalizeParams, NgramGateParams,
     NgramGatherParams, NgramInjectParams, PermuteGatherParams, QuantGatherParams, RouteParams,
-    SkinnyRouteParams, SwigluQuantParams,
+    SampleDecideParams, SampleParams, SkinnyRouteParams, SwigluQuantParams,
 };
 use super::super::cutlass::{
     Bf16Route, ExpertGemm, ExpertGemmArgs, ExpertRoute, PermuteArgs, bf16_form_in, bf16_kind_in,
@@ -2383,6 +2383,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     /// The plain draws and chain acceptance, into the read-back after its status word.
     pub(super) fn sample_step(&self, s: &SampleAt, tb: u64, drafting: usize) -> Result<()> {
+        if self.fast {
+            return self.fast_sample_step(s, tb, drafting);
+        }
         let a = |x: Arr| tb + 4 * x.at as u64;
         let ns = self.spec.sampleable_vocab_size;
         let k1 = self.cfg.draft_tokens + 1;
@@ -2430,6 +2433,55 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 counts: out + u64::from(n32(s.accepts) * k1) * 4,
                 status: self.status_addr(),
                 num_rows: n32(s.accepts),
+            })
+        }
+    }
+
+    /// The fast profile's draws: the plain rows' and the target rows' tokens by its
+    /// sampler in one launch, each target row at its own position, then coupled
+    /// acceptance over the target rows' tokens. A drafted sequence's tokens are its
+    /// target rows' samples, which are the samples its undrafted decoding draws at
+    /// those positions.
+    fn fast_sample_step(&self, s: &SampleAt, tb: u64, drafting: usize) -> Result<()> {
+        let a = |x: Arr| tb + 4 * x.at as u64;
+        let ns = self.spec.sampleable_vocab_size;
+        let k1 = self.cfg.draft_tokens + 1;
+        let targets = if s.accepts > 0 { s.targets.len } else { 0 };
+        // The target rows' tokens, a word each, where the exact profile keeps their
+        // distributions.
+        let drawn = self.s(B::Ptgt);
+        let p = SampleParams {
+            logits: self.s(B::Lt),
+            rows: [a(s.plain), a(s.targets)],
+            tokens: [self.s(B::Rb) + 4, drawn],
+            status: self.status_addr(),
+            logits_stride: u64::from(self.dims.vocab),
+            n: ns,
+            num_rows: [n32(s.plain.len), n32(targets)],
+            reserved: 0,
+        };
+        // SAFETY: the rows read logit rows the head wrote; the read-back holds the plain
+        // rows' tokens and the targets' distributions more than their tokens.
+        unsafe { self.dev.q4_sample(&p)? };
+        if s.accepts == 0 {
+            return Ok(());
+        }
+        let out = self.s(B::Rb) + 4 + (s.plain.len * 4) as u64;
+        // SAFETY: the tables' acceptance arrays; the read-back's outputs and counts.
+        unsafe {
+            self.dev.q4_sample_decide(&SampleDecideParams {
+                tokens: drawn,
+                target_row: a(s.accept_target),
+                draft_row: a(s.accept_draft),
+                num_drafts: a(s.accept_drafts),
+                drafts: self.s(B::Lanes),
+                out,
+                counts: out + u64::from(n32(s.accepts) * k1) * 4,
+                status: self.status_addr(),
+                n: ns,
+                draft_step: n32(drafting),
+                stride: k1,
+                rows: n32(s.accepts),
             })
         }
     }

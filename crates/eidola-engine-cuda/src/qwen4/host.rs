@@ -14,13 +14,16 @@
 //! is MiMo's host form of it (`expert_placement`), and the grouped expert GEMM the exact
 //! expert GEMM over the placed rows, after the same reading of the placement's groups
 //! the GPU makes. The fast DeltaNet recurrence is the exact one (both forms the general
-//! form's body); its own body runs on the host in `tests/qwen4_kernels_host.rs`.
+//! form's body); its own body runs on the host in `tests/qwen4_kernels_host.rs`. The
+//! fast sampler draws the serving core's tokens through its launches, or on a device
+//! made by [`HostDevice::fast_sampling`] runs its own body.
 
 use super::abi::*;
 use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::kernels::*;
 use super::list::{ListAttnArgs, ListPagesArgs, PagesAttnArgs};
+use super::sampler::{decide_grid, sample_grid};
 use crate::deltanet::{DnRecParams, dn_rec_grid};
 use crate::mimo::attention::AttnLayer;
 use crate::mimo::engine_ops::{expert_placement, permute_grid};
@@ -32,7 +35,9 @@ use crate::qwen::abi::LinearParams;
 use crate::qwen::host::HostDevice;
 use crate::qwen::kernels::QwenKernels;
 use crate::qwen::kernels::linear_grid;
+use crate::sampler::{STATUS_NON_FINITE, SampleRow};
 use crate::{CudaError, Result};
+use eidola_engine::sampling::{self, Logits, SamplingParams};
 
 impl Qwen4Kernels for HostDevice {
     unsafe fn q4_ngram_gather(&self, p: &NgramGatherParams) -> Result<()> {
@@ -433,6 +438,59 @@ impl Qwen4Kernels for HostDevice {
             }
             Ok(())
         })
+    }
+    /// The kernel's body on a device made by [`HostDevice::fast_sampling`]; otherwise
+    /// each row's serving-core token (`eidola_engine::sampling::sample`), refusing and
+    /// flagging what the kernel refuses and flags.
+    unsafe fn q4_sample(&self, p: &SampleParams) -> Result<()> {
+        let grid = sample_grid(p);
+        if matches!(grid, Ok([0, _, _])) {
+            return Ok(());
+        }
+        if self.runs_fast_sampler() {
+            return self.run("qwen4_sample", p, grid);
+        }
+        if self.record(p, |d, p| unsafe { d.q4_sample(p) }) {
+            return Ok(());
+        }
+        grid?;
+        self.nested("q4_sample", p, || {
+            for set in 0..2 {
+                for r in 0..p.num_rows[set] as usize {
+                    // SAFETY: the caller's rows, logit rows, tokens and status word.
+                    unsafe {
+                        let row =
+                            std::ptr::read_unaligned((p.rows[set] as *const SampleRow).add(r));
+                        let params = SamplingParams::new(
+                            row.temperature,
+                            row.top_k,
+                            row.top_p,
+                            row.min_p,
+                            row.seed,
+                        )
+                        .map_err(|e| CudaError::new(format!("a sample row: {e:?}")))?;
+                        let at = p.logits + u64::from(row.logit_row) * p.logits_stride * 4;
+                        let l = std::slice::from_raw_parts(at as *const f32, p.n as usize);
+                        let token = if l.iter().any(|v| v.is_nan() || *v == f32::INFINITY)
+                            || (!params.is_greedy() && l.iter().all(|v| *v == f32::NEG_INFINITY))
+                        {
+                            *(p.status as *mut u32) |= STATUS_NON_FINITE;
+                            0
+                        } else {
+                            sampling::sample(Logits::new(l, p.n), &params, u64::from(row.position))
+                        };
+                        *(p.tokens[set] as *mut u32).add(r) = token;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+    unsafe fn q4_sample_decide(&self, p: &SampleDecideParams) -> Result<()> {
+        if p.rows == 0 {
+            return Ok(());
+        }
+        self.run("qwen4_sample_decide", p, decide_grid(p))
     }
     fn q4_graphs(&self) -> bool {
         true

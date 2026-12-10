@@ -1,7 +1,8 @@
 //! The Qwen4 CUDA executor in its fast profile on a GPU, over the fixture widened to the
 //! fast attention's head width: one greedy request's tokens the same whatever shares its
 //! batch, however chunked, with a cache hit or without, at every draft width and after an
-//! idle scrub, the memory scan after every step, with the overlap on and off, and every
+//! idle scrub, seeded sampled requests' tokens the same at every draft width in each of
+//! the sampler's regimes, the memory scan after every step, with the overlap on and off, and every
 //! request's logits the same bits in steps of any budget and chunk
 //! (`qwen4_common::fast`); eagerly, and with
 //! uniform decode steps padded to their rungs both launched directly and replayed from
@@ -46,6 +47,10 @@ fn qwen4_fast_invariance_on_the_device() {
         fast::hits_and_scrubs(&make);
         eprintln!("ok      hits_and_scrubs");
     }
+    if part("sampled_widths_agree") {
+        fast::sampled_widths_agree(&make);
+        eprintln!("ok      sampled_widths_agree");
+    }
     if part("overlap_on_and_off") {
         fast::overlap_on_and_off(&make);
         eprintln!("ok      overlap_on_and_off");
@@ -67,6 +72,9 @@ fn qwen4_fast_invariance_on_the_device() {
         let n = qwen4_common::pair::on_path(path, || {
             if part("batch_chunk_and_width") {
                 fast::batch_chunk_and_width(&make);
+            }
+            if part("sampled_widths_agree") {
+                fast::sampled_widths_agree(&make);
             }
             if part("hits_and_scrubs") {
                 fast::hits_and_scrubs(&make);
