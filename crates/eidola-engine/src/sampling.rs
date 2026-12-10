@@ -55,11 +55,18 @@
 //! # Speculative acceptance
 //!
 //! [`chain_accept`] samples each target row with the same `Stream::Sample` draw as
-//! undrafted decoding at that absolute position. Drafts are greedy proposals from the
-//! draft head. A draft is accepted exactly when it equals that target sample; the first
-//! mismatch emits the target sample and ends the chain. If every draft matches, the
-//! next target row supplies a bonus sample. Draft width and scheduling therefore change
-//! only how much work is reused, never the request's tokens (greedy or sampled).
+//! undrafted decoding at that absolute position. A draft is accepted exactly when it
+//! equals that target sample; the first mismatch emits the target sample and ends the
+//! chain. If every draft matches, the next target row supplies a bonus sample. Draft
+//! width and scheduling therefore change only how much work is reused, never the
+//! request's tokens (greedy or sampled).
+//!
+//! What a drafter proposes changes only how many drafts are accepted. Most drafters
+//! propose the draft head's argmax. [`propose`] is the shared-draw proposal: the draft
+//! head's own processed distribution, drawn with the uniform the target will use at that
+//! position. Two vocabulary-order draws from one uniform pick the same token with
+//! probability equal to the overlap of their cumulative intervals, so a draft head close
+//! to the target is accepted about as often as `Σ min(p, q)`, and one equal to it always.
 
 /// Per-sequence sampling parameters (device-side arrays carry the same five fields).
 ///
@@ -183,7 +190,8 @@ impl SamplingParams {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum Stream {
-    /// Every target token, including draft verification and the bonus token.
+    /// Every target token, including draft verification and the bonus token, and every
+    /// shared-draw proposal ([`propose`]).
     Sample = 0,
 }
 
@@ -569,7 +577,14 @@ pub fn sample(logits: Logits<'_>, params: &SamplingParams, position: u64) -> u32
     sample_from(&p, uniform(params.seed(), position, Stream::Sample))
 }
 
-/// Coupled acceptance of greedy draft proposals.
+/// The shared-draw proposal for the token at sequence `position`: what [`sample`] picks
+/// from the draft head's `logits` with the request's own parameters, so with the uniform
+/// the target's sample at that position uses. Greedy requests propose the argmax.
+pub fn propose(logits: Logits<'_>, params: &SamplingParams, position: u64) -> u32 {
+    sample(logits, params, position)
+}
+
+/// Coupled acceptance of draft proposals.
 ///
 /// `target[i]` is the processed target distribution for `first_position + i`
 /// (`k + 1` rows; row `k` supplies the bonus). Every row comes from

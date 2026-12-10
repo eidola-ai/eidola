@@ -109,3 +109,108 @@ fn accepted_prefix_is_exactly_the_plain_samples() {
         }
     }
 }
+
+/// Rows of logits that differ position to position: a shift of the pinned row.
+fn shifted(shift: usize) -> Vec<f32> {
+    let row = logits();
+    (0..row.len())
+        .map(|i| row[(i + shift) % row.len()])
+        .collect()
+}
+
+/// A drafter whose rows equal the target's proposes the target's own sample at every
+/// position, so every shared-draw draft is accepted and the bonus follows, under every
+/// filter combination and at any first position.
+#[test]
+fn shared_draw_proposals_from_the_target_are_always_accepted() {
+    for seed in [0, 42, u64::MAX] {
+        for params in [
+            SamplingParams::greedy(),
+            SamplingParams::random(1.0, seed).unwrap(),
+            SamplingParams::random(1.3, seed).unwrap(),
+            SamplingParams::new(0.7, 257, 0.83, 0.1, seed).unwrap(),
+            SamplingParams::new(1.0, 20, 0.95, 0.0, seed).unwrap(),
+        ] {
+            for first in [1, 7, 1023, u64::from(u32::MAX)] {
+                let rows: Vec<Vec<f32>> = (0..4).map(|i| shifted(97 * i)).collect();
+                let target: Vec<Vec<f64>> = rows
+                    .iter()
+                    .map(|r| sampling::processed_probs(Logits::new(r, 2053), &params))
+                    .collect();
+                let drafts: Vec<u32> = (0..3)
+                    .map(|i| {
+                        sampling::propose(Logits::new(&rows[i], 2053), &params, first + i as u64)
+                    })
+                    .collect();
+                let out = sampling::chain_accept(&target, &drafts, &params, first);
+                assert_eq!(out.len(), 4, "seed {seed}, first {first}: {params:?}");
+                assert_eq!(out[..3], drafts[..], "seed {seed}, first {first}");
+            }
+        }
+    }
+}
+
+/// A greedy request's proposal is the draft head's argmax, whatever its seed.
+#[test]
+fn greedy_proposals_are_the_argmax() {
+    for shift in [0, 5, 1000] {
+        let row = shifted(shift);
+        let l = Logits::new(&row, 2053);
+        for position in [1, 9, 4096] {
+            assert_eq!(
+                sampling::propose(l, &SamplingParams::greedy(), position),
+                sampling::argmax(l)
+            );
+        }
+    }
+}
+
+/// The overlap of two distributions' vocabulary-order cumulative intervals: the
+/// probability that one uniform draws the same id from both.
+fn interval_overlap(p: &[f64], q: &[f64]) -> f64 {
+    let (mut fp, mut fq, mut both) = (0.0f64, 0.0f64, 0.0f64);
+    for (a, b) in p.iter().zip(q) {
+        let lo = fp.max(fq);
+        fp += a;
+        fq += b;
+        both += (fp.min(fq) - lo).max(0.0);
+    }
+    both
+}
+
+/// Shared-draw proposals are accepted as often as the two distributions' cumulative
+/// intervals overlap (at most `Σ min(p, q)`), and here more often than the argmax
+/// proposal: over 4,000 seeded positions, a draft head with one logit offset from the
+/// target's, under plain and filtered sampling.
+#[test]
+fn shared_draw_acceptance_is_the_interval_overlap() {
+    let row = logits();
+    let mut near = row.clone();
+    near[1500] += 0.3;
+    near[2001] -= 0.2;
+    for params in [
+        SamplingParams::random(0.5, 3).unwrap(),
+        SamplingParams::new(1.0, 20, 0.95, 0.0, 3).unwrap(),
+    ] {
+        let p = sampling::processed_probs(Logits::new(&row, 2053), &params);
+        let q = sampling::processed_probs(Logits::new(&near, 2053), &params);
+        let overlap = interval_overlap(&p, &q);
+        let mass: f64 = p.iter().zip(&q).map(|(a, b)| a.min(*b)).sum();
+        assert!(overlap <= mass + 1e-12);
+        let argmax = sampling::argmax(Logits::new(&near, 2053));
+        let n = 4000u64;
+        let (mut shared, mut greedy) = (0u64, 0u64);
+        for pos in 1..=n {
+            let t = sampling::sample(Logits::new(&row, 2053), &params, pos);
+            shared += u64::from(sampling::propose(Logits::new(&near, 2053), &params, pos) == t);
+            greedy += u64::from(argmax == t);
+        }
+        let shared = shared as f64 / n as f64;
+        let greedy = greedy as f64 / n as f64;
+        assert!(
+            (shared - overlap).abs() < 0.03,
+            "shared draw {shared:.3}, interval overlap {overlap:.3}, mass {mass:.3}"
+        );
+        assert!(shared > greedy, "shared {shared:.3}, argmax {greedy:.3}");
+    }
+}
