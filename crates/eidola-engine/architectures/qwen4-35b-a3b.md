@@ -75,10 +75,10 @@ Verified (`golden/qwen4/README.md`): on a synthetic fixture in the checkpoint's 
   |---|---|---|---|---|
   | B | 1 | 4.77 ms | 1.75 ms | 0.89 / 0.86 / 0.84 |
   | B | 128 | 3,422 | 5,023 | 0.95 / 0.84 / 0.72 |
-  | C | 1 | 4.98 ms | 2.38 ms | 0.86 / 0.53 / 0.35 |
-  | C | 128 | 2,455 | 2,601 | 0.66 / 0.38 / 0.21 |
+  | C | 1 | 4.98 ms | 2.39 ms | 0.87 / 0.53 / 0.36 |
+  | C | 128 | 2,455 | 2,936 | 0.82 / 0.45 / 0.24 |
 
-  The C rows were measured with the drafter's argmax as every draft. Drafting nearly triples a single greedy sequence's speed and doubles a sampled one's. At 128 sequences it adds 47 % on B and 6 % on C, where sampling at temperature 1 leaves fewer drafts equal to the sampled token. A draft is one more query per row in every attention layer, and the indexer scores each query against the row's whole context, so drafting's return falls as contexts grow; a node whose traffic is all long contexts at high concurrency may be better served with `DRAFT_TOKENS` at 0.
+  Drafting nearly triples a single greedy sequence's speed and doubles a sampled one's. At 128 sequences it adds 47 % on B and 20 % on C, where sampling at temperature 1 leaves fewer drafts equal to the sampled token. With every draft the drafter's argmax, C's 128 sequences accepted 0.66 / 0.38 / 0.21 and ran at 2,606 tokens a second, so the first draft's shared draw adds 13 % there, with the same output. A draft is one more query per row in every attention layer, and the indexer scores each query against the row's whole context, so drafting's return falls as contexts grow; a node whose traffic is all long contexts at high concurrency may be better served with `DRAFT_TOKENS` at 0.
 
 ## Outstanding work
 
