@@ -37,8 +37,8 @@ pub mod attestant_keys;
 pub mod trust_shapes;
 pub mod update_policy;
 pub use trust_shapes::{
-    ArtifactManifestRef, HumanAttestationRef, PreviousRelease, ReleaseIndex, ReleaseSignatureRef,
-    TrustConstants, TrustedAttestant,
+    AppleSignaturePolicy, ArtifactManifestRef, DownloadRef, HumanAttestationRef, PreviousRelease,
+    ReleaseIndex, ReleaseSignatureRef, TrustConstants, TrustedAttestant,
 };
 
 /// The single schema version this crate understands. It versions the
@@ -288,7 +288,6 @@ mod tests {
         assert_eq!(
             claim_ids,
             [
-                "apple_signature_reconstructs",
                 "code_delivers_guarantees",
                 "diff_reviewed",
                 "manifest_reproduced",

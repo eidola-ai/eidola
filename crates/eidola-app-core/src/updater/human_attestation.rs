@@ -64,10 +64,7 @@ use crate::trust_root;
 use super::rekor_verify;
 use super::sigstore_bundle::CosignBundle;
 use super::trust::TrustedRoot;
-use super::{
-    AndroidSignatureAttestation, AppleSignatureAttestation, ReleaseIndex, VerifiedAttestation,
-    VerifiedClaim,
-};
+use super::{ReleaseIndex, VerifiedAttestation, VerifiedClaim};
 
 // Re-export the attestant-key classifier so external callers (notably
 // `release-tool`) can check a candidate signing key against the same
@@ -412,41 +409,6 @@ pub fn verify_signed_blob<'a>(
     Ok((signer, log_index))
 }
 
-/// The schema from which an attestation records the Apple signing facts
-/// the installer needs, and the claim that binds them.
-///
-/// Below it the fields are not merely optional, they are *forbidden*: an
-/// attestation that declares the older shape while carrying the newer
-/// fields is not a document either release ever produced. See
-/// [`check_apple_field_shape`].
-const APPLE_FIELDS_SINCE_SCHEMA: u32 = 2;
-
-/// The keys [`APPLE_FIELDS_SINCE_SCHEMA`] governs, checked for presence
-/// against the raw JSON rather than the parsed struct: `serde` cannot
-/// distinguish an absent key from an explicit `null`, and `apple_team_id`
-/// legitimately carries `null` (a signature with no Developer ID team
-/// behind it has no Team ID to record).
-const APPLE_FIELDS: [&str; 4] = [
-    "apple_shipped_artifact_sha256",
-    "apple_signature_bundle_sha256",
-    "apple_signing_identifier",
-    "apple_team_id",
-];
-
-/// The schema from which an attestation also records the signed Android
-/// APK: its hash and its signing certificate's. Schemas only add, so a
-/// schema-3 attestation carries the Apple block too. Like the Apple fields,
-/// these are forbidden below their schema ([`check_android_field_shape`]).
-const ANDROID_FIELDS_SINCE_SCHEMA: u32 = 3;
-
-/// The keys [`ANDROID_FIELDS_SINCE_SCHEMA`] governs. Neither may be `null`:
-/// a release that declares this schema published a signed APK, and both
-/// facts about it exist.
-const ANDROID_FIELDS: [&str; 2] = [
-    "android_signed_apk_sha256",
-    "android_signing_certificate_sha256",
-];
-
 /// Parse the attestation prose, cross-check its top-level fields
 /// against the release index, and verify every signed claim is the
 /// character-for-character rendering of its pinned template (with
@@ -484,9 +446,6 @@ fn verify_attestation_content(
             ),
         });
     }
-
-    check_apple_field_shape(&attestation, prose.schema_version)?;
-    check_android_field_shape(&attestation, prose.schema_version)?;
 
     // Attestant pubkey fingerprint must match what we observed in the
     // signature — defends against an attestation file that names a
@@ -673,174 +632,17 @@ fn verify_attestation_content(
         }
     }
 
-    // Populated exactly when the declared schema records these fields.
-    let apple = if prose.schema_version >= APPLE_FIELDS_SINCE_SCHEMA {
-        Some(AppleSignatureAttestation {
-            shipped_artifact_sha256: required_apple_string(
-                prose.apple_shipped_artifact_sha256,
-                "apple_shipped_artifact_sha256",
-            )?,
-            signature_bundle_sha256: required_apple_string(
-                prose.apple_signature_bundle_sha256,
-                "apple_signature_bundle_sha256",
-            )?,
-            team_id: prose.apple_team_id,
-            signing_identifier: required_apple_string(
-                prose.apple_signing_identifier,
-                "apple_signing_identifier",
-            )?,
-        })
-    } else {
-        None
-    };
-    let android = if prose.schema_version >= ANDROID_FIELDS_SINCE_SCHEMA {
-        Some(AndroidSignatureAttestation {
-            signed_apk_sha256: required_android_hash(
-                prose.android_signed_apk_sha256,
-                "android_signed_apk_sha256",
-            )?,
-            signing_certificate_sha256: required_android_hash(
-                prose.android_signing_certificate_sha256,
-                "android_signing_certificate_sha256",
-            )?,
-        })
-    } else {
-        None
-    };
-
     Ok(VerifiedAttestation {
         attestant_id: prose.attestant.id,
         attestant_name: prose.attestant.name,
         jurisdiction: prose.attestant.jurisdiction,
         artifact_manifest_sha256: prose.artifact_manifest_sha256,
-        apple,
-        android,
         fingerprint_hex: fingerprint_hex.to_string(),
         rekor_log_index,
         attested_at: prose.attested_at,
         attestant_statement: prose.attestant_statement,
         claims: verified_claims,
     })
-}
-
-/// An Apple field that carries a value, not just a key. `apple_team_id`
-/// is the one that may be `null`, so it never comes through here.
-fn required_apple_string(value: Option<String>, field: &str) -> Result<String, AppError> {
-    value.ok_or_else(|| AppError::Update {
-        message: format!(
-            "attestation records `{field}` as null; only `apple_team_id` may be, and a \
-             release with no signature material to name does not declare this schema"
-        ),
-    })
-}
-
-/// An Android field: present, not `null`, and a lowercase hex SHA-256,
-/// the one spelling both facts have.
-fn required_android_hash(value: Option<String>, field: &str) -> Result<String, AppError> {
-    let value = value.ok_or_else(|| AppError::Update {
-        message: format!(
-            "attestation records `{field}` as null; a release that declares this schema \
-             published a signed APK, and both facts about it exist"
-        ),
-    })?;
-    if value.len() != 64
-        || !value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return Err(AppError::Update {
-            message: format!(
-                "attestation records `{field}` as `{value}`, not a lowercase hex SHA-256"
-            ),
-        });
-    }
-    Ok(value)
-}
-
-/// The schema an attestation *declares* is the shape it is held to, in
-/// both directions.
-///
-/// A rotation ships acceptance one release before the engineer signs the
-/// new shape, so between those releases this client reads the old document
-/// and the new one as equally authentic. What it must not read as
-/// authentic is a document that declares the old version while carrying
-/// the new fields, or declares the new one and omits what it promises —
-/// neither is a shape any release produced, and tolerating either would
-/// make the version number decorative. `release.json` is held to its own
-/// declared schema for the same reason (`super::check_schema_shape`).
-///
-/// `apple_team_id` must be *present* from [`APPLE_FIELDS_SINCE_SCHEMA`]
-/// like the rest, but may be `null`: an ad-hoc or otherwise
-/// team-less signature has no Team ID, and recording that as an absent key
-/// would make "this release names no team" indistinguishable from "this
-/// document forgot to say".
-fn check_apple_field_shape(
-    attestation: &serde_json::Value,
-    schema_version: u32,
-) -> Result<(), AppError> {
-    let object = attestation.as_object().ok_or_else(|| AppError::Update {
-        message: "attestation JSON is not an object".into(),
-    })?;
-    let present: Vec<&str> = APPLE_FIELDS
-        .into_iter()
-        .filter(|key| object.contains_key(*key))
-        .collect();
-
-    if schema_version < APPLE_FIELDS_SINCE_SCHEMA {
-        if !present.is_empty() {
-            return Err(AppError::Update {
-                message: format!(
-                    "attestation declares schema_version `{schema_version}` but carries {present:?}, \
-                     which attestations record only from schema {APPLE_FIELDS_SINCE_SCHEMA} on"
-                ),
-            });
-        }
-    } else if present.len() != APPLE_FIELDS.len() {
-        let missing: Vec<&str> = APPLE_FIELDS
-            .into_iter()
-            .filter(|key| !object.contains_key(*key))
-            .collect();
-        return Err(AppError::Update {
-            message: format!(
-                "attestation declares schema_version `{schema_version}` but omits {missing:?}, \
-                 which every attestation from schema {APPLE_FIELDS_SINCE_SCHEMA} on records"
-            ),
-        });
-    }
-
-    Ok(())
-}
-
-/// [`check_apple_field_shape`]'s rule for the Android block: forbidden
-/// below [`ANDROID_FIELDS_SINCE_SCHEMA`], every key present from it on.
-fn check_android_field_shape(
-    attestation: &serde_json::Value,
-    schema_version: u32,
-) -> Result<(), AppError> {
-    let object = attestation.as_object().ok_or_else(|| AppError::Update {
-        message: "attestation JSON is not an object".into(),
-    })?;
-    let (present, missing): (Vec<&str>, Vec<&str>) = ANDROID_FIELDS
-        .into_iter()
-        .partition(|key| object.contains_key(*key));
-    if schema_version < ANDROID_FIELDS_SINCE_SCHEMA {
-        if !present.is_empty() {
-            return Err(AppError::Update {
-                message: format!(
-                    "attestation declares schema_version `{schema_version}` but carries {present:?}, \
-                     which attestations record only from schema {ANDROID_FIELDS_SINCE_SCHEMA} on"
-                ),
-            });
-        }
-    } else if !missing.is_empty() {
-        return Err(AppError::Update {
-            message: format!(
-                "attestation declares schema_version `{schema_version}` but omits {missing:?}, \
-                 which every attestation from schema {ANDROID_FIELDS_SINCE_SCHEMA} on records"
-            ),
-        });
-    }
-    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -865,33 +667,6 @@ struct AttestationProse {
     /// does not fetch).
     #[allow(dead_code)]
     privacy_guarantees_doc_sha256: String,
-    /// The Apple block, recorded from [`APPLE_FIELDS_SINCE_SCHEMA`] and
-    /// forbidden before it — `Option` here models "this document's schema
-    /// does not record it", and presence is enforced against the raw JSON
-    /// by [`check_apple_field_shape`] rather than by these types, which
-    /// cannot tell an absent key from an explicit `null`.
-    ///
-    /// The hashes are key-dependent bytes and the identity is a person's
-    /// claim about a certificate, which is exactly why none of them may
-    /// appear in `artifact-manifest.json`: that document is a function of
-    /// source and nothing else.
-    #[serde(default)]
-    apple_shipped_artifact_sha256: Option<String>,
-    #[serde(default)]
-    apple_signature_bundle_sha256: Option<String>,
-    #[serde(default)]
-    apple_team_id: Option<String>,
-    #[serde(default)]
-    apple_signing_identifier: Option<String>,
-    /// The Android block, recorded from [`ANDROID_FIELDS_SINCE_SCHEMA`] and
-    /// forbidden before it, held to that by [`check_android_field_shape`]
-    /// for the reason the Apple block is: the signed APK's bytes and its
-    /// certificate are functions of a key, so the manifest records only the
-    /// unsigned APK.
-    #[serde(default)]
-    android_signed_apk_sha256: Option<String>,
-    #[serde(default)]
-    android_signing_certificate_sha256: Option<String>,
     attestant: AttestantBlock,
     attested_at: String,
     attestant_statement: String,
@@ -1150,35 +925,31 @@ mod tests {
         assert!(format!("{err}").contains("publicKey"), "got: {err}");
     }
 
-    // ── Attestation schema 2: the Apple block ────────────────────────
+    // ── Attestation content ──────────────────────────────────────────
     //
     // These exercise the content stage directly rather than through
     // `verify_human_attestation`, because reaching the content stage needs
     // a cosign signature by a key this build pins — which no test can
     // produce (`tests/human_attestation_fixture.rs` covers everything up
     // to that pin with real cosign bytes). What is under test here is the
-    // half a fixture cannot reach: the schema gate, the field-shape rule,
-    // and character-exact re-rendering of every claim against the
+    // half a fixture cannot reach: the schema gate, the document's exact
+    // shape, and character-exact re-rendering of every claim against the
     // committed templates.
-    //
-    // The fixture's `apple_team_id` is `null` on purpose: it describes an
-    // ad-hoc-signed artifact, which has no Developer ID behind it. Nothing
-    // in the claim text or the verification path mentions one.
     //
     // It is committed prose, not generated at test time — that is what
     // makes a template edit fail here loudly. Editing claim text therefore
     // means re-rendering every statement in it from
     // `releases/schema/attestation-templates.json`, which is a deliberate
     // event by design (`releases/README.md`).
-    const SCHEMA_TWO_ATTESTATION: &str =
-        include_str!("../../tests/fixtures/human_attestation/attestation-schema-2.json");
+    const ATTESTATION_PROSE: &str =
+        include_str!("../../tests/fixtures/human_attestation/attestation-prose.json");
 
     /// The attestant fingerprint the fixture names; the verifier requires
     /// the prose to agree with the key that actually signed.
     const FIXTURE_FINGERPRINT: &str =
         "579b5ebe6cab42779fa288c2a1dd8afdd7a0082c28ba45b91aaea5be7a075183";
 
-    fn schema_two_release() -> ReleaseIndex {
+    fn fixture_release() -> ReleaseIndex {
         serde_json::from_str(
             r#"{
                 "schema_version": 1,
@@ -1207,235 +978,77 @@ mod tests {
         let bytes = serde_json::to_vec(attestation).unwrap();
         verify_attestation_content(
             &bytes,
-            &schema_two_release(),
+            &fixture_release(),
             FIXTURE_FINGERPRINT,
             42,
             supported,
         )
     }
 
-    fn schema_two_fixture() -> serde_json::Value {
-        serde_json::from_str(SCHEMA_TWO_ATTESTATION).unwrap()
+    fn fixture() -> serde_json::Value {
+        serde_json::from_str(ATTESTATION_PROSE).unwrap()
     }
 
     #[test]
-    fn schema_two_attestation_verifies_and_surfaces_the_apple_block() {
-        let verified = verify_fixture(&schema_two_fixture(), &[1, 2])
-            .expect("committed schema-2 fixture must verify against the committed templates");
-
-        let apple = verified.apple.expect("schema 2 records the Apple block");
-        assert_eq!(
-            apple.signature_bundle_sha256,
-            "4444444444444444444444444444444444444444444444444444444444444444"
-        );
-        assert_eq!(
-            apple.shipped_artifact_sha256,
-            "3333333333333333333333333333333333333333333333333333333333333333"
-        );
-        assert_eq!(apple.signing_identifier, "ai.eidola.Eidola");
-        assert_eq!(apple.team_id, None, "an ad-hoc signature names no team");
-
-        // The claim is only verified if it was rendered and compared, so
-        // its presence here is the re-render equality result.
-        let reconstructs = verified
-            .claims
-            .iter()
-            .find(|c| c.claim_id == "apple_signature_reconstructs")
-            .expect("the pinned templates declare the reconstruction claim");
-        assert!(
-            reconstructs.statement.contains(
-                "yields exactly the shipped signed artifact (sha256 \
-                 3333333333333333333333333333333333333333333333333333333333333333)"
-            ),
-            "got: {}",
-            reconstructs.statement
-        );
-    }
-
-    /// The teeth of accept-before-emit: a client whose pinned set is `[1]`
-    /// must *refuse* a schema-2 attestation. Without the schema gate the
-    /// document verifies fine — every claim renders and every cross-check
-    /// passes — which is exactly why the refusal has to be enforced rather
-    /// than documented.
-    #[test]
-    fn schema_two_attestation_is_refused_by_a_client_pinned_to_schema_one() {
-        let err = verify_fixture(&schema_two_fixture(), &[1])
-            .expect_err("a client pinned to [1] must not read a schema-2 attestation");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("schema_version 2 not in supported set"),
-            "expected a schema-version refusal, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn schema_one_attestation_may_not_carry_apple_fields() {
-        let mut attestation = schema_two_fixture();
-        attestation["schema_version"] = serde_json::json!(1);
-        let err = verify_fixture(&attestation, &[1, 2])
-            .expect_err("apple fields at schema 1 are not a shape any release produced");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("apple_shipped_artifact_sha256") && msg.contains("only from schema 2 on"),
-            "got: {msg}"
-        );
-    }
-
-    #[test]
-    fn schema_two_attestation_must_carry_every_apple_field() {
-        for field in APPLE_FIELDS {
-            let mut attestation = schema_two_fixture();
-            attestation.as_object_mut().unwrap().remove(field);
-            let Err(err) = verify_fixture(&attestation, &[1, 2]) else {
-                panic!("a schema-2 attestation omitting `{field}` must be refused");
-            };
-            let msg = format!("{err}");
-            assert!(
-                msg.contains(field) && msg.contains("from schema 2 on records"),
-                "got: {msg}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_the_team_id_may_be_null_at_schema_two() {
-        for field in APPLE_FIELDS {
-            let mut attestation = schema_two_fixture();
-            attestation[field] = serde_json::Value::Null;
-            let result = verify_fixture(&attestation, &[1, 2]);
-            if field == "apple_team_id" {
-                assert!(
-                    result.is_ok(),
-                    "a team-less signature is a fact, not a malformed document"
-                );
-            } else {
-                let msg = format!(
-                    "{}",
-                    result
-                        .err()
-                        .unwrap_or_else(|| panic!("`{field}` must not be null"))
-                );
-                assert!(msg.contains(field), "got: {msg}");
-            }
-        }
-    }
-
-    // ── Attestation schema 3: the Android block ──────────────────────
-    //
-    // Schema 2's document plus the signed APK's two facts. No claim
-    // substitutes them yet (a claim binds one release after the templates
-    // that declare it), so the schema-2 fixture's claims render unchanged
-    // and the schema-3 document is that fixture with the block added.
-
-    const SIGNED_APK: &str = "5555555555555555555555555555555555555555555555555555555555555555";
-    const SIGNING_CERT: &str = "6666666666666666666666666666666666666666666666666666666666666666";
-
-    fn schema_three_fixture() -> serde_json::Value {
-        let mut attestation = schema_two_fixture();
-        attestation["schema_version"] = serde_json::json!(3);
-        attestation["android_signed_apk_sha256"] = serde_json::json!(SIGNED_APK);
-        attestation["android_signing_certificate_sha256"] = serde_json::json!(SIGNING_CERT);
-        attestation
-    }
-
-    #[test]
-    fn schema_three_attestation_verifies_and_surfaces_both_blocks() {
-        let verified = verify_fixture(&schema_three_fixture(), &[1, 2, 3])
-            .expect("a schema-3 attestation verifies against the committed templates");
-        let android = verified
-            .android
-            .expect("schema 3 records the Android block");
-        assert_eq!(android.signed_apk_sha256, SIGNED_APK);
-        assert_eq!(android.signing_certificate_sha256, SIGNING_CERT);
-        assert!(
-            verified.apple.is_some(),
-            "schema 3 keeps schema 2's Apple block"
-        );
-        // Below schema 3 there is no Android block to surface.
-        let verified = verify_fixture(&schema_two_fixture(), &[1, 2, 3]).unwrap();
-        assert_eq!(verified.android, None);
-    }
-
-    #[test]
-    fn the_committed_trust_root_accepts_schema_three() {
-        assert!(
-            trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS.contains(&3),
-            "the accept side ships a release before anything signs schema 3"
-        );
-        verify_fixture(
-            &schema_three_fixture(),
+    fn the_committed_attestation_verifies_against_the_committed_templates() {
+        let verified = verify_fixture(
+            &fixture(),
             trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
         )
-        .expect("this build reads a schema-3 attestation");
+        .expect("the committed fixture must verify against the committed templates");
+        assert_eq!(verified.attestant_id, "throwaway");
+        // A claim is only listed if it was rendered and compared, so the
+        // list is the re-render equality result for every pinned claim.
+        let claims: Vec<&str> = verified
+            .claims
+            .iter()
+            .map(|c| c.claim_id.as_str())
+            .collect();
+        let templates =
+            eidola_attestation::load_from_str(trust_root::ATTESTATION_TEMPLATES_JSON).unwrap();
+        assert_eq!(
+            claims,
+            templates
+                .claims
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
     }
 
+    /// The schema gate: a document of a schema this client does not accept
+    /// is refused even when everything in it would otherwise verify.
     #[test]
-    fn schema_three_attestation_is_refused_by_a_client_pinned_below_it() {
-        let err = verify_fixture(&schema_three_fixture(), &[1, 2])
-            .expect_err("a client pinned to [1, 2] must not read a schema-3 attestation");
+    fn an_attestation_of_a_schema_this_client_does_not_accept_is_refused() {
+        let mut attestation = fixture();
+        attestation["schema_version"] = serde_json::json!(2);
+        let err = verify_fixture(&attestation, &[1])
+            .expect_err("a client pinned to [1] must not read a schema-2 attestation");
         assert!(
-            format!("{err}").contains("schema_version 3 not in supported set"),
+            format!("{err}").contains("schema_version 2 not in supported set"),
             "got: {err}"
         );
     }
 
+    /// The document is held to its exact shape: a field no schema this
+    /// client reads defines is refused, not ignored.
     #[test]
-    fn schema_two_attestation_may_not_carry_android_fields() {
-        for field in ANDROID_FIELDS {
-            let mut attestation = schema_two_fixture();
-            attestation[field] = serde_json::json!(SIGNED_APK);
-            let err = verify_fixture(&attestation, &[1, 2, 3])
-                .expect_err("android fields at schema 2 are not a shape any release produced");
-            let msg = format!("{err}");
-            assert!(
-                msg.contains(field) && msg.contains("only from schema 3 on"),
-                "got: {msg}"
-            );
+    fn an_attestation_carrying_an_unknown_field_is_refused() {
+        for field in ["apple_team_id", "android_signed_apk_sha256"] {
+            let mut attestation = fixture();
+            attestation[field] = serde_json::json!("00");
+            let err = verify_fixture(&attestation, &[1])
+                .expect_err("a field the schema does not define is refused");
+            assert!(format!("{err}").contains(field), "{field}: {err}");
         }
     }
 
     #[test]
-    fn schema_three_attestation_must_carry_both_blocks() {
-        for field in ANDROID_FIELDS {
-            let mut attestation = schema_three_fixture();
-            attestation.as_object_mut().unwrap().remove(field);
-            let err = verify_fixture(&attestation, &[1, 2, 3])
-                .expect_err("a schema-3 attestation omitting an android field is refused");
-            let msg = format!("{err}");
-            assert!(
-                msg.contains(field) && msg.contains("from schema 3 on records"),
-                "got: {msg}"
-            );
-        }
-        let mut attestation = schema_three_fixture();
-        attestation
-            .as_object_mut()
-            .unwrap()
-            .remove("apple_signing_identifier");
-        let err = verify_fixture(&attestation, &[1, 2, 3])
-            .expect_err("schemas only add: schema 3 records the Apple block too");
-        assert!(
-            format!("{err}").contains("apple_signing_identifier"),
-            "got: {err}"
-        );
-    }
-
-    #[test]
-    fn android_fields_are_lowercase_hex_hashes_and_never_null() {
-        for field in ANDROID_FIELDS {
-            for bad in [
-                serde_json::Value::Null,
-                serde_json::json!("AB".repeat(32)),
-                serde_json::json!(&SIGNED_APK[1..]),
-                serde_json::json!(format!("sha256:{}", &SIGNED_APK[7..])),
-            ] {
-                let mut attestation = schema_three_fixture();
-                attestation[field] = bad.clone();
-                let err = verify_fixture(&attestation, &[1, 2, 3])
-                    .expect_err("a malformed android field is refused");
-                assert!(format!("{err}").contains(field), "{bad}: {err}");
-            }
-        }
+    fn a_claim_whose_text_is_not_its_template_is_refused() {
+        let mut attestation = fixture();
+        attestation["claims"]["no_coercion"]["statement"] = serde_json::json!("Something else.");
+        let err = verify_fixture(&attestation, &[1]).expect_err("altered claim text");
+        assert!(format!("{err}").contains("no_coercion"), "got: {err}");
     }
 
     fn synthesize_empty_trust() -> TrustedRoot {

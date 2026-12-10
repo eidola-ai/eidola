@@ -3140,6 +3140,7 @@ dependencies = [
  "blake3",
  "bytes",
  "const-oid 0.9.6",
+ "core-foundation-sys",
  "der 0.7.10",
  "dirs 7.0.0",
  "ecdsa 0.16.9",

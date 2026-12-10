@@ -12,7 +12,9 @@
 use std::path::Path;
 
 use eidola_app_core::updater::Fetcher;
-use eidola_app_core::updater::install::{self, ExpectedSignature, InstallPlan, RemoteFile};
+use eidola_app_core::updater::install::{
+    self, ExpectedSignature, ExpectedSigner, InstallPlan, RemoteFile,
+};
 
 /// Serializes anything in this file that touches the process umask.
 ///
@@ -105,9 +107,13 @@ fn plan(published: &Published) -> InstallPlan {
             sha256: published.envelope_sha256.clone(),
         }),
         expected_signature: Some(ExpectedSignature {
-            team_id: None,
             identifier: "ai.eidola.fixture".to_string(),
-            hardened_runtime: true,
+            entitlements: serde_json::from_value(
+                serde_json::json!({"com.apple.security.cs.allow-jit": true}),
+            )
+            .unwrap(),
+            // The fixture is ad-hoc signed: no team, no designated requirement.
+            signer: ExpectedSigner::AdHoc,
         }),
     }
 }

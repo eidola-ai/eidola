@@ -24,7 +24,7 @@ test-support = []
 # multi-threaded runtime, the filesystem lock, the OS trust store) are gated
 # by target instead, so a native build without this feature keeps them.
 default = ["desktop"]
-desktop = ["dep:eidola-apple", "hyper/server", "dep:http-body-util", "dep:zip"]
+desktop = ["dep:eidola-apple", "hyper/server", "dep:http-body-util", "dep:zip", "dep:core-foundation-sys"]
 
 [dependencies]
 anonymous-credits = { path = "../anonymous-credits" }
@@ -99,6 +99,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "process", "fs"] }
 # of it is constructed, and no Arti code runs, until such a backend's first
 # request.
 eidola-tor = { path = "../eidola-tor" }
+
+# The updater's check of a reconstructed macOS app against Security.framework
+# (`updater::install::macos_signature`).
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation-sys = { version = "0.8", optional = true }
 
 # What wasm32 needs in their place: randomness and the clock from the browser
 # (wasm32-unknown-unknown has no OS for either), and its event loop for the
