@@ -677,7 +677,8 @@ impl MockExecutor {
         &self.rows_used
     }
 
-    /// Per step, which rows ran chunked ([`StepAux::chunked`](crate::executor::StepAux)).
+    /// Per step, which rows ran chunked ([`StepAux::chunked`](crate::executor::StepAux));
+    /// kept only under a chunk grid, so a mock without one records nothing a step.
     pub fn chunked_used(&self) -> &[Vec<bool>] {
         &self.chunked_used
     }
@@ -1101,7 +1102,9 @@ impl Executor for MockExecutor {
         }
         self.buckets_used.push(step.bucket);
         self.rows_used.push(step.seqs.clone());
-        self.chunked_used.push(step.aux.chunked.clone());
+        if self.grid.is_some() {
+            self.chunked_used.push(step.aux.chunked.clone());
+        }
         for m in &step.maintenance {
             if self.state_maintenance(step, m)? {
                 continue;
