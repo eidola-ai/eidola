@@ -40,7 +40,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::TryStreamExt as _;
 use reqwest::Url;
 
-use super::{Lookup, Mode, Proxy, blob_key, serve, url_key};
+use super::{Lookup, Mode, Proxy, blob_key, parse_hex_digest, serve, url_key};
 use crate::record::{Event, Source};
 use crate::spool::Spooled;
 use crate::store::Store;
@@ -220,14 +220,27 @@ impl<S: Store> Proxy<S> {
         self.upstreams.nix_cache.join(&format!("nar/{file}")).ok()
     }
 
-    /// Whether the mirror points the NAR file `file` at content.
+    /// Whether the mirror holds the NAR file `file`: a pointer for its URL,
+    /// and the content it names. Only the pointer is read, not the content.
     async fn holds_nar(&self, file: &str) -> anyhow::Result<bool> {
         let Some(url) = self.nar_url(file) else {
             return Ok(false);
         };
         for tier in super::TIERS {
-            if self.store.exists(&url_key(tier, url.as_str())).await? {
-                return Ok(true);
+            let Some(pointer) = self
+                .store
+                .fetch(&url_key(tier, url.as_str()), &self.spool)
+                .await?
+            else {
+                continue;
+            };
+            let Some(hex) = pointer.read(128).await?.and_then(|p| parse_hex_digest(&p)) else {
+                continue;
+            };
+            for content_tier in super::TIERS {
+                if self.store.exists(&blob_key(content_tier, &hex)).await? {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
