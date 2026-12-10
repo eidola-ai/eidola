@@ -1,5 +1,5 @@
-# Tag-triggered release: create the tag's GitHub release, then attach the
-# files the signed manifest measures.
+# Tag-triggered release: create the tag's GitHub release, attach the files
+# the signed manifest measures, then the Developer ID-signed macOS app.
 #
 # 1. **The release** (`release`), created only once the tag's own
 #    `artifacts.yml` run has passed its provider cross-check: the enclave
@@ -17,9 +17,20 @@
 # 2. **The measured files** (`publish-assets`), fetched from the same
 #    `artifacts.yml` run and re-hashed against the manifest before upload.
 #
-# Nothing here signs, and no job here holds `id-token: write`. Clients pin
-# the identity of `sign-release.yml`, which waits for this workflow's
-# release and signs `artifact-manifest.json`.
+# 3. **The signed macOS app** (`macos-sign`, then `macos-signed-assets`): the
+#    unsigned shipping zip just attached, signed with the Developer ID
+#    identity and notarized on the self-hosted macOS runner, and its
+#    signatures detached so anyone can rebuild the signed app from the
+#    reproducible one (`scripts/sign-macos-release.sh`). Runs for every tag,
+#    pre-releases included. Its outputs depend on a key, so they are never
+#    manifest rows: they are checked by rebuilding the signed app from the
+#    unsigned build and the detached signatures.
+#
+# Nothing here signs the manifest, and no job here holds `id-token: write`.
+# Clients pin the identity of `sign-release.yml`, which waits for this
+# workflow's release and signs `artifact-manifest.json`. `release.json` is
+# assembled later, by a person dispatching `publish-release.yml` once the
+# attestations are on the release.
 
 name: Release
 
@@ -315,4 +326,195 @@ jobs:
           mapfile -t assets < /tmp/release-assets.list
           gh release upload "$TAG" "${assets[@]}" \
             --clobber \
+            --repo "$GITHUB_REPOSITORY"
+
+  # ── Sign and notarize the macOS app ──────────────────────────────────────
+  # The input is the unsigned shipping zip `publish-assets` has just attached
+  # after re-hashing it against the manifest. It is held to the tag's
+  # committed manifest row once more here, in a step that has no secret,
+  # before the signing step brings any into the job.
+  #
+  # The `apple-signing` environment holds the Developer ID identity and the
+  # notary API key, and admits only `v*` tags; the self-hosted runner gives
+  # each job a fresh macOS VM with nothing mounted, so the key reaches this
+  # job only through that environment and is gone with the VM. The job holds
+  # no write token and builds nothing: it runs Apple's tools and the shell
+  # script, and hands the signed zip on as an artifact whose sha256 is a job
+  # output. Everything that needs a Rust build or a write token happens in
+  # `macos-signed-assets`, on a hosted runner, with no Apple secret.
+  macos-sign:
+    name: Sign and notarize the macOS app
+    needs: publish-assets
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: self-hosted # zizmor: ignore[self-hosted-runner] -- codesign, notarytool and stapler run only on macOS
+    environment: apple-signing
+    # Notarization usually returns in minutes; the script waits up to two
+    # hours for it.
+    timeout-minutes: 150
+    permissions:
+      contents: read # check out the tag and read its release's assets
+    outputs:
+      shipped_sha256: ${{ steps.sign.outputs.sha256 }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Refuse a release that already carries the signed app
+        # A new signature never reproduces the old bytes, and a signed file
+        # already attached may have been downloaded, checked or named in the
+        # release's `release.json`, so CI never replaces one. Checked before
+        # signing, so a re-run spends no notarization on an upload that
+        # would be refused.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/releases/tags/$TAG" > "$RUNNER_TEMP/release-view.json"
+          python3 -I - "$RUNNER_TEMP/release-view.json" "${TAG#v}" <<'PY'
+          import json, sys
+          names = {asset["name"] for asset in json.load(open(sys.argv[1]))["assets"]}
+          version = sys.argv[2]
+          present = names & {
+              "Eidola-{}-macos-universal.zip".format(version),
+              "eidola-gui-{}-macos-universal.sigbundle.zip".format(version),
+          }
+          if present:
+              sys.exit("the release already carries {}; delete both deliberately to sign again".format(
+                  ", ".join(sorted(present))))
+          PY
+
+      - name: Download the unsigned build
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/unsigned"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/unsigned/eidola-gui-macos-universal-unsigned.zip" \
+            "https://github.com/$REPO/releases/download/$TAG/eidola-gui-macos-universal-unsigned.zip"
+
+      - name: Check it against the tag's manifest
+        run: |
+          ./scripts/sign-macos-release.sh check \
+            --unsigned "$RUNNER_TEMP/unsigned/eidola-gui-macos-universal-unsigned.zip" \
+            --manifest artifact-manifest.json
+
+      - name: Sign, notarize and staple
+        id: sign
+        env:
+          TAG: ${{ github.ref_name }}
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_API_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_API_KEY_P8_BASE64 }}
+          APPLE_NOTARY_API_KEY_ID: ${{ secrets.APPLE_NOTARY_API_KEY_ID }}
+          APPLE_NOTARY_API_ISSUER_ID: ${{ secrets.APPLE_NOTARY_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          ./scripts/sign-macos-release.sh sign \
+            --unsigned "$RUNNER_TEMP/unsigned/eidola-gui-macos-universal-unsigned.zip" \
+            --manifest artifact-manifest.json \
+            --version "${TAG#v}" \
+            --out "$RUNNER_TEMP/signed"
+          echo "sha256=$(shasum -a 256 "$RUNNER_TEMP/signed/Eidola-${TAG#v}-macos-universal.zip" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Delete the signing keychain and key files
+        # The script deletes them itself on every exit it can trap; this
+        # covers one it cannot.
+        if: ${{ always() }}
+        run: ./scripts/sign-macos-release.sh cleanup
+
+      - name: Hand the signed app on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-signed
+          path: ${{ runner.temp }}/signed
+          if-no-files-found: error
+          # A job re-run reaches its own result instead of dying on the
+          # artifact an earlier attempt uploaded.
+          overwrite: true
+
+  # ── Detach, check and attach the signed app ──────────────────────────────
+  # The signed zip, held to the sha256 `macos-sign` reported, and the
+  # unsigned build, held to the manifest, give the detached signature
+  # material (`release-tool apple detach`, built from the tag). All three
+  # files are then checked as a client and a verifier will read them
+  # (`release-tool apple check-signed`, `scripts/verify-apple.sh`) before
+  # either is attached. Never with `--clobber`: an attached signed asset is
+  # never replaced (see `macos-sign`).
+  macos-signed-assets:
+    name: Attach the signed macOS app
+    needs: macos-sign
+    runs-on: ubuntu-24.04
+    # Mostly a cold build of the release tool.
+    timeout-minutes: 60
+    permissions:
+      contents: write # attach assets to the tag's release
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Download the signed app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-signed
+          path: ${{ runner.temp }}/signed
+
+      - name: Hold it to the hash the signing job reported
+        env:
+          TAG: ${{ github.ref_name }}
+          SHIPPED_SHA256: ${{ needs.macos-sign.outputs.shipped_sha256 }}
+        run: |
+          set -euo pipefail
+          shipped="$RUNNER_TEMP/signed/Eidola-${TAG#v}-macos-universal.zip"
+          [[ "$SHIPPED_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::the signing job reported no sha256 for the signed app"; exit 1; }
+          [ "$(sha256sum "$shipped" | cut -d' ' -f1)" = "$SHIPPED_SHA256" ] || {
+            echo "::error::the signed app is not the file the signing job produced"; exit 1; }
+
+      - name: Download the unsigned build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern eidola-gui-macos-universal-unsigned.zip \
+            --dir "$RUNNER_TEMP/unsigned"
+
+      - name: Build the release tool from the tag
+        run: cargo build --locked -q -p release-tool
+
+      - name: Detach the signatures and check all three files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          ./scripts/sign-macos-release.sh detach \
+            --unsigned "$RUNNER_TEMP/unsigned/eidola-gui-macos-universal-unsigned.zip" \
+            --shipped "$RUNNER_TEMP/signed/Eidola-${TAG#v}-macos-universal.zip" \
+            --manifest artifact-manifest.json \
+            --version "${TAG#v}" \
+            --out "$RUNNER_TEMP/detached" \
+            --release-tool target/debug/release-tool
+
+      - name: Attach both to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/signed/Eidola-${TAG#v}-macos-universal.zip" \
+            "$RUNNER_TEMP/detached/eidola-gui-${TAG#v}-macos-universal.sigbundle.zip" \
             --repo "$GITHUB_REPOSITORY"
