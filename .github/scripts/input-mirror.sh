@@ -113,11 +113,29 @@ stop() {
 }
 
 # The system configuration, after whatever set its substituters before, so
-# this one wins; Nix's clients, which the daemon takes it from for a trusted
-# user, read it afresh on every invocation.
+# this one wins. The daemon, which substitutes for the builds, reads that file
+# only when it starts, and clients do not forward what they read from it: it
+# is restarted. Other caches configured as extra substituters in the user's
+# configuration stay, which clients do forward.
 nix_substituter() {
   echo "substituters = http://127.0.0.1:${port}/nix" | sudo tee -a /etc/nix/nix.conf >/dev/null
-  echo "Nix substituters: $(nix config show substituters)"
+  case "$(uname -s)" in
+    Linux) sudo systemctl restart nix-daemon.service ;;
+    Darwin) sudo launchctl kickstart -k system/org.nixos.nix-daemon ;;
+    *)
+      echo "::error::no way to restart the Nix daemon on $(uname -s)"
+      exit 1
+      ;;
+  esac
+  for _ in $(seq 1 30); do
+    if nix store info >/dev/null 2>&1; then
+      echo "Nix substituters: $(nix config show substituters)"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "::error::the Nix daemon did not come back after its restart"
+  exit 1
 }
 
 # Content-addressed paths the builds fetched rather than substituted
