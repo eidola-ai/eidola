@@ -194,6 +194,34 @@ GC_FN float gate_log(float x) {
   return ef * bits_f32(0x3f317200u) + ((2.0f * s) * p + ef * bits_f32(0x35bfbe8eu));
 }
 
+// Sixteen consecutive f32 of global memory, 16-byte aligned: four 16-byte
+// accesses on the device, one at a time on the host. They move values only.
+GC_FN void row_store16(float* row, const float (&v)[16]) {
+#if defined(__CUDACC__)
+  float4* d = reinterpret_cast<float4*>(row);
+  GC_UNROLL
+  for (uint32_t i = 0; i < 4; ++i) d[i] = make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+#else
+  for (uint32_t j = 0; j < 16; ++j) row[j] = v[j];
+#endif
+}
+
+GC_FN void row_load16(const float* row, float (&v)[16]) {
+#if defined(__CUDACC__)
+  const float4* d = reinterpret_cast<const float4*>(row);
+  GC_UNROLL
+  for (uint32_t i = 0; i < 4; ++i) {
+    const float4 x = d[i];
+    v[4 * i] = x.x;
+    v[4 * i + 1] = x.y;
+    v[4 * i + 2] = x.z;
+    v[4 * i + 3] = x.w;
+  }
+#else
+  for (uint32_t j = 0; j < 16; ++j) v[j] = row[j];
+#endif
+}
+
 // A K-major operand of `kRows` rows in 128-byte swizzled atoms (8 rows of 32
 // words, each atom row's 16-byte units XORed with the row), every 32 words of
 // depth a plane of `kRows · 32` words: the word holding BF16 elements `2w` and
@@ -354,9 +382,7 @@ GC_FN void chunk_body(const Qw4GdnChunkParams& p, uint32_t bx, uint32_t head, Sh
       float v[16];
       tc.ld16(t, L::kState + col, v);
       for (uint32_t i = 0; i < n; ++i) {
-        float* row = state_row(dst[i], key) + col;
-        GC_UNROLL
-        for (uint32_t j = 0; j < 16; ++j) row[j] = v[j];
+        row_store16(state_row(dst[i], key) + col, v);
       }
     }
   };
@@ -371,8 +397,7 @@ GC_FN void chunk_body(const Qw4GdnChunkParams& p, uint32_t bx, uint32_t head, Sh
       const uint32_t col = half_of(t) * (kNv / 2) + c0;
       float v[16];
       if (piece.src != 0) {
-        const float* row = state_row(piece.src, key) + col;
-        for (uint32_t j = 0; j < 16; ++j) v[j] = row[j];
+        row_load16(state_row(piece.src, key) + col, v);
       } else {
         for (uint32_t j = 0; j < 16; ++j) v[j] = 0.0f;
       }
@@ -668,7 +693,8 @@ GC_FN void chunk_body(const Qw4GdnChunkParams& p, uint32_t bx, uint32_t head, Sh
         if (lane < 16 && r < n && c * kC + r >= piece.out_from) {
           float* row = p.out + (uint64_t(piece.first) + uint64_t(c) * kC + r) * (kValueHeads * kD) +
                        head * kD + v0 + col;
-          for (uint32_t j = 0; j < 16; ++j) row[j] = bf16_round(o[j]);
+          for (uint32_t j = 0; j < 16; ++j) o[j] = bf16_round(o[j]);
+          row_store16(row, o);
         }
       }
       store_state(t, c * kC + n);
