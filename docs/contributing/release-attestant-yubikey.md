@@ -215,6 +215,8 @@ Both build `release-tool` from the release the tag's manifest names as `previous
 
 When `EIDOLA_ATTESTANT_COSIGN_KEY` is a `pkcs11:` URI and `COSIGN_PKCS11_PIN` is unset, `release-attest` prompts for your PIN once (without echo) and passes it to its `cosign` subprocesses; it also prompts for your ML-DSA-87 key file's passphrase and unseals it before showing any claims. After you review and affirm each claim by typing `yes`, `cosign sign-blob` asks for a physical touch on the YubiKey for each signed document and `release-tool` writes the paired ML-DSA-87 signature over the same bytes. (`COSIGN_PASSWORD` is unused for PKCS#11 keys; `release-tool` also confirms both keys belong to one attestant pinned in the previous release and verifies every signature before uploading anything.)
 
+`release-attest` uploads your attestation and your signatures over the release statement, and nothing else. Once enough attestations are on the release and CI has uploaded the signed macOS assets, a maintainer dispatches the Publish Release workflow, which assembles `release.json` and marks the release latest ([`release-macos-signing.md`](release-macos-signing.md)).
+
 All five values can also be passed per invocation instead of via environment variables:
 
 ```bash

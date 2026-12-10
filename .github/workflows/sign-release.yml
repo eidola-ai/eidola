@@ -23,9 +23,9 @@
 #    would reject (`scripts/check-signing-identity.sh`).
 # 3. `sign` signs.
 # 4. `attach-signature` uploads the manifest and its bundle to the release,
-#    with no OIDC token. The release is **not** marked latest here — the
-#    engineer's release-tool does that after their human attestation has
-#    been signed and uploaded.
+#    with no OIDC token. The release is **not** marked latest here —
+#    `publish-release.yml` does that once the attestations and the signed
+#    macOS assets are on the release.
 
 name: Sign Release
 
