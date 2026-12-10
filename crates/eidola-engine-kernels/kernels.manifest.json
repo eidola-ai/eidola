@@ -278,7 +278,7 @@
     },
     {
       "path": "csrc/qwen4_gdn_chunk.cuh",
-      "sha256": "1fe9083eec09d5adfcbfea0efa020f883cada6333b573be2d57d2903316e7b14"
+      "sha256": "57cb7d0dd16e9aee2bae6bc66aa369d5079ef950be5cf1598126cfd5548dec02"
     },
     {
       "path": "csrc/qwen4_index.cu",
@@ -4269,8 +4269,8 @@
       "source": "csrc/qwen4_gdn_chunk.cu",
       "profile": "exact",
       "file": "cubin/qwen4_gdn_chunk.sm_100a.cubin",
-      "sha256": "a36dd5da2e18abc3a1833a2ca277d20618b55904fc72fc70283313515963290b",
-      "size": 419832,
+      "sha256": "1bfd679a4d2247726028612ae05513cfd5ffb8c76dffd76e173174f53ebc2735",
+      "size": 399344,
       "entries": [
         {
           "symbol": "eidola_qwen4_gdn_chunk_v128",
@@ -4296,7 +4296,7 @@
       "mma_sass": {
         "UTCATOMSWS": 9,
         "UTCBAR": 12,
-        "UTCHMMA": 195
+        "UTCHMMA": 199
       },
       "grid_sass": {
         "ACQBULK": 3,
@@ -4315,8 +4315,8 @@
       "source": "csrc/qwen4_gdn_chunk.cu",
       "profile": "exact",
       "file": "cubin/qwen4_gdn_chunk.sm_100f.cubin",
-      "sha256": "b769d9573c9c4b8dbce1e2997497d7b80ee113d77d1bc9c19ca4391b964ac7b6",
-      "size": 419832,
+      "sha256": "f3bef51a2811e63c625ed169a536bff2966a92e53bae1ab5430f5cce47c4b936",
+      "size": 399344,
       "entries": [
         {
           "symbol": "eidola_qwen4_gdn_chunk_v128",
@@ -4342,7 +4342,7 @@
       "mma_sass": {
         "UTCATOMSWS": 9,
         "UTCBAR": 12,
-        "UTCHMMA": 195
+        "UTCHMMA": 199
       },
       "grid_sass": {
         "ACQBULK": 3,
@@ -4361,8 +4361,8 @@
       "source": "csrc/qwen4_gdn_chunk.cu",
       "profile": "exact",
       "file": "cubin/qwen4_gdn_chunk.sm_103a.cubin",
-      "sha256": "ffbb6a12e0e23b99f7ac8e7085637cc6acd51fb2245a122d2b539f254dcc92ad",
-      "size": 419832,
+      "sha256": "8d6dcf83c87ecc82fb5c8fddf737873e1d0f9dda3d7320da5e0cb991f21af56d",
+      "size": 399344,
       "entries": [
         {
           "symbol": "eidola_qwen4_gdn_chunk_v128",
@@ -4388,7 +4388,7 @@
       "mma_sass": {
         "UTCATOMSWS": 9,
         "UTCBAR": 12,
-        "UTCHMMA": 195
+        "UTCHMMA": 199
       },
       "grid_sass": {
         "ACQBULK": 3,
@@ -7528,8 +7528,8 @@
     {
       "name": "qwen4_gdn_chunk",
       "file": "fatbin/qwen4_gdn_chunk.fatbin",
-      "sha256": "cf1a7a30d425ccd1eb09be2d4231d88e7145d9a1012122e7e5506a5dcf8d4f27",
-      "size": 839896,
+      "sha256": "ff4ee5e51d107bfb2d3dda25e5952febe8129406c4bcd39a1af1dc2f340c83dc",
+      "size": 798920,
       "archs": [
         "sm_100a",
         "sm_103a"
