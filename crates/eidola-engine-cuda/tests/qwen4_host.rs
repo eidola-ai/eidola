@@ -7,7 +7,8 @@
 
 mod qwen4_common;
 
-use eidola_engine_cuda::qwen4::executor::DecodePath;
+use eidola_engine_cuda::qwen::host::HostDevice;
+use eidola_engine_cuda::qwen4::executor::{DecodePath, Qwen4CudaExecutor, StateStrategy};
 use qwen4_common::{pair, scenarios};
 
 #[test]
@@ -55,6 +56,7 @@ fn fast_profile_plans_match_the_reference() {
         scenarios::one_request(pair::host_device_fast(lib.clone()));
         scenarios::chunkings(&|| pair::host_device_fast(lib.clone()));
         scenarios::drafts_across_flushes(&|| pair::host_device_fast(lib.clone()));
+        scenarios::drafts_across_scrubs(&|| pair::host_device_fast(lib.clone()));
         scenarios::past_the_budget(&|| pair::host_device_fast(lib.clone()));
         scenarios::hits_and_pressure(&|| pair::host_device_fast(lib.clone()));
     }
@@ -174,52 +176,75 @@ fn host_times_account_for_every_step() {
 }
 
 /// Replaying graphs, a request decoding alone, then beside a second request's prefill and
-/// decode, then alone again: no rung is captured twice, the scratch having been grown to
-/// every rung's needs when the path was chosen.
+/// decode, then alone again; then 32 requests decoding together on the widest rung and
+/// finishing apart, down the narrower rungs; then a request alone again; under both state
+/// strategies: no rung is captured twice, the scratch having been grown to every rung's
+/// needs when the path was chosen.
 #[test]
 fn rungs_are_captured_once() {
     if let Some(lib) = qwen4_common::library() {
-        pair::on_path(DecodePath::Replay, || {
-            let mut h = pair::Harness::new(
-                pair::host_device(lib.clone()),
-                &pair::Geometry::plain(3),
-                pair::sched(256, true),
-            );
-            let mut rng = pair::TestRng(11);
-            let greedy = eidola_engine::sampling::SamplingParams::greedy;
-            let private = || eidola_engine::engine::CacheScope::Private;
-            h.submit(pair::request(
-                1,
-                rng.tokens(9, pair::VOCAB),
-                greedy(),
-                48,
-                private(),
-            ));
-            for _ in 0..4 {
-                h.step();
-                h.now += 1;
-            }
-            h.submit(pair::request(
-                2,
-                rng.tokens(5, pair::VOCAB),
-                greedy(),
-                8,
-                private(),
-            ));
-            h.run();
-            let ex = &h.pair().cuda;
-            assert!(ex.decode_stats().replay >= 10, "{:?}", ex.decode_stats());
-            assert!(
-                ex.captured_rungs() >= 2,
-                "{} rungs ran",
-                ex.captured_rungs()
-            );
-            assert_eq!(
-                ex.graph_captures(),
-                ex.captured_rungs(),
-                "a rung was captured again"
-            );
-        });
+        for strategy in [StateStrategy::Live, StateStrategy::Lagging] {
+            pair::on_path(DecodePath::Replay, || {
+                let g = pair::Geometry {
+                    strategy,
+                    ..pair::Geometry::plain(3)
+                };
+                let mut h =
+                    pair::Harness::new(pair::host_device(lib.clone()), &g, pair::sched(256, true));
+                let mut rng = pair::TestRng(11);
+                let greedy = eidola_engine::sampling::SamplingParams::greedy;
+                let private = || eidola_engine::engine::CacheScope::Private;
+                h.submit(pair::request(
+                    1,
+                    rng.tokens(9, pair::VOCAB),
+                    greedy(),
+                    48,
+                    private(),
+                ));
+                for _ in 0..4 {
+                    h.step();
+                    h.now += 1;
+                }
+                h.submit(pair::request(
+                    2,
+                    rng.tokens(5, pair::VOCAB),
+                    greedy(),
+                    8,
+                    private(),
+                ));
+                h.run();
+                for id in 0..32u32 {
+                    h.submit(pair::request(
+                        u64::from(id) + 10,
+                        rng.tokens(2, pair::VOCAB),
+                        greedy(),
+                        6 + id % 5,
+                        private(),
+                    ));
+                }
+                h.run();
+                h.submit(pair::request(
+                    3,
+                    rng.tokens(5, pair::VOCAB),
+                    greedy(),
+                    8,
+                    private(),
+                ));
+                h.run();
+                let ex = &h.pair().cuda;
+                assert!(ex.decode_stats().replay >= 10, "{:?}", ex.decode_stats());
+                assert!(
+                    ex.captured_rungs() >= 4,
+                    "{strategy:?}: {} rungs ran",
+                    ex.captured_rungs()
+                );
+                assert_eq!(
+                    ex.graph_captures(),
+                    ex.captured_rungs(),
+                    "{strategy:?}: a rung was captured again"
+                );
+            });
+        }
     }
 }
 
@@ -236,6 +261,7 @@ fn rung_steps_match_the_reference() {
             let n = pair::on_path(path, || {
                 scenarios::chunkings(&mk);
                 scenarios::drafts_across_flushes(&mk);
+                scenarios::drafts_across_scrubs(&mk);
                 scenarios::past_the_budget(&mk);
                 scenarios::hits_and_pressure(&mk);
             });
@@ -253,6 +279,7 @@ fn fast_rung_steps_match_the_reference() {
         let n = pair::on_path(DecodePath::Replay, || {
             scenarios::chunkings(&mk);
             scenarios::drafts_across_flushes(&mk);
+            scenarios::drafts_across_scrubs(&mk);
             scenarios::past_the_budget(&mk);
             scenarios::hits_and_pressure(&mk);
             qwen4_common::fast::batch_chunk_and_width(&mk);
@@ -762,5 +789,47 @@ fn the_idle_clock_times_only_what_queues_nothing() {
                 });
             });
         }
+    }
+}
+
+#[test]
+fn drafts_across_full_scrubs_match_a_fresh_executor() {
+    if let Some(lib) = qwen4_common::library() {
+        for path in [DecodePath::Eager, DecodePath::Direct, DecodePath::Replay] {
+            let n = pair::on_path(path, || {
+                scenarios::drafts_across_scrubs(&|| pair::host_device(lib.clone()));
+            });
+            assert_eq!(n, if path == DecodePath::Eager { 0 } else { 3 });
+        }
+    }
+}
+
+#[test]
+fn odd_indexer_width_is_rejected() {
+    let model = pair::odd_indexer_fixture();
+    assert_eq!(model.config().indexer.head_dim, 65);
+    for k in [0, 3] {
+        let dev = HostDevice::new(Box::new(|_, _, _, _| {}));
+        let result =
+            Qwen4CudaExecutor::new(dev, &model, pair::cuda_config(&pair::Geometry::plain(k)));
+        let error = result.err().expect("an odd indexer width must be rejected");
+        assert!(error.to_string().contains("indexer head dim must be even"));
+    }
+}
+
+#[test]
+fn zero_block_size_is_rejected() {
+    let model = pair::fixture();
+    for k in [0, 3] {
+        let mut cfg = pair::cuda_config(&pair::Geometry::plain(k));
+        cfg.block_size = 0;
+        let dev = HostDevice::new(Box::new(|_, _, _, _| {}));
+        let result = Qwen4CudaExecutor::new(dev, &model, cfg);
+        let error = result.err().expect("zero block size must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("block size must be a positive multiple")
+        );
     }
 }

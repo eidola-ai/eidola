@@ -14,7 +14,7 @@ use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::qwen::QwenProfile;
 use eidola_engine_cuda::qwen::cuda::CudaDevice;
 use eidola_engine_cuda::qwen4::executor::DecodePath;
-use qwen4_common::fast;
+use qwen4_common::{fast, scenarios};
 
 fn device(dir: &str) -> CudaDevice {
     eidola_engine_cuda::qwen4::cuda::open_profile(0, &KernelDir::new(dir), QwenProfile::Fast)
@@ -54,6 +54,10 @@ fn qwen4_fast_invariance_on_the_device() {
         fast::wide_steps(&make);
         eprintln!("ok      wide_steps");
     }
+    if part("drafts_across_scrubs") {
+        scenarios::drafts_across_scrubs(&make);
+        eprintln!("ok      drafts_across_scrubs");
+    }
     if !part("rungs") {
         return;
     }
@@ -66,6 +70,9 @@ fn qwen4_fast_invariance_on_the_device() {
             }
             if part("hits_and_scrubs") {
                 fast::hits_and_scrubs(&make);
+            }
+            if part("drafts_across_scrubs") {
+                scenarios::drafts_across_scrubs(&make);
             }
         });
         assert!(n > 0, "{path:?}: no step ran on a rung");

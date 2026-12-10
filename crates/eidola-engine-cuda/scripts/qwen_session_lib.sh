@@ -10,8 +10,11 @@
 # session adds to UNMARKED): they rebuild what a fresh machine lacks and cost
 # little where it is already there. A step that
 # fails exits non-zero, leaves no marker and stops the session; a device test
-# that printed `SKIPPED` fails its step. Everything a step prints is in
-# $OUT/logs/<step>.log, and `summary` writes $OUT/session.json.
+# that printed `SKIPPED`, or skipped for want of a device or kernels
+# (`skipping: no CUDA device`, `skipping: EIDOLA_ENGINE_KERNELS_DIR is not
+# set`), fails its step; a test that skips for want of a checkpoint does not.
+# Everything a step prints is in $OUT/logs/<step>.log, and `summary` writes
+# $OUT/session.json.
 #
 # DRY_RUN=1 prints every command a step would run, runs none and marks
 # nothing.
@@ -77,11 +80,17 @@ run_step() {
     set -e
     local seconds=$((SECONDS - began))
     [ -n "$DRY_RUN" ] && { say "$name: dry run ($status)"; [ "$status" -eq 0 ] || die "$name: dry run exited with $status"; return 0; }
+    local skipped=0
+    if [ "$status" -eq 0 ] && grep -qE 'SKIPPED|skipping: (no CUDA device|EIDOLA_ENGINE_KERNELS_DIR is not set)' \
+        "$OUT/logs/$name.log"; then
+        skipped=1
+        status=1
+    fi
     printf '%s %s %s\n' "$name" "$status" "$seconds" >> "$OUT/steps.txt"
-    [ "$status" -eq 0 ] || die "$name exited with $status (see $OUT/logs/$name.log)"
-    if grep -q 'SKIPPED' "$OUT/logs/$name.log"; then
+    if [ "$skipped" -eq 1 ]; then
         die "$name skipped a device test (see $OUT/logs/$name.log)"
     fi
+    [ "$status" -eq 0 ] || die "$name exited with $status (see $OUT/logs/$name.log)"
     case "$UNMARKED" in *" $name "*) ;; *) touch "$OUT/done/$name" ;; esac
     say "$name: done in $seconds s"
 }

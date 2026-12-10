@@ -471,13 +471,15 @@ impl GemmKind {
                     && a.n > 0
             }
             GemmKind::Bf16 | GemmKind::Bf16Out | GemmKind::Bf16Swap => {
-                a.k.is_multiple_of(8) && a.n.is_multiple_of(8) && a.m > 0 && a.k > 0
+                a.k.is_multiple_of(8) && a.n.is_multiple_of(8) && a.m > 0 && a.n > 0 && a.k > 0
             }
             // Every range's rows 16-byte aligned in BF16, the f32 output's rows
             // in f32.
             GemmKind::Bf16Split(splits) | GemmKind::Bf16SwapSplit(splits) => {
                 splits > 0
-                    && a.k.is_multiple_of(8 * splits)
+                    && splits
+                        .checked_mul(8)
+                        .is_some_and(|block| a.k.is_multiple_of(block))
                     && a.n.is_multiple_of(4)
                     && a.m > 0
                     && a.n > 0
@@ -487,7 +489,9 @@ impl GemmKind {
             // instance's rows a multiple of 4, as for its BF16 form.
             GemmKind::Fp8Split(t, splits) => {
                 splits > 0
-                    && a.k.is_multiple_of(128 * splits)
+                    && splits
+                        .checked_mul(128)
+                        .is_some_and(|block| a.k.is_multiple_of(block))
                     && a.n.is_multiple_of(16)
                     && a.m > 0
                     && a.n > 0

@@ -765,7 +765,7 @@ pub fn qwen4_dims(c: &Qwen4Config) -> SparseMoeDims {
     let (a, d, ix, m) = (&c.attention, &c.deltanet, &c.indexer, &c.moe);
     let projection = (d.conv_dim() + d.value_dim() + 2 * d.num_v_heads)
         .max(2 * a.num_q_heads * a.head_dim + 2 * a.kv_width() + (ix.num_heads + 1) * ix.head_dim)
-        .max(m.num_experts + 2 * m.shared_intermediate + 1);
+        .max((m.num_experts + 2 * m.shared_intermediate + 1).next_multiple_of(8));
     let n = |x: usize| x as u64;
     SparseMoeDims {
         hidden: n(c.hidden_size),
@@ -1285,6 +1285,21 @@ mod tests {
             assert!(architecture_of(&other, storage).is_err(), "{storage:?}");
         }
         assert!(architecture_of(br#"{"model_type": "qwen4_moe"}"#, dev).is_err());
+    }
+
+    #[test]
+    fn qwen4_dims_pads_the_widest_moe_projection() {
+        let mut config = Qwen4Config::from_json_bytes(
+            include_bytes!("../../eidola-engine-model/tests/fixtures/qwen4_tiny/config.json"),
+            CONFIG_FILE,
+        )
+        .unwrap();
+        // The shared expert makes the router/shared stack wider than attention or DeltaNet.
+        config.moe.shared_intermediate = 512;
+        for (experts, projection) in [(6, 1032), (7, 1032), (8, 1040)] {
+            config.moe.num_experts = experts;
+            assert_eq!(qwen4_dims(&config).projection, projection);
+        }
     }
 
     /// Only names the offline `sha256sum` procedure reproduces byte for byte.

@@ -9,7 +9,7 @@ Commands:
   config `Y` measures (`EIDOLA_ENV_PREFIX` and every variable under it), each
   `--set` replacing or adding the variable `NAME` under the prefix; a line a
   variable, `NAME=VALUE`, for `env -i`.
-- `check --config Y --base URL --token T --log L --out F [--pid P]`: waits for
+- `check --config Y [--set NAME=VALUE ...] --base URL --token T --log L --out F [--pid P]`: waits for
   the node at `URL` (whose log is `L`) to be ready, then through its API:
   `/v1/engine/info` (the CUDA executor on a compute capability 10 device); the
   health prompts, greedy, each finished and holding its answer; a short eval,
@@ -84,7 +84,7 @@ def log(msg: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
 
-def deployment_env(config: Path) -> tuple[str, dict]:
+def deployment_env(config: Path, overrides=()) -> tuple[str, dict]:
     """The deployment's measured environment: its prefix, and every variable."""
     values = {}
     for line in config.read_text().splitlines():
@@ -92,12 +92,7 @@ def deployment_env(config: Path) -> tuple[str, dict]:
         if m:
             values[m.group(1)] = m.group(2)
     prefix = values.get("EIDOLA_ENV_PREFIX", "")
-    return prefix, values
-
-
-def cmd_env(args) -> int:
-    prefix, values = deployment_env(Path(args.config))
-    for item in args.set or []:
+    for item in overrides:
         name, sep, value = item.partition("=")
         if not sep or not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
             sys.exit(f"--set {item!r} is not NAME=VALUE")
@@ -105,6 +100,12 @@ def cmd_env(args) -> int:
     for name, value in values.items():
         if "\n" in value:
             sys.exit(f"{name} holds a newline")
+    return prefix, values
+
+
+def cmd_env(args) -> int:
+    _, values = deployment_env(Path(args.config), args.set or [])
+    for name, value in values.items():
         print(f"{name}={value}")
     return 0
 
@@ -153,16 +154,17 @@ def wait_ready(base: str, pid: int | None, seconds: float) -> float:
 def read_stream(raw: bytes) -> tuple[dict | None, dict | None]:
     """A node's event stream joined into one `chat.completion`: the deltas'
     `reasoning_content` and `content` concatenated, the last finish reason and
-    the usage the stream ends with. Padding (comment events, trailing
-    whitespace, blank lines after `[DONE]`) dispatches nothing. Returns the
-    completion, or the error body of an `event: error` (or of a stream without
-    `[DONE]`)."""
+    the final usage (the chunk without choices the stream ends with). Padding
+    (comment events, trailing whitespace, blank lines after `[DONE]`)
+    dispatches nothing. Returns the completion, or the error body of an
+    `event: error`, or of a stream without `[DONE]`, a finish reason or its
+    final usage."""
     reasoning, content, finish, usage, done = [], [], None, None, False
     kind, data = "message", []
     for line in raw.decode().split("\n") + [""]:
         line = line.rstrip("\r")
         if line == "":
-            if data:
+            if data and not done:
                 payload = "\n".join(data)
                 if kind == "error":
                     return None, json.loads(payload)
@@ -170,12 +172,14 @@ def read_stream(raw: bytes) -> tuple[dict | None, dict | None]:
                     done = True
                 else:
                     chunk = json.loads(payload)
-                    for choice in chunk.get("choices") or []:
+                    choices = chunk.get("choices") or []
+                    for choice in choices:
                         delta = choice.get("delta") or {}
                         reasoning.append(delta.get("reasoning_content") or "")
                         content.append(delta.get("content") or "")
                         finish = choice.get("finish_reason") or finish
-                    usage = chunk.get("usage") or usage
+                    if not choices:
+                        usage = chunk.get("usage") or usage
             kind, data = "message", []
         elif line.startswith(":"):
             continue
@@ -186,8 +190,9 @@ def read_stream(raw: bytes) -> tuple[dict | None, dict | None]:
                 kind = value
             elif field == "data":
                 data.append(value)
-    if not done:
-        return None, {"error": {"message": "the stream ended without [DONE]", "type": "client"}}
+    for missing, what in ((not done, "[DONE]"), (finish is None, "a finish reason"), (usage is None, "its final usage")):
+        if missing:
+            return None, {"error": {"message": f"the stream ended without {what}", "type": "client"}}
     message = {"role": "assistant", "reasoning_content": "".join(reasoning), "content": "".join(content)}
     return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage}, None
 
@@ -228,13 +233,13 @@ class Node:
             out.update(status=None, error=error)
             return out
         choice = v["choices"][0]
-        usage = v["usage"] or {}
+        usage = v["usage"]
         out.update(
             reasoning=choice["message"]["reasoning_content"],
             content=choice["message"]["content"],
             finish=choice["finish_reason"],
-            prompt_tokens=usage.get("prompt_tokens", 0),
-            completion_tokens=usage.get("completion_tokens", 0),
+            prompt_tokens=usage["prompt_tokens"],
+            completion_tokens=usage["completion_tokens"],
         )
         return out
 
@@ -280,7 +285,7 @@ def from_log(path: Path) -> dict:
 
 
 def cmd_check(args) -> int:
-    prefix, values = deployment_env(Path(args.config))
+    prefix, values = deployment_env(Path(args.config), args.set or [])
     get = lambda n: values[prefix + n]
     model, weights = get("MODEL_ID"), args.weights or get("WEIGHTS_SHA256")
     seats = int(get("MAX_SEQS"))
@@ -367,6 +372,7 @@ def main() -> int:
     e.add_argument("--set", action="append")
     c = sub.add_parser("check")
     c.add_argument("--config", required=True)
+    c.add_argument("--set", action="append")
     c.add_argument("--base", required=True)
     c.add_argument("--token", required=True)
     c.add_argument("--weights", help="the weights hash, if not the config's")

@@ -80,6 +80,10 @@ fn parts<'a>(make: &'a dyn Fn() -> CudaDevice) -> Vec<Part<'a>> {
             Box::new(move || scenarios::drafts_across_flushes(make)),
         ),
         (
+            "drafts_across_scrubs",
+            Box::new(move || scenarios::drafts_across_scrubs(make)),
+        ),
+        (
             "mixed_widths",
             Box::new(move || scenarios::mixed_widths(make)),
         ),

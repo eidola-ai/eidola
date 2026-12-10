@@ -598,7 +598,8 @@ fn rung_caps_of(
     })
 }
 
-/// What a rung's steps need of the scratch, whatever their rows.
+/// What a rung's steps need of the scratch, whatever their rows: at least what
+/// [`Qwen4CudaExecutor::build_and_run`] asks for any step the rung's caps take.
 fn rung_need_of(d: &Dims, cfg: &Qwen4CudaExecutorConfig, rows: u32, w: u32, c: &RungCaps) -> Need {
     let (r, wu) = (rows as usize, w as usize);
     let drafting = cfg.draft_tokens > 0;
@@ -606,7 +607,8 @@ fn rung_need_of(d: &Dims, cfg: &Qwen4CudaExecutorConfig, rows: u32, w: u32, c: &
         rows: r * (1 + wu),
         staged: c.a.staged,
         conv_rows: c.a.stage_conv,
-        ng_rows: c.a.ng_stage,
+        // Each row's history, then its staged positions.
+        ng_rows: c.a.staged + r * d.ng_hist as usize,
         head: r * (1 + wu),
         close: if drafting { r } else { 0 },
         samples: r * (1 + wu),
@@ -663,9 +665,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 "the n-gram convolution's taps past the kernels'",
             ));
         }
-        if !(cfg.block_size as usize).is_multiple_of(ix.group) {
+        if !ix.head_dim.is_multiple_of(2) {
             return Err(CudaError::new(
-                "the block size is a multiple of the indexer's group",
+                "indexer head dim must be even for word-sized copies and encryption",
+            ));
+        }
+        if cfg.block_size == 0 || !(cfg.block_size as usize).is_multiple_of(ix.group) {
+            return Err(CudaError::new(
+                "the block size must be a positive multiple of the indexer's group",
             ));
         }
         let kinds: Vec<LayerKind> = c.layers.iter().map(|l| l.kind).collect();
@@ -1782,7 +1789,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         let caps = rung.map(|g| self.rungs[g].caps);
         match self.build_and_run(rows, real, rung, caps.as_ref()) {
             Err(e) if rung.is_some() && e.to_string().contains("a rung's ") => {
-                // A list past the rung's reservation: the step runs eagerly.
+                // A list or the scratch past the rung's reservation: the step runs eagerly.
                 self.misfits += 1;
                 let rows = &rows[..real];
                 self.build_and_run(rows, real, None, None)
@@ -1881,14 +1888,25 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 }
             }
         }
-        let mut need = self.need_of(&runs, 0, lead.len().max(late.len()), head.len());
+        // The drafter's passes: the lead over `lead`, each depth of the chain over at most
+        // the drafting rows, and the late pass over `late`.
+        let drafter = lead.len().max(late.len()).max(nd);
+        let mut need = self.need_of(&runs, 0, drafter, head.len());
         need.samples = need
             .samples
             .max(rows.len())
             .max(draft_rows.iter().map(|&i| rows[i].k as usize + 1).sum());
         need.drafting = nd;
         if let Some(g) = rung {
-            need = need.max(self.rungs[g].need);
+            // A rung's step keeps to what every rung reserved when the path was chosen,
+            // so it moves no buffer a rung's graph holds.
+            let cap = self.rungs[g].need;
+            if !need.within(&cap) {
+                return Err(CudaError::new(format!(
+                    "a rung's scratch: {need:?} past its {cap:?}"
+                )));
+            }
+            need = cap;
         }
         self.reserve(&need)?;
         self.zero_status()?;
@@ -2235,6 +2253,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
     /// returned.
     pub fn scrub_all(&mut self) -> Result<()> {
         let tail = self.settle_status();
+        self.scratch.scrubbed();
         let mut ranges = self.scratch.ranges();
         ranges.extend(self.rung_tables());
         ranges.extend(self.pools.device_ranges());
@@ -2335,8 +2354,8 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         &self.times
     }
 
-    /// Steps that fit a rung but ran eagerly: a list past the rung's reservation, or a
-    /// program other than the rung's.
+    /// Steps that fit a rung but ran eagerly: a list or the scratch past the rung's
+    /// reservation, or a program other than the rung's.
     pub fn rung_misfits(&self) -> u64 {
         self.misfits
     }

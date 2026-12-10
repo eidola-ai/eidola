@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The Qwen4 session scripts without a GPU: each dry run must exit zero, print the
-# commands its steps would run, run and mark nothing, and refuse an unknown step.
+# The Qwen4 session scripts without a GPU: dry runs, skip rejection, and results
+# collection from libtest logs, including a binary that crashes during a test.
 # The library's failure paths are qwen_session_test.sh's. Run anywhere:
 # `bash crates/eidola-engine-cuda/scripts/qwen4_session_test.sh`.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-T="$(mktemp -d)"
+T="$(mktemp -d "${TMPDIR:-/tmp}/qwen4-session.XXXXXXXX")"
 trap 'rm -rf "$T"' EXIT
 fails=0
 check() { # check <description> <condition...>
@@ -97,8 +97,41 @@ check "it would check the node through its API" grep -q -- "qwen4_node.py check 
 check "it marks nothing" [ -z "$(ls "$T/work-node/out/done")" ]
 NODE_SET="KV_HOST_BYTES=0 MAX_SEQS=192" NODE_BURST=8 GPU_CC=required dry node_set qwen4_perf_session.sh node_serve || true
 check "NODE_SET reaches the node" grep -q -- " ENGINE_KV_HOST_BYTES=0 .* ENGINE_MAX_SEQS=192\| ENGINE_MAX_SEQS=192 .* ENGINE_KV_HOST_BYTES=0" "$T/log-node_set"
+check "NODE_SET reaches the check" grep -q -- "qwen4_node.py check .*--set KV_HOST_BYTES=0 --set MAX_SEQS=192 " "$T/log-node_set"
 check "GPU_CC reaches the node" grep -q -- " ENGINE_GPU_CC=required " "$T/log-node_set"
 check "NODE_BURST reaches the check" grep -q -- "--burst 8$" "$T/log-node_set"
+
+# The real node_equal pipeline, with its env-launched device test replaced by a stub.
+mkdir -p "$T/checkpoint"
+echo '{}' > "$T/checkpoint/config.json"
+for mode in skipped passed; do
+    rc=0
+    DRY_RUN= WORK="$T/equal-$mode" CHECKPOINT="$T/checkpoint" NODE_TEST_RESULT="$mode" \
+        bash -c '
+            env() {
+                printf "test real_qwen4_serves_what_the_executor_computes ... "
+                if [ "$NODE_TEST_RESULT" = skipped ]; then
+                    echo "skipped: no device configured" >&2
+                else
+                    echo "node: answers match" >&2
+                fi
+                echo "ok"
+            }
+            export -f env
+            bash "$1" node_equal
+        ' _ "$HERE/qwen4_perf_session.sh" > "$T/log-equal-$mode" 2>&1 || rc=$?
+    if [ "$mode" = skipped ]; then
+        check "a stderr skip fails node_equal" [ "$rc" -ne 0 ]
+        check "a stderr skip leaves no marker" [ ! -e "$T/equal-$mode/out/done/node_equal" ]
+        check "the skip reaches the node log" grep -q 'skipped:' "$T/equal-$mode/out/node_equal.txt"
+    else
+        check "a completed device test passes node_equal" [ "$rc" -eq 0 ]
+        check "a completed device test is marked" [ -e "$T/equal-$mode/out/done/node_equal" ]
+        check "node diagnostics reach the node log" grep -q 'node: answers match' "$T/equal-$mode/out/node_equal.txt"
+    fi
+done
+
+check "the node client's host tests pass" python3 -I "$HERE/qwen4_node_test.py"
 
 CONCURRENCY=1,8 MTP_DEPTH=2 WHOLE_PATH=direct dry env qwen4_perf_session.sh serve_b_mtp whole_health || true
 check "CONCURRENCY and MTP_DEPTH reach the bench" grep -q -- "serve_b_mtp.jsonl B --executor cuda --draft 2 --graphs on --profile fast --concurrency 1.,8$" "$T/log-env"
@@ -149,6 +182,95 @@ check "the node check streams and joins the node's answer" python3 -I "$T/stream
 
 ! dry unknown qwen4_probe_session.sh nonesuch
 check "an unknown step fails" grep -q "unknown step nonesuch" "$T/log-unknown"
+
+# Run the real regression step with cargo standing in for a device test binary.
+cargo() {
+    printf '    Running tests/smoke.rs (smoke)\n'
+    printf 'test loads ... %s\n' "$DEVICE_OUTPUT"
+    printf 'ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored\n'
+}
+export -f cargo
+for output in 'skipping: no CUDA device' 'skipping: EIDOLA_ENGINE_KERNELS_DIR is not set' \
+    'SKIPPED loads: no CUDA device'; do
+    rm -rf "$T/skipped"
+    rc=0
+    DEVICE_OUTPUT="$output" DRY_RUN= WORK="$T/skipped" bash "$HERE/qwen4_probe_session.sh" \
+        regressions qwen4_tiny > "$T/log-skipped" 2>&1 || rc=$?
+    check "$output fails regressions" [ "$rc" -ne 0 ]
+    check "the skipped step leaves no marker" [ ! -e "$T/skipped/out/done/regressions" ]
+    check "the skip is recorded as a failed step" grep -q '^regressions 1 ' "$T/skipped/out/steps.txt"
+    check "the skip stops later steps" test "$(grep -c 'qwen4_tiny: start' "$T/log-skipped")" -eq 0
+done
+DEVICE_OUTPUT=ok DRY_RUN= WORK="$T/passed" bash "$HERE/qwen4_probe_session.sh" \
+    regressions > "$T/log-passed" 2>&1
+check "completed regressions are marked" [ -e "$T/passed/out/done/regressions" ]
+DEVICE_OUTPUT='skipping: EIDOLA_MIMO_DIR / EIDOLA_MIMO_GOLDEN not set' DRY_RUN= \
+    WORK="$T/checkpoint" bash "$HERE/qwen4_probe_session.sh" regressions > "$T/log-checkpoint" 2>&1 || true
+check "a checkpoint skip does not fail the step" [ -e "$T/checkpoint/out/done/regressions" ]
+unset -f cargo
+
+# The collector sees both libtest's terminal statuses and interleaved test output.
+mkdir -p "$T/collected/out/logs"
+printf 'qwen4_tiny 137 2\nqwen_regressions 101 3\n' > "$T/collected/out/steps.txt"
+cat > "$T/collected/out/logs/qwen4_tiny.log" <<'LOG'
+    Running tests/qwen4_tiny.rs (qwen4_tiny)
+test qwen4_tiny_scenarios_on_the_device ... ok      one_request
+LOG
+cat > "$T/collected/out/logs/qwen_regressions.log" <<'LOG'
+    Running tests/qwen_ops.rs (qwen_ops)
+test completed ... ok
+test ignored_case ... ignored
+test ignored_with_reason ... ignored, needs a checkpoint
+test failed_inline ... FAILED
+test completed_with_output ... ok      subcase
+ok
+test failed_with_output ... ok      subcase
+FAILED
+
+failures:
+    failed_inline
+    failed_with_output
+
+test result: FAILED. 2 passed; 2 failed; 2 ignored
+    Running tests/qwen_tiny.rs (qwen_tiny)
+test qwen_tiny_scenarios_on_the_device ... ok      one_request
+LOG
+printf '{"measurement":"copy","ms":1.25}\n' > "$T/collected/out/qwen4_bench.jsonl"
+rc=0
+DRY_RUN= WORK="$T/collected" bash "$HERE/qwen4_probe_session.sh" collect \
+    > "$T/log-collected" 2>&1 || rc=$?
+check "collection succeeds" [ "$rc" -eq 0 ]
+check "collection leaves no marker" [ ! -e "$T/collected/out/done/collect" ]
+check "collection preserves statuses and reports crashed tests" python3 -I - "$T/collected/out" <<'PY'
+import json, sys
+out = sys.argv[1]
+data = json.load(open(f"{out}/results.json"))
+actual = {(t["binary"], t["test"]): t["result"] for t in data["tests"]}
+expected = {
+    ("qwen4_tiny", "qwen4_tiny_scenarios_on_the_device"): "unfinished",
+    ("qwen_ops", "completed"): "ok",
+    ("qwen_ops", "ignored_case"): "ignored",
+    ("qwen_ops", "ignored_with_reason"): "ignored",
+    ("qwen_ops", "failed_inline"): "FAILED",
+    ("qwen_ops", "completed_with_output"): "ok",
+    ("qwen_ops", "failed_with_output"): "FAILED",
+    ("qwen_tiny", "qwen_tiny_scenarios_on_the_device"): "unfinished",
+}
+assert actual == expected, actual
+assert data["bench"] == [{"measurement": "copy", "ms": 1.25}]
+report = open(f"{out}/results.txt").read()
+for binary in ("qwen4_tiny", "qwen_tiny"):
+    assert f"unfinished: {binary} {binary}_scenarios_on_the_device" in report, report
+PY
+# Check the archive's contents, without depending on a particular tar/tee schedule.
+tar tzf "$T/collected/qwen4-probe-out.tgz" > "$T/archive-files"
+check "the active collector log stays outside the archive" \
+    test "$(grep -c '^out/logs/collect.log$' "$T/archive-files")" -eq 0
+check "the collector log remains on disk" [ -s "$T/collected/out/logs/collect.log" ]
+for file in results.json results.txt qwen4_bench.jsonl logs/qwen4_tiny.log logs/qwen_regressions.log; do
+    tar xOf "$T/collected/qwen4-probe-out.tgz" "out/$file" > "$T/archived-file"
+    check "the archive preserves $file" cmp -s "$T/collected/out/$file" "$T/archived-file"
+done
 
 [ "$fails" -eq 0 ] || { echo "$fails check(s) failed"; exit 1; }
 echo "all checks passed"

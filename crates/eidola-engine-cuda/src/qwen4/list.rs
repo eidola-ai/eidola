@@ -273,9 +273,40 @@ pub fn list_layer(
     }
 }
 
+/// The rows of `width` elements from `layer`'s V base to the end of the pool at `pool` of
+/// `bytes` bytes ([`PagesAttnArgs::pool_rows`]): each layer's V plane lies a plane past
+/// its K plane, so a page within these rows lies within the pool from either base.
+pub fn pool_rows(pool: u64, bytes: usize, layer: &AttnLayer, width: u32) -> u64 {
+    (pool + bytes as u64).saturating_sub(layer.v_base) / (u64::from(width) * 2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_rows_hold_every_page_from_either_base() {
+        // Two blocks of 8 positions over 4 elements, 4 positions a page.
+        let (bs, ps, width) = (8u32, 4u32, 4u32);
+        let row = u64::from(width) * 2;
+        for (layers, layer) in [(1u32, 0u32), (2, 0), (2, 1)] {
+            let bytes = (2 * layers * 2 * bs * width * 2) as usize;
+            let (pool, end) = (0x1000u64, 0x1000 + bytes as u64);
+            let l = list_layer(pool, layer, bs, ps, width, 1, 0);
+            let rows = pool_rows(pool, bytes, &l, width);
+            // Every row the attention takes lies within the pool from either base.
+            assert!(l.k_base + rows * row <= end, "{layers}/{layer}: K");
+            assert!(l.v_base + rows * row <= end, "{layers}/{layer}: V");
+            // Every block's pages of the layer lie within the rows.
+            let per_block = u64::from(layers * 2 * bs / ps);
+            for b in 0..2 {
+                for j in 0..u64::from(bs / ps) {
+                    let page_end = (b * per_block + j + 1) * u64::from(ps);
+                    assert!(page_end <= rows, "{layers}/{layer}: page {j} of block {b}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn list_lengths_follow_the_selection() {

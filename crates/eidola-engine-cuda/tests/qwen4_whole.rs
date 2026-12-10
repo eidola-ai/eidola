@@ -183,7 +183,7 @@ fn the_whole_model_checks_pass_on_the_host() {
     let Some(lib) = qwen4_common::library() else {
         return;
     };
-    let dir = released_layout(&pair::derive_fixture(Some(pair::FAST_HEAD_DIM)));
+    let dir = released_layout(&pair::derive_fixture(Some(pair::FAST_HEAD_DIM), None));
     let store = Arc::new(WeightSet::open_dir(&dir).expect("the released layout"));
     assert_eq!(store.file_names().len(), 3, "three shards");
     let cfg = config_of(&store).expect("the config");
