@@ -74,14 +74,17 @@ pub enum KeyDetails {
 }
 
 impl KeyDetails {
-    fn from_str(s: &str) -> Result<Self, AppError> {
+    /// The key types this verifier can check a signature under. Any other
+    /// (a post-quantum log key, say) is `None`: the trusted root may list
+    /// keys this build cannot use, and loading it skips them rather than
+    /// failing, so a log added under a new algorithm does not stop
+    /// verification against the logs this build does know.
+    fn from_str(s: &str) -> Option<Self> {
         match s {
-            "PKIX_ECDSA_P256_SHA_256" => Ok(KeyDetails::EcdsaP256Sha256),
-            "PKIX_ECDSA_P384_SHA_384" => Ok(KeyDetails::EcdsaP384Sha384),
-            "PKIX_ED25519" => Ok(KeyDetails::Ed25519),
-            other => Err(AppError::Update {
-                message: format!("unsupported KeyDetails `{other}` in sigstore trusted root"),
-            }),
+            "PKIX_ECDSA_P256_SHA_256" => Some(KeyDetails::EcdsaP256Sha256),
+            "PKIX_ECDSA_P384_SHA_384" => Some(KeyDetails::EcdsaP384Sha384),
+            "PKIX_ED25519" => Some(KeyDetails::Ed25519),
+            _ => None,
         }
     }
 }
@@ -108,11 +111,13 @@ pub fn load_from_str(json: &str) -> Result<TrustedRoot, AppError> {
         .tlogs
         .into_iter()
         .map(parse_rekor_key)
+        .filter_map(Result::transpose)
         .collect::<Result<Vec<_>, _>>()?;
     let ctlog_keys = parsed
         .ctlogs
         .into_iter()
         .map(parse_ctlog_key)
+        .filter_map(Result::transpose)
         .collect::<Result<Vec<_>, _>>()?;
 
     if fulcio_cas.is_empty() {
@@ -122,7 +127,8 @@ pub fn load_from_str(json: &str) -> Result<TrustedRoot, AppError> {
     }
     if rekor_keys.is_empty() {
         return Err(AppError::Update {
-            message: "sigstore-trusted-root.json has no Rekor keys".into(),
+            message: "sigstore-trusted-root.json has no Rekor key of a type this build can use"
+                .into(),
         });
     }
 
@@ -216,7 +222,11 @@ fn parse_fulcio_ca(raw: RawCa) -> Result<FulcioCa, AppError> {
     })
 }
 
-fn parse_rekor_key(raw: RawTlog) -> Result<RekorKey, AppError> {
+/// `None` for a key of a type this build cannot use.
+fn parse_rekor_key(raw: RawTlog) -> Result<Option<RekorKey>, AppError> {
+    let Some(key_details) = KeyDetails::from_str(&raw.public_key.key_details) else {
+        return Ok(None);
+    };
     let spki_der = decode_base64(&raw.public_key.raw_bytes, "tlog public_key raw_bytes")?;
     let key_id = decode_base64(&raw.log_id.key_id, "tlog log_id keyId")?;
     let log_id = key_id.as_slice().try_into().map_err(|_| AppError::Update {
@@ -225,18 +235,21 @@ fn parse_rekor_key(raw: RawTlog) -> Result<RekorKey, AppError> {
             key_id.len()
         ),
     })?;
-    let key_details = KeyDetails::from_str(&raw.public_key.key_details)?;
     let (valid_from, valid_until) = parse_optional_valid_for(raw.public_key.valid_for.as_ref())?;
-    Ok(RekorKey {
+    Ok(Some(RekorKey {
         log_id,
         spki_der,
         key_details,
         valid_from,
         valid_until,
-    })
+    }))
 }
 
-fn parse_ctlog_key(raw: RawTlog) -> Result<CtLogKey, AppError> {
+/// `None` for a key of a type this build cannot use.
+fn parse_ctlog_key(raw: RawTlog) -> Result<Option<CtLogKey>, AppError> {
+    let Some(key_details) = KeyDetails::from_str(&raw.public_key.key_details) else {
+        return Ok(None);
+    };
     let spki_der = decode_base64(&raw.public_key.raw_bytes, "ctlog public_key raw_bytes")?;
     let key_id = decode_base64(&raw.log_id.key_id, "ctlog log_id keyId")?;
     let log_id = key_id.as_slice().try_into().map_err(|_| AppError::Update {
@@ -245,15 +258,14 @@ fn parse_ctlog_key(raw: RawTlog) -> Result<CtLogKey, AppError> {
             key_id.len()
         ),
     })?;
-    let key_details = KeyDetails::from_str(&raw.public_key.key_details)?;
     let (valid_from, valid_until) = parse_optional_valid_for(raw.public_key.valid_for.as_ref())?;
-    Ok(CtLogKey {
+    Ok(Some(CtLogKey {
         log_id,
         spki_der,
         key_details,
         valid_from,
         valid_until,
-    })
+    }))
 }
 
 fn parse_optional_valid_for(
@@ -381,8 +393,34 @@ mod tests {
     }
 
     #[test]
-    fn key_details_rejects_unknown() {
-        assert!(KeyDetails::from_str("UNKNOWN_ALG").is_err());
+    fn key_details_names_only_usable_types() {
+        assert_eq!(
+            KeyDetails::from_str("PKIX_ECDSA_P384_SHA_384"),
+            Some(KeyDetails::EcdsaP384Sha384)
+        );
+        assert_eq!(KeyDetails::from_str("ML_DSA_87"), None);
+    }
+
+    #[test]
+    fn a_log_key_of_an_unknown_type_is_skipped() {
+        let mut root: serde_json::Value = serde_json::from_str(SIGSTORE_TRUSTED_ROOT_JSON).unwrap();
+        let known = load().unwrap();
+        for list in ["tlogs", "ctlogs"] {
+            let mut unknown = root[list][0].clone();
+            unknown["publicKey"]["keyDetails"] = "ML_DSA_87".into();
+            unknown["publicKey"]["rawBytes"] = "AA==".into();
+            root[list].as_array_mut().unwrap().push(unknown);
+        }
+        let loaded = load_from_str(&root.to_string()).unwrap();
+        assert_eq!(loaded.rekor_keys.len(), known.rekor_keys.len());
+        assert_eq!(loaded.ctlog_keys.len(), known.ctlog_keys.len());
+
+        // A root whose only log key is of an unknown type has none to use.
+        for tlog in root["tlogs"].as_array_mut().unwrap() {
+            tlog["publicKey"]["keyDetails"] = "ML_DSA_87".into();
+        }
+        let err = load_from_str(&root.to_string()).unwrap_err();
+        assert!(format!("{err}").contains("no Rekor key"), "{err}");
     }
 
     #[test]

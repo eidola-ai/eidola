@@ -1,3 +1,4 @@
+mod account_service;
 pub mod accounts;
 pub mod backends;
 pub mod changes;
@@ -41,7 +42,7 @@ use rt::{SystemTime, UNIX_EPOCH};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use anonymous_credit_tokens::{
+use anonymous_credits::p384::{
     CreditToken, IssuanceResponse, Params, PreIssuance, PreRefund, PublicKey, Refund, SpendProof,
     credit_to_scalar, scalar_to_credit,
 };
@@ -1785,16 +1786,32 @@ pub struct ModelInfo {
     pub output_budget_class: Option<OutputBudgetClass>,
     /// What the backend declares this model can do.
     pub capabilities: ModelCapabilities,
-    /// Credits charged per prompt token. Credits are micro-USD-denominated,
+    /// Base credits per prompt token, below any `prompt_tiers` threshold.
+    /// Credits are micro-USD-denominated,
     /// so this is numerically the same as USD per million prompt tokens.
     /// Zero for per-request-priced models.
     pub prompt_credits_per_token: f64,
-    /// Credits charged per completion token (see
+    /// Base credits per completion token (see
     /// [`prompt_credits_per_token`](Self::prompt_credits_per_token)).
     pub completion_credits_per_token: f64,
     /// Flat per-request price for models that charge per request rather
     /// than per token (e.g. transcription); `None` for token-priced models.
     pub request_credits: Option<f64>,
+    /// Whole-request replacement rates at inclusive real prompt lengths, as
+    /// counted by the engine. Empty for flat pricing. The fields above
+    /// describe the base price.
+    #[serde(default)]
+    pub prompt_tiers: Vec<ModelPriceTier>,
+}
+
+/// A model's public real-prompt-token tier, in credits per token for display.
+/// Request charging uses the integer rates through the shared contract.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct ModelPriceTier {
+    pub prompt_tokens_gte: u64,
+    pub prompt_credits_per_token: f64,
+    pub cached_prompt_credits_per_token: Option<f64>,
+    pub completion_credits_per_token: f64,
 }
 
 /// What a backend declares a model can do.
@@ -2759,6 +2776,9 @@ struct Inner {
     /// builds contain no bypass path at all.
     #[cfg(feature = "test-support")]
     http_override: Option<crate::transport::Client>,
+    /// The account service each Eidola backend's gateway named
+    /// ([`account_service`]).
+    account_service_origins: Arc<account_service::AccountServiceOrigins>,
     /// How this core's requests reach the network: natively, or through the
     /// embedding app's dialer ([`AppCore::with_host_network`]).
     transport: transport::Transport,
@@ -3790,7 +3810,7 @@ impl Inner {
 
     /// **The one constructor of every client that talks to the Eidola
     /// gateway** — a turn's ([`Self::fresh_turn_client`]), a chore's, an
-    /// account call's, a recovery's, the proxy's — built from `eidola` and
+    /// issuance's, a recovery's, the proxy's — built from `eidola` and
     /// nothing else, so anything that shapes how the gateway is reached
     /// arrives through the resolved configuration and reaches every caller
     /// here. Each call builds a new client; none is ever handed out twice
@@ -3857,6 +3877,101 @@ impl Inner {
         )
         .await
         .map(|(client, _)| client)
+    }
+
+    /// The account service `eidola`'s gateway names (`GET /v1/accounts`), and
+    /// the key it is kept under: asked once per backend and configuration and
+    /// kept for the process, until a request to it fails
+    /// ([`account_service::AccountServiceOrigins`]). `gateway` is a client to the
+    /// gateway this operation already holds, if any.
+    async fn account_service_origin(
+        &self,
+        eidola: &EidolaResolved,
+        gateway: Option<&crate::transport::Client>,
+    ) -> Result<(String, account_service::AccountServiceOrigin), AppError> {
+        let key = format!("{}\n{}", eidola.backend_id, eidola.cache_trust_domain());
+        if let Some(origin) = self.account_service_origins.get(&key) {
+            return Ok((key, origin));
+        }
+        let built;
+        let client = match gateway {
+            Some(client) => client,
+            None => {
+                built = self.build_client(eidola, None).await?;
+                &built
+            }
+        };
+        let resp = client
+            .get(format!("{}/v1/accounts", eidola.base_url))
+            .timeout(self.issuance_request_timeout())
+            .send()
+            .await
+            .map_err(AppError::from_request)?;
+        let (status, body) = read_response(resp).await?;
+        check_status(status, &body)?;
+        let named: AccountsResponse =
+            serde_json::from_str(&body).map_err(|e| AppError::Network {
+                message: format!("failed to parse the account service's address: {e}"),
+            })?;
+        let origin = account_service::AccountServiceOrigin::parse(&named.base_url)?;
+        self.account_service_origins
+            .put(key.clone(), origin.clone());
+        Ok((key, origin))
+    }
+
+    /// A client to `eidola`'s account service, for one operation: over the
+    /// backend's own route (an isolation group of its own on Tor or the SOCKS
+    /// pool), with ordinary TLS. Refused for a disabled backend, as a client
+    /// to its gateway is ([`Self::build_client`]).
+    async fn account_service_of(
+        &self,
+        eidola: &EidolaResolved,
+        gateway: Option<&crate::transport::Client>,
+    ) -> Result<account_service::AccountService, AppError> {
+        if !eidola.enabled {
+            return Err(AppError::BackendDisabled {
+                backend: eidola.backend_id.clone(),
+            });
+        }
+        let (key, origin) = self.account_service_origin(eidola, gateway).await?;
+        #[cfg(feature = "test-support")]
+        self.client_builds
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(feature = "test-support")]
+        if let Some(client) = &self.http_override {
+            return Ok(account_service::AccountService::new(
+                client.clone(),
+                origin,
+                Arc::clone(&self.account_service_origins),
+                key,
+            ));
+        }
+        let client = transport::account_service_client(
+            &self.transport,
+            self.via(&eidola.transport, &eidola.network)?,
+        )?;
+        Ok(account_service::AccountService::new(
+            client,
+            origin,
+            Arc::clone(&self.account_service_origins),
+            key,
+        ))
+    }
+
+    /// See [`AppCore::account_service_url`].
+    async fn account_service_url(&self, backend: &str) -> Result<String, AppError> {
+        let eidola = self.eidola_resolved(backend).await?;
+        let (_, origin) = self.account_service_origin(&eidola, None).await?;
+        Ok(origin.as_str().to_string())
+    }
+
+    /// [`Self::account_service_of`] Eidola backend `backend`.
+    async fn account_service(
+        &self,
+        backend: &str,
+    ) -> Result<account_service::AccountService, AppError> {
+        let eidola = self.eidola_resolved(backend).await?;
+        self.account_service_of(&eidola, None).await
     }
 
     /// What a client of a backend reached over `transport` opens its
@@ -4604,19 +4719,15 @@ impl HardwareCa {
 
 impl Inner {
     async fn account_show(&self, backend: &str) -> Result<AccountShowResult, AppError> {
-        let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
         let (id, secret) = self.require_credentials(backend).await?;
-
-        let client = self.build_client(&eidola, None).await?;
-        let resp = client
-            .get(format!("{base_url}/v1/account"))
-            .basic_auth(&id, Some(secret.expose()))
+        let service = self.account_service(backend).await?;
+        let (status, body) = service
+            .request(
+                account_service::Endpoint::Account,
+                Some(account_service::Basic::new(&id, secret.expose())),
+            )
             .send()
-            .await
-            .map_err(AppError::from_request)?;
-
-        let (status, body) = read_response(resp).await?;
+            .await?;
         check_status(status, &body)?;
 
         let account: GetAccountResponse =
@@ -4642,16 +4753,11 @@ impl Inner {
             });
         }
 
-        let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
-        let client = self.build_client(&eidola, None).await?;
-        let resp = client
-            .post(format!("{base_url}/v1/account"))
+        let service = self.account_service(backend).await?;
+        let (status, body) = service
+            .request(account_service::Endpoint::CreateAccount, None)
             .send()
-            .await
-            .map_err(AppError::from_request)?;
-
-        let (status, body) = read_response(resp).await?;
+            .await?;
         check_status(status, &body)?;
 
         let created: CreateAccountResponse =
@@ -4765,17 +4871,11 @@ impl Inner {
     /// and content hashes. Empty when the server has no acceptance gate
     /// configured.
     async fn current_terms(&self, backend: &str) -> Result<Vec<TermsDocument>, AppError> {
-        let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
-
-        let client = self.build_client(&eidola, None).await?;
-        let resp = client
-            .get(format!("{base_url}/v1/terms"))
+        let service = self.account_service(backend).await?;
+        let (status, body) = service
+            .request(account_service::Endpoint::Terms, None)
             .send()
-            .await
-            .map_err(AppError::from_request)?;
-
-        let (status, body) = read_response(resp).await?;
+            .await?;
         check_status(status, &body)?;
 
         let terms: TermsResponse = serde_json::from_str(&body).map_err(|e| AppError::Network {
@@ -4849,23 +4949,19 @@ impl Inner {
             return Ok(());
         }
 
-        let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
-        let client = self.build_client(&eidola, None).await?;
-
+        let service = self.account_service(backend).await?;
         for d in presented {
-            let resp = client
-                .post(format!("{base_url}/v1/account/terms"))
-                .basic_auth(id, Some(secret))
-                .json(&serde_json::json!({
-                    "document": d.document,
-                    "sha256": d.sha256,
-                }))
+            let (status, body) = service
+                .request(
+                    account_service::Endpoint::AcceptTerms,
+                    Some(account_service::Basic::new(id, secret)),
+                )
+                .json(&account_service::TermsSubmission {
+                    document: &d.document,
+                    sha256: &d.sha256,
+                })
                 .send()
-                .await
-                .map_err(AppError::from_request)?;
-
-            let (status, body) = read_response(resp).await?;
+                .await?;
             check_status(status, &body)?;
         }
 
@@ -4904,17 +5000,11 @@ impl Inner {
     }
 
     async fn account_prices(&self, backend: &str) -> Result<Vec<PriceInfo>, AppError> {
-        let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
-
-        let client = self.build_client(&eidola, None).await?;
-        let resp = client
-            .get(format!("{base_url}/v1/prices"))
+        let service = self.account_service(backend).await?;
+        let (status, body) = service
+            .request(account_service::Endpoint::Prices, None)
             .send()
-            .await
-            .map_err(AppError::from_request)?;
-
-        let (status, body) = read_response(resp).await?;
+            .await?;
         check_status(status, &body)?;
 
         let prices: ListPricesResponse =
@@ -4980,24 +5070,21 @@ impl Inner {
         backend: &str,
         price_id: &str,
     ) -> Result<CheckoutMint, AppError> {
-        let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
         let (id, secret) = self.require_credentials(backend).await?;
         // Taken from the very credentials the request is about to be signed
         // with, so what comes back is bound to the credentials that produced
         // it rather than to whatever a caller happened to read.
         let minted_for = config::fingerprint_of(&id, secret.expose());
 
-        let client = self.build_client(&eidola, None).await?;
-        let resp = client
-            .post(format!("{base_url}/v1/account/checkout"))
-            .basic_auth(&id, Some(secret.expose()))
-            .json(&serde_json::json!({ "price_id": price_id }))
+        let service = self.account_service(backend).await?;
+        let (status, body) = service
+            .request(
+                account_service::Endpoint::Checkout,
+                Some(account_service::Basic::new(&id, secret.expose())),
+            )
+            .json(&account_service::CheckoutRequest { price_id })
             .send()
-            .await
-            .map_err(AppError::from_request)?;
-
-        let (status, body) = read_response(resp).await?;
+            .await?;
         check_status(status, &body)?;
 
         let checkout: CheckoutUrlResponse =
@@ -5006,7 +5093,7 @@ impl Inner {
             })?;
 
         Ok(CheckoutMint {
-            url: checkout.checkout_url,
+            url: account_service::payment_page(&checkout.checkout_url)?,
             minted_for,
         })
     }
@@ -5018,19 +5105,15 @@ impl Inner {
     /// subscription status would be caching someone else's truth. Callers
     /// that want it fresh ask again.
     async fn account_subscription(&self, backend: &str) -> Result<SubscriptionInfo, AppError> {
-        let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
         let (id, secret) = self.require_credentials(backend).await?;
-
-        let client = self.build_client(&eidola, None).await?;
-        let resp = client
-            .get(format!("{base_url}/v1/account/subscription"))
-            .basic_auth(&id, Some(secret.expose()))
+        let service = self.account_service(backend).await?;
+        let (status, body) = service
+            .request(
+                account_service::Endpoint::Subscription,
+                Some(account_service::Basic::new(&id, secret.expose())),
+            )
             .send()
-            .await
-            .map_err(AppError::from_request)?;
-
-        let (status, body) = read_response(resp).await?;
+            .await?;
         check_status(status, &body)?;
 
         let sub: SubscriptionResponse =
@@ -5069,22 +5152,19 @@ impl Inner {
     /// payment processor performs and it expires quickly, so it is asked
     /// for at the moment the reader is about to open it and never held.
     async fn account_portal(&self, backend: &str) -> Result<PortalMint, AppError> {
-        let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
         let (id, secret) = self.require_credentials(backend).await?;
         // Taken from the very credentials the request is about to be signed
         // with, for the reason [`PortalMint`] gives.
         let minted_for = config::fingerprint_of(&id, secret.expose());
 
-        let client = self.build_client(&eidola, None).await?;
-        let resp = client
-            .post(format!("{base_url}/v1/account/portal"))
-            .basic_auth(&id, Some(secret.expose()))
+        let service = self.account_service(backend).await?;
+        let (status, body) = service
+            .request(
+                account_service::Endpoint::Portal,
+                Some(account_service::Basic::new(&id, secret.expose())),
+            )
             .send()
-            .await
-            .map_err(AppError::from_request)?;
-
-        let (status, body) = read_response(resp).await?;
+            .await?;
         check_status(status, &body)?;
 
         let portal: PortalResponse =
@@ -5092,7 +5172,7 @@ impl Inner {
                 message: format!("failed to parse response: {e}"),
             })?;
         Ok(PortalMint {
-            url: portal.portal_url,
+            url: account_service::payment_page(&portal.portal_url)?,
             minted_for,
         })
     }
@@ -5136,17 +5216,14 @@ impl Inner {
         id: &str,
         secret: &str,
     ) -> Result<BalancesResult, AppError> {
-        let eidola = self.eidola_resolved(backend).await?;
-        let base_url = eidola.base_url.as_str();
-        let client = self.build_client(&eidola, None).await?;
-        let resp = client
-            .get(format!("{base_url}/v1/account/balances"))
-            .basic_auth(id, Some(secret))
+        let service = self.account_service(backend).await?;
+        let (status, body) = service
+            .request(
+                account_service::Endpoint::Balances,
+                Some(account_service::Basic::new(id, secret)),
+            )
             .send()
-            .await
-            .map_err(AppError::from_request)?;
-
-        let (status, body) = read_response(resp).await?;
+            .await?;
         check_status(status, &body)?;
 
         let balances: BalancesResponse =
@@ -5302,7 +5379,16 @@ impl Inner {
             &self.db_conn().await?,
         )
         .await?;
-        Box::pin(self.allocate_with_key(backend, &client, &eidola.base_url, &key, credits)).await
+        let account = self.account_service_of(&eidola, Some(&client)).await?;
+        Box::pin(self.allocate_with_key(
+            backend,
+            &client,
+            &eidola.base_url,
+            &account,
+            &key,
+            credits,
+        ))
+        .await
     }
 
     /// [`Inner::allocate_locked`] on a task of its own, for the just-in-time
@@ -5328,22 +5414,23 @@ impl Inner {
     }
 
     /// Issue a credential of `credits` under `key`, which the caller has just
-    /// read as the current issuing key. The caller holds
-    /// [`Inner::issuance_gate`].
+    /// read as the current issuing key from the gateway `client` reaches,
+    /// paid for through `account`. The caller holds [`Inner::issuance_gate`].
     ///
     /// **Everything a retry needs is written before the request is sent**: the
     /// client's secret issuance state, the request exactly as it goes out (its
     /// proof is randomized, so it could not be rebuilt), a random idempotency
     /// key, and the account it is for. A response that never arrives therefore
     /// leaves a pending issuance [`Inner::recover_pending_issuances_locked`]
-    /// can ask for again, and the server answers that retry from what it stored
-    /// rather than debiting twice. An answer meaning nothing was debited
+    /// can ask for again, and the account service answers that retry from what
+    /// it stored rather than debiting twice. An answer meaning nothing was debited
     /// abandons the row; a dropped connection or a server error leaves it.
     async fn allocate_with_key(
         &self,
         backend: &str,
         client: &crate::transport::Client,
         base_url: &str,
+        account: &account_service::AccountService,
         key: &CurrentIssuerKey,
         credits: i64,
     ) -> Result<AllocateResult, AppError> {
@@ -5423,8 +5510,8 @@ impl Inner {
         let answer = send_issuance(
             client,
             base_url,
-            account_id,
-            secret,
+            account,
+            account_service::Basic::new(account_id, secret),
             &pending,
             self.issuance_request_timeout(),
             IssuanceAttempt::First,
@@ -5436,8 +5523,10 @@ impl Inner {
     /// Act on the server's answer to an issuance request: build and store the
     /// credential from a response, or abandon the pre-credential when the
     /// answer means nothing was debited for it. A response that was debited
-    /// but does not verify is abandoned too — a retry would only be answered
-    /// with the same stored response.
+    /// but does not verify is abandoned too: the gateway signed what was
+    /// authorized, so a response that does not verify is a gateway at fault,
+    /// and asking it again would hold this issuance pending, barring every
+    /// other conversion, for as long as the fault lasts.
     async fn settle_issuance(
         &self,
         db_conn: &turso::Connection,
@@ -5497,6 +5586,7 @@ impl Inner {
         }
         let eidola = self.eidola_resolved(backend).await?;
         let client = self.build_client(&eidola, None).await?;
+        let account = self.account_service_of(&eidola, Some(&client)).await?;
         let params = params_from_domain_separator(&self.domain_separator(backend).await?)?;
         let mut recovered = Vec::new();
         for row in rows {
@@ -5505,7 +5595,7 @@ impl Inner {
             };
             let (Ok(pre_issuance), Ok(issuance_request), Ok(public_key)) = (
                 PreIssuance::from_cbor(&row.data),
-                anonymous_credit_tokens::IssuanceRequest::from_cbor(&row.issuance_request),
+                anonymous_credits::p384::IssuanceRequest::from_cbor(&row.issuance_request),
                 PublicKey::from_cbor(&row.public_key_data),
             ) else {
                 continue;
@@ -5525,8 +5615,8 @@ impl Inner {
             let answer = send_issuance(
                 &client,
                 &eidola.base_url,
-                account_id,
-                secret,
+                &account,
+                account_service::Basic::new(account_id, secret),
                 &pending,
                 self.issuance_request_timeout(),
                 IssuanceAttempt::Retry,
@@ -5665,12 +5755,14 @@ impl Inner {
         let wanted = (PROVISION_CREDENTIALS_PER_KEY - already)
             .max(1)
             .min(balances.available / DEFAULT_ALLOCATION_CREDITS);
+        let account = self.account_service_of(&eidola, Some(&client)).await?;
         let mut nonces = Vec::new();
         for _ in 0..wanted {
             match Box::pin(self.allocate_with_key(
                 backend,
                 &client,
                 &eidola.base_url,
+                &account,
                 &key,
                 DEFAULT_ALLOCATION_CREDITS,
             ))
@@ -6136,6 +6228,20 @@ impl Inner {
                     .per_request
                     .as_ref()
                     .map(ScaledPriceInfo::credits_per_unit),
+                prompt_tiers: m
+                    .pricing
+                    .prompt_tiers
+                    .iter()
+                    .map(|tier| ModelPriceTier {
+                        prompt_tokens_gte: tier.prompt_tokens_gte,
+                        prompt_credits_per_token: tier.per_prompt_token.credits_per_unit(),
+                        cached_prompt_credits_per_token: tier
+                            .per_cached_prompt_token
+                            .as_ref()
+                            .map(ScaledPriceInfo::credits_per_unit),
+                        completion_credits_per_token: tier.per_completion_token.credits_per_unit(),
+                    })
+                    .collect(),
                 id: m.id,
             })
             .collect())
@@ -10402,8 +10508,8 @@ impl Inner {
             },
             None => counted_prompt(&prep.messages, &prep.tool_schemas),
         };
-        // The declaration is decided first: it does not depend on the
-        // ceiling, and the rung is a function of the prompt it prices.
+        // The declaration fixes the bound; the rung covers every rate
+        // schedule reachable within it.
         if prep.continues_automatically {
             prep.max_completion_tokens =
                 ladder_ceiling(prep.output_limit, prompt, &pricing, prep.answer.generated);
@@ -13673,7 +13779,7 @@ impl AppCore {
         let http_override = http_override.map(|client| client.with_durability(durability));
         #[cfg(not(feature = "test-support"))]
         let _ = durability;
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let runtime = rt::new_runtime().map_err(|e| AppError::Internal {
             message: format!("failed to create tokio runtime: {e}"),
         })?;
@@ -13794,6 +13900,7 @@ impl AppCore {
                 tool_incapable_models: std::sync::RwLock::new(std::collections::HashSet::new()),
                 #[cfg(feature = "test-support")]
                 http_override,
+                account_service_origins: Arc::default(),
                 transport,
                 #[cfg(not(target_family = "wasm"))]
                 tor,
@@ -14863,6 +14970,18 @@ impl AppCore {
         let backend = backend.to_string();
         self.runtime
             .spawn(async move { inner.current_terms(&backend).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// The account service Eidola backend `backend`'s gateway names: where
+    /// its account, terms, prices and payments are reached. Asked of the
+    /// attested gateway the first time, and kept while it serves.
+    pub async fn account_service_url(&self, backend: &str) -> Result<String, AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.account_service_url(&backend).await })
             .await
             .map_err(join_err)?
     }
@@ -17676,6 +17795,11 @@ struct RecurringResponse {
 }
 
 #[derive(Deserialize)]
+struct AccountsResponse {
+    base_url: String,
+}
+
+#[derive(Deserialize)]
 struct CheckoutUrlResponse {
     checkout_url: String,
 }
@@ -17720,13 +17844,21 @@ struct IssuerKeyResponse {
     accept_until: String,
 }
 
+/// The account service's answer to `POST /v1/account/credentials`: an
+/// authorization the gateway signs against, opaque to this client.
+#[derive(Deserialize)]
+struct IssuanceAuthorizationResponse {
+    authorization: String,
+    issuer_key_id: String,
+    credits: i64,
+}
+
+/// The gateway's answer to `POST /v1/credentials/issue`.
 #[derive(Deserialize)]
 struct IssueCredentialsResponse {
     issuance_response: String,
     issuer_key_id: String,
     credits: i64,
-    #[allow(dead_code)]
-    issuance_id: String,
 }
 
 #[derive(Deserialize)]
@@ -17740,6 +17872,16 @@ struct ModelPricingInfo {
     /// Present only for models priced per request (e.g. transcription).
     #[serde(default)]
     per_request: Option<ScaledPriceInfo>,
+    #[serde(default)]
+    prompt_tiers: Vec<PromptPriceTierInfo>,
+}
+
+#[derive(Deserialize)]
+struct PromptPriceTierInfo {
+    prompt_tokens_gte: u64,
+    per_prompt_token: ScaledPriceInfo,
+    per_cached_prompt_token: Option<ScaledPriceInfo>,
+    per_completion_token: ScaledPriceInfo,
 }
 
 #[derive(Deserialize)]
@@ -20693,7 +20835,7 @@ async fn execute_tool_calls(
 pub(crate) struct ChargePricing {
     /// The per-token rates, or `None` when the catalog's do not convert
     /// exactly onto the shared scale.
-    rates: Option<eidola_common::pricing::TokenRates>,
+    rates: Option<eidola_common::pricing::TokenPricing>,
     /// `(value, scale_factor)` of a flat per-request price, for a model the
     /// catalog prices per request rather than per token.
     per_request: Option<(u128, u128)>,
@@ -20713,14 +20855,32 @@ fn rate_on_shared_scale(price: &ScaledPriceInfo) -> Option<u64> {
 impl ChargePricing {
     fn from_catalog(pricing: &ModelPricingInfo) -> Self {
         let rates = (|| {
-            Some(eidola_common::pricing::TokenRates {
+            let base = eidola_common::pricing::TokenRates {
                 prompt: rate_on_shared_scale(&pricing.per_prompt_token)?,
                 cached_prompt: match &pricing.per_cached_prompt_token {
                     Some(price) => Some(rate_on_shared_scale(price)?),
                     None => None,
                 },
                 completion: rate_on_shared_scale(&pricing.per_completion_token)?,
-            })
+            };
+            let tiers = pricing
+                .prompt_tiers
+                .iter()
+                .map(|tier| {
+                    Some(eidola_common::pricing::PromptTier {
+                        prompt_tokens_gte: tier.prompt_tokens_gte,
+                        rates: eidola_common::pricing::TokenRates {
+                            prompt: rate_on_shared_scale(&tier.per_prompt_token)?,
+                            cached_prompt: match &tier.per_cached_prompt_token {
+                                Some(price) => Some(rate_on_shared_scale(price)?),
+                                None => None,
+                            },
+                            completion: rate_on_shared_scale(&tier.per_completion_token)?,
+                        },
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            eidola_common::pricing::TokenPricing::new(base, &tiers)
         })();
         Self {
             rates,
@@ -20735,25 +20895,26 @@ impl ChargePricing {
     #[cfg(test)]
     pub(crate) fn per_token(prompt: u64, cached_prompt: Option<u64>, completion: u64) -> Self {
         Self {
-            rates: Some(eidola_common::pricing::TokenRates {
-                prompt,
-                cached_prompt,
-                completion,
-            }),
+            rates: Some(eidola_common::pricing::TokenPricing::flat(
+                eidola_common::pricing::TokenRates {
+                    prompt,
+                    cached_prompt,
+                    completion,
+                },
+            )),
             per_request: None,
         }
     }
 
-    /// The per-token rates of a model priced per token, `None` for one priced
-    /// per request or whose rates cannot be priced.
-    fn token_rates(&self) -> Option<eidola_common::pricing::TokenRates> {
+    /// The complete per-token schedule, absent for flat or invalid prices.
+    fn token_pricing(&self) -> Option<eidola_common::pricing::TokenPricing> {
         self.per_request.is_none().then_some(self.rates).flatten()
     }
 
     /// Whether a request to this model may declare a cached prefix: it is
     /// priced per token and sells a cached-prompt rate.
     fn sells_cached_prompt(&self) -> bool {
-        self.per_request.is_none() && self.rates.is_some_and(|r| r.cached_prompt.is_some())
+        self.per_request.is_none() && self.rates.is_some_and(|r| r.sells_cached_prompt())
     }
 
     /// The hold of one request whose prompt is priced as `prompt` and whose
@@ -20763,8 +20924,8 @@ impl ChargePricing {
     /// A model priced per request costs the request fee and its flat price
     /// whatever the request holds, rounded up exactly as the gateway rounds
     /// it; that branch comes first and nothing else is consulted, as there.
-    /// Otherwise the fee, the prompt at its limit and the completion at its
-    /// ceiling (`pricing::token_hold`). `0` for a model that cannot be priced
+    /// Otherwise the maximum full-bound candidate across all reachable
+    /// schedules (`pricing::TokenPricing::hold`). `0` for a model that cannot be priced
     /// (a flat price with no scale, rates that do not convert, a declared
     /// prompt with no cached rate), which every caller refuses rather than
     /// sends.
@@ -20778,7 +20939,7 @@ impl ChargePricing {
             };
         }
         self.rates
-            .and_then(|rates| pricing::token_hold(&rates, prompt, u64::from(max_completion_tokens)))
+            .and_then(|rates| rates.hold(prompt, u64::from(max_completion_tokens)))
             .unwrap_or(0)
     }
 }
@@ -20835,6 +20996,118 @@ mod charge_pricing_tests {
 
     fn messages(prompt: &str) -> Vec<serde_json::Value> {
         vec![serde_json::json!({ "role": "user", "content": prompt })]
+    }
+
+    #[test]
+    fn tiered_catalog_holds_and_ceiling_cover_every_reachable_schedule() {
+        let row: ModelPricingInfo = serde_json::from_str(include_str!(
+            "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
+        ))
+        .unwrap();
+        let pricing = ChargePricing::from_catalog(&row);
+        // These golden holds are also checked by the gateway using the same
+        // wire fixture. At 4001, the middle tier still dominates output cost.
+        for (length, counted_hold, declared_hold) in [
+            (2000, 3100, 1601),
+            (2001, 5802, 2802),
+            (4000, 9800, 3802),
+            (4001, 17029, 5029),
+            (4002, 17033, 5030),
+        ] {
+            assert_eq!(
+                pricing.hold(
+                    Prompt::Counted {
+                        chargeable_tokens: length
+                    },
+                    100
+                ),
+                counted_hold
+            );
+            assert_eq!(
+                pricing.hold(
+                    Prompt::Declared {
+                        cached_tokens: length - 1,
+                        new_tokens: 1
+                    },
+                    100
+                ),
+                declared_hold
+            );
+        }
+        let long = Prompt::Counted {
+            chargeable_tokens: 4001,
+        };
+        assert_eq!(pricing.hold(long, 8192), 1000 + 4001 * 2 + 8192 * 8);
+        assert_eq!(
+            ladder_ceiling(
+                32768,
+                Prompt::Counted {
+                    chargeable_tokens: 4000
+                },
+                &pricing,
+                0
+            ),
+            8192
+        );
+        // 4001 * 1 cached credit exceeds 8192 * 0.25 output credits.
+        assert_eq!(
+            ladder_ceiling(
+                32768,
+                Prompt::Counted {
+                    chargeable_tokens: 4001
+                },
+                &pricing,
+                0
+            ),
+            16384
+        );
+        for malformed in ["duplicate", "too_many", "inexact", "no_scale"] {
+            let mut wire: serde_json::Value = serde_json::from_str(include_str!(
+                "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
+            ))
+            .unwrap();
+            match malformed {
+                "duplicate" => wire["prompt_tiers"][1]["prompt_tokens_gte"] = 2001.into(),
+                "too_many" => {
+                    let extra = wire["prompt_tiers"][1].clone();
+                    wire["prompt_tiers"].as_array_mut().unwrap().push(extra);
+                }
+                "inexact" => {
+                    wire["prompt_tiers"][0]["per_completion_token"]["scale_factor"] = 3.into()
+                }
+                "no_scale" => {
+                    wire["prompt_tiers"][0]["per_completion_token"]["scale_factor"] = 0.into()
+                }
+                _ => unreachable!(),
+            }
+            let row = serde_json::from_value(wire).unwrap();
+            assert_eq!(
+                ChargePricing::from_catalog(&row).hold(
+                    Prompt::Counted {
+                        chargeable_tokens: 1
+                    },
+                    1
+                ),
+                0,
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_large_byte_bound_holds_every_possible_real_token_tier() {
+        let mut row: ModelPricingInfo = serde_json::from_str(include_str!(
+            "../../eidola-common/tests/fixtures/prompt-tier-pricing.json"
+        ))
+        .unwrap();
+        row.prompt_tiers.truncate(1);
+        row.prompt_tiers[0].prompt_tokens_gte = 262_145;
+        let prompt = counted_prompt(&messages(&"cat ".repeat(100_000)), &[]);
+        assert!(prompt.token_limit() > 262_145);
+        assert_eq!(
+            ChargePricing::from_catalog(&row).hold(prompt, 8192),
+            FEE + u128::from(prompt.token_limit()) * 2 + 8192 * 8
+        );
     }
 
     /// REGRESSION: **a flat-priced model is held at its flat price**, and
@@ -21952,11 +22225,10 @@ fn ceiling_rungs(limit: u64) -> Vec<u64> {
 /// numbers (`limit`, its declared output limit within its window, and
 /// `pricing`, its published prices).
 ///
-/// - **Wanted**: the smallest rung whose price at the completion rate is at
-///   least the price of reading the request's priced prompt
-///   (`Prompt::token_limit`) at the cached rate (the prompt rate where the
-///   model sells none), and which is at least `generated`; the top rung where
-///   none is.
+/// - **Wanted**: the smallest rung that covers the price of reading the
+///   prompt bound at the cached rate (prompt rate when none is sold), at the
+///   completion rate of every reachable schedule, and is at least `generated`.
+///   Use the top rung when none qualifies.
 /// - **Fit**: while the request's hold at that rung exceeds one standard token
 ///   ([`DEFAULT_ALLOCATION_CREDITS`]) and a lower rung exists, one rung lower.
 /// - Never more than `limit − generated` (and never zero).
@@ -21975,16 +22247,19 @@ pub(crate) fn ladder_ceiling(
     let limit = u64::from(limit);
     let remaining = limit.saturating_sub(generated).max(1);
     let ceiling = |rung: u64| u32::try_from(rung.min(remaining)).unwrap_or(u32::MAX);
-    let Some(rates) = pricing.token_rates() else {
+    let Some(schedule) = pricing.token_pricing() else {
         return ceiling(remaining);
     };
     let rungs = ceiling_rungs(limit);
-    let read =
-        u128::from(prompt.token_limit()) * u128::from(rates.cached_prompt.unwrap_or(rates.prompt));
     let mut at = rungs
         .iter()
         .position(|&rung| {
-            u128::from(rung) * u128::from(rates.completion) >= read && rung >= generated
+            rung >= generated
+                && schedule.rates_within_bound(prompt).all(|rates| {
+                    let read = u128::from(prompt.token_limit())
+                        * u128::from(rates.cached_prompt.unwrap_or(rates.prompt));
+                    u128::from(rung) * u128::from(rates.completion) >= read
+                })
         })
         .unwrap_or(rungs.len() - 1);
     while at > 0 && pricing.hold(prompt, ceiling(rungs[at])) > DEFAULT_ALLOCATION_CREDITS as u128 {
@@ -22278,11 +22553,13 @@ mod ceiling_and_continuation_tests {
     #[test]
     fn a_flat_or_unpriceable_model_asks_for_what_remains() {
         let flat = ChargePricing {
-            rates: Some(eidola_common::pricing::TokenRates {
-                prompt: SF,
-                cached_prompt: None,
-                completion: SF,
-            }),
+            rates: Some(eidola_common::pricing::TokenPricing::flat(
+                eidola_common::pricing::TokenRates {
+                    prompt: SF,
+                    cached_prompt: None,
+                    completion: SF,
+                },
+            )),
             per_request: Some((5, 1)),
         };
         assert_eq!(ladder_ceiling(131_072, counted(10), &flat, 0), 131_072);
@@ -23849,7 +24126,7 @@ struct PendingIssuanceRef<'a> {
     id: &'a str,
     issuer_key_id: &'a str,
     pre_issuance: Box<PreIssuance>,
-    issuance_request: Box<anonymous_credit_tokens::IssuanceRequest>,
+    issuance_request: Box<anonymous_credits::p384::IssuanceRequest>,
     request_cbor: &'a [u8],
     credits: i64,
     idempotency_key: &'a [u8; 32],
@@ -23857,42 +24134,43 @@ struct PendingIssuanceRef<'a> {
     params: &'a Params,
 }
 
-/// What an issuance request's answer means for its pre-credential.
+/// What an issuance's answer means for its pre-credential.
 enum IssuanceAnswer {
-    /// The server answered with a signed response (fresh, or the one it
-    /// stored for this idempotency key).
+    /// The gateway signed the issuance the account service authorized (a
+    /// fresh debit, or the authorization it stored for this idempotency key).
     Issued(IssueCredentialsResponse),
-    /// The server refused it in a way that proves nothing was or will be
-    /// debited under its idempotency key (see [`IssuanceAttempt`]).
+    /// Refused in a way that settles the issuance: nothing was or will be
+    /// debited under its idempotency key (see [`IssuanceAttempt`]), or what
+    /// was debited can never be signed or would never be stored.
     Refused(AppError),
-    /// No answer, or a server error: it may or may not have been debited, and
-    /// a retry under the same key will say which.
+    /// No answer, or a server error: it may or may not have been debited, or
+    /// may yet be signed, and asking again under the same key will say which.
     Unknown(AppError),
 }
 
-/// Whether an issuance request is the first ever sent under its idempotency
-/// key, which decides what a refusal proves.
+/// Whether an issuance is the first ever sent under its idempotency key,
+/// which decides what the account service's refusal proves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum IssuanceAttempt {
     /// The first send, and so the only request under its key: a refusal the
-    /// gateway's issuance path itself gives means nothing was debited, and
-    /// abandoning it strands nothing ([`first_refusal_is_final`]).
+    /// account service's issuance path itself gives means nothing was
+    /// debited, and abandoning it strands nothing ([`first_refusal_is_final`]).
     First,
     /// A retry after an answer that never arrived. The first attempt may have
-    /// been debited and its response stored, or may still be in flight at the
-    /// gateway and debit later, so only a refusal decided by the request bytes
-    /// alone, or one the gateway decides under the account lock in a way no
+    /// been debited and its authorization stored, or may still be in flight
+    /// and debit later, so only a refusal decided by the request bytes alone,
+    /// or one the account service decides under the account lock in a way no
     /// later attempt can change, proves the issuance is dead
     /// ([`retry_refusal_is_final`]).
     Retry,
 }
 
-/// Whether a retry's `status` proves that nothing was, or will be, debited
-/// under its idempotency key. A retry's refusal answers only the retry: the
-/// original attempt may have passed every check before it and still be on
-/// its way to the debit, so a refusal that turns on state that can change
-/// (the balance, the terms in force) proves nothing about it. Every 4xx the
-/// gateway's issuance path returns, classified explicitly:
+/// Whether a retry's `status` from the account service proves that nothing
+/// was, or will be, debited under its idempotency key. A retry's refusal
+/// answers only the retry: the original attempt may have passed every check
+/// before it and still be on its way to the debit, so a refusal that turns on
+/// state that can change (the balance, the terms in force) proves nothing
+/// about it. Every 4xx the issuance path returns, classified explicitly:
 ///
 /// * `400`: the request is malformed (credits, idempotency key, base64, CBOR,
 ///   amount, or a commitment the key cannot sign). Decided by the bytes alone,
@@ -23901,10 +24179,10 @@ enum IssuanceAttempt {
 /// * `422`: the body did not deserialize. The same argument. Final.
 /// * `409`: the idempotency key answers a different request (a stored row,
 ///   so nothing else can debit under the key), or the named key has stopped
-///   issuing. The gateway decides the second under the account lock on the
-///   database clock, and refuses any later debit under a key it has seen
-///   stop issuing on that same clock, so an original still in flight can
-///   never land after it. Final.
+///   issuing. The account service decides the second under the account lock
+///   on the database clock, and refuses any later debit under a key it has
+///   seen stop issuing on that same clock, so an original still in flight
+///   can never land after it. Final.
 /// * `402`: the balance at the retry's own debit. An original that stalled
 ///   before its debit may still land, if the balance has grown by then. Kept.
 /// * `428`: the terms gate, which the original may have passed before the
@@ -23916,51 +24194,83 @@ enum IssuanceAttempt {
 ///   verdict on this key. Kept.
 ///
 /// A kept issuance still ends: once its key stops issuing, the next retry is
-/// answered with the stored response or the final `409`, and the stored
-/// response outlives the key's spend window, after which the issuance is no
-/// longer asked for (`db::list_pending_issuances`).
+/// authorized again from what was stored (which the gateway then refuses
+/// with `409` once the key stops accepting spends) or refused with `409`, and
+/// once the key's spend window has passed the issuance is no longer asked
+/// for (`db::list_pending_issuances`).
 fn retry_refusal_is_final(status: http::StatusCode) -> bool {
     matches!(status.as_u16(), 400 | 409 | 422)
 }
 
-/// Whether a first attempt's `status` is one of the refusals the gateway's
-/// issuance path gives, each before any debit: `400` and `422` (the request),
-/// `401` (authentication), `402` (the balance), `409` (the idempotency key or
-/// the named issuer key) and `428` (the terms). Any other status did not come
-/// from that path's own verdict on this request, so it proves nothing about
-/// whether the request reached the debit, and the issuance stays pending.
+/// Whether a first attempt's `status` from the account service is one of the
+/// refusals its issuance path gives, each before any debit: `400` and `422`
+/// (the request), `401` (authentication), `402` (the balance), `409` (the
+/// idempotency key or the named issuer key) and `428` (the terms). Any other
+/// status did not come from that path's own verdict on this request, so it
+/// proves nothing about whether the request reached the debit, and the
+/// issuance stays pending.
 fn first_refusal_is_final(status: http::StatusCode) -> bool {
     matches!(status.as_u16(), 400 | 401 | 402 | 409 | 422 | 428)
 }
 
-/// Send one issuance request.
+/// Whether the gateway's refusal to sign an authorized issuance settles it.
+/// The debit has happened by then, and the gateway persists nothing, so the
+/// question is only whether asking again could ever be signed:
+///
+/// * `422`: the body is not the endpoint's JSON shape. Decided by what this
+///   client sends, which a retry sends again unchanged. Final.
+/// * `409`: the issuer key no longer accepts spends, so a credential under it
+///   would be worth nothing. Final.
+/// * `400`: the gateway cannot read the request or the authorization. Kept:
+///   the account service read the same request, checked its proof, and made
+///   the authorization before it debited, so a gateway that cannot read them
+///   disagrees with it (an authorization format the account service adopted
+///   first), and is signed once the two agree again.
+/// * `401`: the gateway does not accept the authorization. Kept: the account
+///   service and the gateway are configured apart, and an authorization one
+///   of them refuses for a configuration that is then corrected is signed
+///   when asked again (a retry is authorized afresh, under the account
+///   service's key then).
+/// * `503` and any other: kept.
+///
+/// A kept issuance still ends: once its key stops accepting spends the
+/// gateway answers `409`, and once the key's spend window has passed it is
+/// no longer asked for (`db::list_pending_issuances`).
+fn signing_refusal_is_final(status: http::StatusCode) -> bool {
+    matches!(status.as_u16(), 409 | 422)
+}
+
+/// Send one issuance: the account service debits the account and authorizes
+/// it, then the gateway signs what it authorized. A retry repeats both under
+/// the same idempotency key, and the account service answers it with the
+/// authorization it stored rather than debiting again.
+#[allow(clippy::too_many_arguments)]
 async fn send_issuance(
-    client: &crate::transport::Client,
+    gateway: &crate::transport::Client,
     base_url: &str,
-    account_id: &str,
-    secret: &str,
+    account: &account_service::AccountService,
+    credentials: account_service::Basic<'_>,
     pending: &PendingIssuanceRef<'_>,
     timeout: std::time::Duration,
     attempt: IssuanceAttempt,
 ) -> IssuanceAnswer {
-    let sent = client
-        .post(format!("{base_url}/v1/account/credentials"))
+    let request_b64 = URL_SAFE_NO_PAD.encode(pending.request_cbor);
+    let authorized = account
+        .request(
+            account_service::Endpoint::AuthorizeIssuance,
+            Some(credentials),
+        )
         .timeout(timeout)
-        .basic_auth(account_id, Some(secret))
-        .json(&serde_json::json!({
-            "issuance_request": URL_SAFE_NO_PAD.encode(pending.request_cbor),
-            "credits": pending.credits,
-            "idempotency_key": hex_encode(pending.idempotency_key),
-            "issuer_key_id": pending.issuer_key_id,
-        }))
+        .json(&account_service::IssuanceAuthorizationRequest {
+            issuance_request: request_b64.clone(),
+            credits: pending.credits,
+            idempotency_key: hex_encode(pending.idempotency_key),
+            issuer_key_id: pending.issuer_key_id,
+        })
         .send()
         .await;
-    let resp = match sent {
-        Ok(resp) => resp,
-        Err(e) => return IssuanceAnswer::Unknown(AppError::from_request(e)),
-    };
-    let (status, body) = match read_response(resp).await {
-        Ok(read) => read,
+    let (status, body) = match authorized {
+        Ok(answer) => answer,
         Err(e) => return IssuanceAnswer::Unknown(e),
     };
     if let Err(e) = check_status(status, &body) {
@@ -23974,10 +24284,54 @@ async fn send_issuance(
             IssuanceAnswer::Unknown(e)
         };
     }
+    let authorization = match serde_json::from_str::<IssuanceAuthorizationResponse>(&body) {
+        Ok(authorization) => authorization,
+        // A 200 whose body did not parse was debited; asking again under the
+        // same key is authorized again without a debit, and may parse then.
+        Err(e) => {
+            return IssuanceAnswer::Unknown(AppError::Network {
+                message: format!("failed to parse issuance authorization: {e}"),
+            });
+        }
+    };
+    // What the account service debited for must be what this client asked
+    // for: the gateway signs what the authorization names, and anything else
+    // would be refused once issued.
+    if authorization.issuer_key_id != pending.issuer_key_id
+        || authorization.credits != pending.credits
+    {
+        return IssuanceAnswer::Refused(AppError::Credential {
+            message: "the account service authorized a different issuance from the one asked for"
+                .into(),
+        });
+    }
+
+    let signed = gateway
+        .post(format!("{base_url}/v1/credentials/issue"))
+        .timeout(timeout)
+        .json(&serde_json::json!({
+            "issuance_request": request_b64,
+            "authorization": authorization.authorization,
+        }))
+        .send()
+        .await;
+    let resp = match signed {
+        Ok(resp) => resp,
+        Err(e) => return IssuanceAnswer::Unknown(AppError::from_request(e)),
+    };
+    let (status, body) = match read_response(resp).await {
+        Ok(read) => read,
+        Err(e) => return IssuanceAnswer::Unknown(e),
+    };
+    if let Err(e) = check_status(status, &body) {
+        return if signing_refusal_is_final(status) {
+            IssuanceAnswer::Refused(e)
+        } else {
+            IssuanceAnswer::Unknown(e)
+        };
+    }
     match serde_json::from_str::<IssueCredentialsResponse>(&body) {
         Ok(issued) => IssuanceAnswer::Issued(issued),
-        // A 200 whose body did not parse was debited; asking again under the
-        // same key gets the same stored response, which may parse this time.
         Err(e) => IssuanceAnswer::Unknown(AppError::Network {
             message: format!("failed to parse issuance response: {e}"),
         }),
@@ -24074,17 +24428,16 @@ fn provision_delay(min: std::time::Duration, max: std::time::Duration) -> std::t
 }
 
 /// The request context every credential under the key `key_id` must carry:
-/// `SHA-256(issuer_name ‖ origin_info ‖ issuer_key_id)` reduced to a scalar,
-/// with the credential context empty, exactly as the server derives it.
-fn expected_request_context(key_id: &str) -> Result<anonymous_credit_tokens::Scalar, AppError> {
+/// `SHA-256(issuer_name ‖ origin_info ‖ issuer_key_id)` read as a big-endian
+/// scalar, with the credential context empty, exactly as the server derives it.
+fn expected_request_context(key_id: &str) -> Result<anonymous_credits::p384::Scalar, AppError> {
     let key_hash = hex_decode(key_id)?;
     let mut ctx = Vec::with_capacity(ISSUER_NAME.len() + ORIGIN_INFO.len() + key_hash.len());
     ctx.extend_from_slice(ISSUER_NAME.as_bytes());
     ctx.extend_from_slice(ORIGIN_INFO.as_bytes());
     ctx.extend_from_slice(&key_hash);
-    let digest: [u8; 32] = Sha256::digest(&ctx).into();
-    Ok(anonymous_credit_tokens::Scalar::from_bytes_mod_order(
-        digest,
+    Ok(anonymous_credits::p384::scalar_from_digest(
+        &Sha256::digest(&ctx).into(),
     ))
 }
 
@@ -24110,7 +24463,7 @@ fn check_issued_credential(
         });
     }
     let (probe, _) = token
-        .prove_spend::<ACT_L>(params, anonymous_credit_tokens::Scalar::ZERO, OsRng)
+        .prove_spend::<ACT_L>(params, anonymous_credits::p384::Scalar::ZERO, OsRng)
         .map_err(|e| AppError::Credential {
             message: format!("failed to check the issued credential: {e:?}"),
         })?;
@@ -24622,15 +24975,15 @@ mod tests {
     #[test]
     fn the_refund_recovery_key_is_rebuilt_from_the_stored_pre_refund() {
         let params = Params::new("eidola", "inference", "production", "2026-03-05");
-        let issuer = anonymous_credit_tokens::PrivateKey::random(OsRng);
-        let pre = anonymous_credit_tokens::PreIssuance::random(OsRng);
+        let issuer = anonymous_credits::p384::PrivateKey::random(OsRng);
+        let pre = anonymous_credits::p384::PreIssuance::random(OsRng);
         let request = pre.request(&params, OsRng);
         let response = issuer
             .issue::<ACT_L>(
                 &params,
                 &request,
                 credit_to_scalar::<ACT_L>(1000).unwrap(),
-                anonymous_credit_tokens::Scalar::ZERO,
+                anonymous_credits::p384::Scalar::ZERO,
                 OsRng,
             )
             .unwrap();
@@ -24674,7 +25027,7 @@ mod tests {
     /// carries any of it. Printed, the spend is nothing.
     #[test]
     fn a_spend_travels_only_in_the_sent_body() {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let spend = PresentedSpend::new(&[7u8; 32], b"spend-proof", b"pre-refund");
         let fill = PresentedSpend::new(&[8u8; 32], b"fill-proof", b"fill-pre-refund");
         let key_text = String::from_utf8(

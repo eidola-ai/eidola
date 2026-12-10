@@ -1631,7 +1631,7 @@ fn settings_asks_the_account_pane_for_its_live_reads_on_every_visit(cx: &mut Tes
     use eidola_gui::loadable::Loadable;
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -2205,7 +2205,7 @@ fn a_reset_disowns_a_pending_link_before_the_bus_catches_up(cx: &mut TestAppCont
     // detect, and passing. So no `run_until_parked` here between the reset and
     // the mint: the gap is the test.
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -2752,18 +2752,28 @@ fn record_frame_work_is_constant_in_loaded_rows(cx: &mut TestAppContext) {
     // A fixed visible window (what a ~640px-tall viewport shows at ROW_H).
     let visible = 0..12usize;
 
+    // Each size is timed as the fastest of several batches: a batch the
+    // scheduler interrupted only ever reads slower, so the fastest is the
+    // frame work itself, on a loaded machine as on an idle one.
+    const BATCHES: usize = 5;
+    const FRAMES_PER_BATCH: usize = 40;
+
     // One page loaded.
     let (one_window, one_total, one_dur) = cx
         .update_window(window, |_, win, cx| {
             view.update(cx, |v, cx| {
                 v.set_requests_for_test(one_page.clone(), true);
                 v.select_section(RecordSection::Requests, cx);
-                let start = std::time::Instant::now();
                 let mut n = 0;
-                for _ in 0..200 {
-                    n = v.render_visible_window_for_test(visible.clone(), win, cx);
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..BATCHES {
+                    let start = std::time::Instant::now();
+                    for _ in 0..FRAMES_PER_BATCH {
+                        n = v.render_visible_window_for_test(visible.clone(), win, cx);
+                    }
+                    best = best.min(start.elapsed());
                 }
-                (n, v.display_len_for_test(), start.elapsed())
+                (n, v.display_len_for_test(), best)
             })
         })
         .unwrap();
@@ -2773,12 +2783,16 @@ fn record_frame_work_is_constant_in_loaded_rows(cx: &mut TestAppContext) {
         .update_window(window, |_, win, cx| {
             view.update(cx, |v, cx| {
                 v.set_requests_for_test(ten_pages.clone(), true);
-                let start = std::time::Instant::now();
                 let mut n = 0;
-                for _ in 0..200 {
-                    n = v.render_visible_window_for_test(visible.clone(), win, cx);
+                let mut best = std::time::Duration::MAX;
+                for _ in 0..BATCHES {
+                    let start = std::time::Instant::now();
+                    for _ in 0..FRAMES_PER_BATCH {
+                        n = v.render_visible_window_for_test(visible.clone(), win, cx);
+                    }
+                    best = best.min(start.elapsed());
                 }
-                (n, v.display_len_for_test(), start.elapsed())
+                (n, v.display_len_for_test(), best)
             })
         })
         .unwrap();
@@ -2862,7 +2876,7 @@ fn record_refresh_supersedes_in_flight_fetch(cx: &mut TestAppContext) {
     // lets the drain barrier join those tasks without the non-determinism
     // detector flagging their cross-thread completion wakes.
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -3092,6 +3106,7 @@ fn inspector_participants_render_with_scroll_indicator(cx: &mut TestAppContext) 
                 max_output_tokens: None,
                 output_budget_class: None,
                 capabilities: eidola_app_core::ModelCapabilities::default(),
+                prompt_tiers: Vec::new(),
                 prompt_credits_per_token: 1.0,
                 completion_credits_per_token: 2.0,
                 request_credits: None,
@@ -4113,7 +4128,7 @@ fn space_post_only_appends_user_without_streaming(cx: &mut TestAppContext) {
 #[gpui::test]
 fn space_post_persistence_refusal_restores_only_the_sending_editor(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core =
         std::sync::Arc::new(AppCore::new(dir.path().into(), dir.path().join("data")).unwrap());
@@ -9040,7 +9055,7 @@ fn participants_scene(
     cx: &mut TestAppContext,
 ) -> (Stores, std::sync::Arc<AppCore>, Backing, String) {
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -13297,6 +13312,170 @@ fn seed_branched_space(view: &Entity<SpaceView>, window: AnyWindowHandle, cx: &m
     );
 }
 
+/// A tall thread forked twice — at the root (`a1` → `a2` | `a3`) and again
+/// under the second branch (`a3` → `a4` | `a5`) — so a long vertical scroll
+/// carries more than one branch strip under a resting pointer.
+fn seed_tall_forked_space(
+    view: &Entity<SpaceView>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+) -> VisualTestContext {
+    let long = "a long paragraph of the conversation so far. ".repeat(30);
+    let mut a2 = fixture_assistant_post("a2", &long);
+    a2.parent_action_id = Some("a1".into());
+    let mut a3 = fixture_assistant_post("a3", &long);
+    a3.parent_action_id = Some("a1".into());
+    let mut a4 = fixture_user_post("a4", &long);
+    a4.parent_action_id = Some("a3".into());
+    let mut a5 = fixture_user_post("a5", &long);
+    a5.parent_action_id = Some("a3".into());
+    let mut a6 = fixture_assistant_post("a6", &long);
+    a6.parent_action_id = Some("a5".into());
+    seed_quotable_space(
+        view,
+        window,
+        cx,
+        vec![fixture_user_post("a1", &long), a2, a3, a4, a5, a6],
+    );
+    let vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_resize(gpui::size(px(760.), px(520.)));
+    vcx.run_until_parked();
+    view.read_with(&vcx, |v, _| v.scroll_page_to_top_for_test());
+    vcx.run_until_parked();
+    vcx
+}
+
+fn pixel_scroll(
+    position: Point<gpui::Pixels>,
+    dx: f32,
+    dy: f32,
+    touch_phase: gpui::TouchPhase,
+    source: gpui::ScrollSource,
+) -> gpui::ScrollEvent {
+    gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(dx), px(dy))),
+        modifiers: Modifiers::default(),
+        touch_phase,
+        source,
+    }
+}
+
+/// A vertical gesture with a steady sideways slant — what a real finger does —
+/// first held down, then flicked so momentum carries on past the lift. `source`
+/// picks the device: a trackpad (`Pointer`, which opens with an empty `Started`)
+/// or a touch screen (`Touch`, gpui's recognizer for the mobile app, whose
+/// `Started` already carries the first step).
+fn assert_vertical_gesture_keeps_strips_still(cx: &mut TestAppContext, source: gpui::ScrollSource) {
+    use gpui::TouchPhase::{Ended, Moved, Started};
+    let stores = stub_stores_with_config(cx);
+    let (window, view) = open_space(cx, &stores, Some("s".into()));
+    let mut vcx = seed_tall_forked_space(&view, window, cx);
+    let strips = |vcx: &mut VisualTestContext| {
+        view.read_with(vcx, |v, _| {
+            ["a1", "a3"].map(|id| v.strip_offset_x_for_test(id).expect("a strip per fork"))
+        })
+    };
+    let rest = strips(&mut vcx);
+    let at = gpui::point(px(380.), px(300.));
+    let (dx, dy) = (3.0, -12.0);
+    let mut travelled = 0.0;
+    let mut send = |vcx: &mut VisualTestContext, dx: f32, dy: f32, phase| {
+        travelled += dy;
+        vcx.simulate_event(pixel_scroll(at, dx, dy, phase, source));
+        vcx.run_until_parked();
+    };
+
+    match source {
+        gpui::ScrollSource::Touch => send(&mut vcx, dx, dy, Started),
+        _ => send(&mut vcx, 0.0, 0.0, Started),
+    }
+    for step in 0..70 {
+        send(&mut vcx, dx, dy, Moved);
+        assert_eq!(
+            strips(&mut vcx),
+            rest,
+            "step {step}: a vertical gesture slides no branch strip sideways"
+        );
+    }
+    // The lift, then the momentum a flick leaves behind.
+    send(&mut vcx, 0.0, 0.0, Ended);
+    for step in 0..40 {
+        send(&mut vcx, dx, dy, Moved);
+        assert_eq!(
+            strips(&mut vcx),
+            rest,
+            "momentum step {step}: no branch strip slides sideways"
+        );
+    }
+    send(&mut vcx, 0.0, 0.0, Ended);
+    let y = view.read_with(&vcx, |v, _| v.page_scroll_offset_y_for_test());
+    assert!(
+        (y - travelled).abs() < 1.0,
+        "the page took the whole vertical travel ({y} vs {travelled})"
+    );
+}
+
+#[gpui::test]
+fn space_a_slanted_trackpad_scroll_never_slides_a_branch(cx: &mut TestAppContext) {
+    // The axis lock: a gesture that starts vertical stays vertical, however
+    // much its finger drifts sideways and whichever strips pass under it.
+    assert_vertical_gesture_keeps_strips_still(cx, gpui::ScrollSource::Pointer);
+}
+
+#[gpui::test]
+fn space_a_slanted_touch_scroll_never_slides_a_branch(cx: &mut TestAppContext) {
+    // The same lock for the mobile app's touch scrolling, which reaches the
+    // space view as gpui's recognized touch scroll stream.
+    assert_vertical_gesture_keeps_strips_still(cx, gpui::ScrollSource::Touch);
+}
+
+#[gpui::test]
+fn space_a_sideways_swipe_moves_its_branch_by_the_whole_step(cx: &mut TestAppContext) {
+    // The other half of the lock: a gesture that starts sideways over a strip
+    // drives that strip by every horizontal step — a little vertical wobble
+    // neither scrolls the page nor eats any of the slide — and settles on the
+    // next branch when it lifts.
+    use gpui::TouchPhase::{Ended, Moved, Started};
+    let stores = stub_stores_with_config(cx);
+    let (window, view) = open_space(cx, &stores, Some("s".into()));
+    let mut vcx = seed_tall_forked_space(&view, window, cx);
+    // Bring the first fork's strip under the pointer.
+    view.read_with(&vcx, |v, _| v.scroll_page_by_for_test(-760.0));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let y0 = view.read_with(&vcx, |v, _| v.page_scroll_offset_y_for_test());
+    let at = gpui::point(px(380.), px(300.));
+    let send = |vcx: &mut VisualTestContext, dx: f32, dy: f32, phase| {
+        vcx.simulate_event(pixel_scroll(at, dx, dy, phase, gpui::ScrollSource::Pointer));
+        vcx.run_until_parked();
+    };
+
+    send(&mut vcx, 0.0, 0.0, Started);
+    let mut slid = 0.0;
+    for step in 0..12 {
+        let wobble = if step % 2 == 0 { 4.0 } else { -4.0 };
+        send(&mut vcx, -20.0, wobble, Moved);
+        slid -= 20.0;
+        let x = view.read_with(&vcx, |v, _| v.strip_offset_x_for_test("a1").unwrap());
+        assert_eq!(
+            x, slid,
+            "step {step}: the strip follows every horizontal step"
+        );
+    }
+    let y = view.read_with(&vcx, |v, _| v.page_scroll_offset_y_for_test());
+    assert_eq!(y, y0, "a sideways gesture leaves the page where it was");
+    send(&mut vcx, -20.0, 0.0, Ended);
+    let (node, to_x) = view
+        .read_with(&vcx, |v, _| v.branch_snap_target_for_test())
+        .expect("the lift starts a snap");
+    assert_eq!(node, "a1", "the strip that took the gesture snaps");
+    assert!(
+        to_x < slid - 20.0,
+        "the flick carries on to the second branch ({to_x}), not back to the first"
+    );
+}
+
 #[gpui::test]
 fn space_arrow_keys_walk_the_visible_rows(cx: &mut TestAppContext) {
     // Down/Up move through the selected path — what the eye does — and
@@ -15076,7 +15255,7 @@ fn retiring_leaves_the_control_socket_and_the_callers_on_it_answering(cx: &mut T
 
     cx.update(|cx| cx.set_quit_mode(gpui::QuitMode::Explicit));
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -18881,7 +19060,7 @@ fn backends_the_add_flow_keeps_its_fields_until_the_add_lands(cx: &mut TestAppCo
     use eidola_gui::stores::BackendOp;
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -18949,8 +19128,16 @@ fn backends_the_add_flow_keeps_its_fields_until_the_add_lands(cx: &mut TestAppCo
 
 /// Press a probed control with the pointer, at its centre, after a fresh frame
 /// has recorded where it is.
+///
+/// The press is dispatched and nothing else runs: a task the press spawned has
+/// not been polled when this returns, so what the caller reads next is exactly
+/// what the press itself left — the op slot it occupied, where it put the
+/// keyboard. Settling here instead would race a real core, whose work answers
+/// from tokio's threads and can land inside the settle. Callers that want the
+/// outcome wait for it (`wait_until`, `run_until_parked`).
 fn press_probe(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, name: &str) {
     use eidola_gui::probe;
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
     probe::clear_window(window.window_id().as_u64());
     draw_window(cx, window);
     let entries = probe::window_entries(window.window_id().as_u64());
@@ -18958,9 +19145,28 @@ fn press_probe(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, name: &st
         .iter()
         .find(|(n, _)| n == name)
         .unwrap_or_else(|| panic!("{name} painted"));
-    let centre = control.bounds.center();
-    let mut vcx = VisualTestContext::from_window(window, cx);
-    vcx.simulate_click(centre, gpui::Modifiers::default());
+    let position = control.bounds.center();
+    let modifiers = Modifiers::default();
+    for input in [
+        PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers,
+            click_count: 1,
+        }),
+    ] {
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(input, cx);
+        })
+        .unwrap();
+    }
 }
 
 /// **A submit that replaces its own verb hands the keyboard back.** The
@@ -18978,7 +19184,7 @@ fn backends_a_submit_that_replaces_its_verb_hands_the_keyboard_back(cx: &mut Tes
     use eidola_gui::backends_settings::AddKind;
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("models");
     std::fs::create_dir_all(&folder).unwrap();
@@ -19317,7 +19523,7 @@ fn backends_a_gateway_removed_with_an_account_is_restored_from_the_add_form(
     use eidola_gui::stores::BackendOp;
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -19445,7 +19651,7 @@ fn three_counted_gateways() -> (
     tempfile::TempDir,
     [CountingGateway; 3],
 ) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -19787,7 +19993,7 @@ fn get_started_after_going_on_without_an_account_turns_the_gateway_on_for_it(
     use eidola_gui::onboarding::{OnboardingView, Slide};
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -20102,7 +20308,7 @@ fn backends_a_second_retry_press_does_not_race_the_first(cx: &mut TestAppContext
     use eidola_gui::probe;
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -20284,7 +20490,7 @@ fn backends_a_second_press_cannot_race_a_pending_retry(cx: &mut TestAppContext) 
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -20450,7 +20656,7 @@ fn backends_an_equivalent_url_spelling_is_the_same_transfer(cx: &mut TestAppCont
     use eidola_app_core::{LocalModelInfo, LocalModelStatus};
 
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -27456,7 +27662,7 @@ fn the_network_panes_registry_retries_read_the_registry(cx: &mut TestAppContext)
 
     let _probes = probes_on();
     cx.executor().allow_parking();
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = std::sync::Arc::new(
         AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core"),
@@ -27580,7 +27786,7 @@ impl Drop for CountingListener {
 /// A real core over a temporary profile whose Eidola service points nowhere,
 /// so nothing a test does reaches a real gateway.
 fn engine_test_core() -> (std::sync::Arc<AppCore>, tempfile::TempDir) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let core = AppCore::new(dir.path().to_path_buf(), dir.path().join("data")).expect("open core");
     core.runtime()

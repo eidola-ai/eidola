@@ -63,7 +63,7 @@ fn bounded_display(message: &dyn std::fmt::Display) -> String {
     struct Capped(String, bool);
     impl std::fmt::Write for Capped {
         fn write_str(&mut self, s: &str) -> std::fmt::Result {
-            let room = MAX_MESSAGE_BYTES - '…'.len_utf8() - self.0.len();
+            let room = MAX_MESSAGE_BYTES - self.0.len();
             if s.len() <= room {
                 self.0.push_str(s);
                 return Ok(());
@@ -80,6 +80,11 @@ fn bounded_display(message: &dyn std::fmt::Display) -> String {
     let mut out = Capped(String::new(), false);
     let _ = std::fmt::write(&mut out, format_args!("{message}"));
     if out.1 {
+        let mut end = out.0.len().min(MAX_MESSAGE_BYTES - '…'.len_utf8());
+        while !out.0.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.0.truncate(end);
         out.0.push('…');
     }
     out.0
@@ -150,11 +155,11 @@ impl ApiError {
                 "X-Eidola-Weights-Sha256 does not match the weights this node serves".into()
             }
             ApiError::ModelNotFound => "this node does not serve that model".into(),
-            ApiError::InvalidRequest(m) | ApiError::ContextLengthExceeded(m) => m.clone(),
+            ApiError::InvalidRequest(m) | ApiError::ContextLengthExceeded(m) => bounded_display(m),
             ApiError::PayloadTooLarge => "request body too large".into(),
             ApiError::Overloaded => "the node is at capacity; retry later".into(),
             ApiError::Unavailable => "the engine is not running".into(),
-            ApiError::Internal(m) => (*m).into(),
+            ApiError::Internal(m) => bounded_display(m),
             ApiError::DeclaredPrefix(DeclaredPrefixRefusal::Missing) => {
                 "the prefix cache does not hold the declared cached prefix under this cache_key"
                     .into()
@@ -201,12 +206,6 @@ impl IntoResponse for ApiError {
 mod tests {
     use super::*;
 
-    /// A gateway sends a refused request to another node only when
-    /// `refused_before_admission` says so, so exactly the refusals raised
-    /// before anything is computed may say so: the token and weights checks
-    /// (before the body is read), the model check (before preparation), and
-    /// `Overloaded` (no admission permit taken). `Unavailable` can
-    /// come after the engine ran the request, and must not.
     /// A message that quotes the request is cut to `MAX_MESSAGE_BYTES`, at a character
     /// boundary; a short one is kept whole.
     #[test]
@@ -223,6 +222,14 @@ mod tests {
             );
             assert!(long.starts_with(m.trim_end_matches('…')));
         }
+        for e in [
+            ApiError::InvalidRequest("x".repeat(MAX_MESSAGE_BYTES + 1)),
+            ApiError::ContextLengthExceeded("é".repeat(MAX_MESSAGE_BYTES)),
+            ApiError::Internal(std::str::from_utf8(&[b'x'; MAX_MESSAGE_BYTES + 1]).unwrap()),
+        ] {
+            assert!(e.message().len() <= MAX_MESSAGE_BYTES);
+        }
+        assert_eq!(bounded_display(&exact), exact);
         let field = "z".repeat(1 << 20);
         let e = serde_json::from_str::<crate::api::ChatCompletionRequest>(&format!(
             r#"{{"{field}":1}}"#
@@ -231,10 +238,17 @@ mod tests {
         let m = ApiError::from_serde(e).message();
         assert!(
             m.len() <= MAX_MESSAGE_BYTES && m.starts_with("invalid request body: unknown field"),
-            "{m}"
+            "{} bytes",
+            m.len()
         );
     }
 
+    /// A gateway sends a refused request to another node only when
+    /// `refused_before_admission` says so, so exactly the refusals raised
+    /// before anything is computed may say so: the token and weights checks
+    /// (before the body is read), the model check (before preparation), and
+    /// `Overloaded` (no admission permit taken). `Unavailable` can
+    /// come after the engine ran the request, and must not.
     #[test]
     fn only_pre_admission_refusals_say_so() {
         use eidola_common::engine_protocol::{PreAdmission, refused_before_admission};

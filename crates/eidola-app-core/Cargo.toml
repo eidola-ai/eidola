@@ -27,7 +27,7 @@ default = ["desktop"]
 desktop = ["dep:eidola-apple", "hyper/server", "dep:http-body-util", "dep:zip"]
 
 [dependencies]
-anonymous-credit-tokens = "0.4"
+anonymous-credits = { path = "../anonymous-credits" }
 base64 = "0.23"
 blake3 = "1"
 const-oid = { version = "0.9", features = ["db"] }
@@ -59,7 +59,7 @@ url = "2"
 percent-encoding = "2"
 futures-util = { version = "0.3", default-features = false }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "0.1.0-pre.0"
+eidola-tls = { path = "../eidola-tls" }
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -162,10 +162,13 @@ tinfoil-shim-mock = { path = "../tinfoil-shim-mock" }
 zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
 wiremock = "0.6"
-anonymous-credit-tokens = "0.4"
+anonymous-credits = { path = "../anonymous-credits" }
 hex = "0.4"
+# The release tests' local attestant (`tests/support/release_chain.rs`).
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "pkcs8"] }
+p384 = { version = "0.13", default-features = false, features = ["ecdsa", "pem"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-rustcrypto = "0.1.0-pre.0"
+eidola-tls = { path = "../eidola-tls" }
 
 # Suites of the desktop-only subsystems: a build without `desktop` skips them.
 # Each names its path, so the image builds' stub workspace (manifests without

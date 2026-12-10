@@ -113,8 +113,8 @@ pub enum TorError {
     #[error("Tor needs a tokio runtime: {0}")]
     NoRuntime(#[source] std::io::Error),
     /// The process already has a rustls provider other than
-    /// `rustls-rustcrypto`'s.
-    #[error("a TLS crypto provider other than RustCrypto's is installed in this process")]
+    /// `eidola_tls::provider()`.
+    #[error("a TLS crypto provider other than Eidola's is installed in this process")]
     IncompatibleCryptoProvider,
     /// The state or cache directory, or one above it, can be modified by
     /// someone other than this user.
@@ -139,7 +139,7 @@ impl Tor {
     /// They should be two different directories inside the profile.
     ///
     /// Must be called within a tokio runtime, which the client runs on.
-    /// Installs `rustls-rustcrypto` as the process-default rustls provider if
+    /// Installs `eidola_tls::provider()` as the process-default rustls provider if
     /// there is none ([`TorError::IncompatibleCryptoProvider`] if there is
     /// another). Touches no network.
     pub fn new(state_dir: &Path, cache_dir: &Path) -> Result<Self, TorError> {

@@ -86,6 +86,12 @@ opt-level = 3
 [profile.dev.package.eidola-engine]
 opt-level = 3
 
+# P-384 scalar multiplication runs in this crate's own (non-generic) code, so
+# every gateway, account service and client test that issues or spends a
+# credential pays for it at this crate's opt-level.
+[profile.dev.package.anonymous-credits]
+opt-level = 3
+
 [profile.docker-dev]
 inherits = "dev"
 opt-level = 1

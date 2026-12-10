@@ -200,7 +200,10 @@ pub fn proximity_snap_target(
 use super::model::TreeNode;
 use super::{BAND_HEIGHT, SpaceView};
 
-use gpui::{Context, IsZero, Pixels, Point, ScrollHandle, TouchPhase, Window, point, px};
+use gpui::{
+    Context, DispatchPhase, IntoElement, IsZero, Pixels, Point, ScrollEvent, Styled as _,
+    TouchPhase, Window, point, px,
+};
 
 impl SpaceView {
     /// Lock the scroll gesture to an axis. Gesture boundaries (`Started`/`Ended`)
@@ -493,11 +496,44 @@ impl SpaceView {
         }
     }
 
-    /// Nudge a branch scroller by `-delta_x` (undo the built-in scroller's stray
-    /// horizontal step during a vertical gesture).
-    pub(crate) fn undo_horizontal_nudge(handle: &ScrollHandle, delta_x: Pixels) {
-        let off = handle.offset();
-        handle.set_offset(point(off.x - delta_x, off.y));
+    /// Put a branch strip at horizontal offset `x` (`None`: leave it). The strip
+    /// listener calls this after the strip's built-in scroller has run, so the
+    /// gesture's axis lock — not gpui's own per-strip axis filter — decides
+    /// how far a strip moves sideways.
+    pub(crate) fn place_strip_x(&self, node_id: &str, x: Option<Pixels>) {
+        if let (Some(x), Some(handle)) = (x, self.scrolls.get(node_id)) {
+            let off = handle.offset();
+            handle.set_offset(point(x, off.y));
+        }
+    }
+
+    /// A paint-only element whose capture-phase scroll listener records every
+    /// strip's horizontal offset before the event reaches any scroller (see
+    /// [`SpaceView::strip_x_at_scroll`]).
+    pub(crate) fn strip_scroll_capture(&self, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        gpui::canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let view = view.clone();
+                window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    view.update(cx, |this, _| {
+                        this.strip_x_at_scroll.clear();
+                        this.strip_x_at_scroll.extend(
+                            this.scrolls
+                                .iter()
+                                .map(|(id, handle)| (id.clone(), handle.offset().x)),
+                        );
+                    })
+                    .ok();
+                });
+            },
+        )
+        .absolute()
+        .size_0()
     }
 
     /// Rescale every branch offset (and any in-flight glide/pin) by `ratio`

@@ -33,10 +33,12 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 
+pub mod attestant_keys;
 pub mod trust_shapes;
 pub mod update_policy;
 pub use trust_shapes::{
-    ArtifactManifestRef, HumanAttestationRef, PreviousRelease, ReleaseIndex, TrustConstants,
+    ArtifactManifestRef, HumanAttestationRef, PreviousRelease, ReleaseIndex, ReleaseSignatureRef,
+    TrustConstants, TrustedAttestant,
 };
 
 /// The single schema version this crate understands. It versions the

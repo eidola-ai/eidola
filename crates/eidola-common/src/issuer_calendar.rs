@@ -32,6 +32,13 @@ pub const EPOCH_SECS: u64 = 7 * 86_400;
 /// boundary is any multiple of [`EPOCH_SECS`].
 pub const ANCHOR_UNIX_SECS: u64 = 0;
 
+/// How long past a key's `accept_until` its server-side records are kept, in
+/// seconds: the gateway still signs refunds under the key and keeps its
+/// nullifiers until then, and the account service keeps the issuance
+/// authorizations it stored under the key until then too. Both prune on this
+/// one deadline.
+pub const RETENTION_PAST_ACCEPT_SECS: u64 = 3600;
+
 /// The production calendar.
 pub const ISSUER_CALENDAR: IssuerCalendar = IssuerCalendar {
     anchor_unix_secs: ANCHOR_UNIX_SECS,

@@ -988,7 +988,7 @@ fn sampler_params() -> Vec<eidola_engine::sampling::SamplingParams> {
 /// Qwen's sampler against `eidola_engine::sampling`: every row's processed distribution
 /// bit for bit and its token, for every parameter set of [`sampler_params`] over every
 /// logit kind of [`sampler_logits`], all in one launch, at the released vocabulary and at
-/// 9,000 ids (where thousands tie), with the plain stream, the draft stream and no draw;
+/// 9,000 ids (where thousands tie), with the plain stream and no draw;
 /// then 512 draws of one row at consecutive positions.
 fn qwen_sampler(dev: &CudaDevice, seed: u64) -> Result<String, String> {
     use eidola_engine::sampling::{self, Logits, Stream};
@@ -1023,7 +1023,7 @@ fn qwen_sampler(dev: &CudaDevice, seed: u64) -> Result<String, String> {
                 )
             })
             .collect();
-        for draw in [Some(Stream::Sample), Some(Stream::Draft), None] {
+        for draw in [Some(Stream::Sample), None] {
             let probs = zeros(dev, rows.len() * n * 8);
             let tokens = zeros(dev, rows.len() * 4);
             let status = zeros(dev, 4);
@@ -1280,12 +1280,12 @@ fn qwen_sampler_non_finite(dev: &CudaDevice, seed: u64) -> Result<String, String
 
 /// Qwen's chain acceptance against `sampling::chain_accept` at the released vocabulary:
 /// 60 sequences of 1 to 3 drafts (greedy, plain, top-p, top-k with min-p and with top-p),
-/// drafts drawn from the drafter's distributions, laid out as the program lays them (one
+/// greedy drafts from the drafter's logits, laid out as the program lays them (one
 /// depth's drafts of every sequence together), with acceptance neither certain nor rare;
 /// every sequence's tokens equal; and a draft id past the vocabulary ending its sequence
 /// with no tokens and the status bit.
 fn qwen_accept(dev: &CudaDevice, seed: u64) -> Result<String, String> {
-    use eidola_engine::sampling::{self, Logits, SamplingParams, Stream};
+    use eidola_engine::sampling::{self, Logits, SamplingParams};
     use eidola_engine_cuda::qwen::kernels::{AcceptLaunch, QwenKernels};
     use eidola_engine_cuda::qwen_sampler::accept_work_bytes;
     use eidola_engine_cuda::sampler::{STATUS_BAD_TOKEN, SampleRow};
@@ -1305,7 +1305,6 @@ fn qwen_accept(dev: &CudaDevice, seed: u64) -> Result<String, String> {
     let seqs = 60usize;
     // Target rows: k + 1 a sequence, consecutive; draft rows: depth-major, `seqs` a depth.
     let mut target = Vec::new();
-    let mut draft = vec![0f64; width * seqs * n];
     let mut drafts = vec![0u32; width * seqs];
     let (mut rows, mut trow, mut drow, mut nd, mut want) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -1323,7 +1322,6 @@ fn qwen_accept(dev: &CudaDevice, seed: u64) -> Result<String, String> {
             ps.push(pr);
             tl.push(l);
         }
-        let mut qs = Vec::new();
         let mut ids = Vec::new();
         for (j, t) in tl.iter().take(k).enumerate() {
             let noisy: Vec<f32> = t
@@ -1337,22 +1335,12 @@ fn qwen_accept(dev: &CudaDevice, seed: u64) -> Result<String, String> {
                 })
                 .collect();
             let l = Logits::new(&noisy, u(n));
-            let q = sampling::processed_probs(l, &p);
-            let d = if p.is_greedy() {
-                sampling::argmax(l)
-            } else {
-                sampling::sample_from(
-                    &q,
-                    sampling::uniform(p.seed(), pos + j as u64, Stream::Draft),
-                )
-            };
+            let d = sampling::argmax(l);
             let at = j * seqs + i;
-            draft[at * n..(at + 1) * n].copy_from_slice(&q);
             drafts[at] = d;
             ids.push(d);
-            qs.push(q);
         }
-        want.push(sampling::chain_accept(&ps, &qs, &ids, &p, pos));
+        want.push(sampling::chain_accept(&ps, &ids, &p, pos));
         rows.push(SampleRow::new(
             &p,
             u(usize::try_from(pos).expect("small")),
@@ -1363,7 +1351,7 @@ fn qwen_accept(dev: &CudaDevice, seed: u64) -> Result<String, String> {
     }
     // The last sequence's first draft past the vocabulary.
     drafts[seqs - 1] = u(n);
-    let (tb, db) = (buf(dev, &target), buf(dev, &draft));
+    let tb = buf(dev, &target);
     let (rb, trb, drb, ndb, idb) = (
         buf(dev, &rows),
         buf(dev, &trow),
@@ -1375,10 +1363,9 @@ fn qwen_accept(dev: &CudaDevice, seed: u64) -> Result<String, String> {
     let out = zeros(dev, seqs * stride * 4);
     let counts = zeros(dev, seqs * 4);
     let status = zeros(dev, 4);
-    let work = zeros(dev, accept_work_bytes(seqs));
+    let work = zeros(dev, accept_work_bytes(seqs, stride));
     let a = AcceptLaunch {
         target: tb.addr,
-        draft: db.addr,
         n: u(n),
         rows: rb.addr,
         target_row: trb.addr,

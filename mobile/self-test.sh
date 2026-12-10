@@ -2,7 +2,7 @@
 # Runs the app's headless self-test (crates/eidola-mobile/src/selftest.rs) under a shell, in the iOS
 # Simulator or the Android emulator, against attested shims run on this machine:
 #   - a tinfoil-shim-mock attesting the measurement the app is told to trust, and one attesting
-#     another, both in front of a static upstream that serves GET /v1/terms;
+#     another, both in front of a static upstream that serves GET /v1/accounts;
 #   - tools/echo_server.py, for the pipe's throughput.
 # The self-test bundle is built, embedded in a debug shell, launched (phase 1: boot, attestation,
 # the barrier, the bundle store, throughput; the self-update: a captured signed release verified
@@ -11,9 +11,10 @@
 # release's digest, which the shell's native sheet shows on Android; a broken update approved),
 # launched again (the broken bundle's trial, which never confirms) and once more (phase 3: the
 # shell fell back to the confirmed update and recorded the failure; the user's revert).
-# The releases are served over HTTPS by the trusted shim: the captured v0.0.8 release (genuinely
-# signed; verified for real) and two bundle containers whose releases the app takes as verified,
-# since no manifest recording a bundle can be signed outside a release.
+# The releases are served over HTTPS by the trusted shim: the captured v0.0.8 release (its CI
+# signature genuine; no attestant signature the updater accepts, so the app's verification of it
+# refuses until a fixture carries one) and two bundle containers whose releases the app takes as
+# verified, since no manifest recording a bundle can be signed outside a release.
 # Reports, logs and screenshots go to OUT (default build/self-test/PLATFORM).
 #   self-test.sh ios|android [--out DIR]
 #   self-test.sh ios --device UDID [--host ADDRESS] [--out DIR]
@@ -65,7 +66,7 @@ ZERO="$(printf '0%.0s' $(seq 64))"
 (cd "$ROOT" && cargo build -q -p tinfoil-shim-mock)
 SHIM="${CARGO_TARGET_DIR:-$ROOT/target}/debug/tinfoil-shim-mock"
 mkdir -p "$T/www/v1" "$T/certs"
-echo '{"documents":[]}' >"$T/www/v1/terms"
+echo '{"base_url":"https://billing.invalid"}' >"$T/www/v1/accounts"
 python3 -m http.server 18080 --bind 127.0.0.1 --directory "$T/www" >"$OUT/upstream.log" 2>&1 &
 PIDS+=($!)
 python3 "$HERE/tools/echo_server.py" 7777 "$BIND" >"$OUT/echo.log" 2>&1 &
@@ -108,7 +109,7 @@ FIXTURES="$ROOT/crates/eidola-app-core/tests/fixtures/v0.0.8"
 BROKEN="0.0.$(date +%s)"
 mkdir -p "$T/www/latest/download" "$T/www/download/v0.0.8" "$T/www/download/v0.0.9" "$T/www/download/v$BROKEN"
 cp "$FIXTURES"/artifact-manifest.json "$FIXTURES"/artifact-manifest.json.sigstore \
-  "$FIXTURES"/attestation-throwaway.json "$FIXTURES"/attestation-throwaway.bundle.json "$T/www/download/v0.0.8/"
+  "$FIXTURES"/attestation-throwaway.json "$T/www/download/v0.0.8/"
 python3 "$HERE/tools/bundle_container.py" "$T/update" "$T/www/download/v0.0.9/eidola-mobile-bundle.tar" >"$T/update-row.json"
 python3 "$HERE/tools/bundle_container.py" "$T/broken" "$T/www/download/v$BROKEN/eidola-mobile-bundle.tar" >"$T/broken-row.json"
 python3 - "$T" "https://$HOST:18443" "$BROKEN" >"$T/www/selftest-update.json" <<'PY'
@@ -138,7 +139,7 @@ def staged(version, row):
     }, "manifest": base64.b64encode(manifest).decode()}
 print(json.dumps({
     "releases_url": base, "installed_version": "0.0.6",
-    "attestant_fingerprint": "9f2103792a8007816eb963d1b284d139ac3cf69f3d6ab7cb93878bb654d70915",
+    "trusted_attestants": [],
     "ci_identity_pattern": "https://github.com/eidola-ai/eidola/.github/workflows/tinfoil-build.yml@refs/tags/v*",
     "good": staged("0.0.9", json.load(open(f"{t}/update-row.json"))),
     "broken": staged(broken, json.load(open(f"{t}/broken-row.json"))),

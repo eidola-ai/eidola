@@ -39,8 +39,6 @@ constexpr uint32_t kWarps = kThreads / 32;
 constexpr uint32_t kChunk = 1024;  // SUM_CHUNK in sampling.rs
 
 // Stream ids (sampling::Stream).
-constexpr uint64_t kStreamAccept = 1;
-constexpr uint64_t kStreamResidual = 2;
 constexpr uint64_t kStreamSample = 0;
 
 // Status bits.
@@ -434,79 +432,43 @@ extern "C" __global__ void __launch_bounds__(kThreads)
 
 EIDOLA_KERNEL_META(eidola_sample, kThreads, 1, 1, 0, 1, 1, 1, 0);
 
-// Chain speculative acceptance (sampling::chain_accept) for one sequence per
-// block. Row r has `num_drafts[r] = k` drafts; its target distributions are
-// `target[target_row[r] + 0 ..= k]` and draft i's distribution and id are row
-// `draft_row[r] + i * draft_step` of `draft` (each a [n] f64 row from
-// eidola_sample) and of `drafts`: contiguous per sequence with a step of 1,
-// or one depth's drafts of every sequence together (the drafter's layout)
-// with a step of the sequence count. Writes 1..=k+1 tokens to
-// out[r * stride ..] and their count to counts[r]. A draft id at or past `n`
-// raises kStatusBadToken in `status` and ends the row with no tokens, before
-// anything is read through it. `scratch` holds one [n] row per block for the
-// residual.
+// Coupled acceptance, one sequence per block. Target row i is sampled with
+// the ordinary draw at position + i. Draft ids use `draft_row + i * draft_step`:
+// contiguous per sequence or depth-major. The first mismatch ends the chain;
+// if all drafts match, row k supplies the bonus token. No draft distribution.
 extern "C" __global__ void __launch_bounds__(kThreads)
-    eidola_chain_accept(const double* __restrict__ target, const double* __restrict__ draft,
+    eidola_chain_accept(const double* __restrict__ target,
                         uint32_t n, const EidolaSampleRow* __restrict__ rows,
                         const uint32_t* __restrict__ target_row,
                         const uint32_t* __restrict__ draft_row, uint32_t draft_step,
                         const uint32_t* __restrict__ num_drafts, const uint32_t* __restrict__ drafts,
-                        uint32_t stride, double* __restrict__ scratch, uint32_t* __restrict__ out,
+                        uint32_t stride, uint32_t* __restrict__ out,
                         uint32_t* __restrict__ counts, uint32_t* __restrict__ status) {
   __shared__ Shared sh;
   const uint32_t r = blockIdx.x;
   const EidolaSampleRow row = rows[r];
-  const bool greedy = row.temperature <= 0.0f;
   const uint32_t k = num_drafts[r];
-  // `position` is the first drafted position (p + 1).
-  const uint64_t first = row.position;
-  double* res = scratch + static_cast<uint64_t>(r) * n;
-  uint32_t produced = 0;
   for (uint32_t i = 0; i < k; ++i) {
     const uint64_t dr = static_cast<uint64_t>(draft_row[r]) + static_cast<uint64_t>(i) * draft_step;
-    const uint32_t d = drafts[dr];
-    if (d >= n) {
+    if (drafts[dr] >= n) {
       if (threadIdx.x == 0) {
         atomicOr(status, kStatusBadToken);
         counts[r] = 0;
       }
       return;
     }
-    const double* p = target + static_cast<uint64_t>(target_row[r] + i) * n;
-    const double* q = draft + dr * n;
-    const uint64_t pos = first + i;
-    const bool accepted =
-        greedy ? p[d] > 0.0
-               : __dmul_rn(uniform(row.seed, pos, kStreamAccept), q[d]) < p[d];
-    if (accepted) {
-      if (threadIdx.x == 0) out[r * stride + produced] = d;
-      ++produced;
-      continue;
-    }
-    uint32_t token;
-    if (greedy) {
-      token = argmax_f64(p, n, sh);
-    } else {
-      for (uint32_t j = threadIdx.x; j < n; j += kThreads) {
-        const double v = __dsub_rn(p[j], q[j]);
-        res[j] = v > 0.0 ? v : 0.0;
-      }
-      __syncthreads();
-      const double rs = pinned_sum(res, n, [](uint32_t) { return true; }, sh);
-      token = draw(rs > 0.0 ? res : p, n, uniform(row.seed, pos, kStreamResidual), sh);
-    }
-    if (threadIdx.x == 0) {
-      out[r * stride + produced] = token;
-      counts[r] = produced + 1;
-    }
-    return;
   }
-  const double* pk = target + static_cast<uint64_t>(target_row[r] + k) * n;
-  const uint32_t bonus =
-      greedy ? argmax_f64(pk, n, sh) : draw(pk, n, uniform(row.seed, first + k, kStreamSample), sh);
-  if (threadIdx.x == 0) {
-    out[r * stride + produced] = bonus;
-    counts[r] = produced + 1;
+  for (uint32_t i = 0; i <= k; ++i) {
+    const double* p = target + static_cast<uint64_t>(target_row[r] + i) * n;
+    const uint64_t pos = static_cast<uint64_t>(row.position) + i;
+    const uint32_t token = row.temperature <= 0.0f
+        ? argmax_f64(p, n, sh) : draw(p, n, uniform(row.seed, pos, kStreamSample), sh);
+    if (threadIdx.x == 0) out[r * stride + i] = token;
+    const uint64_t dr = static_cast<uint64_t>(draft_row[r]) + static_cast<uint64_t>(i) * draft_step;
+    if (i == k || drafts[dr] != token) {
+      if (threadIdx.x == 0) counts[r] = i + 1;
+      return;
+    }
   }
 }
 

@@ -19,7 +19,7 @@ Host sizing reserves a request's preparation and its life separately. Up to eigh
 | Deployment | Admitted requests | Each live (MiB) | `host_memory_bytes` (GiB) | With host KV tier (GiB) | VM (GiB) |
 |---|---:|---:|---:|---:|---:|
 | MiMo-V2.6-Flash | 64 | 184 | 23.609375 | 87.609375 | 192 |
-| Qwen3.8-27B | 64 | 148 | 21.32421875 | 85.32421875 | 192 |
+| Qwen3.8-27B | 64 | 148 | 21.32421875 | 133.32421875 | 192 |
 | Qwen3.5-2B CPU | 8 | 90.25 | 12.76760864 | 12.76760864 | 32 |
 | Qwen4-35B-A3B | 128 | 184 | 35.15625 | 147.15625 | 256 |
 

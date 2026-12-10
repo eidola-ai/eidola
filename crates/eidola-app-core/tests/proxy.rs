@@ -5474,9 +5474,17 @@ fn a_direct_engines_refusals_reach_a_tool_as_what_they_are() {
                             None,
                         ),
                     );
-                    core.test_set_engine_liveness(fake_engine::short_liveness(
-                        std::time::Duration::from_millis(800),
-                    ));
+                    // Only a node that pads forever is ended by the whole-exchange
+                    // bound. Every other reply is answered well inside it, so a
+                    // slow attested connect on a loaded machine cannot turn its
+                    // refusal into a timeout; the padding node's head arrives
+                    // inside it too, as its streamed case reads `200`.
+                    let bound = if matches!(reply, NodeReply::PadForever) {
+                        std::time::Duration::from_secs(3)
+                    } else {
+                        std::time::Duration::from_secs(20)
+                    };
+                    core.test_set_engine_liveness(fake_engine::short_liveness(bound));
                     let key = core.runtime().block_on(async {
                         core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
                             .await

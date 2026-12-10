@@ -3,8 +3,8 @@
 //!
 //! None of this is part of trust evaluation: neither the client, the
 //! updater, nor any `build.rs` reads these files. They exist so an
-//! external auditor can independently confirm that a pinned
-//! `trusted_attestant_fingerprints` entry corresponds to a real,
+//! external auditor can independently confirm that the P-384 key of a
+//! pinned `trusted_attestants` entry is a real,
 //! policy-constrained hardware key — e.g. a YubiKey-PIV attestation
 //! certificate stating the key was generated on-device, is
 //! non-exportable, and requires PIN + touch per signature. The bundle
@@ -21,7 +21,7 @@
 //!   *current* trusted set (retired keys' evidence lives in git history,
 //!   like the rest of `releases/trust/`), so a bundle whose fingerprint
 //!   is no longer pinned is reported as a stale leftover to remove. Keeps
-//!   the directory and `trusted_attestant_fingerprints` in lockstep.
+//!   the directory and the pinned P-384 keys in lockstep.
 //! - `capture` (Yubico convenience): shell out to `ykman` to write the
 //!   slot-9c attestation cert + the F9 intermediate and scaffold a
 //!   `meta.json`. Other key sources (TPM, KMS, a different SmartCard)
@@ -95,8 +95,14 @@ pub fn check(args: CheckArgs) -> Result<()> {
     let dir = args
         .dir
         .unwrap_or_else(|| args.workspace_root.join(DEFAULT_SUBDIR));
-    let trusted = trust::load(&args.workspace_root)?.trusted_attestant_fingerprints;
-    let trusted_lc: Vec<String> = trusted.iter().map(|f| f.to_ascii_lowercase()).collect();
+    let constants = trust::load(&args.workspace_root)?;
+    let trusted_lc: Vec<String> = eidola_attestation::attestant_keys::attestant_policy(
+        &constants.trusted_attestants,
+        constants.min_human_attestations,
+    )?
+    .iter()
+    .map(|a| a.ecdsa_p384_fingerprint())
+    .collect();
 
     if !dir.exists() {
         println!(
@@ -160,12 +166,12 @@ pub fn check(args: CheckArgs) -> Result<()> {
         // git). A bundle for a fingerprint that is no longer pinned is a
         // stale leftover that should have been removed when the key was
         // unpinned — flag it so the directory and
-        // `trusted_attestant_fingerprints` stay in lockstep.
+        // `trusted_attestants` stay in lockstep.
         if !trusted_lc.contains(&actual) {
             println!(
                 "  ✗ {id}: {actual}\n\
                          fingerprint is NOT in the current trusted set — stale provenance bundle.\n\
-                         Remove it (the directory must mirror the current trusted_attestant_fingerprints;\n\
+                         Remove it (the directory must mirror the current trusted_attestants;\n\
                          the retired key's evidence remains in git history)."
             );
             failures += 1;
@@ -190,7 +196,7 @@ pub fn check(args: CheckArgs) -> Result<()> {
         bail!(
             "{failures} of {bundles} provenance bundle(s) failed: a committed bundle either does \
              not match the fingerprint its meta.json claims, or describes a key that is no longer \
-             in trusted_attestant_fingerprints (remove stale bundles on rotation)."
+             among the trusted_attestants' P-384 keys (remove stale bundles on rotation)."
         );
     }
     println!("{bundles} provenance bundle(s) consistent and in lockstep with the trusted set.");

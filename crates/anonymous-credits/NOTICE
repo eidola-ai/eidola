@@ -1,0 +1,24 @@
+anonymous-credits
+Copyright 2026 Eidola, Inc. and contributors
+
+This crate is derived from anonymous-credit-tokens 0.4.2
+(https://github.com/SamuelSchlesinger/anonymous-credit-tokens),
+Copyright 2025 Google LLC, licensed under the Apache License, Version 2.0.
+
+Eidola, Inc. modified it as follows:
+
+- The protocol is generic over a prime-order group (the `Ciphersuite`
+  trait), and every group-specific operation, encoding and hash moved into
+  a suite.
+- A P-384 suite (src/p384.rs): SEC1 point and big-endian scalar encodings,
+  RFC 9380 hash-to-curve generators, RFC 9380 hash-to-field challenges, a
+  constant-time fixed-base table and a variable-time multiscalar
+  multiplication.
+- A ristretto255 suite (src/ristretto255.rs) that reproduces the original
+  crate's outputs byte for byte, checked by known-answer tests generated
+  with the original crate.
+- The CBOR messages and the original test suite are generic over the suite
+  and run for both suites; documentation was condensed.
+
+This crate is licensed under the Apache License, Version 2.0, in
+LICENSES/Apache-2.0.txt at the root of this repository.

@@ -30,9 +30,11 @@ class Development(unittest.TestCase):
             "gateway": {"environment": {
                 "CREDENTIAL_MASTER_KEY": "0" * 64,
                 "ENGINE_TOKEN": "dev-token",
-                "STRIPE_API_KEY": "",
                 "BIND_ADDR": "0.0.0.0:8080",
                 "OTEL_EXPORTER_OTLP_HEADERS": "literal'$(touch injected);$foo",
+            }},
+            "accounts": {"environment": {
+                "STRIPE_API_KEY": "",
             }},
             "engine": {"volumes": [{"source": str(self.root / "weights"), "target": "/weights"}]},
         }}
@@ -50,7 +52,7 @@ if "--print-secret" in args and not all(
     ["--profile", profile] in [args[i:i+2] for i in range(len(args)-1)]
     for profile in ("billing", "stripe")
 ):
-    sys.exit("no such service: billing-receiver")
+    sys.exit("no such service: accounts")
 if os.environ.get("FAIL_ENGINE") and "up" in args and "engine-shim" in args:
     sys.exit(1)
 ''')
@@ -83,6 +85,7 @@ if os.environ.get("FAIL_ENGINE") and "up" in args and "engine-shim" in args:
                 self.assertEqual(starts[-1]["upstream"], upstream)
                 self.assertTrue(all("--wait" in c["args"] for c in starts))
                 self.assertEqual("gateway" in starts[-1]["args"], mode == "--container")
+                self.assertIn("accounts", starts[-1]["args"])
                 self.assertTrue(any("stop" in c["args"] and "billing-worker" in c["args"] for c in calls))
                 if mode == "--host":
                     self.assertTrue(any(c["args"][-2:] == ["stop", "gateway"] for c in calls))
@@ -92,7 +95,7 @@ if os.environ.get("FAIL_ENGINE") and "up" in args and "engine-shim" in args:
                 self.assertFalse((self.root / "injected").exists())
 
     def test_stripe_is_read_from_resolved_dotenv(self):
-        self.config["services"]["gateway"]["environment"]["STRIPE_API_KEY"] = "sk_test_fixture"
+        self.config["services"]["accounts"]["environment"]["STRIPE_API_KEY"] = "sk_test_fixture"
         result, calls = self.start("--container")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(any("--print-secret" in c["args"] for c in calls))
@@ -139,6 +142,21 @@ class ComposeContract(unittest.TestCase):
         self.assertIn('"' + shim["environment"]["DEV_MEASUREMENT"] + '"', local)
         self.assertIn('"' + shim["environment"]["DEV_HOST_DATA"] + '"', local)
         self.assertEqual(gateway["command"], ["local-gateway"])
+
+    def test_the_gateway_accepts_the_account_services_authorization_key(self):
+        config = json.loads(subprocess.check_output(
+            ["docker", "compose", "--profile", "*", "config", "--format", "json"], cwd=ROOT,
+            env={k: v for k, v in os.environ.items() if k not in ("ISSUANCE_AUTHORIZATION_KEY", "ISSUANCE_AUTHORIZATION_KEYS", "ACCOUNTS_BASE_URL")},
+        ))
+        accounts = config["services"]["accounts"]
+        gateway = config["services"]["gateway"]
+        key = accounts["environment"]["ISSUANCE_AUTHORIZATION_KEY"]
+        self.assertEqual(len(bytes.fromhex(key)), 32)
+        self.assertEqual(gateway["environment"]["ISSUANCE_AUTHORIZATION_KEYS"], key)
+        published = accounts["ports"][0]
+        self.assertEqual(gateway["environment"]["ACCOUNTS_BASE_URL"], f"http://localhost:{published['published']}")
+        self.assertNotIn("STRIPE_API_KEY", gateway["environment"])
+        self.assertNotIn("profiles", accounts)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@
 //!   uploaded to the GitHub release). Download locations are untrusted hints.
 //!   Schema 3 adds a signed release transition; its policy hashes identify
 //!   checkpoints but never replace the installed verification policy.
+//!   Schema 4 adds each signer's detached ML-DSA-87 signature.
 //!
 //! These are intentionally data-only: no methods, no business logic, just
 //! `Serialize`/`Deserialize`. Behaviour belongs in the consuming crates.
@@ -39,7 +40,10 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub struct TrustConstants {
     pub schema_version: u32,
-    pub trusted_attestant_fingerprints: Vec<String>,
+    /// The attestants whose signatures count, each a P-384 and an
+    /// ML-DSA-87 key (see [`crate::attestant_keys`]). Read through
+    /// [`crate::attestant_keys::attestant_policy`], never directly.
+    pub trusted_attestants: Vec<TrustedAttestant>,
     /// Minimum number of independently-verified human attestations a
     /// release must carry. Lives here (and in the verifier's embedded
     /// trust root) rather than in `release.json` so a forged release
@@ -68,6 +72,15 @@ pub struct TrustConstants {
     pub server_url_template: String,
     #[allow(dead_code)]
     pub server_url_hash_length: u32,
+}
+
+/// One attestant's pinned keys, each as standard-base64 SubjectPublicKeyInfo
+/// DER.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustedAttestant {
+    pub ecdsa_p384_spki: String,
+    pub ml_dsa_87_spki: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -99,10 +112,11 @@ pub struct ReleaseIndex {
     /// describes policy; it never supplies policy for its own verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<ReleaseTransition>,
-    /// Sigstore bundles over `update_policy::release_statement(self)`.
-    /// They must meet the installed client's human-signature threshold.
+    /// Signatures over `update_policy::release_statement(self)`, one entry
+    /// per signer. They must meet the installed client's human-signature
+    /// threshold.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub release_signatures: Option<Vec<ArtifactRef>>,
+    pub release_signatures: Option<Vec<ReleaseSignatureRef>>,
     /// Where to download each artifact `artifact-manifest.json` names,
     /// keyed by the same artifact key. Present from schema 2.
     ///
@@ -158,5 +172,21 @@ pub struct ArtifactRef {
 pub struct HumanAttestationRef {
     pub attestant_id: String,
     pub url: String,
+    /// The Sigstore bundle of the attestant's ECDSA P-384 signature.
     pub bundle_url: String,
+    /// The attestant's detached ML-DSA-87 signature over the same bytes.
+    /// Present from schema 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_dsa_87_signature_url: Option<String>,
+}
+
+/// One signer's signatures over a release statement.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseSignatureRef {
+    /// The Sigstore bundle of the ECDSA P-384 signature.
+    pub url: String,
+    /// The detached ML-DSA-87 signature. Present from schema 4.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_dsa_87_signature_url: Option<String>,
 }

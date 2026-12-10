@@ -1,18 +1,19 @@
 //! `release-tool attest <tag>` — interactively render every claim, prompt
-//! the engineer to type `yes` to affirm each, sign with their attestant
-//! key via `cosign sign-blob` (the key can be a local PEM, a PKCS#11
-//! URI for a YubiKey / SmartCard, or any cosign-supported KMS URI), and
-//! upload the resulting Sigstore Bundle v0.3 + attestation JSON +
+//! the engineer to type `yes` to affirm each, sign with both attestant
+//! keys, and upload the attestation JSON, its signatures and the
 //! release.json index to the GitHub release.
 //!
-//! Before any signing or upload, the underlying key's algorithm is
-//! cross-checked against the updater's allowlist (ECDSA-P256,
-//! ECDSA-P384, or Ed25519) via
-//! [`eidola_app_core::updater::human_attestation::classify_attestant_spki_algorithm`].
-//! RSA / ECDSA-P521 / other algorithms are rejected up front — cosign
-//! would happily sign with them, but every client would reject the
-//! resulting attestation, leaving a `latest`-marked release no one
-//! can install.
+//! An attestant signs everything twice over the same bytes: with its ECDSA
+//! P-384 key via `cosign sign-blob` (a local PEM, a PKCS#11 URI for a
+//! YubiKey / SmartCard, or any cosign-supported KMS URI), which logs the
+//! signature in Rekor and writes a Sigstore Bundle v0.3, and with its
+//! ML-DSA-87 key file in process, as a detached signature.
+//!
+//! Before any claim is shown, both keys must be the two halves of one
+//! attestant the clients checking this release pin, and the ML-DSA key
+//! must unseal. Every signature is checked against the pinned keys before
+//! anything is uploaded, so a release cannot be published in a shape every
+//! client would refuse.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -38,6 +39,8 @@ pub struct Args {
     /// (`pkcs11:slot-id=...;object=...`), or any KMS URI cosign
     /// supports. Passed through to cosign verbatim.
     pub cosign_key: String,
+    /// The attestant's ML-DSA-87 key file.
+    pub ml_dsa_key: PathBuf,
     pub attestant_id: String,
     pub attestant_name: String,
     pub jurisdiction: String,
@@ -258,46 +261,58 @@ pub fn run(args: Args) -> Result<()> {
     let spki_der = fetch_cosign_pubkey_spki_der(&args.cosign_key)?;
     let key_fingerprint_sha256 = sha256_hex(&spki_der);
 
-    // Pre-flight: reject keys the updater can't verify (RSA, ECDSA-P521, …)
-    // before we sign and publish. Without this, cosign would happily sign
-    // with, say, a YubiKey RSA-2048 slot or an awskms RSA key — the upload
-    // and `--latest` would succeed, but every client's
-    // `verify_blob_signature_with_spki` rejects anything outside
-    // ECDSA-P256 / ECDSA-P384 / Ed25519, leaving us with a "latest"
-    // release no one can install. Same allowlist, same OID dispatch as the
-    // updater (single source of truth in `eidola_app_core`).
-    let attestant_algorithm =
+    // Pre-flight: cosign would sign with any key it can reach, so refuse
+    // anything but ECDSA P-384 here, by the same classification the updater
+    // uses, before a release no client accepts can be published.
+    let algorithm =
         eidola_app_core::updater::human_attestation::classify_attestant_spki_algorithm(&spki_der)
-            .with_context(|| {
-            format!(
-                "the public key for `--cosign-key {}` is not a supported attestant key type. \
-             The eidola updater only accepts ECDSA-P256, ECDSA-P384, or Ed25519; \
-             refusing to sign and publish a release the updater would reject. \
-             Re-issue the cosign / KMS / PKCS#11 key with one of those algorithms and retry.",
-                args.cosign_key
-            )
-        })?;
-    println!();
-    println!(
-        "  attestant key algorithm: {} (sha256 SPKI fingerprint: {key_fingerprint_sha256})",
-        attestant_algorithm.name()
-    );
-
-    // The key must be one the clients checking this release hold, which
-    // are the keys this build carries. A key a release adds is trusted
-    // from the release after it on.
-    if !trust_root::TRUSTED_ATTESTANT_FINGERPRINTS
-        .iter()
-        .any(|fp| fp.eq_ignore_ascii_case(&key_fingerprint_sha256))
-    {
+            .with_context(|| format!("the public key for `--cosign-key {}`", args.cosign_key))?;
+    if algorithm != eidola_app_core::updater::human_attestation::AttestantKeyAlgorithm::EcdsaP384 {
         bail!(
-            "signing key fingerprint `{key_fingerprint_sha256}` is not among the attestant keys \
-             the clients checking {} hold, so they would reject this attestation. Sign with a \
-             key in releases/trust/trust-constants.json at v{}.",
-            args.tag,
-            crate::release::OWN_VERSION
+            "`--cosign-key {}` is {}, but the cosign-signed half of an attestant is ECDSA-P384",
+            args.cosign_key,
+            algorithm.name()
         );
     }
+    println!();
+    println!("  ECDSA-P384 attestant key, sha256 SPKI fingerprint: {key_fingerprint_sha256}");
+
+    // Both keys must be one attestant the clients checking this release
+    // hold, which are the attestants this build carries. An attestant a
+    // release adds is trusted from the release after it on.
+    let attestant = trust_root::trusted_attestants()
+        .into_iter()
+        .find(|a| a.ecdsa_p384_spki_der() == spki_der.as_slice())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "signing key fingerprint `{key_fingerprint_sha256}` is not the P-384 key of any \
+                 attestant the clients checking {} hold, so they would reject this attestation. \
+                 Sign with an attestant in releases/trust/trust-constants.json at v{}.",
+                args.tag,
+                crate::release::OWN_VERSION
+            )
+        })?;
+    let ml_dsa_file = fs::read_to_string(&args.ml_dsa_key)
+        .with_context(|| format!("reading {}", args.ml_dsa_key.display()))?;
+    if crate::ml_dsa_key::public_key(&ml_dsa_file)? != attestant.ml_dsa_87_spki_der() {
+        bail!(
+            "{} is not the ML-DSA-87 key pinned beside ECDSA-P384 key `{key_fingerprint_sha256}` \
+             (pinned ML-DSA-87 fingerprint `{}`)",
+            args.ml_dsa_key.display(),
+            attestant.ml_dsa_87_fingerprint()
+        );
+    }
+    let ml_dsa = crate::ml_dsa_key::unseal_interactively(&args.ml_dsa_key)?;
+    if ml_dsa.spki_der() != attestant.ml_dsa_87_spki_der() {
+        bail!(
+            "{} unsealed to a key other than the pinned one",
+            args.ml_dsa_key.display()
+        );
+    }
+    println!(
+        "  ML-DSA-87 attestant key, sha256 SPKI fingerprint: {}",
+        attestant.ml_dsa_87_fingerprint()
+    );
 
     let attested_at = rfc3339_seconds_utc(time::OffsetDateTime::now_utc())?;
 
@@ -429,10 +444,12 @@ pub fn run(args: Args) -> Result<()> {
 
     let attestation_filename = format!("attestation-{}.json", args.attestant_id);
     let bundle_filename = format!("attestation-{}.bundle.json", args.attestant_id);
+    let attestation_ml_dsa_filename = format!("attestation-{}.ml-dsa-87.sig", args.attestant_id);
 
     let tmp = tempfile::tempdir().context("creating tempdir")?;
     let attestation_path = tmp.path().join(&attestation_filename);
     let bundle_path = tmp.path().join(&bundle_filename);
+    let attestation_ml_dsa_path = tmp.path().join(&attestation_ml_dsa_filename);
 
     // Pretty-printed canonical form with a trailing newline. The signature
     // is over these exact bytes; the verifier downloads these bytes and
@@ -443,17 +460,29 @@ pub fn run(args: Args) -> Result<()> {
 
     if !args.dry_run {
         println!();
-        println!("=== Signing with cosign + uploading to Rekor ===");
-        cosign_sign_blob(&args.cosign_key, &attestation_path, &bundle_path)?;
-        let log_index = read_rekor_log_index(&bundle_path)?;
-        println!("  ✓ rekor log_index = {log_index}");
-        println!("      https://search.sigstore.dev/?logIndex={log_index}");
+        println!("=== Signing (ECDSA-P384 via cosign, logged in Rekor; ML-DSA-87) ===");
+        sign_both(
+            &args.cosign_key,
+            &ml_dsa,
+            &attestant,
+            serialized.as_bytes(),
+            eidola_attestation::attestant_keys::ATTESTATION_CONTEXT,
+            &attestation_path,
+            &bundle_path,
+            &attestation_ml_dsa_path,
+        )?;
 
         println!();
-        println!("=== Uploading attestation + bundle to release ===");
-        let attestation_str = attestation_path.to_str().unwrap();
-        let bundle_str = bundle_path.to_str().unwrap();
-        gh_upload(&args.repo, &args.tag, &[attestation_str, bundle_str])?;
+        println!("=== Uploading the attestation and its signatures to the release ===");
+        gh_upload(
+            &args.repo,
+            &args.tag,
+            &[
+                attestation_path.to_str().unwrap(),
+                bundle_path.to_str().unwrap(),
+                attestation_ml_dsa_path.to_str().unwrap(),
+            ],
+        )?;
     }
 
     // The Apple assets reach the release through this tool rather than
@@ -508,6 +537,7 @@ pub fn run(args: Args) -> Result<()> {
     };
     let att_url = planned_url(&attestation_filename)?;
     let att_bundle_url = planned_url(&bundle_filename)?;
+    let att_ml_dsa_url = planned_url(&attestation_ml_dsa_filename)?;
 
     // What the clients checking this release read: their release schema,
     // with the transition every release signer signs.
@@ -534,6 +564,7 @@ pub fn run(args: Args) -> Result<()> {
             "attestant_id": args.attestant_id,
             "url": att_url,
             "bundle_url": att_bundle_url,
+            "ml_dsa_87_signature_url": att_ml_dsa_url,
         }],
         "transition": serde_json::to_value(&transition)?,
         "artifacts": serde_json::to_value(artifact_index(&manifest_bytes, &assets)?)?,
@@ -551,13 +582,22 @@ pub fn run(args: Args) -> Result<()> {
         release_json["apple_signature_bundle"] = serde_json::json!({ "url": url });
     }
     let signature_name = format!("release-{}.bundle.json", args.attestant_id);
+    let ml_dsa_signature_name = format!("release-{}.ml-dsa-87.sig", args.attestant_id);
+    let download = |name: &str| {
+        format!(
+            "https://github.com/{}/releases/download/{}/{name}",
+            args.repo, args.tag
+        )
+    };
     release_json["release_signatures"] = serde_json::json!([{
-        "url": format!("https://github.com/{}/releases/download/{}/{}", args.repo, args.tag, signature_name)
+        "url": download(&signature_name),
+        "ml_dsa_87_signature_url": download(&ml_dsa_signature_name),
     }]);
     let index: eidola_attestation::ReleaseIndex = serde_json::from_value(release_json.clone())?;
     let statement = eidola_attestation::update_policy::release_statement(&index)?;
     let statement_path = tmp.path().join("release-statement.json");
     let signature_path = tmp.path().join(&signature_name);
+    let ml_dsa_signature_path = tmp.path().join(&ml_dsa_signature_name);
     fs::write(&statement_path, &statement)?;
     println!("=== Release transition ===");
     match &previous {
@@ -581,8 +621,24 @@ pub fn run(args: Args) -> Result<()> {
         "Type 'yes' to authorize this release transition",
     )?;
     if !args.dry_run {
-        cosign_sign_blob(&args.cosign_key, &statement_path, &signature_path)?;
-        gh_upload(&args.repo, &args.tag, &[signature_path.to_str().unwrap()])?;
+        sign_both(
+            &args.cosign_key,
+            &ml_dsa,
+            &attestant,
+            &statement,
+            eidola_attestation::attestant_keys::RELEASE_STATEMENT_CONTEXT,
+            &statement_path,
+            &signature_path,
+            &ml_dsa_signature_path,
+        )?;
+        gh_upload(
+            &args.repo,
+            &args.tag,
+            &[
+                signature_path.to_str().unwrap(),
+                ml_dsa_signature_path.to_str().unwrap(),
+            ],
+        )?;
     }
 
     let release_json_path = tmp.path().join("release.json");
@@ -703,11 +759,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Extract the public key for `cosign_key` via `cosign public-key
-/// --key <ref>` and return the PKIX SubjectPublicKeyInfo DER bytes.
-/// Callers compute `sha256(spki_der)` to match
-/// `TRUSTED_ATTESTANT_FINGERPRINTS` and pass the same bytes through
-/// [`eidola_app_core::updater::human_attestation::classify_attestant_spki_algorithm`]
-/// to verify the algorithm is on the updater's allowlist before signing.
+/// --key <ref>` and return the PKIX SubjectPublicKeyInfo DER bytes, which
+/// callers classify and match against the pinned attestants.
 fn fetch_cosign_pubkey_spki_der(cosign_key: &str) -> Result<Vec<u8>> {
     let out = Command::new("cosign")
         .args(["public-key", "--key", cosign_key])
@@ -757,9 +810,9 @@ fn is_local_key_path(cosign_key: &str) -> bool {
 }
 
 /// Run `cosign sign-blob` against `attestation_path`, writing the
-/// Sigstore Bundle v0.3 to `bundle_path`. cosign handles SHA-256 of the
-/// blob, signature, Rekor upload, and bundle serialization in one
-/// shot. `--yes` skips the confirmation prompt; the engineer has
+/// Sigstore Bundle v0.3 to `bundle_path`. cosign handles hashing the blob
+/// (SHA-384 for a P-384 key), the signature, Rekor upload, and bundle
+/// serialization in one shot. `--yes` skips the confirmation prompt; the engineer has
 /// already affirmed every claim before we get here.
 fn cosign_sign_blob(cosign_key: &str, attestation_path: &Path, bundle_path: &Path) -> Result<()> {
     let status = Command::new("cosign")
@@ -784,28 +837,48 @@ fn cosign_sign_blob(cosign_key: &str, attestation_path: &Path, bundle_path: &Pat
     Ok(())
 }
 
-/// Extract the Rekor `logIndex` from a Sigstore Bundle v0.3 file. Used
-/// purely for the user-facing "log_index=N" message + Sigstore search
-/// URL; the verifier re-derives this independently.
-fn read_rekor_log_index(bundle_path: &Path) -> Result<u64> {
-    let bytes = fs::read(bundle_path)
-        .with_context(|| format!("reading bundle {}", bundle_path.display()))?;
-    let bundle: serde_json::Value =
-        serde_json::from_slice(&bytes).context("parsing cosign-emitted bundle as JSON")?;
-    let log_index_str = bundle
-        .get("verificationMaterial")
-        .and_then(|v| v.get("tlogEntries"))
-        .and_then(|v| v.get(0))
-        .and_then(|v| v.get("logIndex"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "cosign bundle missing `verificationMaterial.tlogEntries[0].logIndex` string"
-            )
-        })?;
-    log_index_str
-        .parse::<u64>()
-        .with_context(|| format!("parsing bundle logIndex `{log_index_str}` as u64"))
+/// Sign `statement` (already written at `statement_path`) with both of an
+/// attestant's keys, and verify the pair before it can be published exactly
+/// as every client will: the cosign bundle (P-384 over SHA-384 of exactly
+/// these bytes, logged in a Rekor the embedded trust root pins, in the shape
+/// the updater reads) and the ML-DSA-87 signature under `context`.
+#[allow(clippy::too_many_arguments)]
+fn sign_both(
+    cosign_key: &str,
+    ml_dsa: &crate::ml_dsa_key::MlDsaSigner,
+    attestant: &eidola_attestation::attestant_keys::AttestantKeys,
+    statement: &[u8],
+    context: &[u8],
+    statement_path: &Path,
+    bundle_path: &Path,
+    ml_dsa_path: &Path,
+) -> Result<()> {
+    if fs::read(statement_path)? != statement {
+        bail!("{} changed before signing", statement_path.display());
+    }
+    cosign_sign_blob(cosign_key, statement_path, bundle_path)?;
+    let signature = ml_dsa.sign(statement, context)?;
+    let bundle = fs::read(bundle_path)?;
+    let trust = eidola_app_core::updater::trust::load()?;
+    let (_, log_index) = eidola_app_core::updater::human_attestation::verify_signed_blob(
+        statement,
+        &bundle,
+        &signature,
+        context,
+        &trust,
+        std::slice::from_ref(attestant),
+    )
+    .context(
+        "the new signatures do not verify as clients will verify them. cosign must sign a \
+         P-384 key over SHA-384 (cosign v3 does; v2 signs SHA-256) and log a hashedrekord \
+         0.0.1 entry with an inclusion promise",
+    )?;
+    println!("  ✓ ECDSA-P384 signature, rekor log_index = {log_index}");
+    println!("      https://search.sigstore.dev/?logIndex={log_index}");
+    fs::write(ml_dsa_path, &signature)
+        .with_context(|| format!("writing {}", ml_dsa_path.display()))?;
+    println!("  ✓ ML-DSA-87 signature ({} bytes)", signature.len());
+    Ok(())
 }
 
 /// Claims whose statement holds without a previous release.

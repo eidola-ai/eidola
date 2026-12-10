@@ -7,7 +7,7 @@
 //! candidate picker. Small row counts spread the picker's integer histogram and gather
 //! over chunks; larger counts use one picker block a row. [`sample_work_bytes`] covers
 //! both schedules. Chain acceptance uses three launches and [`ACCEPT_WORK_ROW`] bytes
-//! per sequence ([`accept_work_bytes`]).
+//! per candidate position ([`accept_work_bytes`]), holding target sums and samples.
 
 use eidola_engine::sampling::Stream;
 
@@ -51,7 +51,7 @@ pub const PICK_WORK_ROW: usize = 41_000;
 /// Small launches spread the picker's histogram and gather over vocabulary chunks.
 pub const PICK_MAX_ROWS: u32 = 16;
 
-/// Bytes of one sequence's acceptance work (`QwAcceptWork`).
+/// Bytes of one candidate position's acceptance work (`QwAcceptWork`).
 pub const ACCEPT_WORK_ROW: usize = 2_064;
 
 /// Ids a block of the chunk kernels covers (`SUM_CHUNK`).
@@ -74,9 +74,9 @@ pub fn sample_work_bytes(rows: usize) -> usize {
     rows * SAMPLE_WORK_ROW + rows.min(PICK_MAX_ROWS as usize) * PICK_WORK_ROW
 }
 
-/// The work area of chain acceptance over `rows` sequences.
-pub fn accept_work_bytes(rows: usize) -> usize {
-    rows.max(1) * ACCEPT_WORK_ROW
+/// The work area of chain acceptance over `rows` sequences of `stride` positions.
+pub fn accept_work_bytes(rows: usize, stride: usize) -> usize {
+    rows.max(1) * stride.max(1) * ACCEPT_WORK_ROW
 }
 
 /// Refuses a sample launch the kernels cannot take: a vocabulary past [`MAX_VOCAB`] or the
@@ -98,7 +98,7 @@ pub fn accept_check(a: &AcceptLaunch) -> Result<()> {
     if a.n == 0 || a.n > MAX_VOCAB {
         return Err(CudaError::new(format!("chain_accept: vocabulary {}", a.n)));
     }
-    if a.scratch == 0 || a.num_rows > MAX_GRID_Y {
+    if a.scratch == 0 || a.num_rows > MAX_GRID_Y || a.stride == 0 || a.stride > MAX_GRID_Y {
         return Err(CudaError::new(
             "chain_accept: no work area, or rows past the grid",
         ));
@@ -296,7 +296,7 @@ impl QwenSampler {
     /// # Safety
     ///
     /// As [`crate::sampler::Sampler::launch_accept`], with `a.scratch` holding
-    /// [`accept_work_bytes`]`(num_rows)` bytes.
+    /// [`accept_work_bytes`]`(num_rows, stride)` bytes.
     pub unsafe fn accept(&self, gpu: &Gpu, a: &AcceptLaunch) -> Result<()> {
         if a.num_rows == 0 {
             return Ok(());
@@ -308,13 +308,33 @@ impl QwenSampler {
         unsafe {
             launch!(
                 gpu,
-                self.decide,
-                [rows.div_ceil(DECIDE_THREADS), 1, 1],
+                self.sums,
+                [chunks, rows, a.stride],
                 a.target,
-                a.draft,
                 a.n,
                 a.rows,
                 a.target_row,
+                a.num_drafts,
+                a.stride,
+                a.scratch,
+            )?;
+            launch!(
+                gpu,
+                self.finish,
+                [rows, a.stride, 1],
+                a.target,
+                a.n,
+                a.rows,
+                a.target_row,
+                a.num_drafts,
+                a.stride,
+                a.scratch,
+            )?;
+            launch!(
+                gpu,
+                self.decide,
+                [rows.div_ceil(DECIDE_THREADS), 1, 1],
+                a.n,
                 a.draft_row,
                 a.draft_step,
                 a.num_drafts,
@@ -325,35 +345,6 @@ impl QwenSampler {
                 a.counts,
                 a.status,
                 rows,
-            )?;
-            launch!(
-                gpu,
-                self.sums,
-                [chunks, rows, 1],
-                a.target,
-                a.draft,
-                a.n,
-                a.rows,
-                a.target_row,
-                a.draft_row,
-                a.draft_step,
-                a.scratch,
-            )?;
-            launch!(
-                gpu,
-                self.finish,
-                [rows, 1, 1],
-                a.target,
-                a.draft,
-                a.n,
-                a.rows,
-                a.target_row,
-                a.draft_row,
-                a.draft_step,
-                a.stride,
-                a.scratch,
-                a.out,
-                a.counts,
             )
         }
     }

@@ -110,7 +110,7 @@ fn redirect(status: &'static str, location: String) -> Answer {
 
 fn pipe_client(redirects: Redirects) -> Client {
     // What `AppCore::new` installs, so a test run alone has a provider too.
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let host = HostNetwork {
         dialer: Arc::new(TcpDialer),
         extra_tls_roots: Vec::new(),
@@ -136,7 +136,7 @@ async fn body_text(response: Response) -> Result<String, Error> {
 /// over either transport.
 #[tokio::test]
 async fn both_transports_write_the_same_request() {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let (port, seen) = server(vec![ok("{}")]).await;
     let native = Client::native(native::plain_client(Some(USER_AGENT), Redirects::Refuse).unwrap());
     for client in [native, pipe_client(Redirects::Refuse)] {
@@ -377,7 +377,7 @@ async fn errors_carry_no_url() {
 async fn url_credentials_are_sent_as_reqwest_sends_them() {
     use base64::Engine as _;
 
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let (port, seen) = server(vec![ok("{}")]).await;
     let native = Client::native(native::plain_client(Some(USER_AGENT), Redirects::Refuse).unwrap());
     for client in [native, pipe_client(Redirects::Refuse)] {
@@ -459,7 +459,7 @@ async fn url_credentials_do_not_follow_a_cross_origin_redirect() {
 #[tokio::test]
 async fn the_eidola_backend_is_reached_through_a_dialer_on_every_transport() {
     use crate::backends::BackendTransport;
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let pins = [crate::trust_root::server_pin()];
     let host = || HostNetwork {
         dialer: Arc::new(TcpDialer),
@@ -581,7 +581,7 @@ impl Dialer for Recording {
 #[tokio::test]
 async fn a_relayed_client_sends_nothing_but_https() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let upstream = MockServer::start().await;
     let plain = format!("{}/plain", upstream.uri());
     Mock::given(matchers::path("/release"))

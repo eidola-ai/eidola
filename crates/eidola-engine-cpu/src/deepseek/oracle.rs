@@ -105,7 +105,7 @@ impl DsDenseOracle<'_> {
 }
 
 /// Non-speculative generation from dense logits: what every engine run must reproduce
-/// exactly when speculation is off or greedy.
+/// exactly, with or without drafting.
 pub fn ds_dense_generate(
     model: &DsModel,
     sampleable_vocab_size: u32,

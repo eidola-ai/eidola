@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parent.parent
 SERVER_CONTAINERFILES = [
     "oci/eidola-server-gateway/Containerfile",
     "oci/eidola-server-engine/Containerfile",
+    "oci/eidola-server-accounts/Containerfile",
+    "oci/eidola-billing-worker/Containerfile",
     "oci/eidola-billing/Containerfile",
 ]
 FIXED_VERSION = "0.0.0"

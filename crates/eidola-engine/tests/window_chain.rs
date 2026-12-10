@@ -66,9 +66,6 @@ fn single_requests_match_the_dense_reference() {
         }
         h.run();
         for (id, prompt, p, max) in cases {
-            if spec_on && !p.is_greedy() {
-                continue; // equal in distribution only; see the statistical test
-            }
             assert_eq!(
                 h.outputs[&id],
                 h.expected(&prompt, &p, max, &[]),
@@ -488,7 +485,7 @@ fn window_pools_at_the_bound_never_preempt() {
             h.run();
             for (id, prompt, p) in &mut cases {
                 assert_eq!(h.finished[id], FinishReason::Length, "request {id}");
-                if !spec_on || p.is_greedy() {
+                {
                     assert_eq!(
                         h.outputs[id],
                         h.expected(prompt, p, 20, &[]),
@@ -509,9 +506,6 @@ fn window_pools_at_the_bound_never_preempt() {
             h.run();
             for (id, prompt, p) in &cases {
                 assert_eq!(h.finished[id], FinishReason::Length, "request {id}");
-                if spec_on && !p.is_greedy() {
-                    continue;
-                }
                 assert_eq!(
                     h.outputs[id],
                     h.expected(prompt, p, 20, &[]),
@@ -1001,20 +995,24 @@ fn headed(rng: &mut TestRng, head: &[u32]) -> Vec<u32> {
     t
 }
 
-/// Exact for non-speculative or greedy runs (a prefix when the sequence alone exhausted
-/// KV memory and was ended early), length-only otherwise.
-fn check_output(h: &Harness, id: u64, prompt: &[u32], p: &SamplingParams, max: u32, spec_on: bool) {
+/// Exact output, or its prefix when KV exhaustion ended the request early.
+fn check_output(
+    h: &Harness,
+    id: u64,
+    prompt: &[u32],
+    p: &SamplingParams,
+    max: u32,
+    _spec_on: bool,
+) {
     let out = &h.outputs[&id];
     let early = h.finished.get(&id) == Some(&FinishReason::KvExhausted);
-    if !spec_on || p.is_greedy() {
+    {
         let exp = h.expected(prompt, p, max, &[]);
         if early {
             assert_eq!(out[..], exp[..out.len()], "request {id}");
         } else {
             assert_eq!(out, &exp, "request {id}");
         }
-    } else if !early {
-        assert_eq!(out.len() as u32, max);
     }
 }
 

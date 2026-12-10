@@ -12,12 +12,13 @@
 # What this file says is what a client can hold the gateway to without
 # trusting the operator: the code it runs and how that code is set up.
 # Everything that only says which of the operator's services the gateway
-# uses (the database, Stripe, telemetry, the website its legal documents
-# are published on), and the key that encrypts issuer keys at rest, is a
-# secret: named here, its value supplied at deployment and never committed.
-# Those services are trusted as their operator is, whatever they are
-# configured with, so no value of theirs is measured, and one release can
-# be deployed against another set of them, a staging one, unchanged.
+# uses (the database, telemetry, the account service it sends clients to,
+# the keys it checks that service's authorizations under), and the key that
+# encrypts issuer keys at rest, is a secret: named here, its value supplied
+# at deployment and never committed. Those services are trusted as their
+# operator is, whatever they are configured with, so no value of theirs is
+# measured, and one release can be deployed against another set of them, a
+# staging one, unchanged.
 # Secrets are organisation-scoped and reach a container by their own names,
 # so each component's carry its prefix: `EIDOLA_ENV_PREFIX` names it, and the
 # gateway reads every variable under it.
@@ -38,7 +39,7 @@ cpus: 2
 memory: 8192
 
 # A container attached to no network has none: the gateway reaches its
-# database, Stripe, its telemetry endpoint and the engine nodes (whose
+# database, its telemetry endpoint and the engine nodes (whose
 # placement is operator data, not known here) over this one.
 networks:
   egress:
@@ -46,17 +47,17 @@ networks:
 
 containers:
   - name: "eidola-server-gateway"
-    image: "ghcr.io/eidola-ai/eidola-server-gateway@sha256:bb32f88665c43f4e41bef50f3df45b9a013f0c2de34a1928dabde510b3955bef"
+    image: "ghcr.io/eidola-ai/eidola-server-gateway@sha256:edc60931966e8b3e411a9fd65cf9a124f7aed5a0b1f71a3338a92a2ea458c1f3"
     networks:
       - egress
     secrets:
+      - GATEWAY_ACCOUNTS_BASE_URL
       - GATEWAY_CREDENTIAL_MASTER_KEY
       - GATEWAY_DATABASE_URL
       - GATEWAY_ENGINE_TOKEN
+      - GATEWAY_ISSUANCE_AUTHORIZATION_KEYS
       - GATEWAY_OTEL_EXPORTER_OTLP_ENDPOINT
       - GATEWAY_OTEL_EXPORTER_OTLP_HEADERS
-      - GATEWAY_STRIPE_API_KEY
-      - GATEWAY_TERMS_FEED_BASE_URL
     env:
       - EIDOLA_ENV_PREFIX: "GATEWAY_"
       - GATEWAY_BIND_ADDR: "0.0.0.0:8080"

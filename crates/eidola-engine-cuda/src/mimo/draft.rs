@@ -33,9 +33,8 @@
 //!    makes only at block boundaries).
 //! 2. **Draft**, depth by depth for the drafting rows: depth `i` runs at `p`
 //!    and, while `i < k`, at the chain positions `p + 1 ..= p + i` (consuming
-//!    drafts `1 ..= i`); its logits at `p + i` give draft `i + 1`, drawn on
-//!    the device (stream `Draft` at position `p + 1 + i`, the argmax for
-//!    greedy rows), its distribution kept for acceptance.
+//!    drafts `1 ..= i`); the argmax of its logits at `p + i` gives draft
+//!    `i + 1` on the device, for sampled and greedy requests alike.
 //! 3. **Verify**: the target over every row's host tokens and drafts, KV
 //!    written for all of them. One copy launch then keeps its states for the
 //!    fill phase (the target buffer, since every MTP forward reuses the
@@ -324,9 +323,9 @@ pub(crate) enum Op {
 
 /// Distribution rows of the sampler's scratch, for `cap_rows` rows and
 /// `depths` depths: draft distributions (lane-major, as the drafts), target
-/// distributions (and plain rows'), acceptance's residuals.
+/// distributions (and plain rows').
 pub(crate) fn probs_rows(cap_rows: u32, depths: u32) -> u32 {
-    (2 * depths + 2) * cap_rows
+    (2 * depths + 1) * cap_rows
 }
 
 /// A planned step: its launches in order, and where its outputs land.
@@ -529,7 +528,7 @@ pub(crate) fn plan(rows: &[Row], ctx: &PlanCtx, kv: &dyn KvMap) -> Plan {
                 0
             };
             samples.push(if wanted && row.slot.is_some() {
-                SampleRow::new(&row.sampling, p + 1 + i, logit_row)
+                SampleRow::new(&SamplingParams::greedy(), p + 1 + i, logit_row)
             } else {
                 // A row this depth does not draft for (or padding): greedy
                 // over logits row 0, its token and distribution unused.
@@ -562,7 +561,7 @@ pub(crate) fn plan(rows: &[Row], ctx: &PlanCtx, kv: &dyn KvMap) -> Plan {
         if !logit_rows.is_empty() {
             ops.push(Op::Sample {
                 rows: samples,
-                draw: Some(Stream::Draft),
+                draw: Some(Stream::Sample),
                 probs_row: i * ctx.cap_rows,
                 tokens: TokenOut::Lane(i),
             });
@@ -1809,7 +1808,6 @@ pub(crate) unsafe fn run(
             } => {
                 let launch = crate::sampler::AcceptLaunch {
                     target: probs,
-                    draft: probs,
                     n: a.sampleable,
                     rows: word(*rows),
                     target_row: word(*target_row),
@@ -1818,8 +1816,7 @@ pub(crate) unsafe fn run(
                     num_drafts: word(*num_drafts),
                     drafts: word(layout.lanes),
                     stride: ctx.depths + 1,
-                    scratch: probs
-                        + 8 * u64::from(probs_rows(ctx.cap_rows, ctx.depths) - ctx.cap_rows) * n,
+                    scratch: 0,
                     out,
                     counts,
                     status,
@@ -2718,7 +2715,8 @@ mod tests {
                         let position = sr[6];
                         match tokens {
                             TokenOut::Lane(lane) => {
-                                assert_eq!(*draw, Some(Stream::Draft));
+                                assert_eq!(sr[0], 0.0f32.to_bits(), "drafts are greedy");
+                                assert_eq!(*draw, Some(Stream::Sample));
                                 assert_eq!(*probs_row, lane * ctx.cap_rows);
                                 // Drafting row `i`'s draft `lane + 1`: the
                                 // depth-`lane` prediction at `p + lane`.

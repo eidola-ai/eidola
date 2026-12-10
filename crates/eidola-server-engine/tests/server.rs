@@ -585,6 +585,13 @@ async fn a_broken_upload_is_not_called_too_large() {
 /// A streamed answer is written as frames: every HTTP chunk is exactly the cadence's
 /// frame size, padding included, the writes are at least a tick apart, and what the
 /// frames carry reads back as the stream's events.
+///
+/// The spacing is measured by when frames arrive at the client, not when they are
+/// written. A frame never arrives before it is written, so the last arrives at least
+/// n - 1 ticks after the first is written; only the first frame's delivery delay can
+/// shorten the measured span. The test allows that delay up to one tick and requires
+/// n - 2 ticks between the first and last arrival, which frames written back to back
+/// still fall far short of.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_streamed_answer_is_frames_of_one_size_on_a_tick() {
     use eidola_common::engine_protocol::STREAM_CADENCE;
@@ -603,16 +610,17 @@ async fn a_streamed_answer_is_frames_of_one_size_on_a_tick() {
     );
     let (head, chunks) = raw_exchange(&node, request).await;
     assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-    assert!(chunks.len() > 1, "{} frames", chunks.len());
+    // At least three frames, so the spacing bound below asks for a tick or more.
+    assert!(chunks.len() > 2, "{} frames", chunks.len());
     for (_, chunk) in &chunks {
         assert_eq!(chunk.len(), STREAM_CADENCE.frame_bytes());
     }
-    // The first frame goes out at once and each later one a tick after the last at the
-    // soonest, so n frames span at least n - 1 ticks.
+    // n frames are written across at least n - 1 ticks; one tick of slack absorbs a
+    // late first arrival (see the doc comment).
     let span = chunks.last().unwrap().0 - chunks[0].0;
-    let ticks = u32::try_from(chunks.len() - 1).unwrap();
+    let ticks = u32::try_from(chunks.len() - 2).unwrap();
     assert!(
-        span + Duration::from_millis(5) >= STREAM_CADENCE.tick() * ticks,
+        span >= STREAM_CADENCE.tick() * ticks,
         "{} frames in {span:?}",
         chunks.len()
     );
@@ -2072,5 +2080,42 @@ fn boot_reads_the_machines_own_swap_list() {
         assert!(err.contains("1 active swap area"), "{err}");
     } else {
         assert!(err.contains("read-only mount"), "{err}");
+    }
+}
+
+/// The node clamps completion length without rejecting a request outside the cap, and
+/// only an ending at the context window prevents continuation for lack of room.
+#[test]
+fn generation_is_capped_at_the_node() {
+    use eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
+    use eidola_engine::secret::SaltDeriver;
+    use eidola_server_engine::{api, pipeline};
+
+    let model = loaded();
+    let salts = SaltDeriver::new();
+    let prepare = |asked: Option<u32>, window| {
+        let mut body = request("hi", 1);
+        body["stream"] = true.into();
+        body["stream_options"] = json!({"include_usage": true});
+        body["max_completion_tokens"] = json!(asked);
+        let req = api::parse_request(body.to_string().as_bytes(), MODEL_ID).unwrap();
+        pipeline::prepare(&model, &salts, window, 1, req).unwrap()
+    };
+    let cap = MAX_COMPLETION_TOKENS;
+    for asked in [None, Some(u32::MAX), Some(cap + 1), Some(cap), Some(7)] {
+        let prepared = prepare(asked, cap * 2);
+        let expected = if asked == Some(7) { 7 } else { cap };
+        assert_eq!(prepared.request.max_tokens, expected, "asked {asked:?}");
+        assert!(
+            !prepared.window_bound,
+            "the cap leaves room for continuation"
+        );
+
+        let prompt = prepared.prompt_tokens;
+        for room in [1, expected - 1, expected, expected + 1] {
+            let prepared = prepare(asked, prompt + room);
+            assert_eq!(prepared.request.max_tokens, expected.min(room));
+            assert_eq!(prepared.window_bound, room <= expected);
+        }
     }
 }

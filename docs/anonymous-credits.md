@@ -16,10 +16,17 @@ Think of an anonymous credit token as a piece of digital cash stored only in you
 
 A token moves through four steps:
 
-1. **Blind issuance.** On the [linked account surface](architecture.md#linked-vs-unlinked-surfaces), your app asks to convert part of your account balance into a token. Your app invents the token's secret serial number locally, wraps it in a cryptographic blindfold, and sends the blinded commitment to the gateway. The gateway debits your account and signs the blindfolded token. It learns *who* converted credit, *when*, and *how much*, but never the serial number inside. Once your app removes the blindfold, it holds a genuinely signed token the gateway cannot recognize.
+1. **Blind issuance.** On the [linked account surface](architecture.md#linked-vs-unlinked-surfaces), your app asks to convert part of your account balance into a token. Your app invents the token's secret serial number locally and wraps it in a cryptographic blindfold. The [account service](architecture.md#the-account-service) debits your account and authorizes the conversion; your app then sends the blinded commitment with that authorization to the gateway, which signs the blindfolded token. Between them they learn *who* converted credit, *when*, and *how much* — the account service knows who, the gateway does not — but neither ever learns the serial number inside. Once your app removes the blindfold, it holds a genuinely signed token the gateway cannot recognize.
 2. **Zero-knowledge spending.** When you send a prompt on the [unlinked inference surface](architecture.md#linked-vs-unlinked-surfaces), your app presents a **spend proof**. Without revealing the token's total balance or where it came from, the proof convinces the gateway of one statement: *"I hold a valid token signed by your key whose balance is at least this request's charge."* Alongside the proof, your app reveals only the amount it's attempting to spend and the token's serial number (nullifier).
 3. **Double-spend prevention.** Because the gateway cannot recognize tokens, it stops you from spending the same token twice by recording every revealed nullifier in its database *before* serving the request. A second attempt with the same nullifier is rejected.
 4. **Change as a fresh token.** Spending a token consumes it completely. When your request finishes, the gateway returns a **refund** message carrying any unused portion of the charge. Your app combines that refund with secret state it kept from the spend to construct a brand-new successor token — with a fresh serial number and balance the gateway has never seen — holding whatever balance remained plus the unused change.
+
+### What the cryptography rests on
+
+The ACT draft specifies the ristretto255 group; Eidola runs the same construction over the NIST P-384 elliptic curve, with its own encodings and domain separation. Its two security properties rest on different things:
+
+- **Unlinkability rests on no hardness assumption.** The blinded issuance request, the re-randomized signature in each spend, and the zero-knowledge proofs are statistically independent of which token they came from, given good randomness on your device. No amount of computing power, a future quantum computer included, links them: records kept today stay unlinkable however cryptography fares.
+- **Unforgeability rests on the discrete logarithm problem in P-384.** Anyone who could compute discrete logarithms in the group could forge tokens or spend proofs and so mint credit; the construction's security proof assumes a close relative of that problem (the q-strong Diffie–Hellman assumption) is hard. Breaking it would be a loss to Eidola, never a loss of privacy for you.
 
 ### Why price is the only defense
 
@@ -53,7 +60,7 @@ If a server — or a compromised database, or a legally compelled operator — w
 
 **The problem.** Even when everyone shares one weekly key, two easy mistakes can still link an account to a prompt:
 
-- **Amount correlation.** When you convert credits to anonymous tokens, the gateway sees the exact amount. If your app converted $0.374 right before sending a prompt whose upfront hold was $0.374, matching the conversion to the spend would be trivial.
+- **Amount correlation.** When you convert credits to anonymous tokens, the account service and the gateway see the exact amount. If your app converted $0.374 right before sending a prompt whose upfront hold was $0.374, matching the conversion to the spend would be trivial.
 - **Timing correlation.** Conversions happen on the linked account surface; spends happen on the unlinked inference surface. If your app always converted a token one second before spending it, anyone watching the gateway or database could pair the two events by timestamp.
 
 **How Eidola solves it.** Your app breaks both links with two simple rules:
@@ -89,6 +96,16 @@ An account-based service can run your prompt first and bill your account after i
 - **Settle on actual usage.** Once the engine answers, the gateway charges only for the actual tokens used (clamped to the hold) and returns the rest as change inside the refund token.
 - **Fixed request fee.** Every request whose credentials are accepted pays a tiny fixed fee (**$0.001**), even if the request is later refused or fails before the engine produces text (an unknown model, a cache miss, no engine available). That fee makes spam economically costly without ever needing an account identity to rate-limit.
 
+### Prompt-length tiers
+
+A model can publish up to two prompt-length thresholds with replacement prompt, cached-prompt and completion rates. Thresholds are in real prompt tokens, as counted by the engine. The last inclusive threshold reached replaces all three rates for the whole request. These are whole-request prices, not marginal bands. The current catalog declares no tiers.
+
+Both your app and the gateway compute the hold from the same request-fixed upper bound: the shared byte contract's chargeable prompt count (including messages, reasoning and tools), or, when the request declares a cached prefix, its cached tokens plus its new-token budget. They price the full bound and maximum output at the base rates and at each tier whose threshold is at or below that bound, then hold the largest result. Each candidate includes the request fee and rounds each token term up separately to whole credits. Rates from different tiers are never combined. This also covers tiers with decreasing rates.
+
+At settlement, the engine's reported prompt count, capped at that bound, selects the tier. The gateway charges prompt and completion usage within the request's limits at those rates, with the same rounding, and refunds the unused hold. For example, a 100,000-token prompt whose byte bound exceeds 262,145 is held for a reachable tier at 262,145 but settles at the base rates. Neither the hold nor settlement uses the engine's cache-hit count. The output-ceiling ladder considers every reachable schedule using only public prices and request inputs.
+
+If an admitted stream ends early, the gateway uses the latest reported counts, including output queued toward a disconnected client. Before any usage report arrives, it charges the largest prompt-only candidate, with no completion charge. A completed response without usage retains the whole hold. An explicit refusal before work costs only the request fee; a dispatch deadline does too for an unadmitted cached declaration, but retains the hold for an ordinary request whose work may have started. A gateway crash leaves the provisional full-hold charge. Every settlement is capped by the hold.
+
 ### Declared prefix caching
 
 **The problem.** In a multi-turn conversation, each new turn re-sends the whole conversation so far. Reusing the inference engine's cached computation from the previous turn makes long conversations dramatically faster and cheaper.
@@ -101,7 +118,7 @@ But ordinary "automatic cache discounts" break anonymous billing in two ways:
 **How Eidola solves it.** A request's price **never** depends on what an engine happens to have in its cache — only on what your app **declares** up front:
 
 - Because your app tracks its own conversation turns under its rotated [prefix-cache key](architecture.md#what-stays-on-your-device), it knows what the previous turn left cached. On the next turn, it explicitly declares how many leading tokens are already cached and a tight token budget for the new text appended after them.
-- Both your app and the gateway price the hold and final bill using that declaration — cached tokens at the lower cached rate, new tokens at the regular prompt rate.
+- Both your app and the gateway price the declared cached tokens at the cached rate and the new tokens at the prompt rate. The hold covers each schedule reachable within cached tokens plus the new-token budget. The final bill selects rates from the engine's reported total prompt length within that bound; only the reported new tokens are charged, while the declared cached tokens remain fixed.
 - Before computing anything, the inference engine checks whether both statements are true (the prefix is actually cached under that key, and the remaining prompt fits the declared budget). If either fails — say, because the engine restarted or evicted the entry under memory pressure — the engine refuses the request immediately before doing compute. The gateway refunds everything except the $0.001 request fee.
 - Your app settles the refund, clears its memory of what was cached, and automatically resends the request once without a cache declaration. Crucially, **that uncached retry never triggers a new account conversion** — it pays only from tokens already in your wallet, or stops and asks you to retry. Otherwise, someone who could restart an engine could force users with long conversations to convert account credits on cue, creating a timing correlation.
 
@@ -121,11 +138,11 @@ Real networks drop packets, laptops go to sleep mid-stream, and servers occasion
 
 ### Idempotent issuance
 
-**The problem.** Suppose your app asks the gateway to convert $1.00 from your account into a blind-signed token, and your Wi-Fi drops before the response arrives. Did the gateway debit your account or not? If your app simply sends a fresh request, you could be debited twice. If it gives up, your $1.00 vanishes.
+**The problem.** Suppose your app asks to convert $1.00 from your account into a blind-signed token, and your Wi-Fi drops before the response arrives. Was your account debited or not? If your app simply sends a fresh request, you could be debited twice. If it gives up, your $1.00 vanishes.
 
-**How Eidola solves it.** Before sending an issuance request, your app saves its blind secrets, the exact request payload, and a random **idempotency key** to disk. On the gateway, debiting your account and storing the signed blind response happen inside one locked database transaction keyed by that idempotency key.
+**How Eidola solves it.** Before sending an issuance request, your app saves its blind secrets, the exact request payload, and a random **idempotency key** to disk. At the account service, debiting your account and recording that exact request happen inside one locked database transaction keyed by that idempotency key.
 
-If the response is lost, your app waits a short interval and asks again with the exact same request and idempotency key — never converting a new token while an earlier conversion is unresolved. If the gateway already debited you, it simply hands back the stored blind response without debiting again. This costs zero privacy: issuance already happens on the linked account surface, and the stored response is blind-signed, so keeping it until the key expires reveals nothing about when or where the token is later spent.
+If a response is lost, your app waits a short interval and asks again with the exact same request and idempotency key — never converting a new token while an earlier conversion is unresolved. If the account service already debited you, it re-issues an authorization for the recorded request without charging you a second time, and your app sends that authorization to the gateway. Re-presenting an authorization is harmless: it is bound to your blinded request, which already fixes the token's serial number, so the gateway can only sign the exact same token — and a token can only be spent once. This costs zero privacy: issuance already happens on the linked account surface, and the account service stores only the issuer key, the amount, and a digest of the blinded request, so keeping that record until the key expires reveals nothing about when or where the token is later spent.
 
 ### Sealed refunds and crash recovery
 
@@ -137,7 +154,7 @@ Without recovery, a single dropped connection would wipe out the token's *entire
 
 1. **Client-keyed sealed refunds.** With every spend, your app sends a one-time **refund recovery key** derived from secret state it already holds locally. Inside the enclave, the gateway encrypts the stored refund under that key and never logs or persists the key itself. The database stores only a fixed-length ciphertext that neither PlanetScale nor Eidola can open — even with all server secrets. When your app comes back to recover a lost refund, it presents the original spend proof and recovery key to unlock it.
 2. **Provisional refunds written atomically with the nullifier.** When the gateway records a spend's nullifier before serving the request, it writes a *provisional* sealed refund (returning your untouched remainder, minus the hold) in the exact same database write, while tracking the active request in enclave memory. When the request finishes, the final sealed refund (returning the unused part of the hold too) atomically overwrites the provisional one. If your connection drops while the request is still running, recovery tells your app the refund is still provisional so it waits; once the request finishes — or immediately if the gateway crashed and restarted — recovery hands back the final word. Because both provisional and final refunds map to the same successor serial number, a client can never double-spend by redeeming both.
-3. **Always-streamed settlement.** Every chat answer is streamed from the engine to the gateway and from the gateway to your app. If you close the app, lose your connection, or hit an engine failure partway through an answer, the gateway cancels the engine immediately and settles your bill on what was actually generated up to that point — never charging the whole hold for ungenerated text, and never letting an anonymous caller generate text for free by disconnecting early.
+3. **Always-streamed settlement.** Every chat answer is streamed from the engine to the gateway and from the gateway to your app. If you close the app, lose your connection, or hit an engine failure partway through an answer, the gateway cancels the engine immediately and settles your bill using the latest counts it received, including queued output. Disconnecting does not erase reported usage. Before any count arrives, an admitted stream pays the prompt-only fallback described above.
 
 *(What still cannot be recovered: if the gateway process itself crashes between recording a nullifier and settling the request, the provisional refund becomes final and you recover the rest of your token minus that one request's hold; see [Known gaps](gaps.md#expiring-tokens-and-mid-spend-crashes).)*
 
@@ -157,7 +174,7 @@ Without recovery, a single dropped connection would wipe out the token's *entire
 
 ## What lives outside the enclave
 
-Even when the gateway runs inside a hardware-attested enclave, it has to coordinate with pieces outside the enclave: the shared database, billing processes, telemetry, and your own device.
+Even when the gateway runs inside a hardware-attested enclave, it has to coordinate with pieces outside the enclave: the shared database, the account service, billing processes, telemetry, and your own device.
 
 ### What the database may hold
 
@@ -167,12 +184,12 @@ Because Postgres is the one place both sides of Eidola touch, the schema keeps t
 
 | Surface | What Postgres stores | What it never stores |
 | --- | --- | --- |
-| **Account & billing** | Random account ID, hashed secret, Stripe customer reference, terms acceptances, credit ledger (purchases, conversions with amounts and times), queued billing jobs, encrypted issuer keys | Prompts, answers, models used, or which spend came from which conversion |
+| **Account & billing** | Random account ID, hashed secret, Stripe customer reference, terms acceptances, credit ledger (purchases; conversions with amounts, times, and a digest of each blinded request), queued billing jobs, encrypted issuer keys | Prompts, answers, models used, or which spend came from which conversion |
 | **Inference spends** | Issuer key ID, spent nullifier, fixed-length client-encrypted refund | Account ID, cost, refund amount, model, prompt content, or timestamp column |
 
 **What the database can still observe.** Even without a timestamp column, a live database observer (or replication log) sees *when* each spend row is inserted (request start) and updated (request end), and sees when two nullifier rows commit in the same transaction for a two-token spend. That exposes request durations and bursts of follow-up turns, never amounts or content ([Known gaps](gaps.md#database-spend-timing)).
 
-**Separation from billing operations.** Separate billing processes share the database to handle Stripe purchases, refunds, chargebacks, and account closures ([Architecture](architecture.md#payments-and-billing)). They touch only the account side and never read or write anonymous spend records — once account balance has been converted into anonymous tokens, nothing in billing, support, or Stripe can identify, trace, or recall those tokens.
+**Separation from billing operations.** The account service and a separate billing worker share the database to manage accounts and handle Stripe purchases, refunds, chargebacks, and account closures ([Architecture](architecture.md#the-account-service)). They touch only the account side and never read or write anonymous spend records — once account balance has been converted into anonymous tokens, nothing in billing, support, or Stripe can identify, trace, or recall those tokens.
 
 ### Your local wallet
 

@@ -77,11 +77,7 @@ fn chunked_prefill_is_identical_to_unchunked() {
         }
         for (outs, work) in &results[1..] {
             for (i, out) in outs.iter().enumerate() {
-                // Seeded speculative sampling is exact only in distribution: the first
-                // sample is speculative or not depending on how the prompt was chunked.
-                if !spec_on || params(i as u64).is_greedy() {
-                    assert_eq!(out, &results[0].0[i], "request {i}");
-                }
+                assert_eq!(out, &results[0].0[i], "request {i}");
             }
             if !spec_on {
                 assert_eq!(*work, results[0].1, "the chain's work depends on chunking");
@@ -328,7 +324,7 @@ fn greedy_speculation_equals_plain_decoding_at_every_width() {
 }
 
 /// Seeded sampled rows with drafting on reproduce the oracle's draws at every step: the
-/// draft chain on the draft stream, each slot conditioned on the draft before it, and
+/// greedy draft chain, each slot conditioned on the draft before it, and
 /// chain acceptance over the conditional distributions.
 #[test]
 fn seeded_sampling_is_exact_per_step() {
@@ -513,5 +509,42 @@ fn the_oracle_drafts_as_the_reference_entry_point_does() {
             "row {p}"
         );
         assert_eq!(bits(&got.hidden.data), bits(&want.hidden.data));
+    }
+}
+
+/// The same requests, alone or interleaved, with every draft width and split
+/// prefill. Every proposal is also checked against the dense drafter's argmax.
+#[test]
+fn sampled_drafting_equals_plain_across_widths_batches_and_splits() {
+    let mut plain = None;
+    for width in 0..=4 {
+        for chunk in [1, 7] {
+            for batched in [false, true] {
+                let mut cfg = exec_config(256, width);
+                cfg.sampleable_vocab_size = 3;
+                let mut h = Harness::new(fixture(), cfg, chunked(chunk, width > 0));
+                for (id, seed) in [0, 42, u64::MAX].into_iter().enumerate() {
+                    let params = SamplingParams::new(1.3, 3, 0.95, 0.05, seed).unwrap();
+                    h.submit(request(
+                        id as u64,
+                        vec![0, 1, 2, 1, 0, 2, 1, 2, 0],
+                        params,
+                        16,
+                        CacheScope::Private,
+                    ));
+                    if !batched {
+                        h.run();
+                    }
+                }
+                h.run();
+                let outputs: Vec<_> = (0..3).map(|id| h.outputs[&id].clone()).collect();
+                assert_eq!(
+                    plain.get_or_insert(outputs.clone()),
+                    &outputs,
+                    "width {width}, chunk {chunk}, batched {batched}"
+                );
+                h.check_all(width > 0);
+            }
+        }
     }
 }

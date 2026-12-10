@@ -461,9 +461,7 @@ impl QwenKernels for HostDevice {
                     continue;
                 }
                 let target: Vec<Vec<f64>> = (0..=k).map(|i| dist(a.target, t0 + i)).collect();
-                let draft: Vec<Vec<f64>> = (0..k).map(|i| dist(a.draft, d0 + i * step)).collect();
-                let out =
-                    sampling::chain_accept(&target, &draft, &ids, &params, u64::from(row.position));
+                let out = sampling::chain_accept(&target, &ids, &params, u64::from(row.position));
                 let dst = wr::<u32>(a.out + (r * a.stride as usize * 4) as u64, out.len());
                 dst.copy_from_slice(&out);
                 count[0] = u32::try_from(out.len()).expect("at most k + 1 tokens");

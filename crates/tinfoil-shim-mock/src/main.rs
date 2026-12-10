@@ -24,7 +24,7 @@ const DEFAULT_MEASUREMENT: &str = "000000000000000000000000000000000000000000000
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
-    rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider())
+    rustls::crypto::CryptoProvider::install_default(eidola_tls::provider())
         .expect("failed to install rustls crypto provider");
 
     tracing_subscriber::fmt()

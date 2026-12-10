@@ -2,7 +2,7 @@
 
 This directory holds **optional, informational** evidence that each pinned attestant signing key is a real, policy-constrained *hardware* key — for example, a YubiKey-PIV attestation certificate stating that the key was generated on-device, is non-exportable, and requires a PIN and a physical touch for every signature.
 
-**Nothing here is part of trust evaluation.** No client, no updater, and no `build.rs` reads these files. The authoritative trust input remains the `trusted_attestant_fingerprints` list in [`../trust-constants.json`](../trust-constants.json). This evidence exists purely so an external auditor can independently confirm, offline, that a pinned fingerprint corresponds to genuine hardware — turning "the maintainer says they used a hardware key" into something cryptographically checkable.
+**Nothing here is part of trust evaluation.** No client, no updater, and no `build.rs` reads these files. The authoritative trust input remains the `trusted_attestants` list in [`../trust-constants.json`](../trust-constants.json). This evidence exists purely so an external auditor can independently confirm, offline, that a pinned attestant's ECDSA P-384 key is genuine hardware — turning "the maintainer says they used a hardware key" into something cryptographically checkable.
 
 Because it is informational, the format is deliberately loose and **manufacturer-neutral**: a YubiKey, a TPM, a different SmartCard, or a cloud KMS each commits whatever attestation *its* platform produces, in the same bundle shape. Eidola does not commit to a single key vendor.
 
@@ -18,7 +18,7 @@ attestant-provenance/
   yubico-piv-root.pem          # vendor root(s), reference-only (see note below)
 ```
 
-Each `<attestant-id>/` holds the evidence for that human's **current** signing key — one fingerprint per human at a time. This directory mirrors the *current* `trusted_attestant_fingerprints`: on rotation the bundle is updated in place (the same human, a new key), and the retired key's evidence remains in git history — the same current-state-in-tree model the rest of `releases/trust/` uses. (A human can hold more than one fingerprint *over time*, never more than one at once; that one-at-a-time invariant is what keeps `MIN_HUMAN_ATTESTATIONS` counting distinct *humans*.)
+Each `<attestant-id>/` holds the evidence for that human's **current** hardware signing key — one pinned attestant entry per human at a time. This directory mirrors the P-384 keys of the *current* `trusted_attestants`: on rotation the bundle is updated in place (the same human, a new key), and the retired key's evidence remains in git history — the same current-state-in-tree model the rest of `releases/trust/` uses. (A human can hold more than one entry *over time*, never more than one at once; that one-at-a-time invariant is what keeps `MIN_HUMAN_ATTESTATIONS` counting distinct *humans*.) The entry's ML-DSA-87 key is a software key file with no hardware provenance to record.
 
 `meta.json` shape (only `pinned_fingerprint_sha256` is machine-checked; the rest is context):
 
@@ -26,7 +26,7 @@ Each `<attestant-id>/` holds the evidence for that human's **current** signing k
 {
   "attestant_id": "your-name",
   "pinned_fingerprint_sha256": "<sha256 of the key's SubjectPublicKeyInfo, hex>",
-  "algorithm": "ECDSA-P256",
+  "algorithm": "ECDSA-P384",
   "manufacturer": "Yubico",
   "product": "YubiKey 5C",
   "serial": "42342556",
@@ -39,7 +39,7 @@ Each `<attestant-id>/` holds the evidence for that human's **current** signing k
 }
 ```
 
-The `pinned_fingerprint_sha256` is `sha256(SubjectPublicKeyInfo DER)` of the signing key — the **same** value pinned in `trusted_attestant_fingerprints` and the **same** value `release-tool pkcs11 list` prints. It is computed over the public key embedded in `key-attestation.pem`, so the cert and the pin are directly comparable.
+The `pinned_fingerprint_sha256` is `sha256(SubjectPublicKeyInfo DER)` of the signing key — the fingerprint of the `ecdsa_p384_spki` pinned in `trusted_attestants`, and the **same** value `release-tool pkcs11 list` prints. It is computed over the public key embedded in `key-attestation.pem`, so the cert and the pin are directly comparable.
 
 ## Tooling
 
@@ -52,10 +52,13 @@ The `pinned_fingerprint_sha256` is `sha256(SubjectPublicKeyInfo DER)` of the sig
 ```bash
 cd <attestant-id>/
 
-# 1. The attested key matches the pinned fingerprint:
+# 1. The attested key matches meta.json and the pinned SPKI in ../trust-constants.json:
 openssl x509 -in key-attestation.pem -pubkey -noout \
   | openssl pkey -pubin -outform DER | shasum -a 256
-#    → compare to the matching entry in ../trust-constants.json
+#    → compare to pinned_fingerprint_sha256 in meta.json
+openssl x509 -in key-attestation.pem -pubkey -noout \
+  | openssl pkey -pubin -outform DER | openssl base64 -A; echo
+#    → compare to ecdsa_p384_spki in ../trust-constants.json
 
 # 2. The attestation chains to the vendor root, and read the policies:
 openssl verify -CAfile ../yubico-piv-root.pem -untrusted intermediate.pem key-attestation.pem
@@ -66,6 +69,6 @@ openssl x509 -in key-attestation.pem -text -noout | grep -A2 '1.3.6.1.4.1.41482.
 
 ## Conventions
 
-- **In lockstep with the trusted set.** This directory reflects the *currently* pinned keys, not their history (history is in git, as with the rest of `releases/trust/`). Add a key's bundle in the same release that pins its fingerprint; remove a bundle in the same release that unpins it. `provenance check` enforces this — a bundle for a fingerprint that is no longer pinned fails as a stale leftover. To audit a past release, check out its tag: the directory at that commit holds the evidence for the key(s) trusted then.
+- **In lockstep with the trusted set.** This directory reflects the *currently* pinned keys, not their history (history is in git, as with the rest of `releases/trust/`). Add a key's bundle in the same release that pins it; remove a bundle in the same release that unpins it. `provenance check` enforces this — a bundle for a key that is no longer pinned fails as a stale leftover. To audit a past release, check out its tag: the directory at that commit holds the evidence for the key(s) trusted then.
 - **Vendor roots are reference-only.** Any `*-root.pem` committed here is for offline auditor convenience (repos outlive URLs). It is **not** a trust anchor for anything Eidola verifies — do not reference it from any file a `build.rs` reads. Record where it came from and its sha256 in commit history.
 - The device serial is disclosed by the attestation cert. For a project trust root that is acceptable (and aids accountability); note it if that is a concern for a given attestant.

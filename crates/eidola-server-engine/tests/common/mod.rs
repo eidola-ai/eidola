@@ -20,9 +20,9 @@ pub const TOKEN: &str = "test-gateway-token";
 
 /// The test client. It speaks plain HTTP, but reqwest's features are unified across the
 /// workspace, where other crates select TLS without a built-in crypto provider, so the
-/// same RustCrypto provider they use is installed before a client is built.
+/// same provider they use is installed before a client is built.
 pub fn http_client() -> reqwest::Client {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     reqwest::Client::new()
 }
 

@@ -84,13 +84,13 @@ pub struct VerifiedRekorEntry {
     pub log_index: u64,
 }
 
-/// Verify the bundle's tlog entry against `manifest_sha256`, the leaf
+/// Verify the bundle's tlog entry against `manifest_sha384`, the leaf
 /// cert's DER bytes (so we can confirm the entry references *our* cert),
 /// and the signature bytes that the messageSignature commits to. Returns
 /// the verified `VerifiedRekorEntry` on success.
 ///
 /// Inputs:
-/// - `manifest_sha256` — what the leaf signed; the entry's `hash.value`
+/// - `manifest_sha384` — what the leaf signed; the entry's `hash.value`
 ///   must equal this.
 /// - `leaf_cert_der` — the DER-encoded leaf cert. We re-decode the PEM
 ///   embedded in `signature.publicKey.content` back to DER and compare
@@ -111,7 +111,7 @@ pub struct VerifiedRekorEntry {
 /// - `rekor_keys` — pinned rekor public keys to try for SET verification.
 #[allow(clippy::too_many_arguments)]
 pub fn verify_rekor_entry(
-    manifest_sha256: &[u8; 32],
+    manifest_sha384: &[u8; 48],
     leaf_cert_der: &[u8],
     bundle_sig_bytes: &[u8],
     canonical_body: &[u8],
@@ -142,10 +142,10 @@ pub fn verify_rekor_entry(
         });
     }
 
-    if body.spec.data.hash.algorithm != "sha256" {
+    if body.spec.data.hash.algorithm != "sha384" {
         return Err(AppError::Update {
             message: format!(
-                "hashedrekord hash algorithm is `{}`, expected `sha256`",
+                "hashedrekord hash algorithm is `{}`, expected `sha384`",
                 body.spec.data.hash.algorithm
             ),
         });
@@ -153,9 +153,9 @@ pub fn verify_rekor_entry(
     let body_hash_bytes = hex_decode(&body.spec.data.hash.value).map_err(|e| AppError::Update {
         message: format!("hex-decoding rekor body hash: {e}"),
     })?;
-    if body_hash_bytes != manifest_sha256 {
+    if body_hash_bytes != manifest_sha384 {
         return Err(AppError::Update {
-            message: "rekor entry's signed hash does not equal sha256(manifest) — the bundle's \
+            message: "rekor entry's signed hash does not equal sha384(manifest) — the bundle's \
                       tlog entry is about a different blob"
                 .into(),
         });

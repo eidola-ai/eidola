@@ -144,6 +144,19 @@ struct TermsServer {
     recorded: Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
+/// The gateway's `GET /v1/accounts`, naming `server` itself as the account
+/// service: one mock plays both.
+async fn names_itself_the_account_service(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/v1/accounts"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "base_url": server.uri() })),
+        )
+        .mount(server)
+        .await;
+}
+
 /// A server whose gate requires exactly `required`, on `core`'s runtime.
 fn terms_server(core: &AppCore, required: &[(&str, i64)]) -> TermsServer {
     let required: Required = Arc::new(std::sync::Mutex::new(
@@ -164,6 +177,7 @@ fn terms_server(core: &AppCore, required: &[(&str, i64)]) -> TermsServer {
         let recorded = recorded.clone();
         async move {
             let server = MockServer::start().await;
+            names_itself_the_account_service(&server).await;
             Mock::given(method("GET"))
                 .and(path("/v1/terms"))
                 .respond_with(CurrentTerms {
@@ -207,7 +221,7 @@ fn terms_server(core: &AppCore, required: &[(&str, i64)]) -> TermsServer {
 impl Harness {
     /// A server whose gate requires exactly `required`.
     fn start(required: &[(&str, i64)]) -> Self {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = tempfile::tempdir().expect("tempdir");
         let client = reqwest::Client::builder().build().expect("plain client");
         let core = AppCore::with_test_http_client(
@@ -350,7 +364,7 @@ fn acceptance_submits_the_presented_snapshot_not_a_fresh_read() {
 #[test]
 fn a_creation_landing_after_its_setup_was_left() {
     for created in [true, false] {
-        let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let dir = tempfile::tempdir().expect("tempdir");
         let client = reqwest::Client::builder().build().expect("plain client");
         let core = AppCore::with_test_http_client(
@@ -361,6 +375,7 @@ fn a_creation_landing_after_its_setup_was_left() {
         .expect("open core");
         let server = core.runtime().block_on(async {
             let server = MockServer::start().await;
+            names_itself_the_account_service(&server).await;
             let answer = if created {
                 ResponseTemplate::new(201).set_body_json(serde_json::json!({
                     "account_id": ACCOUNT_ID,

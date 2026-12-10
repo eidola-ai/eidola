@@ -42,7 +42,7 @@ use crate::executor::{
     Executor, ExecutorError, Maintenance, SeqEntry, StateWrite, StepInput, StepOutput,
 };
 use crate::kv_cipher::{KvKeystream, KvNonce};
-use crate::sampling::{self, SamplingParams, Stream, mix64};
+use crate::sampling::{self, SamplingParams, mix64};
 use crate::secret::KvKey;
 use crate::spec::{
     AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec, NULL_BLOCK, NULL_STATE,
@@ -367,7 +367,7 @@ fn history_word(cfg: &MockConfig, before: &[u32]) -> u64 {
 }
 
 /// Non-speculative generation straight from [`reference_logits`]: what every engine run must
-/// reproduce exactly (and what a speculative run must match in distribution).
+/// reproduce exactly, with or without drafting.
 pub fn reference_generate(
     spec: &ModelSpec,
     cfg: &MockConfig,
@@ -1240,7 +1240,6 @@ impl Executor for MockExecutor {
                 vec![t]
             } else {
                 let k = e.num_drafts as usize;
-                let mut q_rows = Vec::with_capacity(k);
                 // What the state contributes at each verified position: speculative,
                 // never stored.
                 let mut recurrents = vec![recurrent];
@@ -1249,14 +1248,7 @@ impl Executor for MockExecutor {
                     let (_, p) =
                         self.target_probs(e.slot, q, recurrents[j] ^ hist(&known, q), &params)?;
                     let qd = self.draft_probs(e.slot, q, &p, &params)?;
-                    let d = if params.is_greedy() {
-                        qd.iter().position(|&v| v == 1.0).expect("one-hot") as u32
-                    } else {
-                        sampling::sample_from(
-                            &qd,
-                            sampling::uniform(params.seed(), q as u64 + 1, Stream::Draft),
-                        )
-                    };
+                    let d = chain::draw_draft(&qd);
                     self.write(e.slot, q + 1, d)?;
                     if let Some(st) = spec_state.as_mut() {
                         *st = st.step(&self.cfg, d, q + 1);
@@ -1264,7 +1256,6 @@ impl Executor for MockExecutor {
                     recurrents.push(spec_state.map_or(0, |st| st.output()));
                     known.push(d);
                     drafts.push(d);
-                    q_rows.push(qd);
                 }
                 let mut p_rows = Vec::with_capacity(k + 1);
                 for (j, &recurrent) in recurrents.iter().enumerate() {
@@ -1274,8 +1265,7 @@ impl Executor for MockExecutor {
                     row_logits.push(logits);
                     p_rows.push(p);
                 }
-                let accepted =
-                    sampling::chain_accept(&p_rows, &q_rows, &drafts, &params, last as u64 + 1);
+                let accepted = sampling::chain_accept(&p_rows, &drafts, &params, last as u64 + 1);
                 row_logits.truncate(accepted.len());
                 accepted
             };

@@ -168,6 +168,15 @@ jobs:
           ./scripts/check-rust-toolchain.sh
           ./scripts/test-check-rust-toolchain.sh
 
+      - name: Check every Containerfile ADD can go through the input mirror
+        # A URL ADD without a checksum is unpinned, and one without the
+        # ${FETCH} prefix bypasses the mirror that release builds read from
+        # (docs/contributing/build-input-mirror.md). The self-test runs the check's own
+        # bad fixtures, so a check that stopped catching anything fails here.
+        run: |
+          python3 -I scripts/check-containerfile-fetch.py
+          python3 -I scripts/check-containerfile-fetch.py --self-test
+
       - name: Check no server image links the release version
         # A server crate inheriting the workspace version moves every
         # server pin on each client
@@ -464,7 +473,7 @@ jobs:
           # Each package's test executables, as "<package dir><TAB><executable>".
           tests="$RUNNER_TEMP/billing-tests.tsv"
           : > "$tests"
-          for package in eidola-billing eidola-billing-cli eidola-server-gateway; do
+          for package in eidola-billing eidola-billing-worker eidola-server-accounts eidola-server-gateway; do
             id="$(cargo metadata --no-deps --format-version 1 \
               | jq -r --arg name "$package" '.packages[] | select(.name == $name) | .id')"
             jq -r --arg id "$id" \
@@ -527,10 +536,16 @@ jobs:
           mkdir -p "$RUNNER_TEMP/cargo-units"
           cargo build -q -p generate-openapi --message-format=json-render-diagnostics \
             > "$RUNNER_TEMP/cargo-units/generate-openapi.json"
-          cargo run -q -p generate-openapi > /tmp/openapi-generated.json
-          if ! diff /tmp/openapi-generated.json crates/eidola-server-gateway/openapi.json; then
-            echo ""
-            echo "ERROR: Committed OpenAPI spec doesn't match generated one!"
+          stale=0
+          for server in gateway accounts; do
+            cargo run -q -p generate-openapi -- "$server" > "/tmp/openapi-$server.json"
+            if ! diff "/tmp/openapi-$server.json" "crates/eidola-server-$server/openapi.json"; then
+              echo ""
+              echo "ERROR: Committed $server OpenAPI spec doesn't match generated one!"
+              stale=1
+            fi
+          done
+          if [ "$stale" -ne 0 ]; then
             echo "Run: just update-openapi"
             exit 1
           fi

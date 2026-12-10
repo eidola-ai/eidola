@@ -54,8 +54,8 @@ struct UtilityRoute {
     client: crate::transport::Client,
     base_url: String,
     wire_model: String,
-    /// `(prompt_rate, completion_rate, scale_factor)` — `Some` only for a
-    /// remote (billing) call.
+    /// The complete catalog price, including prompt-length tiers, only for
+    /// a remote call that bills.
     pricing: Option<ChargePricing>,
     /// An external backend's bearer key, when it has one.
     external_auth: Option<String>,

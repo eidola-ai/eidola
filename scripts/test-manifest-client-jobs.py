@@ -4,6 +4,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -209,7 +210,10 @@ class Coordinator(unittest.TestCase):
         script.chmod(0o755)
         shutil.copy(SUPERVISOR, self.root / "scripts")
         fixtures = ROOT / "scripts/fixtures"
-        shutil.copy(fixtures / "manifest-determinism/good-schema-6-emitted.json", self.root / "expected.json")
+        # The fixture for the schema the script emits today, so the
+        # composition is held to the artifact set that schema requires.
+        emitted = re.search(r"^MANIFEST_SCHEMA_VERSION=(\d+)$", source, re.M).group(1)
+        shutil.copy(fixtures / f"manifest-determinism/good-schema-{emitted}-emitted.json", self.root / "expected.json")
         shutil.copy(fixtures / "manifest-flip/release-fields.json", self.root / "release-fields.json")
         shutil.copy(fixtures / "manifest-flip/server-enclave.json", self.root / "enclave.json")
         shutil.copy(self.root / "expected.json", self.root / "artifact-manifest.json")

@@ -26,7 +26,10 @@
 # 2,048 tokens of prefill chunks of 256 (the serving chunk), decode graphs on:
 # what one B200 holds beside the weights and the CUDA executor's reserve, the
 # state pool growing with the seats (eidola-common's
-# `qwen_fits_one_b200_at_its_whole_context`).
+# `qwen_fits_one_b200_at_its_whole_context`). A request slot holds 1 GiB of
+# host memory, so 64 of them and the 112 GiB host tier fit the VM's 192 GiB
+# beside the guest's own (its kernel, the bounce buffers the GPU's copies
+# pass through, the driver).
 #
 # Platform release 0.15.6+gpu was rebuilt from source on 2026-12-04 and every
 # published file was byte-identical (docs/contributing/
@@ -49,7 +52,7 @@ networks:
 
 containers:
   - name: "eidola-server-engine"
-    image: "ghcr.io/eidola-ai/eidola-server-engine@sha256:ce4c9cafffbaf0d06ac30977980231e845c975cd83c565b3a6acff83028b8a8f"
+    image: "ghcr.io/eidola-ai/eidola-server-engine@sha256:b6ece84c972a2cf91ea355a78624a1e66743ecc235667f5ae47e87fa4dc89e91"
     runtime: nvidia
     models: ["weights"]
     gpus: all
@@ -81,7 +84,7 @@ containers:
       - ENGINE_PREFIX_CACHE: "true"
       - ENGINE_CACHE_IDLE_TTL_SECS: "900"
       - ENGINE_CACHE_MAX_AGE_SECS: "7200"
-      - ENGINE_KV_HOST_BYTES: "68719476736"
+      - ENGINE_KV_HOST_BYTES: "120259084288"
 
 shim:
   upstream-port: 8080

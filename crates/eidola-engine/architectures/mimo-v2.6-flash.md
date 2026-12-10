@@ -15,7 +15,7 @@
 
 1. **The reference forward** (`eidola-engine-model`) against the Hugging Face model code, on synthetic fixtures and a truncation of the real weights. Its acceptance is top-1 ≥ 99.9 % and mean KL < 1e-3; it is exact on the fixture.
 2. **The CPU executor** (`eidola-engine-cpu`) reproduces that forward bit for bit through the real scheduler.
-3. **The CUDA executor** (`eidola-engine-cuda`) runs tensor-core kernels (CUTLASS, DeepGEMM, FlashInfer FA2) and is held to the CPU executor within a documented quantisation tolerance. Its greedy output is batch-invariant and identical at every draft width.
+3. **The CUDA executor** (`eidola-engine-cuda`) runs tensor-core kernels (CUTLASS, DeepGEMM, FlashInfer FA2) and is held to the CPU executor within a documented quantisation tolerance. Its greedy and seeded sampled outputs are batch-invariant and identical at every draft width.
 
 ## Where the code lives
 

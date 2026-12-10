@@ -19,7 +19,7 @@ use eidola_app_core::config::{AppearanceSetting, Config};
 use eidola_app_core::error::AppError;
 
 fn make_core() -> (AppCore, tempfile::TempDir) {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let config_dir = dir.path().to_path_buf();
     let data_dir = dir.path().join("data");
@@ -376,7 +376,7 @@ fn basic(id: &str, secret: &str) -> String {
 /// account the backend holds after it, the `Authorization` of each terms
 /// submission, and any recovery file the create left beside the profile.
 fn create_while(meanwhile: Meanwhile) -> CreateOutcome {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
     let client = reqwest::Client::builder().build().unwrap();
     let core = std::sync::Arc::new(
@@ -386,6 +386,15 @@ fn create_while(meanwhile: Meanwhile) -> CreateOutcome {
     let submissions = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let server = core.runtime().block_on(async {
         let server = wiremock::MockServer::start().await;
+        // The gateway names this same mock as its account service.
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v1/accounts"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "base_url": server.uri() })),
+            )
+            .mount(&server)
+            .await;
         wiremock::Mock::given(wiremock::matchers::method("POST"))
             .and(wiremock::matchers::path("/v1/account"))
             .respond_with(CreateAfter {

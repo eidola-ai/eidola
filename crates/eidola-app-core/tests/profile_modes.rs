@@ -60,7 +60,7 @@ fn open_and_link(config: &Path, data: &Path) {
 /// this binary may run beside it.
 #[test]
 fn a_profile_is_owner_only_under_a_permissive_umask() {
-    let _ = rustls::crypto::CryptoProvider::install_default(rustls_rustcrypto::provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     // SAFETY: `umask` only swaps the process's file-mode mask.
     let previous = unsafe { libc::umask(0o022) };
 

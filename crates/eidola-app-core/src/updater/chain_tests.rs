@@ -7,7 +7,7 @@ const POLICY: &str = "1111111111111111111111111111111111111111111111111111111111
 
 fn index(n: u32) -> Value {
     json!({
-        "schema_version": 3, "version": format!("1.0.{n}"),
+        "schema_version": eidola_attestation::update_policy::RELEASE_SCHEMA, "version": format!("1.0.{n}"),
         "git_tag": format!("v1.0.{n}"), "git_commit": format!("{n:040x}"),
         "released_at": "2026-11-30T00:00:00Z",
         "previous_release": {"version": format!("1.0.{}", n-1), "git_commit": format!("{:040x}", n-1)},

@@ -975,7 +975,7 @@ pub const DEEPSEEK_V41_FLASH: [Shape; 2] = [
             per_draft_seat_bytes: 1_551_268,
             // The draft pass of every slot (its KV, lists, base logits and
             // distributions) and the drafter's own logits row.
-            drafting_seat_bytes: 9_312_270,
+            drafting_seat_bytes: 8_278_158,
             draft_slots: 5,
             fixed_bytes: DS_SCRATCH_FIXED_BYTES,
         }),

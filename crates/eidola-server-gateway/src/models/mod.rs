@@ -74,10 +74,20 @@ pub enum RowPrice {
         input_per_m: f64,
         output_per_m: f64,
         cached_input_per_m: Option<f64>,
+        prompt_tiers: &'static [PromptTier],
     },
     PerRequest {
         usd: f64,
     },
+}
+
+/// Whole-request prices at an inclusive real prompt length, in USD per million.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PromptTier {
+    pub prompt_tokens_gte: u64,
+    pub input_per_m: f64,
+    pub cached_input_per_m: Option<f64>,
+    pub output_per_m: f64,
 }
 
 /// One file the weights hash covers.

@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use eidola_engine::executor::{Executor, ExecutorError, Maintenance, Slot, StepInput, StepOutput};
-use eidola_engine::sampling::{self, Logits, SamplingParams, Stream};
+use eidola_engine::sampling::{self, Logits, SamplingParams};
 use eidola_engine::spec::{
     AttentionKind, Bucket, Coverage, KvGroupSpec, KvRole, ModelSpec, WindowChain,
 };
@@ -145,7 +145,6 @@ struct Row {
     known: Vec<u32>,
     history: usize,
     drafts: Vec<u32>,
-    q_rows: Vec<Vec<f64>>,
     draft_logits: Vec<Vec<f32>>,
     target_logits: HashMap<u32, Vec<f32>>,
     produced: Vec<u32>,
@@ -584,7 +583,6 @@ impl Executor for DsCpuExecutor {
                 known,
                 history,
                 drafts: Vec::new(),
-                q_rows: Vec::new(),
                 draft_logits: Vec::new(),
                 target_logits: HashMap::new(),
                 produced: Vec::new(),
@@ -602,20 +600,9 @@ impl Executor for DsCpuExecutor {
                 let logits = self.decoder.draft_logits(&core, i, previous);
                 assert_eq!(logits.len(), vocab as usize);
                 let view = Logits::new(&logits, sampleable);
-                let pos = row.p as u64 + 1 + i as u64;
-                let (d, q) = if row.params.is_greedy() {
-                    let d = sampling::argmax(view);
-                    let mut q = vec![0.0; view.len()];
-                    q[d as usize] = 1.0;
-                    (d, q)
-                } else {
-                    let q = sampling::processed_probs(view, &row.params);
-                    let u = sampling::uniform(row.params.seed(), pos, Stream::Draft);
-                    (sampling::sample_from(&q, u), q)
-                };
+                let d = sampling::argmax(view);
                 row.drafts.push(d);
                 row.known.push(d);
-                row.q_rows.push(q);
                 row.draft_logits.push(logits);
                 previous = d;
             }
@@ -695,7 +682,7 @@ impl Executor for DsCpuExecutor {
                         )
                     })
                     .collect();
-                sampling::chain_accept(&p_rows, &row.q_rows, &row.drafts, &params, row.p as u64 + 1)
+                sampling::chain_accept(&p_rows, &row.drafts, &params, row.p as u64 + 1)
             };
         }
 

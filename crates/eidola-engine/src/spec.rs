@@ -185,7 +185,8 @@ pub struct ModelSpec {
     pub max_model_len: u32,
     /// KV groups. Group indices in the executor seam index this list.
     pub kv_groups: Vec<KvGroupSpec>,
-    /// Drafted tokens per speculative step (`k`); 0 disables speculative decoding.
+    /// Greedy proposals per speculative step (`k`); 0 disables drafting.
+    /// Coupled acceptance preserves plain target samples at every width.
     pub max_draft_tokens: u32,
     /// Per-sequence device state rows (block tables, drafter hidden states); the maximum
     /// number of concurrently running sequences.

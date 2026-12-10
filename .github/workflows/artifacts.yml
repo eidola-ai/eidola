@@ -88,9 +88,19 @@ jobs:
     runs-on: ubuntu-24.04
     # Two release-profile client builds (the cli image, then its arm64
     # cross-build with its own musl and standard library) after the
-    # gateway's, all cold on a release tag.
+    # gateway's, all cold on every push (v* tags and main).
     timeout-minutes: 80
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
     env:
+      # Every Containerfile URL ADD is fetched through the input mirror proxy.
+      FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
       SERVER_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-server.json
       CLI_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli.json
       CLI_ARM64_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli-arm64.json
@@ -135,11 +145,31 @@ jobs:
           path: ~/.cache/eidola/cvm
           key: cvm-${{ hashFiles('deploy/gateway/tinfoil-config.yml') }}
 
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise. Every
+        # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
+        # above) goes through it (docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
       - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
-        # v* tag (release) builds skip the GHA cache entirely so Sigstore-
-        # attested artifacts come from a clean compile (see Phase 1/4
-        # below). PR/main builds use type=gha cache, which is
-        # branch-scoped — PR branches cannot write the main scope.
+        # Pushes (v* tags and main) build without any layer cache, so
+        # Sigstore-attested artifacts come from a clean compile; only the
+        # promotion PR uses the registry layer cache (see Phase 1 below).
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           version: v0.31.1
@@ -154,6 +184,16 @@ jobs:
           cache-binary: false
           driver-opts: |
             image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first (BuildKit falls
+          # back to docker.io itself when it fails; the proxy's record is what
+          # holds a tag to the mirror). Host networking lets the daemon reach
+          # the proxy on 127.0.0.1.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
 
       - name: Log in to GHCR
         # Push events need write to publish images; the promotion PR (this repo's
@@ -197,7 +237,6 @@ jobs:
           REGISTRY: ${{ steps.tags.outputs.registry || '' }}
           TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
           EVENT_NAME: ${{ github.event_name }}
-          GIT_REF: ${{ github.ref }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.repository }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
@@ -209,15 +248,13 @@ jobs:
           fi
 
           # Shared registry layer cache (per-image refs in docker-bake.hcl, via
-          # the CACHE_REGISTRY bake variable). Enabled only for trusted producers
-          # — pushes (main / post-promotion) and the promotion PR itself (this
-          # repo's next -> main) — so a stray or fork PR to main can neither read
-          # nor write the shared cache. Empty on v* release tags so attested
-          # artifacts compile clean. The promotion PR (dev targets) writes the
-          # cache the post-merge push (ci-* targets) then reuses.
-          if [[ "${GIT_REF}" == refs/tags/v* ]]; then
-            export CACHE_REGISTRY=""
-          elif [[ "${EVENT_NAME}" == "push" ]] || { [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; }; then
+          # the CACHE_REGISTRY bake variable). Read and written only by the
+          # promotion PR (this repo's next -> main), so a stray or fork PR to
+          # main can neither read nor write it. Empty on every push: v* release
+          # tags compile clean, and the push to main builds exactly as a tag
+          # does, so it fetches (and mirrors) every input the tag will replay
+          # from the build-input mirror (docs/contributing/build-input-mirror.md).
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
             export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           else
             export CACHE_REGISTRY=""
@@ -264,7 +301,6 @@ jobs:
           REGISTRY: ${{ steps.tags.outputs.registry || '' }}
           TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
           EVENT_NAME: ${{ github.event_name }}
-          GIT_REF: ${{ github.ref }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.repository }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
@@ -275,11 +311,8 @@ jobs:
             PUSH_FLAG="--push"
           fi
 
-          # Same trusted-producer gating as Phase 1 (see there). Empty on v*
-          # release tags for a clean attested build.
-          if [[ "${GIT_REF}" == refs/tags/v* ]]; then
-            export CACHE_REGISTRY=""
-          elif [[ "${EVENT_NAME}" == "push" ]] || { [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; }; then
+          # Same cache gating as Phase 1 (see there): the promotion PR only.
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
             export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           else
             export CACHE_REGISTRY=""
@@ -321,18 +354,14 @@ jobs:
         # the server-enclave.json Phase 3 wrote. The image is never pushed
         # and no manifest row records it: it exists to carry its one file.
         env:
-          GIT_REF: ${{ github.ref }}
           EVENT_NAME: ${{ github.event_name }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.repository }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
           PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
-          # Same trusted-producer gating as Phase 1 (see there). Empty on v*
-          # release tags for a clean attested build.
-          if [[ "${GIT_REF}" == refs/tags/v* ]]; then
-            export CACHE_REGISTRY=""
-          elif [[ "${EVENT_NAME}" == "push" ]] || { [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; }; then
+          # Same cache gating as Phase 1 (see there): the promotion PR only.
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
             export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           else
             export CACHE_REGISTRY=""
@@ -423,6 +452,24 @@ jobs:
           echo "=== Committed manifest ==="
           jq . artifact-manifest.json
 
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold, even where BuildKit fell back to docker.io and the
+        # build itself succeeded.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
   # ── The inference node's image (cheap ubuntu runner, long build) ────────────
   # Its own job because nothing in the `oci` chain consumes it and its build
   # is the longest of the images. One bake builds two: the GPU kernel image
@@ -438,7 +485,17 @@ jobs:
     needs: guard
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
     env:
+      # Every Containerfile URL ADD is fetched through the input mirror proxy.
+      FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
       ENGINE_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-server-engine.json
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
@@ -466,6 +523,27 @@ jobs:
             /usr/share/swift
           echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
 
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise. Every
+        # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
+        # above) goes through it (docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
       - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
         # Same pinned buildx and BuildKit as the `oci` job, for the same
         # reasons (see there).
@@ -476,6 +554,16 @@ jobs:
           cache-binary: false
           driver-opts: |
             image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first (BuildKit falls
+          # back to docker.io itself when it fails; the proxy's record is what
+          # holds a tag to the mirror). Host networking lets the daemon reach
+          # the proxy on 127.0.0.1.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
 
       - name: Log in to GHCR
         # Same gating as the `oci` job.
@@ -515,7 +603,6 @@ jobs:
           REGISTRY: ${{ steps.tags.outputs.registry || '' }}
           TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
           EVENT_NAME: ${{ github.event_name }}
-          GIT_REF: ${{ github.ref }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.repository }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
@@ -526,12 +613,9 @@ jobs:
             PUSH_FLAG="--push"
           fi
 
-          # Same trusted-producer gating of the shared registry cache as the
-          # `oci` job's phases. Empty on v* release tags for a clean
-          # attested build.
-          if [[ "${GIT_REF}" == refs/tags/v* ]]; then
-            export CACHE_REGISTRY=""
-          elif [[ "${EVENT_NAME}" == "push" ]] || { [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; }; then
+          # Same gating of the shared registry cache as the `oci` job's
+          # phases (see Phase 1 there): the promotion PR only.
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
             export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           else
             export CACHE_REGISTRY=""
@@ -588,22 +672,53 @@ jobs:
             --manifest artifact-manifest.json \
             || echo "::warning::the committed manifest does not record this engine image; the artifact-manifest job will fail"
 
-  # ── The billing image (cheap ubuntu runner) ───────────────────────────────
-  # The Stripe webhook receiver, billing workers and private support CLI in one
-  # static image, built and pushed exactly as the gateway's is. Its own job
-  # because nothing in the `oci` chain consumes it: it runs outside the
-  # attested boundary, so no config is stamped with its digest and no enclave
-  # is measured from it. Built on every run and pushed on push events, so the
-  # build is exercised before the manifest schema that records its digest is
-  # emitted; below that schema its partial is empty and `verify` checks
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold, even where BuildKit fell back to docker.io and the
+        # build itself succeeded.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+  # ── The billing images (cheap ubuntu runner) ──────────────────────────────
+  # The account service's image (the account API and the Stripe webhook
+  # receiver) and the billing worker's (with the private support commands),
+  # one static binary each, built side by side in one bake and pushed exactly
+  # as the gateway's is; and, while the emitted manifest schema records it,
+  # the combined image carrying both. Their own job because nothing in the
+  # `oci` chain consumes them: they run outside the attested boundary, so no
+  # config is stamped with their digests and no enclave is measured from
+  # them. Built on every run and pushed on push events, so each build is
+  # exercised before the manifest schema that records its digest is emitted;
+  # below that schema its row is absent from the partial and `verify` checks
   # nothing for it.
   oci-billing:
-    name: Build the billing image
+    name: Build the billing images
     needs: guard
     runs-on: ubuntu-24.04
-    # One release-profile static build, cold on a release tag.
+    # Release-profile static builds, cold on every push (v* tags and main).
     timeout-minutes: 60
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
     env:
+      # Every Containerfile URL ADD is fetched through the input mirror proxy.
+      FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
       BILLING_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-billing.json
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
@@ -617,6 +732,27 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise. Every
+        # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
+        # above) goes through it (docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
       - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
         # Same pinned buildx and BuildKit as the `oci` job, for the same
         # reasons (see there).
@@ -627,6 +763,16 @@ jobs:
           cache-binary: false
           driver-opts: |
             image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first (BuildKit falls
+          # back to docker.io itself when it fails; the proxy's record is what
+          # holds a tag to the mirror). Host networking lets the daemon reach
+          # the proxy on 127.0.0.1.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
 
       - name: Log in to GHCR
         # Same gating as the `oci` job.
@@ -661,12 +807,11 @@ jobs:
           echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
           echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
 
-      - name: Build the billing image
+      - name: Build the billing images
         env:
           REGISTRY: ${{ steps.tags.outputs.registry || '' }}
           TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
           EVENT_NAME: ${{ github.event_name }}
-          GIT_REF: ${{ github.ref }}
           REPO_OWNER: ${{ github.repository_owner }}
           REPO: ${{ github.repository }}
           PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
@@ -677,12 +822,9 @@ jobs:
             PUSH_FLAG="--push"
           fi
 
-          # Same trusted-producer gating of the shared registry cache as the
-          # `oci` job's phases. Empty on v* release tags for a clean
-          # attested build.
-          if [[ "${GIT_REF}" == refs/tags/v* ]]; then
-            export CACHE_REGISTRY=""
-          elif [[ "${EVENT_NAME}" == "push" ]] || { [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; }; then
+          # Same gating of the shared registry cache as the `oci` job's
+          # phases (see Phase 1 there): the promotion PR only.
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
             export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           else
             export CACHE_REGISTRY=""
@@ -705,11 +847,12 @@ jobs:
           {
             echo 'actual<<__EIDOLA_EOF__'
             ./scripts/artifact-manifest.sh print ${PUSH_FLAG} \
-              --metadata-file "${BILLING_BAKE_METADATA_FILE}" --targets billing
+              --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
+              --targets "billing server-accounts billing-worker"
             echo '__EIDOLA_EOF__'
           } >> "$GITHUB_OUTPUT"
 
-      - name: Verify the billing OCI artifact
+      - name: Verify the billing OCI artifacts
         # Reported, not fatal, like the `oci` job's subset check: the
         # `artifact-manifest` job composes every partial, fails on any
         # mismatch, and on a PR posts the regenerated files.
@@ -721,9 +864,28 @@ jobs:
             PUSH_FLAG="--push"
           fi
           ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
-            --metadata-file "${BILLING_BAKE_METADATA_FILE}" --targets billing \
+            --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
+            --targets "billing server-accounts billing-worker" \
             --manifest artifact-manifest.json \
-            || echo "::warning::the committed manifest does not record this billing image; the artifact-manifest job will fail"
+            || echo "::warning::the committed manifest does not record these billing images; the artifact-manifest job will fail"
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold, even where BuildKit fell back to docker.io and the
+        # build itself succeeded.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
 
   # ── Provider cross-check (cheap ubuntu runner) ──────────────────────────────
   # The independent check, using none of our measurement code, that every
@@ -898,10 +1060,11 @@ jobs:
         # without a device.
         run: cargo test --locked -p eidola-server-engine --features cuda
 
-      - name: Test billing (the billing image's crates)
-        # The image builds `eidola-billing-cli`, and its billing logic lives in
-        # `eidola-billing`, so both are tested, together and with nothing else.
-        run: cargo test --locked -p eidola-billing-cli -p eidola-billing
+      - name: Test billing (the billing images' crates)
+        # The images build `eidola-server-accounts` and `eidola-billing-worker`,
+        # and their billing logic lives in `eidola-billing`, so the three are
+        # tested, together and with nothing else.
+        run: cargo test --locked -p eidola-server-accounts -p eidola-billing-worker -p eidola-billing
 
   # ── Apple (expensive macOS runner) ───────────────────────────────────────────
   # This uses https://github.com/khoi/sand to provision a runner from a known image:
@@ -957,7 +1120,7 @@ jobs:
         # fails it with "data object length 94456 exceeds maximum (65535)".
         # Move the pin only with a macOS build of `.#eidola-cli-macos-universal`
         # under the sandbox.
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           install_url: https://releases.nixos.org/nix/nix-2.32.4/install
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
@@ -1075,7 +1238,7 @@ jobs:
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
       - name: Install Nix
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
           extra_nix_config: |
@@ -1175,7 +1338,7 @@ jobs:
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
       - name: Install Nix
-        uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31.11.5
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
           extra_nix_config: |
@@ -1242,6 +1405,17 @@ jobs:
     # wasm-bindgen CLI first; 6 to 9 minutes cold on an emulating x86-64
     # builder, which a native runner beats), then the APK, about a minute.
     timeout-minutes: 60
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # Every Containerfile URL ADD is fetched through the input mirror proxy.
+      FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
     permissions:
@@ -1263,6 +1437,27 @@ jobs:
           printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise. Every
+        # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
+        # above) goes through it (docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
       - name: Set up Docker Buildx
         # Same pinned buildx and BuildKit as the `oci` job, for the same
         # reasons (see there). No registry layer cache: the build is short,
@@ -1274,6 +1469,16 @@ jobs:
           cache-binary: false
           driver-opts: |
             image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first (BuildKit falls
+          # back to docker.io itself when it fails; the proxy's record is what
+          # holds a tag to the mirror). Host networking lets the daemon reach
+          # the proxy on 127.0.0.1.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
 
       - name: Cache the pinned Android build tools' archives # zizmor: ignore[cache-poisoning]
         # Archives only, never an unpacked tool: every run hashes each archive
@@ -1322,6 +1527,24 @@ jobs:
           name: eidola-mobile-android-unsigned
           path: /tmp/eidola-mobile-unsigned
           if-no-files-found: error
+          overwrite: true
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold, even where BuildKit fell back to docker.io and the
+        # build itself succeeded.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
           overwrite: true
 
   artifact-manifest:
