@@ -1,7 +1,7 @@
 //! Qwen4 kernel timings on a GPU (dev-only), one JSON line each, for the kernels Qwen4
 //! shares with Qwen3.8 at Qwen4's released shapes:
 //!
-//!     qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--index-prepare] [--index-score] [--attention-merge] [--attention-schedule [--rows N] [--blocks N]] [--sample-norm] [--router] [--lists-permute] [--memory]
+//!     qwen4_kernel_bench <kernel dir> [--quick] [--gdn-chunk] [--gdn-chunk-mix FILE]... [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--index-prepare] [--index-score] [--attention-merge] [--attention-schedule [--rows N] [--blocks N]] [--sample-norm] [--router] [--lists-permute] [--memory]
 //!
 //! - `copy`: device-to-device bandwidth (the streaming roofline every estimate assumes);
 //! - `dn_rec`: one DeltaNet layer's recurrence (16 key heads, 32 value heads of 128) in
@@ -63,6 +63,10 @@
 //! - `q4_mixer_up`: a mixer's activations, up projection and block input at 1, 2, 4 and
 //!   8 rows, as the one fused launch and as its three launches ([`mixer_up`]).
 //!
+//! `--gdn-chunk` runs the chunked DeltaNet forward at every committed piece mix
+//! (`scripts/qwen4_gdn_mix/`) beside the serial recurrence; `--gdn-chunk-mix FILE` at the
+//! mixes given ([`qwen4_gdn_bench`]).
+//!
 //! `--index-prepare`, `--index-score`, `--attention-merge`, `--sample-norm`,
 //! `--router` and `--lists-permute` isolate retained-versus-production comparisons
 //! at 128 seats and up to 2,048 target rows, including long-context group scores.
@@ -119,6 +123,8 @@ use eidola_engine_cuda::qwen4::kernels::{
 };
 use eidola_engine_cuda::qwen4::list::ListPagesArgs;
 use eidola_engine_cuda::{KernelDir, KernelModule};
+
+mod qwen4_gdn_bench;
 
 /// Key heads, value heads and their width in a DeltaNet layer.
 const DN_HEADS: (u32, u32) = (16, 32);
@@ -183,10 +189,19 @@ fn bytes_of<T: Copy>(v: &[T]) -> Vec<u8> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let dir = args.get(1).unwrap_or_else(|| {
-        fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--index-prepare] [--index-score] [--attention-merge] [--attention-schedule [--rows N] [--blocks N]] [--sample-norm] [--router] [--lists-permute] [--memory]")
+        fail("usage: qwen4_kernel_bench <kernel dir> [--quick] [--gdn-chunk] [--gdn-chunk-mix FILE]... [--dn-serving] [--dn-recurrence] [--dn-rows [--dn-entry SYMBOL]] [--moe-quant] [--index-prepare] [--index-score] [--attention-merge] [--attention-schedule [--rows N] [--blocks N]] [--sample-norm] [--router] [--lists-permute] [--memory]")
     });
     let quick = args.iter().any(|a| a == "--quick");
     let dir = KernelDir::new(dir);
+    let mixes: Vec<String> = args
+        .windows(2)
+        .filter(|a| a[0] == "--gdn-chunk-mix")
+        .map(|a| a[1].clone())
+        .collect();
+    if !mixes.is_empty() || args.iter().any(|a| a == "--gdn-chunk") {
+        qwen4_gdn_bench::gdn_chunk(&dir, if quick { 3 } else { 20 }, &mixes);
+        return;
+    }
     if args.iter().any(|a| a == "--permute-quant") {
         permute_quant(&dir, if quick { 3 } else { 20 });
         return;

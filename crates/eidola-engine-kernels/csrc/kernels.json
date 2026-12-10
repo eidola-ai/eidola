@@ -112,6 +112,7 @@
     { "name": "qwen4_moe_narrow", "source": "qwen4_moe_narrow.cu", "profile": "cutlass_pdl" },
     { "name": "qwen4_dn_rec", "source": "qwen4_dn_rec.cu", "profile": "exact" },
     { "name": "qwen4_dn", "source": "qwen4_dn.cu", "profile": "exact" },
+    { "name": "qwen4_gdn_chunk", "source": "qwen4_gdn_chunk.cu", "profile": "exact" },
     { "name": "qwen4_fn_probe", "source": "qwen4_fn_probe.cu", "profile": "exact" },
     { "name": "qwen4_mma_probe", "source": "qwen4_mma_probe.cu", "profile": "cutlass" },
     { "name": "qwen4_pk_probe", "source": "qwen4_pk_probe.cu", "profile": "own" }
