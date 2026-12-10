@@ -303,22 +303,24 @@ fn the_fixture_deployment_is_accepted() {
     );
 }
 
-/// A catalog row may not publish a longer context window than its
-/// deployments serve: clients size prompts to the published window, and the
-/// node refuses a sequence beyond its `MAX_MODEL_LEN`.
+/// A catalog row publishes exactly the context window its deployments serve:
+/// clients size prompts to the published window, the node refuses a sequence
+/// beyond its `MAX_MODEL_LEN`, and a counted prompt is held and charged at
+/// most the published window.
 #[test]
-fn a_rows_window_is_one_its_deployments_serve() {
+fn a_rows_window_is_the_one_its_deployments_serve() {
     let checked = Tree::fixture().check().expect("the fixture is valid");
     let row = "models/fixture/flash.toml";
     let model = "3".repeat(64);
     manifest::check_context_windows(&[(row, &model, 131_072)], &checked)
         .expect("the deployment's own length");
-    manifest::check_context_windows(&[(row, &model, 8_192)], &checked).expect("a shorter window");
-    let err = manifest::check_context_windows(&[(row, &model, 131_073)], &checked).unwrap_err();
-    assert!(
-        err.contains(row) && err.contains("(MAX_MODEL_LEN)"),
-        "{err}"
-    );
+    for window in [8_192, 131_071, 131_073] {
+        let err = manifest::check_context_windows(&[(row, &model, window)], &checked).unwrap_err();
+        assert!(
+            err.contains(row) && err.contains("(MAX_MODEL_LEN)"),
+            "{err}"
+        );
+    }
     // An unpinned row is the catalog binding's to refuse.
     manifest::check_context_windows(&[(row, &"9".repeat(64), u64::MAX)], &checked)
         .expect("not this check's");
@@ -1133,6 +1135,7 @@ fn every_deployment_of_a_model_agrees_and_none_is_pinned_twice() {
         .push(other.clone());
     let checked = tree.check().expect("two agreeing variants");
     assert_eq!(checked[0].deployments.len(), 2);
+    let agreeing = tree.clone();
 
     let config = String::from_utf8(tree.files[&format!("{variant}/tinfoil-config.yml")].clone())
         .unwrap()
@@ -1154,6 +1157,29 @@ fn every_deployment_of_a_model_agrees_and_none_is_pinned_twice() {
         &tree,
         "prompt_cache differs from the model's other deployments",
     );
+
+    // The same variant serving a shorter window: a model's deployments share
+    // one MAX_MODEL_LEN, the window its catalog row publishes.
+    let mut tree = agreeing;
+    let config = String::from_utf8(tree.files[&format!("{variant}/tinfoil-config.yml")].clone())
+        .unwrap()
+        .replace(
+            "ENGINE_MAX_MODEL_LEN: \"131072\"",
+            "ENGINE_MAX_MODEL_LEN: \"65536\"",
+        );
+    assert!(config.contains("ENGINE_MAX_MODEL_LEN: \"65536\""));
+    tree.files.insert(
+        format!("{variant}/tinfoil-config.yml"),
+        config.clone().into_bytes(),
+    );
+    let hash: String = sha2::Sha256::digest(config.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let entry = &mut tree.json["models"][MODEL][1];
+    entry["config_sha256"] = hash.clone().into();
+    entry["pin"]["platform"]["tdx"]["mrconfigid"] = format!("{hash}{}", "00".repeat(16)).into();
+    refused(&tree, "a model's deployments share one context window");
 }
 
 /// Every variable the node requires, omitted or invalid, is refused: the

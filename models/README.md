@@ -23,7 +23,7 @@ size = 1234
 sha256 = "<64 lowercase hex digits>"
 
 [capabilities]
-context_length = 1048576
+context_length = 1048576               # its pinned deployments' MAX_MODEL_LEN exactly
 tool_calling = true
 reasoning = true
 input_modalities = ["text"]

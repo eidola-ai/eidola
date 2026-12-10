@@ -20836,7 +20836,7 @@ async fn execute_tool_calls(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChargePricing {
     /// The per-token rates, or `None` when the catalog's do not convert
-    /// exactly onto the shared scale.
+    /// exactly onto the shared scale or the row publishes no context window.
     rates: Option<eidola_common::pricing::TokenPricing>,
     /// `(value, scale_factor)` of a flat per-request price, for a model the
     /// catalog prices per request rather than per token.
@@ -20859,8 +20859,13 @@ fn rate_on_shared_scale(price: &ScaledPriceInfo) -> Option<u64> {
 
 impl ChargePricing {
     /// The pricing of a catalog row: its `pricing` and its `context_length`.
+    /// A row with no context window cannot bound a counted prompt, so its
+    /// token rates are not priced.
     fn from_catalog(pricing: &ModelPricingInfo, context_length: u64) -> Self {
         let rates = (|| {
+            if context_length == 0 {
+                return None;
+            }
             let base = eidola_common::pricing::TokenRates {
                 prompt: rate_on_shared_scale(&pricing.per_prompt_token)?,
                 cached_prompt: match &pricing.per_cached_prompt_token {
@@ -21180,6 +21185,10 @@ mod charge_pricing_tests {
                     .chargeable_prompt_tokens()
             }
         );
+        // A row with no window cannot bound a counted prompt: unpriced.
+        let windowless = ChargePricing::from_catalog(&row, 0);
+        assert_eq!(windowless.token_pricing(), None);
+        assert_eq!(estimate_charge_credits(&short, &[], 65_536, windowless), 0);
     }
 
     /// REGRESSION: **a flat-priced model is held at its flat price**, and
