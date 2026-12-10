@@ -1,5 +1,5 @@
 //! The Qwen4 CPU executor through the real engine on the committed fixture: every row's
-//! target logits, drafter rows, chain rows and greedy drafts, every produced token and
+//! target logits, drafter rows, chain rows and shared-draw drafts, every produced token and
 //! every stored state (DeltaNet and n-gram parts) equal to the dense oracle, bit for bit,
 //! across chunk sizes, step budgets, interleavings, prefix hits at state snapshots,
 //! contexts past the indexer's budget, preemption and drafting.
@@ -254,7 +254,8 @@ fn greedy_drafting_equals_plain_decoding() {
 
 /// Sampled output is the same at every draft width, alone or interleaved, prefilled whole
 /// or in chunks of one: a draft is kept only when it equals the target's ordinary sample
-/// at its position. Every proposal is also checked against the dense drafter's argmax.
+/// at its position. Every first proposal is also checked against the dense drafter's
+/// sample at its position, and every deeper one against its argmax.
 #[test]
 fn sampled_drafting_equals_plain_across_widths_batches_and_splits() {
     let mut plain = None;
@@ -288,6 +289,40 @@ fn sampled_drafting_equals_plain_across_widths_batches_and_splits() {
                 if width > 0 {
                     assert!(sum.chain_rows > 0, "width {width}: nothing drafted");
                 }
+            }
+        }
+    }
+}
+
+/// Sampled output is the same at every draft width when requests resume from the prefix
+/// cache: a regeneration of the first turn and its continuation hit the stored states,
+/// and each produces the undrafted tokens, every draft checked against the oracle.
+#[test]
+fn sampled_drafting_equals_plain_across_cache_hits() {
+    let mut plain = None;
+    for width in 0..=3 {
+        for chunk in [1, 7] {
+            let mut cfg = exec_config(512, 128, width);
+            cfg.sampleable_vocab_size = 3;
+            let mut h = Harness::new(fixture(), cfg, chunked(chunk, width > 0));
+            let params = SamplingParams::new(1.3, 3, 0.95, 0.05, 9).unwrap();
+            let prompt = vec![0, 1, 2, 1, 0, 2, 1, 2, 0, 1, 1, 2, 0, 2];
+            let first = h.run_one(request(1, prompt.clone(), params, 11, keyed(1)));
+            let again = h.run_one(request(2, prompt.clone(), params, 11, keyed(1)));
+            let mut next = prompt.clone();
+            next.extend(&first);
+            next.extend([2, 0, 1]);
+            let then = h.run_one(request(3, next, params.with_seed(10), 12, keyed(1)));
+            assert!(h.cached[&2] > 0 && h.cached[&3] > h.cached[&2]);
+            let outputs = vec![first, again, then];
+            assert_eq!(
+                plain.get_or_insert(outputs.clone()),
+                &outputs,
+                "width {width}, chunk {chunk}"
+            );
+            let sum = h.check_all(width > 0);
+            if width > 0 {
+                assert!(sum.chain_rows > 0, "width {width}: nothing drafted");
             }
         }
     }

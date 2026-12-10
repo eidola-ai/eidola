@@ -263,7 +263,13 @@ pub fn check_record(
     } else {
         for (i, &drafted) in r.drafts.iter().enumerate() {
             let drafter = logits(&r.chain_logits[i]);
-            let d = sampling::argmax(drafter);
+            // The first: the drafter's own sample at the drafted position, with the
+            // target's uniform; the deeper ones: the drafter's argmax.
+            let d = if i == 0 {
+                sampling::sample(drafter, params, u64::from(p) + 1)
+            } else {
+                sampling::argmax(drafter)
+            };
             assert_eq!(d, drafted, "{ctx}: draft {i}");
         }
         let p_rows: Vec<Vec<f64>> = (0..=k as u32)

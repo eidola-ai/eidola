@@ -75,7 +75,7 @@ pub fn chunkings<D: Qwen4Device>(make: &dyn Fn() -> D) {
         h.flush();
         let p = h.pair();
         assert!(p.compared_images > 0, "chunk {chunk}: no state stored");
-        // Over the whole vocabulary the fixture's greedy proposals rarely equal their
+        // Over the whole vocabulary the fixture's proposals rarely equal their
         // targets' tokens; `draft_patterns` covers acceptance in every pattern.
         if speculative {
             assert!(p.compared_drafts > 0, "chunk {chunk}: nothing drafted");
@@ -393,6 +393,40 @@ pub fn sampled_drafting_equals_plain<D: Qwen4Device>(make: &dyn Fn() -> D) {
                         "width {width}: nothing drafted"
                     );
                 }
+            }
+        }
+    }
+}
+
+/// Seeded sampled requests resuming from the prefix cache (a regeneration of the first
+/// turn and its continuation, prefilled in chunks of one or seven) produce the tokens
+/// undrafted decoding gives at every draft width, every step equal to the reference
+/// executor's, its drafts included.
+pub fn sampled_drafting_across_hits<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let mut plain = None;
+    for width in 0..=3u32 {
+        for chunk in [1u32, 7] {
+            let mut h = narrow(make(), 3, width, chunk);
+            let params = SamplingParams::new(1.3, 3, 0.95, 0.05, 9).expect("params");
+            let prompt = vec![0, 1, 2, 1, 0, 2, 1, 2, 0, 1, 1, 2, 0, 2];
+            let first = h.run_one(request(1, prompt.clone(), params, 11, keyed(1)));
+            let again = h.run_one(request(2, prompt.clone(), params, 11, keyed(1)));
+            let mut next = prompt.clone();
+            next.extend(&first);
+            next.extend([2, 0, 1]);
+            let then = h.run_one(request(3, next, params.with_seed(10), 12, keyed(1)));
+            assert!(h.cached[&2] > 0 && h.cached[&3] > h.cached[&2]);
+            let outputs = vec![first, again, then];
+            assert_eq!(
+                plain.get_or_insert(outputs.clone()),
+                &outputs,
+                "width {width}, chunk {chunk}"
+            );
+            if width > 0 {
+                assert!(
+                    h.pair().compared_drafts > 0,
+                    "width {width}: nothing drafted"
+                );
             }
         }
     }
