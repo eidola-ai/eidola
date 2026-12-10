@@ -254,8 +254,8 @@ fn greedy_drafting_equals_plain_decoding() {
 
 /// Sampled output is the same at every draft width, alone or interleaved, prefilled whole
 /// or in chunks of one: a draft is kept only when it equals the target's ordinary sample
-/// at its position. Every proposal is also checked against the dense drafter's sample at
-/// its position.
+/// at its position. Every first proposal is also checked against the dense drafter's
+/// sample at its position, and every deeper one against its argmax.
 #[test]
 fn sampled_drafting_equals_plain_across_widths_batches_and_splits() {
     let mut plain = None;
