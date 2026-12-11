@@ -10,8 +10,9 @@
 //!   download  → bytes fetched and held to those hashes; for the macOS app,
 //!               `stage` also applies the detached signatures and checks
 //!               the identity the attestation names. Nothing installed yet.
-//!   install   → the swap (macOS), the package tool (.deb), or a rename
-//!               (static CLI). Blocking, and it may ask for a password.
+//!   install   → the swap (macOS), the package's install helper (.deb), or
+//!               a rename (static CLI). Blocking, and it may ask for a
+//!               password.
 //!   relaunch  → a small helper waits for this process to exit, then starts
 //!               the new app
 //! ```
@@ -19,7 +20,7 @@
 //! | Install kind | Downloaded | Hash from | Installed by |
 //! |---|---|---|---|
 //! | macOS app | unsigned zip + detached signatures | manifest + attestation | `ditto` + two renames beside the bundle, as an administrator when its directory needs one |
-//! | `.deb` | the package | manifest | `pkexec apt-get install` |
+//! | `.deb` | the package | manifest, and again by root on its own copy | `pkexec` of the installed package's [`DEB_INSTALL_HELPER`], which runs `apt-get install` |
 //! | static CLI | the binary | manifest | a rename over the running file |
 //! | Nix, translocated, unmanaged | nothing | — | refused, with the reason |
 //!
@@ -33,7 +34,7 @@ use std::process::{Command, Stdio};
 use sha2::{Digest, Sha256};
 
 use super::{ExpectedSignature, InstallError, InstallPlan, RemoteFile, StagedInstall};
-use crate::updater::install_kind::{InstallKind, Program};
+use crate::updater::install_kind::{DEB_LIBEXEC, DEB_MAIN_EXECUTABLE, InstallKind, Program};
 use crate::updater::{
     Discovery, DiscoveryError, Fetcher, ReleaseCheckError, ReleaseEvidence, ReleaseIndex,
     ReleasePins, ReleaseSummary,
@@ -45,6 +46,12 @@ pub const MAC_BUNDLE_NAME: &str = "Eidola.app";
 pub const SERVICE_UNIT: &str = "eidola.service";
 /// The manifest key of the unsigned macOS shipping zip.
 pub const MAC_UNSIGNED_ZIP_KEY: &str = "eidola-gui-macos-universal-zip";
+/// The `.deb`'s root-owned installer, inside [`DEB_LIBEXEC`]: it copies the
+/// staged package somewhere only root can write, holds the copy to the hash
+/// it is given, and installs that copy (`eidola-install-update.sh`, packaged
+/// by `flake.nix`). The staged file is in the user's profile, so root must
+/// never install it by path.
+pub const DEB_INSTALL_HELPER: &str = "eidola-install-update";
 
 /// Why this install cannot update itself, or why an update stopped.
 #[derive(Debug, thiserror::Error)]
@@ -315,7 +322,10 @@ impl PendingDesktopUpdate {
                 super::verify_hash(&bytes, &file.sha256, "Debian package")?;
                 let path = updates_dir.join(format!("eidola_{version}.deb"));
                 write_new(&path, &bytes, 0o644)?;
-                Ready::Deb { path }
+                Ready::Deb {
+                    path,
+                    sha256: file.sha256,
+                }
             }
             Target::StaticCli { file, path } => {
                 let bytes = super::fetch(fetcher, &file, "the CLI binary").await?;
@@ -370,8 +380,11 @@ enum Ready {
         staged: Box<StagedInstall>,
         bundle: PathBuf,
     },
+    /// `sha256` is the manifest's, which the bytes at `path` matched when
+    /// they were written; root holds its own copy to it again.
     Deb {
         path: PathBuf,
+        sha256: String,
     },
     StaticCli {
         staged: PathBuf,
@@ -450,13 +463,19 @@ impl ReadyUpdate {
                     relaunch: (program == Program::Gui).then_some(bundle),
                 })
             }
-            Ready::Deb { path } => {
-                let output = Command::new("pkexec")
-                    .args(["/usr/bin/apt-get", "install", "-y"])
-                    .arg(&path)
+            Ready::Deb { path, sha256 } => {
+                let helper = Path::new(DEB_LIBEXEC).join(DEB_INSTALL_HELPER);
+                if !helper.is_file() {
+                    return Err(DesktopInstallError::Promote(format!(
+                        "`{}` is missing, so this install cannot update itself. Reinstall the \
+                         package from the release page.",
+                        helper.display()
+                    )));
+                }
+                let manual = format!("sudo {} {} {sha256}", helper.display(), path.display());
+                let output = deb_install_command(&helper, &path, &sha256)
                     .stdin(Stdio::null())
                     .output();
-                let manual = format!("sudo apt install {}", path.display());
                 match output {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         return Err(DesktopInstallError::Promote(format!(
@@ -471,10 +490,8 @@ impl ReadyUpdate {
                 let _ = std::fs::remove_file(&path);
                 Ok(Installed {
                     version,
-                    relaunch: (program == Program::Gui).then(|| {
-                        Path::new(super::super::install_kind::DEB_LIBEXEC)
-                            .join(super::super::install_kind::DEB_MAIN_EXECUTABLE)
-                    }),
+                    relaunch: (program == Program::Gui)
+                        .then(|| Path::new(DEB_LIBEXEC).join(DEB_MAIN_EXECUTABLE)),
                 })
             }
             Ready::StaticCli { staged, path } => {
@@ -500,7 +517,7 @@ impl ReadyUpdate {
             Ready::MacApp { staged, .. } => {
                 let _ = staged.discard();
             }
-            Ready::Deb { path } => {
+            Ready::Deb { path, .. } => {
                 let _ = std::fs::remove_file(path);
             }
             Ready::StaticCli { staged, .. } => {
@@ -543,6 +560,14 @@ fn swap_mac_bundle(_: &StagedInstall, _: &Path) -> Result<(), DesktopInstallErro
     Err(DesktopInstallError::Promote(
         "a macOS app is replaced only on macOS".into(),
     ))
+}
+
+/// `pkexec` of `helper`, bound to the package at `path` and the hash its
+/// bytes must have when root reads them.
+fn deb_install_command(helper: &Path, path: &Path, sha256: &str) -> Command {
+    let mut command = Command::new("pkexec");
+    command.arg(helper).arg(path).arg(sha256);
+    command
 }
 
 fn finish(
@@ -952,6 +977,226 @@ mod tests {
                 Err(DesktopInstallError::NotInstallable(_))
             ));
         }
+    }
+
+    #[test]
+    fn the_package_install_hands_root_the_hash_the_manifest_named() {
+        let helper = Path::new(DEB_LIBEXEC).join(DEB_INSTALL_HELPER);
+        assert_eq!(
+            helper,
+            Path::new("/usr/libexec/eidola/eidola-install-update")
+        );
+        let command = deb_install_command(&helper, Path::new("/home/u/updates/eidola.deb"), DEB);
+        assert_eq!(command.get_program(), "pkexec");
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                helper.as_os_str(),
+                "/home/u/updates/eidola.deb".as_ref(),
+                DEB.as_ref()
+            ]
+        );
+    }
+
+    /// The `.deb`'s install helper, run as this user with `apt-get` swapped
+    /// for a recorder and its scratch directory moved under `dir`; root's
+    /// side of the install, without root.
+    struct Helper {
+        dir: tempfile::TempDir,
+    }
+
+    const HELPER_SCRIPT: &str = include_str!("eidola-install-update.sh");
+
+    impl Helper {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir(dir.path().join("work")).unwrap();
+            Self { dir }
+        }
+
+        fn work_root(&self) -> PathBuf {
+            self.dir.path().join("work")
+        }
+
+        /// What the recorder saw: the path it was asked to install and that
+        /// file's bytes, read after the staged file was swapped under it.
+        fn installed(&self) -> Option<(PathBuf, Vec<u8>)> {
+            let args = std::fs::read_to_string(self.dir.path().join("apt-args")).ok()?;
+            let bytes = std::fs::read(self.dir.path().join("apt-read")).unwrap();
+            let path = args.strip_prefix("install -y ").unwrap().trim_end();
+            Some((PathBuf::from(path), bytes))
+        }
+
+        /// Run the helper on `package` with `sha256`. The fake `apt-get`
+        /// replaces `package` before it reads what it was given, as a
+        /// same-user process could mid-install.
+        fn run(&self, package: &Path, sha256: &str) -> std::process::Output {
+            let apt = self.dir.path().join("apt-get");
+            std::fs::write(
+                &apt,
+                format!(
+                    "#!/bin/sh\nprintf '%s ' \"$@\" > '{args}'\nprintf 'swapped' > '{package}'\ncat \"$3\" > '{read}'\n",
+                    args = self.dir.path().join("apt-args").display(),
+                    package = package.display(),
+                    read = self.dir.path().join("apt-read").display(),
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&apt, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let replace_line = |script: String, from: &str, to: &str| {
+                assert_eq!(script.matches(from).count(), 1, "{from}");
+                script.replace(from, to)
+            };
+            let script = replace_line(
+                HELPER_SCRIPT.to_string(),
+                "\nAPT_GET=/usr/bin/apt-get\n",
+                &format!("\nAPT_GET='{}'\n", apt.display()),
+            );
+            let script = replace_line(
+                script,
+                "\nWORK_ROOT=/var/tmp\n",
+                &format!("\nWORK_ROOT='{}'\n", self.work_root().display()),
+            );
+            let script = replace_line(
+                script,
+                "\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\n",
+                &format!("\nPATH='{}'\n", self.tool_path().to_string_lossy()),
+            );
+            Command::new("/bin/sh")
+                .args(["-c", &script, "eidola-install-update"])
+                .arg(package)
+                .arg(sha256)
+                .output()
+                .unwrap()
+        }
+
+        /// The tools the helper calls, from wherever this test finds them
+        /// (a Nix build sandbox has no `/usr/bin`), with a `sha256sum` made
+        /// from `shasum` where the host has only that.
+        fn tool_path(&self) -> std::ffi::OsString {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            if !dirs.iter().any(|d| d.join("sha256sum").is_file()) {
+                let shim = self.dir.path().join("bin");
+                std::fs::create_dir_all(&shim).unwrap();
+                let tool = shim.join("sha256sum");
+                std::fs::write(&tool, "#!/bin/sh\nexec shasum -a 256 \"$@\"\n").unwrap();
+                std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+                dirs.insert(0, shim);
+            }
+            std::env::join_paths(dirs).unwrap()
+        }
+
+        fn left_nothing_behind(&self) -> bool {
+            std::fs::read_dir(self.work_root())
+                .unwrap()
+                .next()
+                .is_none()
+        }
+    }
+
+    /// Download a one-file `.deb` release whose manifest names `published`.
+    async fn downloaded_deb(published: &[u8], updates: &Path) -> (PathBuf, String) {
+        let fixtures = updates.with_extension("fixtures");
+        std::fs::create_dir_all(&fixtures).unwrap();
+        std::fs::write(fixtures.join("eidola.deb"), published).unwrap();
+        let (_, evidence) = release(false);
+        let pending = PendingDesktopUpdate {
+            summary: evidence.summary,
+            manifest_sha256: evidence.manifest_sha256,
+            target: Target::Deb {
+                file: RemoteFile {
+                    url: "https://example.invalid/download/v0.1.1/eidola.deb".into(),
+                    sha256: super::super::hex_lower(&Sha256::digest(published)),
+                },
+            },
+        };
+        let ready = pending
+            .download(&Fetcher::fixtures(&fixtures), updates)
+            .await
+            .unwrap();
+        let Ready::Deb { path, sha256 } = ready.staged else {
+            panic!("a staged package")
+        };
+        (path, sha256)
+    }
+
+    #[tokio::test]
+    async fn root_installs_its_own_copy_of_the_verified_package() {
+        let helper = Helper::new();
+        let updates = helper.dir.path().join("updates");
+        let (path, sha256) = downloaded_deb(b"the release", &updates).await;
+        assert_eq!(
+            sha256,
+            super::super::hex_lower(&Sha256::digest(b"the release"))
+        );
+
+        let out = helper.run(&path, &sha256);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (installed, bytes) = helper.installed().expect("apt-get ran");
+        // Never the staged path: the copy, which the swap did not reach.
+        assert!(installed.starts_with(helper.work_root()), "{installed:?}");
+        assert_eq!(bytes, b"the release");
+        assert_eq!(std::fs::read(&path).unwrap(), b"swapped");
+        assert!(helper.left_nothing_behind());
+    }
+
+    #[tokio::test]
+    async fn a_package_replaced_after_it_was_verified_is_not_installed() {
+        let helper = Helper::new();
+        let updates = helper.dir.path().join("updates");
+        let (path, sha256) = downloaded_deb(b"the release", &updates).await;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"something else").unwrap();
+
+        let out = helper.run(&path, &sha256);
+        assert_eq!(out.status.code(), Some(3));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("nothing was installed"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(helper.installed(), None);
+        assert!(helper.left_nothing_behind());
+
+        // A link to another file is read through, and held to the same hash.
+        let other = helper.dir.path().join("other.deb");
+        std::fs::write(&other, b"something else").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert_eq!(helper.run(&path, &sha256).status.code(), Some(3));
+        assert_eq!(helper.installed(), None);
+    }
+
+    #[test]
+    fn the_install_helper_takes_exactly_a_package_and_a_sha256() {
+        let helper = Helper::new();
+        let package = helper.dir.path().join("eidola.deb");
+        std::fs::write(&package, b"the release").unwrap();
+        let sha256 = super::super::hex_lower(&Sha256::digest(b"the release"));
+        for bad in [
+            "",
+            &sha256[..63],
+            &format!("{sha256}0"),
+            &sha256.to_ascii_uppercase(),
+            &format!("{} ", &sha256[..63]),
+        ] {
+            assert_eq!(helper.run(&package, bad).status.code(), Some(2), "{bad:?}");
+        }
+        assert_eq!(
+            helper
+                .run(&helper.dir.path().join("missing.deb"), &sha256)
+                .status
+                .code(),
+            Some(2)
+        );
+        assert_eq!(helper.installed(), None);
+        assert!(helper.left_nothing_behind());
     }
 
     #[test]

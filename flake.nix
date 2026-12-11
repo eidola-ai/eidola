@@ -267,6 +267,11 @@
           # app-core compiles the same catalog in, to tell a user what a model
           # choice resolves to, when a tag has moved and when weights retire.
           || (crateInSet "eidola-app-core" && isModelCatalogPath)
+          # The `.deb`'s update installer, which app-core's tests run.
+          || (
+            crateInSet "eidola-app-core"
+            && relPath == "/crates/eidola-app-core/src/updater/install/eidola-install-update.sh"
+          )
           # Test fixtures and data of a crate being built: a package build
           # runs that crate's tests (`doCheck`), and the workspace checks run
           # every crate's; fixtures are rarely Rust source (the gateway's
@@ -1833,6 +1838,11 @@ with open(path, "wb") as f:
                   $out/usr/libexec/eidola/llama-server
                 install -Dm755 ${eidolaGuiLinuxFdo}/bin/eidola \
                   $out/usr/libexec/eidola/eidola
+                # Root's side of a self-update: it installs a copy of the
+                # staged package only root can write, held to the hash the
+                # app verified (app-core's `updater::install::desktop`).
+                install -Dm755 ${./crates/eidola-app-core/src/updater/install/eidola-install-update.sh} \
+                  $out/usr/libexec/eidola/eidola-install-update
                 mkdir -p $out/usr/bin
                 ln -s ../libexec/eidola/eidola-gui $out/usr/bin/eidola-gui
                 ln -s ../libexec/eidola/eidola $out/usr/bin/eidola
