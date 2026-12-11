@@ -83,4 +83,4 @@ Verified (`golden/qwen4/README.md`): on a synthetic fixture in the checkpoint's 
 
 ## Outstanding work
 
-Serving speed. Drafted at 128 sequences on a B200, the node serves about 60 % of a reference serving stack's output tokens a second on workload B and 48 % on C. Most of what remains is the serial DeltaNet recurrence, long-context list attention and the expert GEMMs, whose faster forms sum in a different floating-point order and would change the fast profile's output.
+Serving speed. Drafted at 128 sequences on a B200, the node serves about 64 % of a reference serving stack's output tokens a second on workload B and 57 % on C. Most of what remains is the expert and dense GEMMs, long-context list attention and the serial recurrence over generated rows. The chunked forward holds most of the GPU's multiprocessors while it runs, so the recurrence on its second stream overlaps it only in part.
