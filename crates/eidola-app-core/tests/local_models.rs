@@ -1081,12 +1081,12 @@ fn on_demand_load_refuses_without_evicting_when_pins_hold_the_memory() {
 // ===========================================================================
 
 #[test]
-fn local_blocking_chat_has_no_spend_no_auth_no_wallet() {
+fn local_blocking_chat_has_no_spend_no_wallet_and_carries_the_engine_key() {
     run(|| {
         let (mock, core, _dir) = chat_harness::core_for(MockConfig::default());
         // NOTE: no `with_account` — local inference must work with zero
         // onboarding (no account, no balance, no credentials).
-        chat_harness::local_engine(&core, "test-model", mock.port());
+        let engine_key = chat_harness::local_engine(&core, "test-model", mock.port());
         let mut rx = core.subscribe_changes();
 
         let result = core
@@ -1098,10 +1098,14 @@ fn local_blocking_chat_has_no_spend_no_auth_no_wallet() {
         assert_eq!(result.model, "test-model@local");
         assert_eq!(result.credits_charged, 0);
 
-        // The upstream request carried no Authorization header and the
-        // refund endpoint was never consulted.
+        // The upstream request carried the engine's own key and no spend,
+        // and the refund endpoint was never consulted.
         assert_eq!(mock.chat_hits(), 1);
-        assert_eq!(mock.chat_auths(), vec![false]);
+        assert_eq!(
+            mock.chat_auth_values(),
+            [Some(format!("Bearer {engine_key}"))]
+        );
+        assert_eq!(mock.chat_spends(), [None]);
         assert_eq!(mock.refund_hits(), 0);
         // The request body carried the local model id.
         assert_eq!(
@@ -1154,7 +1158,7 @@ fn local_streaming_chat_streams_and_persists_without_wallet() {
             chat: ChatBehavior::OkStreaming,
             ..MockConfig::default()
         });
-        chat_harness::local_engine(&core, "test-model", mock.port());
+        let engine_key = chat_harness::local_engine(&core, "test-model", mock.port());
         let mut rx = core.subscribe_changes();
 
         let (tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
@@ -1174,7 +1178,10 @@ fn local_streaming_chat_streams_and_persists_without_wallet() {
         }
         assert!(got_content_delta, "content deltas must be forwarded");
 
-        assert_eq!(mock.chat_auths(), vec![false]);
+        assert_eq!(
+            mock.chat_auth_values(),
+            [Some(format!("Bearer {engine_key}"))]
+        );
         assert_eq!(mock.refund_hits(), 0, "SSE recovery must not run locally");
 
         let changes = drain(&mut rx);

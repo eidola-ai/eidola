@@ -399,12 +399,22 @@ fn a_router_that_selects_nobody_cannot_empty_a_brief() {
         // does not fire on its own.
         let out = spawn(&core, &parent, &owner, vec![a, b]);
         let room = out.space.id.clone();
-        chat_harness::local_engine(&core, ROUTER_SLUG, mock.port());
+        let engine_key = chat_harness::local_engine(&core, ROUTER_SLUG, mock.port());
         core.runtime()
             .block_on(core.set_space_router_model(room.clone(), Some(ROUTER_MODEL.into())))
             .expect("the room routes, exactly as one inheriting a routed parent does");
 
         drive(&core, &room).expect("the room is driven");
+        let bearer = format!("Bearer {engine_key}");
+        for (body, auth) in mock.chat_bodies().iter().zip(mock.chat_auth_values()) {
+            if body["model"] == ROUTER_MODEL {
+                assert_eq!(
+                    auth.as_deref(),
+                    Some(bearer.as_str()),
+                    "a chore reaches the local engine with its key"
+                );
+            }
+        }
 
         let room_tree = tree(&core, &room);
         assert_eq!(room_tree.len(), 2, "brief + a worked turn: {room_tree:?}");

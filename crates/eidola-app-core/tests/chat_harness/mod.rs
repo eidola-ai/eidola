@@ -492,14 +492,15 @@ pub const ROUTER_SLUG: &str = "router";
 /// Add `slug` as a local model and register a ready engine for it at `port`:
 /// what a local turn needs, since its gate reads the model's row before it
 /// leases the engine. Call outside the core's runtime; inside it, await
-/// `test_add_local_model` and register the engine directly.
+/// `test_add_local_model` and register the engine directly. Returns the
+/// engine's API key.
 #[allow(dead_code)]
-pub fn local_engine(core: &AppCore, slug: &str, port: u16) {
+pub fn local_engine(core: &AppCore, slug: &str, port: u16) -> String {
     let (_, sha256) = core
         .runtime()
         .block_on(core.test_add_local_model(slug))
         .expect("add the local model");
-    core.test_register_loaded_local_model("local", slug, port, &sha256);
+    core.test_register_loaded_local_model("local", slug, port, &sha256)
 }
 
 /// The weights a test-registered engine names when its test does not care
@@ -1226,7 +1227,8 @@ pub struct MockServer {
     /// it was before, a body's size on the wire).
     chat_raw_bodies: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     /// Whether each `POST /v1/chat/completions` carried an `Authorization`
-    /// header, in arrival order — local turns must send none (no spend).
+    /// header, in arrival order — an Eidola turn sends none (its spend is in
+    /// the body).
     chat_auths: Arc<std::sync::Mutex<Vec<bool>>>,
     /// The raw `Authorization` header of each `POST /v1/chat/completions`,
     /// in arrival order — an external backend's `Bearer` key; a spend never

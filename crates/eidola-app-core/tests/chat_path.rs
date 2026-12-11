@@ -11271,6 +11271,61 @@ fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
     });
 }
 
+/// **A local turn carries its engine's key.** The engine refuses a request
+/// without it, so each turn sends the key of the engine it leased as a bearer
+/// token, and an engine started again is reached with its new key. The
+/// Record keeps no copy of either.
+#[test]
+fn a_local_turn_carries_the_key_of_the_engine_it_leased() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        let (_, sha256) = core
+            .runtime()
+            .block_on(core.test_add_local_model("engine"))
+            .expect("add the model");
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            keys.push(core.test_register_loaded_local_model(
+                "local",
+                "engine",
+                mock.port(),
+                &sha256,
+            ));
+            core.runtime()
+                .block_on(core.chat("hi".into(), "engine@local".into(), None))
+                .expect("the turn completes");
+        }
+        assert_ne!(keys[0], keys[1], "each start has a key of its own");
+        assert_eq!(
+            mock.chat_auth_values(),
+            keys.iter()
+                .map(|key| Some(format!("Bearer {key}")))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(mock.chat_spends(), [None, None], "and no spend");
+        for request in core
+            .runtime()
+            .block_on(core.list_requests(10, 0))
+            .expect("requests")
+        {
+            let detail = core
+                .runtime()
+                .block_on(core.request_detail(request.id))
+                .expect("detail")
+                .expect("a recorded row");
+            let kept = format!(
+                "{:?} {}",
+                detail.request_headers,
+                String::from_utf8_lossy(&detail.request_body.unwrap_or_default())
+            );
+            assert!(
+                keys.iter().all(|key| !kept.contains(key.as_str())),
+                "the Record keeps no engine key"
+            );
+        }
+    });
+}
+
 /// **An attested route writes no plain row.** Its destination comes from the
 /// handshake's own `connection` row, and a clearnet row with no attestation
 /// beside it would claim an unverified transport for a route that verifies

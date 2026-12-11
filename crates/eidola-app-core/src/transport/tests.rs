@@ -449,6 +449,50 @@ async fn url_credentials_do_not_follow_a_cross_origin_redirect() {
     );
 }
 
+/// **A followed redirect carries no `Referer`**, on any client that follows:
+/// the first request keeps its query (a signed download URL's credential is
+/// for its own host), and no hop after it, on the same origin or another,
+/// hears the URL that sent it there.
+#[tokio::test]
+async fn a_followed_redirect_carries_no_referer() {
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+    let clients: Vec<(&str, Client)> = vec![
+        (
+            "native",
+            Client::native(native::plain_client(Some(USER_AGENT), Redirects::Follow).unwrap()),
+        ),
+        ("update", Client::native(native::update_client().unwrap())),
+        ("pipe", pipe_client(Redirects::Follow)),
+    ];
+    for (name, client) in clients {
+        let (elsewhere, elsewhere_seen) = server(vec![ok("there")]).await;
+        let (port, seen) = server(vec![
+            redirect("302 Found", "/same?sig=synthetic-token".into()),
+            redirect(
+                "302 Found",
+                format!("http://127.0.0.1:{elsewhere}/x?sig=synthetic-token"),
+            ),
+        ])
+        .await;
+        let response = client
+            .get(format!(
+                "http://127.0.0.1:{port}/model.gguf?sig=synthetic-token"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body_text(response).await.unwrap(), "there", "{name}");
+        let seen = seen.lock().unwrap();
+        let elsewhere_seen = elsewhere_seen.lock().unwrap();
+        assert_eq!(seen[0].path, "/model.gguf?sig=synthetic-token", "{name}");
+        let hops = seen.iter().chain(elsewhere_seen.iter());
+        let referers: Vec<Option<String>> = hops
+            .map(|s| s.header("referer").map(str::to_owned))
+            .collect();
+        assert_eq!(referers, [None, None, None], "{name}");
+    }
+}
+
 /// **The Eidola backend is reached through a dialer, natively too**: the
 /// attested client of a core with no host is the pipe client over the direct
 /// dialer, never reqwest's connector, so the one route's dialer is the only

@@ -228,7 +228,7 @@ impl Inner {
                     base_url: leased.url,
                     wire_model: target.canonical.clone(),
                     pricing: None,
-                    external_auth: None,
+                    external_auth: Some(leased.secret.bearer()),
                     engine_lease: Some(leased.lease),
                     engine: None,
                     reasoning_room: None,
