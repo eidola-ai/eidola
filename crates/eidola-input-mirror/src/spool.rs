@@ -33,8 +33,12 @@ pub struct Spool {
 
 #[derive(Debug)]
 enum Dir {
-    /// A directory the caller named; it outlives the spool.
+    /// A directory the caller named that already existed; it outlives the
+    /// spool, and only the spool's own files are removed from it.
     Given(PathBuf),
+    /// A directory the caller named that the spool created; removed with the
+    /// last clone of the spool.
+    Created(PathBuf),
     /// A new private directory, removed with the last clone of the spool.
     Private(TempDir),
 }
@@ -42,8 +46,18 @@ enum Dir {
 impl Dir {
     fn path(&self) -> &Path {
         match self {
-            Dir::Given(path) => path,
+            Dir::Given(path) | Dir::Created(path) => path,
             Dir::Private(dir) => dir.path(),
+        }
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        if let Dir::Created(path) = self
+            && let Err(error) = std::fs::remove_dir_all(&*path)
+        {
+            tracing::warn!(path = %path.display(), %error, "removing the spool directory");
         }
     }
 }
@@ -82,11 +96,13 @@ impl Spool {
     }
 
     /// A spool in `dir`, which is created, accessible only to this user, if
-    /// it does not exist. An existing `dir` must be a directory (not a link
-    /// to one) owned by this user and writable by no other.
+    /// it does not exist, and then removed with the last clone of the spool.
+    /// An existing `dir` must be a directory (not a link to one) owned by this
+    /// user and writable by no other, and is left in place.
     pub fn new(dir: impl Into<PathBuf>) -> anyhow::Result<Self> {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
         let dir = dir.into();
+        let existed = std::fs::symlink_metadata(&dir).is_ok();
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -110,7 +126,11 @@ impl Spool {
             );
         }
         Ok(Self {
-            dir: Arc::new(Dir::Given(dir)),
+            dir: Arc::new(if existed {
+                Dir::Given(dir)
+            } else {
+                Dir::Created(dir)
+            }),
         })
     }
 
@@ -251,8 +271,25 @@ mod tests {
         let spool = Spool::new(&dir).unwrap();
         assert_eq!(spool.dir(), dir);
         assert_eq!(mode(&dir), 0o700);
-        // Reused once it exists, as when a proxy is restarted.
-        Spool::new(&dir).unwrap();
+        drop(spool);
+        assert!(!dir.exists(), "a directory the spool created goes with it");
+        assert!(root.path().join("a").exists(), "its parents stay");
+    }
+
+    #[tokio::test]
+    async fn existing_named_directories_are_left_in_place() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("work");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("keep"), b"not the spool's").unwrap();
+        let spool = Spool::new(&dir).unwrap();
+        let content = spool.from_bytes(&b"spooled"[..]).await.unwrap();
+        drop((spool, content));
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["keep"], "only the spool's own files are removed");
     }
 
     #[test]

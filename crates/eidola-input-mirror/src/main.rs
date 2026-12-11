@@ -75,9 +75,10 @@ struct ServeArgs {
     /// The Nix binary cache the `/nix/` substituter fronts.
     #[arg(long, default_value = "https://cache.nixos.org/")]
     nix_cache: Url,
-    /// Directory for content in transit, created if absent; an existing one
-    /// must be owned by this user and writable by no other (default: a new
-    /// private directory under the system temporary directory).
+    /// Directory for content in transit. One that does not exist is created
+    /// and removed on exit; an existing one must be owned by this user and
+    /// writable by no other, and is left in place (default: a new private
+    /// directory under the system temporary directory, removed on exit).
     #[arg(long)]
     work_dir: Option<PathBuf>,
     #[command(flatten)]
@@ -197,9 +198,6 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             .await
         }
     }?;
-    if let Some(dir) = &args.work_dir {
-        std::fs::remove_dir_all(dir).ok();
-    }
     Ok(())
 }
 

@@ -117,6 +117,22 @@ fn a_malformed_endpoint_with_credentials_is_refused() {
 }
 
 #[test]
+fn a_work_dir_is_removed_only_if_the_proxy_created_it() {
+    let dir = tempfile::tempdir().unwrap();
+    start_and_stop(serve("read-through", dir.path(), &EMPTY_S3), dir.path());
+    assert!(!dir.path().join("work").exists());
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("work")).unwrap();
+    std::fs::write(dir.path().join("work/keep"), b"not the proxy's").unwrap();
+    start_and_stop(serve("read-through", dir.path(), &EMPTY_S3), dir.path());
+    assert_eq!(
+        std::fs::read(dir.path().join("work/keep")).unwrap(),
+        b"not the proxy's"
+    );
+}
+
+#[test]
 fn a_work_dir_other_users_can_write_is_refused() {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
