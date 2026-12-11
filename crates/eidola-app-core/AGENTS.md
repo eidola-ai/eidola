@@ -54,6 +54,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 - Quoting copies excerpts and allows post + `text` blocks only (readers re-apply filter).
 - Humans read sub-spaces without joining (never notebooks); acting requires joining; `post` joins atomically.
 - `MAX_TURN_ROUNDS = 8` caps tool rounds; `agent_cascade_depth` bounds cascades.
+- Run tool calls only through `execute_tool_calls` (`tools::RoundBudget` bounds each result and the round's total); `tools::MAX_CALLS_PER_ROUND` is checked before parsing.
 - `spawn_subspace_tx` checks depth/quota/seats + immutable `space_capability` in `BEGIN IMMEDIATE`.
 
 ## Local proxy and IPC (`desktop`)

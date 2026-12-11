@@ -6955,6 +6955,236 @@ fn structurally_malformed_tool_call_fails_the_turn_honestly() {
     });
 }
 
+/// Ask `prompt` in `space` over either transport, draining a stream's events.
+fn ask(
+    core: &AppCore,
+    prompt: &str,
+    model: &str,
+    space: Option<String>,
+    streaming: bool,
+) -> Result<eidola_app_core::ChatResult, AppError> {
+    if streaming {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        core.runtime()
+            .block_on(core.chat_stream(prompt.into(), model.into(), space, tx))
+    } else {
+        core.runtime()
+            .block_on(core.chat(prompt.into(), model.into(), space))
+    }
+}
+
+/// A tool that counts its runs, so a test can tell a call that ran from one
+/// that was refused.
+struct CountingTool(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl eidola_app_core::tools::Tool for CountingTool {
+    fn name(&self) -> &str {
+        "count"
+    }
+    fn description(&self) -> &str {
+        "Count a call."
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+    fn call<'a>(&'a self, _arguments: serde_json::Value) -> eidola_app_core::tools::ToolFuture<'a> {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok("counted".to_string()) })
+    }
+}
+
+/// A round may request at most `tools::MAX_CALLS_PER_ROUND` calls. One more —
+/// a compact reply far under the response ceiling — fails the turn before any
+/// call runs or is persisted, recording the exchange as any structurally
+/// unusable round is; a round at the cap runs every call. Both transports, on
+/// the Eidola backend, whose blocking turn assembles its answer from a stream.
+#[test]
+fn a_round_past_the_tool_call_cap_runs_and_persists_nothing() {
+    use eidola_app_core::tools::MAX_CALLS_PER_ROUND;
+    for streaming in [false, true] {
+        for calls in [MAX_CALLS_PER_ROUND + 1, MAX_CALLS_PER_ROUND] {
+            run(move || {
+                let script = chat_harness::tool_script();
+                let (mock, core, _dir) = setup(MockConfig {
+                    chat: ChatBehavior::ToolScript,
+                    tool_script: script.clone(),
+                    ..MockConfig::default()
+                });
+                with_account(&core);
+                let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                core.register_tool(std::sync::Arc::new(CountingTool(runs.clone())))
+                    .expect("not a reserved name");
+                *script.lock().unwrap() = vec![("count".to_string(), "{}".to_string()); calls];
+                let mut rx = core.subscribe_changes();
+
+                let result = ask(&core, "count them", MODEL, None, streaming);
+                let space_id = only_space(&core);
+                let actions = core
+                    .runtime()
+                    .block_on(core.test_space_actions(space_id.clone()))
+                    .expect("raw actions");
+                let kinds: Vec<&str> = actions.iter().map(|a| a.action_type.as_str()).collect();
+                let ran = runs.load(std::sync::atomic::Ordering::SeqCst);
+
+                if calls > MAX_CALLS_PER_ROUND {
+                    let err = result.expect_err("a round past the cap fails the turn");
+                    assert!(
+                        matches!(err, AppError::ToolLoop { .. }),
+                        "streaming={streaming}: {err:?}"
+                    );
+                    assert_eq!(ran, 0, "streaming={streaming}: no call runs");
+                    assert_eq!(mock.chat_hits(), 1, "streaming={streaming}");
+                    assert_eq!(kinds, vec!["user_input"], "streaming={streaming}");
+                    let requests = core
+                        .runtime()
+                        .block_on(core.list_requests(10, 0))
+                        .expect("requests");
+                    assert_eq!(
+                        requests
+                            .iter()
+                            .filter(|r| r.path == "/v1/chat/completions")
+                            .count(),
+                        1,
+                        "streaming={streaming}: the refused round's exchange is recorded"
+                    );
+                    let changes = drain(&mut rx);
+                    assert!(changes.contains(&Change::Space(space_id)), "{changes:?}");
+                    assert!(changes.contains(&Change::Record), "{changes:?}");
+                } else {
+                    let result = result.expect("a round at the cap is an ordinary round");
+                    assert_eq!(result.content, TOOL_FINAL_CONTENT);
+                    assert_eq!(ran, calls, "streaming={streaming}: every call runs");
+                    assert_eq!(
+                        kinds,
+                        vec!["user_input", "tool_call", "tool_result", "inference"],
+                        "streaming={streaming}"
+                    );
+                    let results = &actions[2].blocks;
+                    assert_eq!(results.len(), calls);
+                    assert!(
+                        results
+                            .iter()
+                            .all(|b| b.text_content.as_deref() == Some("counted")),
+                        "streaming={streaming}"
+                    );
+                }
+            });
+        }
+    }
+}
+
+/// Reads of a post longer than one tool result may hold are each cut, with a
+/// notice the model reads, and a round of many such reads stops running them
+/// once its results reach the round's budget: what the round keeps — in the
+/// next request and in the profile — is bounded however many reads a compact
+/// reply asks for. Both transports.
+#[test]
+fn repeated_reads_of_a_long_post_stay_within_the_rounds_budget() {
+    use eidola_app_core::tools::{RESULT_MAX_BYTES, ROUND_RESULT_BUDGET_BYTES};
+    for streaming in [false, true] {
+        run(move || {
+            let script = chat_harness::tool_script();
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::ToolScript,
+                tool_script: script.clone(),
+                ..MockConfig::default()
+            });
+            external_backend(&core, &mock.base_url);
+            let model = "qwen3-8b@ext";
+
+            // A long post, and two replies to it, so the space branches and
+            // the navigation tools attach. Saved, not asked: no request yet.
+            let long_post =
+                "The tide rises and falls. ".repeat((RESULT_MAX_BYTES + (64 << 10)) / 26);
+            let root = core
+                .runtime()
+                .block_on(core.post(long_post.clone(), None))
+                .expect("long post");
+            let space = root.space_id.clone();
+            let root_action = root.action_id.clone();
+            let handle = eidola_app_core::post_handle(&root.item_id);
+            for reply in ["One branch.", "Another branch."] {
+                core.runtime()
+                    .block_on(core.post_reply(
+                        reply.into(),
+                        Some(space.clone()),
+                        Some(root_action.clone()),
+                    ))
+                    .expect("branch reply");
+            }
+
+            let reads = 12;
+            *script.lock().unwrap() = vec![
+                (
+                    "read_post".to_string(),
+                    serde_json::json!({ "handle": handle }).to_string(),
+                );
+                reads
+            ];
+            let result = ask(
+                &core,
+                "Read it again.",
+                model,
+                Some(space.clone()),
+                streaming,
+            )
+            .expect("a budgeted round is an ordinary round");
+            assert_eq!(result.content, TOOL_FINAL_CONTENT);
+
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 2, "streaming={streaming}: one tool round");
+            let replayed: Vec<String> = flat_messages(&bodies[1])
+                .into_iter()
+                .filter(|(role, _)| role == "tool")
+                .map(|(_, c)| c)
+                .collect();
+            let actions = core
+                .runtime()
+                .block_on(core.test_space_actions(space.clone()))
+                .expect("raw actions");
+            let stored: Vec<String> = actions
+                .iter()
+                .find(|a| a.action_type == "tool_result")
+                .expect("a tool_result action")
+                .blocks
+                .iter()
+                .map(|b| b.text_content.clone().unwrap_or_default())
+                .collect();
+            assert_eq!(replayed, stored, "streaming={streaming}: one bounded set");
+            assert_eq!(stored.len(), reads, "every call is answered");
+
+            let read = stored
+                .iter()
+                .take_while(|r| !r.starts_with("error: not run"))
+                .count();
+            assert!(
+                (1..reads).contains(&read),
+                "streaming={streaming}: the budget stops the round partway, after {read}"
+            );
+            for r in &stored[..read] {
+                assert!(r.len() <= RESULT_MAX_BYTES, "{}", r.len());
+                assert!(r.starts_with(&format!("#{handle} · ")), "the post, cut");
+                assert!(
+                    r.contains(&format!(
+                        "[Result truncated: only the first {} of its ",
+                        r.find("\n\n[Result truncated").unwrap()
+                    )),
+                    "a cut result says so"
+                );
+            }
+            for r in &stored[read..] {
+                assert!(r.starts_with("error: not run"), "{r}");
+                assert!(r.len() < 512, "a refusal is short");
+            }
+            let total: usize = stored.iter().map(String::len).sum();
+            assert!(
+                total <= ROUND_RESULT_BUDGET_BYTES + reads * 512,
+                "streaming={streaming}: {total} bytes kept for {reads} reads"
+            );
+        });
+    }
+}
+
 /// Arguments that aren't valid JSON are a *model* mistake, not a turn failure:
 /// the loop reports the parse error back as the tool result and carries on, so
 /// the model can correct itself on the next round.

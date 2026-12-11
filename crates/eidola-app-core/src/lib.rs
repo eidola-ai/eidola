@@ -12019,11 +12019,19 @@ impl Inner {
                 // tool rounds are invisible pauses in v1). Absent/null is "no
                 // calls in this chunk"; anything non-array is structurally
                 // unusable and fails the turn (see `read_tool_calls`), never
-                // silently ignored.
+                // silently ignored. A round past the per-round call cap is
+                // refused as it arrives, and its calls are dropped rather than
+                // assembled.
                 match delta.get("tool_calls") {
                     None | Some(serde_json::Value::Null) => {}
                     Some(serde_json::Value::Array(deltas)) => {
-                        accumulate_tool_call_deltas(&mut tool_call_acc, deltas);
+                        if tool_call_shape_error.is_none() {
+                            accumulate_tool_call_deltas(&mut tool_call_acc, deltas);
+                            if tool_call_acc.len() > tools::MAX_CALLS_PER_ROUND {
+                                tool_call_acc.clear();
+                                tool_call_shape_error = Some(too_many_tool_calls());
+                            }
+                        }
                     }
                     Some(other) => {
                         tool_call_shape_error.get_or_insert_with(|| AppError::ToolLoop {
@@ -20592,6 +20600,8 @@ fn parse_tool_call(value: &serde_json::Value) -> Result<ParsedToolCall, AppError
 ///   plenty of OpenAI-compatible servers always emit the key and spell "none"
 ///   as `null`, and rejecting that would break every turn against them.
 /// * **An array** (possibly empty) ⇒ those calls; empty is likewise no round.
+/// * **More than [`tools::MAX_CALLS_PER_ROUND`] calls** ⇒ [`AppError::ToolLoop`],
+///   before any is parsed.
 /// * **Anything else** ⇒ [`AppError::ToolLoop`]. A present, non-null,
 ///   non-array value is *structurally unusable* — there is no call to execute
 ///   and none that could be written as a `tool_use` block — so it takes the
@@ -20601,6 +20611,9 @@ fn parse_tool_call(value: &serde_json::Value) -> Result<ParsedToolCall, AppError
 fn read_tool_calls(value: Option<&serde_json::Value>) -> Result<Vec<ParsedToolCall>, AppError> {
     match value {
         None | Some(serde_json::Value::Null) => Ok(Vec::new()),
+        Some(serde_json::Value::Array(arr)) if arr.len() > tools::MAX_CALLS_PER_ROUND => {
+            Err(too_many_tool_calls())
+        }
         Some(serde_json::Value::Array(arr)) => arr.iter().map(parse_tool_call).collect(),
         Some(other) => Err(AppError::ToolLoop {
             message: format!(
@@ -20608,6 +20621,17 @@ fn read_tool_calls(value: Option<&serde_json::Value>) -> Result<Vec<ParsedToolCa
                 json_type_name(other)
             ),
         }),
+    }
+}
+
+/// The refusal of a round that requested more than
+/// [`tools::MAX_CALLS_PER_ROUND`] tool calls.
+fn too_many_tool_calls() -> AppError {
+    AppError::ToolLoop {
+        message: format!(
+            "the model requested more than {} tool calls in one round",
+            tools::MAX_CALLS_PER_ROUND
+        ),
     }
 }
 
@@ -20740,6 +20764,9 @@ fn accumulate_tool_call_deltas(
 fn finish_streaming_tool_calls(
     acc: std::collections::BTreeMap<u64, StreamingToolCall>,
 ) -> Result<Vec<ParsedToolCall>, AppError> {
+    if acc.len() > tools::MAX_CALLS_PER_ROUND {
+        return Err(too_many_tool_calls());
+    }
     streamed_tool_call_objects(acc)
         .iter()
         .map(parse_tool_call)
@@ -20780,12 +20807,26 @@ fn streamed_tool_call_objects(
 /// all become an honest error *result* the model reads on the next round.
 /// That is the agent-harness contract (the same one a file-reading tool gives
 /// a model), and it is why a mistaken tool name doesn't burn a turn.
+///
+/// Every result is bounded before it is kept (`tools::RoundBudget`): each to
+/// `tools::RESULT_MAX_BYTES`, and the round's together to
+/// `tools::ROUND_RESULT_BUDGET_BYTES`. A call reached once that is spent is
+/// not executed and is answered with `tools::NOT_RUN`.
 async fn execute_tool_calls(
     registry: &tools::ToolRegistry,
     calls: &[ParsedToolCall],
 ) -> Vec<ToolOutcome> {
     let mut out = Vec::with_capacity(calls.len());
+    let mut budget = tools::RoundBudget::new();
     for call in calls {
+        if !budget.can_run() {
+            out.push(ToolOutcome {
+                call_id: call.id.clone(),
+                content: tools::NOT_RUN.to_string(),
+                ok: false,
+            });
+            continue;
+        }
         let (content, ok) = match registry.get(&call.name) {
             None => (
                 format!(
@@ -20812,7 +20853,7 @@ async fn execute_tool_calls(
         };
         out.push(ToolOutcome {
             call_id: call.id.clone(),
-            content,
+            content: budget.take(content),
             ok,
         });
     }
@@ -27888,6 +27929,138 @@ mod tests {
                 "expected ToolLoop for {bad}, got {err:?}"
             );
         }
+    }
+
+    /// A round may request at most `tools::MAX_CALLS_PER_ROUND` calls, read
+    /// whole or streamed; one more is refused before any call is parsed.
+    #[test]
+    fn a_round_past_the_call_cap_is_refused_in_both_shapes() {
+        let calls = |n: usize| -> Vec<serde_json::Value> {
+            (0..n)
+                .map(|i| {
+                    serde_json::json!({
+                        "index": i, "id": format!("call_{i}"),
+                        "function": { "name": "echo", "arguments": "{}" }
+                    })
+                })
+                .collect()
+        };
+        let at_cap = calls(tools::MAX_CALLS_PER_ROUND);
+        let past_cap = calls(tools::MAX_CALLS_PER_ROUND + 1);
+
+        assert_eq!(
+            read_tool_calls(Some(&serde_json::Value::Array(at_cap.clone())))
+                .unwrap()
+                .len(),
+            tools::MAX_CALLS_PER_ROUND
+        );
+        let err = read_tool_calls(Some(&serde_json::Value::Array(past_cap.clone())))
+            .expect_err("one call past the cap");
+        assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
+
+        let mut acc = std::collections::BTreeMap::new();
+        accumulate_tool_call_deltas(&mut acc, &at_cap);
+        assert_eq!(
+            finish_streaming_tool_calls(acc).unwrap().len(),
+            at_cap.len()
+        );
+        let mut acc = std::collections::BTreeMap::new();
+        accumulate_tool_call_deltas(&mut acc, &past_cap);
+        let err = finish_streaming_tool_calls(acc).expect_err("one call past the cap");
+        assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
+    }
+
+    /// A tool returning far more than one result may hold, and counting how
+    /// often it ran.
+    struct Flood {
+        bytes: usize,
+        runs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl tools::Tool for Flood {
+        fn name(&self) -> &str {
+            "flood"
+        }
+        fn description(&self) -> &str {
+            "flood"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn call<'a>(&'a self, _arguments: serde_json::Value) -> tools::ToolFuture<'a> {
+            self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let bytes = self.bytes;
+            Box::pin(async move { Ok("é".repeat(bytes / 2)) })
+        }
+    }
+
+    /// Every result a round keeps is bounded on its own and all of them
+    /// together, and calls reached once the round's budget is spent are not
+    /// run at all.
+    #[tokio::test]
+    async fn a_rounds_tool_results_are_bounded_each_and_together() {
+        let flood = std::sync::Arc::new(Flood {
+            bytes: 3 * tools::RESULT_MAX_BYTES,
+            runs: Default::default(),
+        });
+        let mut registry = tools::ToolRegistry::new();
+        registry.register(flood.clone());
+        let calls: Vec<ParsedToolCall> = (0..10)
+            .map(|i| ParsedToolCall {
+                id: format!("call_{i}"),
+                name: "flood".into(),
+                arguments: String::new(),
+                raw: serde_json::Value::Null,
+            })
+            .collect();
+
+        let outcomes = execute_tool_calls(&registry, &calls).await;
+        assert_eq!(outcomes.len(), calls.len(), "every call is answered");
+        let ran = flood.runs.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(ran, 4, "the budget holds four whole results");
+        for (outcome, call) in outcomes.iter().zip(&calls) {
+            assert_eq!(outcome.call_id, call.id);
+            assert!(outcome.content.len() <= tools::RESULT_MAX_BYTES);
+            assert!(
+                outcome.content.capacity() <= tools::RESULT_MAX_BYTES,
+                "a kept result holds no more than it shows: {}",
+                outcome.content.capacity()
+            );
+        }
+        for outcome in &outcomes[..ran] {
+            assert!(outcome.ok);
+            assert!(
+                outcome
+                    .content
+                    .contains("[Result truncated: only the first "),
+                "a cut result says so"
+            );
+        }
+        for outcome in &outcomes[ran..] {
+            assert!(!outcome.ok);
+            assert_eq!(outcome.content, tools::NOT_RUN);
+        }
+        let total: usize = outcomes.iter().map(|o| o.content.len()).sum();
+        assert!(
+            total <= tools::ROUND_RESULT_BUDGET_BYTES + calls.len() * tools::NOT_RUN.len(),
+            "{total}"
+        );
+
+        // A small round is untouched.
+        let mut echo = tools::ToolRegistry::new();
+        echo.register(std::sync::Arc::new(tools::EchoTool));
+        let outcomes = execute_tool_calls(
+            &echo,
+            &[ParsedToolCall {
+                id: "call_1".into(),
+                name: "echo".into(),
+                arguments: r#"{"text":"tide"}"#.into(),
+                raw: serde_json::Value::Null,
+            }],
+        )
+        .await;
+        assert_eq!(outcomes[0].content, "tide");
+        assert!(outcomes[0].ok);
     }
 
     /// A streamed call must reach the follow-up request as complete as a
