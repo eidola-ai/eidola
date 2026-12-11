@@ -3026,13 +3026,15 @@ impl SpaceView {
         let steppable = total > 0;
 
         // **The controls stop where the map begins.** The minimap is painted
-        // after the bar, so anything under it is covered — and it *widens* while
-        // a session is open, precisely so a sibling column can hold a number, so
-        // a flat inset would have put the new total readout behind the strip
-        // exactly when the strip grew to meet it. Read from the one accessor,
-        // the two cannot overlap whatever width the map takes next.
-        let map_inset =
-            px(self.minimap_width(self.page_size(window).width).as_f32() + BAR_EDGE_PAD);
+        // after the bar, so anything under it is covered — and the bar opening
+        // is exactly when the strip may grow, to carry a sibling column's
+        // count. Both take the width from the one accessor, so the readout
+        // stands clear whatever the threading asks for next frame.
+        let page_width = self.page_size(window).width;
+        let map_inset = px(self
+            .minimap_width(page_width, window.rem_size().as_f32(), cx)
+            .as_f32()
+            + BAR_EDGE_PAD);
 
         let controls = h_flex()
             .absolute()

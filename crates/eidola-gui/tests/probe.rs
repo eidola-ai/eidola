@@ -10605,10 +10605,9 @@ fn the_find_overlay_probes_its_map_and_its_results(cx: &mut TestAppContext) {
 }
 
 /// The bar's controls stop where the map begins. The minimap is painted after
-/// the find bar, so anything under it is covered — and it widens while a
-/// session is open, precisely so a sibling column can hold a number, which is
-/// exactly when a flat right inset would have put the new total readout behind
-/// the strip.
+/// the find bar, so anything under it is covered — and the bar opens exactly
+/// when the new total readout appears, which is when a flat right inset would
+/// have put that readout behind the strip.
 #[gpui::test]
 fn the_find_bars_controls_stand_clear_of_the_map(cx: &mut TestAppContext) {
     let _guard = probes_on();
@@ -10655,16 +10654,14 @@ fn the_find_bars_controls_stand_clear_of_the_map(cx: &mut TestAppContext) {
         total.right() <= map.origin.x,
         "the readout the map would cover stands clear of it: total {total:?}, map {map:?}"
     );
-    // …and the map really is the widened one, or the assertion above would be
-    // measuring against a strip that never grew.
-    let strip_w = cx
-        .update_window(window, |_, window, cx| {
-            view.read(cx).minimap_width_for_test(window)
-        })
-        .unwrap();
-    assert!(
-        strip_w > 36.0,
-        "precondition: the strip widened for the session"
+    // …and the strip is the resting one, measured from what actually painted.
+    // This space has no branches, so there is no sibling column for the bar to
+    // make room for: opening it changes no pixels at all.
+    let strip_w = map.right() - map.origin.x;
+    assert_eq!(
+        strip_w.as_f32(),
+        36.0,
+        "an unthreaded map keeps the resting width with the bar open"
     );
 
     probe::set_probes_enabled(false);
