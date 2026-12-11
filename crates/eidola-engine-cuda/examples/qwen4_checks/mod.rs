@@ -10,6 +10,7 @@
 //! executor's own serving path's. Each phase returns its report and what failed.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -142,11 +143,13 @@ pub fn deviation(got: &[&[f32]], want: &[&[f32]]) -> Value {
 }
 
 /// An executor whose every produced token's logits are kept by position, and, while a
-/// passage is set, whose produced tokens are the passage's next ones.
+/// passage is set, whose produced tokens are the passage's next ones. It counts the rows
+/// the engine runs chunked.
 pub struct Tap<E> {
     pub inner: E,
     forced: Mutex<Option<Vec<u32>>>,
     rows: Mutex<Vec<Kept>>,
+    chunked: AtomicU64,
 }
 
 impl<E> Tap<E> {
@@ -155,7 +158,13 @@ impl<E> Tap<E> {
             inner,
             forced: Mutex::new(None),
             rows: Mutex::new(Vec::new()),
+            chunked: AtomicU64::new(0),
         }
+    }
+
+    /// The rows run chunked so far.
+    fn chunked_rows(&self) -> u64 {
+        self.chunked.load(Ordering::Relaxed)
     }
 
     fn force(&self, passage: Option<Vec<u32>>) {
@@ -175,7 +184,13 @@ impl<E: Executor> Executor for Tap<E> {
         self.inner.spec()
     }
 
+    fn chunk_grid(&self) -> Option<u32> {
+        self.inner.chunk_grid()
+    }
+
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
+        let chunked = step.aux.chunked.iter().filter(|&&c| c).count() as u64;
+        self.chunked.fetch_add(chunked, Ordering::Relaxed);
         let mut s = step.clone();
         s.return_logits = true;
         let mut out = self.inner.execute(&s)?;
@@ -407,6 +422,22 @@ impl<D: Qwen4Device> Setup<'_, D> {
         Ok(ex)
     }
 
+    /// The rows `tap` ran chunked: some when the fast profile runs chunked spans, none
+    /// otherwise.
+    fn chunked<E>(&self, profile: QwenProfile, tap: &Tap<E>) -> Res<u64> {
+        let n = tap.chunked_rows();
+        let want = profile == QwenProfile::Fast && self.span_hybrid;
+        if want == (n > 0) {
+            Ok(n)
+        } else {
+            Err(format!(
+                "{}: {n} rows ran chunked with the chunked spans {}",
+                profile.name(),
+                if want { "on" } else { "off" }
+            ))
+        }
+    }
+
     fn engine<E: Executor>(&self, ex: E, k: u32) -> Res<Engine<E>> {
         Engine::new(ex, self.sched(k)).map_err(|e| format!("{e:?}"))
     }
@@ -531,6 +562,10 @@ impl<D: Qwen4Device> Setup<'_, D> {
             let (walked, prefills) = self.walk(&mut eng, &passage, &ends)?;
             let s = eng.executor().inner.decode_stats();
             let mut r = serde_json::Map::new();
+            r.insert(
+                "chunked_rows".into(),
+                json!(self.chunked(profile, eng.executor())?),
+            );
             r.insert(
                 "decode_steps".into(),
                 json!({"eager": s.eager, "direct": s.direct, "replay": s.replay}),
@@ -665,6 +700,9 @@ impl<D: Qwen4Device> Setup<'_, D> {
             req.stop_token_ids = stops.clone();
             let (out, _) = drive(&mut eng, vec![req])?;
             eng.executor().take();
+            // The walks are generated positions and the question may be shorter than a
+            // chunk, so health records the chunked rows without requiring any.
+            let chunked = eng.executor().chunked_rows();
             let reply = out.get(&1).cloned().unwrap_or_default();
             let paris = !answer.is_empty() && reply.windows(answer.len()).any(|w| w == answer);
             let name = profile.name();
@@ -692,6 +730,7 @@ impl<D: Qwen4Device> Setup<'_, D> {
                 .collect();
             r.insert("reply".into(), json!(reply));
             r.insert("paris".into(), json!(paris));
+            r.insert("chunked_rows".into(), json!(chunked));
             report.insert(name.into(), Value::Object(r));
         }
         Ok((Value::Object(report), fails))
@@ -752,6 +791,11 @@ impl<D: Qwen4Device> Setup<'_, D> {
                         "logit_rows": rows.len(), "vocab": self.sampleable}),
                     );
                 }
+                let chunked = self.chunked(profile, eng.executor())?;
+                report.insert(
+                    format!("{}_{k}_chunked_rows", profile.name()),
+                    json!(chunked),
+                );
             }
         }
         Ok((Value::Object(report), Vec::new()))
