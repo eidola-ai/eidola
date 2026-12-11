@@ -4999,6 +4999,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "image",
+ "libc",
  "pulldown-cmark 0.13.1",
  "ratex-font",
  "ratex-katex-fonts",
