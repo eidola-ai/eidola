@@ -203,6 +203,111 @@ pub fn is_reserved_tool_name(name: &str) -> bool {
     RESERVED_TOOL_NAMES.contains(&name)
 }
 
+// ---------------------------------------------------------------------------
+// Per-round bounds
+//
+// A round's tool calls come from the backend, and a compact completion can name
+// a great many of them: the response ceiling bounds the call list, not what
+// executing it produces. A call such as `read_post` turns a few dozen bytes of
+// arguments into a whole post, so unbounded, one round could expand into
+// gigabytes of results held in memory, written to the profile, and replayed in
+// the next request. These figures bound that work per round; the round cap
+// (`MAX_TURN_ROUNDS`) then bounds it per turn.
+// ---------------------------------------------------------------------------
+
+/// The most tool calls one round may request.
+///
+/// Models that call tools in parallel ask for a handful at a time, and the
+/// agent harnesses that lean on parallel calls hardest stay in the low dozens.
+/// A round over this is not one a model needs, so the turn fails as it does for
+/// any structurally unusable `tool_calls` — before anything is executed or
+/// persisted — rather than answering each surplus call.
+pub const MAX_CALLS_PER_ROUND: usize = 64;
+
+/// The most of one tool's result a round keeps; a longer result is cut, and
+/// says so.
+///
+/// Room for a long post read whole — around sixty thousand tokens — while no
+/// single call can take the round's whole budget.
+pub const RESULT_MAX_BYTES: usize = 256 << 10;
+
+/// The most all of one round's tool results may total.
+///
+/// Four maximal results: more than the context window of the models this app
+/// talks to, so a round that reaches it was never going to be read whole
+/// anyway. Calls left when it is spent are answered with a short error instead
+/// of being run, so the model can ask again next round for what it still needs.
+pub const ROUND_RESULT_BUDGET_BYTES: usize = 4 * RESULT_MAX_BYTES;
+
+/// The least budget a call must have left to be run: below this, the
+/// truncation notice would be most of what it could return.
+const MIN_RESULT_ROOM: usize = 1 << 10;
+
+/// What remains of one round's [`ROUND_RESULT_BUDGET_BYTES`].
+///
+/// The turn loop asks [`Self::can_run`] before executing each call and passes
+/// every result through [`Self::take`], so what a round retains, persists and
+/// replays never exceeds the budget, plus one short refusal per call it did
+/// not run.
+#[derive(Debug)]
+pub(crate) struct RoundBudget {
+    remaining: usize,
+}
+
+/// The result a call gets when its round's budget is spent: it was not
+/// executed, so a tool with effects had none.
+pub(crate) const NOT_RUN: &str = "error: not run — this round's tool results already reached \
+     the size limit for one round. Call it again in your next round if you still need it, or ask \
+     for less at a time.";
+
+impl RoundBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            remaining: ROUND_RESULT_BUDGET_BYTES,
+        }
+    }
+
+    /// Whether enough of the budget remains for another call to be run.
+    pub(crate) fn can_run(&self) -> bool {
+        self.remaining >= MIN_RESULT_ROOM
+    }
+
+    /// Bound `result` to [`RESULT_MAX_BYTES`] and to what remains, and charge
+    /// what is kept.
+    pub(crate) fn take(&mut self, result: String) -> String {
+        let kept = bound_result(result, RESULT_MAX_BYTES.min(self.remaining));
+        self.remaining = self.remaining.saturating_sub(kept.len());
+        kept
+    }
+}
+
+/// `text` cut to at most `max_bytes`, on a character boundary, ending in a
+/// notice that says how much of it is shown. Unchanged when it already fits.
+pub(crate) fn bound_result(mut text: String, max_bytes: usize) -> String {
+    let total = text.len();
+    if total <= max_bytes {
+        return text;
+    }
+    let notice = |kept: usize| {
+        format!(
+            "\n\n[Result truncated: only the first {kept} of its {total} bytes are shown. Tool \
+             results are limited in size, so the rest is not available here.]"
+        )
+    };
+    // `kept <= max_bytes`, so the notice for `max_bytes` is at least as long as
+    // the one finally written.
+    let reserve = notice(max_bytes).len();
+    let mut kept = max_bytes.saturating_sub(reserve);
+    while kept > 0 && !text.is_char_boundary(kept) {
+        kept -= 1;
+    }
+    text.truncate(kept);
+    text.push_str(&notice(kept));
+    // Only when `max_bytes` is shorter than the notice itself, which is ASCII.
+    text.truncate(max_bytes);
+    text
+}
+
 /// A trivial tool that returns its `text` argument verbatim.
 ///
 /// Ships with the registry so the loop is exercisable end-to-end before task
@@ -695,6 +800,52 @@ mod tests {
         reg.register(Arc::new(EchoTool));
         assert_eq!(reg.len(), 1);
         assert_eq!(reg.schemas().len(), 1);
+    }
+
+    #[test]
+    fn a_result_that_fits_is_kept_whole() {
+        let text = "Spring tides at syzygy.".to_string();
+        assert_eq!(bound_result(text.clone(), text.len()), text);
+        assert_eq!(bound_result(text.clone(), RESULT_MAX_BYTES), text);
+    }
+
+    /// A cut result stays within its bound, on a character boundary, and tells
+    /// the model how much of it is shown.
+    #[test]
+    fn a_long_result_is_cut_on_a_character_boundary_and_says_so() {
+        let text = "é".repeat(5_000);
+        for max in [300, 1_001, 4_096, 9_999] {
+            let cut = bound_result(text.clone(), max);
+            assert!(cut.len() <= max, "{} > {max}", cut.len());
+            let (head, notice) = cut.split_once("\n\n[").expect("a notice");
+            assert!(head.chars().all(|c| c == 'é'), "cut on a boundary");
+            assert_eq!(
+                notice,
+                format!(
+                    "Result truncated: only the first {} of its 10000 bytes are shown. Tool \
+                     results are limited in size, so the rest is not available here.]",
+                    head.len()
+                )
+            );
+        }
+        // Smaller than the notice: still within the bound.
+        assert!(bound_result(text, 10).len() <= 10);
+    }
+
+    #[test]
+    fn a_rounds_budget_is_charged_for_what_it_keeps() {
+        let mut budget = RoundBudget::new();
+        assert!(budget.can_run());
+        assert_eq!(budget.take("tide".into()), "tide");
+        let mut kept = 4;
+        while budget.can_run() {
+            kept += budget.take("x".repeat(RESULT_MAX_BYTES + 1)).len();
+        }
+        assert!(kept <= ROUND_RESULT_BUDGET_BYTES, "{kept}");
+        assert!(
+            kept > ROUND_RESULT_BUDGET_BYTES - MIN_RESULT_ROOM,
+            "the budget is spent before calls stop running: {kept}"
+        );
     }
 
     /// The creation time every synthetic followed post carries:
