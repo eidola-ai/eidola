@@ -61,6 +61,7 @@
 
 pub mod destinations;
 pub mod nix_uploads;
+pub mod pins;
 pub mod proxy;
 pub mod record;
 pub mod registry;

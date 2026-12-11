@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
+use eidola_input_mirror::pins::Pins;
 use eidola_input_mirror::record::{self, Recorder};
 use eidola_input_mirror::sigv4::Credentials;
 use eidola_input_mirror::spool::Spool;
@@ -81,6 +82,12 @@ struct ServeArgs {
     /// directory under the system temporary directory, removed on exit).
     #[arg(long)]
     work_dir: Option<PathBuf>,
+    /// The SHA-256 each `/http/` URL is pinned to where a request names no
+    /// pin of its own, one `<sha256> <url>` per line
+    /// (`scripts/check-containerfile-fetch.py --pins`). Content of a URL
+    /// pinned to nothing is served but never published.
+    #[arg(long)]
+    pins: Option<PathBuf>,
     #[command(flatten)]
     s3: S3Args,
 }
@@ -167,6 +174,10 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         Some(dir) => Spool::new(dir)?,
         None => Spool::private()?,
     };
+    let pins = match &args.pins {
+        Some(path) => Pins::load(path)?,
+        None => Pins::default(),
+    };
     let recorder = Recorder::create(&args.record)?;
     let upstreams = Upstreams {
         registry: args.registry,
@@ -184,7 +195,8 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         Some(dir) => {
             let store = DirStore::new(dir);
             run(
-                args.mode, store, spool, client, upstreams, recorder, listener, addr, shutdown,
+                args.mode, store, spool, client, upstreams, pins, recorder, listener, addr,
+                shutdown,
             )
             .await
         }
@@ -193,7 +205,8 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
             let store =
                 HttpStore::new(args.mirror_url, eidola_input_mirror::http_client()?, writer);
             run(
-                args.mode, store, spool, client, upstreams, recorder, listener, addr, shutdown,
+                args.mode, store, spool, client, upstreams, pins, recorder, listener, addr,
+                shutdown,
             )
             .await
         }
@@ -208,12 +221,14 @@ async fn run<S: Store>(
     spool: Spool,
     client: UpstreamClient,
     upstreams: Upstreams,
+    pins: Pins,
     recorder: Recorder,
     listener: tokio::net::TcpListener,
     addr: SocketAddr,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let proxy = Arc::new(Proxy::new(mode, store, spool, client, upstreams, recorder));
+    let proxy =
+        Arc::new(Proxy::new(mode, store, spool, client, upstreams, recorder).with_pins(pins));
     tracing::info!(%addr, mode = %proxy.mode(), "listening");
     axum::serve(listener, proxy.clone().router())
         .with_graceful_shutdown(shutdown)

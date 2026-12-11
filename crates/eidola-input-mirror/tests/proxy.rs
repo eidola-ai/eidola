@@ -16,6 +16,7 @@ use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use eidola_input_mirror::pins::Pins;
 use eidola_input_mirror::record::{Event, Recorder, Source, Summary};
 use eidola_input_mirror::sigv4;
 use eidola_input_mirror::spool::Spool;
@@ -227,30 +228,42 @@ struct Running<S> {
 }
 
 async fn start<S: Store>(mode: Mode, store: S, registry: Url) -> Running<S> {
-    start_with(
-        mode,
-        store,
-        Upstreams {
-            registry: registry.clone(),
-            crates_index: registry.clone(),
-            crates_download: registry.clone(),
-            nix_cache: registry,
-        },
-    )
-    .await
+    start_with(mode, store, all_at(registry)).await
+}
+
+/// Every upstream at `url`.
+fn all_at(url: Url) -> Upstreams {
+    Upstreams {
+        registry: url.clone(),
+        crates_index: url.clone(),
+        crates_download: url.clone(),
+        nix_cache: url,
+    }
 }
 
 async fn start_with<S: Store>(mode: Mode, store: S, upstreams: Upstreams) -> Running<S> {
+    start_pinned(mode, store, upstreams, Pins::default()).await
+}
+
+async fn start_pinned<S: Store>(
+    mode: Mode,
+    store: S,
+    upstreams: Upstreams,
+    pins: Pins,
+) -> Running<S> {
     let work = tempfile::tempdir().unwrap();
     let record = work.path().join("record.jsonl");
-    let proxy = Arc::new(Proxy::new(
-        mode,
-        store,
-        Spool::new(work.path().join("spool")).unwrap(),
-        upstream_client(),
-        upstreams,
-        Recorder::create(&record).unwrap(),
-    ));
+    let proxy = Arc::new(
+        Proxy::new(
+            mode,
+            store,
+            Spool::new(work.path().join("spool")).unwrap(),
+            upstream_client(),
+            upstreams,
+            Recorder::create(&record).unwrap(),
+        )
+        .with_pins(pins),
+    );
     let addr = listen_unlisted(proxy.clone().router()).await;
     Running {
         proxy,
@@ -325,6 +338,11 @@ fn url_pointer(url: &str) -> String {
     format!("cache/url/{}", sha256_hex(url))
 }
 
+/// The `/http/` request for `url` pinned to the SHA-256 of `content`.
+fn pinned(url: &str, content: &[u8]) -> String {
+    format!("/http/sha256:{}/{url}", sha256_hex(content))
+}
+
 // ── /http/ ──────────────────────────────────────────────────────────────────
 
 #[tokio::test]
@@ -340,7 +358,7 @@ async fn http_read_write_fills_the_mirror_and_mirror_only_replays_it() {
         dead_registry(),
     )
     .await;
-    let response = rw.get(&format!("/http/{url}")).await;
+    let response = rw.get(&pinned(&url, b"musl source")).await;
     assert_eq!(response.status(), 200);
     // Nothing that would make the mirror's answer differ from upstream's.
     assert!(response.headers().get(header::LAST_MODIFIED).is_none());
@@ -369,9 +387,12 @@ async fn http_read_write_fills_the_mirror_and_mirror_only_replays_it() {
         dead_registry(),
     )
     .await;
-    let response = mo.get(&format!("/http/{url}")).await;
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.bytes().await.unwrap(), &b"musl source"[..]);
+    // By its pin, and by its URL's pointer.
+    for request in [pinned(&url, b"musl source"), format!("/http/{url}")] {
+        let response = mo.get(&request).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap(), &b"musl source"[..]);
+    }
     assert_eq!(
         files.hits.load(Ordering::SeqCst),
         hits,
@@ -398,14 +419,18 @@ async fn http_upstream_first_follows_a_repinned_url() {
 
     files.set("/patch", b"first");
     assert_eq!(
-        rw.get(&format!("/http/{url}")).await.bytes().await.unwrap(),
+        rw.get(&pinned(&url, b"first")).await.bytes().await.unwrap(),
         &b"first"[..]
     );
     rw.proxy.drain().await;
 
     files.set("/patch", b"second");
     assert_eq!(
-        rw.get(&format!("/http/{url}")).await.bytes().await.unwrap(),
+        rw.get(&pinned(&url, b"second"))
+            .await
+            .bytes()
+            .await
+            .unwrap(),
         &b"second"[..]
     );
     rw.proxy.drain().await;
@@ -442,7 +467,7 @@ async fn http_read_through_falls_back_to_the_mirror_and_never_writes() {
         dead_registry(),
     )
     .await;
-    rw.get(&format!("/http/{cached}")).await;
+    rw.get(&pinned(&cached, b"cached bytes")).await;
     rw.proxy.drain().await;
     let before = keys(mirror.path());
 
@@ -453,7 +478,7 @@ async fn http_read_through_falls_back_to_the_mirror_and_never_writes() {
     )
     .await;
     // Upstream up: served from upstream, and not written.
-    let response = rt.get(&format!("/http/{fresh}")).await;
+    let response = rt.get(&pinned(&fresh, b"fresh bytes")).await;
     assert_eq!(response.bytes().await.unwrap(), &b"fresh bytes"[..]);
     // Upstream down: served from the mirror.
     files.down.store(true, Ordering::SeqCst);
@@ -626,7 +651,7 @@ async fn http_follows_redirects_between_permitted_upstreams() {
     )
     .await;
 
-    let response = rw.get(&format!("/http/{url}")).await;
+    let response = rw.get(&pinned(&url, b"from the CDN")).await;
     assert_eq!(response.status(), 200);
     assert_eq!(response.bytes().await.unwrap(), &b"from the CDN"[..]);
     rw.proxy.drain().await;
@@ -635,6 +660,168 @@ async fn http_follows_redirects_between_permitted_upstreams() {
         keys(mirror.path()),
         vec![format!("cache/sha256/{hex}"), url_pointer(&url)]
     );
+}
+
+// ── /http/ pins ─────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn http_unpinned_content_is_served_but_never_published() {
+    let (files, addr) = file_server().await;
+    files.set("/x", b"whatever upstream says");
+    let url = format!("http://{addr}/x");
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        dead_registry(),
+    )
+    .await;
+    let response = rw.get(&format!("/http/{url}")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.bytes().await.unwrap(),
+        &b"whatever upstream says"[..]
+    );
+    rw.proxy.drain().await;
+    assert_eq!(keys(mirror.path()), Vec::<String>::new());
+    let summary = rw.check().unwrap();
+    assert_eq!(summary.unpinned, [format!("/http/{url}")]);
+    assert_eq!(summary.uploaded, 0);
+}
+
+#[tokio::test]
+async fn http_content_not_matching_its_pin_is_neither_served_nor_published() {
+    let (files, addr) = file_server().await;
+    files.set("/x", b"substituted");
+    let url = format!("http://{addr}/x");
+    let request = pinned(&url, b"genuine");
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        dead_registry(),
+    )
+    .await;
+
+    // Not in the mirror either: a miss.
+    assert_eq!(rw.get(&request).await.status(), 502);
+    rw.proxy.drain().await;
+    assert_eq!(keys(mirror.path()), Vec::<String>::new());
+
+    // The mirror holds the pinned content (under no pointer): served from it.
+    let hex = sha256_hex(b"genuine");
+    std::fs::create_dir_all(mirror.path().join("cache/sha256")).unwrap();
+    std::fs::write(
+        mirror.path().join(format!("cache/sha256/{hex}")),
+        b"genuine",
+    )
+    .unwrap();
+    let response = rw.get(&request).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap(), &b"genuine"[..]);
+    rw.proxy.drain().await;
+    assert_eq!(keys(mirror.path()), [format!("cache/sha256/{hex}")]);
+
+    let summary = rw.check().unwrap();
+    let substituted = sha256_hex(b"substituted");
+    assert_eq!(
+        summary.mismatches,
+        [
+            (request.clone(), substituted.clone()),
+            (request, substituted)
+        ]
+    );
+    assert_eq!((summary.from_upstream, summary.from_mirror), (0, 1));
+}
+
+#[tokio::test]
+async fn http_mirror_only_serves_a_pin_and_never_a_pointer_to_other_content() {
+    let (files, addr) = file_server().await;
+    let url = format!("http://{addr}/x");
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        dead_registry(),
+    )
+    .await;
+    files.set("/x", b"old");
+    rw.get(&pinned(&url, b"old")).await;
+    rw.proxy.drain().await;
+    files.set("/x", b"new");
+    rw.get(&pinned(&url, b"new")).await;
+    rw.proxy.drain().await;
+
+    // The pointer names the newer content, and either pin finds its own.
+    let mo = start(
+        Mode::MirrorOnly,
+        DirStore::new(mirror.path()),
+        dead_registry(),
+    )
+    .await;
+    for content in [&b"old"[..], b"new"] {
+        let response = mo.get(&pinned(&url, content)).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap(), content);
+    }
+    // A pin the mirror does not hold is a miss, whatever the pointer names.
+    assert_eq!(mo.get(&pinned(&url, b"other")).await.status(), 404);
+    let error = mo.check().unwrap_err().to_string();
+    assert!(error.contains("not in the mirror"), "{error}");
+}
+
+#[tokio::test]
+async fn http_pins_file_pins_urls_requested_without_one() {
+    let (files, addr) = file_server().await;
+    files.set("/a.tar.gz", b"pinned source");
+    files.set("/b.tar.gz", b"changed source");
+    let a = format!("http://{addr}/a.tar.gz");
+    let b = format!("http://{addr}/b.tar.gz");
+    let pins = Pins::parse(&format!(
+        "{} {a}\n{} {b}\n",
+        sha256_hex(b"pinned source"),
+        sha256_hex(b"original source")
+    ))
+    .unwrap();
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start_pinned(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        all_at(dead_registry()),
+        pins,
+    )
+    .await;
+
+    let response = rw.get(&format!("/http/{a}")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(rw.get(&format!("/http/{b}")).await.status(), 502);
+    rw.proxy.drain().await;
+    let hex = sha256_hex(b"pinned source");
+    assert_eq!(
+        keys(mirror.path()),
+        vec![format!("cache/sha256/{hex}"), url_pointer(&a)]
+    );
+    let summary = rw.check().unwrap();
+    assert!(summary.unpinned.is_empty());
+    assert_eq!(summary.mismatches.len(), 1);
+}
+
+#[tokio::test]
+async fn http_malformed_pins_are_refused() {
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        dead_registry(),
+    )
+    .await;
+    for request in [
+        "/http/sha256:abc/https://example.org/x".to_owned(),
+        format!("/http/sha256:{}/https://example.org/x", "A".repeat(64)),
+        format!("/http/sha256:{}", "a".repeat(64)),
+    ] {
+        assert_eq!(rw.get(&request).await.status(), 400, "{request}");
+    }
 }
 
 // ── /crates/ ────────────────────────────────────────────────────────────────
@@ -1250,7 +1437,7 @@ async fn http_read_write_replaces_corrupt_mirror_content() {
         dead_registry(),
     )
     .await;
-    let response = rw.get(&format!("/http/{url}")).await;
+    let response = rw.get(&pinned(&url, b"musl source")).await;
     assert_eq!(response.bytes().await.unwrap(), &b"musl source"[..]);
     rw.proxy.drain().await;
     assert_eq!(read_key(mirror.path(), &key).unwrap(), b"musl source");
@@ -1426,7 +1613,7 @@ async fn r2_store_reads_publicly_and_writes_signed_puts() {
     )
     .await;
     assert_eq!(rw.proxy.mode(), Mode::ReadWrite);
-    rw.get(&format!("/http/{url}")).await;
+    rw.get(&pinned(&url, b"openssl source")).await;
     rw.proxy.drain().await;
     let hex = sha256_hex(b"openssl source");
     {
@@ -1471,7 +1658,9 @@ async fn r2_store_reads_publicly_and_writes_signed_puts() {
         dead_registry(),
     )
     .await;
-    let response = rw.get(&format!("/http/http://{files_addr}/other")).await;
+    let response = rw
+        .get(&pinned(&format!("http://{files_addr}/other"), b"other"))
+        .await;
     assert_eq!(response.bytes().await.unwrap(), &b"other"[..]);
     rw.proxy.drain().await;
     let summary = Summary::read(&rw.record).unwrap();

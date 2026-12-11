@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, OnceCell};
 
 use crate::destinations::UpstreamClient;
+use crate::pins::{Pins, is_sha256_hex};
 use crate::record::{Event, Recorder, Source};
 use crate::registry::Registry;
 use crate::spool::{Spool, Spooled};
@@ -103,6 +104,7 @@ pub struct Proxy<S> {
     upstreams: Upstreams,
     recorder: Recorder,
     uploads: Arc<Uploads>,
+    pins: Pins,
 }
 
 impl<S: Store> Proxy<S> {
@@ -133,7 +135,15 @@ impl<S: Store> Proxy<S> {
             client,
             recorder,
             uploads: Arc::default(),
+            pins: Pins::default(),
         }
+    }
+
+    /// The proxy, with `/http/` URLs pinned by `pins` where a request names
+    /// no pin of its own.
+    pub fn with_pins(mut self, pins: Pins) -> Self {
+        self.pins = pins;
+        self
     }
 
     /// The mode the proxy is running in.
@@ -182,11 +192,30 @@ impl<S: Store> Proxy<S> {
 
     // ── /http/ ───────────────────────────────────────────────────────────
 
-    async fn http(self: &Arc<Self>, target: String, head: bool) -> Response {
-        let request = format!("/http/{target}");
+    /// `GET`/`HEAD /http/<url>` or `/http/sha256:<hex>/<url>`: the URL's
+    /// content, held to the pin the request names, else to the pins file's
+    /// pins for the URL.
+    async fn http(self: &Arc<Self>, rest: String, head: bool) -> Response {
+        let request = format!("/http/{rest}");
+        let (pin, target) = match rest.strip_prefix("sha256:") {
+            Some(pinned) => match pinned.split_once('/') {
+                Some((hex, target)) if is_sha256_hex(hex) => {
+                    (Some(hex.to_owned()), target.to_owned())
+                }
+                _ => {
+                    return (StatusCode::BAD_REQUEST, "not /http/sha256:<hex>/<url>\n")
+                        .into_response();
+                }
+            },
+            None => (None, rest),
+        };
         match Url::parse(&target) {
             Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                self.serve_url(request, target, url, Lookup::Plain, head)
+                let pins = match pin {
+                    Some(pin) => vec![pin],
+                    None => self.pins.get(&url).to_vec(),
+                };
+                self.serve_url(request, target, url, Lookup::Plain, Some(&pins), head)
                     .await
             }
             _ => (StatusCode::BAD_REQUEST, "not an absolute http(s) URL\n").into_response(),
@@ -195,32 +224,52 @@ impl<S: Store> Proxy<S> {
 
     /// The content at `url`, which `target` writes as requested (the URL's
     /// mirror pointer is keyed by that spelling): fetched upstream outside
-    /// mirror-only mode, from the URL's pointer in the mirror when that fails
-    /// or in mirror-only mode. A miss answers `404` in mirror-only mode or
-    /// where upstream said the URL does not exist, `502` otherwise; `lookup`
-    /// says whether a `404` is a miss.
+    /// mirror-only mode, from the mirror when that fails or in mirror-only
+    /// mode. A miss answers `404` in mirror-only mode or where upstream said
+    /// the URL does not exist, `502` otherwise; `lookup` says whether a `404`
+    /// is a miss.
+    ///
+    /// `pins`, for `/http/`, holds the content to the SHA-256s the URL is
+    /// pinned to. Upstream content matching none of them is neither served
+    /// nor published, and the mirror is looked up by them rather than by the
+    /// URL's pointer; content of a URL pinned to nothing is served but never
+    /// published. Without `pins`, the content's consumer checks it (cargo
+    /// against `Cargo.lock`, Nix against signatures), and it is published as
+    /// fetched.
     async fn serve_url(
         self: &Arc<Self>,
         request: String,
         target: String,
         url: Url,
         lookup: Lookup,
+        pins: Option<&[String]>,
         head: bool,
     ) -> Response {
         let mut upstream_not_found = false;
         if self.mode != Mode::MirrorOnly {
             match self.fetch_url(url.clone()).await {
+                Ok(content)
+                    if pins.is_some_and(|p| !p.is_empty() && !p.contains(&content.sha256)) =>
+                {
+                    tracing::warn!(%request, sha256 = %content.sha256, "upstream content does not match its pin; trying the mirror");
+                    self.record(Event::Mismatch {
+                        request: request.clone(),
+                        sha256: content.sha256.clone(),
+                    });
+                }
                 Ok(content) => {
                     tracing::info!(%request, sha256 = %content.sha256, "served from upstream");
                     self.record(Event::Served {
-                        request,
+                        request: request.clone(),
                         source: Source::Upstream,
                         sha256: content.sha256.clone(),
                         size: content.len,
                         key: blob_key("cache", &content.sha256),
                         url: Some(target.clone()),
                     });
-                    if self.mode == Mode::ReadWrite {
+                    if pins.is_some_and(<[String]>::is_empty) {
+                        self.record(Event::Unpinned { request });
+                    } else if self.mode == Mode::ReadWrite {
                         let this = self.clone();
                         let stored = content.clone();
                         self.uploads.spawn(async move {
@@ -255,7 +304,11 @@ impl<S: Store> Proxy<S> {
                 "upstream failed and not in the mirror",
             )
         };
-        match self.mirror_url(&target).await {
+        let found = match pins {
+            Some(pins) if !pins.is_empty() => self.mirror_pinned(pins).await,
+            _ => self.mirror_url(&target).await,
+        };
+        match found {
             Ok(Some((key, content))) => {
                 tracing::info!(%request, %key, "served from the mirror");
                 self.record(Event::Served {
@@ -349,6 +402,16 @@ impl<S: Store> Proxy<S> {
     }
 
     // ── content ──────────────────────────────────────────────────────────
+
+    /// The content of the first of `pins` the mirror holds intact.
+    async fn mirror_pinned(&self, pins: &[String]) -> anyhow::Result<Option<(String, Spooled)>> {
+        for hex in pins {
+            if let Some(found) = self.mirror_blob(hex).await? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
 
     /// The content with SHA-256 `hex` from the first tier holding it intact.
     async fn mirror_blob(&self, hex: &str) -> anyhow::Result<Option<(String, Spooled)>> {

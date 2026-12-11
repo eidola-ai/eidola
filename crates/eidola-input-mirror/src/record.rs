@@ -31,8 +31,8 @@ pub enum Event {
     /// asked for without write credentials.
     Started { mode: Mode, requested: Mode },
     /// Content served in full. `key` is the mirror key it was read from, or
-    /// (from upstream) the content key it is stored under; `url` is the
-    /// upstream URL of a `/http/` request.
+    /// (from upstream) the content key it is stored under when it is
+    /// published; `url` is the upstream URL of a `/http/` request.
     Served {
         request: String,
         source: Source,
@@ -44,6 +44,12 @@ pub enum Event {
     },
     /// A tag (not digest) manifest passed through from upstream, unstored.
     Passthrough { request: String, status: u16 },
+    /// `/http/` content served from upstream for a URL pinned to nothing, and
+    /// so not published.
+    Unpinned { request: String },
+    /// `/http/` content upstream answered with that matches none of its URL's
+    /// pins: neither served nor published.
+    Mismatch { request: String, sha256: String },
     /// A request the proxy could not serve.
     Miss { request: String, reason: String },
     /// A narinfo no source has: an answer, not a miss (Nix asks for every
@@ -93,6 +99,8 @@ pub struct Summary {
     pub from_upstream: usize,
     pub passthrough: usize,
     pub absent: usize,
+    pub unpinned: Vec<String>,
+    pub mismatches: Vec<(String, String)>,
     pub uploaded: usize,
     pub misses: Vec<(String, String)>,
     pub upload_failures: Vec<(String, String)>,
@@ -122,6 +130,8 @@ impl Summary {
                 },
                 Event::Passthrough { .. } => summary.passthrough += 1,
                 Event::Absent { .. } => summary.absent += 1,
+                Event::Unpinned { request } => summary.unpinned.push(request),
+                Event::Mismatch { request, sha256 } => summary.mismatches.push((request, sha256)),
                 Event::Miss { request, reason } => summary.misses.push((request, reason)),
                 Event::Uploaded { .. } => summary.uploaded += 1,
                 Event::UploadFailed { key, error } => summary.upload_failures.push((key, error)),
@@ -142,11 +152,13 @@ pub fn check(path: &Path) -> anyhow::Result<Summary> {
         anyhow::bail!("{} records no start event", path.display());
     };
     eprintln!(
-        "input mirror ({mode}): {} served from the mirror, {} from upstream, {} passed through, {} absent, {} uploaded, {} upload failures, {} misses",
+        "input mirror ({mode}): {} served from the mirror, {} from upstream ({} unpinned), {} passed through, {} absent, {} not matching their pins, {} uploaded, {} upload failures, {} misses",
         summary.from_mirror,
         summary.from_upstream,
+        summary.unpinned.len(),
         summary.passthrough,
         summary.absent,
+        summary.mismatches.len(),
         summary.uploaded,
         summary.upload_failures.len(),
         summary.misses.len(),
@@ -159,6 +171,14 @@ pub fn check(path: &Path) -> anyhow::Result<Summary> {
     }
     for (key, error) in &summary.upload_failures {
         eprintln!("warning: upload of {key} failed: {error}");
+    }
+    for request in &summary.unpinned {
+        eprintln!("unpinned (served, not published): {request}");
+    }
+    for (request, sha256) in &summary.mismatches {
+        eprintln!(
+            "warning: upstream answered {request} with {sha256}, which matches none of its pins"
+        );
     }
     for (request, reason) in &summary.misses {
         eprintln!("miss: {request}: {reason}");

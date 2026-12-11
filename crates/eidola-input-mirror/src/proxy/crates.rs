@@ -58,6 +58,7 @@ impl<S: Store> Proxy<S> {
                     url.to_string(),
                     url,
                     Lookup::Tagged,
+                    None,
                     head,
                 )
                 .await
