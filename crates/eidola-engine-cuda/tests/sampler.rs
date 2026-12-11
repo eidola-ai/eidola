@@ -655,7 +655,7 @@ fn device_drafts_are_bounded_by_the_kernel() {
 /// ratio acceptance, even when the ordinary sample is another token.
 #[test]
 fn coupled_samples_ignore_width_batch_and_step_splits() {
-    use eidola_engine_cuda::qwen::sampler::{QwenSampler, accept_work_bytes};
+    use eidola_engine_cuda::qwen_sampler::{QwenSampler, accept_work_bytes};
 
     let Some(su) = setup() else { return };
     let gpu = &su.gpu;

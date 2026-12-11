@@ -331,6 +331,10 @@ async fn main() {
     };
     let url = url.trim_end_matches('/');
     let token = std::env::var("GATEWAY_TOKEN").unwrap_or_else(|_| fail("GATEWAY_TOKEN is not set"));
+    // The client speaks plain HTTP, but reqwest's features are unified across the
+    // workspace, where other crates select TLS without a built-in crypto provider, so the
+    // same provider they use is installed before a client is built.
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .build()

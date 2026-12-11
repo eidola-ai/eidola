@@ -16,17 +16,17 @@
 use eidola_engine::sampling::Stream;
 
 use super::super::abi::*;
-use super::super::attention::{Fa2Args, HEAD_DIM, PARTIAL_BYTES_PER_HEAD};
 use super::super::device::QwenDevice;
 use super::super::kernels::{
     AcceptLaunch, DN_SHORT_RUN, NORM_FUSED_PARTS_ROWS, NORM_FUSED_QUANT_ROWS, SampleArgs,
     fp8_splits, split_width,
 };
 use super::super::plan::{AttnAt, DrafterAt, Fa2At, ItemsAt, Layout, SAMPLE_WORDS, TargetAt};
-use super::super::sampler::{accept_work_bytes, sample_work_bytes};
 use super::super::weights::{AttentionW, DeltaNetW, LayerW, MixerW, ab_rows};
 use super::{Alloc, DRAFTER, QwenCudaExecutor, TARGET};
+use crate::fa2_d256::{Fa2Args, HEAD_DIM, PARTIAL_BYTES_PER_HEAD};
 use crate::mimo::attention::{AttnLayer, Partials, PlanView};
+use crate::qwen_sampler::{accept_work_bytes, sample_work_bytes};
 use crate::{CudaError, Result};
 
 /// The capacities the scratch is sized for.
@@ -57,8 +57,7 @@ pub(super) struct Caps {
     pub pad_o: usize,
     pub pad_h: usize,
     pub pad_t: usize,
-    /// Words of the largest table and read-back.
-    pub table: usize,
+    /// Words of the read-back.
     pub readback: usize,
     /// The exact attention's score stride, and FA2's partial rows.
     pub score_stride: usize,
@@ -69,7 +68,6 @@ pub(super) struct Caps {
 /// life (the graphs captured their addresses).
 pub(super) struct Scratch {
     pub caps: Caps,
-    pub table: Alloc,
     pub readback: Alloc,
     pub h: Alloc,
     pub x: Alloc,
@@ -210,7 +208,6 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
             dev.upload(sink.addr, &inf)?;
         }
         Ok(Scratch {
-            table: a(c.table.max(64) * 4)?,
             readback: a(c.readback * 4)?,
             h: a(rows * hid * 2)?,
             x: a(rows * hid * 2)?,
@@ -303,7 +300,6 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         let fast = self.dev.profile() == super::QwenProfile::Fast;
         let kmax = self.k_max();
         vec![
-            (s.table.addr, c.table.max(64) * 4),
             (s.readback.addr, c.readback * 4),
             (s.h.addr, rows * hid * 2),
             (s.x.addr, rows * hid * 2),
@@ -399,7 +395,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     }
 
     fn tw(&self, a: super::super::plan::Arr) -> u64 {
-        self.table_base.get() + 4 * a.at as u64
+        self.table.base() + 4 * a.at as u64
     }
 
     /// One row-copy launch over `bufs` (address, rows) of `width` words.
@@ -458,12 +454,12 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         let s = &self.scratch;
         let cd4 = self.dims.conv_dim() as usize * 4;
         let off = dn * self.layer_bytes();
-        let states = self.cfg.state_buffers as usize * self.image_stride;
-        let live = self.slot_count() * self.image_stride;
+        let states = self.cfg.state_buffers as usize * self.pools.image_stride;
+        let live = self.slot_count() * self.pools.image_stride;
         let tail = self.tail_layer_rows() * cd4;
         [
             (
-                self.states.addr + off as u64,
+                self.pools.states.addr + off as u64,
                 Self::words(states - off, cd4),
             ),
             (self.live.addr + off as u64, Self::words(live - off, cd4)),
@@ -495,8 +491,8 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     fn hid_bufs(&self, dst: u64, dst_rows: usize) -> [(u64, u64); 6] {
         let s = &self.scratch;
         let c = &s.caps;
-        let (taps, tap_rows) = match self.pools.get(DRAFTER).and_then(|p| p.taps.as_ref()) {
-            Some(t) => (t.addr, self.cfg.num_blocks as u64 + 1),
+        let (taps, tap_rows) = match self.pools.kv.get(DRAFTER).and_then(|p| p.planes.first()) {
+            Some(t) => (t.data.addr, self.cfg.num_blocks as u64 + 1),
             None => (0, 0),
         };
         let k1 = self.cfg.draft_tokens as usize + 1;
@@ -615,9 +611,10 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
         }
         let taps = self
             .pools
+            .kv
             .get(DRAFTER)
-            .and_then(|p| p.taps.as_ref())
-            .map_or(0, |t| t.addr);
+            .and_then(|p| p.planes.first())
+            .map_or(0, |t| t.data.addr);
         if l.keep.items > 0 {
             self.copies(
                 &l.keep,
@@ -1141,7 +1138,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
                 eps: d.eps,
                 ..NormParams::default()
             };
-        let pool = &self.pools[group];
+        let pool = &self.pools.kv[group];
         let kvp = KvWriteParams {
             k: s.kr.addr,
             v: vv,
@@ -1226,7 +1223,7 @@ impl<D: QwenDevice> QwenCudaExecutor<D> {
     fn fa2(&self, f: &Fa2At, group: usize, layer: u32) -> Result<()> {
         let s = &self.scratch;
         let d = &self.dims;
-        let pool = &self.pools[group];
+        let pool = &self.pools.kv[group];
         let w = u64::from(d.kv_width());
         let bs = u64::from(self.cfg.block_size);
         let el = |e: u64| u32::try_from(e).map_err(|_| CudaError::new("a page stride past u32"));

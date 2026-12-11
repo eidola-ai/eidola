@@ -112,6 +112,7 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
             sampling: SamplingParams::greedy(),
             max_tokens,
             required_cached_tokens: 0,
+            generated_spans: Vec::new(),
             stop_token_ids: Vec::new(),
             cache: CacheScope::Private,
         })
@@ -191,7 +192,7 @@ fn cached(v: &Value) -> u64 {
 fn the_dev_model_is_qwen35() {
     let model = qwen35_loaded();
     assert_eq!(model.architecture(), Architecture::Qwen35Dense2B);
-    assert_eq!(model.format(), ChatFormat::Qwen3_5);
+    assert_eq!(model.format(), Some(ChatFormat::Qwen3_5));
     let config = model.qwen_config().unwrap();
     assert_eq!(
         (config.weights, config.tie_word_embeddings),

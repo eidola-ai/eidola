@@ -119,9 +119,10 @@ impl KvGroupSpec {
 pub const NULL_STATE: u32 = 0;
 
 /// A set of layers whose dependence on the past is a state of fixed size per sequence (a
-/// linear-attention recurrence and its short convolution's last inputs), held on one
-/// logical device. Every state group shares one buffer id space: buffer `b` names `b`'s
-/// part in every group.
+/// linear-attention recurrence and its short convolution's last inputs, or a short
+/// convolution's history over an injected embedding), held on one logical device. Every
+/// state group shares one buffer id space: buffer `b` names `b`'s part in every group,
+/// and maintenance acts on every part at once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StateGroupSpec {
     /// Human-readable name (diagnostics only).

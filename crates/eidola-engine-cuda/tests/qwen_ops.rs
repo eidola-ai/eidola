@@ -993,7 +993,7 @@ fn sampler_params() -> Vec<eidola_engine::sampling::SamplingParams> {
 fn qwen_sampler(dev: &CudaDevice, seed: u64) -> Result<String, String> {
     use eidola_engine::sampling::{self, Logits, Stream};
     use eidola_engine_cuda::qwen::kernels::{QwenKernels, SampleArgs};
-    use eidola_engine_cuda::qwen::sampler::sample_work_bytes;
+    use eidola_engine_cuda::qwen_sampler::sample_work_bytes;
     use eidola_engine_cuda::sampler::SampleRow;
     use qwen_common::{Lcg, buf, read, zeros};
 
@@ -1148,7 +1148,7 @@ fn qwen_sampler(dev: &CudaDevice, seed: u64) -> Result<String, String> {
 fn qwen_sampler_non_finite(dev: &CudaDevice, seed: u64) -> Result<String, String> {
     use eidola_engine::sampling::{self, Logits, SamplingParams, Stream};
     use eidola_engine_cuda::qwen::kernels::{QwenKernels, SampleArgs};
-    use eidola_engine_cuda::qwen::sampler::sample_work_bytes;
+    use eidola_engine_cuda::qwen_sampler::sample_work_bytes;
     use eidola_engine_cuda::sampler::{STATUS_NON_FINITE, SampleRow};
     use qwen_common::{Lcg, buf, read, zeros};
 
@@ -1287,7 +1287,7 @@ fn qwen_sampler_non_finite(dev: &CudaDevice, seed: u64) -> Result<String, String
 fn qwen_accept(dev: &CudaDevice, seed: u64) -> Result<String, String> {
     use eidola_engine::sampling::{self, Logits, SamplingParams};
     use eidola_engine_cuda::qwen::kernels::{AcceptLaunch, QwenKernels};
-    use eidola_engine_cuda::qwen::sampler::accept_work_bytes;
+    use eidola_engine_cuda::qwen_sampler::accept_work_bytes;
     use eidola_engine_cuda::sampler::{STATUS_BAD_TOKEN, SampleRow};
     use qwen_common::{Lcg, buf, read, zeros};
 

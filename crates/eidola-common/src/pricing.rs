@@ -17,8 +17,9 @@
 //!   charged the fee and nothing else ([`refused_charge`]).
 //! - **The prompt**, priced one of two ways ([`Prompt`]):
 //!   - *counted*: the shared byte contract's chargeable tokens
-//!     ([`crate::chargeable_prompt_tokens`]) at the prompt rate, charged at
-//!     the engine's reported count clamped to that number;
+//!     ([`crate::chargeable_prompt_tokens`]), capped at the model's context
+//!     length ([`Prompt::counted`]), at the prompt rate, charged at the
+//!     engine's reported count clamped to that number;
 //!   - *declared*: the client states how many of the prompt's leading tokens
 //!     an engine holds in its prefix cache and how many more the prompt may
 //!     run to ([`crate::engine_protocol::CachedPrefix`]). The cached tokens
@@ -167,8 +168,9 @@ impl TokenPricing {
 /// How a request's prompt is priced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Prompt {
-    /// By the byte contract: at most `chargeable_tokens`
-    /// ([`crate::chargeable_prompt_tokens`]) at the prompt rate.
+    /// By the byte contract: at most `chargeable_tokens` at the prompt rate,
+    /// the request's [`crate::chargeable_prompt_tokens`] capped at the model's
+    /// context window. Built by [`Prompt::counted`].
     Counted { chargeable_tokens: u64 },
     /// By the client's declaration: `cached_tokens` at the cached rate and at
     /// most `new_tokens` more at the prompt rate.
@@ -176,6 +178,27 @@ pub enum Prompt {
 }
 
 impl Prompt {
+    /// A prompt priced by the byte contract, to a model whose context window
+    /// is `context_length` tokens: its `chargeable_tokens`
+    /// ([`crate::chargeable_prompt_tokens`]) capped at that window.
+    ///
+    /// The byte contract over-counts tokens, often several times over for a
+    /// long prompt, while an engine refuses a prompt longer than its model's
+    /// window before computing anything. A charge clamps the reported count to
+    /// [`Self::token_limit`], so the cap removes from the hold only what no
+    /// answered request could be charged, and the hold stays at least every
+    /// charge. The client and the gateway both build a counted prompt here,
+    /// from the same catalog row, so they cannot bound it differently.
+    pub const fn counted(chargeable_tokens: u64, context_length: u64) -> Self {
+        Prompt::Counted {
+            chargeable_tokens: if chargeable_tokens < context_length {
+                chargeable_tokens
+            } else {
+                context_length
+            },
+        }
+    }
+
     /// The most prompt tokens this pricing covers. A prompt reported longer is
     /// charged as this many; a declared prompt longer than this is refused by
     /// the engine before it runs.
@@ -601,6 +624,81 @@ mod tests {
         assert_eq!(prompt.token_limit(), u64::MAX);
         let hold = token_hold(&rates, prompt, u64::MAX).unwrap();
         assert!(hold > 0);
+    }
+
+    #[test]
+    fn a_counted_bound_is_capped_at_the_context_window() {
+        assert_eq!(
+            Prompt::counted(1_000, 8_192),
+            Prompt::Counted {
+                chargeable_tokens: 1_000
+            }
+        );
+        for bound in [8_192, 8_193, u64::MAX] {
+            assert_eq!(Prompt::counted(bound, 8_192).token_limit(), 8_192);
+        }
+    }
+
+    /// Qwen4-35B-A3B as its catalog row prices it: a 1,048,576-token window,
+    /// a 65,536-token output ceiling and two prompt tiers. About 900,000 real
+    /// tokens of prompt count far past the window by the byte contract; held
+    /// at the window, the request holds what one at exactly the window holds,
+    /// under one standard credential, and no charge passes it.
+    #[test]
+    fn an_over_window_byte_bound_holds_what_the_window_holds() {
+        const CONTEXT: u64 = 1_048_576;
+        const CEILING: u64 = 65_536;
+        let tier = |prompt_tokens_gte, prompt, cached, completion| PromptTier {
+            prompt_tokens_gte,
+            rates: TokenRates {
+                prompt,
+                cached_prompt: Some(cached),
+                completion,
+            },
+        };
+        let base = TokenRates {
+            prompt: 60_000,
+            cached_prompt: Some(3_000),
+            completion: 360_000,
+        };
+        let pricing = TokenPricing::new(
+            base,
+            &[
+                tier(131_072, 410_000, 20_500, 910_000),
+                tier(524_288, 630_000, 31_500, 1_630_000),
+            ],
+        )
+        .unwrap();
+        let messages = [serde_json::json!({"role": "user", "content": "hello ".repeat(900_000)})];
+        let bound = crate::prompt_charge(&messages, None).chargeable_prompt_tokens();
+        assert!(bound > 3 * CONTEXT, "{bound}");
+        let prompt = Prompt::counted(bound, CONTEXT);
+        let at_window = Prompt::Counted {
+            chargeable_tokens: CONTEXT,
+        };
+        assert_eq!(prompt, at_window);
+        let hold = pricing.hold(prompt, CEILING).unwrap();
+        assert_eq!(Some(hold), pricing.hold(at_window, CEILING));
+        // 1,048,576 × 0.63 = 660,603; 65,536 × 1.63 = 106,824.
+        assert_eq!(hold, FEE + 660_603 + 106_824);
+        assert!(hold < 1_000_000);
+        // Uncapped, the same request would hold more than two credentials.
+        let uncapped = Prompt::Counted {
+            chargeable_tokens: bound,
+        };
+        assert!(pricing.hold(uncapped, CEILING).unwrap() > 2_000_000);
+        for reported in [0, 131_072, 524_288, 900_000, CONTEXT, CONTEXT + 1, u64::MAX] {
+            for completion in [0, CEILING, u64::MAX] {
+                let charge = pricing
+                    .charge(prompt, CEILING, reported, completion)
+                    .unwrap();
+                assert!((FEE..=hold).contains(&charge), "{reported} {completion}");
+            }
+        }
+        assert_eq!(
+            pricing.charge(prompt, CEILING, u64::MAX, u64::MAX),
+            Some(hold)
+        );
     }
 
     #[test]

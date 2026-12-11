@@ -21,8 +21,11 @@
 //    histogram.
 // 2. `eidola_qwen_sample_exp` (a block a chunk of a row): e_i = det_exp(l_i/t
 //    - l_top/t) into the row's distribution, and the chunk's pinned sum.
-// 3. `eidola_qwen_sample_norm` (a block a chunk of a row): the chunk sums
-//    added in order into the softmax's denominator, p_i = e_i / sum in place
+// 3. `eidola_qwen_sample_norm` (a block a chunk, four adjacent chunks for
+//    greedy rows in multi-row launches): the chunk sums
+//    added in order into the softmax's denominator (or, in launches of many
+//    rows, `eidola_qwen_sample_total` adds them once a row beforehand and
+//    `eidola_qwen_sample_norm_total` reads that sum), p_i = e_i / sum in place
 //    (a greedy row's one-hot instead), the chunk's pinned sum of p, and a
 //    filtering row's histogram of p by its top twelve bits below the sign.
 // 4. `eidola_qwen_sample_pick` (a block a row): an unfiltered row draws by
@@ -264,6 +267,23 @@ __device__ uint32_t last_positive(Val val, uint32_t n, Red& sh) {
     if (val(i) > 0.0) last = i;
   }
   return static_cast<uint32_t>(block_max_u64(last, sh));
+}
+
+// The sum of `v[0 .. len)` from +0, left to right (the pinned order): each
+// batch of loads is issued before the dependent additions that consume it.
+__device__ __forceinline__ double ordered_sum(const double* v, uint32_t len) {
+  constexpr uint32_t kAhead = 16;
+  double s = 0.0;
+  uint32_t j = 0;
+  for (; j + kAhead <= len; j += kAhead) {
+    double x[kAhead];
+#pragma unroll
+    for (uint32_t k = 0; k < kAhead; ++k) x[k] = v[j + k];
+#pragma unroll
+    for (uint32_t k = 0; k < kAhead; ++k) s = __dadd_rn(s, x[k]);
+  }
+  for (; j < len; ++j) s = __dadd_rn(s, v[j]);
+  return s;
 }
 
 // sample_from(values, u) given the pinned chunk sums of `values`: the chunks
@@ -592,7 +612,9 @@ struct QwSampleWork {
   double psum[kMaxChunks];  // chunk sums of p
   uint32_t hist[kBins];     // p's level-0 histogram (filtering rows)
   uint32_t top;             // the logits' argmax
-  uint32_t reserved[31];
+  uint32_t reserved0;
+  double total;             // the chunk sums of the exponentials added in order
+  uint32_t reserved[28];
 };
 static_assert(sizeof(QwSampleWork) == 20608, "host mirror layout");
 
@@ -660,11 +682,29 @@ extern "C" __global__ void __launch_bounds__(kChunkThreads)
 }
 EIDOLA_KERNEL_META(eidola_qwen_sample_exp, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
 
-// 3. Chunk `blockIdx.x` of row `blockIdx.y`: p = e / sum (the chunk sums added
-// in order), a greedy row's one-hot instead; p's pinned chunk sum; and a
-// filtering row's histogram.
+// Row `blockIdx.x`: the chunk sums of the exponentials added in order (the
+// softmax's denominator, as `sample_norm` adds them), for every norm block of
+// the row to read.
 extern "C" __global__ void __launch_bounds__(kChunkThreads)
-    eidola_qwen_sample_norm(uint32_t n, const EidolaSampleRow* __restrict__ rows,
+    eidola_qwen_sample_total(uint32_t n, const EidolaSampleRow* __restrict__ rows,
+                             QwSampleWork* __restrict__ work) {
+  __shared__ double sums[kMaxChunks];
+  const uint32_t r = blockIdx.x;
+  if (rows[r].temperature <= 0.0f) return;
+  QwSampleWork& w = work[r];
+  const uint32_t chunks = chunks_of(n);
+  for (uint32_t k = threadIdx.x; k < chunks; k += kChunkThreads) sums[k] = w.esum[k];
+  __syncthreads();
+  if (threadIdx.x == 0) w.total = ordered_sum(sums, chunks);
+}
+EIDOLA_KERNEL_META(eidola_qwen_sample_total, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
+
+// 3. Chunk `blockIdx.x` of row `blockIdx.y`: p = e / sum (the chunk sums added
+// in order, or with kTotal the row's sum `eidola_qwen_sample_total` added), a
+// greedy row's one-hot instead; p's pinned chunk sum; and a filtering row's
+// histogram.
+template <uint32_t kGreedyChunks, bool kTotal = false>
+__device__ __forceinline__ void sample_norm(uint32_t n, const EidolaSampleRow* __restrict__ rows,
                             double* __restrict__ probs, QwSampleWork* __restrict__ work) {
   __shared__ double pv[kChunk];
   __shared__ uint32_t hist[kBins];
@@ -677,15 +717,37 @@ extern "C" __global__ void __launch_bounds__(kChunkThreads)
   const uint32_t len = min(kChunk, n - lo);
   if (row.temperature <= 0.0f) {
     const uint32_t top = w.top;
-    for (uint32_t j = threadIdx.x; j < len; j += kChunkThreads) p[lo + j] = lo + j == top ? 1.0 : 0.0;
+    if constexpr (kGreedyChunks == 0) {
+      for (uint32_t j = threadIdx.x; j < len; j += kChunkThreads)
+        p[lo + j] = lo + j == top ? 1.0 : 0.0;
+    } else {
+      const bool grouped = gridDim.y >= 4;
+      if (grouped && c % kGreedyChunks != 0) return;
+      const uint32_t count = min(kChunk * (grouped ? kGreedyChunks : 1u), n - lo);
+      if (reinterpret_cast<uint64_t>(p + lo) % 16 == 0) {
+        for (uint32_t j = 2 * threadIdx.x; j < count; j += 2 * kChunkThreads) {
+          const double x = lo + j == top ? 1.0 : 0.0;
+          if (j + 1 < count) {
+            const double y = lo + j + 1 == top ? 1.0 : 0.0;
+            *reinterpret_cast<double2*>(p + lo + j) = make_double2(x, y);
+          } else p[lo + j] = x;
+        }
+      } else {
+        for (uint32_t j = threadIdx.x; j < count; j += kChunkThreads)
+          p[lo + j] = lo + j == top ? 1.0 : 0.0;
+      }
+    }
     return;
   }
   const bool filter = filtering(row);
-  if (threadIdx.x == 0) {
+  if constexpr (kTotal) {
+    if (threadIdx.x == 0) total_sh = w.total;
+  } else {
+    // The row's chunk sums staged at once, then added in chunk order.
     const uint32_t chunks = chunks_of(n);
-    double total = 0.0;
-    for (uint32_t k = 0; k < chunks; ++k) total = __dadd_rn(total, w.esum[k]);
-    total_sh = total;
+    for (uint32_t k = threadIdx.x; k < chunks; k += kChunkThreads) pv[k] = w.esum[k];
+    __syncthreads();
+    if (threadIdx.x == 0) total_sh = ordered_sum(pv, chunks);
   }
   if (filter) {
     for (uint32_t b = threadIdx.x; b < kBins; b += kChunkThreads) hist[b] = 0;
@@ -703,26 +765,162 @@ extern "C" __global__ void __launch_bounds__(kChunkThreads)
     }
   }
   __syncthreads();
-  if (threadIdx.x == 0) {
-    double s = 0.0;
-    for (uint32_t j = 0; j < len; ++j) s = __dadd_rn(s, pv[j]);
-    w.psum[c] = s;
-  }
+  if (threadIdx.x == 0) w.psum[c] = ordered_sum(pv, len);
   if (filter) {
     for (uint32_t b = threadIdx.x; b < kBins; b += kChunkThreads) {
       if (hist[b] != 0) atomicAdd(&w.hist[b], hist[b]);
     }
   }
 }
+// A greedy block writes four adjacent chunks with paired stores; its neighbors
+// return. Non-greedy rows retain their chunk boundaries and ordered sums.
+extern "C" __global__ void __launch_bounds__(kChunkThreads)
+    eidola_qwen_sample_norm(uint32_t n, const EidolaSampleRow* rows,
+                            double* probs, QwSampleWork* work) {
+  sample_norm<4>(n, rows, probs, work);
+}
 EIDOLA_KERNEL_META(eidola_qwen_sample_norm, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
+
+// `eidola_qwen_sample_norm` over the rows' sums `eidola_qwen_sample_total` added.
+extern "C" __global__ void __launch_bounds__(kChunkThreads)
+    eidola_qwen_sample_norm_total(uint32_t n, const EidolaSampleRow* rows,
+                                  double* probs, QwSampleWork* work) {
+  sample_norm<4, true>(n, rows, probs, work);
+}
+EIDOLA_KERNEL_META(eidola_qwen_sample_norm_total, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
+
+extern "C" __global__ void __launch_bounds__(kChunkThreads)
+    eidola_qwen_sample_norm_reference(uint32_t n, const EidolaSampleRow* rows,
+                                      double* probs, QwSampleWork* work) {
+  sample_norm<0>(n, rows, probs, work);
+}
+EIDOLA_KERNEL_META(eidola_qwen_sample_norm_reference, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
+
+
+// A small-row selection's integer work and unordered candidates. The first two
+// histogram digits resolve ordinary top-k rows; a deeper or tied boundary keeps
+// the original picker. Candidate sorting below removes the gather's atomic order.
+struct QwPickWork {
+  uint64_t key[kCap];
+  uint32_t id[kCap];
+  uint32_t hist[kBins];
+  uint64_t prefix;
+  uint64_t floor;
+  uint32_t above;
+  uint32_t state;  // 0: original picker, 1: refine, 2: gather
+  uint32_t count;
+  uint32_t reserved;
+  double mass;
+};
+static_assert(sizeof(QwPickWork) == 41000, "host mirror layout");
+
+// One block selects a histogram digit. All counts and thresholds are integers;
+// the mass check is the original picker's ordered sum of the same chunk sums.
+extern "C" __global__ void __launch_bounds__(kThreads)
+    eidola_qwen_sample_pick_prepare(uint32_t n, const EidolaSampleRow* rows,
+                                    const QwSampleWork* work, QwPickWork* scratch,
+                                    uint32_t level) {
+  __shared__ Red sh;
+  __shared__ uint32_t hist[kBins];
+  __shared__ double sums[kMaxChunks];
+  const uint32_t r = blockIdx.x;
+  QwPickWork& dst = scratch[r];
+  const EidolaSampleRow row = rows[r];
+  if (level == 0) {
+    if (threadIdx.x == 0) {
+      dst.state = 0;
+      dst.count = 0;
+    }
+    if (row.temperature <= 0.0f || row.top_k == 0 || row.top_k >= n || row.top_k > kCap)
+      return;
+    for (uint32_t c = threadIdx.x; c < chunks_of(n); c += kThreads)
+      sums[c] = work[r].psum[c];
+    for (uint32_t b = threadIdx.x; b < kBins; b += kThreads) {
+      hist[b] = work[r].hist[b];
+      dst.hist[b] = 0;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      sh.result = ordered_sum(sums, chunks_of(n));
+      dst.mass = sh.result;
+    }
+    __syncthreads();
+    if (!(sh.result > 0.0) || isinf(sh.result)) return;
+  } else {
+    if (dst.state != 1) return;
+    for (uint32_t b = threadIdx.x; b < kBins; b += kThreads) hist[b] = dst.hist[b];
+    __syncthreads();
+  }
+  const uint32_t above = level == 0 ? 0 : dst.above;
+  const uint64_t prefix = level == 0 ? 0 : dst.prefix;
+  select_bin(hist, kBins, row.top_k - above, sh);
+  if (threadIdx.x == 0) {
+    const uint64_t next = (prefix << 12) | sh.sel[0];
+    // A finer integer threshold can discard only ranks beyond top_k. Keep a
+    // short list even when the first digit already fits the sorting capacity.
+    const uint32_t cap = level == 0 ? max(row.top_k, 64u) : kCap;
+    if (above + sh.sel[1] <= cap) {
+      dst.floor = next << level_shift(level);
+      dst.state = 2;
+    } else {
+      dst.prefix = next;
+      dst.above = above + sh.sel[2];
+      dst.state = level == 0 ? 1 : 0;
+    }
+  }
+}
+EIDOLA_KERNEL_META(eidola_qwen_sample_pick_prepare, kThreads, 1, 1, 0, 1, 1, 1, 0);
+
+// Chunk blocks count the second digit of the selected first-digit bin.
+extern "C" __global__ void __launch_bounds__(kChunkThreads)
+    eidola_qwen_sample_pick_histogram(uint32_t n, const double* probs, QwPickWork* scratch) {
+  const uint32_t r = blockIdx.y, lo = blockIdx.x * kChunk;
+  QwPickWork& dst = scratch[r];
+  if (dst.state != 1) return;
+  __shared__ uint32_t hist[kBins];
+  for (uint32_t b = threadIdx.x; b < kBins; b += kChunkThreads) hist[b] = 0;
+  __syncthreads();
+  const double* p = probs + static_cast<uint64_t>(r) * n;
+  for (uint32_t j = threadIdx.x; j < kChunk && lo + j < n; j += kChunkThreads) {
+    const uint64_t key = to_bits(p[lo + j]);
+    if ((key >> kTopShift) == dst.prefix) atomicAdd(&hist[digit(key, 38, 12)], 1u);
+  }
+  __syncthreads();
+  for (uint32_t b = threadIdx.x; b < kBins; b += kChunkThreads) {
+    if (hist[b] != 0) atomicAdd(&dst.hist[b], hist[b]);
+  }
+}
+EIDOLA_KERNEL_META(eidola_qwen_sample_pick_histogram, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
+
+// Gather the threshold's candidates and clear the distribution in the same
+// coalesced pass. A fallback row is left untouched for the original picker.
+extern "C" __global__ void __launch_bounds__(kChunkThreads)
+    eidola_qwen_sample_pick_gather(uint32_t n, double* probs, QwPickWork* scratch) {
+  const uint32_t r = blockIdx.y, lo = blockIdx.x * kChunk;
+  QwPickWork& dst = scratch[r];
+  if (dst.state != 2) return;
+  double* p = probs + static_cast<uint64_t>(r) * n;
+  for (uint32_t j = threadIdx.x; j < kChunk && lo + j < n; j += kChunkThreads) {
+    const uint64_t key = to_bits(p[lo + j]);
+    if (key >= dst.floor) {
+      const uint32_t at = atomicAdd(&dst.count, 1u);
+      if (at < kCap) {
+        dst.key[at] = key;
+        dst.id[at] = lo + j;
+      }
+    }
+    p[lo + j] = 0.0;
+  }
+}
+EIDOLA_KERNEL_META(eidola_qwen_sample_pick_gather, kChunkThreads, 1, 1, 0, 1, 1, 1, 0);
 
 // 4. Row `blockIdx.x`: an unfiltered row's draw; a filtering row's selection,
 // distribution and draw.
-extern "C" __global__ void __launch_bounds__(kThreads)
-    eidola_qwen_sample_pick(uint32_t n, const EidolaSampleRow* __restrict__ rows,
+template <bool kPrepared>
+__device__ __forceinline__ void sample_pick(uint32_t n, const EidolaSampleRow* __restrict__ rows,
                             uint32_t draw_stream, double* __restrict__ probs,
                             uint32_t* __restrict__ tokens, QwSampleWork* __restrict__ work,
-                            uint32_t* __restrict__ status) {
+                            uint32_t* __restrict__ status, const QwPickWork* prepared) {
   __shared__ Red sh;
   __shared__ PickShared sm;
   const uint32_t r = blockIdx.x;
@@ -737,21 +935,23 @@ extern "C" __global__ void __launch_bounds__(kThreads)
 
   if (!filtering(row)) {
     if (draw) {
-      const uint32_t token = draw_by_sums(pval, w.psum, n, u, sh, sm.chunk);
+      // The chunk sums staged past the staging area draw_by_sums uses: its scan
+      // reads them one at a time.
+      for (uint32_t c = threadIdx.x; c < chunks; c += kThreads) sm.f.run_sum[c] = w.psum[c];
+      __syncthreads();
+      const uint32_t token = draw_by_sums(pval, sm.f.run_sum, n, u, sh, sm.chunk);
       if (threadIdx.x == 0) tokens[r] = bounded(token, n, status);
     }
     return;
   }
 
+  const bool parallel = kPrepared && prepared[r].state == 2;
   Picked& f = sm.f;
   const bool has_k = row.top_k > 0 && row.top_k < n;
   const uint32_t keep_k = has_k ? row.top_k : n;
   // The pinned sum of every p: the chunk sums in order.
-  if (threadIdx.x == 0) {
-    double total = 0.0;
-    for (uint32_t c = 0; c < chunks; ++c) total = __dadd_rn(total, w.psum[c]);
-    sh.result = total;
-  }
+  if (threadIdx.x == 0)
+    sh.result = parallel ? prepared[r].mass : ordered_sum(w.psum, chunks);
   for (uint32_t b = threadIdx.x; b < kBins; b += kThreads) f.u.hist[b] = w.hist[b];
   __syncthreads();
   const double mass_all = sh.result;
@@ -779,6 +979,7 @@ extern "C" __global__ void __launch_bounds__(kThreads)
   bool tie = false;
   uint64_t tie_key = 0;
   uint32_t tie_take = 0;
+  if (!parallel) {
   if (has_k) {
     if (keep_k > kCap) {
       slow = true;
@@ -860,8 +1061,18 @@ extern "C" __global__ void __launch_bounds__(kThreads)
     slow = block_sum_u64(c, sh) > kCap;
   }
 
+  }
+
   uint32_t count = 0;
   if (!slow) {
+    if (parallel) {
+      count = min(prepared[r].count, kCap);
+      for (uint32_t i = threadIdx.x; i < count; i += kThreads) {
+        f.key[i] = prepared[r].key[i];
+        f.id[i] = prepared[r].id[i];
+      }
+      __syncthreads();
+    } else {
     // Gather.
     if (threadIdx.x == 0) sh.count = 0;
     __syncthreads();
@@ -905,6 +1116,8 @@ extern "C" __global__ void __launch_bounds__(kThreads)
     }
     count = min(sh.count, kCap);
     __syncthreads();
+
+    }
 
     // Rank order: key descending, id ascending.
     const uint32_t size_hint = count;
@@ -994,7 +1207,9 @@ extern "C" __global__ void __launch_bounds__(kThreads)
   // The kept ranks' renormalisation, and the distribution written.
   const double mass = ranks_mass(f, count, chunks, keep, pr, sh);
   const auto q = [&](uint32_t rank) { return __ddiv_rn(pr(rank), mass); };
-  for (uint32_t i = threadIdx.x; i < n; i += kThreads) p[i] = 0.0;
+  if (!parallel) {
+    for (uint32_t i = threadIdx.x; i < n; i += kThreads) p[i] = 0.0;
+  }
   __syncthreads();
   // A kept rank is a gathered candidate, so its id is below n; the bound keeps
   // the store inside the row whatever the candidates hold.
@@ -1040,7 +1255,20 @@ extern "C" __global__ void __launch_bounds__(kThreads)
     tokens[r] = bounded(token, n, status);
   }
 }
+extern "C" __global__ void __launch_bounds__(kThreads)
+    eidola_qwen_sample_pick(uint32_t n, const EidolaSampleRow* rows, uint32_t draw_stream,
+                            double* probs, uint32_t* tokens, QwSampleWork* work, uint32_t* status) {
+  sample_pick<false>(n, rows, draw_stream, probs, tokens, work, status, nullptr);
+}
 EIDOLA_KERNEL_META(eidola_qwen_sample_pick, kThreads, 1, 1, 0, 1, 1, 1, 0);
+
+extern "C" __global__ void __launch_bounds__(kThreads)
+    eidola_qwen_sample_pick_prepared(uint32_t n, const EidolaSampleRow* rows, uint32_t draw_stream,
+                                     double* probs, uint32_t* tokens, QwSampleWork* work,
+                                     uint32_t* status, const QwPickWork* prepared) {
+  sample_pick<true>(n, rows, draw_stream, probs, tokens, work, status, prepared);
+}
+EIDOLA_KERNEL_META(eidola_qwen_sample_pick_prepared, kThreads, 1, 1, 0, 1, 1, 1, 0);
 
 // ---- chain acceptance ----
 

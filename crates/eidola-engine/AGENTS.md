@@ -16,6 +16,7 @@ Serving core of Eidola's inference engine: executor seam, paged KV, salted prefi
 - *MiMo (`All`):* blocks depend only on covered tokens; MTP rows index by consumed token with boundary taps.
 - *DeepSeek (`Chain`):* decoder/drafter windows run only the causal triangle from `StepAux::chain_start`.
 - *Qwen (`StateSpec`):* boundary state buffers + per-slot tail (`block_size - 1 + k`); drafts never write stored states; `SaveState` precedes `ResetSlot`.
+- *Qwen4:* the same seam; its state's parts (`StateGroupSpec`s) share one buffer image, and its n-gram context is `token_history` (never in a snapshot).
 
 ## Paged KV and prefix cache
 
@@ -56,5 +57,5 @@ Serving core of Eidola's inference engine: executor seam, paged KV, salted prefi
 cargo test -p eidola-engine
 ```
 
-- Covers `engine`, `idle_encryption`, `required_prefix`, `host_tier`, `window_chain`, `recurrent_state`, `seam_transcripts`.
+- Covers `engine`, `idle_encryption`, `required_prefix`, `host_tier`, `window_chain`, `recurrent_state`, `qwen4_state`, `seam_transcripts`.
 - Update `tests/seam_transcripts.rs` digests only with deliberate seam step-stream changes.

@@ -44,7 +44,7 @@ pub enum ApiError {
 
 /// The longest message an error carries, in bytes. A message can quote the request
 /// (serde names an unknown field, a parser the text it refused), and a refusal is answered
-/// after the request's admission permit and read slot are given back: the
+/// after the request's admission permit and preparation slot are given back: the
 /// message is cut here, so an answer never holds more than this of the request.
 pub const MAX_MESSAGE_BYTES: usize = 1024;
 
@@ -245,9 +245,9 @@ mod tests {
 
     /// A gateway sends a refused request to another node only when
     /// `refused_before_admission` says so, so exactly the refusals raised
-    /// before anything is admitted may say so: the token and weights checks
-    /// (before the body is read), the model check (before admission), and
-    /// `Overloaded` (a read or admission slot not taken). `Unavailable` can
+    /// before anything is computed may say so: the token and weights checks
+    /// (before the body is read), the model check (before preparation), and
+    /// `Overloaded` (no admission permit taken). `Unavailable` can
     /// come after the engine ran the request, and must not.
     #[test]
     fn only_pre_admission_refusals_say_so() {

@@ -4,6 +4,7 @@ mod launch;
 mod proxy;
 mod service;
 mod session;
+mod terminal;
 
 use std::io::{IsTerminal, Write};
 
@@ -160,6 +161,10 @@ enum Command {
         command: WalletCommand,
     },
     /// Send a chat message
+    ///
+    /// The answer goes to stdout; reasoning, notices and the closing summary
+    /// go to stderr. On a terminal, control characters in model text are
+    /// shown inert (`^[` for ESC); piped or redirected output is exact.
     Chat {
         /// The prompt to send
         #[arg(required_unless_present = "continue_post")]
@@ -960,7 +965,7 @@ fn model_show_lines(
 }
 
 fn report(e: &Failure) {
-    eprintln!("error: {e}");
+    eprintln!("error: {}", terminal::err(e));
     failure_hint(e);
 }
 
@@ -970,7 +975,7 @@ fn report(e: &Failure) {
 /// command cannot: nothing was attempted, and what the reader needs to know is
 /// which Eidola should be running, not which argument was wrong.
 fn report_startup(e: &Startup) {
-    eprintln!("error: {e}");
+    eprintln!("error: {}", terminal::err(e));
     match e {
         Startup::Core(e) => app_hint(e),
         Startup::NotAccepting { .. } => {
@@ -1430,7 +1435,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     // the *prompt*, never the display.
                     println!("the server requires acceptance of:");
                     for line in terms_lines(&docs) {
-                        println!("{line}");
+                        println!("{}", terminal::out(line));
                     }
                     if !yes {
                         use std::io::Write;
@@ -1518,12 +1523,13 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         return Ok(());
                     }
                     for p in &prices {
-                        println!(
+                        let line = format!(
                             "{}: {} ({}{}, {} credits)",
                             p.id, p.product_name, p.amount_display, p.recurrence, p.credits
                         );
+                        println!("{}", terminal::out(line));
                         if let Some(desc) = &p.product_description {
-                            println!("  {desc}");
+                            println!("  {}", terminal::out(desc));
                         }
                     }
                     Ok(())
@@ -1653,9 +1659,6 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                 }
             }
 
-            // Stream chunks straight to stdout. Reasoning goes to stderr
-            // (dim, prefixed with "thinking: ") so a piped stdout still
-            // captures only the final answer text.
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
             let chat_fut = async {
                 match continue_post {
@@ -1673,41 +1676,16 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             // halves so events drain in real time rather than only after
             // the request future awaits a yield point.
             let printer = async move {
-                let mut stdout = std::io::stdout().lock();
-                let mut stderr = std::io::stderr().lock();
-                let stderr_is_tty = std::io::stderr().is_terminal();
-                let mut in_reasoning = false;
+                let mut printer = ChatPrinter::new(
+                    std::io::stdout().lock(),
+                    std::io::stderr().lock(),
+                    std::io::stdout().is_terminal(),
+                    std::io::stderr().is_terminal(),
+                );
                 while let Some(event) = rx.recv().await {
-                    match event {
-                        ChatStreamEvent::ContentDelta(text) => {
-                            if in_reasoning {
-                                let _ = writeln!(stderr);
-                                if stderr_is_tty {
-                                    let _ = write!(stderr, "\x1b[0m");
-                                }
-                                in_reasoning = false;
-                            }
-                            let _ = stdout.write_all(text.as_bytes());
-                            let _ = stdout.flush();
-                        }
-                        ChatStreamEvent::ReasoningDelta(text) => {
-                            if !in_reasoning {
-                                if stderr_is_tty {
-                                    let _ = write!(stderr, "\x1b[2mthinking: ");
-                                } else {
-                                    let _ = write!(stderr, "thinking: ");
-                                }
-                                in_reasoning = true;
-                            }
-                            let _ = stderr.write_all(text.as_bytes());
-                            let _ = stderr.flush();
-                        }
-                    }
+                    printer.event(event);
                 }
-                if in_reasoning && stderr_is_tty {
-                    let _ = write!(stderr, "\x1b[0m");
-                }
-                let _ = writeln!(stdout);
+                printer.finish();
             };
 
             let (result, ()) = tokio::join!(chat_fut, printer);
@@ -1725,7 +1703,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                      the running Eidola ({theirs}) is newer than this `eidola` ({ours})"
                 );
             }
-            eprintln!("{}", chat_summary(&result));
+            eprintln!("{}", terminal::err(chat_summary(&result)));
             Ok(())
         }
         Some(Command::Spaces { command }) => match command {
@@ -1746,7 +1724,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     } else {
                         ""
                     };
-                    println!("{}: {}{}", s.id, title, marker);
+                    println!("{}: {}{}", s.id, terminal::out(title), marker);
                 }
                 Ok(())
             }
@@ -1797,7 +1775,10 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                             println!("    {line}");
                         }
                         if let Some(err) = &m.last_error {
-                            println!("    last error: {}", err.lines().next().unwrap_or(err));
+                            println!(
+                                "    last error: {}",
+                                terminal::out(err.lines().next().unwrap_or(err))
+                            );
                         }
                     }
                 }
@@ -2263,11 +2244,14 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     Ok(())
                 }
                 InstallStatus::NotInstallable { reason } => {
-                    eprintln!("This install cannot update itself: {reason}");
+                    eprintln!(
+                        "This install cannot update itself: {}",
+                        terminal::err(reason)
+                    );
                     std::process::exit(1);
                 }
                 InstallStatus::Failed { message, .. } => {
-                    eprintln!("The update was not installed: {message}");
+                    eprintln!("The update was not installed: {}", terminal::err(message));
                     std::process::exit(1);
                 }
                 other => {
@@ -2831,9 +2815,13 @@ fn print_update_check(
             tag,
             reason,
         } => {
-            eprintln!("SECURITY WARNING: release v{version} ({tag}) could not be verified.");
+            eprintln!(
+                "SECURITY WARNING: release v{} ({}) could not be verified.",
+                terminal::err(version),
+                terminal::err(tag)
+            );
             eprintln!();
-            eprintln!("  {reason}");
+            eprintln!("  {}", terminal::err(reason));
             eprintln!();
             eprintln!(
                 "This may be a fake release or a compromised update channel. Do not download \
@@ -2878,7 +2866,7 @@ fn print_update_check(
         }
         UpdateCheckResult::CheckFailed { message } => {
             println!("Couldn't check for updates (offline?).");
-            println!("  {message}");
+            println!("  {}", terminal::out(message));
         }
     }
 }
@@ -2961,6 +2949,77 @@ fn print_indented(text: &str, indent: usize) {
         if !line.is_empty() {
             println!("{pad}{line}");
         }
+    }
+}
+
+/// Writes a chat turn's stream as it arrives: answer text to `out`, reasoning
+/// to `err` (dim and prefixed with "thinking: " on a terminal), so a piped
+/// stdout captures only the answer.
+///
+/// Both are model text, so each goes through [`terminal::inert`] when its
+/// stream is a terminal; the dim/reset styling is written around it.
+struct ChatPrinter<O, E> {
+    out: O,
+    err: E,
+    out_tty: bool,
+    err_tty: bool,
+    in_reasoning: bool,
+}
+
+impl<O: Write, E: Write> ChatPrinter<O, E> {
+    fn new(out: O, err: E, out_tty: bool, err_tty: bool) -> Self {
+        Self {
+            out,
+            err,
+            out_tty,
+            err_tty,
+            in_reasoning: false,
+        }
+    }
+
+    fn event(&mut self, event: ChatStreamEvent) {
+        match event {
+            ChatStreamEvent::ContentDelta(text) => {
+                if self.in_reasoning {
+                    let _ = writeln!(self.err);
+                    if self.err_tty {
+                        let _ = write!(self.err, "\x1b[0m");
+                    }
+                    self.in_reasoning = false;
+                }
+                let shown = if self.out_tty {
+                    terminal::inert(&text)
+                } else {
+                    std::borrow::Cow::Borrowed(text.as_str())
+                };
+                let _ = self.out.write_all(shown.as_bytes());
+                let _ = self.out.flush();
+            }
+            ChatStreamEvent::ReasoningDelta(text) => {
+                if !self.in_reasoning {
+                    if self.err_tty {
+                        let _ = write!(self.err, "\x1b[2mthinking: ");
+                    } else {
+                        let _ = write!(self.err, "thinking: ");
+                    }
+                    self.in_reasoning = true;
+                }
+                let shown = if self.err_tty {
+                    terminal::inert(&text)
+                } else {
+                    std::borrow::Cow::Borrowed(text.as_str())
+                };
+                let _ = self.err.write_all(shown.as_bytes());
+                let _ = self.err.flush();
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if self.in_reasoning && self.err_tty {
+            let _ = write!(self.err, "\x1b[0m");
+        }
+        let _ = writeln!(self.out);
     }
 }
 
@@ -3067,7 +3126,7 @@ async fn create_account_steps(
         // 2 is published, and version 2 is what gets printed.
         eprintln!("creating an account means agreeing to:");
         for line in terms_lines(&docs) {
-            eprintln!("{line}");
+            eprintln!("{}", terminal::err(line));
         }
     }
     if !consent.creates() {
@@ -3113,13 +3172,14 @@ fn report_terms_standing(standing: &TermsAcceptance) {
                 "warning: this account still needs to accept {} — run \
                  `eidola account accept-terms` to review and accept it; \
                  purchases are refused until then",
-                documents.join(" and ")
+                terminal::err(documents.join(" and "))
             );
         }
         TermsAcceptance::Unknown { error } => {
             eprintln!(
-                "warning: could not confirm this account's terms acceptance ({error}) — \
-                 run `eidola account accept-terms` if a purchase is refused"
+                "warning: could not confirm this account's terms acceptance ({}) — \
+                 run `eidola account accept-terms` if a purchase is refused",
+                terminal::err(error)
             );
         }
     }
@@ -5368,5 +5428,91 @@ mod tests {
                 "  hardware_intermediate_ca: <not set>",
             ]
         );
+    }
+
+    /// Feeds `events` through a [`ChatPrinter`] and returns (stdout, stderr).
+    fn print_chat(events: &[ChatStreamEvent], tty: bool) -> (String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut printer = ChatPrinter::new(&mut out, &mut err, tty, tty);
+        for event in events {
+            printer.event(event.clone());
+        }
+        printer.finish();
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    /// The only ESC bytes allowed on a terminal are the printer's own dim and
+    /// reset.
+    fn foreign_escapes(stderr: &str) -> String {
+        stderr
+            .replace("\x1b[2mthinking: ", "")
+            .replace("\x1b[0m", "")
+    }
+
+    #[test]
+    fn chat_controls_in_answer_and_reasoning_are_inert_on_a_terminal() {
+        use ChatStreamEvent::{ContentDelta, ReasoningDelta};
+        let osc52 = "\x1b]52;c;cm0gLXJmIH4=\x07";
+        let (out, err) = print_chat(
+            &[
+                ReasoningDelta(format!("plan{osc52}\u{9b}2J")),
+                ContentDelta(format!("answer\x1b[2K\r{osc52}")),
+            ],
+            true,
+        );
+        assert_eq!(out, "answer^[[2K^[]52;c;cm0gLXJmIH4=^G\n");
+        assert!(!out.contains('\x1b') && !out.contains('\x07'));
+        assert_eq!(
+            err,
+            "\x1b[2mthinking: plan^[]52;c;cm0gLXJmIH4=^G<U+009B>2J\n\x1b[0m"
+        );
+        assert!(!foreign_escapes(&err).contains('\x1b'));
+    }
+
+    #[test]
+    fn chat_controls_split_across_chunks_stay_inert() {
+        use ChatStreamEvent::{ContentDelta, ReasoningDelta};
+        let (out, err) = print_chat(
+            &[
+                ReasoningDelta("a\x1b".into()),
+                ReasoningDelta("]52;c;eA==".into()),
+                ReasoningDelta("\x07b".into()),
+                ContentDelta("x\x1b".into()),
+                ContentDelta("[31".into()),
+                ContentDelta("mred\u{9b}".into()),
+                ContentDelta("0m".into()),
+            ],
+            true,
+        );
+        assert_eq!(out, "x^[[31mred<U+009B>0m\n");
+        assert_eq!(err, "\x1b[2mthinking: a^[]52;c;eA==^Gb\n\x1b[0m");
+    }
+
+    #[test]
+    fn chat_text_newlines_tabs_and_unicode_pass_through_on_a_terminal() {
+        use ChatStreamEvent::{ContentDelta, ReasoningDelta};
+        let text = "naïve — 日本語 🦀\n\tcode\r\nend";
+        let (out, err) = print_chat(
+            &[ReasoningDelta(text.into()), ContentDelta(text.into())],
+            true,
+        );
+        let shown = "naïve — 日本語 🦀\n\tcode\nend";
+        assert_eq!(out, format!("{shown}\n"));
+        assert_eq!(err, format!("\x1b[2mthinking: {shown}\n\x1b[0m"));
+    }
+
+    #[test]
+    fn chat_output_off_a_terminal_is_byte_exact() {
+        use ChatStreamEvent::{ContentDelta, ReasoningDelta};
+        let raw = "\x1b[31mred\x1b]52;c;eA==\x07\u{9b}\r\n\x00\x7f日本";
+        let (out, err) = print_chat(
+            &[ReasoningDelta(raw.into()), ContentDelta(raw.into())],
+            false,
+        );
+        assert_eq!(out, format!("{raw}\n"));
+        assert_eq!(err, format!("thinking: {raw}\n"));
     }
 }

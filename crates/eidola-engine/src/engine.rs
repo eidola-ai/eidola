@@ -40,11 +40,13 @@
 //! hit is shorter. Re-admission after a preemption does not check again.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 use crate::executor::{Executor, ExecutorError, SeqEntry, StateWrite, StepAux, StepInput};
-use crate::kv::{CachePolicy, KvManager, Millis, PendingWork, Release};
+use crate::kv::{AwaitedSnapshot, CachePolicy, KvManager, Millis, PendingWork, Release};
 use crate::sampling::SamplingParams;
 use crate::secret::Lineage;
+use crate::span::{MethodMap, spans_are_valid};
 use crate::spec::{AttentionKind, Bucket, ModelSpec};
 
 /// Caller-chosen request identifier.
@@ -83,6 +85,11 @@ pub struct Request {
     /// ([`FinishReason::CachedPrefixMissing`]). 0 requires nothing. At most
     /// `prompt.len() - 1`: the final prompt token is always recomputed.
     pub required_cached_tokens: u32,
+    /// The prompt's generated spans: token ranges an earlier turn of the conversation
+    /// sampled, ascending and disjoint. They fix which positions an executor with a chunk
+    /// grid runs serially ([`crate::span`]); with no grid they are not read. A wrong
+    /// report can only cost the request prefix-cache hits.
+    pub generated_spans: Vec<Range<u32>>,
 }
 
 /// Why a request finished.
@@ -138,6 +145,9 @@ pub enum SubmitError {
     /// The required cached prefix covers the final prompt token, which is always
     /// recomputed: no hit can satisfy it.
     UnsatisfiablePrefix,
+    /// The generated spans are not ascending, disjoint, non-empty ranges within the
+    /// prompt.
+    InvalidSpans,
 }
 
 /// Why an [`Engine`] could not be built.
@@ -206,6 +216,20 @@ struct Sequence {
     arrival: u64,
     cached_prompt_tokens: Option<u32>,
     preemptions: u32,
+    /// With a chunk grid: the request's method map.
+    methods: Option<MethodMap>,
+    /// While waiting, the claim on the snapshot its hit would resume from
+    /// ([`KvManager::await_snapshot`]).
+    awaited: Option<AwaitedSnapshot>,
+}
+
+impl Sequence {
+    /// Gives back the sequence's claim on a snapshot, when it runs or ends.
+    fn stop_awaiting(&mut self, kv: &mut KvManager) {
+        if let Some(claim) = self.awaited.take() {
+            kv.end_await(claim);
+        }
+    }
 }
 
 /// Whether a row's reservations fit, or the kind of pool that refused them.
@@ -224,6 +248,10 @@ struct Planned {
     entry: SeqEntry,
 }
 
+/// Draft depths [`Stats`] counts one by one, from 1; a deeper draft counts in its totals
+/// only.
+pub const DRAFT_DEPTHS: usize = 8;
+
 /// Counters for tests and content-free metrics.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
@@ -235,6 +263,12 @@ pub struct Stats {
     pub drafted: u64,
     /// Drafted tokens accepted.
     pub accepted: u64,
+    /// Drafted tokens proposed at each depth (index 0 is depth 1): the drafting rows that
+    /// drafted that deep.
+    pub drafted_by_depth: [u64; DRAFT_DEPTHS],
+    /// Drafted tokens accepted at each depth: the drafting rows that accepted that many
+    /// drafts or more.
+    pub accepted_by_depth: [u64; DRAFT_DEPTHS],
     /// Requests refused at first admission for a short prefix-cache hit.
     pub prefix_refusals: u64,
     /// Steps that ran at least one sequence.
@@ -267,6 +301,8 @@ pub struct Engine<E: Executor> {
     last_sweep: Option<Millis>,
     stats: Stats,
     largest: Bucket,
+    /// The executor's chunk grid.
+    grid: Option<u32>,
 }
 
 impl<E: Executor> std::fmt::Debug for Engine<E> {
@@ -290,6 +326,7 @@ impl<E: Executor> Engine<E> {
     pub fn new(exec: E, config: SchedulerConfig) -> Result<Self, ConfigError> {
         let spec = exec.spec().clone();
         spec.validate().map_err(ConfigError::Spec)?;
+        let grid = exec.chunk_grid();
         let largest = *spec.buckets.last().expect("validated: at least one bucket");
         let kv = KvManager::new(&spec, config.cache);
         let engine = Self {
@@ -304,8 +341,10 @@ impl<E: Executor> Engine<E> {
             last_sweep: None,
             stats: Stats::default(),
             largest,
+            grid,
         };
         engine.check_progress()?;
+        engine.check_grid()?;
         Ok(engine)
     }
 
@@ -335,6 +374,45 @@ impl<E: Executor> Engine<E> {
         Ok(())
     }
 
+    /// The chunk grid half of [`Engine::new`]'s validation: a grid needs a recurrent state,
+    /// whole blocks per chunk, no window chain, and room in every step and prefill chunk
+    /// for a whole chunk, since a chunked span is cut only at its grid points.
+    fn check_grid(&self) -> Result<(), ConfigError> {
+        let Some(g) = self.grid else {
+            return Ok(());
+        };
+        let err = |m: String| Err(ConfigError::Scheduler(m));
+        if self.spec.state.is_none() {
+            return err(format!("a chunk grid ({g}) without a recurrent state"));
+        }
+        if g == 0 || !g.is_multiple_of(self.spec.block_size) {
+            return err(format!(
+                "the chunk grid ({g}) is not a multiple of the block size ({})",
+                self.spec.block_size
+            ));
+        }
+        // With blocks of one position a chunked span can reach the prompt's last position
+        // with one pending and a row there would draft; from two on, a chunked row never
+        // starts at the last position (it starts on the grid or at its span's start).
+        if self.spec.block_size < 2 {
+            return err(format!(
+                "a chunk grid ({g}) over blocks of {} position",
+                self.spec.block_size
+            ));
+        }
+        if self.spec.window_chain.is_some() {
+            return err("a chunk grid with a window chain".into());
+        }
+        if self.token_budget() < g || self.config.max_prefill_chunk < g {
+            return err(format!(
+                "a step holds {} tokens and a prefill chunk {}, but a chunk is {g}",
+                self.token_budget(),
+                self.config.max_prefill_chunk
+            ));
+        }
+        Ok(())
+    }
+
     /// The executor (tests inspect the mock through this).
     pub fn executor(&self) -> &E {
         &self.exec
@@ -358,6 +436,25 @@ impl<E: Executor> Engine<E> {
     /// Requests waiting for a seat (never admitted, or preempted).
     pub fn waiting(&self) -> usize {
         self.waiting.len()
+    }
+
+    /// Every claim on a snapshot belongs to a waiting request: none is left once the
+    /// queue drains. Only a waiting sequence holds one, and no running one does.
+    fn check_claims(&self) {
+        if cfg!(debug_assertions) {
+            let held = self.seqs.values().filter(|s| s.awaited.is_some()).count() as u64;
+            debug_assert_eq!(
+                self.kv.outstanding_claims(),
+                held,
+                "a claim outlived its request"
+            );
+            debug_assert!(
+                self.running
+                    .values()
+                    .all(|id| self.seqs[id].awaited.is_none()),
+                "a running request holds a claim"
+            );
+        }
     }
 
     /// Requests running.
@@ -421,6 +518,9 @@ impl<E: Executor> Engine<E> {
         if req.required_cached_tokens as usize >= req.prompt.len() {
             return Err(SubmitError::UnsatisfiablePrefix);
         }
+        if !spans_are_valid(&req.generated_spans, req.prompt.len() as u32) {
+            return Err(SubmitError::InvalidSpans);
+        }
         if req
             .prompt
             .iter()
@@ -447,6 +547,20 @@ impl<E: Executor> Engine<E> {
         self.next_arrival += 1;
         let id = req.id;
         let tokens = req.prompt.clone();
+        let methods = self.grid.map(|g| {
+            MethodMap::new(
+                g,
+                self.spec.block_size,
+                req.prompt.len() as u32,
+                &req.generated_spans,
+            )
+        });
+        let awaited = if keyed {
+            self.kv
+                .await_snapshot_with(&lineage, &tokens, methods.as_ref())
+        } else {
+            None
+        };
         self.seqs.insert(
             id,
             Sequence {
@@ -458,6 +572,8 @@ impl<E: Executor> Engine<E> {
                 arrival,
                 cached_prompt_tokens: None,
                 preemptions: 0,
+                methods,
+                awaited,
             },
         );
         self.waiting.insert(arrival, id);
@@ -466,13 +582,15 @@ impl<E: Executor> Engine<E> {
 
     /// Cancels a request. Returns its final event if it was unfinished.
     pub fn cancel(&mut self, id: RequestId, now: Millis) -> Option<Event> {
-        let seq = self.seqs.remove(&id)?;
+        let mut seq = self.seqs.remove(&id)?;
+        seq.stop_awaiting(&mut self.kv);
         if self.running.remove(&seq.arrival).is_some() {
             self.kv.release(id, Release::Finish, now);
         } else {
             self.waiting.remove(&seq.arrival);
             self.kv.forget(id);
         }
+        self.check_claims();
         Some(Event {
             id,
             tokens: Vec::new(),
@@ -525,6 +643,9 @@ impl<E: Executor> Engine<E> {
         seq.preemptions += 1;
         self.stats.preemptions += 1;
         self.kv.release(id, Release::Preempt, now);
+        seq.awaited = self
+            .kv
+            .await_snapshot_with(&seq.lineage, &seq.tokens, seq.methods.as_ref());
     }
 
     /// Plans and executes one step. Returns the events it produced (empty when idle).
@@ -542,7 +663,7 @@ impl<E: Executor> Engine<E> {
         let mut planned: Vec<Planned> = Vec::new();
         let mut events: Vec<Event> = Vec::new();
         let mut preempted_any = false;
-        // Drafts per decode row; drops to 0 for the rest of the step once KV runs short
+        // Drafts per decode row: drops to 0 for the rest of the step once KV runs short
         // (see `allocate_row`).
         let mut k = self.drafts();
 
@@ -585,7 +706,11 @@ impl<E: Executor> Engine<E> {
 
         // Waiting sequences, strictly FCFS.
         if !preempted_any {
-            while seats > 0 && budget > 0 && self.kv.has_free_slot() {
+            // With a chunk grid, a sequence is admitted only into room for a whole chunk:
+            // its first row may be one, and one that cannot run would have taken a slot
+            // and mapped its hit only to give them back.
+            let least = self.grid.unwrap_or(1);
+            while seats > 0 && budget >= least && self.kv.has_free_slot() {
                 let Some((&arrival, &id)) = self.waiting.iter().next() else {
                     break;
                 };
@@ -598,7 +723,9 @@ impl<E: Executor> Engine<E> {
                 };
                 let mut hit = None;
                 if required > 0 {
-                    let found = self.kv.lookup(&seq.lineage, &seq.tokens, now);
+                    let found =
+                        self.kv
+                            .lookup_with(&seq.lineage, &seq.tokens, seq.methods.as_ref(), now);
                     if found < required {
                         events.push(self.refuse_prefix(arrival, id));
                         continue;
@@ -614,17 +741,20 @@ impl<E: Executor> Engine<E> {
                 if len > 1
                     && (len - 1).is_multiple_of(self.spec.block_size)
                     && 1 + self.decode_drafts(len, k) > budget
-                    && hit.unwrap_or_else(|| self.kv.lookup(&seq.lineage, &seq.tokens, now))
-                        == len - 1
+                    && hit.unwrap_or_else(|| {
+                        self.kv
+                            .lookup_with(&seq.lineage, &seq.tokens, seq.methods.as_ref(), now)
+                    }) == len - 1
                 {
                     break;
                 }
-                let Some(cached) = self.kv.admit(
+                let Some(cached) = self.kv.admit_with(
                     id,
                     seq.lineage.clone(),
                     seq.keyed,
                     &seq.tokens,
                     seq.req.prompt.len() as u32,
+                    seq.methods.clone(),
                     now,
                 ) else {
                     break;
@@ -654,7 +784,8 @@ impl<E: Executor> Engine<E> {
                     if self.running.is_empty() && planned.is_empty() {
                         // Nothing else holds memory: it can never be admitted.
                         self.waiting.remove(&arrival);
-                        let seq = self.seqs.remove(&id).expect("waiting sequence");
+                        let mut seq = self.seqs.remove(&id).expect("waiting sequence");
+                        seq.stop_awaiting(&mut self.kv);
                         self.kv.forget(id);
                         events.push(Event {
                             id,
@@ -666,6 +797,7 @@ impl<E: Executor> Engine<E> {
                     break;
                 }
                 let seq = self.seqs.get_mut(&id).expect("waiting sequence");
+                seq.stop_awaiting(&mut self.kv);
                 if seq.cached_prompt_tokens.is_none() {
                     seq.cached_prompt_tokens = Some(cached);
                     self.stats.admissions += 1;
@@ -681,6 +813,7 @@ impl<E: Executor> Engine<E> {
             }
         }
 
+        self.check_claims();
         if planned.is_empty() && !self.kv.has_pending_maintenance() {
             return Ok(events);
         }
@@ -691,7 +824,8 @@ impl<E: Executor> Engine<E> {
     /// Ends a waiting request whose required cached prefix is not held.
     fn refuse_prefix(&mut self, arrival: u64, id: RequestId) -> Event {
         self.waiting.remove(&arrival);
-        self.seqs.remove(&id).expect("waiting sequence");
+        let mut seq = self.seqs.remove(&id).expect("waiting sequence");
+        seq.stop_awaiting(&mut self.kv);
         self.kv.forget(id);
         self.stats.prefix_refusals += 1;
         Event {
@@ -720,7 +854,8 @@ impl<E: Executor> Engine<E> {
     ///
     /// A row's **minimum progress unit** is one host token for a decode row, and for a
     /// prefill row the tokens up to the next block boundary: at most one new block per
-    /// group, after which the block seals and sliding windows can recycle behind it.
+    /// group, after which the block seals and sliding windows can recycle behind it. A
+    /// chunked row's is one chunk, or what is left of its span when that is less.
     /// Anything beyond that is optional and is given up, in this order, each step
     /// followed by a retry:
     ///
@@ -770,8 +905,15 @@ impl<E: Executor> Engine<E> {
                 return true;
             }
         }
-        // 2. The prefill chunk, down to the next block boundary.
-        let unit = self.spec.block_size - entry.context_len % self.spec.block_size;
+        // 2. The prefill chunk, down to the next block boundary (the next grid point or
+        // span end, for a chunked row).
+        let unit = match self.chunked_span(id, entry.context_len) {
+            Some(span) => self
+                .grid
+                .expect("a chunked span has a grid")
+                .min(span.end - entry.context_len),
+            None => self.spec.block_size - entry.context_len % self.spec.block_size,
+        };
         if entry.num_tokens > unit {
             let len = self.seqs[&id].tokens.len() as u32;
             *cost -= entry.num_tokens - unit;
@@ -840,14 +982,40 @@ impl<E: Executor> Engine<E> {
                 self.decode_drafts(len, k)
             };
             (1, d)
+        } else if let Some(span) = self.chunked_span(id, computed) {
+            // A chunked row runs to its span's end, or to the last grid point within the
+            // step's budget and the prefill chunk; when not even one chunk fits, it waits.
+            let g = self.grid.expect("a chunked span has a grid");
+            debug_assert!(
+                computed.is_multiple_of(g),
+                "a chunked row starts on the grid"
+            );
+            let room = budget.min(self.config.max_prefill_chunk);
+            let rest = span.end - computed;
+            let n = if rest <= room { rest } else { room / g * g };
+            if n == 0 {
+                return None;
+            }
+            return Some((self.entry(id, computed, n, 0, computed + n == len), n));
         } else {
             // With a window chain, a row ends by the next position that needs
-            // full-depth state, so one row has one triangle to run toward.
+            // full-depth state, so one row has one triangle to run toward. With a chunk
+            // grid, a serial row ends where the next chunked span starts.
             let to_target = self
                 .kv
                 .next_target(id)
                 .map_or(pending, |t| t + 1 - computed);
-            (pending.min(self.config.max_prefill_chunk).min(to_target), 0)
+            let to_span = self.seqs[&id]
+                .methods
+                .as_ref()
+                .map_or(pending, |m| m.run_end(computed).saturating_sub(computed));
+            (
+                pending
+                    .min(self.config.max_prefill_chunk)
+                    .min(to_target)
+                    .min(to_span),
+                0,
+            )
         };
         let cost = num_tokens + num_drafts;
         if cost > budget {
@@ -862,6 +1030,11 @@ impl<E: Executor> Engine<E> {
             self.entry(id, computed, num_tokens, num_drafts, sample),
             cost,
         ))
+    }
+
+    /// The chunked span holding `pos` of `id`'s sequence, if `pos` runs chunked.
+    fn chunked_span(&self, id: RequestId, pos: u32) -> Option<Range<u32>> {
+        self.seqs[&id].methods.as_ref()?.span_at(pos)
     }
 
     /// The drafts of a decode row past position 0 for a sequence of `len` known tokens,
@@ -914,6 +1087,9 @@ impl<E: Executor> Engine<E> {
                     end as u32,
                     target,
                 ));
+            }
+            if let Some(m) = &seq.methods {
+                aux.chunked.push(m.is_chunked(p.entry.context_len));
             }
             if let Some((row, writes)) = self.kv.state_row(p.id) {
                 let index = aux.state_rows.len() as u32;
@@ -996,8 +1172,15 @@ impl<E: Executor> Engine<E> {
             let produced = out.row(row).to_vec();
             let e = p.entry;
             if e.sample && e.num_drafts > 0 {
+                let accepted = produced.len() - 1;
                 self.stats.drafted += e.num_drafts as u64;
-                self.stats.accepted += produced.len() as u64 - 1;
+                self.stats.accepted += accepted as u64;
+                for depth in 0..(e.num_drafts as usize).min(DRAFT_DEPTHS) {
+                    self.stats.drafted_by_depth[depth] += 1;
+                    if depth < accepted {
+                        self.stats.accepted_by_depth[depth] += 1;
+                    }
+                }
             }
             let id = p.id;
             let seq = self.seqs.get_mut(&id).expect("planned sequence");

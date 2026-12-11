@@ -3332,6 +3332,7 @@ name = "eidola-engine-cpu"
 version = "0.0.0"
 dependencies = [
  "eidola-engine",
+ "eidola-engine-chat",
  "eidola-engine-model",
  "rayon",
  "rustix 1.1.6",

@@ -1,0 +1,22 @@
+{
+  "description": "Sixteen prefill-containing steps of workload B (1,024-position prompts, 256 output tokens, temperature 0), one from each sixteenth of the run, each the closest there to the run's mean chunk and piece counts. A replica of the engine's scheduler at 128 seats: running sequences oldest first, admission first come first served, a 2,048-token step budget, prefill chunks of at most 512 positions, three drafted positions a decoding seat, accepted at the serve bench's per-depth rates. A prompt span's chunked pieces are cut only at 64-position points from the span's start, so each piece's offset is a multiple of 64 and only a span's last piece may end in a partial chunk. Each step lists its chunked pieces as [offset in span, positions], the serial runs beside them (positions each), and its decoding seats, each a serial run of 1 + draft positions.",
+  "draft": 3,
+  "steps": [
+    {"step": 7, "pieces": [[512, 512], [512, 512], [512, 512], [192, 448]], "serial": [], "decode_seats": 12},
+    {"step": 18, "pieces": [[512, 512], [0, 512], [0, 512], [0, 320]], "serial": [], "decode_seats": 34},
+    {"step": 28, "pieces": [[576, 448], [0, 512], [0, 512], [0, 320]], "serial": [], "decode_seats": 52},
+    {"step": 36, "pieces": [[576, 448], [0, 512], [0, 512], [0, 320]], "serial": [], "decode_seats": 62},
+    {"step": 48, "pieces": [[768, 256], [256, 512], [0, 512], [0, 448]], "serial": [], "decode_seats": 79},
+    {"step": 55, "pieces": [[768, 256], [512, 512], [384, 512], [0, 384]], "serial": [], "decode_seats": 86},
+    {"step": 59, "pieces": [[512, 512], [512, 512], [128, 512], [0, 128]], "serial": [], "decode_seats": 89},
+    {"step": 69, "pieces": [[640, 384], [512, 512], [192, 512], [0, 256]], "serial": [], "decode_seats": 96},
+    {"step": 79, "pieces": [[512, 512], [512, 512], [0, 512], [0, 64]], "serial": [], "decode_seats": 104},
+    {"step": 91, "pieces": [[896, 128], [512, 512], [384, 512], [0, 448]], "serial": [], "decode_seats": 107},
+    {"step": 101, "pieces": [[704, 320], [512, 512], [192, 512], [0, 256]], "serial": [], "decode_seats": 109},
+    {"step": 108, "pieces": [[896, 128], [448, 512], [0, 512], [0, 448]], "serial": [], "decode_seats": 109},
+    {"step": 118, "pieces": [[512, 512], [64, 512], [0, 512], [0, 64]], "serial": [], "decode_seats": 112},
+    {"step": 128, "pieces": [[704, 320], [128, 512], [0, 512], [0, 192]], "serial": [], "decode_seats": 114},
+    {"step": 143, "pieces": [[640, 384], [512, 512], [192, 512], [0, 128]], "serial": [], "decode_seats": 113},
+    {"step": 154, "pieces": [[704, 320], [128, 512], [0, 512], [0, 192]], "serial": [], "decode_seats": 113}
+  ]
+}

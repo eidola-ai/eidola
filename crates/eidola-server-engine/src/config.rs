@@ -103,7 +103,7 @@ pub struct Config {
     /// Host memory for the prefix cache's host tier, in bytes (0: none); each executor
     /// derives its host block counts from it.
     pub kv_host_bytes: u64,
-    /// How long a request's body may take to arrive once its read slot is held
+    /// How long a request's body may take to arrive once its preparation slot is held
     /// ([`crate::http::BODY_READ_DEADLINE`]; not read from the environment).
     pub body_read_deadline: std::time::Duration,
 }

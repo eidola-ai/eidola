@@ -3,7 +3,7 @@
 # A tag's own workflows build, measure, sign and attach everything a release
 # carries except the human attestations, which attestants add afterwards
 # with `just release-attest`. Once the release carries enough of them, and
-# the signed macOS app from `release.yml`, a maintainer dispatches this
+# the signed macOS app from `artifacts.yml`, a maintainer dispatches this
 # workflow with the tag. `just release-publish` builds the release tool that
 # attests the tag (from its previous release), which checks every
 # attestation and release signature against the threshold its clients pin

@@ -109,6 +109,7 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
             sampling: SamplingParams::greedy(),
             max_tokens,
             required_cached_tokens: 0,
+            generated_spans: Vec::new(),
             stop_token_ids: Vec::new(),
             cache: CacheScope::Private,
         })
@@ -184,7 +185,7 @@ fn the_dev_model_is_deepseek() {
         model.architecture(),
         eidola_common::architecture::Architecture::DeepSeekV41Flash
     );
-    assert_eq!(model.format(), ChatFormat::DeepSeekV4_1);
+    assert_eq!(model.format(), Some(ChatFormat::DeepSeekV4_1));
     assert_eq!(model.tokenizer().vocab_size(), fixture::DEEPSEEK_VOCAB);
     assert_eq!(model.sampleable_vocab_size(), fixture::DEEPSEEK_IMAGE_TOKEN);
     assert_eq!(model.max_positions(), 1024);

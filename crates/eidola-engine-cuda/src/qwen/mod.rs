@@ -1,20 +1,21 @@
 //! Qwen3.8-27B (`eidola-engine-cuda/AGENTS.md` → Qwen3.8): the kernels' parameter
 //! structs ([`abi`]), the kernel families and their grids ([`kernels`]), the devices the
-//! executor runs on ([`device`], [`host`]), its weights ([`weights`]) and the executor
-//! ([`executor`]).
+//! executor runs on ([`device`], [`cuda`], [`host`]), its weights ([`weights`]) and the
+//! executor ([`executor`]). What the Qwen-family executors share is at the crate root:
+//! the DeltaNet's kernels, the sampler, FA2 at head dimension 256, a device's memory, the
+//! pools, the state strategy and the decode rungs.
 
 pub mod abi;
-pub mod attention;
 pub mod cuda;
 pub mod device;
 pub mod executor;
 pub mod host;
 pub mod kernels;
 pub mod plan;
-pub mod sampler;
 pub mod weights;
 
-pub use device::{QwenDevice, QwenProfile};
+pub use crate::profile::QwenProfile;
+pub use device::QwenDevice;
 
 use eidola_engine_model::qwen::{QwenConfig, WeightFormat};
 
@@ -29,9 +30,9 @@ use eidola_engine_model::qwen::{QwenConfig, WeightFormat};
 /// where 2,048 left the drafted ones at concurrency 32 and 64 below their mark, and 512 sat
 /// between the two.
 pub const SERVING_PREFILL_CHUNK: u32 = 256;
-pub use executor::{
-    CudaGraphs, DecodePath, DecodeStats, QwenCudaExecutor, QwenCudaExecutorConfig, StateStrategy,
-};
+pub use crate::live_state::StateStrategy;
+pub use crate::rungs::DecodeStats;
+pub use executor::{CudaGraphs, DecodePath, QwenCudaExecutor, QwenCudaExecutorConfig};
 
 /// Refuses a checkpoint this executor has no kernels for: one whose projections are not
 /// FP8 block-scaled (Qwen3.5's BF16), or whose head is tied to the embedding (Qwen3.5-2B

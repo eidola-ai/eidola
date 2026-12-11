@@ -1,8 +1,8 @@
 //! From a validated request to engine tokens, and from engine tokens to OpenAI output.
 //!
 //! In: the chat crate renders the prompt in the served model's format (MiMo-V2.6 and
-//! Qwen3.8 and Qwen3.5: the model's own template; DeepSeek-V4.1: the compiled-in encoder; byte-exact to
-//! the reference every way), tokenizes it (request data never as a control token), and the
+//! Qwen3.8 and Qwen3.5: the model's own template; DeepSeek-V4.1 and Qwen4: the compiled-in
+//! encoder; byte-exact to the reference every way), tokenizes it (request data never as a control token), and the
 //! request becomes an engine [`Request`] with checked
 //! [`SamplingParams`] and a [`CacheScope`]: the client's key turned into its lineage (the
 //! engine salt and the idle-KV key, by the per-boot HMAC) and dropped, or
@@ -11,6 +11,8 @@
 //! Out: engine tokens go through the chat crate's streaming detokenizer, then the stop
 //! sequences (applied here, to the decoded text, since the core leaves them to its
 //! caller), then the reasoning and tool-call parsers ([`OutputParser::push_text`]).
+//! Qwen4's tokens go to its own parser as ids (`qwen4::OutputParser`), which splits at
+//! the control tokens' ids; its requests carry no stop sequences.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -25,6 +27,7 @@ use eidola_engine_chat::deepseek::{self, EncodeOptions};
 use eidola_engine_chat::json::Json;
 use eidola_engine_chat::mimo::RenderOptions;
 use eidola_engine_chat::qwen;
+use eidola_engine_chat::qwen4::{self, Qwen4Tokenizer};
 use eidola_engine_chat::{
     ChatDelta, ChatInput, Detokenizer, FinishReason, OutputConfig, OutputParser, PrefixedCallIds,
     Prompt, StopCause, ToolSchemas,
@@ -34,11 +37,24 @@ use crate::api::ValidRequest;
 use crate::error::ApiError;
 use crate::model::{LoadedModel, Served};
 
+/// How a response's tokens are read.
+#[derive(Debug)]
+pub enum Decoding {
+    /// Decoded to text, through the stop sequences, into the format's text parser.
+    Text(OutputConfig),
+    /// Qwen4: into its parser as ids, reasoning first when the prompt left the think
+    /// block open (`thinks`), calls of the request's `tools` parsed.
+    Qwen4 {
+        thinks: bool,
+        tools: Option<ToolSchemas>,
+    },
+}
+
 /// The engine request for `req`, plus what the output side needs.
 pub struct Prepared {
     pub request: Request,
     pub prompt_tokens: u32,
-    pub output: OutputConfig,
+    pub output: Decoding,
     pub stop: Vec<String>,
     /// The completion limit is the room left in the context window rather than the
     /// request's own `max_completion_tokens` or the node's `MAX_COMPLETION_TOKENS`: an
@@ -87,23 +103,46 @@ pub fn prepare(
     };
     drop(cache_key);
 
-    let (prompt, output) = match model.served() {
-        Served::Mimo { template, .. } => {
-            render_mimo(template, messages, tools, parse_tools, continuation)?
-        }
-        Served::DeepSeek { .. } => render_deepseek(messages, tools, parse_tools, continuation)?,
-        Served::Qwen { template, .. } => {
-            render_qwen(template, messages, tools, parse_tools, continuation)?
-        }
-    };
     // Only the template's own text becomes control tokens: one spelled by the
     // request's data is encoded as the text it is.
+    let limit = max_model_len as usize;
+    let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
+    // Qwen4's prompts report the spans earlier turns generated, which an engine that
+    // chunks prompt spans runs serially (`eidola_engine::span`).
+    let (tokens, generated_spans, output) = match model.served() {
+        Served::Qwen4 { tokenizer, .. } => {
+            let (prompt, output) = render_qwen4(messages, tools, parse_tools, continuation, &stop)?;
+            match tokenizer
+                .encode_prompt_spans(&prompt, limit)
+                .map_err(invalid)?
+            {
+                Some((tokens, spans)) => (Some(tokens), spans, output),
+                None => (None, Vec::new(), output),
+            }
+        }
+        served => {
+            let (prompt, output) = match served {
+                Served::Mimo { template, .. } => {
+                    render_mimo(template, messages, tools, parse_tools, continuation)?
+                }
+                Served::DeepSeek { .. } => {
+                    render_deepseek(messages, tools, parse_tools, continuation)?
+                }
+                Served::Qwen { template, .. } => {
+                    render_qwen(template, messages, tools, parse_tools, continuation)?
+                }
+                Served::Qwen4 { .. } => unreachable!("matched above"),
+            };
+            let tokens = model
+                .tokenizer()
+                .encode_prompt_with_limit(&prompt, limit)
+                .map_err(invalid)?;
+            (tokens, Vec::new(), Decoding::Text(output))
+        }
+    };
     // The window refusal precedes any cached-prefix budget refusal. A caller
     // cannot make this prompt fit by retrying without its declaration.
-    let tokens = model
-        .tokenizer()
-        .encode_prompt_with_limit(&prompt, max_model_len as usize)
-        .map_err(|e| ApiError::invalid(e.to_string()))?
+    let tokens = tokens
         .ok_or_else(|| ApiError::ContextLengthExceeded(format!(
             "the prompt needs at least {max_model_len} tokens; this model's limit is {max_model_len} including at least one completion token"
         )))?;
@@ -114,6 +153,7 @@ pub fn prepare(
         return Err(ApiError::DeclaredPrefix(DeclaredPrefixRefusal::OverBudget));
     }
     let room = max_model_len - prompt_tokens;
+    // A request asking for more than a node generates, or for no limit, is given that.
     let limit = max_completion_tokens
         .unwrap_or(MAX_COMPLETION_TOKENS)
         .min(MAX_COMPLETION_TOKENS);
@@ -130,6 +170,7 @@ pub fn prepare(
             stop_token_ids: Vec::new(),
             cache,
             required_cached_tokens: cached_prefix.map_or(0, |p| p.cached_tokens),
+            generated_spans,
         },
         prompt_tokens,
         output,
@@ -288,6 +329,56 @@ fn render_qwen(
     Ok((prompt, output))
 }
 
+/// Qwen4's encoder options for a request: the format's request defaults
+/// (`qwen4::EncodeOptions::from_request`), since the node's request subset carries no
+/// thinking switch, `reasoning_effort` or `preserve_thinking`: thinking at effort `high`
+/// (the reference's default), and every past turn's reasoning kept, so a new turn's
+/// prompt extends the last one and its output (`eidola_engine_chat::qwen4`, When the next
+/// turn extends this one).
+pub fn qwen4_options() -> qwen4::EncodeOptions {
+    qwen4::EncodeOptions::from_request(None, None, None).expect("the defaults are valid")
+}
+
+/// Qwen4: the compiled-in encoder over the request (its tools on the first system turn),
+/// opening a new assistant turn, and its output parsed from the ids. The encoder strips a
+/// past answer's outer whitespace, so none of its answers is continuable and a
+/// continuation is refused, as for Qwen3.8 and DeepSeek-V4.1. Stop sequences are refused:
+/// the parser reads ids, and a stop sequence matched in text can end inside one.
+fn render_qwen4(
+    messages: Json,
+    tools: Option<Json>,
+    parse_tools: bool,
+    continuation: Option<ContinueField>,
+    stop: &[String],
+) -> Result<(qwen4::Qwen4Prompt, Decoding), ApiError> {
+    if continuation.is_some() {
+        return Err(ApiError::invalid(
+            "this model's format cannot continue a message: its answers are never continuable",
+        ));
+    }
+    if !stop.is_empty() {
+        return Err(ApiError::invalid(
+            "this model takes no stop sequences: its output is parsed from token ids",
+        ));
+    }
+    let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
+    let tools_schemas = if parse_tools {
+        Some(qwen4::tool_schemas(tools.as_ref()).map_err(invalid)?)
+    } else {
+        None
+    };
+    let input = ChatInput { messages, tools };
+    let prompt = qwen4::encode(&input, &qwen4_options()).map_err(invalid)?;
+    let thinks = prompt.effort().thinks();
+    Ok((
+        prompt,
+        Decoding::Qwen4 {
+            thinks,
+            tools: tools_schemas,
+        },
+    ))
+}
+
 fn random_seed() -> u64 {
     let mut b = [0u8; 8];
     getrandom::fill(&mut b).expect("operating-system randomness unavailable");
@@ -317,12 +408,27 @@ pub struct Step {
 /// Turns one request's engine tokens into OpenAI deltas.
 pub struct Decoder {
     model: Arc<LoadedModel>,
-    detok: Detokenizer,
-    stop: StopMatcher,
-    parser: OutputParser,
     completion_tokens: u32,
     done: bool,
     window_bound: bool,
+    reading: Reading,
+}
+
+/// How a [`Decoder`] reads its tokens.
+enum Reading {
+    Text(Box<TextReading>),
+    /// Qwen4's parser, fed ids.
+    Qwen4 {
+        parser: qwen4::OutputParser,
+        tokenizer: Arc<Qwen4Tokenizer>,
+    },
+}
+
+/// The text formats' reading: detokenizer, stop sequences, parser.
+struct TextReading {
+    detok: Detokenizer,
+    stop: StopMatcher,
+    parser: OutputParser,
     skip_special_tokens: bool,
     /// Bytes of text the detokenizer has given out.
     decoded: usize,
@@ -338,24 +444,51 @@ pub struct Decoder {
 const MAX_TRACKED_ADDED: usize = 3;
 
 impl Decoder {
+    /// A decoder of `output`'s kind. `stop` applies to text only: a Qwen4 request has
+    /// none ([`Prepared`]).
+    ///
+    /// # Panics
+    ///
+    /// For [`Decoding::Qwen4`] over a model that is not Qwen4, or [`Decoding::Text`]
+    /// over one that is.
     pub fn new(
         model: Arc<LoadedModel>,
-        output: OutputConfig,
+        output: impl Into<Decoding>,
         stop: Vec<String>,
         call_prefix: String,
     ) -> Self {
+        let ids = PrefixedCallIds(call_prefix);
+        let reading = match (output.into(), model.served()) {
+            (Decoding::Qwen4 { thinks, tools }, Served::Qwen4 { tokenizer, .. }) => {
+                Reading::Qwen4 {
+                    parser: qwen4::OutputParser::new(tokenizer, thinks, tools, ids)
+                        .expect("the pinned tokenizer has every control token"),
+                    tokenizer: tokenizer.clone(),
+                }
+            }
+            (Decoding::Text(output), served) => {
+                assert!(
+                    !matches!(served, Served::Qwen4 { .. }),
+                    "a Qwen4 response is read as ids"
+                );
+                Reading::Text(Box::new(TextReading {
+                    skip_special_tokens: output.skip_special_tokens,
+                    decoded: 0,
+                    added: Vec::new(),
+                    dropped_token: false,
+                    detok: Detokenizer::new(output.skip_special_tokens),
+                    stop: StopMatcher::new(stop),
+                    parser: OutputParser::new(output, ids),
+                }))
+            }
+            (Decoding::Qwen4 { .. }, _) => panic!("only a Qwen4 model's response is read as ids"),
+        };
         Decoder {
             model,
-            skip_special_tokens: output.skip_special_tokens,
-            decoded: 0,
-            added: Vec::new(),
-            dropped_token: false,
-            detok: Detokenizer::new(output.skip_special_tokens),
-            stop: StopMatcher::new(stop),
-            parser: OutputParser::new(output, PrefixedCallIds(call_prefix)),
             completion_tokens: 0,
             done: false,
             window_bound: false,
+            reading,
         }
     }
 
@@ -375,13 +508,89 @@ impl Decoder {
 
     /// Feeds one engine event's tokens and finish.
     pub fn push(&mut self, tokens: &[u32], finish: Option<EngineFinish>) -> Result<Step, ApiError> {
-        let mut step = Step::default();
         if self.done {
-            return Ok(step);
+            return Ok(Step::default());
         }
-        let tokenizer = self.model.tokenizer();
+        match &mut self.reading {
+            Reading::Text(text) => {
+                let tokenizer = self.model.tokenizer();
+                let step = text.push(
+                    tokenizer,
+                    &mut self.completion_tokens,
+                    self.window_bound,
+                    tokens,
+                    finish,
+                )?;
+                self.done = step.finish.is_some();
+                Ok(step)
+            }
+            Reading::Qwen4 { parser, tokenizer } => {
+                let mut step = Step::default();
+                for (i, &t) in tokens.iter().enumerate() {
+                    self.completion_tokens += 1;
+                    // The EOS that ends the response is not output.
+                    let last = i + 1 == tokens.len();
+                    if last && finish == Some(EngineFinish::Stop) && tokenizer.is_eos(t) {
+                        break;
+                    }
+                    let delta = parser
+                        .push_token(tokenizer, t)
+                        .map_err(|_| ApiError::Internal("the engine produced an unknown token"))?;
+                    append(&mut step.delta, delta);
+                }
+                if let Some(f) = finish {
+                    let (tail, reason) = parser.finish(finish_cause(f)?);
+                    append(&mut step.delta, tail);
+                    if reason == FinishReason::Length {
+                        // The encoder strips a past answer's outer whitespace: no
+                        // continuation is exact.
+                        step.continuable = Some(false);
+                    }
+                    step.finish = Some(reason);
+                    self.done = true;
+                }
+                Ok(step)
+            }
+        }
+    }
+}
+
+impl From<OutputConfig> for Decoding {
+    fn from(output: OutputConfig) -> Decoding {
+        Decoding::Text(output)
+    }
+}
+
+/// The parser's ending for the engine's.
+fn finish_cause(f: EngineFinish) -> Result<StopCause, ApiError> {
+    Ok(match f {
+        EngineFinish::Stop => StopCause::EndOfSequence,
+        // Out of KV memory reads as `length` on the wire, never continuable: a
+        // continuation's prompt is these same tokens and needs at least the memory this
+        // one ran out of.
+        EngineFinish::Length | EngineFinish::KvExhausted => StopCause::MaxTokens,
+        EngineFinish::Cancelled => {
+            return Err(ApiError::Internal("the request was cancelled"));
+        }
+        // Answered before the response opens (`http`), never as a stream's end.
+        EngineFinish::CachedPrefixMissing => {
+            return Err(ApiError::DeclaredPrefix(DeclaredPrefixRefusal::Missing));
+        }
+    })
+}
+
+impl TextReading {
+    fn push(
+        &mut self,
+        tokenizer: &eidola_engine_chat::Tokenizer,
+        completion_tokens: &mut u32,
+        window_bound: bool,
+        tokens: &[u32],
+        finish: Option<EngineFinish>,
+    ) -> Result<Step, ApiError> {
+        let mut step = Step::default();
         for (i, &t) in tokens.iter().enumerate() {
-            self.completion_tokens += 1;
+            *completion_tokens += 1;
             // The EOS that ends the response is not text (it is usually special anyway).
             let last = i + 1 == tokens.len();
             if last && finish == Some(EngineFinish::Stop) && tokenizer.is_eos(t) {
@@ -407,26 +616,12 @@ impl Decoder {
                 append(&mut step.delta, tail);
                 step.finish = Some(reason);
                 step.stopped_by_sequence = true;
-                self.done = true;
                 return Ok(step);
             }
         }
         if let Some(f) = finish {
-            // Out of KV memory reads as `length` on the wire, never continuable: a
-            // continuation's prompt is these same tokens and needs at least the memory
-            // this one ran out of.
             let memory_bound = f == EngineFinish::KvExhausted;
-            let cause = match f {
-                EngineFinish::Stop => StopCause::EndOfSequence,
-                EngineFinish::Length | EngineFinish::KvExhausted => StopCause::MaxTokens,
-                EngineFinish::Cancelled => {
-                    return Err(ApiError::Internal("the request was cancelled"));
-                }
-                // Answered before the response opens (`http`), never as a stream's end.
-                EngineFinish::CachedPrefixMissing => {
-                    return Err(ApiError::DeclaredPrefix(DeclaredPrefixRefusal::Missing));
-                }
-            };
+            let cause = finish_cause(f)?;
             if self.detok.pending_len() > 0 {
                 // The final character is incomplete and flushes lossily.
                 self.parser.mark_lossy();
@@ -456,7 +651,7 @@ impl Decoder {
                 // out renders the generated text, encodes to the added tokens the
                 // model sampled, and resumes its parse.
                 step.continuable = Some(
-                    !self.window_bound
+                    !window_bound
                         && !memory_bound
                         && !stop_held
                         && !self.dropped_token
@@ -464,7 +659,6 @@ impl Decoder {
                 );
             }
             step.finish = Some(reason);
-            self.done = true;
         }
         Ok(step)
     }

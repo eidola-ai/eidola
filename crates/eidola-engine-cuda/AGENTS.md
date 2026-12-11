@@ -1,6 +1,6 @@
 # eidola-engine-cuda
 
-CUDA executors for Eidola's inference engine on NVIDIA Blackwell GPUs: `src/mimo/` (`CudaExecutor`), `src/deepseek/` (`DsCudaExecutor`), and `src/qwen/` (`QwenCudaExecutor`, Qwen3.8; Qwen3.5 is refused by `qwen::check_supported` and served by `eidola-engine-cpu`). Shared root: `device.rs`, `module.rs`, `launch.rs`, `kv_cipher.rs`, `sampler.rs`, `bf16.rs`, `ops.rs`, `lib.rs`. Per-architecture state: [`../eidola-engine/architectures/README.md`](../eidola-engine/architectures/README.md). AGPL-3.0-only.
+CUDA executors for Eidola's inference engine on NVIDIA Blackwell GPUs: `src/mimo/` (`CudaExecutor`), `src/deepseek/` (`DsCudaExecutor`), and `src/qwen/` (`QwenCudaExecutor`, Qwen3.8; Qwen3.5 is refused by `qwen::check_supported` and served by `eidola-engine-cpu`). Shared root: `device.rs`, `module.rs`, `launch.rs`, `kv_cipher.rs`, `sampler.rs`, `bf16.rs`, `ops.rs`, `lib.rs`; for the Qwen family (Qwen3.8, Qwen4), `profile.rs`, `memory.rs` (`DeviceMemory`, `GpuMemory`, `HostMemory`), `pools.rs` (pools and maintenance), `live_state.rs`, `rungs.rs`, `deltanet.rs`, `qwen_sampler.rs`, `fa2_d256.rs`, `grid.rs`. Per-architecture state: [`../eidola-engine/architectures/README.md`](../eidola-engine/architectures/README.md). AGPL-3.0-only.
 
 ## Host boundary invariants
 

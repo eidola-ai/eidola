@@ -5,11 +5,11 @@
 # `artifact-manifest.json` records a hash for every artifact, and
 # `docs/verification.md` promises that hash is checkable with nothing but
 # `sha256sum`. That promise is only real if the file is published *and* is
-# the file the hash covers. The two are produced by different workflows —
-# `artifacts.yml` builds and measures, `release.yml` attaches to the
-# tagged release — so identity across that seam is checked here rather than
-# assumed. Whatever this prints is what gets uploaded; anything it cannot
-# account for fails the release.
+# the file the hash covers. The two are produced by different jobs — the
+# build jobs of `artifacts.yml` build and measure, its `publish-assets` job
+# attaches to the tagged release — so identity across that seam is checked
+# here rather than assumed. Whatever this prints is what gets uploaded;
+# anything it cannot account for fails the release.
 #
 # The manifest is the authority, not the directory: every row that records a
 # user-checkable file hash must have its file present and matching. A file
@@ -57,22 +57,21 @@
 # writes, which is what makes this comparison a real check rather than a
 # rename.
 #
-# The second command guards the other end of the same path: a job that
-# waits on another workflow has to still be waiting when what it waits for
-# finishes. See `wait-budget` below for why that is derived rather than
-# declared.
+# The second command guards the one wait left between workflows: a job
+# that polls for another workflow's job has to still be waiting when what
+# it waits for finishes. See `wait-budget` below for why that is derived
+# rather than declared.
 #
 # Usage:
 #   scripts/release-assets.sh verify --manifest PATH --dir DIR [--list PATH]
 #   scripts/release-assets.sh wait-budget --artifacts-workflow PATH \
-#       --release-workflow PATH [--job NAME] [--until NAME]
+#       --release-workflow PATH --job NAME [--until NAME]
 #
 #   --list PATH   Write the verified files' paths, one per line, to PATH
 #                 (they are printed to stdout regardless).
 #   --artifacts-workflow PATH  The workflow waited on (the producer).
-#   --release-workflow PATH    The workflow that waits (the publisher).
-#   --job NAME    The waiting job in the publisher
-#                 (default: publish-assets).
+#   --release-workflow PATH    The workflow that waits (the waiter).
+#   --job NAME    The waiting job in the waiter.
 #   --until NAME  The producer's job the waiting job waits for, when it
 #                 waits for that job rather than the whole run.
 
@@ -83,11 +82,11 @@ DIR=""
 LIST=""
 ARTIFACTS_WORKFLOW=""
 RELEASE_WORKFLOW=""
-PUBLISH_JOB="publish-assets"
+WAIT_JOB=""
 UNTIL_JOB=""
 
 usage() {
-  sed -n '2,78p' "${BASH_SOURCE[0]}"
+  sed -n '2,77p' "${BASH_SOURCE[0]}"
 }
 
 COMMAND="${1:-}"
@@ -127,7 +126,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     --job)
-      PUBLISH_JOB="$2"
+      WAIT_JOB="$2"
       shift 2
       ;;
     --until)
@@ -147,18 +146,21 @@ if ! command -v python3 > /dev/null 2>&1; then
 fi
 
 # ── wait-budget ──────────────────────────────────────────────────────────
-# How long may the publisher wait for the workflow that builds what it
-# publishes? Long enough for that workflow to finish, which is not a number
-# anyone should be maintaining by hand — it is a property of the producer's
-# own declared timeouts, and it moves whenever one of them does.
+# How long may a job wait for another workflow's job? Long enough for that
+# job to finish, which is not a number anyone should be maintaining by hand
+# — it is a property of the producer's own declared timeouts, and it moves
+# whenever one of them does. Within one workflow `needs` does the waiting
+# and no clock is involved; this is for the one wait `needs` cannot
+# express, `sign-release.yml` waiting for `artifacts.yml` to create the
+# release.
 #
-# So the publisher declares no clock at all: it polls until the run reaches
-# a conclusion, bounded only by its own `timeout-minutes`. This command is
+# So the waiter declares no clock at all: it polls until what it waits for
+# has happened, bounded only by its own `timeout-minutes`. This command is
 # what keeps that one declared number honest, by computing the producer's
 # longest declared path (each job's `timeout-minutes` plus the longest path
-# through its `needs`) and requiring the publisher's timeout to exceed it
-# with room for queueing. Run on every PR, so a timeout bump in one file
-# fails in the other immediately rather than at release time.
+# through its `needs`) and requiring the waiter's timeout to exceed it with
+# room for queueing. Run on every PR, so a timeout bump in one file fails
+# in the other immediately rather than at release time.
 #
 # Not a YAML parser, and it does not pretend to be: it reads job keys,
 # `needs:` and `timeout-minutes:` in the plain forms this repo's workflows
@@ -166,8 +168,8 @@ fi
 # and the same two-space job indentation `scripts/check-manifest-determinism.sh`
 # states. A shape it cannot read fails here, on a PR, where it is cheap.
 if [[ "$COMMAND" == "wait-budget" ]]; then
-  if [[ -z "$ARTIFACTS_WORKFLOW" || -z "$RELEASE_WORKFLOW" ]]; then
-    echo "error: --artifacts-workflow and --release-workflow are required" >&2
+  if [[ -z "$ARTIFACTS_WORKFLOW" || -z "$RELEASE_WORKFLOW" || -z "$WAIT_JOB" ]]; then
+    echo "error: --artifacts-workflow, --release-workflow and --job are required" >&2
     exit 2
   fi
   # shellcheck disable=SC2016 # the grader is Python source, not shell
@@ -175,7 +177,7 @@ if [[ "$COMMAND" == "wait-budget" ]]; then
 import re
 import sys
 
-producer_path, publisher_path, publisher_job, until_job = sys.argv[1:5]
+producer_path, waiter_path, waiter_job, until_job = sys.argv[1:5]
 
 # Queue time is real and no `timeout-minutes` covers it: a runner may not be
 # free the moment a job becomes eligible. This is the margin for that.
@@ -285,24 +287,24 @@ def longest_path(jobs, until=""):
 producer_jobs = read_jobs(producer_path)
 if not producer_jobs:
     die("{}: no jobs found (is the job indentation two spaces?)".format(producer_path))
-publisher_jobs = read_jobs(publisher_path)
-if publisher_job not in publisher_jobs:
-    die("{}: no job {!r}".format(publisher_path, publisher_job))
+waiter_jobs = read_jobs(waiter_path)
+if waiter_job not in waiter_jobs:
+    die("{}: no job {!r}".format(waiter_path, waiter_job))
 
 needed = longest_path(producer_jobs, until_job) + QUEUE_SLACK_MINUTES
-declared = publisher_jobs[publisher_job][0] or DEFAULT_JOB_TIMEOUT_MINUTES
+declared = waiter_jobs[waiter_job][0] or DEFAULT_JOB_TIMEOUT_MINUTES
 
 print("producer longest declared path{}: {} min (+{} queue slack = {})".format(
     " to {!r}".format(until_job) if until_job else "",
     needed - QUEUE_SLACK_MINUTES, QUEUE_SLACK_MINUTES, needed))
-print("publisher {!r} timeout-minutes: {}".format(publisher_job, declared))
+print("waiter {!r} timeout-minutes: {}".format(waiter_job, declared))
 
 if declared < needed:
     die(
         "{} job {!r} would give up after {} min, but {} can still be "
         "legitimately running at {} min. Raise its timeout-minutes to at "
         "least {}.".format(
-            publisher_path, publisher_job, declared, producer_path, needed, needed
+            waiter_path, waiter_job, declared, producer_path, needed, needed
         )
     )
 if declared > HOSTED_JOB_LIMIT_MINUTES:
@@ -310,11 +312,11 @@ if declared > HOSTED_JOB_LIMIT_MINUTES:
         "{} job {!r} declares {} min, but GitHub stops a hosted-runner job "
         "at {} min — the extra patience is fiction. Shorten the producer, "
         "or move this job off a hosted runner.".format(
-            publisher_path, publisher_job, declared, HOSTED_JOB_LIMIT_MINUTES
+            waiter_path, waiter_job, declared, HOSTED_JOB_LIMIT_MINUTES
         )
     )
-print("OK: the publisher outlasts the workflow it waits on.")
-' "$ARTIFACTS_WORKFLOW" "$RELEASE_WORKFLOW" "$PUBLISH_JOB" "$UNTIL_JOB"
+print("OK: the waiter outlasts the job it waits for.")
+' "$ARTIFACTS_WORKFLOW" "$RELEASE_WORKFLOW" "$WAIT_JOB" "$UNTIL_JOB"
   exit $?
 fi
 
