@@ -45,6 +45,23 @@ impl Session {
             .unwrap()
     }
 
+    /// The generated spans of the prompt for `messages` with a generation prompt.
+    fn spans(&self, messages: &Value) -> Vec<std::ops::Range<u32>> {
+        let input =
+            ChatInput::from_json(&messages.to_string(), Some(&tools().to_string())).unwrap();
+        let options = EncodeOptions {
+            add_generation_prompt: true,
+            reasoning_effort: Some(self.effort),
+            preserve_thinking: self.preserve,
+            ..EncodeOptions::default()
+        };
+        let prompt = qwen4::encode(&input, &options).unwrap();
+        let t = tokenizer();
+        let (ids, spans) = t.encode_prompt_spans(&prompt, usize::MAX).unwrap().unwrap();
+        assert_eq!(ids, t.encode_prompt(&prompt, usize::MAX).unwrap().unwrap());
+        spans
+    }
+
     /// One turn: the prompt, the ids a model in its trained form generates
     /// for `reply`, and the message the client sends back.
     fn turn(&self, messages: &Value, reply: &Value) -> (Vec<u32>, Vec<u32>, Value) {
@@ -142,7 +159,7 @@ fn next_turn_extends_prompt_and_output() {
                     after.push(json!({"role": "user", "content": "And then?"}));
                 }
                 let next = session.encode(
-                    &push(&start, &[vec![returned.clone()], after].concat()),
+                    &push(&start, &[vec![returned.clone()], after.clone()].concat()),
                     true,
                 );
                 let extended = [prompt.clone(), generated.clone(), vec![NEWLINE]].concat();
@@ -155,6 +172,16 @@ fn next_turn_extends_prompt_and_output() {
                     keeps_reasoning,
                     "{effort:?} {preserve:?} {reply}"
                 );
+                // The next prompt reports exactly the ids the model generated as its
+                // generated span, so an engine that runs them serially resumes there.
+                if keeps_reasoning {
+                    let spans = session.spans(&push(
+                        &start,
+                        &[vec![returned.clone()], after.clone()].concat(),
+                    ));
+                    let answer = prompt.len() as u32..(prompt.len() + generated.len()) as u32;
+                    assert_eq!(spans, vec![answer], "{effort:?} {preserve:?} {reply}");
+                }
             }
         }
     }

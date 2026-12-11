@@ -8,6 +8,7 @@
 
 pub mod cases;
 pub mod fast;
+pub mod hybrid;
 pub mod pair;
 pub mod scenarios;
 
@@ -598,6 +599,8 @@ pub fn library() -> Option<Arc<libloading::Library>> {
                     "-std=c++17",
                     "-O2",
                     "-ffp-contract=off",
+                    // Bodies view one shared region through several element types.
+                    "-fno-strict-aliasing",
                     "-Wall",
                     "-Wextra",
                     "-Werror",

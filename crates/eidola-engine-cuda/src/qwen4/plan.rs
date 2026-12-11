@@ -8,6 +8,7 @@
 //! and grows with its rows alone.
 
 use super::super::list::{list_len, partials_per_query};
+use super::gdn_chunk;
 use super::program::{
     Arr, AttnAt, DrafterAt, Fa2ListAt, Item, ItemsAt, ListAt, SampleAt, TargetAt, Words, buf, ident,
 };
@@ -42,6 +43,8 @@ pub(super) struct Run {
     pub tail_from: u32,
     /// Write the tokens' KV and indexer keys.
     pub kv: bool,
+    /// A piece of a chunked span: its DeltaNet positions go to the chunked forward.
+    pub chunked: bool,
 }
 
 impl Run {
@@ -251,6 +254,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (mut ng_stage, mut ng_post) = (Vec::new(), Vec::new());
         let (mut seqs, mut window, mut ng_window) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut pieces, mut rec_staged) = (Vec::new(), 0usize);
         let (mut tokens, mut contexts) = (Vec::new(), Vec::new());
         let mut a = AttnAt::default();
         let (mut rope, mut targets) = (Vec::new(), Vec::new());
@@ -294,7 +298,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 seq.write_after[j] = len - r.src_pos;
                 seq.write_dst[j] = self.state_addr(b);
             }
-            seqs.push(seq);
+            if r.chunked {
+                gdn_chunk::check_piece(&seq)?;
+                pieces.push(seq);
+            } else {
+                rec_staged += (f + n) as usize;
+                seqs.push(seq);
+            }
             window.extend((0..f + n).map(|j| cv + j));
             for j in 0..3 {
                 let (b, row) = self.hist_row(r.src, j);
@@ -405,6 +415,13 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             words: 0,
             runs: seqs.len(),
             seqs: w.pod(&seqs),
+            rec_staged: caps.map_or(rec_staged, |c| c.staged),
+            piece_count: pieces.len(),
+            pieces: if pieces.is_empty() {
+                Arr::default()
+            } else {
+                w.pod(&pieces)
+            },
             window: w.pod_to(&window, caps.map(|c| c.staged), "staged positions")?,
             staged: caps.map_or(st as usize, |c| c.staged),
             stage_conv: w.items_to(&stage_conv, caps.map(|c| c.stage_conv), "conv staging")?,

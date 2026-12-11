@@ -13,12 +13,21 @@
 //! for its last write), a fold over positions the slot never kept, a tail past
 //! `tail_positions`, a draft reaching a stored state, and every crypt and host-tier misuse
 //! it fails for KV blocks.
+//!
+//! With a chunk grid ([`super::MockExecutor::with_chunk_grid`]) a chunked row runs its
+//! positions a chunk at a time ([`RecState::chunk`]): a chunk's state is a mix of the
+//! state before it and all of the chunk's tokens, unlike the token-by-token fold, and a
+//! partial chunk's differs from the whole chunk's. So a position run with the wrong
+//! method, or a chunk cut anywhere but on the grid, changes every later output. The
+//! executor fails a chunked row that starts off the grid, folds a tail, drafts, or stores
+//! a state anywhere but at a grid point or its end, or not at its end.
 
 use super::{MockConfig, fingerprint};
 use crate::executor::{ExecutorError, StateRow, StateWrite};
 use crate::kv_cipher::{KvKeystream, KvNonce};
 use crate::sampling::mix64;
 use crate::secret::KvKey;
+use crate::span::MethodMap;
 use crate::spec::{ModelSpec, NULL_STATE};
 
 /// Words in a stored image.
@@ -55,6 +64,26 @@ impl RecState {
         }
     }
 
+    /// The state after `tokens`, one chunk (or a span's last, partial one) starting at
+    /// `start`, run chunked.
+    pub fn chunk(self, cfg: &MockConfig, tokens: &[u32], start: u32) -> Self {
+        let n = tokens.len() as u32;
+        let mut acc =
+            mix64(cfg.model_seed ^ 0x4348_554e_4b00 ^ u64::from(start) ^ (u64::from(n) << 40));
+        for (i, &t) in tokens.iter().enumerate() {
+            acc = mix64(acc ^ (u64::from(t) << 32) ^ u64::from(start + i as u32));
+        }
+        let conv_in = self.conv[0] ^ (self.conv[1] << 21) ^ (self.conv[2] << 42);
+        let mut conv = self.conv;
+        for &t in tokens {
+            conv = [conv[1], conv[2], u64::from(t) + 1];
+        }
+        Self {
+            word: mix64(self.word ^ acc ^ mix64(conv_in).rotate_left(7)) | 1,
+            conv,
+        }
+    }
+
     /// What the state contributes to the logits.
     pub fn output(&self) -> u64 {
         mix64(self.word ^ self.conv[2].rotate_left(17))
@@ -78,6 +107,36 @@ pub fn recurrent_state(cfg: &MockConfig, tokens: &[u32]) -> RecState {
         .iter()
         .enumerate()
         .fold(RecState::start(cfg), |s, (p, &t)| s.step(cfg, t, p as u32))
+}
+
+/// The state at `tokens.len()` under a method map: serial positions folded token by token,
+/// each chunked span's positions a chunk at a time (a chunk ending at `tokens.len()`
+/// partial). Without a map, [`recurrent_state`].
+pub fn recurrent_state_with(
+    cfg: &MockConfig,
+    tokens: &[u32],
+    methods: Option<&MethodMap>,
+) -> RecState {
+    let Some(map) = methods else {
+        return recurrent_state(cfg, tokens);
+    };
+    let end = tokens.len() as u32;
+    let mut state = RecState::start(cfg);
+    let mut pos = 0;
+    while pos < end {
+        match map.span_at(pos) {
+            Some(span) => {
+                let to = ((pos / map.grid() + 1) * map.grid()).min(span.end).min(end);
+                state = state.chunk(cfg, &tokens[pos as usize..to as usize], pos);
+                pos = to;
+            }
+            None => {
+                state = state.step(cfg, tokens[pos as usize], pos);
+                pos += 1;
+            }
+        }
+    }
+    state
 }
 
 /// One slot's state between steps: its base and the tokens of the positions after it.
@@ -357,6 +416,56 @@ impl Pool {
             self.advance(cfg, &mut rs, t);
         }
         Ok(rs)
+    }
+
+    /// Runs a chunked row's host `tokens` from its start, chunk by chunk on `grid`,
+    /// storing the states its writes name: each at a grid point or the row's end, and one
+    /// at its end.
+    pub(super) fn chunk_row(
+        &mut self,
+        cfg: &MockConfig,
+        rs: &mut RowState,
+        tokens: &[u32],
+        grid: u32,
+    ) -> Result<(), ExecutorError> {
+        let start = rs.pos;
+        let end = start + tokens.len() as u32;
+        if !start.is_multiple_of(grid) || rs.base.1 != start {
+            return Err(ExecutorError(format!(
+                "slot {}: a chunked row at {start} from a base at {} (off the grid, or a fold)",
+                rs.slot, rs.base.1
+            )));
+        }
+        if rs
+            .writes
+            .iter()
+            .any(|w| w.len != end && !w.len.is_multiple_of(grid))
+            || rs.writes.last().is_none_or(|w| w.len != end)
+        {
+            return Err(ExecutorError(format!(
+                "slot {}: a chunked row over {start}..{end} stores off its grid or not at its end",
+                rs.slot
+            )));
+        }
+        let mut pos = start;
+        while pos < end {
+            let to = (pos + grid).min(end);
+            rs.state = rs.state.chunk(
+                cfg,
+                &tokens[(pos - start) as usize..(to - start) as usize],
+                pos,
+            );
+            rs.tokens
+                .extend_from_slice(&tokens[(pos - start) as usize..(to - start) as usize]);
+            pos = to;
+            rs.pos = pos;
+            if let Some(w) = rs.writes.iter().find(|w| w.len == pos) {
+                let image = rs.state.image(w.len);
+                self.buffers[w.buffer as usize] = image;
+                self.stored.push(image);
+            }
+        }
+        Ok(())
     }
 
     /// Runs `token` at the row's next position, storing the state a write names there.

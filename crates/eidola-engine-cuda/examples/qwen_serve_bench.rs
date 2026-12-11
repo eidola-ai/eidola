@@ -349,6 +349,7 @@ fn main() {
                     sampling,
                     max_tokens: wl.out,
                     required_cached_tokens: 0,
+                    generated_spans: Vec::new(),
                     stop_token_ids: Vec::new(),
                     cache: CacheScope::Keyed(key),
                 })

@@ -185,6 +185,7 @@ fn main() {
             sampling: SamplingParams::greedy(),
             max_tokens: 1,
             required_cached_tokens: 0,
+            generated_spans: Vec::new(),
             stop_token_ids: Vec::new(),
             cache,
         }

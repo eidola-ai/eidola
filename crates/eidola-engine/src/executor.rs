@@ -266,6 +266,26 @@
 //! Every stored image of the state at a position is the same bytes, whichever path wrote
 //! it: a prefill row, a decode row, a fold, or `SaveState`.
 //!
+//! # Chunked spans
+//!
+//! An executor may declare a chunk grid `G` ([`Executor::chunk_grid`], a multiple of a
+//! block size of at least two positions): it can run a row's recurrence chunked, in chunks of `G` positions, as well
+//! as serially. The two give different bits, so which positions run chunked is part of the
+//! request: its method map ([`crate::span`]), which the host derives from the request
+//! alone, keys the prefix cache by and passes per row as [`StepAux::chunked`]. The state at
+//! a position is then a function of the tokens before it and the request's map up to it.
+//!
+//! * **Rows.** A row runs one method: a chunked row's positions are all in one chunked
+//!   span, it starts on the grid (`context_len % G == 0`), ends at a grid point or at the
+//!   span's end, has no drafts, and its base is at its `context_len` (nothing to fold).
+//! * **Writes.** A chunked row stores states only at its grid points and its end (a block
+//!   boundary), and always at its end, so the slot's base never stands before a chunked
+//!   position and the tail holds serial positions only.
+//! * **Bits.** A chunked row's outputs and states are a function of the state it starts
+//!   from and its tokens, whatever the step holds and however the span was cut at grid
+//!   points. A row whose span ends off the grid gives its positions the outputs a row
+//!   running on past them would: their blocks' hashes cannot tell the two apart.
+//!
 //! # Token history
 //!
 //! A model with [`ModelSpec::token_history`] `h > 0` reads the `h` token ids before a
@@ -511,6 +531,9 @@ pub struct StepAux {
     /// The step's state writes, ordered by row and then by `len`. Empty unless the model
     /// has [`crate::spec::ModelSpec::state`].
     pub state_writes: Vec<StateWrite>,
+    /// Per row, whether it runs its recurrent state chunked (*Chunked spans* in the module
+    /// docs). Empty unless the executor declares a [`Executor::chunk_grid`].
+    pub chunked: Vec<bool>,
 }
 
 /// Everything one step needs.
@@ -583,6 +606,13 @@ impl std::error::Error for ExecutorError {}
 pub trait Executor {
     /// The model and memory description. Constant for the executor's lifetime.
     fn spec(&self) -> &ModelSpec;
+
+    /// The chunk grid of a recurrent state it runs chunked over prompt spans (*Chunked
+    /// spans* in the module docs), or `None`: every position serial. Constant for the
+    /// executor's lifetime.
+    fn chunk_grid(&self) -> Option<u32> {
+        None
+    }
 
     /// Executes one step.
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError>;

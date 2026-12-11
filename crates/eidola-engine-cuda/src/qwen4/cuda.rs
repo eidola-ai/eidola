@@ -8,6 +8,7 @@ use super::cutlass::{
 };
 use super::device::Qwen4Kernels;
 use super::fn_probe::{CheckedFn, Qwen4FnProbe};
+use super::gdn_chunk::{GdnChunkParams, Qwen4GdnChunk, Slice};
 use super::kernels::{
     Qwen4Dn, Qwen4DnRec, Qwen4Index, Qwen4Moe, Qwen4Narrow, Qwen4Ops, Qwen4Skinny,
 };
@@ -21,7 +22,7 @@ use crate::module::{KernelDir, KernelModule};
 use crate::qwen::QwenProfile;
 use crate::qwen::abi::LinearParams;
 use crate::qwen::cuda::CudaDevice;
-use crate::{CudaError, Result};
+use crate::{CudaError, Result, SideStream};
 
 /// The Qwen4 images on a device.
 pub struct Images {
@@ -35,7 +36,8 @@ pub struct Images {
 /// The fast profile's GEMMs: BF16 with f32 out, BF16 out, and f32 parts of a split K,
 /// each also swapped and on `mma.sync` for few rows; the grouped FP8 expert GEMM, its
 /// narrow form for few rows, and MiMo's placement of routed pairs; and its DeltaNet
-/// recurrence.
+/// recurrence, its chunked forward and the side stream the recurrence runs on beside the
+/// chunked forward.
 struct Fast {
     bf16: Gemm,
     bf16_out: Gemm,
@@ -47,6 +49,8 @@ struct Fast {
     narrow: Qwen4Narrow,
     permute: EngineOps,
     dn_rec: Qwen4DnRec,
+    gdn_chunk: Qwen4GdnChunk,
+    side: SideStream,
     _modules: Vec<KernelModule>,
 }
 
@@ -66,7 +70,7 @@ pub const BF16_SWAP_IMAGE: &str = "qwen4_cutlass_bf16_swap";
 
 /// The images whose kernels Qwen4 launches as programmatic dependent launches: its own
 /// and its CUTLASS GEMMs. Each waits on the grids before it (the manifest's `grid_sass`).
-pub const DEPENDENT_IMAGES: [&str; 11] = [
+pub const DEPENDENT_IMAGES: [&str; 12] = [
     "qwen4_ops",
     "qwen4_moe",
     "qwen4_index",
@@ -78,6 +82,7 @@ pub const DEPENDENT_IMAGES: [&str; 11] = [
     Qwen4Narrow::IMAGE,
     Qwen4DnRec::IMAGE,
     Qwen4Dn::IMAGE,
+    Qwen4GdnChunk::IMAGE,
 ];
 
 /// GPU `ordinal` in the exact profile with the Qwen3.8 images it shares and the Qwen4
@@ -123,6 +128,8 @@ pub fn open_profile(ordinal: usize, dir: &KernelDir, profile: QwenProfile) -> Re
                 narrow: Qwen4Narrow::load(gpu, dir)?,
                 permute: EngineOps::load(gpu, dir)?,
                 dn_rec: Qwen4DnRec::load(gpu, dir)?,
+                gdn_chunk: Qwen4GdnChunk::load(gpu, dir)?,
+                side: SideStream::new(gpu)?,
                 _modules: vec![f32_out, bf16_out, swap, grouped],
             })
         }
@@ -239,6 +246,28 @@ impl Qwen4Kernels for CudaDevice {
     unsafe fn q4_dn_rec_short(&self, p: &DnRecParams) -> Result<()> {
         // SAFETY: the caller's.
         unsafe { fast(self)?.dn_rec.rec_short(self.gpu(), p) }
+    }
+    unsafe fn q4_gdn_chunk(&self, p: &GdnChunkParams, slice: Slice) -> Result<()> {
+        // SAFETY: the caller's.
+        unsafe { fast(self)?.gdn_chunk.forward(self.gpu(), p, slice) }
+    }
+    unsafe fn q4_fork(&self) -> Result<()> {
+        fast(self)?.side.fork(self.gpu())
+    }
+    unsafe fn q4_dn_rec_side(&self, p: &DnRecParams, short: bool) -> Result<()> {
+        let f = fast(self)?;
+        let side = f.side.gpu();
+        // SAFETY: the caller's; the side stream waits for the work before the fork.
+        unsafe {
+            if short {
+                f.dn_rec.rec_short(side, p)
+            } else {
+                f.dn_rec.rec(side, p)
+            }
+        }
+    }
+    unsafe fn q4_join(&self) -> Result<()> {
+        fast(self)?.side.join(self.gpu())
     }
     unsafe fn q4_route(&self, p: &RouteParams) -> Result<()> {
         // SAFETY: the caller's.

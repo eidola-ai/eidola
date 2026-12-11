@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cudarc::driver::sys;
-use cudarc::driver::{CudaContext, CudaStream};
+use cudarc::driver::{CudaContext, CudaEvent, CudaStream};
 
 use crate::{CudaError, Result, narrow};
 
@@ -133,6 +133,53 @@ impl Gpu {
 
     pub fn synchronize(&self) -> Result<()> {
         self.stream.synchronize()?;
+        Ok(())
+    }
+}
+
+/// A second stream on a device beside its own, and the two events that order the two:
+/// launches through [`SideStream::gpu`] run concurrently with the device stream's between
+/// a [`SideStream::fork`] and the next [`SideStream::join`]. Each wait orders against the
+/// work queued when it is asked, so the two events serve every fork and join in turn,
+/// and both hold inside a graph capture of the device stream (the side stream joins the
+/// capture at the fork and leaves it at the join).
+pub struct SideStream {
+    side: Gpu,
+    forked: CudaEvent,
+    joined: CudaEvent,
+}
+
+impl SideStream {
+    /// A side stream of `gpu`'s context.
+    pub fn new(gpu: &Gpu) -> Result<SideStream> {
+        let side = Gpu {
+            ctx: gpu.ctx.clone(),
+            stream: gpu.ctx.new_stream()?,
+            info: gpu.info.clone(),
+        };
+        Ok(SideStream {
+            forked: gpu.ctx.new_event(None)?,
+            joined: gpu.ctx.new_event(None)?,
+            side,
+        })
+    }
+
+    /// The device as the side stream: what is launched through it runs on that stream.
+    pub fn gpu(&self) -> &Gpu {
+        &self.side
+    }
+
+    /// The side stream waits for the work queued on `main`'s stream so far.
+    pub fn fork(&self, main: &Gpu) -> Result<()> {
+        self.forked.record(main.stream())?;
+        self.side.stream.wait(&self.forked)?;
+        Ok(())
+    }
+
+    /// `main`'s stream waits for the work queued on the side stream so far.
+    pub fn join(&self, main: &Gpu) -> Result<()> {
+        self.joined.record(&self.side.stream)?;
+        main.stream().wait(&self.joined)?;
         Ok(())
     }
 }

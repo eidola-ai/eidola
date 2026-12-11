@@ -316,6 +316,7 @@ pub fn request(id: u64, prompt: &[u32], sampling: SamplingParams, max_tokens: u3
         sampling,
         max_tokens,
         required_cached_tokens: 0,
+        generated_spans: Vec::new(),
         stop_token_ids: Vec::new(),
         cache: CacheScope::Private,
     }
@@ -346,6 +347,8 @@ impl<D: Qwen4Device> Setup<'_, D> {
             bf16_splits: self.bf16_splits.clone(),
             graphs: CudaGraphs::Off,
             record,
+            span_hybrid: false,
+            dn_overlap: false,
         }
     }
 

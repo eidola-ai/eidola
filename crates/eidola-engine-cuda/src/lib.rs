@@ -46,7 +46,7 @@ pub mod sampler;
 
 use std::fmt;
 
-pub use device::{DeviceInfo, Gpu, ImageArch};
+pub use device::{DeviceInfo, Gpu, ImageArch, SideStream};
 pub use module::{ImageSource, Kernel, KernelDir, KernelModule};
 
 /// A configuration field the kernels cannot run.
