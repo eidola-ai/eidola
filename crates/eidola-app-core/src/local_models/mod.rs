@@ -99,7 +99,52 @@ pub(crate) struct LeasedEngine {
     /// it is the hash of what this engine serves, whatever the row says by
     /// the time the turn records it.
     pub(crate) sha256: String,
+    /// The secret the engine was started with; every request to it carries
+    /// [`EngineSecret::bearer`].
+    pub(crate) secret: EngineSecret,
     pub(crate) lease: EngineLease,
+}
+
+/// The API key one engine process is started with, fresh for each start:
+/// `llama-server` refuses its inference endpoints to a request without it,
+/// so another account on this machine that finds the loopback port cannot
+/// use the model loaded there. Held in memory beside the engine's
+/// registration and handed to the process in an owner-only file; never
+/// written to the database, the Record, or a log.
+#[derive(Clone)]
+pub(crate) struct EngineSecret(std::sync::Arc<zeroize::Zeroizing<String>>);
+
+impl EngineSecret {
+    /// 32 bytes from the OS RNG, hex-encoded: a value `llama-server` reads
+    /// back verbatim from one line of its key file.
+    #[cfg(any(feature = "desktop", feature = "test-support"))]
+    pub(crate) fn generate() -> Self {
+        use rand_core::RngCore as _;
+        let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+        rand_core::OsRng.fill_bytes(&mut bytes[..]);
+        let mut hex = String::with_capacity(64);
+        for byte in bytes.iter() {
+            hex.push(char::from_digit(u32::from(byte >> 4), 16).expect("nibble"));
+            hex.push(char::from_digit(u32::from(byte & 0xf), 16).expect("nibble"));
+        }
+        Self(std::sync::Arc::new(zeroize::Zeroizing::new(hex)))
+    }
+
+    /// The bare key.
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// The `Authorization` value a request to the engine carries.
+    pub(crate) fn bearer(&self) -> String {
+        format!("Bearer {}", self.expose())
+    }
+}
+
+impl std::fmt::Debug for EngineSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EngineSecret(<redacted>)")
+    }
 }
 
 // ============================================================================

@@ -20,13 +20,16 @@ pub(crate) struct LocalRuntime {
     /// serve: the shared engine route's own tests run in this build too,
     /// against a mock upstream.
     #[cfg(feature = "test-support")]
-    test_engines: std::sync::Mutex<std::collections::HashMap<(String, String), (u16, String)>>,
+    #[allow(clippy::type_complexity)]
+    test_engines: std::sync::Mutex<
+        std::collections::HashMap<(String, String), (u16, String, super::EngineSecret)>,
+    >,
 }
 
 impl LocalRuntime {
     pub(crate) fn lease_engine(&self, _backend_id: &str, _slug: &str) -> Option<LeasedEngine> {
         #[cfg(feature = "test-support")]
-        if let Some((port, sha256)) = self
+        if let Some((port, sha256, secret)) = self
             .test_engines
             .lock()
             .expect("test engines lock")
@@ -36,6 +39,7 @@ impl LocalRuntime {
                 url: format!("http://127.0.0.1:{port}"),
                 context_tokens: super::LOCAL_CONTEXT_TOKENS,
                 sha256: sha256.clone(),
+                secret: secret.clone(),
                 lease: EngineLease,
             });
         }
@@ -43,11 +47,20 @@ impl LocalRuntime {
     }
 
     #[cfg(feature = "test-support")]
-    pub(crate) fn register_for_test(&self, backend_id: &str, slug: &str, port: u16, sha256: &str) {
+    pub(crate) fn register_for_test(
+        &self,
+        backend_id: &str,
+        slug: &str,
+        port: u16,
+        sha256: &str,
+    ) -> String {
+        let secret = super::EngineSecret::generate();
+        let key = secret.expose().to_string();
         self.test_engines.lock().expect("test engines lock").insert(
             (backend_id.to_string(), slug.to_string()),
-            (port, sha256.to_string()),
+            (port, sha256.to_string(), secret),
         );
+        key
     }
 }
 

@@ -982,14 +982,14 @@ impl Inner {
                 let leased = self
                     .local
                     .lease_authorized_engine(&backend.id, &target.model, epoch);
-                let (engine_url, lease) = match leased {
+                let (engine_url, engine_auth, lease) = match leased {
                     // The change gate, as a turn passes it: a model whose file
                     // went missing or changed refuses before anything is sent,
                     // although an engine is serving it. (A load passes the
                     // gate itself.)
                     Some(leased) => {
                         self.gate_local_model_for_turn(&target.model).await?;
-                        (leased.url, leased.lease)
+                        (leased.url, leased.secret.bearer(), leased.lease)
                     }
                     None => {
                         // The exposure setting is a *permission to start an
@@ -1038,7 +1038,7 @@ impl Inner {
                             .await?;
                         self.local
                             .lease_authorized_engine(&backend.id, &target.model, epoch)
-                            .map(|leased| (leased.url, leased.lease))
+                            .map(|leased| (leased.url, leased.secret.bearer(), leased.lease))
                             .ok_or_else(|| AppError::LocalModel {
                                 message: format!(
                                     "`{}` was unloaded while starting",
@@ -1058,7 +1058,8 @@ impl Inner {
                     backend_id: backend.id.clone(),
                     padding: crate::Padding::None,
                     pricing: None,
-                    external_auth: None,
+                    // The engine's own key, never the reader's tool's.
+                    external_auth: Some(engine_auth),
                     transport: crate::BackendTransport::Direct,
                     // Written once a send is attempted, never at open — see
                     // `attach_plain_connection`.

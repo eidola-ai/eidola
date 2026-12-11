@@ -3485,7 +3485,7 @@ fn an_engine_routes_destination_is_recorded() {
                 .key
         });
         // A ready engine answering at the mock's address.
-        chat_harness::local_engine(&core, "engine", mock.port());
+        let engine_key = chat_harness::local_engine(&core, "engine", mock.port());
         let core = Arc::new(core);
         let runtime = core.runtime();
 
@@ -3498,6 +3498,11 @@ fn an_engine_routes_destination_is_recorded() {
             ),
         ));
         assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            mock.chat_auth_values(),
+            [Some(format!("Bearer {engine_key}"))],
+            "the engine's own key goes upstream, never the tool's"
+        );
 
         let id = runtime
             .block_on(core.list_requests(20, 0))
@@ -3516,6 +3521,11 @@ fn an_engine_routes_destination_is_recorded() {
             "the engine's address at the time is in the Record"
         );
         assert_eq!(detail.attestation_hash, None);
+        let headers = detail.request_headers.unwrap_or_default();
+        assert!(
+            headers.contains("Bearer <redacted>") && !headers.contains(&engine_key),
+            "the Record names the engine's key and never keeps it: {headers}"
+        );
     });
 }
 

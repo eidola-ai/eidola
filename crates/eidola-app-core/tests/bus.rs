@@ -231,14 +231,14 @@
 //!
 //! **Local turns (`<slug>@local` models).** `prepare_turn` passes the change
 //! gate (the rows above) and routes these to the loopback llama.cpp engine
-//! with `TurnPrep.spend = None`: no credential is provisioned, no
-//! `Authorization` header is sent, and every `Wallet` emission above is
+//! with `TurnPrep.spend = None`: no credential is provisioned, the only
+//! `Authorization` header is the engine's own API key, and every `Wallet` emission above is
 //! skipped (spend-start, refund-recovery, and the success emission are all
 //! gated on `spend`). The rows otherwise apply unchanged — same
 //! `Space`/`SpaceIndex`/`Record` placement. A local model that is not added
 //! fails in the routing step (typed `AppError::LocalModelNotDownloaded`, post
 //! surviving) — executed in `tests/local_models.rs`
-//! (`local_blocking_chat_has_no_spend_no_auth_no_wallet`,
+//! (`local_blocking_chat_has_no_spend_no_wallet_and_carries_the_engine_key`,
 //! `local_streaming_chat_streams_and_persists_without_wallet`,
 //! `local_chat_with_missing_model_is_typed_error`). The local-domain
 //! lifecycle emissions (`Change::LocalModels` on download start / throttled

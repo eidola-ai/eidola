@@ -164,6 +164,10 @@ struct EngineEntry {
     /// reservation. Every move of the accepted hash retires the engine, so
     /// a lease hands a turn the hash of the bytes it is served from.
     sha256: String,
+    /// The API key this engine's process was (or is about to be) started
+    /// with, minted with the reservation; a restart is a new reservation and
+    /// so a new key.
+    secret: EngineSecret,
 }
 
 impl EngineEntry {
@@ -176,6 +180,7 @@ impl EngineEntry {
             url: format!("http://127.0.0.1:{}", self.port),
             context_tokens: self.context_tokens,
             sha256: self.sha256.clone(),
+            secret: self.secret.clone(),
             lease: EngineLease {
                 in_flight: self.in_flight.clone(),
             },
@@ -240,6 +245,8 @@ struct Reserved {
     /// The half of the entry's `exited` signal its supervisor holds for as
     /// long as it runs.
     exited: tokio::sync::oneshot::Sender<()>,
+    /// The key the engine must be started with: the one its entry holds.
+    secret: EngineSecret,
 }
 
 impl std::fmt::Debug for Reserved {
@@ -566,6 +573,7 @@ impl LocalRuntime {
             .collect();
         let instance = EngineInstance::next();
         let (exited_tx, exited) = tokio::sync::oneshot::channel();
+        let secret = EngineSecret::generate();
         engines.insert(
             key.clone(),
             EngineEntry {
@@ -581,6 +589,7 @@ impl LocalRuntime {
                 in_flight: Arc::new(AtomicU64::new(0)),
                 epoch: epoch.0,
                 sha256: sha256.to_string(),
+                secret: secret.clone(),
             },
         );
         Ok(Some((
@@ -589,6 +598,7 @@ impl LocalRuntime {
                 evicted,
                 port,
                 exited: exited_tx,
+                secret,
             },
         )))
     }
@@ -864,10 +874,17 @@ impl LocalRuntime {
 
     /// Test seam: register a fake "ready" engine at an arbitrary port, loaded
     /// from weights of `sha256`, so integration tests can route local turns
-    /// at a mock upstream without spawning a real llama-server.
+    /// at a mock upstream without spawning a real llama-server. Returns the
+    /// API key requests to it carry.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
-    pub(crate) fn register_for_test(&self, backend_id: &str, slug: &str, port: u16, sha256: &str) {
+    pub(crate) fn register_for_test(
+        &self,
+        backend_id: &str,
+        slug: &str,
+        port: u16,
+        sha256: &str,
+    ) -> String {
         self.insert_engine_for_test(
             backend_id,
             slug,
@@ -877,7 +894,7 @@ impl LocalRuntime {
             0,
             true,
             sha256,
-        );
+        )
     }
 
     /// Test seam: like [`register_for_test`] but with explicit footprint,
@@ -937,8 +954,10 @@ impl LocalRuntime {
         last_used_ms: i64,
         ready: bool,
         sha256: &str,
-    ) {
+    ) -> String {
         let (tx, _rx) = tokio::sync::oneshot::channel();
+        let secret = EngineSecret::generate();
+        let key = secret.expose().to_string();
         // No supervisor runs for a test registration, so nothing holds its
         // exit signal: it reads as already exited.
         let (_, exited) = tokio::sync::oneshot::channel();
@@ -959,8 +978,10 @@ impl LocalRuntime {
                 in_flight: Arc::new(AtomicU64::new(0)),
                 epoch,
                 sha256: sha256.to_string(),
+                secret,
             },
         );
+        key
     }
 }
 
@@ -1807,6 +1828,7 @@ impl Inner {
             evicted,
             port,
             exited,
+            secret,
         } = reserved;
         // Until the supervisor takes ownership at spawn, an error return
         // (or this future being dropped) must roll the reservation back —
@@ -1847,12 +1869,21 @@ impl Inner {
             );
         }
 
+        let key_file =
+            EngineKeyFile::write(&self.data_dir, &secret).map_err(|e| AppError::LocalModel {
+                message: format!("writing the engine's key file: {e}"),
+            })?;
         let mut command = tokio::process::Command::new(&engine);
         command
             .arg("-m")
             .arg(&model_path)
             .args(["--host", "127.0.0.1"])
             .args(["--port", &port.to_string()])
+            .arg("--api-key-file")
+            .arg(key_file.path())
+            // Keys from the environment would be accepted beside this one.
+            .env_remove("LLAMA_API_KEY")
+            .env_remove("LLAMA_ARG_API_KEY_FILE")
             .args(["--alias", &model_id])
             .args(["-c", &LOCAL_CONTEXT_TOKENS.to_string()])
             .args(["-ngl", "999"])
@@ -1866,7 +1897,8 @@ impl Inner {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
         let bus = self.bus.clone();
         let local = self.local.clone();
-        let http = self.plain_client()?;
+        // Refuses redirects: the key check sends the engine's key.
+        let http = self.completion_client()?;
         reservation.defuse();
         // Supervisor task: owns the child for its whole life. Cancellation
         // authority is the shutdown channel (map removal → send) — and if
@@ -1875,6 +1907,8 @@ impl Inner {
             supervise_engine(
                 command,
                 port,
+                key_file,
+                secret,
                 http,
                 shutdown_rx,
                 exited,
@@ -2274,12 +2308,16 @@ async fn await_exits(
 }
 
 /// Own a `llama-server` child for its whole life: spawn, poll `/health`
-/// until ready, then wait for shutdown or unexpected exit. Every state
+/// until ready and check the engine holds `secret` ([`check_engine_key`]),
+/// then wait for shutdown or unexpected exit. `key_file` is removed once the
+/// load has ended, whichever way. Every state
 /// transition updates the engines map and emits [`Change::LocalModels`].
 #[allow(clippy::too_many_arguments)]
 async fn supervise_engine(
     mut command: tokio::process::Command,
     port: u16,
+    key_file: EngineKeyFile,
+    secret: EngineSecret,
     http: crate::transport::Client,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
     exited: tokio::sync::oneshot::Sender<()>,
@@ -2391,6 +2429,7 @@ async fn supervise_engine(
         Shutdown,
         Exited(Option<i32>),
         TimedOut,
+        Unguarded(String),
     }
     let end = loop {
         let slept = tokio::select! {
@@ -2424,17 +2463,25 @@ async fn supervise_engine(
         // this select waiting on shutdown alone, the documented load budget
         // never enforced, and every caller joining the warming engine stuck
         // for as long as the socket stays open.
+        let probe = async {
+            match http.get(&health_url).send().await {
+                Ok(r) if r.status().is_success() => check_engine_key(&http, port, &secret).await,
+                _ => Ok(false),
+            }
+        };
         let ready = tokio::select! {
             _ = &mut shutdown_rx => break LoadEnd::Shutdown,
             _ = tokio::time::sleep_until(deadline) => break LoadEnd::TimedOut,
-            resp = http.get(&health_url).send() => {
-                matches!(resp, Ok(r) if r.status().is_success())
-            }
+            ready = probe => ready,
         };
-        if ready {
-            break LoadEnd::Ready;
+        match ready {
+            Ok(true) => break LoadEnd::Ready,
+            Ok(false) => {}
+            Err(message) => break LoadEnd::Unguarded(message),
         }
     };
+    // The engine read its key while starting, before it answered anything.
+    drop(key_file);
 
     match end {
         LoadEnd::Ready => {}
@@ -2464,6 +2511,14 @@ async fn supervise_engine(
                 ready_timeout.as_secs(),
                 tail_text(),
             );
+            fail(&message);
+            emit();
+            let _ = ready_tx.send(Err(message));
+            return;
+        }
+        LoadEnd::Unguarded(message) => {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             fail(&message);
             emit();
             let _ = ready_tx.send(Err(message));
@@ -2508,6 +2563,80 @@ async fn supervise_engine(
             emit();
         }
     }
+}
+
+/// The file an engine reads its API key from (`--api-key-file`), so the key
+/// is in neither its arguments nor its environment: created exclusively and
+/// owner-only in the profile's data directory (itself owner-only), and
+/// removed when dropped. The engine reads it only while it starts.
+struct EngineKeyFile {
+    path: PathBuf,
+}
+
+impl EngineKeyFile {
+    fn write(dir: &Path, secret: &EngineSecret) -> std::io::Result<Self> {
+        use rand_core::RngCore as _;
+        use std::io::Write as _;
+        let name = format!("engine-{:016x}.key", rand_core::OsRng.next_u64());
+        let path = dir.join(name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&path)?;
+        let written = Self { path };
+        file.write_all(secret.expose().as_bytes())?;
+        file.write_all(b"\n")?;
+        Ok(written)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EngineKeyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Whether the engine answering on `port` holds `secret` as its key, asked
+/// of `/props`, one of the endpoints the key guards (`/health` and the model
+/// listing are open by design): `Ok(true)` when a request without the key is
+/// refused and one with it answers, `Ok(false)` to ask again, and `Err` when
+/// the engine serves a request without the key or refuses its own, which no
+/// retry changes. An engine that serves anyone who reaches its port is never
+/// marked ready.
+async fn check_engine_key(
+    client: &crate::transport::Client,
+    port: u16,
+    secret: &EngineSecret,
+) -> Result<bool, String> {
+    let url = format!("http://127.0.0.1:{port}/props");
+    let Ok(anonymous) = client.get(&url).send().await else {
+        return Ok(false);
+    };
+    let status = anonymous.status();
+    if status != http::StatusCode::UNAUTHORIZED {
+        return Err(format!(
+            "llama-server answered a request without its API key (status {status}); \
+             not serving from an engine other accounts on this machine could use"
+        ));
+    }
+    let keyed = crate::with_authorization(client.get(&url), Some(&secret.bearer()))
+        .send()
+        .await;
+    let Ok(keyed) = keyed else {
+        return Ok(false);
+    };
+    let status = keyed.status();
+    if !status.is_success() {
+        return Err(format!(
+            "llama-server refused the API key it was started with (status {status})"
+        ));
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -3307,5 +3436,134 @@ mod tests {
             engine_key_for_id("tiny"),
             ("local".to_string(), "tiny".to_string())
         );
+    }
+
+    // -- The engine's key -------------------------------------------------
+
+    /// **Every start of an engine has a key of its own, and a lease hands a
+    /// turn the key of the engine it leased.** The key is minted with the
+    /// reservation, so an engine stopped and started again is started with a
+    /// new one; the old one opens nothing that is still running.
+    #[test]
+    fn each_reservation_mints_the_key_its_lease_carries() {
+        let runtime = LocalRuntime::default();
+        runtime.set_memory_budget_for_test(10 * GIB);
+        let key = ("local".to_string(), "a".to_string());
+        let mut minted = Vec::new();
+        for port in [4101, 4102] {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let (instance, reserved) = runtime
+                .reserve_engine(
+                    &key,
+                    port,
+                    GIB,
+                    tx,
+                    runtime.backend_epoch("local"),
+                    UNNAMED_TEST_WEIGHTS,
+                )
+                .unwrap()
+                .expect("reserved");
+            assert!(runtime.mark_engine_ready(&key, instance));
+            let leased = runtime.lease_engine("local", "a").expect("ready");
+            assert_eq!(leased.secret.expose(), reserved.secret.expose());
+            assert_eq!(leased.secret.expose().len(), 64);
+            assert_eq!(
+                leased.secret.bearer(),
+                format!("Bearer {}", reserved.secret.expose())
+            );
+            minted.push(reserved.secret.expose().to_string());
+            drop(leased);
+            assert!(runtime.take_engine(&key).is_some());
+        }
+        assert_ne!(minted[0], minted[1], "a restart rotates the key");
+        assert!(
+            !format!("{:?}", EngineSecret::generate()).contains(&minted[0][..8]),
+            "Debug never prints a key"
+        );
+    }
+
+    /// The key file holds the key on one line, is its owner's alone, and is
+    /// gone once dropped.
+    #[test]
+    fn the_key_file_is_owner_only_and_removed_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = EngineSecret::generate();
+        let file = EngineKeyFile::write(dir.path(), &secret).unwrap();
+        let path = file.path().to_path_buf();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{}\n", secret.expose())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(file);
+        assert!(!path.exists());
+    }
+
+    /// A loopback stand-in for an engine's `/props`: answers `401` to a
+    /// request without `Authorization: Bearer <accepts>` when it guards, and
+    /// `200` otherwise.
+    async fn props_server(guards: bool, accepts: String) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let accepts = accepts.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match socket.read(&mut byte).await {
+                            Ok(1) => head.push(byte[0]),
+                            _ => return,
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                    let keyed = head.contains(&format!("authorization: bearer {accepts}\r\n"));
+                    let status = if guards && !keyed {
+                        "401 Unauthorized"
+                    } else {
+                        "200 OK"
+                    };
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+        port
+    }
+
+    /// **An engine that serves a request without its key is never ready**,
+    /// nor one that refuses its own key; one that refuses the first and
+    /// serves the second is.
+    #[tokio::test]
+    async fn the_key_check_passes_only_an_engine_that_holds_its_key() {
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+        let client =
+            crate::local_models::completion_http_client(&crate::transport::Transport::default())
+                .unwrap();
+        let secret = EngineSecret::generate();
+
+        let guarded = props_server(true, secret.expose().to_string()).await;
+        assert_eq!(check_engine_key(&client, guarded, &secret).await, Ok(true));
+
+        let open = props_server(false, secret.expose().to_string()).await;
+        let err = check_engine_key(&client, open, &secret).await.unwrap_err();
+        assert!(err.contains("without its API key"), "{err}");
+
+        let other = props_server(true, EngineSecret::generate().expose().to_string()).await;
+        let err = check_engine_key(&client, other, &secret).await.unwrap_err();
+        assert!(err.contains("refused the API key"), "{err}");
     }
 }

@@ -9259,6 +9259,7 @@ impl Inner {
                 resolved_sha256 = Some(leased.sha256);
                 engine_lease = Some(leased.lease);
                 let (engine_url, context_tokens) = (leased.url, leased.context_tokens);
+                let engine_auth = leased.secret.bearer();
                 let provider_id =
                     db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
                 let client = client_pool::TurnClient::plain(
@@ -9272,7 +9273,7 @@ impl Inner {
                     None,
                     context_tokens as u64,
                     None,
-                    None,
+                    Some(engine_auth),
                     ToolPolicy::Learned,
                     None,
                     None,
@@ -10170,7 +10171,8 @@ impl Inner {
 
         // The spend side runs only for eidola turns. Local and external
         // turns carry no charge estimate, no credential, and no ACT header
-        // (an openai backend's bearer key rides in `external_auth` instead)
+        // (a local engine's or an openai backend's bearer key rides in
+        // `external_auth` instead)
         // — which also means non-eidola inference needs no account or
         // onboarding.
         let auth_value = match remote_pricing {
@@ -15865,7 +15867,8 @@ impl AppCore {
     /// `backend_id` served at `127.0.0.1:<port>`, loaded from weights of
     /// `sha256` (the hash a turn leasing it records), so integration tests
     /// can drive engine-backed chat turns against a mock upstream without
-    /// spawning a real `llama-server`.
+    /// spawning a real `llama-server`. Returns the engine's API key, which
+    /// every request to it carries as a bearer token.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
     pub fn test_register_loaded_local_model(
@@ -15874,10 +15877,10 @@ impl AppCore {
         slug: &str,
         port: u16,
         sha256: &str,
-    ) {
+    ) -> String {
         self.inner
             .local
-            .register_for_test(backend_id, slug, port, sha256);
+            .register_for_test(backend_id, slug, port, sha256)
     }
 
     /// Test-only seam: add `slug` as a local model whose file is a small GGUF
