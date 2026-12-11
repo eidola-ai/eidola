@@ -654,7 +654,11 @@ mod native {
         let tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(root_store())
             .with_no_client_auth();
-        let mut builder = reqwest::Client::builder().tls_backend_preconfigured(tls_config);
+        // No `Referer` on a followed redirect, as on the pipe transport: it
+        // would carry the previous URL, query and all, to the next host.
+        let mut builder = reqwest::Client::builder()
+            .tls_backend_preconfigured(tls_config)
+            .referer(false);
         if let Some(agent) = user_agent {
             builder = builder.user_agent(agent);
         }
@@ -673,6 +677,7 @@ mod native {
             .with_no_client_auth();
         reqwest::Client::builder()
             .tls_backend_preconfigured(tls_config)
+            .referer(false)
             .user_agent(USER_AGENT)
             .connect_timeout(UPDATE_CONNECT_TIMEOUT)
             .build()
