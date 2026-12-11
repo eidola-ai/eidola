@@ -10,6 +10,7 @@ pub mod direct_engine;
 pub mod discovery;
 mod durability;
 pub mod error;
+pub mod file_acl;
 #[cfg(feature = "desktop")]
 pub mod ipc;
 pub mod local_models;
@@ -14490,9 +14491,11 @@ impl AppCore {
     /// create the profile could not keep leaves (`config::AccountRecovery`),
     /// owner-only and whole — at `path`, or beside the config as
     /// `account-recovery-<account id>.toml`. For a reader keeping the secret
-    /// before a reset or a removal. Refused for a backend with no account and
-    /// for a path that exists (nothing is overwritten). Returns where it was
-    /// written. In-process and on the filesystem only — no control-protocol
+    /// before a reset or a removal. Refused for a backend with no account, for
+    /// a path that exists (nothing is overwritten), and for a folder that
+    /// gives new files an access control list (nothing is written: see
+    /// `config::export_private_file`). Returns where it was written.
+    /// In-process and on the filesystem only — no control-protocol
     /// verb reaches it. Writes nothing to the database and emits nothing.
     #[cfg(not(target_family = "wasm"))]
     pub async fn export_account(
@@ -14522,7 +14525,7 @@ impl AppCore {
             account_secret: secret.expose().to_string(),
         }
         .to_toml()?;
-        config::save_private_file(&path, &text)?;
+        config::export_private_file(&path, &text)?;
         Ok(path)
     }
 
