@@ -456,7 +456,7 @@ test-verify-apple:
     ./scripts/test-verify-apple.sh
 
 # Developer ID signing and notarization of a tag's macOS app, by hand on a
-# Mac: what release.yml's `macos-sign` and `macos-signed-assets` jobs do,
+# Mac: what artifacts.yml's `macos-sign` and `macos-signed-assets` jobs do,
 # with the same APPLE_* variables in the environment
 # (docs/contributing/release-macos-signing.md). HEAD must be the tag, with a
 # clean tree, so the manifest the unsigned build is checked against is the

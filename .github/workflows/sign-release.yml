@@ -15,10 +15,10 @@
 #
 # The order of a release:
 #
-# 1. `release-created` waits for `release.yml` to create the tag's release,
-#    which it does only once the tag's `artifacts.yml` run has cross-checked
-#    every enclave identity the tree pins against the platform provider's
-#    own tools (`provider-cross-check`). Nothing is signed before that.
+# 1. `release-created` waits for the tag's `artifacts.yml` run to create the
+#    tag's release, which its `release` job does only once
+#    `provider-cross-check` has held every enclave identity the tree pins to
+#    the platform provider's own tools. Nothing is signed before that.
 # 2. `signing-identity` refuses a signature the previous release's clients
 #    would reject (`scripts/check-signing-identity.sh`).
 # 3. `sign` signs.
@@ -44,9 +44,10 @@ jobs:
   release-created:
     name: Wait for the cross-checked release
     runs-on: ubuntu-24.04
-    # `release.yml`'s `release` job waits for the provider cross-check and
-    # then creates the release; `scripts/release-assets.sh wait-budget` holds
-    # this above its declared timeout, with room for queueing, on every PR.
+    # `artifacts.yml`'s `release` job needs the provider cross-check and then
+    # creates the release; `scripts/release-assets.sh wait-budget` holds this
+    # above that file's longest declared path to it, with room for queueing,
+    # on every PR.
     timeout-minutes: 180
     permissions:
       contents: read # read the tag's release
