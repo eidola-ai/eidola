@@ -118,13 +118,31 @@ image_path() { printf '%s/tinfoil-%s-v%s.igvm' "$(release_dir)" "${1/sev_snp/snp
 cli_archive() { printf '%s/tinfoil-cli_%s_linux_amd64.tar.gz' "$dir" "$TINFOIL_CLI_VERSION"; }
 
 # Download URL to OUT, through the build-input mirror proxy when HOST_FETCH
-# names its `/http/` (docs/contributing/build-input-mirror.md). Nothing is
-# trusted for where it came from: every file is held to its pin and its
-# attestation before anything uses it.
+# names its `/http/` (docs/contributing/build-input-mirror.md), asked for the
+# URL pinned to SHA256 when one is given: the proxy publishes only content
+# that matches a pin. Nothing is trusted for where it came from: every file
+# is held to its pin and its attestation before anything uses it.
 get() {
-  local url="$1" out="$2"
+  local url="${1//+/%2B}" out="$2" sha256="${3:-}"
   [[ -s "$out" ]] && return 0
-  curl -fsSL --retry 3 -A curl/8 -o "$out" "${HOST_FETCH:-}${url//+/%2B}"
+  curl -fsSL --retry 3 -A curl/8 -o "$out" "$(through_mirror "$url" "$sha256")"
+}
+
+# Ask the proxy for URL pinned to SHA256 for nothing but to publish it: a
+# file whose pin is known only once it is downloaded and attested.
+publish() {
+  local url="${1//+/%2B}" sha256="$2"
+  [[ -n "${HOST_FETCH:-}" ]] || return 0
+  curl -fsSL --retry 3 -A curl/8 -o /dev/null "$(through_mirror "$url" "$sha256")"
+}
+
+through_mirror() {
+  local url="$1" sha256="$2"
+  if [[ -n "${HOST_FETCH:-}" && -n "$sha256" ]]; then
+    printf '%ssha256:%s/%s' "$HOST_FETCH" "$sha256" "$url"
+  else
+    printf '%s%s' "${HOST_FETCH:-}" "$url"
+  fi
 }
 
 checksum_of() {
@@ -174,17 +192,26 @@ fetch() {
   mkdir -p "$dir"
   check_engine_set
 
-  get "https://github.com/$CLI_REPO/releases/download/v$TINFOIL_CLI_VERSION/$(basename "$(cli_archive)")" "$(cli_archive)"
+  get "https://github.com/$CLI_REPO/releases/download/v$TINFOIL_CLI_VERSION/$(basename "$(cli_archive)")" "$(cli_archive)" "$TINFOIL_CLI_SHA256"
   attest "$(cli_archive)" "$CLI_REPO" "refs/tags/v$TINFOIL_CLI_VERSION"
 
+  # Each file pinned by one already held: the manifest by the deployment's
+  # pin, the image by the manifest, the rest by the release's checksums,
+  # which have no pin of their own and are vouched for by their attestation.
+  local checksums
   while read -r config tee raw; do
     split_release "$raw"
     mkdir -p "$(release_dir)"
-    get "https://github.com/$CVM_REPO/releases/download/v$tag/$(basename "$(manifest_path)")" "$(manifest_path)"
-    get "https://github.com/$CVM_REPO/releases/download/v$tag/$(basename "$(checksums_path)")" "$(checksums_path)"
-    for file in "$(cvmc_path)" "$(image_path "$tee")" "$(image_path "$tee").manifest.json"; do
-      get "https://images.tinfoil.sh/cvm/$(basename "$file")" "$file"
-    done
+    get "https://github.com/$CVM_REPO/releases/download/v$tag/$(basename "$(manifest_path)")" "$(manifest_path)" "$pin"
+    checksums="https://github.com/$CVM_REPO/releases/download/v$tag/$(basename "$(checksums_path)")"
+    get "$checksums" "$(checksums_path)"
+    attest "$(checksums_path)" "$CVM_REPO" "refs/tags/v$tag"
+    publish "$checksums" "$(sha256 "$(checksums_path)")"
+    get "https://images.tinfoil.sh/cvm/$(basename "$(cvmc_path)")" "$(cvmc_path)" "$(checksum_of "$(cvmc_path)")"
+    get "https://images.tinfoil.sh/cvm/$(basename "$(image_path "$tee")")" "$(image_path "$tee")" \
+      "$(jq -er ".igvm.${tee/sev_snp/snp}" "$(manifest_path)")"
+    get "https://images.tinfoil.sh/cvm/$(basename "$(image_path "$tee")").manifest.json" "$(image_path "$tee").manifest.json" \
+      "$(checksum_of "$(image_path "$tee").manifest.json")"
   done < <(deployments)
 
   verify_hashes

@@ -1065,7 +1065,7 @@ jobs:
           ./target/debug/measure-engine-enclaves --images > "$RUNNER_TEMP/images.txt"
           while read -r tag manifest image sha256; do
             url="https://images.tinfoil.sh/cvm/$(printf '%s' "$image" | sed 's/+/%2B/g')"
-            curl -sfL --retry 3 -A curl/8 -o "$images/$image" "${HOST_FETCH:-}$url"
+            curl -sfL --retry 3 -A curl/8 -o "$images/$image" "${HOST_FETCH:+${HOST_FETCH}sha256:${sha256}/}$url"
             printf '%s  %s\n' "$sha256" "$images/$image" | sha256sum -c -
             for file in "$manifest" "$images/$image"; do
               gh attestation verify "$file" -R tinfoilsh/cvmimage \

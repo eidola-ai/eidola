@@ -7,13 +7,15 @@
 //! nothing more. It is not trusted: BuildKit verifies the `ADD` checksum and
 //! every image manifest and blob digest itself, and this proxy additionally
 //! refuses to serve or upload digest-addressed content whose bytes do not hash
-//! to the digest it was requested by.
+//! to the digest it was requested by, and publishes a URL's content only when
+//! it matches one of the URL's [`pins`].
 //!
 //! The proxy listens on `127.0.0.1` only, fetches upstream only from public
 //! addresses ([`destinations`]), and serves four interfaces:
 //!
 //! - `/http/<absolute URL>`, for Containerfile `ADD`s written as
-//!   `ADD --checksum=… ${FETCH}https://…`;
+//!   `ADD --checksum=… ${FETCH}https://…`, and `/http/sha256:<hex>/<URL>`
+//!   for downloads that name their pin;
 //! - the OCI distribution pull API (`/v2/…`), as a registry mirror for
 //!   `docker.io` that BuildKit is configured to try first;
 //! - crates.io's sparse registry (`/crates/…`), which the image builds fetch

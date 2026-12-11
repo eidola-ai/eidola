@@ -52,11 +52,17 @@ start() {
   # The binary is copied out of the workspace so nothing a build does to
   # target/ can affect the running proxy or the check that reads its record.
   install -m 0755 "$bin" "$dir/eidola-input-mirror"
+  # The SHA-256 each Containerfile fetch is pinned to, which BuildKit does
+  # not send: the proxy publishes `/http/` content only when it matches a pin
+  # (downloads on the runner name their own, `/http/sha256:<hex>/<url>`).
+  python3 -I "${GITHUB_WORKSPACE:-.}/scripts/check-containerfile-fetch.py" \
+    --pins "${GITHUB_WORKSPACE:-.}" >"$dir/pins"
   nohup "$dir/eidola-input-mirror" serve \
     --mode "$mode" \
     --port "$port" \
     --record "$dir/record.jsonl" \
     --work-dir "$dir/work" \
+    --pins "$dir/pins" \
     >"$dir/proxy.log" 2>&1 &
   pid=$!
   echo "$pid" >"$dir/pid"
