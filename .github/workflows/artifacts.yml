@@ -1190,7 +1190,8 @@ jobs:
     # they get no environment and no credential: a release build has no use
     # for one, and materializing one anyway would expose it to the entire
     # build. Other runs (PRs, schedule, dispatch) likewise pull anonymously
-    # from the public cache and read through the mirror.
+    # from the public cache and read through the mirror; pushes to `next`
+    # fill the cache before a promotion (nix-cache.yml).
     environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}

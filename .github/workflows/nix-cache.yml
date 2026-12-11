@@ -1,0 +1,133 @@
+name: Nix cache
+
+# Builds the desktop apps' Nix packages for each push to `next` and pushes
+# what it builds to the project's Cachix cache, so the promotion pull
+# request and the `main` push after it substitute them instead of compiling
+# them again.
+#
+# Only these runs and `main` pushes hold a Cachix write token: this
+# workflow's from the `cachix-write` environment, which only `next` and
+# `main` may use, so only code merged through a pull request can push.
+# Every other run reads the public cache anonymously.
+#
+# The packages are built from the committed trust root, where the
+# artifacts workflow builds from the one its `oci` job stamps. The
+# dependency builds, the bulk of the work, do not depend on the trust root
+# and match either way; a package itself matches only when the stamped
+# trust root equals the committed one.
+
+on:
+  push:
+    branches:
+      - next
+
+concurrency:
+  # Only the newest `next` is worth building.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS packages
+    runs-on: self-hosted # zizmor: ignore[self-hosted-runner] -- the artifacts workflow's macOS Nix builds run on the same Apple-silicon runner
+    timeout-minutes: 90
+    environment: cachix-write
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Nix
+        # The artifacts workflow's apple job's installation, pin included
+        # (see there).
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.32.4/install
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            sandbox = true
+            sandbox-fallback = false
+            fallback = true
+
+      - name: Configure Nix binary cache
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: eidola
+          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+
+      - name: Build the packages the apple job builds
+        run: |
+          nix build --no-link --show-trace \
+            '.#eidola-input-mirror' \
+            '.#eidola-gui-macos-universal-archive' \
+            '.#eidola-gui-macos-universal-zip'
+
+  linux:
+    name: Linux packages (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The artifacts workflow's linux-gui job: the GUI, its archive and
+          # the amd64 `.deb`.
+          - arch: x86_64
+            runner: ubuntu-24.04
+            timeout: 120
+            packages: .#eidola-input-mirror .#eidola-gui-linux-nix-archive .#eidola-linux-deb
+          # Its linux-deb-arm64 job: the arm64 `.deb`.
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            timeout: 180
+            packages: .#eidola-input-mirror .#eidola-linux-deb
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    environment: cachix-write
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free up disk space
+        # As in the artifacts workflow's Linux jobs: a cold build of the gpui
+        # tree and Mesa's closure exhausts the stock runner's disk.
+        run: |
+          before=$(df --output=avail -BG / | tail -1)
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift
+          echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            sandbox = true
+            sandbox-fallback = false
+            fallback = true
+
+      - name: Configure Nix binary cache
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: eidola
+          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+
+      - name: Build the packages
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          read -r -a packages <<< "$PACKAGES"
+          nix build --no-link --show-trace "${packages[@]}"
