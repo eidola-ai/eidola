@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
+use futures_util::StreamExt as _;
 use reqwest::{StatusCode, Url};
+use tokio::io::AsyncWriteExt as _;
 
 use crate::sigv4;
 use crate::spool::{Spool, Spooled};
@@ -191,7 +193,7 @@ impl S3Writer {
                 },
                 &self.credentials,
             );
-            let body = reqwest::Body::wrap_stream(content.stream().await?);
+            let body = reqwest::Body::wrap_stream(content.stream());
             let result = client
                 .put(url.clone())
                 .header("authorization", authorization)
@@ -256,11 +258,17 @@ impl Store for DirStore {
         let path = self.path(key)?;
         let dir = path.parent().context("key has a directory")?;
         tokio::fs::create_dir_all(dir).await?;
-        let staged = tempfile::Builder::new()
+        let (file, staged) = tempfile::Builder::new()
             .prefix(".put-")
             .tempfile_in(dir)?
-            .into_temp_path();
-        tokio::fs::copy(content.path(), &staged).await?;
+            .into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        let mut stream = content.stream();
+        while let Some(chunk) = stream.next().await {
+            file.write_all(&chunk?).await?;
+        }
+        file.flush().await?;
+        drop(file);
         staged.persist(&path)?;
         Ok(())
     }

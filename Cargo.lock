@@ -3450,6 +3450,7 @@ dependencies = [
  "hex",
  "hmac 0.13.0",
  "reqwest",
+ "rustix 1.1.6",
  "rustls",
  "serde",
  "serde_json",
@@ -3458,6 +3459,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "url",
  "webpki-roots",
 ]
 

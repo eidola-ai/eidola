@@ -19,6 +19,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 
+use crate::destinations::UpstreamClient;
 use crate::record::{Event, Recorder, Source};
 use crate::registry::Registry;
 use crate::spool::{Spool, Spooled};
@@ -97,7 +98,7 @@ pub struct Proxy<S> {
     mode: Mode,
     store: S,
     spool: Spool,
-    client: reqwest::Client,
+    client: UpstreamClient,
     registry: Registry,
     upstreams: Upstreams,
     recorder: Recorder,
@@ -112,7 +113,7 @@ impl<S: Store> Proxy<S> {
         requested: Mode,
         store: S,
         spool: Spool,
-        client: reqwest::Client,
+        client: UpstreamClient,
         upstreams: Upstreams,
         recorder: Recorder,
     ) -> Self {
@@ -167,7 +168,7 @@ impl<S: Store> Proxy<S> {
 
     /// `url`'s content, or the status upstream refused it with.
     async fn fetch_or_status(&self, url: Url) -> anyhow::Result<Result<Spooled, StatusCode>> {
-        let response = self.client.get(url).send().await?;
+        let response = self.client.get(url)?.send().await?;
         let status = response.status();
         if !status.is_success() {
             return Ok(Err(if status == StatusCode::NOT_FOUND {
@@ -284,7 +285,7 @@ impl<S: Store> Proxy<S> {
     }
 
     async fn fetch_url(&self, url: Url) -> anyhow::Result<Spooled> {
-        let response = self.client.get(url).send().await?.error_for_status()?;
+        let response = self.client.get(url)?.send().await?.error_for_status()?;
         self.spool.from_stream(response.bytes_stream()).await
     }
 
@@ -896,13 +897,7 @@ async fn serve(
     let body = if head {
         Body::empty()
     } else {
-        match content.stream().await {
-            Ok(stream) => Body::from_stream(stream),
-            Err(error) => {
-                tracing::error!(%error, "opening spooled content");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        }
+        Body::from_stream(content.stream())
     };
     response
         .body(body)

@@ -1,5 +1,9 @@
 //! The proxy against in-process upstreams: a file server, a registry with the
 //! bearer-token flow, and an S3-compatible bucket that checks signatures.
+//!
+//! Every upstream here listens on loopback, which the proxy's destination
+//! policy refuses; the proxies under test are allowed exactly the addresses of
+//! the upstreams these tests start ([`listen`]), and nothing else.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -16,14 +20,41 @@ use eidola_input_mirror::record::{Event, Recorder, Source, Summary};
 use eidola_input_mirror::sigv4;
 use eidola_input_mirror::spool::Spool;
 use eidola_input_mirror::store::{DirStore, HttpStore, S3Writer, Store};
-use eidola_input_mirror::{Mode, Proxy, Upstreams, sha256_hex};
+use eidola_input_mirror::{Destinations, Mode, Proxy, UpstreamClient, Upstreams, sha256_hex};
 use reqwest::Url;
 
+/// The addresses of every upstream these tests have started: the only
+/// non-public destinations a proxy under test may fetch from.
+static UPSTREAMS: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
+
+/// Serves `router` as an upstream the proxies under test may reach.
 async fn listen(router: Router) -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listen_unlisted(router).await;
+    UPSTREAMS.lock().unwrap().push(addr);
+    addr
+}
+
+/// Serves `router` at an address no proxy under test is allowed to reach
+/// (nor any upstream these tests started, if the port is reused).
+async fn listen_unlisted(router: Router) -> SocketAddr {
+    let listener = loop {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        if !UPSTREAMS.lock().unwrap().contains(&addr) {
+            break listener;
+        }
+    };
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     addr
+}
+
+/// An upstream client allowed the upstreams started so far.
+fn upstream_client() -> UpstreamClient {
+    UpstreamClient::new(Destinations::allowing(
+        UPSTREAMS.lock().unwrap().iter().copied(),
+    ))
+    .unwrap()
 }
 
 fn client() -> reqwest::Client {
@@ -216,11 +247,11 @@ async fn start_with<S: Store>(mode: Mode, store: S, upstreams: Upstreams) -> Run
         mode,
         store,
         Spool::new(work.path().join("spool")).unwrap(),
-        client(),
+        upstream_client(),
         upstreams,
         Recorder::create(&record).unwrap(),
     ));
-    let addr = listen(proxy.clone().router()).await;
+    let addr = listen_unlisted(proxy.clone().router()).await;
     Running {
         proxy,
         base: format!("http://{addr}"),
@@ -518,6 +549,92 @@ async fn release_tier_is_read_before_cache() {
     .await;
     let response = mo.get(&format!("/http/{url}")).await;
     assert_eq!(response.bytes().await.unwrap(), &b"released"[..]);
+}
+
+// ── upstream destinations ───────────────────────────────────────────────────
+
+/// An upstream that redirects every request to `to`.
+async fn redirector(to: String) -> SocketAddr {
+    listen(
+        Router::new()
+            .fallback(|State(to): State<Arc<String>>| async move {
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, to.as_str().to_owned())],
+                )
+            })
+            .with_state(Arc::new(to)),
+    )
+    .await
+}
+
+/// A file server on the machine's own network that no upstream is meant to
+/// reach.
+async fn local_service() -> (Arc<Files>, SocketAddr) {
+    let files = Arc::new(Files::default());
+    files.set("/secret", b"local only");
+    let addr = listen_unlisted(
+        Router::new()
+            .fallback(files_handler)
+            .with_state(files.clone()),
+    )
+    .await;
+    (files, addr)
+}
+
+#[tokio::test]
+async fn http_never_fetches_from_or_publishes_the_local_network() {
+    let (service, service_addr) = local_service().await;
+    let by_address = format!("http://{service_addr}/secret");
+    let by_name = format!("http://localhost:{}/secret", service_addr.port());
+    let redirect_to_address = redirector(by_address.clone()).await;
+    let redirect_to_name = redirector(by_name.clone()).await;
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        dead_registry(),
+    )
+    .await;
+
+    for url in [
+        by_address,
+        by_name,
+        format!("http://{redirect_to_address}/file"),
+        format!("http://{redirect_to_name}/file"),
+    ] {
+        let response = rw.get(&format!("/http/{url}")).await;
+        assert_eq!(response.status(), 502, "{url}");
+    }
+    rw.proxy.drain().await;
+    assert_eq!(service.hits.load(Ordering::SeqCst), 0);
+    assert_eq!(keys(mirror.path()), Vec::<String>::new());
+    assert_eq!(rw.check().unwrap().misses.len(), 4);
+}
+
+#[tokio::test]
+async fn http_follows_redirects_between_permitted_upstreams() {
+    let (files, files_addr) = file_server().await;
+    files.set("/cdn/file", b"from the CDN");
+    let origin = redirector(format!("http://{files_addr}/cdn/file")).await;
+    let url = format!("http://{origin}/file");
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        dead_registry(),
+    )
+    .await;
+
+    let response = rw.get(&format!("/http/{url}")).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap(), &b"from the CDN"[..]);
+    rw.proxy.drain().await;
+    let hex = sha256_hex(b"from the CDN");
+    assert_eq!(
+        keys(mirror.path()),
+        vec![format!("cache/sha256/{hex}"), url_pointer(&url)]
+    );
 }
 
 // ── /crates/ ────────────────────────────────────────────────────────────────
