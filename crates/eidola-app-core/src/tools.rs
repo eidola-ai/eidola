@@ -283,9 +283,15 @@ impl RoundBudget {
 
 /// `text` cut to at most `max_bytes`, on a character boundary, ending in a
 /// notice that says how much of it is shown. Unchanged when it already fits.
+///
+/// The result owns an allocation sized to what it keeps: a cut result is a
+/// fresh string rather than the tool's own truncated in place, whose buffer
+/// would otherwise keep the discarded bytes alive for as long as the round's
+/// results are held.
 pub(crate) fn bound_result(mut text: String, max_bytes: usize) -> String {
     let total = text.len();
     if total <= max_bytes {
+        text.shrink_to_fit();
         return text;
     }
     let notice = |kept: usize| {
@@ -301,11 +307,13 @@ pub(crate) fn bound_result(mut text: String, max_bytes: usize) -> String {
     while kept > 0 && !text.is_char_boundary(kept) {
         kept -= 1;
     }
-    text.truncate(kept);
-    text.push_str(&notice(kept));
+    let mut notice = notice(kept);
     // Only when `max_bytes` is shorter than the notice itself, which is ASCII.
-    text.truncate(max_bytes);
-    text
+    notice.truncate(max_bytes - kept);
+    let mut cut = String::with_capacity(kept + notice.len());
+    cut.push_str(&text[..kept]);
+    cut.push_str(&notice);
+    cut
 }
 
 /// A trivial tool that returns its `text` argument verbatim.
@@ -830,6 +838,21 @@ mod tests {
         }
         // Smaller than the notice: still within the bound.
         assert!(bound_result(text, 10).len() <= 10);
+    }
+
+    /// What a bounded result keeps alive is what it shows: neither a cut
+    /// result nor one that fits holds on to the tool's larger buffer.
+    #[test]
+    fn a_bounded_result_does_not_keep_the_tools_buffer() {
+        let cut = bound_result("x".repeat(64 << 10), 4 << 10);
+        assert!(cut.len() <= 4 << 10);
+        assert!(cut.capacity() <= 4 << 10, "{}", cut.capacity());
+
+        let mut roomy = String::with_capacity(64 << 10);
+        roomy.push_str("tide");
+        let kept = bound_result(roomy, 4 << 10);
+        assert_eq!(kept, "tide");
+        assert!(kept.capacity() < 4 << 10, "{}", kept.capacity());
     }
 
     #[test]

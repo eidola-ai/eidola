@@ -27938,6 +27938,11 @@ mod tests {
         for (outcome, call) in outcomes.iter().zip(&calls) {
             assert_eq!(outcome.call_id, call.id);
             assert!(outcome.content.len() <= tools::RESULT_MAX_BYTES);
+            assert!(
+                outcome.content.capacity() <= tools::RESULT_MAX_BYTES,
+                "a kept result holds no more than it shows: {}",
+                outcome.content.capacity()
+            );
         }
         for outcome in &outcomes[..ran] {
             assert!(outcome.ok);
