@@ -36,6 +36,9 @@ struct Config {
     engine_token: Option<String>,
     /// How often the engine placement table is re-read.
     engine_placement_refresh: std::time::Duration,
+    /// How many spend proofs are verified at once
+    /// (`PROOF_VERIFICATION_THREADS`).
+    proof_verification_threads: std::num::NonZeroUsize,
 }
 
 impl Config {
@@ -100,6 +103,19 @@ impl Config {
             30,
         )?;
 
+        let proof_verification_threads = match env
+            .var("PROOF_VERIFICATION_THREADS")
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => raw.parse().map_err(|_| {
+                format!(
+                    "{} must be a whole number of threads, at least one",
+                    env.name("PROOF_VERIFICATION_THREADS")
+                )
+            })?,
+            None => eidola_server_gateway::verification::default_threads(),
+        };
+
         Ok(Config {
             bind_addr,
             database_url,
@@ -110,6 +126,7 @@ impl Config {
             issuance_keys,
             engine_token,
             engine_placement_refresh,
+            proof_verification_threads,
         })
     }
 }
@@ -273,6 +290,12 @@ pub async fn run(
         credential_key_cache,
         config.accounts_base_url,
         config.issuance_keys,
+    )
+    .with_proof_verifier(eidola_server_gateway::verification::ProofVerifier::new(
+        config.proof_verification_threads,
+    ));
+    info!(target: "eidola_server_gateway",
+        "Verifying spend proofs on up to {} thread(s)", config.proof_verification_threads
     );
 
     // Verify that this server's clock agrees with the database clock

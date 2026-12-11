@@ -144,6 +144,16 @@
               }
             }
           },
+          "408": {
+            "description": "The request body did not arrive within the gateway's read deadline; nothing spent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "409": {
             "description": "A credential already spent (`conflict`; none of the request's credentials is recorded, nothing charged); or the engine refused the request's declared cached prefix before computing anything: `cached_prefix_missing` (its cache does not hold that many of the prompt's leading tokens under the request's `cache_key`) or `prompt_budget_exceeded` (the prompt is longer than `cached_tokens + new_tokens`), charged the request fee; send it again without the declaration",
             "content": {
@@ -175,7 +185,17 @@
             }
           },
           "503": {
-            "description": "No engine is available for the model; charged the request fee",
+            "description": "No engine is available for the model, charged the request fee; or, before anything is spent, the gateway is at capacity reading request bodies or verifying credentials (with `Retry-After`)",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before trying again, sent when the gateway refused for load"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -236,6 +256,16 @@
               }
             }
           },
+          "408": {
+            "description": "The request body did not arrive within the gateway's read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "409": {
             "description": "The named issuer key no longer accepts spends",
             "content": {
@@ -247,7 +277,17 @@
             }
           },
           "503": {
-            "description": "Issuance is not configured, or the named issuer key does not issue yet; try again",
+            "description": "Issuance is not configured, the named issuer key does not issue yet, or the gateway is at capacity reading request bodies (with `Retry-After`); try again",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before trying again, sent when the gateway refused for load"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -265,7 +305,7 @@
           "Unlinked"
         ],
         "summary": "Recover a refund token for a previously spent ACT.",
-        "description": "If the ACT's nullifier was already recorded (the server received the\noriginal request), the refund stored with it is returned: the final one\nif the request has ended, or the provisional one (`t = 0`, marked\n`provisional`) if it is still being served.\n\nIf the nullifier was NOT recorded (the original request never arrived),\nthe server verifies the spend proof, records the nullifier with the refund\nof a refused request stored beside it (the share returned less the request\nfee, or nothing where the share is smaller than the fee), and returns that\nrefund.\n\nIn both cases, the client gets a refund token it can combine with its\nlocal `PreRefund` state to reconstruct a credential.\n\nThe stored token is sealed under the refund recovery key the client sent\nwith the spend, so recovery must present the same key: a different one\nopens nothing and is answered as no token stored (404).",
+        "description": "If the ACT's nullifier was already recorded (the server received the\noriginal request), the refund stored with it is returned: the final one\nif the request has ended, or the provisional one (`t = 0`, marked\n`provisional`) if it is still being served.\n\nIf the nullifier was NOT recorded (the original request never arrived),\nthe server verifies the spend proof, records the nullifier with the refund\nof a refused request stored beside it (the share returned less the request\nfee, or nothing where the share is smaller than the fee), and returns that\nrefund.\n\nIn both cases, the client gets a refund token it can combine with its\nlocal `PreRefund` state to reconstruct a credential. A spend whose share\nis zero is refused first, as the chat spend refuses it: no request records\none, so there is nothing to return and nothing to record.\n\nThe stored token is sealed under the refund recovery key the client sent\nwith the spend, so recovery must present the same key: a different one\nopens nothing and is answered as no token stored (404).",
         "operationId": "recover_refund",
         "requestBody": {
           "content": {
@@ -289,7 +329,7 @@
             }
           },
           "400": {
-            "description": "A malformed refund recovery key, more than one credential, or a credential in a header",
+            "description": "A malformed refund recovery key, more than one credential, a credential in a header, or a share of zero (no request records one, and recovery records none)",
             "content": {
               "application/json": {
                 "schema": {
@@ -318,8 +358,38 @@
               }
             }
           },
+          "408": {
+            "description": "The request body did not arrive within the gateway's read deadline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "500": {
             "description": "Internal error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The gateway is at capacity reading request bodies or verifying credentials; nothing was verified, read or recorded. Ask again after `Retry-After`",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before trying again, sent when the gateway refused for load"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {

@@ -29,7 +29,7 @@ Every change to credentials, issuance, spends, refunds, recovery, pricing, or bi
 
 ## Core invariants
 
-- **Chat wire & bounds:** Require `stream: true` (`400` pre-spend); tool calling is pass-through with `deny_unknown_fields` on outer types. Cap JSON at 24 MiB (`GATEWAY_MAX_REQUEST_BODY_BYTES`), depth ≤ 64 / values ≤ 2^18, and > 2 MiB bodies by permits (`503`).
+- **Chat wire & bounds:** Require `stream: true` (`400` pre-spend); tool calling is pass-through with `deny_unknown_fields` on outer types. Cap JSON at 24 MiB (`GATEWAY_MAX_REQUEST_BODY_BYTES`), depth ≤ 64 / values ≤ 2^18; read every unverified body under a deadline (`408`) and a memory budget (> 2 MiB by permits, smaller by bytes; `503` + `Retry-After`). Verify spend proofs only via `verification::ProofVerifier` (blocking threads, bounded; unpaid refused when full).
 - **Pricing & sealed refunds (`src/credentials.rs`):** Price via `eidola_common::{pricing, prompt_charge}` from request/declared `cached_prefix` (never engine `cached_tokens`); charge `REQUEST_FEE_CREDITS` on every recorded nullifier (refusals/recoveries included) and settle early endings in a detached task. Require a 32-byte `refund_key` pre-record; seal refunds under that key alone (HKDF+AES-256-GCM, never `CREDENTIAL_MASTER_KEY`). Prune nullifiers only after `accept_until + RETENTION_PAST_ACCEPT`.
 - **DB & issuance:** PostgreSQL 17+ (`schema/schema.sql`, fresh-start, shared with the account service) over verified TLS (`sslmode=disable` refused; use `sslmode=verify-full`). The gateway reads and writes issuer keys, nullifiers and recovery only; no account, ledger, terms or Stripe code or dependency. `POST /v1/credentials/issue` verifies an `eidola_common::issuance_authorization` against `ISSUANCE_AUTHORIZATION_KEYS` (absent: `503`); `GET /v1/accounts` returns `ACCOUNTS_BASE_URL` (https, or http to loopback; absent: `503`).
 - **Shaping (`src/padding.rs`):** Stream 2048 B / 50 ms frames (`eidola_common::stream_shape`, `no-transform`, no compression); pad non-stream responses to ≥ 4 KiB buckets with fixed messages. Canonicalize/pad engine bodies to `request_bucket`; read node streams via `StreamReader`.
@@ -46,7 +46,7 @@ Every change to credentials, issuance, spends, refunds, recovery, pricing, or bi
 Read all vars (`RUST_LOG`, `OTEL_*`) via `eidola_common::env` under `EIDOLA_ENV_PREFIX` (`GATEWAY_` in `deploy/gateway/tinfoil-config.yml`), no bare fallback; parse intervals via `helpers::parse_refresh_secs` (refuses `0`).
 
 - **Required:** `DATABASE_URL`, `CREDENTIAL_MASTER_KEY` (32-byte hex; keep stable).
-- **Optional:** `DATABASE_PASSWORD`, `DATABASE_SSL_CERT`, `BIND_ADDR`, `ACCOUNTS_BASE_URL`, `ISSUANCE_AUTHORIZATION_KEYS` (comma-separated 32-byte HMAC keys, hex; secret: any one can authorize issuance), `PRICING_OVERRIDES` (weights-hash JSON; invalid fails boot), `OTEL_EXPORTER_OTLP_*`, `ENGINE_TOKEN`, `ENGINE_PLACEMENT_REFRESH_SECS`.
+- **Optional:** `DATABASE_PASSWORD`, `DATABASE_SSL_CERT`, `BIND_ADDR`, `ACCOUNTS_BASE_URL`, `ISSUANCE_AUTHORIZATION_KEYS` (comma-separated 32-byte HMAC keys, hex; secret: any one can authorize issuance), `PRICING_OVERRIDES` (weights-hash JSON; invalid fails boot), `OTEL_EXPORTER_OTLP_*`, `ENGINE_TOKEN`, `ENGINE_PLACEMENT_REFRESH_SECS`, `PROOF_VERIFICATION_THREADS` (default half the cores).
 - **Commands:** `just update-openapi` (`openapi.json`), `just dev`/`services`/`down` (`compose.yaml`), `cargo test -p eidola-server-gateway`, `just test-integration`.
 
 ## Local CPU stack

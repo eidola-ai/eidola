@@ -23,6 +23,7 @@ pub mod padding;
 pub mod response;
 pub mod telemetry;
 pub mod types;
+pub mod verification;
 
 /// Build a `rustls::ClientConfig` with Mozilla root CA certificates.
 ///
@@ -52,6 +53,12 @@ pub const UNGATED_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// [`UNGATED_REQUEST_BODY_BYTES`]) take while they are read and parsed, before
 /// any credential is verified.
 pub const LARGE_BODY_MEMORY_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Memory the gateway lets request bodies within
+/// [`UNGATED_REQUEST_BODY_BYTES`] take while they are read and parsed, before
+/// any credential is verified: each counts its declared length (or that
+/// limit, when it declares none) and its text copied into the parse.
+pub const SMALL_BODY_MEMORY_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 
 /// How many large request bodies are read and parsed at once: the budget over
 /// the most one takes (`eidola_common::engine_deployment::read_slot_bytes` at
@@ -87,6 +94,8 @@ pub struct AppStateInner {
     pub issuance_keys: Option<eidola_common::issuance_authorization::AuthorizationKeys>,
     /// The spends this process is serving right now (`credentials::LiveSpends`).
     pub live_spends: Arc<credentials::LiveSpends>,
+    /// Where and how many spend proofs are verified at once.
+    pub proof_verifier: verification::ProofVerifier,
 }
 
 impl AppState {
@@ -109,8 +118,18 @@ impl AppState {
                 accounts_base_url,
                 issuance_keys,
                 live_spends: Arc::default(),
+                proof_verifier: verification::ProofVerifier::default(),
             }),
         }
+    }
+
+    /// This state, verifying proofs with `verifier`. Called before the state
+    /// is shared.
+    pub fn with_proof_verifier(mut self, verifier: verification::ProofVerifier) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("the proof verifier is set before the state is shared")
+            .proof_verifier = verifier;
+        self
     }
 }
 
