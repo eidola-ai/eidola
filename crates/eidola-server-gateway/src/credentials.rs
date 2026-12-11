@@ -60,8 +60,12 @@ pub struct DecryptedIssuerKey {
     pub accept_until: SystemTime,
 }
 
-/// Thread-safe cache of decrypted issuer keys, keyed by SHA-256(pkI).
-pub type KeyCache = Arc<RwLock<HashMap<[u8; 32], DecryptedIssuerKey>>>;
+/// Decrypted issuer keys, keyed by SHA-256(pkI). Each is shared, so a proof
+/// is verified under its key without holding the cache's lock.
+pub type IssuerKeys = HashMap<[u8; 32], Arc<DecryptedIssuerKey>>;
+
+/// Thread-safe cache of decrypted issuer keys ([`IssuerKeys`]).
+pub type KeyCache = Arc<RwLock<IssuerKeys>>;
 
 // ---------------------------------------------------------------------------
 // Key deadlines
@@ -130,11 +134,11 @@ pub fn nullifiers_prunable(accept_until: SystemTime, now: SystemTime) -> bool {
 /// Every read of the cache that acts on a presented credential goes through
 /// here, so a key past its deadline is refused whether or not it is cached.
 pub fn usable_key<'a>(
-    cache: &'a HashMap<[u8; 32], DecryptedIssuerKey>,
+    cache: &'a IssuerKeys,
     key_hash: &[u8; 32],
     key_use: KeyUse,
     now: SystemTime,
-) -> Result<&'a DecryptedIssuerKey, ServerError> {
+) -> Result<&'a Arc<DecryptedIssuerKey>, ServerError> {
     match cache.get(key_hash) {
         Some(key) if key_usable(key.accept_until, key_use, now) => Ok(key),
         _ => Err(expired_key()),
@@ -149,10 +153,7 @@ fn expired_key() -> ServerError {
 
 /// Drop every cached key past its retention deadline. Returns how many were
 /// dropped.
-pub fn evict_retired_keys(
-    cache: &mut HashMap<[u8; 32], DecryptedIssuerKey>,
-    now: SystemTime,
-) -> usize {
+pub fn evict_retired_keys(cache: &mut IssuerKeys, now: SystemTime) -> usize {
     let before = cache.len();
     cache.retain(|_, key| key_usable(key.accept_until, KeyUse::Refund, now));
     before - cache.len()
@@ -905,7 +906,7 @@ pub fn compute_challenge_digest() -> [u8; 32] {
 /// ([`refused_key_record`]): Postgres can edit a plain column, but not one
 /// that is bound into the ciphertext.
 fn cache_key(
-    cache: &mut HashMap<[u8; 32], DecryptedIssuerKey>,
+    cache: &mut IssuerKeys,
     master_key: &[u8; 32],
     row: &db::IssuerKeyRow,
 ) -> Result<[u8; 32], ServerError> {
@@ -931,7 +932,7 @@ fn cache_key(
     let request_context_scalar = request_context_to_scalar(&request_context);
     cache.insert(
         key_hash,
-        DecryptedIssuerKey {
+        Arc::new(DecryptedIssuerKey {
             secret_key,
             params,
             key_hash,
@@ -941,7 +942,7 @@ fn cache_key(
             issue_from: row.issue_from,
             issue_until: row.issue_until,
             accept_until: row.accept_until,
-        },
+        }),
     );
     Ok(key_hash)
 }
@@ -985,10 +986,7 @@ fn generate_key(master_key: &[u8; 32], epoch: u64) -> Result<db::IssuerKeyRow, S
 /// clients who got it in a smaller set than the epoch's, so neither is used
 /// for issuance. (Both still accept spends: each is genuinely this
 /// deployment's key, and tokens already issued under it were paid for.)
-fn sole_key_for_epoch(
-    cache: &HashMap<[u8; 32], DecryptedIssuerKey>,
-    epoch: u64,
-) -> Result<Option<[u8; 32]>, ServerError> {
+fn sole_key_for_epoch(cache: &IssuerKeys, epoch: u64) -> Result<Option<[u8; 32]>, ServerError> {
     let mut keys = cache.values().filter(|k| k.epoch == epoch);
     match (keys.next(), keys.next()) {
         (None, _) => Ok(None),
@@ -1248,6 +1246,27 @@ pub(crate) fn check_presented_context(
     Ok(())
 }
 
+/// The share a presented spend pays, in credits: its proof's charge, which
+/// must fit the credential's `ACT_L` bits and be at least one credit.
+///
+/// A zero share pays for nothing (the request fee is capped at the share), so
+/// a spend presenting one would have the gateway verify, record and sign for
+/// free, and is a degree of freedom a client could be recognised by. The chat
+/// spend and recovery both refuse it here, before the proof is verified and
+/// before anything about the spend is read or recorded.
+pub(crate) fn presented_share(act: &crate::auth::ActSpend) -> Result<u128, ServerError> {
+    let share = anonymous_credits::p384::scalar_to_credit::<ACT_L>(&act.spend_proof.charge())
+        .map_err(|_| ServerError::BadRequest {
+            message: "invalid charge amount in spend proof".to_string(),
+        })?;
+    if share == 0 {
+        return Err(ServerError::BadRequest {
+            message: "a spend's share must be at least one credit".to_string(),
+        });
+    }
+    Ok(share)
+}
+
 fn invalid_spend_proof() -> ServerError {
     ServerError::Unauthorized {
         message: "invalid spend proof".to_string(),
@@ -1299,25 +1318,21 @@ impl SignedRefund {
 /// Check a presented spend proof as [`verify_presented_spend`] does, and
 /// keep the refund that one verification signs: the refund of a request that
 /// was refused before an engine produced anything, returning the share `s`
-/// less the request fee (`s − eidola_common::pricing::refused_charge(s)`). The
-/// proof is verified exactly once.
+/// ([`presented_share`]) less the request fee
+/// (`s − eidola_common::pricing::refused_charge(s)`). The proof is verified
+/// exactly once.
 ///
-/// The key is the one `act` names, as for [`sign_refund`], and must still be
-/// usable for [`KeyUse::Refund`] at `now`. Nothing is recorded: a refund
-/// signed here leaves the gateway only if the caller goes on to record the
-/// spend's nullifier, so signing it before the database is read changes
+/// `key` is the one `act` names ([`spent_key`]). Nothing is recorded: a
+/// refund signed here leaves the gateway only if the caller goes on to record
+/// the spend's nullifier, so signing it before the database is read changes
 /// nothing anyone sees.
 pub fn verify_and_sign_refused_refund(
-    cache: &HashMap<[u8; 32], DecryptedIssuerKey>,
+    key: &DecryptedIssuerKey,
     act: &crate::auth::ActSpend,
-    now: SystemTime,
+    share: u128,
 ) -> Result<SignedRefund, ServerError> {
-    let key = usable_key(cache, &act.issuer_key_hash, KeyUse::Refund, now)?;
+    check_spent_key(key, act)?;
     check_presented_context(key, act)?;
-    // A charge that does not fit the credential's `L` bits (`ACT_L`) is no
-    // valid proof's, and is refused unverified like one.
-    let share = anonymous_credits::p384::scalar_to_credit::<ACT_L>(&act.spend_proof.charge())
-        .map_err(|_| invalid_spend_proof())?;
     let t = credit_to_scalar::<ACT_L>(share - eidola_common::pricing::refused_charge(share))
         .map_err(|_| invalid_spend_proof())?;
     // Any refusal is the proof's: `0 <= t <= s` by construction.
@@ -1325,29 +1340,64 @@ pub fn verify_and_sign_refused_refund(
     SignedRefund::encode(act, refund)
 }
 
-/// Sign the refund for a spent credential, returning its CBOR encoding and
-/// the id of the key that signed it.
+/// The key a refund for `act` is signed under: the one the spent credential
+/// names (`act.issuer_key_hash`), never the current issuing key, while it is
+/// still usable for [`KeyUse::Refund`] at `now`. A refund is a credential
+/// under the same key as the one it replaces, so it lapses at that key's
+/// `accept_until`, and a spend near the end of an epoch cannot carry value
+/// into a later one.
 ///
-/// The key is the one the spent credential names (`act.issuer_key_hash`),
-/// never the current issuing key: a refund is a credential under the same
-/// key as the one it replaces, so it lapses at that key's `accept_until`, and
-/// a spend near the end of an epoch cannot carry value into a later one.
+/// Shared, so the cache's lock is not held while the proof is verified.
+pub fn spent_key(
+    cache: &IssuerKeys,
+    act: &crate::auth::ActSpend,
+    now: SystemTime,
+) -> Result<Arc<DecryptedIssuerKey>, ServerError> {
+    usable_key(cache, &act.issuer_key_hash, KeyUse::Refund, now).cloned()
+}
+
+/// Refuse to sign for `act` under any key but its own ([`spent_key`]).
+fn check_spent_key(
+    key: &DecryptedIssuerKey,
+    act: &crate::auth::ActSpend,
+) -> Result<(), ServerError> {
+    if key.key_hash != act.issuer_key_hash {
+        return Err(ServerError::Internal(
+            "a refund is signed only under the spent credential's own key".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Sign the refund for a spent credential under `key`, its own
+/// ([`spent_key`]), returning its CBOR encoding and the id of the key that
+/// signed it.
 ///
 /// Signing verifies the proof again ([`verify_and_refund`]): the chat spend's
 /// second verification, which the crate does not let it skip.
-pub fn sign_refund(
-    cache: &HashMap<[u8; 32], DecryptedIssuerKey>,
+pub fn sign_refund_under(
+    key: &DecryptedIssuerKey,
     act: &crate::auth::ActSpend,
     refund_credits: u128,
-    now: SystemTime,
 ) -> Result<(Vec<u8>, String), ServerError> {
+    check_spent_key(key, act)?;
     let t = credit_to_scalar::<ACT_L>(refund_credits)
         .map_err(|e| ServerError::Internal(format!("invalid refund amount: {e:?}")))?;
-    let key = usable_key(cache, &act.issuer_key_hash, KeyUse::Refund, now)?;
     let refund = verify_and_refund(key, act, t)
         .map_err(|e| ServerError::Internal(format!("refund issuance failed: {e:?}")))?;
     let signed = SignedRefund::encode(act, refund)?;
     Ok((signed.cbor, signed.issuer_key_id))
+}
+
+/// [`sign_refund_under`] the key [`spent_key`] finds in `cache` at `now`.
+pub fn sign_refund(
+    cache: &IssuerKeys,
+    act: &crate::auth::ActSpend,
+    refund_credits: u128,
+    now: SystemTime,
+) -> Result<(Vec<u8>, String), ServerError> {
+    let key = spent_key(cache, act, now)?;
+    sign_refund_under(&key, act, refund_credits)
 }
 
 /// How many times each spend proof has been through the verifier, keyed by
@@ -1520,7 +1570,7 @@ pub async fn list_keys(
     }
     let now = SystemTime::now();
     let cache = state.credential_key_cache.read().await;
-    let mut keys: Vec<&DecryptedIssuerKey> = cache
+    let mut keys: Vec<&Arc<DecryptedIssuerKey>> = cache
         .values()
         .filter(|k| key_usable(k.accept_until, KeyUse::Spend, now))
         .collect();
@@ -1565,12 +1615,13 @@ pub async fn list_keys(
         (status = 400, description = "Malformed request or authorization", body = crate::types::ErrorResponse),
         (status = 401, description = "The authorization is not made under an accepted key for this request", body = crate::types::ErrorResponse),
         (status = 409, description = "The named issuer key no longer accepts spends", body = crate::types::ErrorResponse),
-        (status = 503, description = "Issuance is not configured, or the named issuer key does not issue yet; try again", body = crate::types::ErrorResponse),
+        (status = 408, description = "The request body did not arrive within the gateway's read deadline", body = crate::types::ErrorResponse),
+        (status = 503, description = "Issuance is not configured, the named issuer key does not issue yet, or the gateway is at capacity reading request bodies (with `Retry-After`); try again", body = crate::types::ErrorResponse, headers(("Retry-After" = u32, description = "Seconds to wait before trying again, sent when the gateway refused for load"))),
     )
 )]
 pub async fn issue_credentials(
     State(state): State<AppState>,
-    Json(request): Json<IssueCredentialsRequest>,
+    crate::handlers::LoggedJson(request): crate::handlers::LoggedJson<IssueCredentialsRequest>,
 ) -> Result<Json<IssueCredentialsResponse>, ServerError> {
     // Counted, never logged: a timestamped line per issuance could be matched
     // by time against the anonymous spends that follow.
@@ -1794,7 +1845,9 @@ impl RefundRecoveryResponse {
 /// refund.
 ///
 /// In both cases, the client gets a refund token it can combine with its
-/// local `PreRefund` state to reconstruct a credential.
+/// local `PreRefund` state to reconstruct a credential. A spend whose share
+/// is zero is refused first, as the chat spend refuses it: no request records
+/// one, so there is nothing to return and nothing to record.
 ///
 /// The stored token is sealed under the refund recovery key the client sent
 /// with the spend, so recovery must present the same key: a different one
@@ -1806,10 +1859,12 @@ impl RefundRecoveryResponse {
     request_body = RefundRecoveryRequest,
     responses(
         (status = 200, description = "Refund token recovered or issued", body = RefundRecoveryResponse),
-        (status = 400, description = "A malformed refund recovery key, more than one credential, or a credential in a header", body = crate::types::ErrorResponse),
+        (status = 400, description = "A malformed refund recovery key, more than one credential, a credential in a header, or a share of zero (no request records one, and recovery records none)", body = crate::types::ErrorResponse),
         (status = 401, description = "Missing credential, or an invalid spend proof", body = crate::types::ErrorResponse),
         (status = 404, description = "Nullifier found but no refund token is available for this key", body = crate::types::ErrorResponse),
-        (status = 500, description = "Internal error", body = crate::types::ErrorResponse)
+        (status = 408, description = "The request body did not arrive within the gateway's read deadline", body = crate::types::ErrorResponse),
+        (status = 500, description = "Internal error", body = crate::types::ErrorResponse),
+        (status = 503, description = "The gateway is at capacity reading request bodies or verifying credentials; nothing was verified, read or recorded. Ask again after `Retry-After`", body = crate::types::ErrorResponse, headers(("Retry-After" = u32, description = "Seconds to wait before trying again, sent when the gateway refused for load")))
     )
 )]
 pub async fn recover_refund(
@@ -1837,6 +1892,11 @@ pub(crate) async fn recover_presented_refund(
         });
     }
 
+    // A share of at least one credit, before anything is verified or read:
+    // no request could have recorded a spend with less, and recording one
+    // here would accept a spend that pays nothing.
+    let share = presented_share(act)?;
+
     // Load the issuer key. Returning a stored refund token finishes a spend
     // already accepted, so it is allowed until the key's retention deadline.
     load_key(
@@ -1856,11 +1916,20 @@ pub(crate) async fn recover_presented_refund(
     // The one verification also signs the refund the never-arrived branch
     // returns (the verifier cannot verify without signing). It leaves the
     // gateway only if that branch records the nullifier; otherwise it is
-    // dropped.
-    let refused_refund = {
+    // dropped. It runs off the async workers, admitted like any unpaid
+    // verification (`verification::ProofVerifier`), with the key shared out
+    // of the cache rather than the cache's lock held.
+    let key = {
         let cache = state.credential_key_cache.read().await;
-        verify_and_sign_refused_refund(&cache, act, SystemTime::now())?
+        let key = spent_key(&cache, act, SystemTime::now())?;
+        check_presented_context(&key, act)?;
+        key
     };
+    let verifying = act.detached();
+    let refused_refund = state
+        .proof_verifier
+        .unpaid(move || verify_and_sign_refused_refund(&key, &verifying, share))
+        .await??;
 
     let key_id = hex::encode(act.issuer_key_hash);
     let nullifier_bytes = act.spend_proof.nullifier().to_bytes().to_vec();
@@ -2355,7 +2424,7 @@ pub(crate) mod tests {
     const HOUR: Duration = Duration::from_secs(3600);
     pub(crate) const DAY: Duration = Duration::from_secs(86400);
 
-    pub(crate) type Cache = HashMap<[u8; 32], DecryptedIssuerKey>;
+    pub(crate) type Cache = IssuerKeys;
 
     /// Cache a fresh key whose acceptance window ends at `accept_until`,
     /// returning its hash. (Keys are built straight into the map: `Params`
@@ -2367,7 +2436,7 @@ pub(crate) mod tests {
         let key_hash = compute_key_hash(&public_key);
         cache.insert(
             key_hash,
-            DecryptedIssuerKey {
+            Arc::new(DecryptedIssuerKey {
                 secret_key,
                 params: Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION),
                 key_hash,
@@ -2381,7 +2450,7 @@ pub(crate) mod tests {
                 issue_from: accept_until - 14 * DAY,
                 issue_until: accept_until - 7 * DAY,
                 accept_until,
-            },
+            }),
         );
         key_hash
     }
@@ -3931,6 +4000,27 @@ pub(crate) mod tests {
             5_000 - eidola_common::pricing::REQUEST_FEE_CREDITS as u128
         );
 
+        // A spend of nothing never arrived with a request (none records one),
+        // and recovery refuses it unverified, recording nothing.
+        let (zero, _) = spend(5_000, 0).await;
+        match recover(zero.clone(), ck.clone()).await {
+            Err(ServerError::BadRequest { .. }) => {}
+            Err(e) => panic!("expected 400, got {e:?}"),
+            Ok(_) => panic!("a zero share was recovered"),
+        }
+        assert_eq!(verification_count::of(&zero), 0);
+        assert!(
+            client
+                .query_opt(
+                    "SELECT 1 FROM nullifier WHERE issuer_key_id = $1 AND value = $2",
+                    &[&key_id, &nullifier_of(&zero)],
+                )
+                .await
+                .unwrap()
+                .is_none(),
+            "a zero share's nullifier is recorded"
+        );
+
         // A spend the chat path is serving: it is in this process's live set
         // before its nullifier is recorded, its row holds the provisional
         // refund (`t = 0`) from the moment it is recorded, and recovery says
@@ -4083,6 +4173,53 @@ pub(crate) mod tests {
         }
     }
 
+    /// **Recovery refuses a share of zero before it verifies or reads
+    /// anything**, as the chat spend does: a valid proof of a zero charge,
+    /// under a key that accepts spends, is answered 400 without reaching the
+    /// verifier or the database (unreachable here, so reaching it would answer
+    /// otherwise), and so records nothing. A share of one goes on to both.
+    #[test]
+    fn recovery_refuses_a_zero_share_before_verifying_or_recording() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(recovery_refuses_a_zero_share())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn recovery_refuses_a_zero_share() {
+        let mut keys = Cache::new();
+        let hash = add_key(&mut keys, SystemTime::now() + DAY);
+        let (zero, _) = spend(&keys[&hash], 100, 0);
+        let (one, _) = spend(&keys[&hash], 100, 1);
+        let state = unreachable_state(keys);
+
+        match recover_presented_refund(&state, &zero).await {
+            Err(ServerError::BadRequest { message }) => {
+                assert!(message.contains("at least one credit"), "{message}")
+            }
+            Err(e) => panic!("expected 400, got {e:?}"),
+            Ok(_) => panic!("a zero share was recovered"),
+        }
+        assert_eq!(verification_count::of(&zero.spend_proof), 0);
+
+        match recover_presented_refund(&state, &one).await {
+            Err(ServerError::BadRequest { .. } | ServerError::Unauthorized { .. }) => {
+                panic!("a share of one was refused before the database")
+            }
+            Err(_) => {}
+            Ok(_) => panic!("an unreachable database answered"),
+        }
+        assert_eq!(verification_count::of(&one.spend_proof), 1);
+    }
+
     /// Refund recovery verifies the presented proof before it reads or writes
     /// anything about its nullifier. The database here is unreachable, so a
     /// request that got as far as the nullifier row would fail with a pool
@@ -4123,7 +4260,7 @@ pub(crate) mod tests {
         let forged = {
             let mut other = Cache::new();
             let other_hash = add_key(&mut other, SystemTime::now() + DAY);
-            let other_key = other.get_mut(&other_hash).unwrap();
+            let other_key = Arc::get_mut(other.get_mut(&other_hash).unwrap()).unwrap();
             other_key.request_context_scalar = keys[&hash].request_context_scalar;
             let (mut act, _) = spend(other_key, 100, 10);
             act.issuer_key_hash = hash;
@@ -4173,6 +4310,110 @@ pub(crate) mod tests {
             Ok(_) => panic!("an unreachable database answered"),
         }
         assert_eq!(verification_count::of(&proof), 1);
+    }
+
+    /// **Unpaid proofs cannot starve the async workers.** With one worker
+    /// thread and one verification thread, a burst of proofs that pass every
+    /// cheap check and fail only verification, through recovery and the chat
+    /// spend alike, is verified a bounded number at a time and the rest
+    /// refused at once (503), while a task on the worker keeps its schedule:
+    /// it is never held up for as long as one verification takes, which is
+    /// what it would wait were a proof verified on the worker.
+    #[test]
+    fn unpaid_proofs_are_bounded_and_do_not_starve_the_workers() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(unpaid_proofs_under_load())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn unpaid_proofs_under_load() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        let mut keys = Cache::new();
+        let hash = add_key(&mut keys, SystemTime::now() + DAY);
+        let forged = {
+            let mut other = Cache::new();
+            let other_hash = add_key(&mut other, SystemTime::now() + DAY);
+            let other_key = Arc::get_mut(other.get_mut(&other_hash).unwrap()).unwrap();
+            other_key.request_context_scalar = keys[&hash].request_context_scalar;
+            let (mut act, _) = spend(other_key, 100, 10);
+            act.issuer_key_hash = hash;
+            act
+        };
+        // How long one verification holds the thread it runs on.
+        let one = {
+            let at = Instant::now();
+            assert!(verify_presented_spend(&keys[&hash], &forged).is_err());
+            at.elapsed()
+        };
+        let state = unreachable_state(keys).with_proof_verifier(
+            crate::verification::ProofVerifier::new(std::num::NonZeroUsize::MIN),
+        );
+
+        let done = Arc::new(AtomicBool::new(false));
+        let tick = Duration::from_millis(2);
+        let ticker = tokio::spawn({
+            let done = done.clone();
+            async move {
+                let mut worst = Duration::ZERO;
+                let mut last = Instant::now();
+                while !done.load(Ordering::Relaxed) {
+                    tokio::time::sleep(tick).await;
+                    let now = Instant::now();
+                    worst = worst.max(now.saturating_duration_since(last + tick));
+                    last = now;
+                }
+                worst
+            }
+        });
+
+        let burst = 4 * (1 + crate::verification::QUEUED_PER_THREAD);
+        let answers: Vec<_> = (0..burst)
+            .map(|i| {
+                let state = state.clone();
+                let act = forged.clone();
+                tokio::spawn(async move {
+                    if i % 2 == 0 {
+                        recover_presented_refund(&state, &act).await.map(|_| ())
+                    } else {
+                        crate::handlers::check_presented_spends(&state, std::slice::from_ref(&act))
+                            .await
+                            .map(|_| ())
+                    }
+                })
+            })
+            .collect();
+        let (mut verified, mut refused) = (0, 0);
+        for answer in answers {
+            match answer.await.unwrap() {
+                Err(ServerError::Unauthorized { .. }) => verified += 1,
+                Err(ServerError::Overloaded(_)) => refused += 1,
+                Err(e) => panic!("unexpected refusal: {e:?}"),
+                Ok(()) => panic!("a forged proof was accepted"),
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        let worst = ticker.await.unwrap();
+
+        assert!(
+            worst < one,
+            "a task on the worker waited {worst:?}; one verification takes {one:?}"
+        );
+        assert!(verified >= 1, "nothing was verified");
+        assert!(refused >= 1, "nothing was refused under load");
+        // The burst's verifications, and the one timed above.
+        assert_eq!(verification_count::of(&forged.spend_proof), verified + 1);
     }
 
     /// **The gateway calls the ACT verifier in one place.** The crate's only
@@ -4300,7 +4541,7 @@ pub(crate) mod tests {
             (100, 30, 70),
         ] {
             let (act, pre_refund) = spend(key, credits, share);
-            let signed = verify_and_sign_refused_refund(&keys, &act, SystemTime::now()).unwrap();
+            let signed = verify_and_sign_refused_refund(key, &act, share).unwrap();
             assert_eq!(verification_count::of(&act.spend_proof), 1);
             assert_eq!(signed.issuer_key_id, hex::encode(hash));
             let refund = anonymous_credits::p384::Refund::from_cbor(&signed.cbor).unwrap();

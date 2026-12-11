@@ -39,6 +39,11 @@ pub enum ServerError {
     /// Service unavailable (503).
     ServiceUnavailable(String),
 
+    /// The gateway is at capacity for this work and refused it before doing
+    /// any (503, with [`RETRY_AFTER_SECS`] in `Retry-After`). Load, not an
+    /// incident: not logged.
+    Overloaded(String),
+
     /// The request's `model` does not resolve: malformed (400), unknown
     /// (404) or retired (410). Fixed messages, never the reference itself.
     ModelReference(crate::models::ModelRefError),
@@ -60,7 +65,9 @@ impl ServerError {
             ServerError::NotFound { .. } => StatusCode::NOT_FOUND,
             ServerError::Conflict { .. } => StatusCode::CONFLICT,
             ServerError::Network(_) | ServerError::Parse(_) => StatusCode::BAD_GATEWAY,
-            ServerError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            ServerError::ServiceUnavailable(_) | ServerError::Overloaded(_) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             ServerError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ServerError::ModelReference(e) => {
                 StatusCode::from_u16(e.status()).unwrap_or(StatusCode::BAD_REQUEST)
@@ -83,6 +90,7 @@ impl ServerError {
             ServerError::PaymentRequired { .. } => "payment_required",
             ServerError::Conflict { .. } => "conflict",
             ServerError::ServiceUnavailable(_) => "unavailable",
+            ServerError::Overloaded(_) => "overloaded",
             ServerError::ModelReference(e) => e.error_type(),
             ServerError::Internal(_) => "internal",
         }
@@ -109,7 +117,9 @@ impl ServerError {
             ServerError::Conflict { message } => ErrorResponse::new(message, "conflict"),
             ServerError::Network(msg) => ErrorResponse::new(msg, "upstream_error"),
             ServerError::Parse(msg) => ErrorResponse::new(msg, "upstream_error"),
-            ServerError::ServiceUnavailable(msg) => ErrorResponse::new(msg, "service_unavailable"),
+            ServerError::ServiceUnavailable(msg) | ServerError::Overloaded(msg) => {
+                ErrorResponse::new(msg, "service_unavailable")
+            }
             ServerError::Internal(msg) => ErrorResponse::new(msg, "internal_error"),
             ServerError::ModelReference(e) => ErrorResponse::new(e.message(), e.error_type()),
         }
@@ -159,6 +169,7 @@ impl std::fmt::Display for ServerError {
             ServerError::Network(msg) => write!(f, "network error: {}", msg),
             ServerError::Parse(msg) => write!(f, "parse error: {}", msg),
             ServerError::ServiceUnavailable(msg) => write!(f, "service unavailable: {}", msg),
+            ServerError::Overloaded(msg) => write!(f, "overloaded: {}", msg),
             ServerError::Internal(msg) => write!(f, "internal error: {}", msg),
             ServerError::ModelReference(e) => write!(f, "model reference: {}", e.error_type()),
         }
@@ -211,7 +222,12 @@ pub(crate) fn parse_error_summary(e: &serde_json::Error) -> String {
     format!("{:?} error", e.classify())
 }
 
-/// A 5xx is logged, as the incident it should be; a 4xx is not. A refusal
+/// How long an [`ServerError::Overloaded`] refusal asks its client to wait
+/// before trying again, in seconds: fixed, so it says nothing about the load.
+pub const RETRY_AFTER_SECS: u32 = 1;
+
+/// A 5xx is logged, as the incident it should be, but for a refusal for load
+/// ([`ServerError::Overloaded`]); a 4xx is not. A refusal
 /// is a per-request condition, and a log line per request would export a
 /// timestamped record of each, which on a linked route can be matched by
 /// time against an anonymous one. `http.server.request.count` counts every
@@ -219,10 +235,18 @@ pub(crate) fn parse_error_summary(e: &serde_json::Error) -> String {
 impl axum::response::IntoResponse for ServerError {
     fn into_response(self) -> axum::response::Response {
         let status = self.status_code();
+        let body = self.to_error_response();
+        if let ServerError::Overloaded(_) = self {
+            return (
+                status,
+                [(axum::http::header::RETRY_AFTER, RETRY_AFTER_SECS)],
+                axum::Json(body),
+            )
+                .into_response();
+        }
         if status.is_server_error() {
             error!(status = status.as_u16(), "{self}");
         }
-        let body = self.to_error_response();
         (status, axum::Json(body)).into_response()
     }
 }

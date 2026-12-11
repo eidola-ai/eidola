@@ -95,6 +95,8 @@ An account-based service can run your prompt first and bill your account after i
 - **Shared pricing contract.** Both your app and the gateway compute the worst-case cost of a request using the same deterministic formula over the request bytes and its output limit. Your app presents a hold equal to that exact worst-case cost, so work can never go unpaid and a client cannot choose an arbitrary hold amount that might distinguish it.
 - **Settle on actual usage.** Once the engine answers, the gateway charges only for the actual tokens used (clamped to the hold) and returns the rest as change inside the refund token.
 - **Fixed request fee.** Every request whose credentials are accepted pays a tiny fixed fee (**$0.001**), even if the request is later refused or fails before the engine produces text (an unknown model, a cache miss, no engine available). That fee makes spam economically costly without ever needing an account identity to rate-limit.
+- **Every spend pays something.** A spend must pay at least one credit. One that pays nothing would have the gateway check, record and sign for free, so it is refused before its proof is checked, whether it arrives with a request or through refund recovery.
+- **Bounded checking.** Checking a spend proof is real work that happens before anything is paid, so the gateway checks only a fixed number at once, on threads apart from the ones serving answers, and refuses the rest at once rather than queueing them. For a refused request no proof is checked, and nothing about its spend is read or recorded. Your app treats it like any other request that may have arrived and recovers its spend, paying the request fee (above).
 
 ### Prompt-length tiers
 
