@@ -138,7 +138,16 @@ pub(crate) fn body_start(markdown: &str) -> usize {
     frontmatter(markdown, options()).map_or(0, |node| node.range.end)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has called [`parse`], for tests that
+    /// hold a pass to the one parse it was given.
+    pub(crate) static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn parse(markdown: &str) -> Vec<SyntaxNode> {
+    #[cfg(test)]
+    PARSES.with(|n| n.set(n.get() + 1));
     let opts = options();
     let mut walker = Walker::new(markdown);
     let frontmatter = frontmatter(markdown, opts);
@@ -201,6 +210,33 @@ struct Frame {
     node: SyntaxNode,
 }
 
+/// The deepest a block construct (a quote, a list, an item, a paragraph,
+/// …) opens in a parsed tree, counting its ancestors. Markdown nests as
+/// deep as its author types — a line of `>`s or `- `s is a level per byte
+/// or two — and every pass that walks or copies a node's ancestors (the
+/// render walk, its container chains, the chain queries, dropping the
+/// tree) works in proportion, so the tree is kept shallow instead.
+///
+/// Past the budget the source is read as written: a block opening there
+/// becomes a paragraph over its whole range, its text where it was and
+/// its markup shown as text.
+pub const MAX_BLOCK_NESTING: usize = 32;
+
+/// The deepest any node opens: inline constructs (emphasis, links, …)
+/// nest within a block's room up to here, and past it add nothing of
+/// their own, so their delimiters read as text. A table's rows and cells
+/// are exempt, and take at most three levels past their block.
+pub const MAX_NESTING: usize = MAX_BLOCK_NESTING + 16;
+
+/// Where the walker is while it reads past the nesting budget.
+struct Overflow {
+    /// Constructs opened past the budget and not yet closed.
+    open: usize,
+    /// Whether the outermost of them stands as a literal paragraph frame,
+    /// to be committed when it closes.
+    literal: bool,
+}
+
 struct Walker<'a> {
     source: &'a str,
     stack: Vec<Frame>,
@@ -208,6 +244,21 @@ struct Walker<'a> {
     /// Footnote labels in the order they first appeared; a label's number
     /// is its position plus one.
     footnotes: Vec<String>,
+    overflow: Option<Overflow>,
+}
+
+/// Whether every node's children (and the top level) run in source order
+/// without overlapping, which lets a position query bisect them
+/// (`analysis::pick_chain_target`).
+fn siblings_are_ordered(nodes: &[SyntaxNode]) -> bool {
+    let mut levels = vec![nodes];
+    while let Some(level) = levels.pop() {
+        if level.windows(2).any(|w| w[0].range.end > w[1].range.start) {
+            return false;
+        }
+        levels.extend(level.iter().map(|n| &n.children[..]));
+    }
+    true
 }
 
 /// A footnote label as pulldown-cmark identifies it: case-insensitive,
@@ -228,6 +279,7 @@ impl<'a> Walker<'a> {
             stack: Vec::new(),
             output: Vec::new(),
             footnotes: Vec::new(),
+            overflow: None,
         }
     }
 
@@ -247,13 +299,26 @@ impl<'a> Walker<'a> {
     }
 
     fn finish(mut self) -> Vec<SyntaxNode> {
-        std::mem::take(&mut self.output)
+        let output = std::mem::take(&mut self.output);
+        debug_assert!(
+            siblings_are_ordered(&output),
+            "sibling nodes overlap or run out of order"
+        );
+        output
     }
 
     fn handle(&mut self, event: Event<'_>, range: Range<usize>) {
         match event {
             Event::Start(tag) => self.start(tag, range),
             Event::End(end) => self.end(end),
+            // Past the nesting budget the walker is inside text read as
+            // written: a block-shaped leaf there (a task marker for an
+            // item never opened, a rule, display math) is its source text.
+            Event::TaskListMarker(_) | Event::Rule | Event::DisplayMath(_)
+                if self.overflow.is_some() =>
+            {
+                self.commit_leaf(SyntaxNode::new(NodeKind::Text, range));
+            }
             Event::Text(text) => {
                 let kind = match typographic_display(&self.source[range.clone()], &text) {
                     Some(display) => NodeKind::Typographic { display },
@@ -294,6 +359,29 @@ impl<'a> Walker<'a> {
     }
 
     fn start(&mut self, tag: Tag<'_>, range: Range<usize>) {
+        if let Some(overflow) = self.overflow.as_mut() {
+            overflow.open += 1;
+            return;
+        }
+        let over_budget = match tag {
+            Tag::TableHead | Tag::TableRow | Tag::TableCell => None,
+            Tag::Emphasis
+            | Tag::Strong
+            | Tag::Strikethrough
+            | Tag::Highlight
+            | Tag::Superscript
+            | Tag::Subscript
+            | Tag::Link { .. }
+            | Tag::Image { .. } => (self.stack.len() >= MAX_NESTING).then_some(false),
+            _ => (self.stack.len() >= MAX_BLOCK_NESTING).then_some(true),
+        };
+        if let Some(literal) = over_budget {
+            if literal {
+                self.push_frame(SyntaxNode::new(NodeKind::Paragraph, range));
+            }
+            self.overflow = Some(Overflow { open: 1, literal });
+            return;
+        }
         match tag {
             Tag::Paragraph => self.push_frame(SyntaxNode::new(NodeKind::Paragraph, range)),
             Tag::Heading {
@@ -461,6 +549,17 @@ impl<'a> Walker<'a> {
     }
 
     fn end(&mut self, _end: TagEnd) {
+        if let Some(overflow) = self.overflow.as_mut() {
+            overflow.open -= 1;
+            if overflow.open > 0 {
+                return;
+            }
+            let literal = overflow.literal;
+            self.overflow = None;
+            if !literal {
+                return;
+            }
+        }
         if let Some(frame) = self.stack.pop() {
             self.commit(frame.node);
         }
@@ -1830,6 +1929,109 @@ mod tests {
         assert_eq!(walker.footnote_number("a"), 1);
         assert_eq!(walker.footnote_number("Two  Words"), 2);
         assert_eq!(walker.footnote_number("two words"), 2);
+    }
+
+    /// How deep `nodes` nest (a top-level leaf is 1) and how many there
+    /// are, walked without recursion so an unbounded tree cannot overflow
+    /// the test's own stack.
+    fn depth_and_count(nodes: &[SyntaxNode]) -> (usize, usize) {
+        let mut stack: Vec<(&SyntaxNode, usize)> = nodes.iter().map(|n| (n, 1)).collect();
+        let (mut deepest, mut count) = (0, 0);
+        while let Some((node, depth)) = stack.pop() {
+            deepest = deepest.max(depth);
+            count += 1;
+            stack.extend(node.children.iter().map(|c| (c, depth + 1)));
+        }
+        (deepest, count)
+    }
+
+    fn quote_depth(mut nodes: &[SyntaxNode]) -> (usize, &[SyntaxNode]) {
+        let mut depth = 0;
+        while let [node] = nodes
+            && matches!(node.kind, NodeKind::BlockQuote { .. })
+        {
+            depth += 1;
+            nodes = &node.children;
+        }
+        (depth, nodes)
+    }
+
+    #[test]
+    fn quotes_nested_past_the_budget_read_as_text() {
+        let src = format!("{}x\n", ">".repeat(2_000));
+        let tree = parse(&src);
+        let (depth, inner) = quote_depth(&tree);
+        assert_eq!(depth, MAX_BLOCK_NESTING);
+        // The rest of the line is one paragraph over its own source:
+        // the remaining markers, then the text.
+        let [para] = inner else {
+            panic!("one node under the deepest quote: {inner:?}")
+        };
+        assert!(matches!(para.kind, NodeKind::Paragraph));
+        let markers = &src[para.range.start..para.children[0].range.start];
+        assert_eq!(markers, ">".repeat(2_000 - MAX_BLOCK_NESTING));
+        assert_eq!(&src[para.children[0].range.clone()], "x");
+    }
+
+    #[test]
+    fn nesting_past_the_budget_costs_nothing_more() {
+        // Block markers past the budget are text inside one paragraph, so
+        // the tree stays the same size; unmatched emphasis delimiters are
+        // text runs of their own, so it grows with the source, not deeper.
+        type Shape = fn(usize) -> String;
+        let shapes: [(Shape, bool); 5] = [
+            (|n| format!("{}x\n", ">".repeat(n)), true),
+            (|n| format!("{}x\n", "> ".repeat(n)), true),
+            (|n| format!("{}x\n", "- ".repeat(n)), true),
+            (|n| format!("{}x\n", "> ".repeat(n)).repeat(3), true),
+            (
+                |n| format!("{}x{}\n", "*_".repeat(n), "_*".repeat(n)),
+                false,
+            ),
+        ];
+        for (shape, same_size) in shapes {
+            let (small_depth, small_count) = depth_and_count(&parse(&shape(500)));
+            let (large_depth, large_count) = depth_and_count(&parse(&shape(2_000)));
+            let sample = &shape(3)[..];
+            assert!(large_depth <= MAX_NESTING + 2, "{sample:?}: {large_depth}");
+            assert_eq!(small_depth, large_depth, "{sample:?}");
+            if same_size {
+                assert_eq!(small_count, large_count, "{sample:?}");
+            } else {
+                assert!(large_count <= 8 * 2_000, "{sample:?}: {large_count} nodes");
+            }
+        }
+    }
+
+    #[test]
+    fn nesting_within_the_budget_parses_as_before() {
+        let src = format!("{}x\n", "> ".repeat(MAX_BLOCK_NESTING));
+        let tree = parse(&src);
+        let (depth, inner) = quote_depth(&tree);
+        assert_eq!(depth, MAX_BLOCK_NESTING);
+        assert!(matches!(inner[0].kind, NodeKind::Paragraph));
+        assert_eq!(&src[inner[0].range.clone()], "x\n");
+        // Each level keeps its own marker.
+        let NodeKind::BlockQuote { prefix_ranges, .. } = &tree[0].kind else {
+            unreachable!()
+        };
+        assert_eq!(prefix_ranges, &[0..2]);
+    }
+
+    #[test]
+    fn a_task_marker_past_the_budget_is_text() {
+        let src = format!("{}[x] done\n", "- ".repeat(MAX_BLOCK_NESTING + 4));
+        let tree = parse(&src);
+        let mut items = 0;
+        let mut nodes = &tree[..];
+        while let [node] = nodes {
+            if let NodeKind::ListItem { task, .. } = &node.kind {
+                assert_eq!(*task, None, "no item past the budget claims the marker");
+                items += 1;
+            }
+            nodes = &node.children;
+        }
+        assert_eq!(items, MAX_BLOCK_NESTING / 2);
     }
 
     #[test]
