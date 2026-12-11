@@ -108,9 +108,17 @@ fn release_arch() -> Result<&'static str, DesktopInstallError> {
 /// What to fetch for one install kind.
 #[derive(Debug, Clone)]
 enum Target {
-    MacApp { plan: InstallPlan, bundle: PathBuf },
-    Deb { file: RemoteFile },
-    StaticCli { file: RemoteFile, path: PathBuf },
+    MacApp {
+        plan: Box<InstallPlan>,
+        bundle: PathBuf,
+    },
+    Deb {
+        file: RemoteFile,
+    },
+    StaticCli {
+        file: RemoteFile,
+        path: PathBuf,
+    },
 }
 
 /// A verified release, read for this install, with nothing downloaded.
@@ -229,7 +237,7 @@ impl PendingDesktopUpdate {
                     .as_ref()
                     .ok_or_else(|| unpublished("signed macOS app"))?;
                 Target::MacApp {
-                    plan: InstallPlan {
+                    plan: Box::new(InstallPlan {
                         version: release.version.clone(),
                         bundle_name: MAC_BUNDLE_NAME.to_string(),
                         payload,
@@ -238,7 +246,7 @@ impl PendingDesktopUpdate {
                             sha256: envelope.sha256.clone(),
                         }),
                         expected_signature: Some(ExpectedSignature::embedded()),
-                    },
+                    }),
                     bundle: bundle.clone(),
                 }
             }
@@ -297,7 +305,10 @@ impl PendingDesktopUpdate {
             Target::MacApp { plan, bundle } => {
                 let root = updates_dir.join(format!("macos-{version}-{}", std::process::id()));
                 let staged = super::stage(fetcher, &plan, &root).await?;
-                Ready::MacApp { staged, bundle }
+                Ready::MacApp {
+                    staged: Box::new(staged),
+                    bundle,
+                }
             }
             Target::Deb { file } => {
                 let bytes = super::fetch(fetcher, &file, "the Debian package").await?;
@@ -356,7 +367,7 @@ fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), InstallError> {
 #[derive(Debug)]
 enum Ready {
     MacApp {
-        staged: StagedInstall,
+        staged: Box<StagedInstall>,
         bundle: PathBuf,
     },
     Deb {
