@@ -64,6 +64,8 @@ pub struct Setup<'a, D> {
     pub sparse_from: usize,
     /// Next-token accuracy a healthy model reaches.
     pub floor: f64,
+    /// The fast profile computes prompt positions in chunked spans, as the node serves it.
+    pub span_hybrid: bool,
 }
 
 pub fn ids(set: &WeightSet, name: &str) -> Res<Vec<u32>> {
@@ -390,8 +392,12 @@ impl<D: Qwen4Device> Setup<'_, D> {
     ) -> Res<Qwen4CudaExecutor<D>> {
         let t = Instant::now();
         let dev = (self.open)(profile)?;
-        let mut ex = Qwen4CudaExecutor::new(dev, &self.model, self.cuda_config(k, record))
-            .map_err(|e| e.to_string())?;
+        let mut cfg = self.cuda_config(k, record);
+        if profile == QwenProfile::Fast && self.span_hybrid {
+            cfg.span_hybrid = true;
+            cfg.dn_overlap = true;
+        }
+        let mut ex = Qwen4CudaExecutor::new(dev, &self.model, cfg).map_err(|e| e.to_string())?;
         ex.set_decode_path(self.path).map_err(|e| e.to_string())?;
         eprintln!(
             "{} executor, draft {k}: loaded in {:.0} s",
@@ -559,6 +565,8 @@ impl<D: Qwen4Device> Setup<'_, D> {
                 let pf: Vec<&[f32]> = prefills.iter().map(|p| p.1.as_slice()).collect();
                 let pw: Vec<&[f32]> = prefills.iter().map(|p| f[p.0 as usize]).collect();
                 r.insert("prefill_ends_against_walked".into(), deviation(&pf, &pw));
+                let pe: Vec<&[f32]> = prefills.iter().map(|p| e[p.0 as usize]).collect();
+                r.insert("prefill_ends_against_exact".into(), deviation(&pf, &pe));
             }
             report.insert(profile.name().into(), Value::Object(r));
         }
@@ -719,7 +727,12 @@ impl<D: Qwen4Device> Setup<'_, D> {
                             .collect(),
                     )?;
                     let rows = eng.executor().take();
-                    let label = format!("{}_{k}_{name}", profile.name());
+                    let hybrid = if profile == QwenProfile::Fast && self.span_hybrid {
+                        "_hybrid"
+                    } else {
+                        ""
+                    };
+                    let label = format!("{}{hybrid}_{k}_{name}", profile.name());
                     let mut file = std::io::BufWriter::new(
                         std::fs::File::create(out.join(format!("{label}.bits")))
                             .map_err(|e| e.to_string())?,

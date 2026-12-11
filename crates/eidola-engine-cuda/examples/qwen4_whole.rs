@@ -2,7 +2,7 @@
 //! CUDA executor.
 //!
 //!     qwen4_whole <compare|health|generate|fingerprint> <kernel dir> <checkpoint dir> <out dir>
-//!         [--hashes upstream-sha256.json] [--path eager|direct|replay]
+//!         [--hashes upstream-sha256.json] [--path eager|direct|replay] [--hybrid on|off]
 //!
 //! The checkpoint directory holds the checkpoint's files and, under `golden/`, the
 //! token sequences the model crate's `golden/qwen4/health_check.py --tokens-only` writes
@@ -10,7 +10,9 @@
 //! `reference-pinned-call-L40.safetensors`. With `--hashes` (the model crate's
 //! `golden/qwen4/upstream-sha256.json`) every checkpoint file is checked against its
 //! recorded SHA-256 before anything loads. Uniform decode steps run by `--path` (by
-//! default replayed from graphs). Phases (`examples/qwen4_checks`), each writing
+//! default replayed from graphs). With `--hybrid on` the fast profile computes prompt
+//! positions in chunked spans, as the node serves it (positions it generates stay on the
+//! serial recurrence). Phases (`examples/qwen4_checks`), each writing
 //! `<out>/<phase>.json` and failing loudly:
 //!
 //! - `compare`: the 2,600-token passage (the licence's first 1,024 tokens,
@@ -18,8 +20,9 @@
 //!   (held to the pinned golden when present), then walked by the executor a position a
 //!   step and prefilled to chunk edges and the sparse threshold: the exact profile equal
 //!   to the forward at every position bit for bit (required), the fast profile against
-//!   the exact one over the passage and its last 32 positions (top-1 agreement, KL,
-//!   largest difference; recorded); and the exact profile drafting three beside the
+//!   the exact one over the passage and its last 32 positions, and at the prefill ends
+//!   against its own walk and the exact profile's (top-1 agreement, KL, largest
+//!   difference; recorded); and the exact profile drafting three beside the
 //!   reference executor, every token, logit, draft and drafter logit equal (required);
 //! - `health`: both profiles: next-token accuracy of at least 0.99 over the licence and
 //!   the long passage (overall and from position 2,052 on), and "Paris" in the greedy
@@ -29,7 +32,8 @@
 //! - `fingerprint`: both profiles at draft widths 0 and 3, short and long prefixes
 //!   and a 128-request batch. Save every returned target logit's raw bits and all
 //!   output tokens for comparison across kernel builds, using 512-token chunks
-//!   and a 2048-token step limit.
+//!   and a 2048-token step limit (blocks of 256 positions, or of 64 with `--hybrid on`,
+//!   whose fast files are named `fast_hybrid_*`).
 
 #[path = "qwen4_checks/mod.rs"]
 mod qwen4_checks;
@@ -97,7 +101,7 @@ fn main() {
     if args.len() < 5 {
         fail(
             "usage: qwen4_whole <compare|health|generate|fingerprint> <kernel dir> <checkpoint dir> \
-             <out dir> [--hashes F] [--path eager|direct|replay]",
+             <out dir> [--hashes F] [--path eager|direct|replay] [--hybrid on|off]",
         );
     }
     let (phase, kdir, ckpt, out) = (
@@ -119,6 +123,11 @@ fn main() {
         "direct" => DecodePath::Direct,
         "replay" => DecodePath::Replay,
         p => fail(format!("path {p}: eager, direct or replay")),
+    };
+    let span_hybrid = match opt.get("hybrid").map_or("off", String::as_str) {
+        "on" => true,
+        "off" => false,
+        h => fail(format!("hybrid {h}: on or off")),
     };
     std::fs::create_dir_all(&out).unwrap_or_else(|e| fail(e));
     let golden_dir = ckpt.join("golden");
@@ -152,9 +161,11 @@ fn main() {
         model,
         open: &open,
         geometry: if phase == "fingerprint" {
+            // Chunked spans need a block size dividing their 64-position chunk.
+            let block_size = if span_hybrid { 64 } else { 256 };
             Geometry {
-                block_size: 256,
-                num_blocks: 4096,
+                block_size,
+                num_blocks: 1_048_576 / block_size,
                 state_buffers: 457,
                 num_state_slots: 128,
                 max_model_len: 1_048_576,
@@ -179,6 +190,7 @@ fn main() {
         sampleable: vocab,
         sparse_from: SPARSE_FROM,
         floor: FLOOR,
+        span_hybrid,
     };
     let t = Instant::now();
     let outcome = match phase.as_str() {
@@ -193,6 +205,7 @@ fn main() {
     let (mut report, fails) = outcome.unwrap_or_else(|e| fail(e));
     report["seconds"] = serde_json::json!(t.elapsed().as_secs_f64());
     report["path"] = serde_json::json!(format!("{path:?}"));
+    report["span_hybrid"] = serde_json::json!(span_hybrid);
     report["failures"] = serde_json::json!(fails);
     let file = out.join(format!("{phase}.json"));
     std::fs::write(
