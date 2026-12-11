@@ -812,6 +812,7 @@ fn chain_windows_survive_demotion() {
 fn requiring(id: u64, prompt: Vec<u32>, max: u32, cache: CacheScope, required: u32) -> Request {
     Request {
         required_cached_tokens: required,
+        generated_spans: Vec::new(),
         ..request(id, prompt, SamplingParams::greedy(), max, cache)
     }
 }

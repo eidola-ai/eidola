@@ -5,7 +5,8 @@
 //! [`prepare`] is MiMo-V2.6-Flash's executor on one GPU (`eidola-engine-cuda`'s
 //! `check_supported` and `check_device`); [`prepare_deepseek`] is DeepSeek-V4.1's on two,
 //! device `d` on GPU `d` (`eidola_engine_cuda::deepseek`); [`prepare_qwen`] is Qwen3.8's on
-//! one, in the fast profile (`eidola_engine_cuda::qwen`). The node never narrows or widens
+//! one, in the fast profile (`eidola_engine_cuda::qwen`); [`prepare_qwen4`] is Qwen4's on
+//! one, in the fast profile too ([`QWEN4_PROFILE`], `eidola_engine_cuda::qwen4`). The node never narrows or widens
 //! what an executor supports: it hands the executor the configuration and returns the
 //! executor's own refusal. Nothing here changes a number the model computes; it only
 //! sizes and constructs.
@@ -13,8 +14,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use eidola_common::architecture::HybridDims;
-use eidola_common::engine_deployment::{recurrent_kv_block_bytes, recurrent_state_buffers};
+use eidola_common::architecture::{HybridDims, SparseMoeDims};
+use eidola_common::engine_deployment::{
+    hybrid_host_pools, recurrent_kv_block_bytes, recurrent_state_buffers, sparse_moe_device_pools,
+    sparse_moe_kv_block_bytes, sparse_moe_state_buffers,
+};
 use eidola_engine::spec::{AttentionKind, Bucket, KvGroupSpec, KvRole, ModelSpec};
 use eidola_engine_cuda::deepseek::weights::Half;
 use eidola_engine_cuda::deepseek::{DsCudaExecutor, DsCudaExecutorConfig};
@@ -23,9 +27,14 @@ use eidola_engine_cuda::mimo::{CudaExecutor, CudaExecutorConfig, CudaGraphs, KvB
 use eidola_engine_cuda::qwen::{
     QwenCudaExecutor, QwenCudaExecutorConfig, QwenProfile, StateStrategy,
 };
+use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
+use eidola_engine_cuda::qwen4::executor::{
+    Qwen4CudaExecutor, Qwen4CudaExecutorConfig, ScratchBound, chunked_widths, scratch_bound,
+};
 use eidola_engine_cuda::{Gpu, KernelDir};
 use eidola_engine_model::deepseek::DsConfig;
 use eidola_engine_model::qwen::{QwenConfig, QwenModel};
+use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model};
 use eidola_engine_model::safetensors::WeightSet;
 
 use crate::BootError;
@@ -315,7 +324,7 @@ pub fn prepare(
             max_seqs: sizing.max_seqs,
             max_tokens: sizing.max_batched_tokens,
         }],
-        sampleable_vocab_size: u32::try_from(model.tokenizer().vocab_size())
+        sampleable_vocab_size: u32::try_from(model.vocab_size())
             .map_err(|_| BootError("the tokenizer's vocabulary does not fit u32".into()))?,
         image: None,
         graphs,
@@ -759,7 +768,8 @@ pub struct QwenPools {
 ///   seat its base and the one fresh buffer a step may store for it, which is the serving
 ///   core's minimum progress; and its `P` retention points' snapshots, as MiMo's sliding
 ///   pools hold `P` retained windows a seat. Snapshots of finished turns are cache and
-///   share the pool, reclaimed least recently used first;
+///   share the pool, reclaimed least recently used first (one a queued request awaits
+///   last);
 /// * every **KV group** gets what is left, `floor((kv_device_bytes − state bytes) / K)`
 ///   blocks, `K` the bytes of one block of every group together
 ///   (`recurrent_kv_block_bytes`: BF16 K and V of the target's attention layers and,
@@ -814,48 +824,52 @@ pub fn derive_qwen_pools(
     })
 }
 
-/// The Qwen3.8 executor's host tier from `kv_host_bytes`: the device pools' mix scaled to
-/// the budget, as [`derive_host_blocks`] does for MiMo. With `D` the device pools' bytes
-/// (`n` KV blocks of `K` bytes, `s` state buffers of `I`), the KV groups get
-/// `floor(n × H / D)` host blocks and the state pool `floor(s × H / D)` host buffers, so
-/// the tier never exceeds `H`. 0 gives no tier; a budget giving either pool fewer than
-/// two (the null block or reserved buffer, and one to hold an entry) is refused. The
-/// least accepted budget is `eidola_common::engine_deployment::cuda_kv_host_min_bytes`,
-/// kept equal by a test here.
+/// The Qwen3.8 executor's host tier from `kv_host_bytes`, split by conversation
+/// (`eidola_common::engine_deployment::hybrid_host_pools`): the most KV blocks whose bytes
+/// and a state image for every 8,192 positions of them (and the reserved buffer) fit the
+/// budget, so the tier never exceeds it. The tier seats no sequence, so it holds none of
+/// the device pool's bases or fresh buffers. 0 gives no tier; a budget giving fewer than
+/// two blocks (the null block, and one to hold an entry) is refused. The least accepted
+/// budget is `eidola_common::engine_deployment::cuda_kv_host_min_bytes`, kept equal by a
+/// test here.
 pub fn derive_qwen_host_pools(
     dims: &HybridDims,
     kv_host_bytes: u64,
     sizing: &Sizing,
-    device: QwenPools,
 ) -> Result<QwenPools, BootError> {
-    if kv_host_bytes == 0 {
-        return Ok(QwenPools {
-            kv_blocks: 0,
-            state_buffers: 0,
-        });
-    }
-    let block = u128::from(recurrent_kv_block_bytes(dims, sizing));
-    let image = u128::from(dims.state_image_bytes());
-    let (n, s) = (
-        u128::from(device.kv_blocks),
-        u128::from(device.state_buffers),
-    );
-    let total = (n * block + s * image).max(1);
-    let h = u128::from(kv_host_bytes);
-    let (host_blocks, host_states) = (n * h / total, s * h / total);
-    for (count, what) in [(host_blocks, "KV block"), (host_states, "state buffer")] {
-        if count < 2 {
-            return Err(BootError(format!(
-                "{} ({kv_host_bytes}) gives the host tier fewer than two of each {what}",
-                env::KV_HOST_BYTES
-            )));
-        }
-    }
-    let cap = |x: u128| u32::try_from(x.min(i32::MAX as u128)).expect("capped");
+    let (kv_blocks, state_buffers) = host_tier(
+        recurrent_kv_block_bytes(dims, sizing),
+        dims.state_image_bytes(),
+        kv_host_bytes,
+        sizing,
+    )?;
     Ok(QwenPools {
-        kv_blocks: cap(host_blocks),
-        state_buffers: cap(host_states),
+        kv_blocks,
+        state_buffers,
     })
+}
+
+/// A hybrid model's host tier as `(kv_blocks, state_buffers)`, `(0, 0)` for none
+/// ([`derive_qwen_host_pools`]).
+fn host_tier(
+    block: u64,
+    image: u64,
+    kv_host_bytes: u64,
+    sizing: &Sizing,
+) -> Result<(u32, u32), BootError> {
+    if kv_host_bytes == 0 {
+        return Ok((0, 0));
+    }
+    let (blocks, states) =
+        hybrid_host_pools(sizing, block, image, kv_host_bytes).ok_or_else(|| {
+            BootError(format!(
+                "{} ({kv_host_bytes}) gives the host tier fewer than two KV blocks with their \
+             state buffers",
+                env::KV_HOST_BYTES
+            ))
+        })?;
+    let cap = |x: u64| u32::try_from(x.min(i32::MAX as u64)).expect("capped");
+    Ok((cap(blocks), cap(states)))
 }
 
 /// The Qwen3.8 CUDA executor's configuration from the node's measured one, with no device:
@@ -890,7 +904,7 @@ pub fn qwen_config(
     }
     let dims = qwen_dims(qwen);
     let pools = derive_qwen_pools(&dims, kv_device_bytes, sizing, cache)?;
-    let host = derive_qwen_host_pools(&dims, kv_host_bytes, sizing, pools)?;
+    let host = derive_qwen_host_pools(&dims, kv_host_bytes, sizing)?;
     Ok(QwenCudaExecutorConfig {
         block_size: sizing.kv_block_size,
         num_blocks: pools.kv_blocks,
@@ -993,6 +1007,334 @@ pub fn prepare_qwen(
         gpu,
         kernels_dir: kernels_dir.to_path_buf(),
         model: qwen.clone(),
+        config,
+        report,
+    })
+}
+
+/// The profile the node runs Qwen4's executor in, as Qwen3.8's ([`QWEN_PROFILE`]): the
+/// fast profile, its dense linears and experts on CUTLASS and its attention on FA2, held
+/// to batch and chunk invariance rather than to the CPU executor's bits.
+pub const QWEN4_PROFILE: QwenProfile = QwenProfile::Fast;
+
+// A declared cached prefix (a multiple of the quantum) is a grid point of the chunked
+// spans, so rounding a request's regeneration point down to a boundary its chunked spans
+// can stop at never drops below it.
+const _: () = assert!(
+    eidola_common::engine_protocol::CACHED_PREFIX_QUANTUM
+        .is_multiple_of(eidola_engine_cuda::qwen4::gdn_chunk::CHUNK)
+);
+
+pub use crate::model::qwen4_dims;
+
+/// The Qwen4 executor's device pools: every KV group (the target's attention layers and,
+/// drafting, the drafter's) `kv_blocks` blocks, and `state_buffers` state buffers, the null
+/// block and the zero state among them.
+pub type Qwen4Pools = QwenPools;
+
+/// The Qwen4 executor's pools from `kv_device_bytes`, by Qwen3.8's rule
+/// ([`derive_qwen_pools`]) with Qwen4's numbers. With `B` the block size, `k` =
+/// `DRAFT_TOKENS` and `S` = `MAX_SEQS`:
+///
+/// * every **KV group** gets `n` blocks, `K` the bytes of one block of every group together
+///   (`sparse_moe_kv_block_bytes`: BF16 K and V of the target's attention layers and their
+///   indexer keys and, drafting, the drafter's layer the same way with its boundary tap),
+///   and holds the pad blocks past its count where a decode rung's padding rows write
+///   (`sparse_moe_pad_blocks`, `(2k + 1) / B + 1`). The count must hold one
+///   `MAX_MODEL_LEN` sequence and the null block; it stops at the tables' `i32` range;
+/// * the **state pool** gets `1 + S + max(S / 4, 16, n · B / 8192)` buffers
+///   (`eidola_common::engine_deployment::sparse_moe_state_buffers`): the zero state, a base
+///   per seat, and a margin shared by every seat for the fresh buffers a step writes when a
+///   cache entry holds a base and for the prefix cache's snapshots, reclaimed least recently
+///   used first (one a queued request awaits last), growing with the KV the cache holds;
+/// * `n` is the most blocks for which both fit the budget
+///   (`eidola_common::engine_deployment::sparse_moe_device_pools`).
+///
+/// Measured values only, never the device. The least accepted budget is
+/// `eidola_common::engine_deployment::cuda_kv_min_bytes` of the shape, kept equal by a
+/// test here.
+pub fn derive_qwen4_pools(
+    dims: &SparseMoeDims,
+    kv_device_bytes: u64,
+    sizing: &Sizing,
+) -> Result<Qwen4Pools, BootError> {
+    let overflow = || BootError(format!("{} overflows the KV sizing", env::KV_DEVICE_BYTES));
+    let (blocks, states) =
+        sparse_moe_device_pools(dims, sizing, kv_device_bytes).ok_or_else(|| {
+            let states = sparse_moe_state_buffers(sizing, 0);
+            BootError(format!(
+                "{} ({kv_device_bytes}) cannot hold the state pool ({states} buffers of {} \
+                 bytes for {} sequences)",
+                env::KV_DEVICE_BYTES,
+                dims.state_image_bytes(),
+                sizing.max_seqs
+            ))
+        })?;
+    let state_buffers = u32::try_from(states)
+        .ok()
+        .filter(|&n| n <= i32::MAX as u32)
+        .ok_or_else(overflow)?;
+    let block = sparse_moe_kv_block_bytes(dims, sizing).max(1);
+    let needed = u64::from(sizing.max_model_len).div_ceil(u64::from(sizing.kv_block_size)) + 1;
+    if blocks < needed {
+        return Err(BootError(format!(
+            "{} ({kv_device_bytes}) leaves {blocks} KV blocks of {block} bytes beside the \
+             state pool, fewer than the {needed} one {} sequence needs",
+            env::KV_DEVICE_BYTES,
+            env::MAX_MODEL_LEN
+        )));
+    }
+    Ok(Qwen4Pools {
+        kv_blocks: u32::try_from(blocks.min(i32::MAX as u64)).expect("capped"),
+        state_buffers,
+    })
+}
+
+/// The Qwen4 executor's host tier from `kv_host_bytes`, by Qwen3.8's rule
+/// ([`derive_qwen_host_pools`]): split by conversation, a state image for every 8,192
+/// positions of its KV. The least accepted budget is
+/// `eidola_common::engine_deployment::cuda_kv_host_min_bytes`, kept equal by a test here.
+pub fn derive_qwen4_host_pools(
+    dims: &SparseMoeDims,
+    kv_host_bytes: u64,
+    sizing: &Sizing,
+) -> Result<Qwen4Pools, BootError> {
+    let (kv_blocks, state_buffers) = host_tier(
+        sparse_moe_kv_block_bytes(dims, sizing),
+        dims.state_image_bytes(),
+        kv_host_bytes,
+        sizing,
+    )?;
+    Ok(Qwen4Pools {
+        kv_blocks,
+        state_buffers,
+    })
+}
+
+/// Why the node serves Qwen4 with the serial recurrence throughout instead of chunked
+/// prompt spans, or `None` when it runs them: they need the fast profile, a model of the
+/// chunked forward's DeltaNet widths, and a sizing whose blocks of at least two positions
+/// divide the 64-position chunk and whose step and prefill chunk each hold a chunk (the
+/// engine's conditions on a chunk grid).
+pub fn qwen4_serial_reason(qwen4: &Qwen4Config, sizing: &Sizing) -> Option<String> {
+    let grid = eidola_engine_cuda::qwen4::gdn_chunk::CHUNK;
+    if QWEN4_PROFILE != QwenProfile::Fast {
+        return Some("the exact profile".into());
+    }
+    if !chunked_widths(qwen4) {
+        return Some("the model's DeltaNet widths are not the chunked forward's".into());
+    }
+    if sizing.kv_block_size < 2 || !grid.is_multiple_of(sizing.kv_block_size) {
+        return Some(format!(
+            "{} ({}) does not divide the {grid}-position chunk in blocks of two or more",
+            env::KV_BLOCK_SIZE,
+            sizing.kv_block_size
+        ));
+    }
+    if sizing.max_batched_tokens < grid || sizing.max_prefill_chunk < grid {
+        return Some(format!(
+            "{} ({}) or {} ({}) is under the {grid}-position chunk",
+            env::MAX_BATCHED_TOKENS,
+            sizing.max_batched_tokens,
+            env::MAX_PREFILL_CHUNK,
+            sizing.max_prefill_chunk
+        ));
+    }
+    None
+}
+
+/// The Qwen4 CUDA executor's configuration from the node's measured one, with no device:
+/// one step shape (`MAX_SEQS` × `MAX_BATCHED_TOKENS`), as on the CPU executor; the pools
+/// from the device budget ([`derive_qwen4_pools`]) and the host tier's
+/// ([`derive_qwen4_host_pools`]); `DRAFT_TOKENS` drafts from the model's MTP layer; the live
+/// state strategy; the model's split BF16 projections; decode graphs as `graphs` says (the
+/// device must capture them, which the executor checks); the chunked prompt spans with the
+/// serial recurrence overlapping them unless [`qwen4_serial_reason`] gives a reason not
+/// to, which it logs. A block size that is not a whole number of the indexer's
+/// groups is refused here, as the executor would.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_config(
+    qwen4: &Qwen4Config,
+    sizing: &Sizing,
+    kv_device_bytes: u64,
+    kv_host_bytes: u64,
+    graphs: CudaGraphs,
+    sampleable_vocab_size: u32,
+) -> Result<Qwen4CudaExecutorConfig, BootError> {
+    if sizing.draft_tokens > 0 && qwen4.mtp_layers == 0 {
+        return Err(BootError(format!(
+            "{} ({}) needs the model's MTP layer, and it has none",
+            env::DRAFT_TOKENS,
+            sizing.draft_tokens
+        )));
+    }
+    let group = qwen4.indexer.group as u32;
+    if !sizing.kv_block_size.is_multiple_of(group) {
+        return Err(BootError(format!(
+            "{} ({}) must be a multiple of the indexer's group {group}",
+            env::KV_BLOCK_SIZE,
+            sizing.kv_block_size
+        )));
+    }
+    let dims = qwen4_dims(qwen4);
+    let serial = qwen4_serial_reason(qwen4, sizing);
+    if let Some(reason) = &serial {
+        tracing::info!(
+            reason,
+            "Qwen4 serves with the serial DeltaNet recurrence throughout"
+        );
+    }
+    let hybrid = serial.is_none();
+    let pools = derive_qwen4_pools(&dims, kv_device_bytes, sizing)?;
+    let host = derive_qwen4_host_pools(&dims, kv_host_bytes, sizing)?;
+    Ok(Qwen4CudaExecutorConfig {
+        block_size: sizing.kv_block_size,
+        num_blocks: pools.kv_blocks,
+        host_blocks: host.kv_blocks,
+        state_buffers: pools.state_buffers,
+        host_state_buffers: host.state_buffers,
+        num_state_slots: sizing.max_seqs,
+        max_model_len: sizing.max_model_len,
+        buckets: vec![Bucket {
+            max_seqs: sizing.max_seqs,
+            max_tokens: sizing.max_batched_tokens,
+        }],
+        draft_tokens: sizing.draft_tokens,
+        sampleable_vocab_size,
+        strategy: StateStrategy::Live,
+        bf16_splits: BF16_SPLITS.to_vec(),
+        graphs,
+        record: false,
+        span_hybrid: hybrid,
+        dn_overlap: hybrid,
+    })
+}
+
+/// The most step scratch the Qwen4 executor of `config` holds in [`QWEN4_PROFILE`] on a
+/// device of `sm_count` SMs: the executor's own bound
+/// (`eidola_engine_cuda::qwen4::executor::scratch_bound`), from the functions it sizes its
+/// scratch with.
+pub fn qwen4_scratch_bound(
+    qwen4: &Qwen4Config,
+    config: &Qwen4CudaExecutorConfig,
+    sm_count: u32,
+) -> Result<ScratchBound, BootError> {
+    let workspace = eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(sm_count);
+    scratch_bound(
+        qwen4,
+        config,
+        QWEN4_PROFILE,
+        usize::try_from(workspace).unwrap_or(usize::MAX),
+    )
+    .map_err(|e| BootError(format!("the engine refused its configuration: {e}")))
+}
+
+/// Refuses a KV budget that, beside the executor's step scratch at its bound (`scratch`),
+/// is not less than the device's memory (`total`).
+fn check_qwen4_scratch(kv_device_bytes: u64, scratch: u64, total: u64) -> Result<(), BootError> {
+    if kv_device_bytes.saturating_add(scratch) >= total {
+        return Err(BootError(format!(
+            "{} ({kv_device_bytes}) and the executor's step scratch ({scratch} bytes at \
+             most) are not less than the device's memory ({total} bytes)",
+            env::KV_DEVICE_BYTES
+        )));
+    }
+    Ok(())
+}
+
+/// Opens GPU `ordinal` with the Qwen4 kernel images of `profile`, each checked against the
+/// compiled-in manifest (`eidola_engine_cuda::qwen4::cuda::open_profile`): in the fast
+/// profile with its CUTLASS GEMMs and FA2.
+pub fn open_qwen4(
+    ordinal: usize,
+    dir: &KernelDir,
+    profile: QwenProfile,
+) -> Result<eidola_engine_cuda::qwen::cuda::CudaDevice, String> {
+    eidola_engine_cuda::qwen4::cuda::open_profile(ordinal, dir, profile).map_err(|e| e.to_string())
+}
+
+/// Everything checked and the device open: what the engine thread builds the Qwen4
+/// executor from.
+pub struct Qwen4Prepared {
+    /// The GPU, held open (its primary context retained) until the executor has opened it.
+    gpu: Gpu,
+    kernels_dir: PathBuf,
+    model: Arc<Qwen4Model>,
+    config: Qwen4CudaExecutorConfig,
+    report: DeviceReport,
+}
+
+impl Qwen4Prepared {
+    /// The device, for `/v1/engine/info`.
+    pub fn report(&self) -> DeviceReport {
+        self.report.clone()
+    }
+
+    /// The executor's configuration, as derived.
+    pub fn config(&self) -> &Qwen4CudaExecutorConfig {
+        &self.config
+    }
+
+    /// The profile the executor computes in ([`QWEN4_PROFILE`]).
+    pub fn profile(&self) -> QwenProfile {
+        QWEN4_PROFILE
+    }
+
+    /// Builds the executor: the device with its kernel images, then the weights and every
+    /// pool. Runs on the engine thread.
+    pub fn build(
+        self,
+    ) -> Result<Qwen4CudaExecutor<eidola_engine_cuda::qwen::cuda::CudaDevice>, String> {
+        let dev = open_qwen4(
+            DEVICE_ORDINAL,
+            &KernelDir::new(self.kernels_dir),
+            QWEN4_PROFILE,
+        )?;
+        let exec = Qwen4CudaExecutor::new(dev, &self.model, self.config).map_err(|e| e.to_string());
+        drop(self.gpu);
+        exec
+    }
+}
+
+/// Qwen4's refusals that need no device, in order ([`qwen4_config`]: the MTP layer for the
+/// draft width, the block size, the graphs, the pools from the budget and the host
+/// tier's), then, with `gpu_cc` required, the GPUs' confidential-computing state, then the
+/// device, whose memory the budget must be less than. Nothing is allocated on the device
+/// here.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_qwen4(
+    model: &LoadedModel,
+    sizing: &Sizing,
+    kernels_dir: &Path,
+    kv_device_bytes: u64,
+    kv_host_bytes: u64,
+    graphs: CudaGraphs,
+    gpu_cc: GpuCc,
+) -> Result<Qwen4Prepared, BootError> {
+    let Served::Qwen4 { model: qwen4, .. } = model.served() else {
+        return Err(BootError("the loaded model is not a Qwen4 model".into()));
+    };
+    let config = qwen4_config(
+        qwen4.config(),
+        sizing,
+        kv_device_bytes,
+        kv_host_bytes,
+        graphs,
+        model.sampleable_vocab_size(),
+    )?;
+    check_gpu_cc(gpu_cc)?;
+    let refused = |e: eidola_engine_cuda::CudaError| {
+        BootError(format!("the engine refused its configuration: {e}"))
+    };
+    let gpu = Gpu::open(DEVICE_ORDINAL).map_err(refused)?;
+    let report = device_report(&gpu, kv_device_bytes)?;
+    let scratch = qwen4_scratch_bound(qwen4.config(), &config, gpu.info().sm_count)?.total();
+    check_qwen4_scratch(kv_device_bytes, scratch, gpu.info().total_mem_bytes as u64)?;
+    tracing::info!(scratch, "the Qwen4 executor's step scratch bound");
+    Ok(Qwen4Prepared {
+        gpu,
+        kernels_dir: kernels_dir.to_path_buf(),
+        model: qwen4.clone(),
         config,
         report,
     })
@@ -2004,14 +2346,11 @@ mod tests {
                                 "{at:?}"
                             );
                             for budget in [least, least * 3 + 12_345] {
-                                let pools =
-                                    derive_qwen_pools(&dims, budget, &sizing, &cache).unwrap();
                                 let host = cuda_kv_host_min_bytes(&shape, &sizing, &cache, budget);
-                                derive_qwen_host_pools(&dims, host, &sizing, pools)
+                                derive_qwen_host_pools(&dims, host, &sizing)
                                     .unwrap_or_else(|e| panic!("{at:?} {budget}: {e}"));
                                 assert!(
-                                    derive_qwen_host_pools(&dims, host - 1, &sizing, pools)
-                                        .is_err(),
+                                    derive_qwen_host_pools(&dims, host - 1, &sizing).is_err(),
                                     "{at:?} {budget}"
                                 );
                             }
@@ -2031,7 +2370,9 @@ mod tests {
         assert_eq!(pools.kv_blocks, i32::MAX as u32);
     }
 
-    /// The host tier scales the device pools' mix and stays within its budget; 0 is none.
+    /// The host tier is split by conversation: the most KV blocks whose bytes and a state
+    /// image for every 8,192 positions of them, with the reserved buffer, fit the budget,
+    /// whatever the device pools hold; 0 is none.
     #[test]
     fn qwen_host_pools_fit_their_budget() {
         let dims = qwen_dims(&qwen_released());
@@ -2039,18 +2380,19 @@ mod tests {
             draft_tokens: 3,
             ..sizing()
         };
-        let pools = derive_qwen_pools(&dims, 80_000_000_000, &sizing, &cache(true)).unwrap();
-        let none = derive_qwen_host_pools(&dims, 0, &sizing, pools).unwrap();
+        let block = recurrent_kv_block_bytes(&dims, &sizing);
+        let image = dims.state_image_bytes();
+        let none = derive_qwen_host_pools(&dims, 0, &sizing).unwrap();
         assert_eq!((none.kv_blocks, none.state_buffers), (0, 0));
-        for budget in [20_000_000_000u64, 68_719_476_736] {
-            let host = derive_qwen_host_pools(&dims, budget, &sizing, pools).unwrap();
-            let bytes = u64::from(host.kv_blocks)
-                * eidola_common::engine_deployment::recurrent_kv_block_bytes(&dims, &sizing)
-                + u64::from(host.state_buffers) * dims.state_image_bytes();
-            assert!(bytes <= budget, "{budget}");
-            assert!(host.kv_blocks >= 2 && host.state_buffers >= 2);
+        for budget in [20_000_000_000u64, 68_719_476_736, 120_259_084_288] {
+            let host = derive_qwen_host_pools(&dims, budget, &sizing).unwrap();
+            let (n, s) = (u64::from(host.kv_blocks), u64::from(host.state_buffers));
+            let states = |n: u64| 1 + (n * 16).div_ceil(8192).max(1);
+            assert_eq!(s, states(n), "{budget}");
+            assert!(n * block + s * image <= budget, "{budget}");
+            assert!((n + 1) * block + states(n + 1) * image > budget, "{budget}");
         }
-        let e = derive_qwen_host_pools(&dims, 1_000_000, &sizing, pools).unwrap_err();
+        let e = derive_qwen_host_pools(&dims, 1_000_000, &sizing).unwrap_err();
         assert!(e.0.contains("fewer than two"), "{e}");
     }
 
@@ -2115,5 +2457,503 @@ mod tests {
         .unwrap_err();
         assert!(e.0.contains("MTP layer"), "{e}");
         assert_eq!(QWEN_PROFILE, QwenProfile::Fast);
+    }
+
+    fn qwen4_config_at(rel: &str) -> Qwen4Config {
+        let bytes =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(rel)).expect("a config");
+        Qwen4Config::from_json_bytes(&bytes, rel).unwrap()
+    }
+
+    /// The model crate's synthetic Qwen4 fixture: two attention and six DeltaNet layers,
+    /// one MTP layer.
+    fn qwen4_tiny() -> Qwen4Config {
+        qwen4_config_at("../eidola-engine-model/tests/fixtures/qwen4_tiny/config.json")
+    }
+
+    /// The released Qwen4-35B-A3B configuration (the model crate's copy of its
+    /// `config.json`).
+    fn qwen4_released() -> Qwen4Config {
+        qwen4_config_at("../eidola-engine-model/tests/data/qwen4-35b-a3b.config.json")
+    }
+
+    /// The released configuration's dimensions are the shared shape's.
+    #[test]
+    fn the_released_qwen4_dimensions_are_the_shapes() {
+        use eidola_common::architecture::{Architecture, QWEN4_35B_A3B_DIMS};
+        let dims = qwen4_dims(&qwen4_released());
+        assert_eq!(dims, QWEN4_35B_A3B_DIMS);
+        assert_eq!(Architecture::Qwen4Moe35BA3B.shape().sparse_moe, Some(dims));
+    }
+
+    fn qwen4_shape(dims: SparseMoeDims) -> Shape {
+        Shape {
+            sparse_moe: Some(dims),
+            ..*eidola_common::architecture::Architecture::Qwen4Moe35BA3B.shape()
+        }
+    }
+
+    /// The pools follow the documented rule: `n` blocks of every group together and
+    /// `1 + S + max(S / 4, 16, n · B / 8192)` state buffers, a base a seat and a shared
+    /// margin that grows with the KV, `n` the most for which both and the pad blocks fit the
+    /// budget. At 64 seats and a 104 GiB budget: blocks of 433,152 (16 positions of 20,480
+    /// bytes of K and V and 3,200 of indexer keys; the drafter's 2,048 and 320, and a
+    /// 16,384-byte tap) and buffers of 66,191,360 bytes, 190,975 blocks and 437 buffers
+    /// drafting, 211,400 of 378,880 bytes and 477 not; and a 112 GiB host tier split by
+    /// conversation, 213,608 blocks and 419 buffers drafting, 236,519 and 463 not. At 256
+    /// seats and 83 GiB the KV's margin of 250 is the larger too: 507 buffers and 128,271
+    /// blocks.
+    #[test]
+    fn qwen4_pools_follow_the_documented_rule() {
+        let dims = qwen4_dims(&qwen4_released());
+        let sizing = Sizing {
+            kv_block_size: 16,
+            max_model_len: 262_144,
+            max_seqs: 64,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 256,
+            draft_tokens: 3,
+            max_requests: 64,
+        };
+        let image = 66_191_360u64;
+        // The most blocks whose pools fit, and their buffers.
+        let check = |pools: Qwen4Pools, budget: u64, block: u64, seats: u64| {
+            let n = u64::from(pools.kv_blocks);
+            let states = |n: u64| 1 + seats + (seats / 4).max(16).max(n * 16 / 8192);
+            assert_eq!(u64::from(pools.state_buffers), states(n));
+            // Less the pad block.
+            assert!((n + 1) * block + states(n) * image <= budget);
+            assert!((n + 2) * block + states(n + 1) * image > budget);
+        };
+        let budget = 104u64 << 30;
+        let block = 16 * (20_480 + 3_200) + 16 * (2_048 + 320) + 16_384;
+        assert_eq!(block, 433_152);
+        let pools = derive_qwen4_pools(&dims, budget, &sizing).unwrap();
+        check(pools, budget, block, 64);
+        assert_eq!((pools.kv_blocks, pools.state_buffers), (190_975, 437));
+        let host_tier = 112u64 << 30;
+        let host = derive_qwen4_host_pools(&dims, host_tier, &sizing).unwrap();
+        assert_eq!((host.kv_blocks, host.state_buffers), (213_608, 419));
+        let undrafted = Sizing {
+            draft_tokens: 0,
+            ..sizing
+        };
+        let pools = derive_qwen4_pools(&dims, budget, &undrafted).unwrap();
+        check(pools, budget, 16 * (20_480 + 3_200), 64);
+        assert_eq!((pools.kv_blocks, pools.state_buffers), (211_400, 477));
+        let host = derive_qwen4_host_pools(&dims, host_tier, &undrafted).unwrap();
+        assert_eq!((host.kv_blocks, host.state_buffers), (236_519, 463));
+        let wide = Sizing {
+            max_seqs: 256,
+            max_requests: 256,
+            ..sizing
+        };
+        let budget = 83u64 << 30;
+        let pools = derive_qwen4_pools(&dims, budget, &wide).unwrap();
+        check(pools, budget, block, 256);
+        assert_eq!((pools.kv_blocks, pools.state_buffers), (128_271, 507));
+    }
+
+    /// The gateway's shared minimums are exactly the least budgets the node accepts, device
+    /// and host, over the released configuration and the fixture's, across block sizes
+    /// (whole indexer groups), context lengths, seats, step sizes, the cache switch and
+    /// draft widths (the pad blocks among them); and the KV count stops at the tables'
+    /// index range.
+    #[test]
+    fn the_shared_qwen4_minimums_are_the_derivations() {
+        use eidola_common::engine_deployment::{cuda_kv_host_min_bytes, cuda_kv_min_bytes};
+        for config in [qwen4_released(), qwen4_tiny()] {
+            let dims = qwen4_dims(&config);
+            let shape = qwen4_shape(dims);
+            for block in [4u32, 16, 64, 256] {
+                for len in [64u32, 4096, 262_144] {
+                    for (seats, step) in [(1, 16), (8, 64), (64, 1024)] {
+                        for (enabled, draft) in [(true, 0), (true, 1), (false, 2), (true, 3)] {
+                            let sizing = Sizing {
+                                kv_block_size: block,
+                                max_model_len: len,
+                                max_seqs: seats,
+                                max_batched_tokens: step,
+                                max_prefill_chunk: step,
+                                draft_tokens: draft,
+                                max_requests: 4,
+                            };
+                            let cache = cache(enabled);
+                            let at = (block, len, seats, step, enabled, draft);
+                            let least = cuda_kv_min_bytes(&shape, &sizing, &cache);
+                            let pools = derive_qwen4_pools(&dims, least, &sizing)
+                                .unwrap_or_else(|e| panic!("{at:?}: {e}"));
+                            assert_eq!(
+                                u64::from(pools.kv_blocks),
+                                u64::from(len).div_ceil(u64::from(block)) + 1,
+                                "{at:?}"
+                            );
+                            assert!(
+                                derive_qwen4_pools(&dims, least - 1, &sizing).is_err(),
+                                "{at:?}"
+                            );
+                            for budget in [least, least * 3 + 12_345] {
+                                let host = cuda_kv_host_min_bytes(&shape, &sizing, &cache, budget);
+                                derive_qwen4_host_pools(&dims, host, &sizing)
+                                    .unwrap_or_else(|e| panic!("{at:?} {budget}: {e}"));
+                                assert!(
+                                    derive_qwen4_host_pools(&dims, host - 1, &sizing).is_err(),
+                                    "{at:?} {budget}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Past `i32::MAX` blocks the count stops.
+        let dims = qwen4_dims(&qwen4_tiny());
+        let sizing = Sizing {
+            kv_block_size: 4,
+            max_model_len: 64,
+            ..sizing()
+        };
+        let pools = derive_qwen4_pools(&dims, u64::MAX / 2, &sizing).unwrap();
+        assert_eq!(pools.kv_blocks, i32::MAX as u32);
+    }
+
+    /// The host tier is split by conversation, by Qwen3.8's rule, and stays within its
+    /// budget; 0 is none.
+    #[test]
+    fn qwen4_host_pools_fit_their_budget() {
+        let dims = qwen4_dims(&qwen4_released());
+        let sizing = Sizing {
+            draft_tokens: 3,
+            ..sizing()
+        };
+        let block = sparse_moe_kv_block_bytes(&dims, &sizing);
+        let image = dims.state_image_bytes();
+        let none = derive_qwen4_host_pools(&dims, 0, &sizing).unwrap();
+        assert_eq!((none.kv_blocks, none.state_buffers), (0, 0));
+        for budget in [20_000_000_000u64, 68_719_476_736, 120_259_084_288] {
+            let host = derive_qwen4_host_pools(&dims, budget, &sizing).unwrap();
+            let (n, s) = (u64::from(host.kv_blocks), u64::from(host.state_buffers));
+            let states = |n: u64| 1 + (n * 16).div_ceil(8192).max(1);
+            assert_eq!(s, states(n), "{budget}");
+            assert!(n * block + s * image <= budget, "{budget}");
+            assert!((n + 1) * block + states(n + 1) * image > budget, "{budget}");
+        }
+        let e = derive_qwen4_host_pools(&dims, 1_000_000, &sizing).unwrap_err();
+        assert!(e.0.contains("fewer than two"), "{e}");
+    }
+
+    /// The shared sizing aid's step scratch bounds the executor's own bound
+    /// ([`qwen4_scratch_bound`], from the functions the executor sizes its scratch with) in
+    /// either profile, decode graphs on, over the released configuration and the fixture's
+    /// across block sizes, context lengths, seats, step sizes and draft widths, and is no
+    /// looser than half again (it counts both profiles' attention buffers); at the committed
+    /// deployment's sizing the two are within 1 GB.
+    #[test]
+    fn the_shared_qwen4_scratch_bounds_the_executors() {
+        use eidola_common::engine_deployment::sparse_moe_step_scratch_bytes;
+        let ws = |sms| eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(sms) as usize;
+        for config in [qwen4_released(), qwen4_tiny()] {
+            let dims = qwen4_dims(&config);
+            for block in [4u32, 16, 64] {
+                for len in [4096u32, 262_144, 1_048_576] {
+                    for (seats, step) in [
+                        (1, 64),
+                        (64, 1024),
+                        (64, 2048),
+                        (64, 16_384),
+                        (128, 2048),
+                        (128, 4096),
+                        (256, 2048),
+                        (256, 4096),
+                        (256, 8192),
+                        (256, 16_384),
+                    ] {
+                        for draft in [0u32, 1, 3] {
+                            let sizing = Sizing {
+                                kv_block_size: block,
+                                max_model_len: len,
+                                max_seqs: seats,
+                                max_batched_tokens: step,
+                                max_prefill_chunk: step.min(256),
+                                draft_tokens: draft,
+                                max_requests: seats,
+                            };
+                            let at = (block, len, seats, step, draft);
+                            let cfg = qwen4_config(
+                                &config,
+                                &sizing,
+                                u64::MAX / 4,
+                                0,
+                                CudaGraphs::On,
+                                config.vocab_size as u32,
+                            )
+                            .unwrap_or_else(|e| panic!("{at:?}: {e}"));
+                            let shared = sparse_moe_step_scratch_bytes(&dims, &sizing);
+                            let mut most = 0;
+                            for profile in [QwenProfile::Exact, QwenProfile::Fast] {
+                                for sms in [148, 160] {
+                                    let b = scratch_bound(&config, &cfg, profile, ws(sms))
+                                        .unwrap()
+                                        .total();
+                                    assert!(b <= shared, "{at:?} {profile:?}: {b} > {shared}");
+                                    most = most.max(b);
+                                }
+                            }
+                            assert!(
+                                shared <= most + most / 2 + (16 << 20),
+                                "{at:?}: {shared} against {most}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let config = qwen4_released();
+        let sizing = Sizing {
+            kv_block_size: 16,
+            max_model_len: 1_048_576,
+            max_seqs: 128,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 512,
+            draft_tokens: 3,
+            max_requests: 128,
+        };
+        let cfg = qwen4_config(
+            &config,
+            &sizing,
+            96 << 30,
+            112 << 30,
+            CudaGraphs::On,
+            248_320,
+        )
+        .unwrap();
+        let shared = sparse_moe_step_scratch_bytes(&qwen4_dims(&config), &sizing);
+        let fast = qwen4_scratch_bound(&config, &cfg, 148).unwrap().total();
+        assert!(
+            fast <= shared && shared - fast < 1_000_000_000,
+            "{fast} {shared}"
+        );
+    }
+
+    /// A step's tokens past 2,048 cost the Qwen4 executor's scratch under 1.25 MB each at 256
+    /// seats, in either profile, drafting or not: the drafter's logits take a row a drafting
+    /// row, not a row a token.
+    #[test]
+    fn qwen4_step_tokens_cost_little_scratch() {
+        let config = qwen4_released();
+        let ws = eidola_engine_cuda::mimo::gemm_grouped::workspace_bytes(148) as usize;
+        let bound = |step: u32, draft: u32, profile: QwenProfile| {
+            let sizing = Sizing {
+                kv_block_size: 16,
+                max_model_len: 262_144,
+                max_seqs: 256,
+                max_batched_tokens: step,
+                max_prefill_chunk: 512,
+                draft_tokens: draft,
+                max_requests: 256,
+            };
+            let cfg = qwen4_config(&config, &sizing, 80 << 30, 0, CudaGraphs::On, 248_320).unwrap();
+            scratch_bound(&config, &cfg, profile, ws).unwrap().total()
+        };
+        for draft in [0u32, 3] {
+            for profile in [QwenProfile::Exact, QwenProfile::Fast] {
+                let (small, large) = (bound(2048, draft, profile), bound(16_384, draft, profile));
+                assert!(
+                    large - small < 14_336 * 1_250_000,
+                    "{draft} drafts, {profile:?}: {small} at 2,048 tokens, {large} at 16,384"
+                );
+            }
+        }
+    }
+
+    /// A KV budget beside the step scratch's bound must leave some of the device: the
+    /// committed deployment's on a B200 does, its whole room is refused.
+    #[test]
+    fn the_qwen4_kv_budget_leaves_room_for_the_scratch() {
+        let config = qwen4_released();
+        let sizing = Sizing {
+            kv_block_size: 16,
+            max_model_len: 1_048_576,
+            max_seqs: 128,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 512,
+            draft_tokens: 3,
+            max_requests: 128,
+        };
+        let budget = 96u64 << 30;
+        let cfg =
+            qwen4_config(&config, &sizing, budget, 112 << 30, CudaGraphs::On, 248_320).unwrap();
+        let scratch = qwen4_scratch_bound(&config, &cfg, 148).unwrap().total();
+        let b200 = eidola_common::engine_deployment::SupportedGpu::B200.memory_bytes;
+        check_qwen4_scratch(budget, scratch, b200).unwrap();
+        let e = check_qwen4_scratch(b200 - scratch, scratch, b200).unwrap_err();
+        assert!(e.0.contains(env::KV_DEVICE_BYTES), "{e}");
+        check_qwen4_scratch(b200 - scratch - 1, scratch, b200).unwrap();
+    }
+
+    /// The shared rule's fast-profile constants are the executor's.
+    #[test]
+    fn the_shared_qwen4_constants_are_the_executors() {
+        use eidola_common::engine_deployment::{
+            SPARSE_MOE_EXPERT_BLOCK_ROWS, SPARSE_MOE_LIST_SPLIT_KEYS, SPARSE_MOE_PLACEMENT_EXPERTS,
+        };
+        assert_eq!(
+            eidola_engine_cuda::mimo::support::EXPERTS as u64,
+            SPARSE_MOE_PLACEMENT_EXPERTS
+        );
+        assert_eq!(
+            eidola_engine_cuda::mimo::engine_ops::EXPERT_BLOCK_ROWS as u64,
+            SPARSE_MOE_EXPERT_BLOCK_ROWS
+        );
+        assert_eq!(
+            u64::from(eidola_engine_cuda::fa2_d256::LIST_SPLIT_KEYS),
+            SPARSE_MOE_LIST_SPLIT_KEYS
+        );
+    }
+
+    /// The configuration is the node's sizing, in the fast profile as Qwen3.8's, with the
+    /// model's split projections and decode graphs as configured; drafting without the MTP
+    /// layer and a block size that is not a whole number of indexer groups are refused
+    /// before any device.
+    #[test]
+    fn the_qwen4_configuration_is_the_nodes() {
+        let qwen4 = qwen4_tiny();
+        let sizing = Sizing {
+            draft_tokens: 2,
+            ..sizing()
+        };
+        let config =
+            |q: &Qwen4Config, s: &Sizing, graphs| qwen4_config(q, s, 1 << 30, 0, graphs, 512);
+        let c = config(&qwen4, &sizing, CudaGraphs::Off).unwrap();
+        assert_eq!(
+            (
+                c.block_size,
+                c.num_state_slots,
+                c.max_model_len,
+                c.draft_tokens
+            ),
+            (16, 8, 4096, 2)
+        );
+        assert_eq!(
+            c.buckets,
+            vec![Bucket {
+                max_seqs: 8,
+                max_tokens: 512
+            }]
+        );
+        assert_eq!(c.strategy, StateStrategy::Live);
+        assert_eq!((c.host_blocks, c.host_state_buffers), (0, 0));
+        // A margin past the seats' 16: one buffer per 8,192 positions of the KV.
+        assert_eq!(c.state_buffers, 1 + 8 + c.num_blocks * 16 / 8192);
+        assert!(c.state_buffers > 1 + 8 + 16, "{}", c.state_buffers);
+        // The CPU executor's pool over as many blocks is the same.
+        let cpu = crate::qwen4_cpu_config(&qwen4, &sizing, c.num_blocks, 0, 512).unwrap();
+        assert_eq!(cpu.state_buffers, c.state_buffers);
+        assert_eq!(c.sampleable_vocab_size, 512);
+        assert!(!c.record);
+        assert_eq!(c.bf16_splits, BF16_SPLITS.to_vec());
+        assert_eq!(c.graphs, CudaGraphs::Off);
+        let c = config(&qwen4, &sizing, CudaGraphs::On).unwrap();
+        assert_eq!(c.graphs, CudaGraphs::On);
+        let e = config(&qwen4.clone().without_mtp(), &sizing, CudaGraphs::Off).unwrap_err();
+        assert!(e.0.contains("MTP layer"), "{e}");
+        let odd = Sizing {
+            kv_block_size: 6,
+            ..sizing
+        };
+        let e = config(&qwen4, &odd, CudaGraphs::Off).unwrap_err();
+        assert!(e.0.contains("indexer's group"), "{e}");
+        assert_eq!(QWEN4_PROFILE, QWEN_PROFILE);
+        assert_eq!(QWEN4_PROFILE, QwenProfile::Fast);
+        // The tiny model's DeltaNet is narrower than the chunked forward's.
+        assert!(!c.span_hybrid && !c.dn_overlap);
+    }
+
+    /// The released model runs its prompts' chunked spans with the serial recurrence
+    /// overlapping them.
+    #[test]
+    fn the_released_qwen4_runs_chunked_spans() {
+        let sizing = Sizing {
+            kv_block_size: 16,
+            max_model_len: 262_144,
+            max_seqs: 128,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 512,
+            draft_tokens: 3,
+            max_requests: 128,
+        };
+        let c = qwen4_config(
+            &qwen4_released(),
+            &sizing,
+            80 << 30,
+            0,
+            CudaGraphs::On,
+            248_320,
+        )
+        .unwrap();
+        assert!(c.span_hybrid && c.dn_overlap);
+        assert_eq!(qwen4_serial_reason(&qwen4_released(), &sizing), None);
+    }
+
+    /// A sizing the chunk grid does not fit still boots, serving with the serial
+    /// recurrence throughout: blocks that do not divide the chunk, and a step or prefill
+    /// chunk under it.
+    #[test]
+    fn a_sizing_off_the_chunk_grid_serves_serially() {
+        let base = Sizing {
+            kv_block_size: 16,
+            max_model_len: 16_384,
+            max_seqs: 16,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 512,
+            draft_tokens: 3,
+            max_requests: 16,
+        };
+        for (sizing, want) in [
+            (
+                Sizing {
+                    kv_block_size: 128,
+                    ..base
+                },
+                env::KV_BLOCK_SIZE,
+            ),
+            (
+                Sizing {
+                    kv_block_size: 48,
+                    ..base
+                },
+                env::KV_BLOCK_SIZE,
+            ),
+            (
+                Sizing {
+                    max_batched_tokens: 48,
+                    ..base
+                },
+                env::MAX_BATCHED_TOKENS,
+            ),
+            (
+                Sizing {
+                    max_prefill_chunk: 32,
+                    ..base
+                },
+                env::MAX_PREFILL_CHUNK,
+            ),
+        ] {
+            let reason = qwen4_serial_reason(&qwen4_released(), &sizing)
+                .unwrap_or_else(|| panic!("{sizing:?}: no reason"));
+            assert!(reason.contains(want), "{sizing:?}: {reason}");
+            let c = qwen4_config(
+                &qwen4_released(),
+                &sizing,
+                80 << 30,
+                0,
+                CudaGraphs::On,
+                248_320,
+            )
+            .unwrap_or_else(|e| panic!("{sizing:?}: {e}"));
+            assert!(!c.span_hybrid && !c.dn_overlap, "{sizing:?}");
+        }
+        let reason = qwen4_serial_reason(&qwen4_tiny(), &base).expect("a reason");
+        assert!(reason.contains("widths"), "{reason}");
     }
 }

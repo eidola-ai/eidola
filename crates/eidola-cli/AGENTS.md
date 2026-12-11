@@ -12,7 +12,7 @@ CLI over `eidola-app-core`. Bundled in GUI payloads and shipped as static musl L
 
 ## Command invariants
 
-- **Scripting**: `chat` writes only answer text to stdout (reasoning/notices/footer -> stderr; exit 0 on truncated/declined; `chat --continue <post>` when `continuable`). `update check` exits `2` (unverifiable) / `3` (claims changed) and attributes client-mode verdicts to the GUI build.
+- **Scripting**: `chat` writes only answer text to stdout (reasoning/notices/footer -> stderr; exit 0 on truncated/declined; `chat --continue <post>` when `continuable`). Remote text (model output, backend errors, server-supplied names) goes through `terminal.rs` when printed: controls render inert on a TTY, bytes stay exact when piped. `update check` exits `2` (unverifiable) / `3` (claims changed) and attributes client-mode verdicts to the GUI build.
 - **Secrets**: `backend token <id>` reads non-TTY stdin only; `account export` writes owner-only file (no overwrite) or `--stdout` embedded; `transport socks list` hides passwords; IPC checks `account.fingerprint`.
 - **`configure`**: Validates all flags, roles, CA PEMs, measurements, separators, and pins before writing; rejects blank CA files (use `--clear-hardware-*-ca`).
 - **Consent & checkout**: `create --accept-terms` / `accept-terms` print and submit the exact fetched snapshot and report `TermsAcceptance`; `checkout` checks `minted_for` against fresh `account_fingerprint`.

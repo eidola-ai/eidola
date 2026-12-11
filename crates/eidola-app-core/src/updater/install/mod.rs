@@ -21,19 +21,31 @@
 //!
 //! ## Where each expected value comes from
 //!
-//! Three documents, three different reasons to believe them, and this
-//! module composes rather than re-derives:
+//! Each value comes from the place with a reason to be believed about it,
+//! and this module composes rather than re-derives:
 //!
 //! | Value | Source | Why that source |
 //! |---|---|---|
 //! | payload sha256 | `artifact-manifest.json` | CI-signed, and a pure function of source — anyone can rebuild it |
-//! | envelope sha256 | the human attestation | key-dependent bytes, so they may never enter the manifest |
-//! | Team ID, signing identifier, hardened runtime | the human attestation | an identity claim a person put their name to |
+//! | the signature the app must carry | this build's trust root ([`ExpectedSignature::embedded`]) | the one key-dependent input, pinned in source so the update policy covers it |
+//! | envelope sha256 | `release.json` | download integrity only: the envelope is judged by the app it reconstructs, not by its hash |
 //! | URLs | `release.json` | unsigned, so it may say *where* bytes are and never *what they are* |
 //!
-//! The plan carries those values; it does not fetch them. That keeps this
-//! module honest about the one thing it must never do, which is to take a
-//! value and the bytes it describes from the same untrusted place.
+//! The plan carries those values; it does not fetch them. Nothing unsigned
+//! decides what is installed: a substituted envelope either fails to
+//! reconstruct the payload or reconstructs an app whose signature fails the
+//! pinned policy.
+//!
+//! ## What the signature is held to
+//!
+//! [`check_signature_fields`] compares what the reconstructed app's
+//! signature *says* — identifier, Team ID, hardened runtime, entitlements
+//! and designated requirement — with the pinned policy, on every platform.
+//! On macOS the operating system then authenticates it: the bundle must
+//! validate, strictly and across every architecture and nested code,
+//! against the pinned Developer ID requirement, and its designated
+//! requirement must be exactly the pinned one, since that is what keychain
+//! access and privacy grants are keyed to.
 //!
 //! ## No partial writes
 //!
@@ -45,6 +57,8 @@
 
 mod archive;
 pub mod desktop;
+#[cfg(target_os = "macos")]
+pub mod macos_signature;
 
 /// Unpack a container under the installer's rules — no symbolic links, no
 /// traversal, no duplicate members, bounded in members and in bytes.
@@ -72,17 +86,74 @@ pub struct RemoteFile {
     pub sha256: String,
 }
 
-/// What the reconstructed bundle must claim about its own signature.
+/// The signature the reconstructed bundle must carry.
 ///
-/// These are compared against [`eidola_apple::inspect`]'s structurally
-/// parsed facts. That parse is not Apple authentication and never claims to
-/// be: it says what the bundle *says* about itself, and the comparison is
-/// what ties those words to a person who signed a statement naming them.
+/// Compared against [`eidola_apple::inspect`]'s structurally parsed facts
+/// by [`check_signature_fields`], and on macOS against the operating
+/// system's own validation of the bundle. Hardened runtime is not a field:
+/// it is always required.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedSignature {
-    pub team_id: Option<String>,
+    /// The code signing identifier.
     pub identifier: String,
-    pub hardened_runtime: bool,
+    /// The entitlements, exactly, as values.
+    pub entitlements: serde_json::Map<String, serde_json::Value>,
+    pub signer: ExpectedSigner,
+}
+
+/// Who must have signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExpectedSigner {
+    /// A Developer ID signature by one of these teams, whose designated
+    /// requirement is `designated_requirement` with `{identifier}` and
+    /// `{team_id}` filled in (`eidola_apple::requirement_text`'s canonical
+    /// form).
+    DeveloperId {
+        accepted_team_ids: Vec<String>,
+        designated_requirement: String,
+    },
+    /// An ad-hoc signature: no team and no designated requirement, so no
+    /// identity for the operating system to authenticate. For tests built
+    /// on ad-hoc-signed fixtures only.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    AdHoc,
+}
+
+impl ExpectedSignature {
+    /// The policy this build pins (`apple_signature_policy` in
+    /// `releases/trust/trust-constants.json`).
+    pub fn embedded() -> Self {
+        Self {
+            identifier: crate::trust_root::APPLE_SIGNING_IDENTIFIER.to_string(),
+            entitlements: serde_json::from_str(crate::trust_root::APPLE_ENTITLEMENTS_JSON)
+                .expect("build.rs wrote the entitlements as a JSON object"),
+            signer: ExpectedSigner::DeveloperId {
+                accepted_team_ids: crate::trust_root::APPLE_ACCEPTED_TEAM_IDS
+                    .iter()
+                    .map(|team| (*team).to_string())
+                    .collect(),
+                designated_requirement: crate::trust_root::APPLE_DESIGNATED_REQUIREMENT.to_string(),
+            },
+        }
+    }
+
+    /// The designated requirement a Developer ID signature by `team_id`
+    /// must carry, or `None` for a signer with none.
+    pub fn designated_requirement(&self, team_id: &str) -> Option<String> {
+        match &self.signer {
+            ExpectedSigner::DeveloperId {
+                designated_requirement,
+                ..
+            } => Some(
+                designated_requirement
+                    .replace("{identifier}", &self.identifier)
+                    .replace("{team_id}", team_id),
+            ),
+            #[cfg(feature = "test-support")]
+            ExpectedSigner::AdHoc => None,
+        }
+    }
 }
 
 /// Everything an install must satisfy, gathered before anything is fetched.
@@ -97,9 +168,9 @@ pub struct InstallPlan {
     /// The unsigned shipping container, with the hash the CI-signed
     /// manifest records for it.
     pub payload: RemoteFile,
-    /// The detached signature material, with the hash the human
-    /// attestation records. `None` where a platform ships no envelope, in
-    /// which case the staged payload is the installable as-is.
+    /// The detached signature material, with the hash `release.json`
+    /// records for it. `None` where a platform ships no envelope, in which
+    /// case the staged payload is the installable as-is.
     pub envelope: Option<RemoteFile>,
     /// What `inspect` must report once the envelope is applied. Required
     /// whenever `envelope` is set: applying signature material and then
@@ -110,9 +181,9 @@ pub struct InstallPlan {
 /// A verified bundle waiting in a staging directory.
 ///
 /// Holding one of these means: the payload hashed to what the manifest
-/// said, the envelope hashed to what the attestation said, reconstruction
-/// succeeded, and the reconstructed bundle claims the identity the
-/// attestation named. It does **not** mean anything has been installed.
+/// said, the envelope arrived intact, reconstruction succeeded, and the
+/// reconstructed bundle's signature is the one this build pins. It does
+/// **not** mean anything has been installed.
 ///
 /// The fields are private and there is no public constructor, which is the
 /// whole point: [`Self::discard`] deletes a tree recursively, so the path
@@ -178,14 +249,16 @@ pub enum InstallError {
     #[error("reading the reconstructed app's signature failed: {0}")]
     Inspect(#[from] eidola_apple::InspectError),
     #[error(
-        "the reconstructed app claims a different {field} than the attestation names \
-         (attested {expected}, found {actual})"
+        "the reconstructed app's signature has a {field} this build does not accept \
+         (expected {expected}, found {actual})"
     )]
     SignatureMismatch {
         field: &'static str,
         expected: String,
         actual: String,
     },
+    #[error("macOS does not accept the reconstructed app's signature: {0}")]
+    SignatureRejected(String),
     #[error(
         "an install plan must carry signature material and the identity to check it against, \
          or neither"
@@ -383,7 +456,7 @@ async fn stage_inner(
         }
     })?;
 
-    // ── the envelope: bytes a signed attestation vouched for ────────────
+    // ── the envelope: judged by the app it reconstructs ─────────────────
     let Some(envelope) = plan.envelope.as_ref() else {
         return Ok(StagedInstall {
             version: plan.version.clone(),
@@ -420,7 +493,13 @@ async fn stage_inner(
         .expected_signature
         .as_ref()
         .ok_or(InstallError::PlanIncomplete)?;
-    compare_signature(expected, &facts)?;
+    check_signature_fields(expected, &facts)?;
+    #[cfg(target_os = "macos")]
+    if let Some(team_id) = facts.team_id.as_deref()
+        && let Some(requirement) = expected.designated_requirement(team_id)
+    {
+        macos_signature::check(&bundle, &requirement).map_err(InstallError::SignatureRejected)?;
+    }
 
     Ok(StagedInstall {
         version: plan.version.clone(),
@@ -452,31 +531,81 @@ fn directory_named(parent: &Path, name: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The identity check: what a person attested against what the bundle says.
-fn compare_signature(
+/// The field checks: what the bundle's signature says against the pinned
+/// policy. Structural, so it runs on every platform; it authenticates
+/// nothing, which on macOS the operating system's validation does after it.
+///
+/// Public because the release tooling holds a signed app to the same
+/// policy before publishing it: a release must not be publishable in a
+/// shape every installed client refuses.
+pub fn check_signature_fields(
     expected: &ExpectedSignature,
     facts: &SignatureFacts,
 ) -> Result<(), InstallError> {
+    let mismatch = |field, expected: String, actual: String| InstallError::SignatureMismatch {
+        field,
+        expected,
+        actual,
+    };
+    let none = || "none".to_string();
     if facts.identifier != expected.identifier {
-        return Err(InstallError::SignatureMismatch {
-            field: "bundle identifier",
-            expected: expected.identifier.clone(),
-            actual: facts.identifier.clone(),
-        });
+        return Err(mismatch(
+            "signing identifier",
+            expected.identifier.clone(),
+            facts.identifier.clone(),
+        ));
     }
-    if facts.team_id != expected.team_id {
-        return Err(InstallError::SignatureMismatch {
-            field: "Team ID",
-            expected: expected.team_id.clone().unwrap_or_else(|| "none".into()),
-            actual: facts.team_id.clone().unwrap_or_else(|| "none".into()),
-        });
+    if !facts.hardened_runtime {
+        return Err(mismatch(
+            "hardened-runtime flag",
+            "true".into(),
+            "false".into(),
+        ));
     }
-    if facts.hardened_runtime != expected.hardened_runtime {
-        return Err(InstallError::SignatureMismatch {
-            field: "hardened-runtime flag",
-            expected: expected.hardened_runtime.to_string(),
-            actual: facts.hardened_runtime.to_string(),
-        });
+    if facts.entitlements != expected.entitlements {
+        return Err(mismatch(
+            "entitlements",
+            serde_json::Value::Object(expected.entitlements.clone()).to_string(),
+            serde_json::Value::Object(facts.entitlements.clone()).to_string(),
+        ));
+    }
+    match &expected.signer {
+        ExpectedSigner::DeveloperId {
+            accepted_team_ids, ..
+        } => {
+            let team_id = facts
+                .team_id
+                .as_deref()
+                .filter(|team| accepted_team_ids.iter().any(|t| t == team))
+                .ok_or_else(|| {
+                    mismatch(
+                        "Team ID",
+                        format!("one of {accepted_team_ids:?}"),
+                        facts.team_id.clone().unwrap_or_else(none),
+                    )
+                })?;
+            let requirement = expected.designated_requirement(team_id);
+            if facts.designated_requirement != requirement {
+                return Err(mismatch(
+                    "designated requirement",
+                    requirement.unwrap_or_else(none),
+                    facts.designated_requirement.clone().unwrap_or_else(none),
+                ));
+            }
+        }
+        #[cfg(feature = "test-support")]
+        ExpectedSigner::AdHoc => {
+            if let Some(team) = &facts.team_id {
+                return Err(mismatch("Team ID", none(), team.clone()));
+            }
+            if let Some(requirement) = &facts.designated_requirement {
+                return Err(mismatch(
+                    "designated requirement",
+                    none(),
+                    requirement.clone(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -484,8 +613,9 @@ fn compare_signature(
 /// The most this will hold in memory for one container.
 ///
 /// The URL these bytes come from is **attacker-suppliable by design**:
-/// `release.json` is unsigned, which is exactly why the hash that judges
-/// them lives in the manifest and the attestation instead. So the fetch
+/// `release.json` is unsigned, which is exactly why what judges them — the
+/// manifest's hash, the trust root's signature policy — does not come from
+/// it. So the fetch
 /// has to be robust against a hostile URL and not merely a wrong one — a
 /// body is bounded *before* it is buffered, because a hash cannot be
 /// checked until the bytes are already here, and the unpack limit is a

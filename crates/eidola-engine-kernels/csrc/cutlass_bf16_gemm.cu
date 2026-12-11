@@ -17,6 +17,11 @@
 // As for the FP8 GEMM, the entry point is an `extern "C"` equivalent of
 // `cutlass::device_kernel`, and its by-value `Params` (TMA descriptors
 // included) is built by the host to the size the meta record publishes.
+//
+// Qwen4's build of this source (`qwen4_cutlass_bf16_gemm`, with grid-dependency
+// control) prefetches each CTA's weight tiles before its wait
+// (`qwen4_weight_prefetch.cuh`) and carries a second entry without the
+// prefetch; the shared build is the kernel alone.
 
 #include <cute/tensor.hpp>
 #include <cutlass/cutlass.h>
@@ -26,6 +31,7 @@
 #include <cutlass/gemm/kernel/gemm_universal.hpp>
 
 #include "eidola_kernel.cuh"
+#include "qwen4_weight_prefetch.cuh"
 
 #if !defined(CUTLASS_ARCH_MMA_SM100_SUPPORTED)
 #error "the BF16 GEMM needs a tcgen05 target (sm_100a, sm_103a, or sm_100f)"
@@ -82,9 +88,28 @@ extern "C" __global__ void __launch_bounds__(EidolaBf16Gemm::MaxThreadsPerBlock,
                                              EidolaBf16Gemm::MinBlocksPerMultiprocessor)
     eidola_cutlass_bf16_gemm_f32(CUTLASS_GRID_CONSTANT EidolaBf16Gemm::Params const params) {
   extern __shared__ char smem[];
+  q4w::prefetch_weight<EidolaBf16Gemm>(params);
   EidolaBf16Gemm op;
   op(params, smem);
 }
 
 EIDOLA_KERNEL_META(eidola_cutlass_bf16_gemm_f32, EidolaBf16Gemm::MaxThreadsPerBlock, 1, 1,
                    EidolaBf16Gemm::SharedStorageSize, 1, 1, 1, sizeof(EidolaBf16Gemm::Params));
+
+#if defined(CUTLASS_ENABLE_GDC_FOR_SM100)
+// Qwen4's build only: the same kernel without the weight prefetch, which the
+// device tests hold equal to the prefetching entry bit for bit and the kernel
+// bench times beside it. No step launches it.
+extern "C" __global__ void __launch_bounds__(EidolaBf16Gemm::MaxThreadsPerBlock,
+                                             EidolaBf16Gemm::MinBlocksPerMultiprocessor)
+    eidola_cutlass_bf16_gemm_f32_unprefetched(
+        CUTLASS_GRID_CONSTANT EidolaBf16Gemm::Params const params) {
+  extern __shared__ char smem[];
+  EidolaBf16Gemm op;
+  op(params, smem);
+}
+
+EIDOLA_KERNEL_META(eidola_cutlass_bf16_gemm_f32_unprefetched, EidolaBf16Gemm::MaxThreadsPerBlock,
+                   1, 1, EidolaBf16Gemm::SharedStorageSize, 1, 1, 1,
+                   sizeof(EidolaBf16Gemm::Params));
+#endif

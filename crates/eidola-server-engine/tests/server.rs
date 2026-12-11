@@ -92,6 +92,7 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
             sampling: SamplingParams::greedy(),
             max_tokens,
             required_cached_tokens: 0,
+            generated_spans: Vec::new(),
             stop_token_ids: Vec::new(),
             cache: CacheScope::Private,
         })
@@ -1226,13 +1227,18 @@ async fn admission_is_bounded() {
     assert!(admitted);
 }
 
-/// Bodies being read or parsed are bounded before admission: with every read slot held
-/// by an upload that never finishes, the next request is refused `overloaded` without
-/// its body being read, and the stalled upload holds no admission slot.
+/// Bodies being read or parsed are bounded by the preparation slots, and a request that
+/// finds them all taken waits for one rather than being refused: with every slot held by
+/// an upload that never finishes, a complete request holds its admission permit and waits,
+/// a request past the admission bound is refused `overloaded` unread, and the waiting one
+/// is served once an upload goes away.
 #[tokio::test(flavor = "multi_thread")]
-async fn reading_bodies_is_bounded_before_admission() {
+async fn reading_bodies_is_bounded_by_the_preparation_slots() {
+    use eidola_common::engine_deployment::PREPARATION_SLOTS;
     use std::io::Write;
-    let node = TestNode::start(&[(env::MAX_REQUESTS, "1")]).await;
+    let slots = PREPARATION_SLOTS as usize;
+    let permits = (slots + 1).to_string();
+    let node = TestNode::start(&[(env::MAX_REQUESTS, &permits)]).await;
     let addr = node.base.strip_prefix("http://").unwrap();
     // An upload that sends its head and a few body bytes, then nothing.
     let stall = || {
@@ -1244,55 +1250,155 @@ async fn reading_bodies_is_bounded_before_admission() {
             weights_hash()
         );
         s.write_all(head.as_bytes()).unwrap();
-        s.set_nonblocking(true).unwrap();
         s
     };
-    // Whether the server answered the stalled upload, which it does only when it
-    // refused it: an upload that reached the handler while a probe below held the read
-    // slot is refused at once, and then holds nothing.
-    let answered = |s: &mut std::net::TcpStream| {
-        let mut byte = [0u8; 1];
-        match std::io::Read::read(s, &mut byte) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
-            Err(e) => panic!("reading the stalled upload: {e}"),
-        }
-    };
-    let mut stalled = stall();
-
-    // Once the stalled upload holds the only read slot, a complete request is refused.
-    let mut refused = None;
-    for _ in 0..500 {
-        let (status, v) = node.chat_json(&request("hi", 1)).await;
-        if status == 503 {
-            refused = Some(v);
-            break;
-        }
-        if answered(&mut stalled) {
-            stalled = stall();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    let mut stalled: Vec<_> = (0..slots).map(|_| stall()).collect();
+    let start = std::time::Instant::now();
+    while node.preparing.available_permits() != 0 || node.admission.in_flight() as usize != slots {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the uploads took every slot"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let v = refused.expect("a request was refused while every read slot was held");
+
+    // A complete request takes the last permit and waits for a slot.
+    let waiting = tokio::spawn({
+        let send = node.chat(&request("hi", 1)).send();
+        async move { send.await.unwrap().status() }
+    });
+    let start = std::time::Instant::now();
+    while (node.admission.in_flight() as usize) != slots + 1 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the request was admitted"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!waiting.is_finished(), "it waits for a preparation slot");
+
+    // Past the admission bound a request is refused at once, unread.
+    let (status, v) = node.chat_json(&request("hi", 1)).await;
+    assert_eq!(status, 503);
     assert_eq!(v["error"]["type"], "overloaded");
-    assert_eq!(
-        node.admission.in_flight(),
-        0,
-        "reading holds no admission slot"
-    );
+    assert_eq!(node.stats().submitted, 0, "nothing was submitted");
 
-    // The upload going away frees its read slot.
+    // An upload going away frees its slot, and the waiting request is served.
+    drop(stalled.pop());
+    let status = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .expect("the waiting request was served")
+        .unwrap();
+    assert_eq!(status.as_u16(), 200);
     drop(stalled);
-    let mut admitted = false;
-    for _ in 0..500 {
-        let (status, _) = node.chat_json(&request("hi", 1)).await;
-        if status == 200 {
-            admitted = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+/// A refusal that quotes the request is small however large what it quotes: an unknown
+/// field named by 31 MiB of text is refused with a message cut to `MAX_MESSAGE_BYTES`.
+#[tokio::test(flavor = "multi_thread")]
+async fn refusals_do_not_echo_large_input() {
+    let node = TestNode::start(&[]).await;
+    let mut body = request("hi", 1);
+    body[&"f".repeat(31 << 20)] = 1.into();
+    let response = node.chat(&body).send().await.unwrap();
+    assert_eq!(response.status().as_u16(), 400);
+    let bytes = response.bytes().await.unwrap();
+    assert!(bytes.len() < 64 << 10, "{} bytes", bytes.len());
+    let v: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid request body: unknown field"),
+        "{v}"
+    );
+}
+
+/// An upload that stalls past the body-read deadline gives its preparation slot back:
+/// with every slot held by a stalled upload, a complete request waits, and is served once
+/// the deadline has refused them.
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_uploads_are_refused_at_the_deadline() {
+    use eidola_common::engine_deployment::PREPARATION_SLOTS;
+    use std::io::{Read, Write};
+    let slots = PREPARATION_SLOTS as usize;
+    let mut map = common::env_map();
+    map.insert(env::MAX_REQUESTS, (slots + 1).to_string());
+    let mut config = common::config_from(&map).unwrap();
+    config.body_read_deadline = Duration::from_millis(500);
+    let node =
+        TestNode::serve(eidola_server_engine::start(config, common::loaded()).unwrap()).await;
+    let addr = node.base.strip_prefix("http://").unwrap();
+    let stalled: Vec<_> = (0..slots)
+        .map(|_| {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            let head = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {TOKEN}\r\n\
+                 x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
+                 content-length: 1000000\r\n\r\n{{\"model\":",
+                weights_hash()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s
+        })
+        .collect();
+    let start = std::time::Instant::now();
+    while node.preparing.available_permits() != 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "the uploads took every slot"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(admitted);
+    let (status, _) =
+        tokio::time::timeout(Duration::from_secs(30), node.chat_json(&request("hi", 1)))
+            .await
+            .expect("the waiting request was served once the stalled uploads were refused");
+    assert_eq!(status, 200);
+    // Each stalled upload was answered: a broken upload.
+    for mut s in stalled {
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut head = [0u8; 12];
+        s.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"HTTP/1.1 400");
+    }
+}
+
+/// Admitted requests past the preparation slots hold no slot once prepared: with one
+/// seat, every admitted request but one waits in the engine, and every slot is free.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_requests_hold_no_preparation_slot() {
+    use eidola_common::engine_deployment::PREPARATION_SLOTS;
+    let live = PREPARATION_SLOTS as usize + 2;
+    let node =
+        TestNode::start(&[(env::MAX_SEQS, "1"), (env::MAX_REQUESTS, &live.to_string())]).await;
+    let mut long = request("Tell me a very long story.", 1000);
+    long["stream"] = true.into();
+    let mut streams = Vec::new();
+    for i in 0..live {
+        // A request waiting on a slot held by a live one would never answer.
+        let response = tokio::time::timeout(Duration::from_secs(20), node.chat(&long).send())
+            .await
+            .unwrap_or_else(|_| panic!("request {i} waited for a preparation slot"))
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        streams.push(response.bytes_stream());
+    }
+    let s = node
+        .wait_for(Duration::from_secs(20), |s| s.in_engine as usize == live)
+        .await;
+    assert_eq!(s.submitted as usize, live);
+    assert_eq!(node.admission.in_flight() as usize, live);
+    assert_eq!(
+        node.preparing.available_permits(),
+        PREPARATION_SLOTS as usize,
+        "no admitted request holds a preparation slot"
+    );
+    drop(streams);
+    node.wait_for(Duration::from_secs(20), |s| s.in_engine == 0)
+        .await;
+    assert_eq!(node.admission.in_flight(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1976,108 +2082,6 @@ fn boot_reads_the_machines_own_swap_list() {
     } else {
         assert!(err.contains("read-only mount"), "{err}");
     }
-}
-
-/// A refusal that quotes the request is small however large what it quotes: an unknown
-/// field named by 31 MiB of text is refused with a message cut to `MAX_MESSAGE_BYTES`.
-#[tokio::test(flavor = "multi_thread")]
-async fn refusals_do_not_echo_large_input() {
-    let node = TestNode::start(&[]).await;
-    let mut body = request("hi", 1);
-    body[&"f".repeat(31 << 20)] = 1.into();
-    let response = node.chat(&body).send().await.unwrap();
-    assert_eq!(response.status().as_u16(), 400);
-    let bytes = response.bytes().await.unwrap();
-    assert!(bytes.len() < 64 << 10, "{} bytes", bytes.len());
-    let v: Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .starts_with("invalid request body: unknown field"),
-        "{v}"
-    );
-}
-
-/// A stalled upload is refused at its deadline and releases the only read slot.
-#[tokio::test(flavor = "multi_thread")]
-async fn stalled_uploads_are_refused_at_the_deadline() {
-    use std::io::{Read, Write};
-    let mut map = env_map();
-    map.insert(env::MAX_REQUESTS, "1".into());
-    let mut config = config_from(&map).unwrap();
-    assert_eq!(config.body_read_deadline, Duration::from_secs(60));
-    config.body_read_deadline = Duration::from_secs(2);
-    let node = TestNode::serve(eidola_server_engine::start(config, loaded()).unwrap()).await;
-    let addr = node.base.strip_prefix("http://").unwrap();
-    // An upload that sends its head and a few body bytes, then nothing.
-    let stall = || {
-        let mut s = std::net::TcpStream::connect(addr).unwrap();
-        let head = format!(
-            "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {TOKEN}\r\n\
-             x-eidola-weights-sha256: {}\r\ncontent-type: application/json\r\n\
-             content-length: 1000000\r\n\r\n{{\"model\":",
-            weights_hash()
-        );
-        s.write_all(head.as_bytes()).unwrap();
-        s.set_nonblocking(true).unwrap();
-        s
-    };
-    // Whether the server answered the stalled upload, which it does only when it
-    // refused it: an upload that reached the handler while a probe below held the read
-    // slot is refused at once, and then holds nothing.
-    let answered = |s: &mut std::net::TcpStream| {
-        let mut byte = [0u8; 1];
-        match std::io::Read::read(s, &mut byte) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
-            Err(e) => panic!("reading the stalled upload: {e}"),
-        }
-    };
-    let mut stalled = stall();
-
-    // Once the stalled upload holds the only read slot, a complete request is refused.
-    let mut refused = None;
-    for _ in 0..500 {
-        let (status, v) = node.chat_json(&request("hi", 1)).await;
-        if status == 503 {
-            refused = Some(v);
-            break;
-        }
-        if answered(&mut stalled) {
-            stalled = stall();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    let v = refused.expect("a request was refused while every read slot was held");
-    assert_eq!(v["error"]["type"], "overloaded");
-    assert_eq!(
-        node.admission.in_flight(),
-        0,
-        "reading holds no admission slot"
-    );
-
-    // Keep the connection open: only the body deadline can release this slot.
-    tokio::task::spawn_blocking(move || {
-        stalled.set_nonblocking(false).unwrap();
-        stalled
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
-        let mut head = [0u8; 12];
-        let read = stalled.read_exact(&mut head);
-        assert!(
-            read.is_ok(),
-            "the stalled upload was refused at the body-read deadline: {read:?}"
-        );
-        assert_eq!(&head, b"HTTP/1.1 400");
-    })
-    .await
-    .unwrap();
-    let (status, _) =
-        tokio::time::timeout(Duration::from_secs(30), node.chat_json(&request("hi", 1)))
-            .await
-            .expect("a complete request can use the released read slot");
-    assert_eq!(status, 200, "the body deadline releases the read slot");
 }
 
 /// The node clamps completion length without rejecting a request outside the cap, and

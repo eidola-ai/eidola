@@ -9,7 +9,7 @@ If you are looking for conceptual docs, user guides, or privacy guarantees, star
 | Runbook | Who it is for | What it covers |
 | --- | --- | --- |
 | [`release-attestant-yubikey.md`](release-attestant-yubikey.md) | Release officers | Provisioning a YubiKey 5 as a **human-presence** release-attestation signing key (touch required), capturing Yubico hardware provenance, and signing releases via `just release-attest`. |
-| [`release-apple-signing-yubikey.md`](release-apple-signing-yubikey.md) | Release & CI maintainers | Policy, custody boundaries, and hand-off requirements for the separate **unattended** Apple Developer ID CI signing YubiKey (no touch). |
+| [`release-macos-signing.md`](release-macos-signing.md) | Release & CI maintainers | How CI signs and notarizes the macOS app on every release tag, the protected `apple-signing` environment and its secrets, and the release order from tag to published `release.json`. |
 | [`rebuilding-platform-images.md`](rebuilding-platform-images.md) | Maintainers & auditors | Rebuilding Tinfoil's confidential-VM boot images (`cvmimage`) from public source, verifying byte-for-byte parity with pinned releases, and recording each rebuild. |
 | [`build-input-mirror.md`](build-input-mirror.md) | Contributors & CI maintainers | How release builds fetch their pinned inputs (Containerfile `ADD`s, base images) through the build-input mirror proxy and its R2 bucket: modes, the cold `main` rehearsal, and mirror-only tags. |
 

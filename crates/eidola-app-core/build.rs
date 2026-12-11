@@ -199,13 +199,14 @@ fn main() {
 
     let policy_constants: eidola_attestation::TrustConstants =
         serde_json::from_value(trust_constants.clone()).expect("trust constants shape");
-    if policy_constants.schema_version != 2 {
+    if policy_constants.schema_version != 3 {
         panic!(
             "trust-constants.json schema_version `{}` is not supported by this build.rs \
-             (expected `2`)",
+             (expected `3`)",
             policy_constants.schema_version
         );
     }
+    check_apple_signature_policy(&policy_constants.apple_signature_policy);
     let min_human_attestations = policy_constants.min_human_attestations;
     let attestants = eidola_attestation::attestant_keys::attestant_policy(
         &policy_constants.trusted_attestants,
@@ -268,6 +269,27 @@ fn main() {
         &mut out,
         "SUPPORTED_ATTESTATION_SCHEMA_VERSIONS",
         &supported_attestation_schema_versions,
+    );
+    let apple = &policy_constants.apple_signature_policy;
+    push_str_const(
+        &mut out,
+        "APPLE_SIGNING_IDENTIFIER",
+        &apple.signing_identifier,
+    );
+    out.push_str("pub const APPLE_ACCEPTED_TEAM_IDS: &[&str] = &[");
+    for team in &apple.accepted_team_ids {
+        out.push_str(&format!("{team:?}, "));
+    }
+    out.push_str("];\n");
+    push_str_const(
+        &mut out,
+        "APPLE_ENTITLEMENTS_JSON",
+        &serde_json::to_string(&apple.entitlements).expect("entitlements serialize"),
+    );
+    push_str_const(
+        &mut out,
+        "APPLE_DESIGNATED_REQUIREMENT",
+        &apple.designated_requirement,
     );
 
     push_str_const(
@@ -514,6 +536,53 @@ fn decode_hex(s: &str) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("valid hex"))
         .collect()
+}
+
+/// The pinned macOS signature policy, held to the shapes its checks assume:
+/// a plain bundle identifier, Apple's ten-character Team IDs, and a
+/// designated requirement naming both through its two placeholders and
+/// nothing else in braces.
+fn check_apple_signature_policy(policy: &eidola_attestation::AppleSignaturePolicy) {
+    let identifier = &policy.signing_identifier;
+    if identifier.is_empty()
+        || !identifier
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        panic!(
+            "apple_signature_policy.signing_identifier is not a bundle identifier: {identifier:?}"
+        );
+    }
+    if policy.accepted_team_ids.is_empty() {
+        panic!("apple_signature_policy.accepted_team_ids is empty: no macOS update would install");
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for team in &policy.accepted_team_ids {
+        if team.len() != 10
+            || !team
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+        {
+            panic!("apple_signature_policy.accepted_team_ids: {team:?} is not a Team ID");
+        }
+        if !seen.insert(team) {
+            panic!("apple_signature_policy.accepted_team_ids lists {team:?} twice");
+        }
+    }
+    let requirement = &policy.designated_requirement;
+    let rest = requirement
+        .replace("{identifier}", "")
+        .replace("{team_id}", "");
+    if !requirement.contains("{identifier}")
+        || !requirement.contains("{team_id}")
+        || rest.contains('{')
+        || rest.contains('}')
+    {
+        panic!(
+            "apple_signature_policy.designated_requirement must name `{{identifier}}` and \
+             `{{team_id}}` and no other placeholder: {requirement:?}"
+        );
+    }
 }
 
 fn push_str_const(out: &mut String, name: &str, value: &str) {

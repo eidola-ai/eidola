@@ -7,11 +7,22 @@
 //!
 //! The salt enters block 0 only; every later block chains its parent, so every block of a
 //! sequence is salted. Only full blocks are hashed.
+//!
+//! A sequence with a method map ([`crate::span`]) hashes each block with its positions'
+//! methods too, under their own tags:
+//!
+//! ```text
+//! hash(0) = SHA-256("eidola/kv-block/v1" ‖ 0x02 ‖ salt[32]   ‖ n:u32le ‖ tokens:u32le* ‖ mask)
+//! hash(i) = SHA-256("eidola/kv-block/v1" ‖ 0x03 ‖ hash(i-1)  ‖ n:u32le ‖ tokens:u32le* ‖ mask)
+//! ```
+//!
+//! `mask` is the block's [`MethodMap::mask`]: `⌈n / 8⌉` bytes.
 
 use sha2::{Digest, Sha256};
 
 use crate::kv_cipher::KvNonce;
 use crate::secret::EngineSalt;
+use crate::span::MethodMap;
 
 const DOMAIN: &[u8] = b"eidola/kv-block/v1";
 
@@ -85,7 +96,21 @@ impl BlockHash {
         KvNonce::from_bytes(n)
     }
 
+    /// Hash of block 0 of a sequence under `salt` whose positions' methods are `mask`.
+    pub fn root_with_methods(salt: &EngineSalt, tokens: &[u32], mask: &[u8]) -> Self {
+        Self::digest_with(2, salt.expose(), tokens, mask)
+    }
+
+    /// Hash of the block following `parent` whose positions' methods are `mask`.
+    pub fn child_with_methods(parent: &BlockHash, tokens: &[u32], mask: &[u8]) -> Self {
+        Self::digest_with(3, &parent.0, tokens, mask)
+    }
+
     fn digest(tag: u8, prev: &[u8; 32], tokens: &[u32]) -> Self {
+        Self::digest_with(tag, prev, tokens, &[])
+    }
+
+    fn digest_with(tag: u8, prev: &[u8; 32], tokens: &[u32], mask: &[u8]) -> Self {
         let mut h = Sha256::new();
         h.update(DOMAIN);
         h.update([tag]);
@@ -94,6 +119,7 @@ impl BlockHash {
         for t in tokens {
             h.update(t.to_le_bytes());
         }
+        h.update(mask);
         let mut out = [0u8; 32];
         out.copy_from_slice(&h.finalize());
         BlockHash(out)
@@ -119,7 +145,32 @@ pub fn extend_chain(
     }
 }
 
+/// [`extend_chain`] for a sequence with a method map: each block hashed with its positions'
+/// methods. Without one, exactly [`extend_chain`].
+pub fn extend_chain_with(
+    salt: &EngineSalt,
+    tokens: &[u32],
+    block_size: usize,
+    methods: Option<&MethodMap>,
+    out: &mut Vec<BlockHash>,
+) {
+    let Some(map) = methods else {
+        return extend_chain(salt, tokens, block_size, out);
+    };
+    let full = tokens.len() / block_size;
+    for i in out.len()..full {
+        let blk = &tokens[i * block_size..(i + 1) * block_size];
+        let mask = map.mask((i * block_size) as u32, block_size as u32);
+        let h = match i {
+            0 => BlockHash::root_with_methods(salt, blk, &mask),
+            _ => BlockHash::child_with_methods(&out[i - 1], blk, &mask),
+        };
+        out.push(h);
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init)] // span lists of one span
 mod tests {
     use super::*;
 
@@ -168,6 +219,37 @@ mod tests {
                 assert_eq!(h.kv_nonce(g), h.kv_nonce(g));
             }
         }
+    }
+
+    #[test]
+    fn methods_reach_the_hash_only_with_a_map() {
+        let s = EngineSalt::from_bytes([5; 32]);
+        let toks: Vec<u32> = (0..64).collect();
+        let mut plain = Vec::new();
+        extend_chain(&s, &toks, 16, &mut plain);
+        let mut none = Vec::new();
+        extend_chain_with(&s, &toks, 16, None, &mut none);
+        assert_eq!(plain, none);
+        let (mut a, mut b) = (Vec::new(), Vec::new());
+        extend_chain_with(
+            &s,
+            &toks,
+            16,
+            Some(&MethodMap::new(16, 16, 64, &[])),
+            &mut a,
+        );
+        extend_chain_with(
+            &s,
+            &toks,
+            16,
+            Some(&MethodMap::new(16, 16, 64, &[20..30])),
+            &mut b,
+        );
+        // Unmarked chunked blocks still differ from plain ones; a method change from block
+        // 1 on leaves block 0 alone.
+        assert!(a.iter().zip(&plain).all(|(x, y)| x != y));
+        assert_eq!(a[0], b[0]);
+        assert_ne!(a[1], b[1]);
     }
 
     #[test]

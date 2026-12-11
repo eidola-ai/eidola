@@ -309,7 +309,7 @@ impl Inner {
                     },
                     pricing: engine
                         .is_none()
-                        .then(|| ChargePricing::from_catalog(&entry.pricing)),
+                        .then(|| ChargePricing::from_catalog(&entry.pricing, entry.context_length)),
                     external_auth: None,
                     engine_lease: None,
                     engine,

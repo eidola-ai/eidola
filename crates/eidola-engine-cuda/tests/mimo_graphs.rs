@@ -301,6 +301,7 @@ fn request(id: u64, prompt: Vec<u32>, sampling: SamplingParams, max_tokens: u32)
         sampling,
         max_tokens,
         required_cached_tokens: 0,
+        generated_spans: Vec::new(),
         stop_token_ids: Vec::new(),
         cache: CacheScope::Private,
     }

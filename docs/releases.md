@@ -37,9 +37,11 @@ Crucially, **everything in the manifest is a deterministic function of the repos
 
 Each human attestation is a structured document containing specific, positive claims rendered from [pinned templates](https://github.com/eidola-ai/eidola/blob/main/releases/schema/attestation-templates.json). When your app verifies an update, it re-renders every claim from its own compiled-in templates and rejects any attestation that differs by a single character. The claims cover three areas:
 
-- **Build and code integrity.** The attestant personally reproduced `artifact-manifest.json` from the release commit on hardware under their exclusive physical control, confirmed that platform-signed installables (like the notarized macOS app) reconstruct cleanly from the reproducible unsigned build plus detached signatures, and personally inspected the full source diff since the previous release.
+- **Build and code integrity.** The attestant personally reproduced `artifact-manifest.json` from the release commit on hardware under their exclusive physical control and personally inspected the full source diff since the previous release.
 - **Privacy commitments.** Based on that diff review, the release delivers the commitments in [Privacy guarantees](privacy-guarantees.md), does not weaken, narrow, or remove any guarantee that was in effect in the previous release, and contains no known backdoor, covert surveillance mechanism, or undisclosed data path.
 - **Freedom from compulsion.** The attestant is signing freely and of their own volition with keys held only on devices under their exclusive physical control — not under coercion, a gag order, or legal compulsion to weaken the release or misrepresent its properties.
+
+Attestations cover what anyone can rebuild from source. Platform signatures added on top, such as Apple's on the macOS app, change no code; your app checks them separately before installing ([Apps & platform verification](apps.md#macos-and-apple-signing)).
 
 If a release ever needed to weaken a guarantee, an honest attestant could not sign truthfully; verification would break loudly and surface the discrepancy rather than slipping through silently.
 

@@ -5,7 +5,7 @@
 mod crates;
 mod nix;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 
 use crate::destinations::UpstreamClient;
 use crate::record::{Event, Recorder, Source};
@@ -307,17 +307,20 @@ impl<S: Store> Proxy<S> {
     }
 
     /// Uploads `content` and points `url` at it, unless the pointer already
-    /// does; whether the pointer names it afterwards (or another request of
-    /// this process is pointing it there).
+    /// does; whether the pointer names it afterwards.
     async fn store_url(&self, url: &str, content: Spooled) -> bool {
         let hex = content.sha256.clone();
         if !self.store_blob(&hex, content).await {
             return false;
         }
         let key = url_key("cache", url);
-        if !self.uploads.claim(&format!("{key} {hex}")) {
-            return true;
-        }
+        let claim = format!("{key} {hex}");
+        self.uploads.once(&claim, || self.point_url(key, hex)).await
+    }
+
+    /// Writes the pointer `key` naming `hex`, unless it already does; whether
+    /// it names `hex` afterwards.
+    async fn point_url(&self, key: String, hex: String) -> bool {
         match self.store.fetch(&key, &self.spool).await {
             Ok(Some(pointer)) => {
                 if pointer
@@ -372,17 +375,18 @@ impl<S: Store> Proxy<S> {
     async fn store_blob(&self, hex: &str, content: Spooled) -> bool {
         debug_assert_eq!(content.sha256, hex);
         let key = blob_key("cache", hex);
-        if !self.uploads.claim(&key) {
-            return true;
-        }
-        match self.mirror_blob(hex).await {
-            Ok(Some(_)) => return true,
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%key, error = format!("{error:#}"), "checking the mirror");
-            }
-        }
-        self.put(key, content).await
+        self.uploads
+            .once(&key.clone(), || async move {
+                match self.mirror_blob(hex).await {
+                    Ok(Some(_)) => return true,
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%key, error = format!("{error:#}"), "checking the mirror");
+                    }
+                }
+                self.put(key, content).await
+            })
+            .await
     }
 
     async fn put(&self, key: String, content: Spooled) -> bool {
@@ -904,13 +908,13 @@ async fn serve(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Uploads in flight, and the keys already claimed for upload by this
-/// process (so concurrent requests for one input upload it once).
+/// Uploads in flight, and each key's upload by this process, so requests for
+/// one input upload it once.
 #[derive(Default)]
 struct Uploads {
     pending: AtomicUsize,
     idle: Notify,
-    claimed: std::sync::Mutex<HashSet<String>>,
+    claimed: std::sync::Mutex<HashMap<String, Arc<OnceCell<bool>>>>,
 }
 
 impl Uploads {
@@ -937,11 +941,31 @@ impl Uploads {
         }
     }
 
-    fn claim(&self, key: &str) -> bool {
-        self.claimed
+    /// Runs `upload` for `key` unless this process already has: a request
+    /// while it runs waits for it, and every request shares its result. A
+    /// failed upload releases `key`, so a later request tries again.
+    async fn once<F>(&self, key: &str, upload: impl FnOnce() -> F) -> bool
+    where
+        F: Future<Output = bool>,
+    {
+        let cell = self
+            .claimed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_owned())
+            .entry(key.to_owned())
+            .or_default()
+            .clone();
+        let done = *cell.get_or_init(upload).await;
+        if !done {
+            let mut claimed = self.claimed.lock().unwrap_or_else(|e| e.into_inner());
+            if claimed
+                .get(key)
+                .is_some_and(|held| Arc::ptr_eq(held, &cell))
+            {
+                claimed.remove(key);
+            }
+        }
+        done
     }
 }
 
@@ -964,5 +988,28 @@ mod tests {
         assert_eq!(parse_oci_path("x/tags/list"), None);
         assert!(is_tag("sx2026.09.0"));
         assert!(!is_tag("-x"));
+    }
+
+    #[tokio::test]
+    async fn an_upload_runs_once_and_a_failed_one_runs_again() {
+        let uploads = Uploads::default();
+        let runs = AtomicUsize::new(0);
+        let run = |result: bool| {
+            let runs = &runs;
+            move || async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                result
+            }
+        };
+        assert!(!uploads.once("k", run(false)).await);
+        // The failure released the key: the retry runs, and its success holds.
+        assert!(uploads.once("k", run(true)).await);
+        assert!(uploads.once("k", run(false)).await);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        // Concurrent requests share one run and its result.
+        let (a, b) = tokio::join!(uploads.once("j", run(false)), uploads.once("j", run(true)));
+        assert_eq!((a, b), (false, false));
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
     }
 }

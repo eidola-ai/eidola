@@ -294,7 +294,8 @@ run system *args:
       engine-server)
         # An inference node on 127.0.0.1:8090 serving the synthetic dev model (random
         # weights, gibberish output) through the CPU executor: MiMo-V2.6's, or with
-        # `qwen` (`qwen35`) as the first argument Qwen3.8's (Qwen3.5's). Gateway token: `dev-gateway-token`;
+        # `qwen` (`qwen35`, `qwen4`) as the first argument Qwen3.8's (Qwen3.5's, Qwen4's).
+        # Gateway token: `dev-gateway-token`;
         # the weights hash is printed below and served by GET /v1/engine/info. No
         # EIDOLA_ENV_PREFIX, so the names are read as written. See
         # crates/eidola-server-engine/AGENTS.md.
@@ -305,6 +306,9 @@ run system *args:
           shift
         elif [ "${1:-}" = qwen35 ]; then
           dir=target/engine-dev-model-qwen35 id=qwen35-dev family=--qwen35
+          shift
+        elif [ "${1:-}" = qwen4 ]; then
+          dir=target/engine-dev-model-qwen4 id=qwen4-dev family=--qwen4
           shift
         fi
         hash=$(cargo run -q -p eidola-server-engine --example dev_model -- ${family:+"$family"} "$dir")
@@ -451,6 +455,49 @@ verify-apple unsigned_archive signature_bundle:
 test-verify-apple:
     ./scripts/test-verify-apple.sh
 
+# Developer ID signing and notarization of a tag's macOS app, by hand on a
+# Mac: what artifacts.yml's `macos-sign` and `macos-signed-assets` jobs do,
+# with the same APPLE_* variables in the environment
+# (docs/contributing/release-macos-signing.md). HEAD must be the tag, with a
+# clean tree, so the manifest the unsigned build is checked against is the
+# tagged one. Downloads the release's unsigned build, signs, notarizes,
+# staples, detaches and checks (scripts/sign-macos-release.sh all), then
+# attaches both files to the release; never replaces one already there.
+# Trailing args go to the script (e.g. --release-tool PATH).
+release-sign-macos tag *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tag='{{ tag }}'
+    root="$(git rev-parse --show-toplevel)"
+    if [ "$(git rev-parse HEAD)" != "$(git rev-parse "$tag^{commit}")" ]; then
+      echo "error: HEAD is not $tag; check it out (git checkout $tag)" >&2
+      exit 1
+    fi
+    if [ -n "$(git status --porcelain)" ]; then
+      echo "error: the working tree has changes; the manifest must be the tagged one (git status)" >&2
+      exit 1
+    fi
+    version="${tag#v}"
+    shipped="Eidola-$version-macos-universal.zip"
+    sigbundle="eidola-gui-$version-macos-universal.sigbundle.zip"
+    attached="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+    for name in "$shipped" "$sigbundle"; do
+      if printf '%s\n' "$attached" | grep -qxF "$name"; then
+        echo "error: $tag already carries $name; delete both deliberately to sign again" >&2
+        exit 1
+      fi
+    done
+    input="$(mktemp -d "${TMPDIR:-/tmp}/eidola-macos-unsigned.XXXXXX")"
+    trap 'rm -rf "$input"' EXIT
+    gh release download "$tag" --pattern eidola-gui-macos-universal-unsigned.zip --dir "$input"
+    out="$root/target/macos-signing/$tag"
+    rm -rf "$out"
+    "$root/scripts/sign-macos-release.sh" all \
+      --unsigned "$input/eidola-gui-macos-universal-unsigned.zip" \
+      --manifest "$root/artifact-manifest.json" \
+      --version "$version" --out "$out" {{ args }}
+    gh release upload "$tag" "$out/$shipped" "$out/$sigbundle"
+
 # --- CI / Release ---
 
 # Assert no key-dependent value can reach artifact-manifest.json: the
@@ -526,9 +573,9 @@ release-provenance-enrich *args:
 release-provenance-check *args:
     cargo run -q -p release-tool -- provenance check {{ args }}
 
-# The release tool that attests `tag`, built from the release its manifest
-# names as `previous_release`, or from `tag` itself when it names none
-# (releases/README.md, "Who attests a release"). First asserts this
+# The release tool that attests and publishes `tag`, built from the release
+# its manifest names as `previous_release`, or from `tag` itself when it
+# names none (releases/README.md, "Who attests a release"). First asserts this
 # checkout is the tag GitHub has, with a clean tree, so the manifest
 # regenerated here is the tagged one. Builds in a detached worktree under
 # target/release-tool/ and prints the binary's path. EIDOLA_RELEASE_TOOL
@@ -598,8 +645,9 @@ release-verify tag:
 # Interactive, with the release tool that attests the tag (see
 # release-tool-for): render each claim, prompt to type 'yes' to affirm, sign
 # with cosign v3 (local PEM, PKCS#11 URI for a YubiKey/SmartCard, or any
-# cosign-supported KMS URI) and the ML-DSA-87 key file, upload attestation +
-# signatures + release.json, and mark the release as latest. Reads attestant
+# cosign-supported KMS URI) and the ML-DSA-87 key file, and upload the
+# attestation and release-statement signatures; `release-publish` then
+# offers the release to clients. Reads attestant
 # identity from EIDOLA_ATTESTANT_COSIGN_KEY / _ML_DSA_KEY / _ID / _NAME /
 # _JURISDICTION env vars (preferred — set once in your shell profile or
 # .envrc). For local PEM keys, also set COSIGN_PASSWORD (empty string is OK
@@ -635,3 +683,18 @@ release-attest tag *args:
     set -euo pipefail
     tool="$({{ just_executable() }} release-tool-for '{{ tag }}')"
     "$tool" attest '{{ tag }}' --release-checkout "$(git rev-parse --show-toplevel)" {{ args }}
+
+# With the release tool that attests the tag (see release-tool-for): verify
+# every attestation and release signature on the release as clients will,
+# check the signed macOS app against the pinned signature, then upload
+# release.json and mark the release latest. Needs `gh` able to edit the
+# release (GH_TOKEN with contents:write). Runs in the manually dispatched
+# publish workflow; `--rehearse --out <dir>` runs every check but the
+# attestation threshold and uploads nothing:
+#   just release-publish v0.1.1
+#   just release-publish v0.1.1-rc.1 --rehearse --out target/publish-rehearsal
+release-publish tag *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    tool="$({{ just_executable() }} release-tool-for '{{ tag }}')"
+    "$tool" publish '{{ tag }}' {{ args }}

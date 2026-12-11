@@ -20,7 +20,7 @@ Eidola.app/Contents/CodeResources                  # optional ticket
 ```
 
 - `apply` removes omitted seal (`_CodeSignature/CodeResources` only) or ticket; `detach` verifies in-memory reconstruction, refuses overlapping roots/strays, and clears prior output.
-- `inspect` checks all slices of `Info.plist`'s main binary agree on identifier, Team ID, hardened runtime, and entitlements (SHA-256 minus 8-byte header). No CMS check — `crates/release-tool/src/apple_verify.rs` binds claims to the attestation and requires hardened runtime.
+- `inspect` checks all slices of `Info.plist`'s main binary agree on identifier, Team ID, hardened runtime, entitlements (XML and DER forms parsed and required equal) and designated requirement (canonical text, `requirement_text`). No CMS or chain check — callers hold the facts to the pinned policy (`updater::install::check_signature_fields`), and the macOS updater has Security.framework authenticate them.
 
 ## Regression commands
 

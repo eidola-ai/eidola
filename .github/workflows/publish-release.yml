@@ -1,0 +1,89 @@
+# Assemble a release's `release.json` and publish the release, by hand.
+#
+# A tag's own workflows build, measure, sign and attach everything a release
+# carries except the human attestations, which attestants add afterwards
+# with `just release-attest`. Once the release carries enough of them, and
+# the signed macOS app from `artifacts.yml`, a maintainer dispatches this
+# workflow with the tag. `just release-publish` builds the release tool that
+# attests the tag (from its previous release), which checks every
+# attestation and release signature against the threshold its clients pin
+# and the macOS signing outputs against the unsigned build, then uploads
+# `release.json` and marks the release latest.
+#
+# A pre-release is never published, so for a `vX.Y.Z-PRE` tag this runs the
+# same checks with `--rehearse` and keeps the `release.json` it would have
+# published as a workflow artifact, uploading nothing to the release.
+#
+# No secret is involved: `release.json` is unsigned, and a client verifies
+# everything it names. The token only writes the release's assets.
+
+name: Publish Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release tag, e.g. v1.2.0 (a pre-release tag rehearses)"
+        required: true
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish release.json
+    runs-on: ubuntu-24.04
+    # Mostly two cold builds: `just`, and the release tool from the
+    # previous release.
+    timeout-minutes: 60
+    permissions:
+      contents: write # upload release.json and mark the release latest
+
+    steps:
+      - name: Check the input is a release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || {
+            echo "::error::not a release tag: $TAG"; exit 1; }
+
+      - name: Checkout the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          # Every tag: the release tool is built from the previous release's.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Build just
+        # Pinned by the crates/devtools workspace, as `just check` uses it.
+        run: cargo build --locked --quiet --manifest-path crates/devtools/Cargo.toml -p just
+
+      - name: Publish, or rehearse a pre-release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          just=./crates/devtools/target/debug/just
+          if [[ "$TAG" == *-* ]]; then
+            "$just" release-publish "$TAG" --rehearse --out "$RUNNER_TEMP/rehearsal"
+          else
+            "$just" release-publish "$TAG"
+          fi
+
+      - name: Keep the rehearsed release.json
+        if: ${{ contains(inputs.tag, '-') }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-rehearsal
+          path: ${{ runner.temp }}/rehearsal
+          if-no-files-found: error
+          overwrite: true

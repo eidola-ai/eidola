@@ -1,7 +1,7 @@
-//! Release officer tooling. A release is attested by the release tool
-//! built from the release it follows (`release.rs`), so the trust
-//! constants, templates and policy compiled into this binary are the ones
-//! its clients embed. The two release subcommands run on a tag CI has
+//! Release officer tooling. A release is attested and published by the
+//! release tool built from the release it follows (`release.rs`), so the
+//! trust constants, templates and policy compiled into this binary are the
+//! ones its clients embed. The release subcommands run on a tag CI has
 //! already built and signed:
 //!
 //! 1. `release-tool verify <tag>` identifies the release from its CI-signed
@@ -16,16 +16,25 @@
 //!    keys: the ECDSA P-384 key through `cosign sign-blob --key <ref>` (a
 //!    local PEM, a PKCS#11 URI for a YubiKey/SmartCard, or a KMS URI),
 //!    which posts a `hashedrekord` entry to Rekor, and the ML-DSA-87 key
-//!    file in process. It signs the release transition the same way,
-//!    uploads the attestation, its signatures and `release.json` to the
-//!    GitHub release, and marks it latest. See `docs/trust-root.md`.
+//!    file in process. It signs the release transition the same way and
+//!    uploads the attestation and every signature to the GitHub release.
+//!
+//! 3. `release-tool publish <tag>` collects every attestant's signatures
+//!    from the release and verifies them with the updater's own verifier
+//!    and threshold, checks the signed macOS app reconstructs from the
+//!    measured unsigned build and carries the pinned signature, then
+//!    uploads `release.json` and marks the release latest. It reproduces
+//!    nothing, so it runs unattended in CI; `--rehearse` runs every check
+//!    but the threshold and publishes nothing.
 //!
 //! The tool reads no git history: which release it attests, and from
-//! which, is recorded in the signed manifest. `just release-verify` and
-//! `just release-attest` build it from the right tag.
+//! which, is recorded in the signed manifest. `just release-verify`,
+//! `just release-attest` and `just release-publish` build it from the
+//! right tag.
 //!
-//! `apple detach|apply|inspect` are local, cross-platform operations over the
-//! detached Apple-signature contract. They invoke no Apple tools.
+//! `apple detach|apply|inspect|check-signed` are local, cross-platform
+//! operations over the detached Apple-signature contract. They invoke no
+//! Apple tools.
 //!
 //! The release workflow shells out to `gh` and `cosign`, which must be on PATH. For
 //! local PEM cosign keys the engineer also needs `COSIGN_PASSWORD` in
@@ -44,6 +53,7 @@ mod manifest;
 mod ml_dsa_key;
 mod pkcs11;
 mod provenance;
+mod publish;
 mod release;
 mod trust;
 mod verify;
@@ -51,7 +61,7 @@ mod verify;
 #[derive(Parser)]
 #[command(
     name = "release-tool",
-    about = "Eidola release officer's verify + attest workflow",
+    about = "Eidola release officer's verify, attest and publish workflow",
     version
 )]
 struct Cli {
@@ -62,7 +72,7 @@ struct Cli {
 
     /// The checkout of the release's tag, holding the
     /// `artifact-manifest.json` regenerated from it (default: the current
-    /// directory).
+    /// directory). Read by `verify` and `attest`.
     #[arg(long, global = true)]
     release_checkout: Option<PathBuf>,
 
@@ -78,9 +88,9 @@ enum Command {
         tag: String,
     },
 
-    /// Interactively render and affirm each claim, sign with the hardware-
-    /// backed attestant key, post to Rekor, upload, and mark the
-    /// release as latest.
+    /// Interactively render and affirm each claim, sign the attestation
+    /// and the release transition with both attestant keys (posting to
+    /// Rekor), and upload the signatures to the release.
     Attest {
         /// The release tag, e.g. `v0.5.0`.
         tag: String,
@@ -125,31 +135,32 @@ enum Command {
         #[arg(long, env = "EIDOLA_ATTESTANT_JURISDICTION")]
         jurisdiction: String,
 
-        /// The reproducible unsigned macOS container, whose sha256
-        /// `artifact-manifest.json` records. Required together with
-        /// `--apple-signature-bundle` and `--apple-shipped-artifact`:
-        /// `attest` reconstructs the signed app from the first two and
-        /// requires it to equal the third, and will not offer the
-        /// `apple_signature_reconstructs` claim otherwise.
-        #[arg(long, requires_all = ["apple_signature_bundle", "apple_shipped_artifact"])]
-        apple_unsigned_artifact: Option<PathBuf>,
-
-        /// The published detached signature material.
-        #[arg(long, requires_all = ["apple_unsigned_artifact", "apple_shipped_artifact"])]
-        apple_signature_bundle: Option<PathBuf>,
-
-        /// The signed container a browser downloads.
-        #[arg(long, requires_all = ["apple_unsigned_artifact", "apple_signature_bundle"])]
-        apple_shipped_artifact: Option<PathBuf>,
-
-        /// Do everything but sign, upload and mark the release latest:
-        /// verify the manifest, compute the transition, render every claim
-        /// (without asking for affirmation) and write the attestation and
-        /// `release.json` it would publish under
-        /// `target/attest-dry-run/<tag>/`. The only way to attest a
-        /// pre-release tag, which is never published.
+        /// Do everything but affirm, sign and upload: verify the manifest,
+        /// compute the transition, render every claim (without asking for
+        /// affirmation) and write the attestation and release statement it
+        /// would sign under `target/attest-dry-run/<tag>/`. The only way to
+        /// attest a pre-release tag, which is never published.
         #[arg(long)]
         dry_run: bool,
+    },
+
+    /// Verify every attestation and release signature on the release as
+    /// clients will, check the signed macOS app, then upload `release.json`
+    /// and mark the release latest. Needs `gh` authenticated with
+    /// permission to edit the release (`GH_TOKEN`).
+    Publish {
+        /// The release tag, e.g. `v0.5.0`.
+        tag: String,
+
+        /// Run every check except the attestation threshold, upload
+        /// nothing, and write the draft `release.json` and a summary to
+        /// `--out`. The only way to run against a pre-release tag.
+        #[arg(long, requires = "out")]
+        rehearse: bool,
+
+        /// Where `--rehearse` writes its draft.
+        #[arg(long, requires = "rehearse")]
+        out: Option<PathBuf>,
     },
 
     /// Detach, apply, or inspect a macOS app's code signatures.
@@ -195,6 +206,27 @@ enum AppleCommand {
     Inspect {
         /// Signed app to inspect.
         bundle: PathBuf,
+    },
+    /// Check macOS signing outputs as the desktop updater will: the
+    /// signature material applied to the unsigned zip must reproduce the
+    /// signed zip, and the app must carry the pinned signature (identifier,
+    /// Team ID, hardened runtime, entitlements, designated requirement).
+    /// Exits nonzero on any mismatch. Does not authenticate Apple's
+    /// certificate chain.
+    CheckSigned {
+        /// The reproducible unsigned zip.
+        #[arg(long)]
+        unsigned_artifact: PathBuf,
+        /// The detached signature material.
+        #[arg(long)]
+        signature_bundle: PathBuf,
+        /// The Developer ID-signed zip.
+        #[arg(long)]
+        shipped_artifact: PathBuf,
+        /// An `artifact-manifest.json` whose `eidola-gui-macos-universal-zip`
+        /// row the unsigned zip must match.
+        #[arg(long)]
+        manifest: Option<PathBuf>,
     },
 }
 
@@ -304,6 +336,19 @@ fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&facts)?);
                 Ok(())
             }
+            AppleCommand::CheckSigned {
+                unsigned_artifact,
+                signature_bundle,
+                shipped_artifact,
+                manifest,
+            } => apple_verify::check_signed(
+                &apple_verify::AppleAssets {
+                    unsigned_artifact,
+                    signature_bundle,
+                    shipped_artifact,
+                },
+                manifest.as_deref(),
+            ),
         },
         // PKCS#11 helpers are device-local and need neither a workspace nor
         // a GitHub repo, so resolve those only for the release subcommands.
@@ -356,42 +401,25 @@ fn main() -> Result<()> {
             attestant_id,
             attestant_name,
             jurisdiction,
-            apple_unsigned_artifact,
-            apple_signature_bundle,
-            apple_shipped_artifact,
             dry_run,
-        } => {
-            // `requires_all` above makes the three arrive together or not
-            // at all, so the triple is either whole or absent here.
-            let apple = match (
-                apple_unsigned_artifact,
-                apple_signature_bundle,
-                apple_shipped_artifact,
-            ) {
-                (Some(unsigned_artifact), Some(signature_bundle), Some(shipped_artifact)) => {
-                    Some(attest::AppleInputs {
-                        unsigned_artifact,
-                        signature_bundle,
-                        shipped_artifact,
-                    })
-                }
-                _ => None,
-            };
-            attest::run(attest::Args {
-                release_checkout: cli
-                    .release_checkout
-                    .map_or_else(std::env::current_dir, Ok)?,
-                repo: resolve_repo(cli.repo.as_deref())?,
-                tag,
-                cosign_key,
-                ml_dsa_key,
-                attestant_id,
-                attestant_name,
-                jurisdiction,
-                apple,
-                dry_run,
-            })
-        }
+        } => attest::run(attest::Args {
+            release_checkout: cli
+                .release_checkout
+                .map_or_else(std::env::current_dir, Ok)?,
+            repo: resolve_repo(cli.repo.as_deref())?,
+            tag,
+            cosign_key,
+            ml_dsa_key,
+            attestant_id,
+            attestant_name,
+            jurisdiction,
+            dry_run,
+        }),
+        Command::Publish { tag, rehearse, out } => publish::run(publish::Args {
+            repo: resolve_repo(cli.repo.as_deref())?,
+            tag,
+            rehearse_out: out.filter(|_| rehearse),
+        }),
     }
 }
 

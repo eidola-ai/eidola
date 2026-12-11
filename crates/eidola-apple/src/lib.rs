@@ -3,10 +3,12 @@
 mod apply;
 mod codesign;
 mod detach;
+mod entitlements;
 mod format;
 mod fs_guard;
 mod inspect;
 mod macho;
+mod requirement;
 
 use std::path::{Path, PathBuf};
 
@@ -16,17 +18,28 @@ pub use format::{
     CodeSignatureFacts, LinkeditFacts, MachOEntry, MachOKind, PlacementRecord, SliceFacts,
 };
 pub use fs_guard::GuardError;
+pub use requirement::{CSMAGIC_REQUIREMENT, requirement_text};
 
 /// Structurally parsed claims from the main executable's embedded signature.
 ///
-/// These facts are not authenticated Apple identity or trust results. Callers
-/// must compose them with an independently authenticated release statement.
+/// These facts are not authenticated Apple identity or trust results: no
+/// certificate chain or CMS signature is checked here. Callers compare them
+/// with a pinned policy and, where the platform can, have the operating
+/// system authenticate the signature.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SignatureFacts {
     pub team_id: Option<String>,
     pub identifier: String,
     pub hardened_runtime: bool,
+    /// SHA-256 of the XML entitlements payload, when the signature has one.
     pub entitlements_sha256: Option<String>,
+    /// The entitlements as values: the XML and DER forms, each parsed and
+    /// required to agree. Empty when the signature carries neither.
+    pub entitlements: serde_json::Map<String, serde_json::Value>,
+    /// The designated requirement the signature carries, in the canonical
+    /// text form of [`requirement_text`]. `None` when it carries none, as
+    /// an ad-hoc signature does (macOS then derives one from the cdhash).
+    pub designated_requirement: Option<String>,
     pub has_notarization_ticket: bool,
 }
 

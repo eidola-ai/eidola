@@ -823,6 +823,9 @@ pub struct MockConfig {
     pub cached_prompt_price: Option<(u64, u64)>,
     /// Whole-request tiers published for the primary model.
     pub prompt_tiers: Vec<serde_json::Value>,
+    /// [`MODEL`]'s base `(prompt, completion)` rates in credits per million
+    /// tokens. `None` — the default — keeps one credit a token.
+    pub token_rates: Option<(u64, u64)>,
     /// Answer keyed chat requests as an engine with a prefix cache: each
     /// answer reports `base + bytes / 4 + 10 × messages` prompt tokens, over
     /// the bytes the pricing walk counts (the mock's own count: a prompt's
@@ -840,13 +843,15 @@ pub struct MockConfig {
     /// entry, or a prompt denser than its budget), and the setting clears.
     pub refuse_next_declared: RefuseNextDeclared,
     /// The `context_length` `GET /v1/models` declares for [`MODEL`]. `None` —
-    /// the default — declares 8,192, which bounds every ceiling to it.
+    /// the default — declares 8,192, which bounds every ceiling to it, or
+    /// [`MIMO_CONTEXT_LENGTH`] on a [`Self::mimo_priced`] row.
     pub context_length: Option<u64>,
     /// Price and size [`MODEL`]'s row as the shipped MiMo-V2.6-Flash row is
-    /// served ([`MIMO_CONTEXT_LENGTH`], [`MIMO_MAX_OUTPUT_TOKENS`], and its
-    /// $0.75 / $3.00 per million), so a long
-    /// prompt holds more than one denomination. `false` — the default —
-    /// keeps the one-credit-a-token row every other test pins.
+    /// served ([`MIMO_CONTEXT_LENGTH`] unless [`Self::context_length`] widens
+    /// it, [`MIMO_MAX_OUTPUT_TOKENS`], and its $0.75 / $3.00 per million).
+    /// Within MiMo's own window a prompt holds less than one denomination;
+    /// in a wider one a long prompt holds more. `false` — the default — keeps
+    /// the one-credit-a-token row every other test pins.
     pub mimo_priced: bool,
 }
 
@@ -865,6 +870,10 @@ pub const CACHED_PREFIX_QUANTUM: u64 = 256;
 
 /// The context window [`MockConfig::mimo_priced`] declares.
 pub const MIMO_CONTEXT_LENGTH: u64 = 1_048_576;
+/// A window wider than any prompt the tests send: on a
+/// [`MockConfig::mimo_priced`] row a long prompt held within it passes one
+/// denomination, which no prompt held within MiMo's own window does.
+pub const WIDE_CONTEXT_LENGTH: u64 = 4_194_304;
 /// The `max_output_tokens` [`MockConfig::mimo_priced`] declares.
 pub const MIMO_MAX_OUTPUT_TOKENS: u64 = 65_536;
 /// [`MockConfig::mimo_priced`]'s rates, in credits per token at a scale of
@@ -1142,6 +1151,7 @@ impl Default for MockConfig {
             omit_previous_key: Arc::default(),
             cached_prompt_price: None,
             prompt_tiers: Vec::new(),
+            token_rates: None,
             engine_prompt_tokens: None,
             refuse_next_declared: RefuseNextDeclared::default(),
             context_length: None,
@@ -4965,9 +4975,13 @@ fn worst_case_cost(config: &MockConfig, request: &serde_json::Value) -> Option<u
         .get("tools")
         .and_then(|t| t.as_array())
         .map(Vec::as_slice);
+    // A counted prompt is held at most at the row's window, as the gateway
+    // holds it.
     let length = match request.get("cached_prefix") {
         Some(prefix) => prefix["cached_tokens"].as_u64()? + prefix["new_tokens"].as_u64()?,
-        None => eidola_common::prompt_charge(messages, tools).chargeable_prompt_tokens(),
+        None => eidola_common::prompt_charge(messages, tools)
+            .chargeable_prompt_tokens()
+            .min(row.get("context_length")?.as_u64()?),
     };
     let base = row.get("pricing")?;
     if let Some(flat) = base.get("per_request") {
@@ -5018,11 +5032,11 @@ fn worst_case_cost(config: &MockConfig, request: &serde_json::Value) -> Option<u
 
 /// The context window [`MODEL`]'s row declares, in tokens.
 fn model_context_length(config: &MockConfig) -> u64 {
-    if config.mimo_priced {
+    config.context_length.unwrap_or(if config.mimo_priced {
         MIMO_CONTEXT_LENGTH
     } else {
-        config.context_length.unwrap_or(8192)
-    }
+        8192
+    })
 }
 
 fn models_body(config: &MockConfig) -> String {
@@ -5059,6 +5073,12 @@ fn models_body(config: &MockConfig) -> String {
             "per_prompt_token": { "value": MIMO_PROMPT_RATE, "scale_factor": 1_000_000u64 },
             "per_completion_token": { "value": MIMO_COMPLETION_RATE, "scale_factor": 1_000_000u64 }
         });
+    }
+    if let Some((prompt, completion)) = config.token_rates {
+        primary["pricing"]["per_prompt_token"] =
+            serde_json::json!({ "value": prompt, "scale_factor": 1_000_000u64 });
+        primary["pricing"]["per_completion_token"] =
+            serde_json::json!({ "value": completion, "scale_factor": 1_000_000u64 });
     }
     if let Some((value, scale_factor)) = config.cached_prompt_price {
         primary["pricing"]["per_cached_prompt_token"] =

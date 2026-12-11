@@ -114,6 +114,7 @@ fn a_long_prompt_costs_one_triangle() {
 fn requiring(id: u64, prompt: Vec<u32>, cache: CacheScope, required: u32) -> Request {
     Request {
         required_cached_tokens: required,
+        generated_spans: Vec::new(),
         ..request(id, prompt, SamplingParams::greedy(), 4, cache)
     }
 }

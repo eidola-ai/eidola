@@ -542,7 +542,7 @@ fn tokenization_failed(e: impl std::fmt::Display) -> ChatError {
 }
 
 /// The `eos_token_id` of `file` (its contents `json`), under the members `path`.
-fn parse_eos_at(json: &[u8], file: &str, path: &[&str]) -> Result<Vec<u32>, ChatError> {
+pub(crate) fn parse_eos_at(json: &[u8], file: &str, path: &[&str]) -> Result<Vec<u32>, ChatError> {
     let invalid = |m: &str| ChatError::InvalidArtifact(format!("{file}: {m}"));
     let mut config: serde_json::Value =
         serde_json::from_slice(json).map_err(|e| invalid(&e.to_string()))?;

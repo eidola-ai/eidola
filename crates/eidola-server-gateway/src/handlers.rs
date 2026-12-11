@@ -176,17 +176,18 @@ fn check_completion_ceiling(
     }
 }
 
-/// How a request's prompt is priced: by its declared cached prefix when it
-/// carries one, otherwise by the byte contract's chargeable tokens.
-pub(crate) fn priced_prompt(request: &ChatCompletionRequest) -> Prompt {
+/// How a request's prompt to `model` is priced: by its declared cached prefix
+/// when it carries one (refused before pricing when its limit is past the
+/// model's window, [`check_declared_prompt`]), otherwise by the byte
+/// contract's chargeable tokens capped at the model's window
+/// (`eidola_common::pricing::Prompt::counted`, the client's function too).
+pub(crate) fn priced_prompt(request: &ChatCompletionRequest, model: &Model) -> Prompt {
     match request.cached_prefix {
         Some(CachedPrefixMember(prefix)) => Prompt::Declared {
             cached_tokens: u64::from(prefix.cached_tokens),
             new_tokens: u64::from(prefix.new_tokens),
         },
-        None => Prompt::Counted {
-            chargeable_tokens: chargeable_prompt_tokens_for(request),
-        },
+        None => Prompt::counted(chargeable_prompt_tokens_for(request), model.context_length),
     }
 }
 
@@ -205,7 +206,7 @@ pub(crate) struct RequestPrice {
 impl RequestPrice {
     /// The price of `request` to `model`.
     pub(crate) fn of(request: &ChatCompletionRequest, model: &Model) -> Self {
-        let prompt = priced_prompt(request);
+        let prompt = priced_prompt(request, model);
         Self {
             per_request: model
                 .pricing
@@ -2197,7 +2198,7 @@ pub(crate) mod tests {
         model.pricing.prompt_tiers.truncate(1);
         model.pricing.prompt_tiers[0].prompt_tokens_gte = 262_145;
         let req = request(&[&"cat ".repeat(100_000)], 8192);
-        let bound = priced_prompt(&req).token_limit();
+        let bound = priced_prompt(&req, &model).token_limit();
         assert!(bound > 262_145);
         let price = RequestPrice::of(&req, &model);
         assert_eq!(price.hold(), Some(FEE + u128::from(bound) * 2 + 8192 * 8));
@@ -2207,6 +2208,68 @@ pub(crate) mod tests {
             price.charge(262_145, 100),
             Some(FEE + 262_145 * 2 + 100 * 8)
         );
+    }
+
+    /// A counted prompt whose byte bound passes the model's window is held as
+    /// one at exactly the window, the bound the client computes too.
+    #[test]
+    fn a_counted_bound_past_the_window_is_held_at_the_window() {
+        let model = test_model();
+        let req = request(&[&"x".repeat(30_000)], 100);
+        assert!(chargeable_prompt_tokens_for(&req) > model.context_length);
+        let price = RequestPrice::of(&req, &model);
+        assert_eq!(
+            price.prompt,
+            Prompt::counted(chargeable_prompt_tokens_for(&req), model.context_length)
+        );
+        assert_eq!(price.prompt.token_limit(), 8192);
+        let hold = FEE + 8192 + 100 * 2;
+        assert_eq!(price.hold(), Some(hold));
+        assert!(check_hold_equals_worst_case(hold, &price).is_ok());
+        assert_eq!(price.charge(u64::MAX, u64::MAX), Some(hold));
+        assert_eq!(price.charge(8000, 100), Some(FEE + 8000 + 100 * 2));
+    }
+
+    /// Qwen4-35B-A3B as the compiled catalog serves it: about 900,000 real
+    /// tokens of prompt, with its whole output ceiling, hold what a prompt
+    /// at exactly its window holds, under one standard credential.
+    #[test]
+    fn qwen4s_worst_hold_is_under_one_standard_credential() {
+        let model = crate::backend::Catalog::new(None)
+            .unwrap()
+            .resolve("qwen4-35b-a3b")
+            .unwrap()
+            .model;
+        assert_eq!(model.context_length, 1_048_576);
+        let ceiling = model.max_output_tokens.unwrap();
+        let req = request(
+            &[&"hello ".repeat(900_000)],
+            u32::try_from(ceiling).unwrap(),
+        );
+        let bound = chargeable_prompt_tokens_for(&req);
+        assert!(bound > 3 * model.context_length, "{bound}");
+        let price = RequestPrice::of(&req, &model);
+        let at_window = Prompt::Counted {
+            chargeable_tokens: model.context_length,
+        };
+        assert_eq!(price.prompt, at_window);
+        // 1,048,576 × 0.63 = 660,603; 65,536 × 1.63 = 106,824.
+        let hold = FEE + 660_603 + 106_824;
+        assert_eq!(price.hold(), Some(hold));
+        assert!(hold < 1_000_000);
+        assert!(check_hold_equals_worst_case(hold, &price).is_ok());
+        for reported in [900_000, model.context_length, u64::MAX] {
+            assert!(price.charge(reported, ceiling).unwrap() <= hold);
+        }
+        assert_eq!(price.charge(u64::MAX, u64::MAX), Some(hold));
+        // The uncapped bound would hold more than two standard credentials.
+        let uncapped = RequestPrice {
+            prompt: Prompt::Counted {
+                chargeable_tokens: bound,
+            },
+            ..price
+        };
+        assert!(uncapped.hold().unwrap() > 2_000_000);
     }
 
     #[test]
@@ -2230,7 +2293,7 @@ pub(crate) mod tests {
                     },
                 ));
             }
-            let prompt = priced_prompt(&req);
+            let prompt = priced_prompt(&req, &model);
             let price = RequestPrice::of(&req, &model);
             let prompt_max = if declared {
                 3840 * 5 + 161 * 20

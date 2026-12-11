@@ -1,7 +1,7 @@
 //! Chat layer of the inference engine: tokenizer, prompt rendering, and
 //! streaming reasoning / tool-call output parsing, for each model architecture
-//! the engine serves ([`ChatFormat`]): MiMo-V2.6 (Flash and Pro),
-//! DeepSeek-V4.1 and Qwen3.8.
+//! the engine serves: MiMo-V2.6 (Flash and Pro), DeepSeek-V4.1, Qwen3.8 and
+//! Qwen3.5 ([`ChatFormat`]), and Qwen4 ([`qwen4`]).
 //!
 //! A MiMo request flows through it in this order:
 //!
@@ -35,6 +35,12 @@
 //! tool-call arguments itself), a [`Tokenizer`] loaded with
 //! [`Tokenizer::for_format`], and an [`OutputParser`] configured with
 //! [`OutputConfig::qwen3_8`] or [`OutputConfig::qwen3_5`].
+//!
+//! A Qwen4 request goes through [`qwen4`] alone, which is not a
+//! [`ChatFormat`]: [`qwen4::encode`] (the reference encoder, compiled in) to
+//! segments, [`qwen4::Qwen4Tokenizer`] (loaded from `tiktoken.model`, not
+//! `tokenizer.json`) to ids, and [`qwen4::OutputParser`], which reads the
+//! generated ids themselves.
 
 pub mod args;
 pub mod deepseek;
@@ -47,6 +53,7 @@ pub mod output;
 pub mod prompt;
 pub mod pysem;
 pub mod qwen;
+pub mod qwen4;
 pub mod reasoning;
 pub mod tokenizer;
 pub mod tool_call;

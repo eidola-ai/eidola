@@ -1,6 +1,11 @@
 //! Raw device pointers and kernel argument lists.
 
+use std::ffi::c_void;
+
 use cudarc::driver::{CudaSlice, CudaStream, DevicePtr, DeviceRepr};
+
+use crate::module::Kernel;
+use crate::{Gpu, Result};
 
 /// The device address of a buffer, for a kernel argument. Event tracking is off
 /// (see [`crate::Gpu::open`]), so taking it records nothing.
@@ -40,6 +45,20 @@ impl DeviceRange {
             bytes: slice.num_bytes(),
         }
     }
+}
+
+/// Launches `kernel` on `gpu`'s stream over `grid` with `p`, a parameter struct, as its
+/// one argument, by value.
+///
+/// # Safety
+///
+/// `p` is the kernel's parameter struct and every address in it is valid for what the
+/// kernel does with it.
+pub unsafe fn by_value<P: Copy>(gpu: &Gpu, kernel: &Kernel, p: &P, grid: [u32; 3]) -> Result<()> {
+    let mut v = *p;
+    let mut args = [(&mut v as *mut P).cast::<c_void>()];
+    // SAFETY: the caller's.
+    unsafe { kernel.launch(gpu.stream(), grid, &mut args) }
 }
 
 /// Launch `kernel` on `gpu`'s stream over `grid` with the listed arguments, each
