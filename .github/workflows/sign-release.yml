@@ -8,17 +8,21 @@
 # publishing) can mint it, and within this file only the `sign` job holds
 # `id-token: write`, running a checkout and cosign.
 #
-# Triggered by the tag directly, never `workflow_call`. Any public
-# repository may call a reusable workflow, and Fulcio's SAN names the called
-# file, so a caller elsewhere could mint a certificate matching the pin over
-# a manifest of its own.
+# Dispatched on the tag, never `workflow_call`. Any public repository may
+# call a reusable workflow, and Fulcio's SAN names the called file, so a
+# caller elsewhere could mint a certificate matching the pin over a manifest
+# of its own. A dispatch runs this file as the tag holds it, and Fulcio's SAN
+# is this file at the tag either way. The tag's `artifacts.yml` run
+# dispatches it (`dispatch-signing`) once it has created the release, so
+# nothing waits on a runner for the builds; a maintainer can dispatch it the
+# same way (`gh workflow run sign-release.yml --ref <tag>`) to sign again.
 #
 # The order of a release:
 #
-# 1. `release-created` waits for the tag's `artifacts.yml` run to create the
-#    tag's release, which its `release` job does only once
-#    `provider-cross-check` has held every enclave identity the tree pins to
-#    the platform provider's own tools. Nothing is signed before that.
+# 1. `release-created` refuses a run that is not on a `v*` tag, or whose
+#    tag has no release yet. `artifacts.yml` creates the release only once
+#    `provider-cross-check` has held every enclave identity the tree pins
+#    to the platform provider's own tools. Nothing is signed before that.
 # 2. `signing-identity` refuses a signature the previous release's clients
 #    would reject (`scripts/check-signing-identity.sh`).
 # 3. `sign` signs.
@@ -30,9 +34,7 @@
 name: Sign Release
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -42,28 +44,29 @@ permissions: {}
 
 jobs:
   release-created:
-    name: Wait for the cross-checked release
+    name: Require the tag's cross-checked release
     runs-on: ubuntu-24.04
-    # `artifacts.yml`'s `release` job needs the provider cross-check and then
-    # creates the release; `scripts/release-assets.sh wait-budget` holds this
-    # above that file's longest declared path to it, with room for queueing,
-    # on every PR.
-    timeout-minutes: 180
+    timeout-minutes: 5
     permissions:
       contents: read # read the tag's release
 
     steps:
-      - name: Wait for the tag's release
+      - name: Require a v* tag with a release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF: ${{ github.ref }}
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          started=$(date +%s)
-          until gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; do
-            echo "[$(( ($(date +%s) - started) / 60 ))m] no release for $TAG yet"
-            sleep 20
-          done
+          # A dispatch may name any ref; only a release tag is signed.
+          if [[ "$REF" != refs/tags/v* ]]; then
+            echo "::error::Sign Release runs only on a v* tag, not $REF."
+            exit 1
+          fi
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null; then
+            echo "::error::$TAG has no release. artifacts.yml creates it once the provider cross-check passes, then dispatches this workflow."
+            exit 1
+          fi
           echo "The release for $TAG exists."
 
   signing-identity:

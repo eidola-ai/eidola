@@ -16,7 +16,7 @@ CI signs and notarizes the app for every `v*` tag, pre-releases included, so eac
 1. Push the tag.
 2. The tag's own workflows run:
    - **Build & Verify Artifacts** (`artifacts.yml`) builds and measures every artifact, creates the release once the provider cross-check passes, attaches the measured files once every build has passed, then signs, notarizes and attaches the macOS app (below).
-   - **Sign Release** (`sign-release.yml`) signs `artifact-manifest.json` and attaches it.
+   - **Sign Release** (`sign-release.yml`), dispatched on the tag by Build & Verify Artifacts once the release exists, signs `artifact-manifest.json` and attaches it.
 3. Attestants verify and attest the release (`just release-verify <tag>`, then `just release-attest <tag>`; `--dry-run` for a pre-release). Attestation covers the reproducible release, so it can start as soon as the manifest is signed, while the macOS signing runs.
 4. Once the release carries enough attestations and both signed macOS files, a maintainer dispatches **Publish Release** (`publish-release.yml`) with the tag: in the Actions tab, or `gh workflow run publish-release.yml -f tag=<tag>`. It runs `just release-publish <tag>`, which builds the release tool that attests the tag, checks every attestation and release signature against the threshold the tag's clients pin and the macOS files against the unsigned build, then uploads `release.json` and marks the release latest. For a pre-release it runs the same checks with `--rehearse`, publishes nothing, and keeps the `release.json` it would have published as the run's `release-rehearsal` artifact.
 
