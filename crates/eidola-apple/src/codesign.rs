@@ -1,10 +1,12 @@
 use crate::SignatureFacts;
+use crate::entitlements::{CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, CSMAGIC_EMBEDDED_ENTITLEMENTS};
 
 const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade0cc0;
 const CSMAGIC_CODEDIRECTORY: u32 = 0xfade0c02;
-const CSMAGIC_EMBEDDED_ENTITLEMENTS: u32 = 0xfade7171;
 const CSSLOT_CODEDIRECTORY: u32 = 0;
+const CSSLOT_REQUIREMENTS: u32 = 2;
 const CSSLOT_ENTITLEMENTS: u32 = 5;
+const CSSLOT_DER_ENTITLEMENTS: u32 = 7;
 const CS_RUNTIME: u32 = 0x0001_0000;
 const CODEDIRECTORY_TEAM_VERSION: u32 = 0x0002_0200;
 
@@ -25,7 +27,9 @@ pub(crate) fn inspect_superblob(blob: &[u8]) -> Result<SignatureFacts, String> {
     }
 
     let mut code_directory = None;
+    let mut requirements = None;
     let mut entitlements = None;
+    let mut der_entitlements = None;
     for index in 0..count {
         let pos = 12 + index * 8;
         let slot = read_u32(superblob, pos)?;
@@ -34,8 +38,14 @@ pub(crate) fn inspect_superblob(blob: &[u8]) -> Result<SignatureFacts, String> {
         if slot == CSSLOT_CODEDIRECTORY && code_directory.replace(nested).is_some() {
             return Err("SuperBlob has multiple primary CodeDirectories".into());
         }
+        if slot == CSSLOT_REQUIREMENTS && requirements.replace(nested).is_some() {
+            return Err("SuperBlob has multiple requirement sets".into());
+        }
         if slot == CSSLOT_ENTITLEMENTS && entitlements.replace(nested).is_some() {
             return Err("SuperBlob has multiple entitlement blobs".into());
+        }
+        if slot == CSSLOT_DER_ENTITLEMENTS && der_entitlements.replace(nested).is_some() {
+            return Err("SuperBlob has multiple DER entitlement blobs".into());
         }
     }
     let code_directory = code_directory.ok_or("SuperBlob has no primary CodeDirectory")?;
@@ -61,16 +71,37 @@ pub(crate) fn inspect_superblob(blob: &[u8]) -> Result<SignatureFacts, String> {
     } else {
         None
     };
-    let entitlements_sha256 = entitlements
-        .map(entitlements_payload)
+    let xml_entitlements = entitlements
+        .map(|blob| blob_payload(blob, CSMAGIC_EMBEDDED_ENTITLEMENTS, "entitlements"))
+        .transpose()?;
+    let entitlements_sha256 = xml_entitlements.map(crate::sha256_hex);
+    let xml = xml_entitlements
+        .map(crate::entitlements::from_xml)
+        .transpose()?;
+    let der = der_entitlements
+        .map(|blob| blob_payload(blob, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS, "DER entitlements"))
         .transpose()?
-        .map(crate::sha256_hex);
+        .map(crate::entitlements::from_der)
+        .transpose()?;
+    let entitlements = match (xml, der) {
+        (Some(xml), Some(der)) if xml != der => {
+            return Err("the XML and DER entitlements disagree".into());
+        }
+        (Some(map), _) | (None, Some(map)) => map,
+        (None, None) => serde_json::Map::new(),
+    };
+    let designated_requirement = requirements
+        .map(crate::requirement::designated_requirement)
+        .transpose()?
+        .flatten();
 
     Ok(SignatureFacts {
         team_id,
         identifier,
         hardened_runtime: flags & CS_RUNTIME != 0,
         entitlements_sha256,
+        entitlements,
+        designated_requirement,
         has_notarization_ticket: false,
     })
 }
@@ -85,12 +116,12 @@ fn nested_blob(container: &[u8], offset: usize) -> Result<&[u8], String> {
         .ok_or_else(|| "nested blob exceeds the SuperBlob".into())
 }
 
-fn entitlements_payload(blob: &[u8]) -> Result<&[u8], String> {
-    if read_u32(blob, 0)? != CSMAGIC_EMBEDDED_ENTITLEMENTS {
-        return Err("entitlements slot has the wrong blob magic".into());
+fn blob_payload<'a>(blob: &'a [u8], magic: u32, label: &str) -> Result<&'a [u8], String> {
+    if read_u32(blob, 0)? != magic {
+        return Err(format!("{label} slot has the wrong blob magic"));
     }
     blob.get(8..)
-        .ok_or_else(|| "entitlements blob is shorter than its header".into())
+        .ok_or_else(|| format!("{label} blob is shorter than its header"))
 }
 
 fn c_string_at(blob: &[u8], offset: u32, label: &str) -> Result<String, String> {

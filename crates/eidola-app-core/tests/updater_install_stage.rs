@@ -17,7 +17,7 @@ use std::path::Path;
 
 use eidola_app_core::updater::Fetcher;
 use eidola_app_core::updater::install::{
-    self, ExpectedSignature, InstallError, InstallPlan, RemoteFile,
+    self, ExpectedSignature, ExpectedSigner, InstallError, InstallPlan, RemoteFile,
 };
 
 fn apple_fixtures() -> std::path::PathBuf {
@@ -117,9 +117,13 @@ fn plan(published: &Published) -> InstallPlan {
             sha256: published.envelope_sha256.clone(),
         }),
         expected_signature: Some(ExpectedSignature {
-            team_id: None,
             identifier: "ai.eidola.fixture".to_string(),
-            hardened_runtime: true,
+            entitlements: serde_json::from_value(
+                serde_json::json!({"com.apple.security.cs.allow-jit": true}),
+            )
+            .unwrap(),
+            // The fixture is ad-hoc signed: no team, no designated requirement.
+            signer: ExpectedSigner::AdHoc,
         }),
     }
 }
@@ -217,11 +221,11 @@ async fn refuses_a_payload_that_is_not_what_the_manifest_records() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn refuses_signature_material_that_is_not_what_the_attestation_records() {
+async fn refuses_signature_material_that_is_not_what_the_index_records() {
     refuses_leaving_nothing(
         |_, plan| plan.envelope.as_mut().unwrap().sha256 = "11".repeat(32),
         |e| matches!(e, InstallError::HashMismatch { label, .. } if label == "signature material"),
-        "signature material whose hash is not the attestation's",
+        "signature material whose hash is not the one published beside it",
     )
     .await;
 }
@@ -260,13 +264,18 @@ async fn refuses_corrupted_signature_material_that_hashes_to_its_own_bytes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn refuses_a_bundle_whose_claims_disagree_with_the_attestation() {
+async fn refuses_a_bundle_whose_signature_is_not_the_pinned_one() {
     refuses_leaving_nothing(
         |_, plan| {
-            plan.expected_signature.as_mut().unwrap().team_id = Some("XXXXXXXXXX".to_string());
+            plan.expected_signature.as_mut().unwrap().signer = ExpectedSigner::DeveloperId {
+                accepted_team_ids: vec!["ABCDE12345".to_string()],
+                designated_requirement: "identifier \"{identifier}\" and certificate \
+                                         leaf[subject.OU] = \"{team_id}\""
+                    .to_string(),
+            };
         },
         |e| matches!(e, InstallError::SignatureMismatch { field, .. } if *field == "Team ID"),
-        "a bundle claiming a different Team ID than the attestation names",
+        "an ad-hoc bundle where a Developer ID signature is required",
     )
     .await;
 
@@ -275,16 +284,36 @@ async fn refuses_a_bundle_whose_claims_disagree_with_the_attestation() {
             plan.expected_signature.as_mut().unwrap().identifier = "ai.eidola.other".to_string();
         },
         |e| {
-            matches!(e, InstallError::SignatureMismatch { field, .. } if *field == "bundle identifier")
+            matches!(e, InstallError::SignatureMismatch { field, .. } if *field == "signing identifier")
         },
-        "a bundle claiming a different identifier than the attestation names",
+        "a bundle signed under a different identifier",
+    )
+    .await;
+
+    refuses_leaving_nothing(
+        |_, plan| {
+            plan.expected_signature.as_mut().unwrap().entitlements = serde_json::Map::new();
+        },
+        |e| matches!(e, InstallError::SignatureMismatch { field, .. } if *field == "entitlements"),
+        "a bundle carrying entitlements the policy does not pin",
+    )
+    .await;
+
+    // The policy this build actually pins: the fixture is neither its
+    // identifier nor Developer ID signed.
+    refuses_leaving_nothing(
+        |_, plan| {
+            plan.expected_signature = Some(ExpectedSignature::embedded());
+        },
+        |e| matches!(e, InstallError::SignatureMismatch { .. }),
+        "an ad-hoc fixture against the pinned Developer ID policy",
     )
     .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn refuses_a_plan_that_names_an_identity_it_would_never_check() {
-    // The other direction: an identity the attestation requires, with no
+    // The other direction: an identity the policy requires, with no
     // signature material to apply. Nothing is composed, `inspect` never
     // runs, and the requirement would evaporate silently — an app staged
     // as if it had been checked against a Team ID nobody ever read.

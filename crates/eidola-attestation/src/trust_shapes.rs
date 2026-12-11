@@ -9,10 +9,11 @@
 //!   trust root, so values shared between the two paths must round-trip
 //!   identically.
 //! - [`ReleaseIndex`] (+ sub-types) ↔ `release.json` (one per release,
-//!   uploaded to the GitHub release). Download locations are untrusted hints.
-//!   Schema 3 adds a signed release transition; its policy hashes identify
-//!   checkpoints but never replace the installed verification policy.
-//!   Schema 4 adds each signer's detached ML-DSA-87 signature.
+//!   uploaded to the GitHub release). It is unsigned: download locations
+//!   are hints and the hashes it carries are download integrity only. The
+//!   release transition it names is authenticated by the release
+//!   signatures, whose policy hashes identify checkpoints but never replace
+//!   the installed verification policy.
 //!
 //! These are intentionally data-only: no methods, no business logic, just
 //! `Serialize`/`Deserialize`. Behaviour belongs in the consuming crates.
@@ -72,6 +73,29 @@ pub struct TrustConstants {
     pub server_url_template: String,
     #[allow(dead_code)]
     pub server_url_hash_length: u32,
+    /// The macOS signature an update must carry. The desktop updater holds
+    /// the signed app it reconstructs to this before installing it.
+    pub apple_signature_policy: AppleSignaturePolicy,
+}
+
+/// The Developer ID signature the macOS app is held to: the one input of a
+/// macOS update that is not reproducible from source, pinned here so the
+/// update policy covers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppleSignaturePolicy {
+    /// The code signing identifier, the app's `CFBundleIdentifier`.
+    pub signing_identifier: String,
+    /// Team IDs whose Developer ID signature is accepted. A list, so a team
+    /// change is accepted one release before a release is signed by it.
+    pub accepted_team_ids: Vec<String>,
+    /// The entitlements the signature carries, exactly: `{}` for none.
+    pub entitlements: serde_json::Map<String, serde_json::Value>,
+    /// The designated requirement the signature must carry, in
+    /// `eidola_apple`'s canonical requirement text, with `{identifier}` and
+    /// `{team_id}` standing for the signing identifier and the signature's
+    /// Team ID.
+    pub designated_requirement: String,
 }
 
 /// One attestant's pinned keys, each as standard-base64 SubjectPublicKeyInfo
@@ -87,8 +111,8 @@ pub struct TrustedAttestant {
 // release.json
 // ---------------------------------------------------------------------------
 
-/// Top-level shape of `release.json`: discovery URLs and, from schema 3,
-/// an authenticated release transition. The verifier deserializes
+/// Top-level shape of `release.json`: discovery URLs and the authenticated
+/// release transition. The verifier deserializes
 /// this from the `release.json` asset of the release marked latest under
 /// `UPDATE_RELEASES_URL`; the release-tool serializes the same shape when generating the
 /// file.
@@ -108,8 +132,8 @@ pub struct ReleaseIndex {
     pub previous_release: Option<PreviousRelease>,
     pub artifact_manifest: ArtifactManifestRef,
     pub human_attestations: Vec<HumanAttestationRef>,
-    /// Authenticated release transition, present from schema 3. This
-    /// describes policy; it never supplies policy for its own verification.
+    /// Authenticated release transition. This describes policy; it never
+    /// supplies policy for its own verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<ReleaseTransition>,
     /// Signatures over `update_policy::release_statement(self)`, one entry
@@ -118,23 +142,25 @@ pub struct ReleaseIndex {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_signatures: Option<Vec<ReleaseSignatureRef>>,
     /// Where to download each artifact `artifact-manifest.json` names,
-    /// keyed by the same artifact key. Present from schema 2.
+    /// keyed by the same artifact key.
     ///
-    /// URLs only, and deliberately no hashes: this index is unsigned,
-    /// so a hash recorded here would be an attacker-suppliable value the
-    /// installer might compare against itself. The hash of an artifact
-    /// comes from the CI-signed manifest, and the hash of the detached
-    /// Apple material from the human attestation — the same reason
-    /// threshold and identity policy are absent above.
+    /// URLs only, and deliberately no hashes: the hash of an artifact comes
+    /// from the CI-signed manifest, and a second, unsigned copy here would
+    /// only be something an installer might mistakenly compare against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<std::collections::BTreeMap<String, ArtifactRef>>,
-    /// Where to download the detached Apple signature material for this
-    /// release, when one was published. Present from schema 2, and
-    /// optional even then: a release with no signed macOS installable has
-    /// none, and it is not a manifest artifact — its bytes depend on a
-    /// key, which is exactly what the manifest may never record.
+    /// The detached Apple signature material, when the release has a signed
+    /// macOS app. Not a manifest artifact: its bytes depend on a key, which
+    /// the manifest may never record. Its hash here is download integrity
+    /// only; what the signature may be is pinned in the client's trust root
+    /// and checked on the app it reconstructs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub apple_signature_bundle: Option<ArtifactRef>,
+    pub apple_signature_bundle: Option<DownloadRef>,
+    /// The Developer ID-signed macOS zip a browser downloads, when the
+    /// release has one: the unsigned zip with the signature material
+    /// applied. No client installs it; it is indexed for download pages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple_shipped_artifact: Option<DownloadRef>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +193,17 @@ pub struct ArtifactRef {
     pub url: String,
 }
 
+/// A downloadable file no signed document measures, with the sha256 it was
+/// published with. Unsigned like the rest of `release.json`: the hash
+/// catches a corrupted download, not a substituted one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DownloadRef {
+    pub url: String,
+    /// Lowercase hex, without a `sha256:` prefix.
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HumanAttestationRef {
@@ -175,7 +212,6 @@ pub struct HumanAttestationRef {
     /// The Sigstore bundle of the attestant's ECDSA P-384 signature.
     pub bundle_url: String,
     /// The attestant's detached ML-DSA-87 signature over the same bytes.
-    /// Present from schema 4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ml_dsa_87_signature_url: Option<String>,
 }
@@ -186,7 +222,7 @@ pub struct HumanAttestationRef {
 pub struct ReleaseSignatureRef {
     /// The Sigstore bundle of the ECDSA P-384 signature.
     pub url: String,
-    /// The detached ML-DSA-87 signature. Present from schema 4.
+    /// The detached ML-DSA-87 signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ml_dsa_87_signature_url: Option<String>,
 }

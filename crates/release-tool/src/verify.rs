@@ -19,7 +19,7 @@ pub fn run(args: Args) -> Result<()> {
     let release = crate::release::identify(
         &args.repo,
         &args.tag,
-        &args.release_checkout.join("artifact-manifest.json"),
+        Some(&args.release_checkout.join("artifact-manifest.json")),
     )?;
     println!();
     match &release.fields.previous_release {

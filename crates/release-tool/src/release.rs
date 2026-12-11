@@ -39,7 +39,8 @@ pub struct ManifestRelease {
     pub privacy_guarantees_sha256: String,
 }
 
-/// What `attest` signs about, established by [`identify`].
+/// What `attest` signs about and `publish` publishes, established by
+/// [`identify`].
 #[derive(Debug)]
 pub struct Release {
     pub tag: String,
@@ -55,8 +56,10 @@ pub struct Release {
 /// the tool that attests it.
 ///
 /// `reproduced_manifest` is the manifest the attestant regenerated from the
-/// tagged source; the CI-built one must equal it byte for byte.
-pub fn identify(repo: &str, tag: &str, reproduced_manifest: &Path) -> Result<Release> {
+/// tagged source; the CI-built one must equal it byte for byte. `None` skips
+/// that comparison, for `publish`, which stands on the attestations of
+/// those who made it.
+pub fn identify(repo: &str, tag: &str, reproduced_manifest: Option<&Path>) -> Result<Release> {
     let version = tag_version(tag)?;
     let manifest_bytes = crate::manifest::fetch_verified_manifest(repo, tag, reproduced_manifest)?;
     let fields = read_fields(&manifest_bytes)
@@ -217,7 +220,7 @@ fn check_lineage(
 
 /// The release this tool was built from, as published: the tag names the
 /// commit the manifest says, its manifest records the policy compiled into
-/// this tool, and it was attested (its `release.json` is published).
+/// this tool, and it was published (its `release.json` is on the release).
 ///
 /// These catch a release tool built from the wrong source, and a release
 /// attested before the one it follows. They do not need to resist GitHub:
@@ -245,7 +248,7 @@ fn check_predecessor(repo: &str, previous: &eidola_attestation::PreviousRelease)
     }
     let index =
         crate::github::fetch_asset(repo, &previous_tag, "release.json").with_context(|| {
-            format!("{previous_tag} has no release.json: attest it before the release after it")
+            format!("{previous_tag} has no release.json: publish it before the release after it")
         })?;
     let index: serde_json::Value =
         serde_json::from_slice(&index).with_context(|| format!("{previous_tag}'s release.json"))?;

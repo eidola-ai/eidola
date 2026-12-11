@@ -108,9 +108,17 @@ fn release_arch() -> Result<&'static str, DesktopInstallError> {
 /// What to fetch for one install kind.
 #[derive(Debug, Clone)]
 enum Target {
-    MacApp { plan: InstallPlan, bundle: PathBuf },
-    Deb { file: RemoteFile },
-    StaticCli { file: RemoteFile, path: PathBuf },
+    MacApp {
+        plan: Box<InstallPlan>,
+        bundle: PathBuf,
+    },
+    Deb {
+        file: RemoteFile,
+    },
+    StaticCli {
+        file: RemoteFile,
+        path: PathBuf,
+    },
 }
 
 /// A verified release, read for this install, with nothing downloaded.
@@ -221,45 +229,24 @@ impl PendingDesktopUpdate {
         let target = match kind {
             InstallKind::MacApp { bundle } => {
                 let payload = file(MAC_UNSIGNED_ZIP_KEY, "macOS app")?;
-                // Every counted attestation must say the same about the
-                // signature: the envelope's hash and the identity are what
-                // a person put their name to.
-                let mut apple = evidence
-                    .summary
-                    .attestations
-                    .iter()
-                    .map(|a| a.apple.as_ref());
-                let first = apple
-                    .next()
-                    .flatten()
-                    .ok_or_else(|| unpublished("signed macOS app"))?;
-                if apple.any(|a| a != Some(first)) {
-                    return Err(refuse(
-                        "the release's attestations disagree about its macOS signature".into(),
-                    ));
-                }
-                let envelope_url = release
+                // The envelope's hash is download integrity only: what the
+                // envelope may make of the payload is the pinned signature
+                // policy, checked on the app it reconstructs.
+                let envelope = release
                     .apple_signature_bundle
                     .as_ref()
-                    .map(|r| r.url.clone())
-                    .ok_or_else(|| unpublished("macOS signature material"))?;
+                    .ok_or_else(|| unpublished("signed macOS app"))?;
                 Target::MacApp {
-                    plan: InstallPlan {
+                    plan: Box::new(InstallPlan {
                         version: release.version.clone(),
                         bundle_name: MAC_BUNDLE_NAME.to_string(),
                         payload,
                         envelope: Some(RemoteFile {
-                            url: envelope_url,
-                            sha256: first.signature_bundle_sha256.to_ascii_lowercase(),
+                            url: envelope.url.clone(),
+                            sha256: envelope.sha256.clone(),
                         }),
-                        expected_signature: Some(ExpectedSignature {
-                            team_id: first.team_id.clone(),
-                            identifier: first.signing_identifier.clone(),
-                            // `release-tool attest` refuses a reconstruction
-                            // without it, so every attested app has it.
-                            hardened_runtime: true,
-                        }),
-                    },
+                        expected_signature: Some(ExpectedSignature::embedded()),
+                    }),
                     bundle: bundle.clone(),
                 }
             }
@@ -318,7 +305,10 @@ impl PendingDesktopUpdate {
             Target::MacApp { plan, bundle } => {
                 let root = updates_dir.join(format!("macos-{version}-{}", std::process::id()));
                 let staged = super::stage(fetcher, &plan, &root).await?;
-                Ready::MacApp { staged, bundle }
+                Ready::MacApp {
+                    staged: Box::new(staged),
+                    bundle,
+                }
             }
             Target::Deb { file } => {
                 let bytes = super::fetch(fetcher, &file, "the Debian package").await?;
@@ -377,7 +367,7 @@ fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), InstallError> {
 #[derive(Debug)]
 enum Ready {
     MacApp {
-        staged: StagedInstall,
+        staged: Box<StagedInstall>,
         bundle: PathBuf,
     },
     Deb {
@@ -718,7 +708,7 @@ mod tests {
         );
     }
 
-    use crate::updater::{AppleSignatureAttestation, VerifiedAttestation};
+    use crate::updater::VerifiedAttestation;
 
     const ZIP: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const DEB: &str = "2222222222222222222222222222222222222222222222222222222222222222";
@@ -729,12 +719,13 @@ mod tests {
         release_arch().unwrap()
     }
 
-    /// A schema-3 index and a schema-6 manifest for one release, and the
-    /// evidence verification would hand back for them.
-    fn release(apple: Vec<Option<AppleSignatureAttestation>>) -> (ReleaseIndex, ReleaseEvidence) {
+    /// An index and a schema-6 manifest for one release, and the evidence
+    /// verification would hand back for them. `signed` publishes the macOS
+    /// signature material.
+    fn release(signed: bool) -> (ReleaseIndex, ReleaseEvidence) {
         let base = "https://example.invalid/download/v0.1.1";
-        let index: ReleaseIndex = serde_json::from_value(serde_json::json!({
-            "schema_version": 2,
+        let mut index = serde_json::json!({
+            "schema_version": eidola_attestation::update_policy::RELEASE_SCHEMA,
             "version": "0.1.1",
             "git_commit": "c".repeat(40),
             "git_tag": "v0.1.1",
@@ -746,9 +737,12 @@ mod tests {
                 format!("eidola-gui-linux-deb-{}", arch()): {"url": format!("{base}/deb")},
                 format!("eidola-cli-linux-static-{}", arch()): {"url": format!("{base}/cli")},
             },
-            "apple_signature_bundle": {"url": format!("{base}/sig.zip")},
-        }))
-        .unwrap();
+        });
+        if signed {
+            index["apple_signature_bundle"] =
+                serde_json::json!({"url": format!("{base}/sig.zip"), "sha256": ENVELOPE});
+        }
+        let index: ReleaseIndex = serde_json::from_value(index).unwrap();
         let manifest = serde_json::to_vec(&serde_json::json!({
             "schema_version": 6,
             "artifacts": {
@@ -759,22 +753,17 @@ mod tests {
         }))
         .unwrap();
         let manifest_sha256 = super::super::hex_lower(&Sha256::digest(&manifest));
-        let attestations = apple
-            .into_iter()
-            .map(|apple| VerifiedAttestation {
-                attestant_id: "a".into(),
-                attestant_name: "A".into(),
-                jurisdiction: "J".into(),
-                artifact_manifest_sha256: manifest_sha256.clone(),
-                apple,
-                android: None,
-                fingerprint_hex: String::new(),
-                rekor_log_index: 1,
-                attested_at: String::new(),
-                attestant_statement: String::new(),
-                claims: vec![],
-            })
-            .collect();
+        let attestations = vec![VerifiedAttestation {
+            attestant_id: "a".into(),
+            attestant_name: "A".into(),
+            jurisdiction: "J".into(),
+            artifact_manifest_sha256: manifest_sha256.clone(),
+            fingerprint_hex: String::new(),
+            rekor_log_index: 1,
+            attested_at: String::new(),
+            attestant_statement: String::new(),
+            claims: vec![],
+        }];
         let evidence = ReleaseEvidence {
             summary: ReleaseSummary {
                 version: "0.1.1".into(),
@@ -794,18 +783,9 @@ mod tests {
         (index, evidence)
     }
 
-    fn signed() -> Option<AppleSignatureAttestation> {
-        Some(AppleSignatureAttestation {
-            shipped_artifact_sha256: "5".repeat(64),
-            signature_bundle_sha256: ENVELOPE.into(),
-            team_id: Some("TEAMID1234".into()),
-            signing_identifier: "ai.eidola.desktop".into(),
-        })
-    }
-
     #[test]
-    fn the_mac_app_is_rebuilt_from_the_measured_zip_and_the_attested_signatures() {
-        let (index, evidence) = release(vec![signed()]);
+    fn the_mac_app_is_rebuilt_from_the_measured_zip_and_held_to_the_pinned_signature() {
+        let (index, evidence) = release(true);
         let kind = InstallKind::MacApp {
             bundle: "/Applications/Eidola.app".into(),
         };
@@ -824,34 +804,29 @@ mod tests {
         let envelope = plan.envelope.unwrap();
         assert_eq!(envelope.sha256, ENVELOPE);
         assert!(envelope.url.ends_with("sig.zip"));
-        let expected = plan.expected_signature.unwrap();
-        assert_eq!(expected.team_id.as_deref(), Some("TEAMID1234"));
-        assert_eq!(expected.identifier, "ai.eidola.desktop");
-        assert!(expected.hardened_runtime);
+        // What the app must be signed as is this build's, never the
+        // release's.
+        assert_eq!(
+            plan.expected_signature.unwrap(),
+            super::super::ExpectedSignature::embedded()
+        );
     }
 
     #[test]
-    fn an_unsigned_or_disputed_mac_release_is_not_installed() {
+    fn an_unsigned_mac_release_is_not_installed() {
         let kind = InstallKind::MacApp {
             bundle: "/Applications/Eidola.app".into(),
         };
-        let (index, evidence) = release(vec![None]);
+        let (index, evidence) = release(false);
         assert!(matches!(
             PendingDesktopUpdate::from_evidence(&index, evidence, &kind),
             Err(DesktopInstallError::NotInstallable(_))
-        ));
-        let mut other = signed();
-        other.as_mut().unwrap().signature_bundle_sha256 = "6".repeat(64);
-        let (index, evidence) = release(vec![signed(), other]);
-        assert!(matches!(
-            PendingDesktopUpdate::from_evidence(&index, evidence, &kind),
-            Err(DesktopInstallError::Check(_))
         ));
     }
 
     #[test]
     fn linux_installs_take_their_file_and_its_manifest_hash() {
-        let (index, evidence) = release(vec![None]);
+        let (index, evidence) = release(false);
         let pending =
             PendingDesktopUpdate::from_evidence(&index, evidence, &InstallKind::Deb).unwrap();
         let Target::Deb { file } = pending.target else {
@@ -860,7 +835,7 @@ mod tests {
         assert_eq!(file.sha256, DEB);
         assert!(file.url.ends_with("/deb"));
 
-        let (index, evidence) = release(vec![None]);
+        let (index, evidence) = release(false);
         let kind = InstallKind::StaticCli {
             path: "/usr/local/bin/eidola".into(),
         };
@@ -874,7 +849,7 @@ mod tests {
 
     #[test]
     fn a_manifest_that_is_not_the_attested_one_is_refused() {
-        let (index, mut evidence) = release(vec![None]);
+        let (index, mut evidence) = release(false);
         evidence.manifest_bytes.push(b' ');
         assert!(matches!(
             PendingDesktopUpdate::from_evidence(&index, evidence, &InstallKind::Deb),

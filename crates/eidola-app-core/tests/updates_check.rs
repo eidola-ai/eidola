@@ -45,7 +45,7 @@ use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const FIXTURE_MANIFEST: &[u8] = include_bytes!("fixtures/v0.0.8/artifact-manifest.json");
-/// A schema-2 attestation of the v0.0.8 release, naming the sha256 of
+/// An attestation of the v0.0.8 release, naming the sha256 of
 /// `FIXTURE_MANIFEST` and the local attestant's P-384 key.
 const FIXTURE_ATTESTATION: &[u8] = include_bytes!("fixtures/v0.0.8/attestation-throwaway.json");
 

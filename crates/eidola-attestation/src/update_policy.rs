@@ -8,9 +8,12 @@ use anyhow::{Result, bail};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::{ReleaseIndex, TrustConstants, TrustedAttestant};
+use crate::{
+    AppleSignaturePolicy, PreviousRelease, ReleaseIndex, TrustConstants, TrustedAttestant,
+};
 
-pub const RELEASE_SCHEMA: u32 = 4;
+/// The `release.json` schema this build writes.
+pub const RELEASE_SCHEMA: u32 = 5;
 
 /// The fields of `trust-constants.json` that update policy covers, and
 /// nothing else.
@@ -22,6 +25,7 @@ pub struct PolicyInputs {
     pub expected_ci_issuer: String,
     pub supported_release_schema_versions: Vec<u32>,
     pub supported_attestation_schema_versions: Vec<u32>,
+    pub apple_signature_policy: AppleSignaturePolicy,
 }
 
 impl From<&TrustConstants> for PolicyInputs {
@@ -33,6 +37,7 @@ impl From<&TrustConstants> for PolicyInputs {
             expected_ci_issuer: c.expected_ci_issuer.clone(),
             supported_release_schema_versions: c.supported_release_schema_versions.clone(),
             supported_attestation_schema_versions: c.supported_attestation_schema_versions.clone(),
+            apple_signature_policy: c.apple_signature_policy.clone(),
         }
     }
 }
@@ -56,17 +61,19 @@ pub fn digest(constants: &PolicyInputs, templates: &[u8], sigstore: &[u8]) -> Re
         ci_issuer: &'a str,
         release_schemas: &'a [u32],
         attestation_schemas: &'a [u32],
+        apple_signature: &'a AppleSignaturePolicy,
         templates_sha256: String,
         sigstore_sha256: String,
     }
     let policy = Policy {
-        domain: "eidola-update-policy/v3",
+        domain: "eidola-update-policy/v4",
         attestants: &constants.trusted_attestants,
         threshold: constants.min_human_attestations,
         ci_identity: &constants.expected_ci_identity_pattern,
         ci_issuer: &constants.expected_ci_issuer,
         release_schemas: &constants.supported_release_schema_versions,
         attestation_schemas: &constants.supported_attestation_schema_versions,
+        apple_signature: &constants.apple_signature_policy,
         templates_sha256: hex_digest(templates),
         sigstore_sha256: hex_digest(sigstore),
     };
@@ -81,6 +88,32 @@ pub fn release_statement(release: &ReleaseIndex) -> Result<Vec<u8>> {
         .transition
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("release has no authenticated transition"))?;
+    statement(&StatementFields {
+        schema_version: release.schema_version,
+        version: &release.version,
+        git_tag: &release.git_tag,
+        git_commit: &release.git_commit,
+        previous_release: &release.previous_release,
+        transition,
+    })
+}
+
+/// What a release statement covers, for a signer that has no `release.json`
+/// yet: `release-tool attest` signs the statement, and `release.json` is
+/// assembled around it afterwards.
+pub struct StatementFields<'a> {
+    pub schema_version: u32,
+    pub version: &'a str,
+    pub git_tag: &'a str,
+    pub git_commit: &'a str,
+    pub previous_release: &'a Option<PreviousRelease>,
+    pub transition: &'a crate::trust_shapes::ReleaseTransition,
+}
+
+/// The exact bytes [`release_statement`] returns for a release with these
+/// fields.
+pub fn statement(fields: &StatementFields<'_>) -> Result<Vec<u8>> {
+    let transition = fields.transition;
     for hash in [
         &transition.artifact_manifest_sha256,
         &transition.required_policy_sha256,
@@ -106,11 +139,11 @@ pub fn release_statement(release: &ReleaseIndex) -> Result<Vec<u8>> {
     }
     Ok(serde_json::to_vec(&Statement {
         domain: "eidola-release/v1",
-        schema_version: release.schema_version,
-        version: &release.version,
-        git_tag: &release.git_tag,
-        git_commit: &release.git_commit,
-        previous_release: &release.previous_release,
+        schema_version: fields.schema_version,
+        version: fields.version,
+        git_tag: fields.git_tag,
+        git_commit: fields.git_commit,
+        previous_release: fields.previous_release,
         transition,
     })?)
 }
@@ -146,8 +179,26 @@ mod tests {
             "expected_ci_issuer",
             "supported_release_schema_versions",
             "supported_attestation_schema_versions",
+            "apple_signature_policy.signing_identifier",
+            "apple_signature_policy.accepted_team_ids",
+            "apple_signature_policy.entitlements",
+            "apple_signature_policy.designated_requirement",
         ] {
             let mut value = serde_json::to_value(&c).unwrap();
+            if let Some(member) = field.strip_prefix("apple_signature_policy.") {
+                value["apple_signature_policy"][member] = match member {
+                    "accepted_team_ids" => json!(["OTHERTEAM1"]),
+                    "entitlements" => json!({"com.apple.security.cs.allow-jit": true}),
+                    _ => json!("changed"),
+                };
+                let changed = serde_json::from_value(value).unwrap();
+                assert_ne!(
+                    digest(&changed, b"templates", b"roots").unwrap(),
+                    base,
+                    "{field}"
+                );
+                continue;
+            }
             match field {
                 "min_human_attestations" => value[field] = json!(999),
                 "trusted_attestants" => {
@@ -175,7 +226,7 @@ mod tests {
     #[test]
     fn statement_authenticates_identity_predecessor_manifest_and_policies() {
         let value = json!({
-            "schema_version": 4, "version": "1.0.2", "git_tag": "v1.0.2", "git_commit": "b".repeat(40),
+            "schema_version": 5, "version": "1.0.2", "git_tag": "v1.0.2", "git_commit": "b".repeat(40),
             "released_at": "today", "previous_release": {"version": "1.0.1", "git_commit": "a".repeat(40)},
             "artifact_manifest": {"url": "manifest", "sigstore_bundle_url": "ci"},
             "human_attestations": [], "artifacts": {}, "release_signatures": [{"url":"sig", "ml_dsa_87_signature_url":"pq"}],
@@ -189,7 +240,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(base.clone()).unwrap(),
             format!(
-                r#"{{"domain":"eidola-release/v1","schema_version":4,"version":"1.0.2","git_tag":"v1.0.2","git_commit":"{}","previous_release":{{"version":"1.0.1","git_commit":"{}"}},"transition":{{"artifact_manifest_sha256":"{}","required_policy_sha256":"{}","installed_policy_sha256":"{}"}}}}"#,
+                r#"{{"domain":"eidola-release/v1","schema_version":5,"version":"1.0.2","git_tag":"v1.0.2","git_commit":"{}","previous_release":{{"version":"1.0.1","git_commit":"{}"}},"transition":{{"artifact_manifest_sha256":"{}","required_policy_sha256":"{}","installed_policy_sha256":"{}"}}}}"#,
                 "b".repeat(40),
                 "a".repeat(40),
                 "c".repeat(64),
@@ -210,7 +261,7 @@ mod tests {
         ] {
             let mut changed = value.clone();
             *changed.pointer_mut(pointer).unwrap() = if pointer == "/schema_version" {
-                json!(5)
+                json!(6)
             } else if pointer.starts_with("/transition/") {
                 json!("f".repeat(64))
             } else {

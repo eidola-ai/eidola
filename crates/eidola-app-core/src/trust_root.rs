@@ -76,4 +76,23 @@ mod tests {
         }
         assert!(SERVER_URL.contains(SERVER_URL_HASH));
     }
+
+    /// The macOS app's bundle identifier and the signing identifier the
+    /// updater requires are one value, written twice: the GUI's
+    /// `Info.plist` is not an input every build of this crate has.
+    #[test]
+    fn the_pinned_signing_identifier_is_the_gui_bundle_identifier() {
+        let plist = include_str!("../../eidola-gui/Support/Info.plist");
+        let after_key = plist
+            .split_once("<key>CFBundleIdentifier</key>")
+            .expect("Info.plist names a CFBundleIdentifier")
+            .1;
+        let identifier = after_key
+            .trim_start()
+            .strip_prefix("<string>")
+            .and_then(|rest| rest.split_once("</string>"))
+            .expect("CFBundleIdentifier is a string")
+            .0;
+        assert_eq!(identifier, APPLE_SIGNING_IDENTIFIER);
+    }
 }

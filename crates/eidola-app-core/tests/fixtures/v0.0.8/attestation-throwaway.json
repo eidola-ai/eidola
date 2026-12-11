@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 1,
   "release_version": "0.0.8",
   "git_commit": "bb7773fafbaa90d40e7c7634ff7f690b54dd9be9",
   "previous_release_git_commit": "7ba323817820a04948ffc70e78955201c96c733f",
@@ -12,10 +12,6 @@
     "jurisdiction": "the Test Jurisdiction"
   },
   "attested_at": "2026-11-15T00:00:00Z",
-  "apple_shipped_artifact_sha256": "3333333333333333333333333333333333333333333333333333333333333333",
-  "apple_signature_bundle_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
-  "apple_team_id": null,
-  "apple_signing_identifier": "ai.eidola.Eidola",
   "attestant_statement": "I, Throwaway Test Key, holder of the private key with fingerprint sha256:e48c977ba5244d3f28e0834f78d7cf535c821de936f3a53e068f79e856611010, affirm under penalty of perjury under the laws of the jurisdiction of the Test Jurisdiction that the following claims are true and correct to the best of my knowledge.",
   "claims": {
     "no_compelled_subversion": {
@@ -35,14 +31,6 @@
       "fields": {
         "artifact_manifest_sha256": "446faede06a77c8912259222020cfa5636438d50a616621ea344480b7eec257a",
         "git_commit": "bb7773fafbaa90d40e7c7634ff7f690b54dd9be9"
-      }
-    },
-    "apple_signature_reconstructs": {
-      "statement": "I have personally verified that applying the published detached signature bundle (sha256 4444444444444444444444444444444444444444444444444444444444444444) to the reproducible unsigned build recorded in artifact-manifest.json (sha256 446faede06a77c8912259222020cfa5636438d50a616621ea344480b7eec257a) yields exactly the shipped signed artifact (sha256 3333333333333333333333333333333333333333333333333333333333333333).",
-      "fields": {
-        "apple_signature_bundle_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
-        "artifact_manifest_sha256": "446faede06a77c8912259222020cfa5636438d50a616621ea344480b7eec257a",
-        "apple_shipped_artifact_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
       }
     },
     "diff_reviewed": {

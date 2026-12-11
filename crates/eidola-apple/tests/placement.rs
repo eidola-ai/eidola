@@ -1307,6 +1307,13 @@ fn inspect_reads_claims_without_platform_tools() {
         facts.entitlements_sha256.as_deref(),
         Some(hash) if hash.len() == 64
     ));
+    // Both forms of `ent.plist`, read as values and found to agree.
+    assert_eq!(
+        serde_json::Value::Object(facts.entitlements),
+        serde_json::json!({"com.apple.security.cs.allow-jit": true})
+    );
+    // An ad-hoc signature's requirement set is empty.
+    assert_eq!(facts.designated_requirement, None);
     assert!(!facts.has_notarization_ticket);
 }
 
@@ -1317,6 +1324,7 @@ fn inspect_reports_ticket_presence_and_unsigned_slice() {
     let facts = inspect(&bundle).unwrap();
     assert!(!facts.hardened_runtime);
     assert_eq!(facts.entitlements_sha256, None);
+    assert!(facts.entitlements.is_empty());
     assert!(facts.has_notarization_ticket);
 
     fs::write(

@@ -466,59 +466,11 @@ pub struct VerifiedAttestation {
     /// fetched (see `verify_release`) — the template `cross_checks` only
     /// bind prose values to `release.json`, which is unsigned.
     pub artifact_manifest_sha256: String,
-    /// What the attestant swore about the macOS signature material, when
-    /// the attestation's schema records it. `None` for a schema that
-    /// predates those fields.
-    pub apple: Option<AppleSignatureAttestation>,
-    /// What the attestant swore about the signed Android APK, when the
-    /// attestation's schema records it. `None` for a schema that predates
-    /// those fields.
-    pub android: Option<AndroidSignatureAttestation>,
     pub fingerprint_hex: String,
     pub rekor_log_index: u64,
     pub attested_at: String,
     pub attestant_statement: String,
     pub claims: Vec<VerifiedClaim>,
-}
-
-/// The key-dependent facts about a signed macOS release, as a named human
-/// recorded them.
-///
-/// These are the values [`install::InstallPlan`] needs and the manifest may
-/// never hold: the envelope's hash, the installable's hash, and the
-/// identity the reconstruction must claim once the envelope is applied.
-/// The manifest is a function of source; a signature is a function of a
-/// key, so this is the layer that can carry it — see `docs/releases.md`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AppleSignatureAttestation {
-    /// Lowercase hex sha256 of the container a browser downloads.
-    pub shipped_artifact_sha256: String,
-    /// Lowercase hex sha256 of the published detached signature material.
-    pub signature_bundle_sha256: String,
-    /// `None` where the signature names no team — an ad-hoc signature has
-    /// no Developer ID behind it, and saying so is not the same as
-    /// omitting the fact.
-    pub team_id: Option<String>,
-    pub signing_identifier: String,
-}
-
-/// The key-dependent facts about the Android APK a release publishes, as a
-/// named human recorded them.
-///
-/// The manifest records the *unsigned* APK, a function of source; the APK
-/// a user installs is that file signed, and a signature is a function of a
-/// key, so its hash and the certificate it is signed with belong here. A
-/// signed APK reduces to the unsigned one once its signing block is
-/// stripped (`mobile/android/tools/strip_apk_signature.py`), and the
-/// certificate's SHA-256 is what Android, and tools such as AppVerifier,
-/// show for an installed app — the identity a user compares.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AndroidSignatureAttestation {
-    /// Lowercase hex sha256 of the signed APK the release publishes.
-    pub signed_apk_sha256: String,
-    /// Lowercase hex sha256 of the DER signing certificate (APK Signature
-    /// Scheme v2/v3), as `apksigner verify --print-certs` prints it.
-    pub signing_certificate_sha256: String,
 }
 
 #[derive(Debug, Clone)]
@@ -622,7 +574,7 @@ pub fn gate_release(
     release_json_bytes: &[u8],
     installed_version: &str,
 ) -> Result<ReleaseGate, GateError> {
-    let (_, version) = match read_version(release_json_bytes, installed_version)? {
+    let (value, version) = match read_version(release_json_bytes, installed_version)? {
         (_, version, VersionCompare::OlderOrEqual) => {
             return Ok(ReleaseGate::NotNewer { version });
         }
@@ -634,17 +586,25 @@ pub fn gate_release(
         reason,
     };
 
-    let release: ReleaseIndex = serde_json::from_slice(release_json_bytes)
-        .map_err(|e| refuse(format!("release.json failed to parse: {e}")))?;
-
-    if !trust_root::SUPPORTED_RELEASE_SCHEMA_VERSIONS.contains(&release.schema_version) {
+    // The declared schema is read before the document is parsed as one, so
+    // a schema from after this build is refused as that rather than as
+    // whatever field its shape adds.
+    let declared = value.get("schema_version").and_then(|v| v.as_u64());
+    if !declared.is_some_and(|v| {
+        u32::try_from(v).is_ok_and(|v| trust_root::SUPPORTED_RELEASE_SCHEMA_VERSIONS.contains(&v))
+    }) {
         return Err(refuse(format!(
             "release.json schema_version `{}` is not in the supported set {:?} \
              — this client cannot parse the release safely; install a newer client.",
-            release.schema_version,
+            value
+                .get("schema_version")
+                .map_or_else(|| "missing".to_string(), ToString::to_string),
             trust_root::SUPPORTED_RELEASE_SCHEMA_VERSIONS,
         )));
     }
+
+    let release: ReleaseIndex = serde_json::from_slice(release_json_bytes)
+        .map_err(|e| refuse(format!("release.json failed to parse: {e}")))?;
     check_schema_shape(&release).map_err(|e| refuse(update_message(e)))?;
 
     // The tag is what CI's signing identity is bound to, so the version a
@@ -1307,8 +1267,15 @@ fn parse_and_gate_release(
 /// carrying the new fields, or declares the new one and omits what it
 /// promises, is not a shape either release ever produced. Tolerating
 /// either would make the version number decorative.
-fn check_schema_shape(release: &ReleaseIndex) -> Result<(), AppError> {
+///
+/// Public for the release tooling, which holds a `release.json` to this
+/// before publishing the first release of a chain, the one [`gate_release`]
+/// has no installed version to gate against.
+pub fn check_schema_shape(release: &ReleaseIndex) -> Result<(), AppError> {
     const ARTIFACT_INDEX_SINCE: u32 = 2;
+    const CHAINED_SINCE: u32 = 3;
+    const POST_QUANTUM_SINCE: u32 = 4;
+    const APPLE_HASHES_SINCE: u32 = 5;
 
     let refuse = |message: String| AppError::Update { message };
 
@@ -1329,16 +1296,38 @@ fn check_schema_shape(release: &ReleaseIndex) -> Result<(), AppError> {
             )));
         }
     } else if release.artifacts.is_none() {
-        // `apple_signature_bundle` stays optional at schema 2: a release
-        // with no signed macOS installable publishes none.
+        // The Apple entries stay optional: a release with no signed macOS
+        // app publishes none.
         return Err(refuse(format!(
             "release.json declares schema_version `{}` but carries no `artifacts` \
              index, which every release from schema {ARTIFACT_INDEX_SINCE} on records",
             release.schema_version,
         )));
     }
+    if release.schema_version < APPLE_HASHES_SINCE && release.apple_shipped_artifact.is_some() {
+        return Err(refuse(format!(
+            "release.json declares schema_version `{}` but carries `apple_shipped_artifact`, \
+             which releases record only from schema {APPLE_HASHES_SINCE} on",
+            release.schema_version,
+        )));
+    }
+    for (name, entry) in [
+        ("apple_signature_bundle", &release.apple_signature_bundle),
+        ("apple_shipped_artifact", &release.apple_shipped_artifact),
+    ] {
+        if let Some(entry) = entry
+            && (entry.sha256.len() != 64
+                || !entry
+                    .sha256
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        {
+            return Err(refuse(format!(
+                "release.json's `{name}.sha256` is not a lowercase hex SHA-256"
+            )));
+        }
+    }
 
-    const CHAINED_SINCE: u32 = 3;
     let chained = release.schema_version >= CHAINED_SINCE;
     if chained != release.transition.is_some() || chained != release.release_signatures.is_some() {
         return Err(refuse(format!(
@@ -1346,7 +1335,7 @@ fn check_schema_shape(release: &ReleaseIndex) -> Result<(), AppError> {
         )));
     }
     // Each signer's detached ML-DSA-87 signature, beside every P-384 bundle.
-    let post_quantum = release.schema_version >= eidola_attestation::update_policy::RELEASE_SCHEMA;
+    let post_quantum = release.schema_version >= POST_QUANTUM_SINCE;
     let attestation_urls = release
         .human_attestations
         .iter()
@@ -1361,8 +1350,8 @@ fn check_schema_shape(release: &ReleaseIndex) -> Result<(), AppError> {
         .any(|has| has != post_quantum)
     {
         return Err(refuse(format!(
-            "every signature carries an ML-DSA-87 signature exactly from schema {}",
-            eidola_attestation::update_policy::RELEASE_SCHEMA
+            "every signature carries an ML-DSA-87 signature exactly from schema \
+             {POST_QUANTUM_SINCE}"
         )));
     }
     if chained {
@@ -1664,6 +1653,30 @@ mod tests {
         let bytes = release_json("0.9.0", None);
         let r = parse_and_gate_release(&bytes, "1.0.0");
         assert!(is_no_update(&r));
+    }
+
+    /// A schema the build does not accept is refused for its schema, before
+    /// the document is read as any shape: an older schema's release as
+    /// much as a newer one's.
+    #[test]
+    fn a_release_of_another_schema_is_refused_by_its_declared_schema() {
+        for schema in [4, 6] {
+            let mut value: serde_json::Value = serde_json::from_slice(&release_json(
+                "1.1.0",
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ))
+            .unwrap();
+            value["schema_version"] = schema.into();
+            value["a_field_no_schema_defines"] = true.into();
+            let err = unwrap_err(parse_and_gate_release(
+                &serde_json::to_vec(&value).unwrap(),
+                "1.0.0",
+            ));
+            assert!(
+                err.to_string().contains("not in the supported set"),
+                "{schema}: {err}"
+            );
+        }
     }
 
     #[test]
@@ -1985,8 +1998,11 @@ mod tests {
 
         #[test]
         fn schema_1_carrying_signature_material_is_refused() {
-            let extra = r#", "apple_signature_bundle": {"url": "https://example.com/s.zip"}"#;
-            let err = shape(&release(1, extra)).unwrap_err();
+            let extra = format!(
+                r#", "apple_signature_bundle": {{"url": "https://example.com/s.zip", "sha256": "{}"}}"#,
+                "a".repeat(64)
+            );
+            let err = shape(&release(1, &extra)).unwrap_err();
             let msg = format!("{err}");
             assert!(msg.contains("apple_signature_bundle"), "got: {msg}");
         }
@@ -1996,6 +2012,49 @@ mod tests {
             // A release with no signed macOS installable publishes none;
             // that is an absence, not an omission.
             shape(&release(2, INDEX)).expect("a release without an envelope must still verify");
+        }
+
+        /// The signed-zip entry and the hashes beside both Apple entries
+        /// belong to schema 5; a hash that is not a SHA-256 is refused
+        /// rather than compared.
+        #[test]
+        fn the_apple_entries_carry_a_sha256_from_schema_5() {
+            let entries = |hash: &str| {
+                format!(
+                    r#"{INDEX}, "apple_signature_bundle": {{"url": "b", "sha256": "{hash}"}},
+                    "apple_shipped_artifact": {{"url": "s", "sha256": "{hash}"}}"#
+                )
+            };
+            let unchained = |release: &mut ReleaseIndex| {
+                release.transition = None;
+                release.release_signatures = None;
+            };
+            let mut five: ReleaseIndex =
+                serde_json::from_slice(&release(5, &entries(&"a".repeat(64)))).unwrap();
+            unchained(&mut five);
+            // Only the chain rules object to this unchained document.
+            let err = check_schema_shape(&five).unwrap_err();
+            assert!(err.to_string().contains("transition"), "got: {err}");
+
+            let mut two: ReleaseIndex =
+                serde_json::from_slice(&release(2, &entries(&"a".repeat(64)))).unwrap();
+            unchained(&mut two);
+            let err = check_schema_shape(&two).unwrap_err();
+            assert!(
+                err.to_string().contains("apple_shipped_artifact"),
+                "got: {err}"
+            );
+
+            for bad in [
+                "A".repeat(64),
+                "a".repeat(63),
+                format!("sha256:{}", "a".repeat(57)),
+            ] {
+                let release: ReleaseIndex =
+                    serde_json::from_slice(&release(5, &entries(&bad))).unwrap();
+                let err = check_schema_shape(&release).unwrap_err();
+                assert!(err.to_string().contains("lowercase hex"), "{bad}: {err}");
+            }
         }
     }
 
