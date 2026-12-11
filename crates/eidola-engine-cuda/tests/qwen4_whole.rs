@@ -222,6 +222,7 @@ fn the_whole_model_checks_pass_on_the_host() {
             sampleable: pair::SAMPLEABLE,
             sparse_from: SPARSE_FROM,
             floor: 0.99,
+            span_hybrid: false,
         };
         let (r, fails) = setup.compare(&health, Some(&golden)).expect("compare");
         eprintln!("{path:?}: compare {r}");
