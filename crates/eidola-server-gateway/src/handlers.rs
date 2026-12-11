@@ -1628,14 +1628,25 @@ static BODY_BUDGETS: std::sync::LazyLock<BodyBudgets> = std::sync::LazyLock::new
 });
 
 /// What a body within [`crate::UNGATED_REQUEST_BODY_BYTES`] counts against
-/// the small-body budget: the body and its text copied into the parse
-/// (`eidola_common::engine_deployment::read_slot_bytes` without the per-value
-/// term, which the JSON shape limits bound), at the length it declares, or
-/// at that limit when it declares none.
+/// the small-body budget while it is read: the body and its text copied into
+/// the parse (`eidola_common::engine_deployment::read_slot_bytes` without the
+/// per-value term), at the length it declares, or at that limit when it
+/// declares none. Its parse's nodes are counted once it has arrived
+/// ([`small_body_parse_charge`]).
 fn small_body_charge(declared: Option<u64>) -> u32 {
     let len = declared.unwrap_or(crate::UNGATED_REQUEST_BODY_BYTES as u64);
     let bytes = eidola_common::engine_deployment::read_slot_bytes(len, 0);
     u32::try_from(bytes).expect("a small body's charge fits a u32")
+}
+
+/// What the parse of a small body of `values` JSON values counts against the
+/// small-body budget beside [`small_body_charge`]: the nodes of its trees
+/// (`eidola_common::engine_deployment::PARSE_PER_VALUE_BYTES` a value), taken
+/// after the values are counted and before anything is parsed.
+fn small_body_parse_charge(values: usize) -> u32 {
+    let bytes =
+        (values as u64).saturating_mul(eidola_common::engine_deployment::PARSE_PER_VALUE_BYTES);
+    u32::try_from(bytes).expect("a small body's parse charge fits a u32")
 }
 
 /// The hold a request body has on the memory set aside for unverified bodies
@@ -1661,9 +1672,11 @@ async fn checked_body<T, S: Send + Sync>(
 /// **Size.** A body that declares a length of at most
 /// [`crate::UNGATED_REQUEST_BODY_BYTES`], or declares none, is read up to that
 /// many bytes, under a share of the small-body budget ([`small_body_charge`]).
-/// One that declares more, up to [`crate::MAX_REQUEST_BODY_BYTES`], takes one
-/// of the few large-body permits. Either is refused (503) when its budget has
-/// no room, so the memory unverified bodies and their parses take is bounded;
+/// Once it has arrived and its values are counted, it takes its parse's
+/// share too ([`small_body_parse_charge`]). One that declares more, up to
+/// [`crate::MAX_REQUEST_BODY_BYTES`], takes one of the few large-body
+/// permits, sized for the largest parse. Either is refused (503) when its
+/// budget has no room, so the memory unverified bodies and their parses take is bounded;
 /// one that declares more than that is refused (413) unread.
 ///
 /// **Time.** Every body is read under a deadline, and one that has not
@@ -1704,7 +1717,7 @@ async fn checked_body_within<T, S: Send + Sync>(
         rejected("no_permit");
         ServerError::Overloaded(message.to_string()).into_response()
     };
-    let (bytes, permit) = match declared {
+    let (bytes, mut permit, small) = match declared {
         Some(len) if len > crate::MAX_REQUEST_BODY_BYTES as u64 => return Err(too_large()),
         Some(len) if len > crate::UNGATED_REQUEST_BODY_BYTES as u64 => {
             let Ok(permit) = budgets.large.clone().try_acquire_owned() else {
@@ -1712,7 +1725,7 @@ async fn checked_body_within<T, S: Send + Sync>(
             };
             let read = axum::body::to_bytes(body, len as usize);
             match tokio::time::timeout(budgets.large_timeout, read).await {
-                Ok(Ok(bytes)) => (bytes, permit),
+                Ok(Ok(bytes)) => (bytes, permit, false),
                 Ok(Err(_)) => return Err(unreadable(StatusCode::BAD_REQUEST)),
                 Err(_) => return Err(unreadable(StatusCode::REQUEST_TIMEOUT)),
             }
@@ -1728,7 +1741,7 @@ async fn checked_body_within<T, S: Send + Sync>(
             let read =
                 axum::body::Bytes::from_request(Request::from_parts(parts.clone(), body), state);
             match tokio::time::timeout(budgets.small_timeout, read).await {
-                Ok(Ok(bytes)) => (bytes, permit),
+                Ok(Ok(bytes)) => (bytes, permit, true),
                 Ok(Err(rejection)) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
                     return Err(too_large());
                 }
@@ -1740,19 +1753,36 @@ async fn checked_body_within<T, S: Send + Sync>(
     // A malformed body goes on to axum's parse, which refuses it as it always has
     // (and, since the scan counts values as it goes, holds no more of them before
     // the error than the cap).
-    use eidola_common::engine_protocol::{JsonShapeError, check_request_json};
-    if let Err(shape @ (JsonShapeError::TooManyValues | JsonShapeError::TooDeep)) =
-        check_request_json(&bytes)
-    {
-        rejected(if shape == JsonShapeError::TooDeep {
-            "too_deep"
-        } else {
-            "too_many_values"
-        });
-        return Err(ServerError::BadRequest {
-            message: shape.to_string(),
+    use eidola_common::engine_protocol::{
+        JsonShapeError, MAX_REQUEST_JSON_VALUES, check_request_json,
+    };
+    let values = match check_request_json(&bytes) {
+        Ok(shape) => shape.values,
+        // A value takes at least a byte.
+        Err(JsonShapeError::Malformed) => bytes.len().min(MAX_REQUEST_JSON_VALUES),
+        Err(shape @ (JsonShapeError::TooManyValues | JsonShapeError::TooDeep)) => {
+            rejected(if shape == JsonShapeError::TooDeep {
+                "too_deep"
+            } else {
+                "too_many_values"
+            });
+            return Err(ServerError::BadRequest {
+                message: shape.to_string(),
+            }
+            .into_response());
         }
-        .into_response());
+    };
+    // A small body's parse is counted once its values are: a large body's
+    // permit already holds the most any body's parse takes.
+    if small {
+        let Ok(nodes) = budgets
+            .small
+            .clone()
+            .try_acquire_many_owned(small_body_parse_charge(values))
+        else {
+            return Err(no_room("too many requests are being read; try again"));
+        };
+        permit.merge(nodes);
     }
     Ok((parts, bytes, BodyPermit(Some(permit))))
 }
@@ -2166,11 +2196,47 @@ pub(crate) mod tests {
         let permit = read_within(request("{}"), &budgets).await.unwrap();
         assert_eq!(
             budgets.small.available_permits(),
-            2 * each - small_body_charge(Some(2)) as usize,
-            "a body read holds its share while it is held"
+            2 * each - small_body_charge(Some(2)) as usize - small_body_parse_charge(1) as usize,
+            "a body read holds its share, and its parse's, while it is held"
         );
         drop(permit);
         assert_eq!(budgets.small.available_permits(), 2 * each);
+    }
+
+    /// **A small body's parse is counted by its values.** A body that fits
+    /// the budget as bytes but not with its parse's nodes is refused (503)
+    /// before anything is parsed, and gives back what it took; with room for
+    /// both, it holds both until it is dropped.
+    #[tokio::test]
+    async fn a_small_bodys_parse_is_counted_by_its_values() {
+        use axum::http::StatusCode;
+        let values = 1_000;
+        let body = format!("[{}0]", "0,".repeat(values - 1));
+        let request = || {
+            Request::builder()
+                .method("POST")
+                .header("content-type", "application/json")
+                .header("content-length", body.len())
+                .body(axum::body::Body::from(body.clone()))
+                .unwrap()
+        };
+        let read = small_body_charge(Some(body.len() as u64)) as usize;
+        let counted = eidola_common::engine_protocol::check_request_json(body.as_bytes())
+            .unwrap()
+            .values;
+        let parse = small_body_parse_charge(counted) as usize;
+        assert!(parse > read, "the nodes outweigh the text here");
+
+        let tight = test_budgets(read + parse - 1, Duration::from_secs(60));
+        let (status, text) = read_within(request(), &tight).await.err().unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        assert_eq!(tight.small.available_permits(), read + parse - 1);
+
+        let room = test_budgets(read + parse, Duration::from_secs(60));
+        let permit = read_within(request(), &room).await.unwrap();
+        assert_eq!(room.small.available_permits(), 0);
+        drop(permit);
+        assert_eq!(room.small.available_permits(), read + parse);
     }
 
     /// Chat, recovery and issuance read their bodies through the same

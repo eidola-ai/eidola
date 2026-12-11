@@ -57,7 +57,8 @@ pub const LARGE_BODY_MEMORY_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Memory the gateway lets request bodies within
 /// [`UNGATED_REQUEST_BODY_BYTES`] take while they are read and parsed, before
 /// any credential is verified: each counts its declared length (or that
-/// limit, when it declares none) and its text copied into the parse.
+/// limit, when it declares none) and its text copied into the parse while it
+/// is read, and its parse's nodes once its values are counted.
 pub const SMALL_BODY_MEMORY_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 
 /// How many large request bodies are read and parsed at once: the budget over
