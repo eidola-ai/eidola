@@ -283,7 +283,8 @@
 //!   position and the tail holds serial positions only.
 //! * **Bits.** A chunked row's outputs and states are a function of the state it starts
 //!   from and its tokens, whatever the step holds and however the span was cut at grid
-//!   points.
+//!   points. A row whose span ends off the grid gives its positions the outputs a row
+//!   running on past them would: their blocks' hashes cannot tell the two apart.
 //!
 //! # Token history
 //!
