@@ -445,6 +445,74 @@ fn a_piece_cut_at_grid_points_is_the_whole() {
     }
 }
 
+/// `(first, prefix, full)`: pieces from `first` of `prefix` and of `full` positions, the
+/// shorter ending inside a chunk the longer runs whole or past: one position, a chunk but
+/// one, one past a chunk, and ends that cross two chunks, from the grid and off it.
+const PREFIXES: [(usize, usize, usize); 9] = [
+    (0, 1, 64),
+    (0, 63, 64),
+    (0, 1, 2),
+    (0, 65, 128),
+    (0, 63, 100),
+    (0, 65, 130),
+    (0, 100, 192),
+    (0, 130, 192),
+    (37, 191, 300),
+];
+
+/// The pieces of [`PREFIXES`]' `(first, n)` from state image 0, stored nowhere.
+fn prefix_piece(first: usize, n: usize) -> Vec<Piece> {
+    vec![Piece {
+        src: Some(0),
+        ..Piece::new(first, n)
+    }]
+}
+
+/// The first output word of positions `first .. first + prefix` at which two runs differ.
+fn prefix_difference(a: &Run, b: &Run, first: usize, prefix: usize) -> Option<String> {
+    (first * VH * D..(first + prefix) * VH * D)
+        .find(|&i| a.out[i].to_bits() != b.out[i].to_bits())
+        .map(|i| {
+            format!(
+                "position {} head {} column {}: {} vs {}",
+                i / (VH * D),
+                i / D % VH,
+                i % D,
+                a.out[i],
+                b.out[i]
+            )
+        })
+}
+
+/// A piece ending inside a chunk gives the same output bits over its positions as a
+/// longer piece over the same inputs, whose chunk runs on past them: its padded rows add
+/// exact zeros to the rows before them. Block hashes cannot tell the two apart, so the KV
+/// a prefix's blocks hold must not either.
+#[test]
+fn a_partial_chunk_is_the_longer_pieces_prefix() {
+    let layer = Layer::new(0x9d7, 400);
+    let start = Run::start(&layer, 1, 0x57);
+    let lib = library().is_some();
+    for (first, prefix, full) in PREFIXES {
+        let short = reference_run(&layer, &prefix_piece(first, prefix), start.clone());
+        let long = reference_run(&layer, &prefix_piece(first, full), start.clone());
+        if let Some(d) = prefix_difference(&short, &long, first, prefix) {
+            panic!("reference, {prefix} of {full} from {first}: {d}");
+        }
+        if !lib {
+            continue;
+        }
+        for slice in Slice::ALL {
+            let piece = |n| vec![prefix_piece(first, n)];
+            let short = host_run(&layer, &piece(prefix), slice, start.clone()).unwrap();
+            let long = host_run(&layer, &piece(full), slice, start.clone()).unwrap();
+            if let Some(d) = prefix_difference(&short, &long, first, prefix) {
+                panic!("host {slice:?}, {prefix} of {full} from {first}: {d}");
+            }
+        }
+    }
+}
+
 /// Root-mean-square of `a − b` over that of `b`, and the largest `|a − b|`.
 fn distance(a: &[f64], b: &[f64]) -> (f64, f64) {
     let (mut num, mut den, mut max) = (0.0f64, 0.0f64, 0.0f64);
@@ -660,6 +728,40 @@ fn written_distance(got: &Run, want: &Run, start: &Run) -> (f64, f64) {
         take(g, w, s, &format!("state {i}"));
     }
     distance(&a, &b)
+}
+
+/// [`a_partial_chunk_is_the_longer_pieces_prefix`] on the device, at every slice width.
+#[test]
+fn partial_chunks_on_the_device() {
+    let Some(su) = setup("partial_chunks_on_the_device") else {
+        return;
+    };
+    let layer = Layer::new(0x9d8, 400);
+    let start = Run::start(&layer, 1, 0x58);
+    for &arch in &su.archs {
+        let module = KernelModule::load_from(
+            &su.gpu,
+            &su.dir,
+            Qwen4GdnChunk::IMAGE,
+            ImageSource::Cubin(arch),
+        )
+        .unwrap_or_else(|e| panic!("{arch:?}: {e}"));
+        let chunk = Qwen4GdnChunk::from_module(module).unwrap();
+        let d = OnDevice {
+            gpu: &su.gpu,
+            chunk: &chunk,
+        };
+        for (first, prefix, full) in PREFIXES {
+            for slice in Slice::ALL {
+                let short = d.run(&layer, &[prefix_piece(first, prefix)], slice, &start);
+                let long = d.run(&layer, &[prefix_piece(first, full)], slice, &start);
+                if let Some(diff) = prefix_difference(&short, &long, first, prefix) {
+                    panic!("{arch:?} {slice:?}, {prefix} of {full} from {first}: {diff}");
+                }
+            }
+        }
+        println!("{arch:?}: a partial chunk gives its longer piece's bits over its positions");
+    }
 }
 
 #[test]

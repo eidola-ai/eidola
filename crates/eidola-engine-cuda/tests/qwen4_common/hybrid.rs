@@ -15,9 +15,12 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use eidola_engine::engine::{CacheScope, Engine, Request, SchedulerConfig};
-use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
+use eidola_engine::executor::{
+    Executor, ExecutorError, SeqEntry, StateRow, StateWrite, StepAux, StepInput, StepOutput,
+    TableUpdate,
+};
 use eidola_engine::sampling::SamplingParams;
-use eidola_engine::spec::ModelSpec;
+use eidola_engine::spec::{ModelSpec, NULL_STATE};
 use eidola_engine_cuda::qwen4::device::Qwen4Device;
 use eidola_engine_cuda::qwen4::executor::{
     Qwen4CudaExecutor, Qwen4CudaExecutorConfig, ScratchBound, scratch_bound,
@@ -619,5 +622,144 @@ pub fn preemption<D: Qwen4Device>(make: &dyn Fn() -> D) {
                 q.id
             );
         }
+    }
+}
+
+/// A hand-built step of slot 0: its first position, its length, its rows' chunked flags
+/// and its state writes `(length, buffer)`.
+pub type HandStep = (u32, u32, Vec<bool>, Vec<(u32, u32)>);
+
+/// The inputs of `steps` of slot 0 in order, each over the last state written before it,
+/// position `p` holding token `token(p)` and the slot's blocks numbered from 1.
+pub fn hand_steps<D: Qwen4Device>(
+    ex: &Qwen4CudaExecutor<D>,
+    steps: &[HandStep],
+    token: &dyn Fn(u32) -> u32,
+) -> Vec<StepInput> {
+    let bs = ex.config().block_size;
+    let groups = u32::try_from(ex.spec().kv_groups.len()).expect("small");
+    let mut base = (NULL_STATE, 0);
+    steps
+        .iter()
+        .map(|(c, n, chunked, writes)| {
+            let (c, n) = (*c, *n);
+            let s = StepInput {
+                bucket: *ex.spec().buckets.last().expect("a bucket"),
+                maintenance: Vec::new(),
+                kv_keys: Vec::new(),
+                table_updates: (0..groups)
+                    .flat_map(|group| {
+                        (c / bs..(c + n).div_ceil(bs)).map(move |index| TableUpdate {
+                            slot: 0,
+                            group,
+                            index,
+                            block: index + 1,
+                        })
+                    })
+                    .collect(),
+                seqs: vec![SeqEntry {
+                    slot: 0,
+                    token_start: 0,
+                    num_tokens: n,
+                    context_len: c,
+                    num_drafts: 0,
+                    sample: true,
+                    sampling: SamplingParams::greedy(),
+                }],
+                token_ids: (c..c + n).map(token).collect(),
+                positions: (c..c + n).collect(),
+                return_logits: false,
+                aux: StepAux {
+                    history_ids: vec![0; ex.spec().token_history as usize],
+                    state_rows: vec![StateRow {
+                        base: base.0,
+                        base_len: base.1,
+                    }],
+                    state_writes: writes
+                        .iter()
+                        .map(|&(len, buffer)| StateWrite {
+                            row: 0,
+                            buffer,
+                            len,
+                        })
+                        .collect(),
+                    chunked: chunked.clone(),
+                    ..StepAux::default()
+                },
+            };
+            if let Some(&(len, buffer)) = writes.last() {
+                base = (buffer, len);
+            }
+            s
+        })
+        .collect()
+}
+
+/// A chunked span ending inside a chunk leaves the same KV in the blocks before its end
+/// as one whose chunk runs on past it: positions 0..80 chunked to a span end at 80, and
+/// the same tokens chunked on to 128 with other tokens after 80, fill blocks covering
+/// 0..80 with the same bits in every KV group. Block hashes cannot tell the two apart
+/// (each block's positions have the same methods), so a block's cached KV, and the nonce
+/// its hash derives, would otherwise name two contents. A token changed at 70 changes
+/// the block holding it, so the comparison sees the KV.
+pub fn partial_chunk_blocks<D: Qwen4Device>(make: &dyn Fn() -> D) {
+    let model = fixture_hybrid();
+    let cfg = hybrid_config(&model, &Setup::reference());
+    let vocab = u32::try_from(model.config().vocab_size).expect("a small vocabulary");
+    let g = GRID;
+    let end = g + 16;
+    let run = |tail: u32, token: &dyn Fn(u32) -> u32| {
+        let mut ex = Qwen4CudaExecutor::new(make(), &model, cfg.clone()).expect("the executor");
+        let steps = [
+            (0, g, vec![true], vec![(g, 1)]),
+            (g, tail, vec![true], vec![(g + tail, 2)]),
+        ];
+        for s in hand_steps(&ex, &steps, token) {
+            ex.execute(&s).expect("a step");
+        }
+        ex
+    };
+    let shared = |p: u32| (p * 37 + 11) % vocab;
+    let after = |p: u32| {
+        if p < end {
+            shared(p)
+        } else {
+            (p * 101 + 5) % vocab
+        }
+    };
+    let short = run(end - g, &shared);
+    let long = run(g, &after);
+    let changed = run(g, &|p| {
+        if p == 70 {
+            (shared(p) + 1) % vocab
+        } else {
+            after(p)
+        }
+    });
+    let bs = cfg.block_size;
+    let groups = u32::try_from(short.spec().kv_groups.len()).expect("small");
+    for group in 0..groups {
+        for index in 0..end / bs {
+            let (a, b) = (
+                short.block_image(group, index + 1),
+                long.block_image(group, index + 1),
+            );
+            assert!(
+                a.iter().any(|&w| w != 0),
+                "group {group} block {index}: empty"
+            );
+            assert!(
+                a == b,
+                "group {group}: the block of positions {}..{} differs between a span \
+                 ending at {end} and one running on",
+                index * bs,
+                (index + 1) * bs
+            );
+        }
+        let at70 = 70 / bs + 1;
+        assert!(
+            long.block_image(group, at70) != changed.block_image(group, at70),
+            "group {group}: a changed token left its block's KV as it was"
+        );
     }
 }

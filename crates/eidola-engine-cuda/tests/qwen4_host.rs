@@ -100,6 +100,15 @@ fn span_hybrid_budgets_and_interleavings() {
     }
 }
 
+/// A chunked span ending inside a chunk leaves the KV of the blocks before its end as a
+/// span running on past it does.
+#[test]
+fn span_hybrid_partial_chunk_blocks() {
+    if let Some(lib) = qwen4_common::library() {
+        hybrid::partial_chunk_blocks(&|| pair::host_device_fast(lib.clone()));
+    }
+}
+
 /// The chunked spans' recurrence overlap changes no bit, eagerly and with decode steps
 /// replayed from graphs (a step with chunked rows never runs on a rung, and the host
 /// device refuses a fork while it captures).
@@ -208,11 +217,7 @@ fn span_hybrid_configurations() {
 /// executor without the chunked spans; the well-formed steps beside them run.
 #[test]
 fn span_hybrid_refuses_ill_formed_chunked_rows() {
-    use eidola_engine::executor::{
-        Executor, SeqEntry, StateRow, StateWrite, StepAux, StepInput, TableUpdate,
-    };
-    use eidola_engine::sampling::SamplingParams;
-    use eidola_engine::spec::NULL_STATE;
+    use eidola_engine::executor::Executor;
     let model = pair::fixture_hybrid();
     let ok = hybrid::hybrid_config(&model, &hybrid::Setup::reference());
     let exec = |cfg: &eidola_engine_cuda::qwen4::executor::Qwen4CudaExecutorConfig| {
@@ -223,75 +228,10 @@ fn span_hybrid_refuses_ill_formed_chunked_rows() {
         )
         .expect("the executor")
     };
-    // `n` tokens of slot 0 from `c` over the state in `base`, chunked or not, writing
-    // states at `writes` (length, buffer).
-    let step = |ex: &Qwen4CudaExecutor<HostDevice>,
-                c: u32,
-                n: u32,
-                chunked: Vec<bool>,
-                writes: &[(u32, u32)],
-                (base, base_len): (u32, u32)| {
-        let bs = ok.block_size;
-        let groups = u32::try_from(ex.spec().kv_groups.len()).expect("small");
-        StepInput {
-            bucket: *ex.spec().buckets.last().expect("a bucket"),
-            maintenance: Vec::new(),
-            kv_keys: Vec::new(),
-            table_updates: (0..groups)
-                .flat_map(|group| {
-                    (c / bs..(c + n).div_ceil(bs)).map(move |index| TableUpdate {
-                        slot: 0,
-                        group,
-                        index,
-                        block: index + 1,
-                    })
-                })
-                .collect(),
-            seqs: vec![SeqEntry {
-                slot: 0,
-                token_start: 0,
-                num_tokens: n,
-                context_len: c,
-                num_drafts: 0,
-                sample: true,
-                sampling: SamplingParams::greedy(),
-            }],
-            token_ids: (c + 1..=c + n).collect(),
-            positions: (c..c + n).collect(),
-            return_logits: false,
-            aux: StepAux {
-                history_ids: vec![0; ex.spec().token_history as usize],
-                state_rows: vec![StateRow { base, base_len }],
-                state_writes: writes
-                    .iter()
-                    .map(|&(len, buffer)| StateWrite {
-                        row: 0,
-                        buffer,
-                        len,
-                    })
-                    .collect(),
-                chunked,
-                ..StepAux::default()
-            },
-        }
+    let run = |ex: &mut Qwen4CudaExecutor<HostDevice>, steps: &[hybrid::HandStep]| {
+        hybrid::hand_steps(ex, steps, &|p| p + 1)
     };
-    // A step's start, length, chunked flags and state writes (length, buffer).
-    type HandStep = (u32, u32, Vec<bool>, Vec<(u32, u32)>);
-    // Runs `steps` in order, each over the last state written before it.
-    let run = |ex: &mut Qwen4CudaExecutor<HostDevice>, steps: &[HandStep]| {
-        let mut base = (NULL_STATE, 0);
-        steps
-            .iter()
-            .map(|(c, n, chunked, writes)| {
-                let s = step(ex, *c, *n, chunked.clone(), writes, base);
-                if let Some(&(len, buffer)) = writes.last() {
-                    base = (buffer, len);
-                }
-                s
-            })
-            .collect::<Vec<_>>()
-    };
-    let refused = |cfg, steps: Vec<HandStep>, want: &str| {
+    let refused = |cfg, steps: Vec<hybrid::HandStep>, want: &str| {
         let mut ex = exec(cfg);
         let inputs = run(&mut ex, &steps);
         let last = inputs.len() - 1;

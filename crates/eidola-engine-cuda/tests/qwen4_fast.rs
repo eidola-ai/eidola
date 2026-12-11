@@ -116,6 +116,10 @@ fn qwen4_span_hybrid_on_the_device() {
         hybrid::preemption(&make);
         eprintln!("ok      hybrid_preemption");
     }
+    if part("hybrid_partial_chunk") {
+        hybrid::partial_chunk_blocks(&make);
+        eprintln!("ok      hybrid_partial_chunk");
+    }
     if !part("rungs") {
         return;
     }

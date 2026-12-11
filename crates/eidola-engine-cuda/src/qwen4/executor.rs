@@ -2537,6 +2537,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         w
     }
 
+    /// A block's image as words: every range of it [`Self::block_is_zero`] reads, in
+    /// order.
+    pub fn block_image(&self, group: u32, b: u32) -> Vec<u32> {
+        self.pools
+            .block_ranges(group, b)
+            .into_iter()
+            .flat_map(|(a, n)| self.read_words(a, n))
+            .collect()
+    }
+
     /// Whether a block (or a state buffer, at the state pool's index) is all zero bytes
     /// and not encrypted.
     pub fn block_is_zero(&self, group: u32, b: u32) -> bool {
