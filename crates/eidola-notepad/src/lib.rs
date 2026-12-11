@@ -16,6 +16,7 @@ pub mod about;
 pub mod actions;
 pub mod document;
 pub mod file;
+pub mod image_file;
 pub mod recent;
 
 use std::path::{Path, PathBuf};
@@ -118,6 +119,8 @@ pub fn install(recent: RecentDocuments, cx: &mut App) {
     // relative images against the document's folder (`set_image_base_dir`),
     // so it restores the open policy.
     cx.set_global(gpui_markdown_editor::image::ImageSources::Any);
+    // The editor reads no files itself: image paths come here, bounded.
+    cx.set_global(image_file::IMAGE_FILES);
 
     cx.set_global(Notepad {
         recent,
@@ -808,6 +811,10 @@ mod tests {
             gpui_component::init(cx);
             install(RecentDocuments::load_from(store), cx);
             assert_eq!(*cx.global::<ImageSources>(), ImageSources::Any);
+            assert!(
+                cx.has_global::<gpui_markdown_editor::image::ImageFiles>(),
+                "image files are read through the notepad's bounded reader"
+            );
         });
     }
 

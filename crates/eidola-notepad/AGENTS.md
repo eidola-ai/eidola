@@ -6,7 +6,7 @@ Personal macOS markdown editor (one window per file) sharing `gpui-markdown-edit
 
 - Reuses theme, prose style, page geometry, titlebar, scrollbar, and `chrome::themed_root` from `eidola-gui` (GPL-3.0-only).
 - Reads Eidola's `config.toml` read-only on activation (no DB lock); View ▸ Zoom is session-local.
-- Sets `set_image_base_dir` to the document folder and restores `ImageSources::Any` after `theme::install`.
+- Sets `set_image_base_dir` to the document folder and restores `ImageSources::Any` after `theme::install`; image files load only through its bounded, non-blocking reader (`image_file::IMAGE_FILES`, the editor's `ImageFiles` hook).
 
 ## Document & app invariants (`src/document.rs`, `src/file.rs`, `src/lib.rs`)
 
