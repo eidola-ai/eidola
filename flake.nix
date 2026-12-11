@@ -1993,6 +1993,16 @@ with open(path, "wb") as f:
           llama-server = llamaServer;
           # Apple detached-signature tool. Build-time/CI only — never shipped.
           signapple = signappleTool;
+          # The build-input mirror proxy, for CI's Nix jobs, whose runners
+          # have Nix but not necessarily cargo
+          # (docs/contributing/build-input-mirror.md). CI only — never
+          # shipped. Its tests run with the workspace's.
+          eidola-input-mirror = mkPackage {
+            pname = "eidola-input-mirror";
+            rustTarget = nativeRustTarget;
+            nixCrossSystem = null;
+            doCheck = false;
+          };
         }
         // pkgs.lib.optionalAttrs (eidolaCliMacosUniversal != null) {
           eidola-cli-macos-universal = eidolaCliMacosUniversal;

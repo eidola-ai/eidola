@@ -1,10 +1,11 @@
 //! Request handling: the `/http/` fetch interface, the OCI pull API, the
-//! crates.io registry ([`crates`]), and the uploads that fill the mirror
-//! behind them.
+//! crates.io registry (`crates`), the Nix binary caches (`nix`), and the
+//! uploads that fill the mirror behind them.
 
 mod crates;
+mod nix;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,8 +17,10 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OnceCell};
 
+use crate::destinations::UpstreamClient;
+use crate::pins::{Pins, is_sha256_hex};
 use crate::record::{Event, Recorder, Source};
 use crate::registry::Registry;
 use crate::spool::{Spool, Spooled};
@@ -75,16 +78,19 @@ pub struct Upstreams {
     /// Where crates.io serves packages, as
     /// `<crates_download><name>/<name>-<version>.crate`.
     pub crates_download: Url,
+    /// The Nix binary cache the `/nix/` substituter fronts.
+    pub nix_cache: Url,
 }
 
 impl Upstreams {
-    /// Docker Hub and crates.io.
+    /// Docker Hub, crates.io and cache.nixos.org.
     pub fn public() -> Self {
         let url = |s: &str| Url::parse(s).expect("a valid URL");
         Self {
             registry: url("https://registry-1.docker.io/"),
             crates_index: url("https://index.crates.io/"),
             crates_download: url("https://static.crates.io/crates/"),
+            nix_cache: url("https://cache.nixos.org/"),
         }
     }
 }
@@ -93,11 +99,12 @@ pub struct Proxy<S> {
     mode: Mode,
     store: S,
     spool: Spool,
-    client: reqwest::Client,
+    client: UpstreamClient,
     registry: Registry,
     upstreams: Upstreams,
     recorder: Recorder,
     uploads: Arc<Uploads>,
+    pins: Pins,
 }
 
 impl<S: Store> Proxy<S> {
@@ -108,7 +115,7 @@ impl<S: Store> Proxy<S> {
         requested: Mode,
         store: S,
         spool: Spool,
-        client: reqwest::Client,
+        client: UpstreamClient,
         upstreams: Upstreams,
         recorder: Recorder,
     ) -> Self {
@@ -128,7 +135,15 @@ impl<S: Store> Proxy<S> {
             client,
             recorder,
             uploads: Arc::default(),
+            pins: Pins::default(),
         }
+    }
+
+    /// The proxy, with `/http/` URLs pinned by `pins` where a request names
+    /// no pin of its own.
+    pub fn with_pins(mut self, pins: Pins) -> Self {
+        self.pins = pins;
+        self
     }
 
     /// The mode the proxy is running in.
@@ -161,13 +176,47 @@ impl<S: Store> Proxy<S> {
         response
     }
 
+    /// `url`'s content, or the status upstream refused it with.
+    async fn fetch_or_status(&self, url: Url) -> anyhow::Result<Result<Spooled, StatusCode>> {
+        let response = self.client.get(url)?.send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Ok(Err(if status == StatusCode::NOT_FOUND {
+                status
+            } else {
+                StatusCode::BAD_GATEWAY
+            }));
+        }
+        Ok(Ok(self.spool.from_stream(response.bytes_stream()).await?))
+    }
+
     // ── /http/ ───────────────────────────────────────────────────────────
 
-    async fn http(self: &Arc<Self>, target: String, head: bool) -> Response {
-        let request = format!("/http/{target}");
+    /// `GET`/`HEAD /http/<url>` or `/http/sha256:<hex>/<url>`: the URL's
+    /// content, held to the pin the request names, else to the pins file's
+    /// pins for the URL.
+    async fn http(self: &Arc<Self>, rest: String, head: bool) -> Response {
+        let request = format!("/http/{rest}");
+        let (pin, target) = match rest.strip_prefix("sha256:") {
+            Some(pinned) => match pinned.split_once('/') {
+                Some((hex, target)) if is_sha256_hex(hex) => {
+                    (Some(hex.to_owned()), target.to_owned())
+                }
+                _ => {
+                    return (StatusCode::BAD_REQUEST, "not /http/sha256:<hex>/<url>\n")
+                        .into_response();
+                }
+            },
+            None => (None, rest),
+        };
         match Url::parse(&target) {
             Ok(url) if matches!(url.scheme(), "http" | "https") => {
-                self.serve_url(request, target, url, Tag::None, head).await
+                let pins = match pin {
+                    Some(pin) => vec![pin],
+                    None => self.pins.get(&url).to_vec(),
+                };
+                self.serve_url(request, target, url, Lookup::Plain, Some(&pins), head)
+                    .await
             }
             _ => (StatusCode::BAD_REQUEST, "not an absolute http(s) URL\n").into_response(),
         }
@@ -175,37 +224,59 @@ impl<S: Store> Proxy<S> {
 
     /// The content at `url`, which `target` writes as requested (the URL's
     /// mirror pointer is keyed by that spelling): fetched upstream outside
-    /// mirror-only mode, from the URL's pointer in the mirror when that fails
-    /// or in mirror-only mode. A miss answers `404` in mirror-only mode or
-    /// where upstream said the URL does not exist, `502` otherwise.
+    /// mirror-only mode, from the mirror when that fails or in mirror-only
+    /// mode. A miss answers `404` in mirror-only mode or where upstream said
+    /// the URL does not exist, `502` otherwise; `lookup` says whether a `404`
+    /// is a miss.
+    ///
+    /// `pins`, for `/http/`, holds the content to the SHA-256s the URL is
+    /// pinned to. Upstream content matching none of them is neither served
+    /// nor published, and the mirror is looked up by them rather than by the
+    /// URL's pointer; content of a URL pinned to nothing is served but never
+    /// published. Without `pins`, the content's consumer checks it (cargo
+    /// against `Cargo.lock`, Nix against signatures), and it is published as
+    /// fetched.
     async fn serve_url(
         self: &Arc<Self>,
         request: String,
         target: String,
         url: Url,
-        tag: Tag,
+        lookup: Lookup,
+        pins: Option<&[String]>,
         head: bool,
     ) -> Response {
         let mut upstream_not_found = false;
         if self.mode != Mode::MirrorOnly {
             match self.fetch_url(url.clone()).await {
+                Ok(content)
+                    if pins.is_some_and(|p| !p.is_empty() && !p.contains(&content.sha256)) =>
+                {
+                    tracing::warn!(%request, sha256 = %content.sha256, "upstream content does not match its pin; trying the mirror");
+                    self.record(Event::Mismatch {
+                        request: request.clone(),
+                        sha256: content.sha256.clone(),
+                    });
+                }
                 Ok(content) => {
                     tracing::info!(%request, sha256 = %content.sha256, "served from upstream");
                     self.record(Event::Served {
-                        request,
+                        request: request.clone(),
                         source: Source::Upstream,
                         sha256: content.sha256.clone(),
                         size: content.len,
                         key: blob_key("cache", &content.sha256),
                         url: Some(target.clone()),
                     });
-                    if self.mode == Mode::ReadWrite {
+                    if pins.is_some_and(<[String]>::is_empty) {
+                        self.record(Event::Unpinned { request });
+                    } else if self.mode == Mode::ReadWrite {
                         let this = self.clone();
                         let stored = content.clone();
-                        self.uploads
-                            .spawn(async move { this.store_url(&target, stored).await });
+                        self.uploads.spawn(async move {
+                            this.store_url(&target, stored).await;
+                        });
                     }
-                    return tag.apply(
+                    return lookup.apply(
                         &content,
                         serve(&content, "application/octet-stream", None, head).await,
                     );
@@ -233,7 +304,11 @@ impl<S: Store> Proxy<S> {
                 "upstream failed and not in the mirror",
             )
         };
-        match self.mirror_url(&target).await {
+        let found = match pins {
+            Some(pins) if !pins.is_empty() => self.mirror_pinned(pins).await,
+            _ => self.mirror_url(&target).await,
+        };
+        match found {
             Ok(Some((key, content))) => {
                 tracing::info!(%request, %key, "served from the mirror");
                 self.record(Event::Served {
@@ -244,10 +319,14 @@ impl<S: Store> Proxy<S> {
                     key,
                     url: Some(target),
                 });
-                tag.apply(
+                lookup.apply(
                     &content,
                     serve(&content, "application/octet-stream", None, head).await,
                 )
+            }
+            Ok(None) if lookup == Lookup::Optional && status == StatusCode::NOT_FOUND => {
+                self.record(Event::Absent { request });
+                (status, "absent\n").into_response()
             }
             Ok(None) => self.miss(request, missing.into(), (status, "miss\n").into_response()),
             Err(error) => self.miss(
@@ -259,7 +338,7 @@ impl<S: Store> Proxy<S> {
     }
 
     async fn fetch_url(&self, url: Url) -> anyhow::Result<Spooled> {
-        let response = self.client.get(url).send().await?.error_for_status()?;
+        let response = self.client.get(url)?.send().await?.error_for_status()?;
         self.spool.from_stream(response.bytes_stream()).await
     }
 
@@ -281,16 +360,20 @@ impl<S: Store> Proxy<S> {
     }
 
     /// Uploads `content` and points `url` at it, unless the pointer already
-    /// does.
-    async fn store_url(&self, url: &str, content: Spooled) {
+    /// does; whether the pointer names it afterwards.
+    async fn store_url(&self, url: &str, content: Spooled) -> bool {
         let hex = content.sha256.clone();
         if !self.store_blob(&hex, content).await {
-            return;
+            return false;
         }
         let key = url_key("cache", url);
-        if !self.uploads.claim(&format!("{key} {hex}")) {
-            return;
-        }
+        let claim = format!("{key} {hex}");
+        self.uploads.once(&claim, || self.point_url(key, hex)).await
+    }
+
+    /// Writes the pointer `key` naming `hex`, unless it already does; whether
+    /// it names `hex` afterwards.
+    async fn point_url(&self, key: String, hex: String) -> bool {
         match self.store.fetch(&key, &self.spool).await {
             Ok(Some(pointer)) => {
                 if pointer
@@ -301,7 +384,7 @@ impl<S: Store> Proxy<S> {
                     .and_then(|p| parse_hex_digest(&p))
                     == Some(hex.clone())
                 {
-                    return;
+                    return true;
                 }
             }
             Ok(None) => {}
@@ -310,14 +393,25 @@ impl<S: Store> Proxy<S> {
             }
         }
         match self.spool.from_bytes(hex.into_bytes()).await {
-            Ok(pointer) => {
-                self.put(key, pointer).await;
+            Ok(pointer) => self.put(key, pointer).await,
+            Err(error) => {
+                tracing::error!(error = format!("{error:#}"), "spooling a URL pointer");
+                false
             }
-            Err(error) => tracing::error!(error = format!("{error:#}"), "spooling a URL pointer"),
         }
     }
 
     // ── content ──────────────────────────────────────────────────────────
+
+    /// The content of the first of `pins` the mirror holds intact.
+    async fn mirror_pinned(&self, pins: &[String]) -> anyhow::Result<Option<(String, Spooled)>> {
+        for hex in pins {
+            if let Some(found) = self.mirror_blob(hex).await? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
 
     /// The content with SHA-256 `hex` from the first tier holding it intact.
     async fn mirror_blob(&self, hex: &str) -> anyhow::Result<Option<(String, Spooled)>> {
@@ -344,17 +438,18 @@ impl<S: Store> Proxy<S> {
     async fn store_blob(&self, hex: &str, content: Spooled) -> bool {
         debug_assert_eq!(content.sha256, hex);
         let key = blob_key("cache", hex);
-        if !self.uploads.claim(&key) {
-            return true;
-        }
-        match self.mirror_blob(hex).await {
-            Ok(Some(_)) => return true,
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(%key, error = format!("{error:#}"), "checking the mirror");
-            }
-        }
-        self.put(key, content).await
+        self.uploads
+            .once(&key.clone(), || async move {
+                match self.mirror_blob(hex).await {
+                    Ok(Some(_)) => return true,
+                    Ok(None) => {}
+                    Err(error) => {
+                        tracing::warn!(%key, error = format!("{error:#}"), "checking the mirror");
+                    }
+                }
+                self.put(key, content).await
+            })
+            .await
     }
 
     async fn put(&self, key: String, content: Spooled) -> bool {
@@ -647,13 +742,15 @@ impl<S: Store> Proxy<S> {
 }
 
 async fn handle<S: Store>(State(proxy): State<Arc<Proxy<S>>>, request: Request) -> Response {
-    let method = request.method();
+    let (parts, body) = request.into_parts();
+    let (method, path, query) = (&parts.method, parts.uri.path(), parts.uri.query());
+    if let Some(rest) = path.strip_prefix("/nix/upload/") {
+        return proxy.nix_upload(rest, method, body).await;
+    }
     if method != Method::GET && method != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
     let head = method == Method::HEAD;
-    let path = request.uri().path();
-    let query = request.uri().query();
     if path == "/-/health" {
         return "ok\n".into_response();
     }
@@ -671,15 +768,18 @@ async fn handle<S: Store>(State(proxy): State<Arc<Proxy<S>>>, request: Request) 
             .into_response();
     }
     if let Some(rest) = path.strip_prefix("/v2/") {
-        return proxy.oci(rest, query, request.headers(), head).await;
+        return proxy.oci(rest, query, &parts.headers, head).await;
     }
     if let Some(rest) = path.strip_prefix("/crates/") {
-        let host = request
-            .headers()
+        let host = parts
+            .headers
             .get(header::HOST)
             .and_then(|h| h.to_str().ok())
             .map(str::to_owned);
         return proxy.crates(rest, host.as_deref(), head).await;
+    }
+    if let Some(rest) = path.strip_prefix("/nix/") {
+        return proxy.nix(rest, head).await;
     }
     if let Some(rest) = path.strip_prefix("/http/") {
         let target = match query {
@@ -816,23 +916,25 @@ async fn manifest_media_type(content: &Spooled) -> String {
     }
 }
 
-/// Serves spooled content. Deliberately without `Last-Modified`, `ETag` or
-/// `Content-Disposition`: BuildKit takes an `ADD`ed file's name and time from
-/// those, and a response from the mirror must not differ from one from
-/// upstream in anything but where it came from.
-/// Whether a URL's content is served with an `ETag`.
+/// How a URL's content is served, and whether its absence is a miss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tag {
-    /// None: `ADD` keeps no header that varies between servers.
-    None,
-    /// `"<sha256>"`, the same from upstream and from the mirror. Cargo trusts
-    /// a cached sparse index file offline only if it was served with one.
-    Content,
+enum Lookup {
+    /// No header that varies between servers (`ADD` keeps them); absent is a
+    /// miss.
+    Plain,
+    /// With `ETag: "<sha256>"`, the same from upstream and from the mirror:
+    /// cargo trusts a cached sparse index file offline only if it was served
+    /// with one. Absent is a miss.
+    Tagged,
+    /// As [`Lookup::Plain`], but a URL that neither upstream nor the mirror
+    /// has is an answer, not a miss: a narinfo, asked for before Nix builds
+    /// what no substituter has.
+    Optional,
 }
 
-impl Tag {
+impl Lookup {
     fn apply(self, content: &Spooled, mut response: Response) -> Response {
-        if self == Tag::Content
+        if self == Lookup::Tagged
             && response.status() == StatusCode::OK
             && let Ok(value) = header::HeaderValue::from_str(&format!("\"{}\"", content.sha256))
         {
@@ -842,6 +944,10 @@ impl Tag {
     }
 }
 
+/// Serves spooled content. Deliberately without `Last-Modified`, `ETag` or
+/// `Content-Disposition`: BuildKit takes an `ADD`ed file's name and time from
+/// those, and a response from the mirror must not differ from one from
+/// upstream in anything but where it came from.
 async fn serve(
     content: &Spooled,
     content_type: &str,
@@ -858,26 +964,20 @@ async fn serve(
     let body = if head {
         Body::empty()
     } else {
-        match content.stream().await {
-            Ok(stream) => Body::from_stream(stream),
-            Err(error) => {
-                tracing::error!(%error, "opening spooled content");
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
-        }
+        Body::from_stream(content.stream())
     };
     response
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-/// Uploads in flight, and the keys already claimed for upload by this
-/// process (so concurrent requests for one input upload it once).
+/// Uploads in flight, and each key's upload by this process, so requests for
+/// one input upload it once.
 #[derive(Default)]
 struct Uploads {
     pending: AtomicUsize,
     idle: Notify,
-    claimed: std::sync::Mutex<HashSet<String>>,
+    claimed: std::sync::Mutex<HashMap<String, Arc<OnceCell<bool>>>>,
 }
 
 impl Uploads {
@@ -904,11 +1004,31 @@ impl Uploads {
         }
     }
 
-    fn claim(&self, key: &str) -> bool {
-        self.claimed
+    /// Runs `upload` for `key` unless this process already has: a request
+    /// while it runs waits for it, and every request shares its result. A
+    /// failed upload releases `key`, so a later request tries again.
+    async fn once<F>(&self, key: &str, upload: impl FnOnce() -> F) -> bool
+    where
+        F: Future<Output = bool>,
+    {
+        let cell = self
+            .claimed
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(key.to_owned())
+            .entry(key.to_owned())
+            .or_default()
+            .clone();
+        let done = *cell.get_or_init(upload).await;
+        if !done {
+            let mut claimed = self.claimed.lock().unwrap_or_else(|e| e.into_inner());
+            if claimed
+                .get(key)
+                .is_some_and(|held| Arc::ptr_eq(held, &cell))
+            {
+                claimed.remove(key);
+            }
+        }
+        done
     }
 }
 
@@ -931,5 +1051,28 @@ mod tests {
         assert_eq!(parse_oci_path("x/tags/list"), None);
         assert!(is_tag("sx2026.09.0"));
         assert!(!is_tag("-x"));
+    }
+
+    #[tokio::test]
+    async fn an_upload_runs_once_and_a_failed_one_runs_again() {
+        let uploads = Uploads::default();
+        let runs = AtomicUsize::new(0);
+        let run = |result: bool| {
+            let runs = &runs;
+            move || async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+                result
+            }
+        };
+        assert!(!uploads.once("k", run(false)).await);
+        // The failure released the key: the retry runs, and its success holds.
+        assert!(uploads.once("k", run(true)).await);
+        assert!(uploads.once("k", run(false)).await);
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        // Concurrent requests share one run and its result.
+        let (a, b) = tokio::join!(uploads.once("j", run(false)), uploads.once("j", run(true)));
+        assert_eq!((a, b), (false, false));
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
     }
 }

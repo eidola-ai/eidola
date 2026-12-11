@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 # Runs the build-input mirror proxy (crates/eidola-input-mirror) around a CI
-# job's BuildKit builds; see docs/contributing/build-input-mirror.md.
+# job's builds; see docs/contributing/build-input-mirror.md.
 #
-#   input-mirror.sh start   start the proxy in the background on
-#                           127.0.0.1:$INPUT_MIRROR_PORT and wait until it
-#                           answers
-#   input-mirror.sh stop    stop it (pending uploads finish first) and check
-#                           its record: any run fails if the proxy did not
-#                           stop cleanly, a mirror-only run also on any miss
+#   input-mirror.sh start       start the proxy in the background on
+#                               127.0.0.1:$INPUT_MIRROR_PORT and wait until it
+#                               answers
+#   input-mirror.sh nix         make it Nix's substituter, in place of
+#                               cache.nixos.org (other caches configured as
+#                               extra substituters stay)
+#   input-mirror.sh nix-upload  upload what the job's Nix builds fetched
+#                               themselves, when the proxy is read-write
+#   input-mirror.sh stop        stop it (pending uploads finish first) and
+#                               check its record: any run fails if the proxy
+#                               did not stop cleanly, a mirror-only run also
+#                               on any miss
 #
-# The binary is built beforehand, in a step that holds no mirror credential
-# (`cargo build --locked --release -p eidola-input-mirror`).
+# The binary is built beforehand, in a step that holds no mirror credential:
+# `cargo build --locked --release -p eidola-input-mirror`, or
+# `nix build .#eidola-input-mirror` with INPUT_MIRROR_BIN naming the result.
 #
 # The mode follows the ref, unless INPUT_MIRROR_MODE names one:
 #   - a v* tag:                 mirror-only (a release fetches nothing upstream)
@@ -23,7 +30,7 @@ set -euo pipefail
 
 port="${INPUT_MIRROR_PORT:-5055}"
 dir="${RUNNER_TEMP:?}/input-mirror"
-bin="${GITHUB_WORKSPACE:-.}/target/release/eidola-input-mirror"
+bin="${INPUT_MIRROR_BIN:-${GITHUB_WORKSPACE:-.}/target/release/eidola-input-mirror}"
 
 mode() {
   if [[ -n "${INPUT_MIRROR_MODE:-}" ]]; then
@@ -45,11 +52,17 @@ start() {
   # The binary is copied out of the workspace so nothing a build does to
   # target/ can affect the running proxy or the check that reads its record.
   install -m 0755 "$bin" "$dir/eidola-input-mirror"
+  # The SHA-256 each Containerfile fetch is pinned to, which BuildKit does
+  # not send: the proxy publishes `/http/` content only when it matches a pin
+  # (downloads on the runner name their own, `/http/sha256:<hex>/<url>`).
+  python3 -I "${GITHUB_WORKSPACE:-.}/scripts/check-containerfile-fetch.py" \
+    --pins "${GITHUB_WORKSPACE:-.}" >"$dir/pins"
   nohup "$dir/eidola-input-mirror" serve \
     --mode "$mode" \
     --port "$port" \
     --record "$dir/record.jsonl" \
     --work-dir "$dir/work" \
+    --pins "$dir/pins" \
     >"$dir/proxy.log" 2>&1 &
   pid=$!
   echo "$pid" >"$dir/pid"
@@ -105,11 +118,58 @@ stop() {
   exit "$failed"
 }
 
+# The system configuration, after whatever set its substituters before, so
+# this one wins. The daemon, which substitutes for the builds, reads that file
+# only when it starts, and clients do not forward what they read from it: it
+# is restarted. Other caches configured as extra substituters in the user's
+# configuration stay, which clients do forward.
+nix_substituter() {
+  echo "substituters = http://127.0.0.1:${port}/nix" | sudo tee -a /etc/nix/nix.conf >/dev/null
+  case "$(uname -s)" in
+    Linux) sudo systemctl restart nix-daemon.service ;;
+    Darwin) sudo launchctl kickstart -k system/org.nixos.nix-daemon ;;
+    *)
+      echo "::error::no way to restart the Nix daemon on $(uname -s)"
+      exit 1
+      ;;
+  esac
+  for _ in $(seq 1 30); do
+    if nix store info >/dev/null 2>&1; then
+      echo "Nix substituters: $(nix config show substituters)"
+      return 0
+    fi
+    sleep 1
+  done
+  echo "::error::the Nix daemon did not come back after its restart"
+  exit 1
+}
+
+# Content-addressed paths the builds fetched rather than substituted
+# (`eidola-input-mirror nix-uploads`), copied to the mirror through the
+# proxy's /nix/upload/, which takes only what it can check.
+nix_upload() {
+  if ! head -n 1 "$dir/record.jsonl" | grep -q '"mode":"read-write"'; then
+    echo "::warning::the input mirror proxy is not read-write; nothing uploaded"
+    return 0
+  fi
+  nix path-info --all --json >"$dir/nix-path-info.json"
+  nix flake archive --json --dry-run >"$dir/nix-flake-archive.json"
+  "$dir/eidola-input-mirror" nix-uploads \
+    --path-info "$dir/nix-path-info.json" \
+    --flake-archive "$dir/nix-flake-archive.json" >"$dir/nix-uploads.txt"
+  echo "uploading $(wc -l <"$dir/nix-uploads.txt" | tr -d ' ') store paths the builds fetched"
+  if [[ -s "$dir/nix-uploads.txt" ]]; then
+    xargs nix copy --to "http://127.0.0.1:${port}/nix/upload?compression=zstd" <"$dir/nix-uploads.txt"
+  fi
+}
+
 case "${1:-}" in
   start) start ;;
+  nix) nix_substituter ;;
+  nix-upload) nix_upload ;;
   stop) stop ;;
   *)
-    echo "usage: $0 start|stop" >&2
+    echo "usage: $0 start|nix|nix-upload|stop" >&2
     exit 2
     ;;
 esac

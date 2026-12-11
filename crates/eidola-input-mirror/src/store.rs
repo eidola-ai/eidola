@@ -13,7 +13,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
+use futures_util::StreamExt as _;
 use reqwest::{StatusCode, Url};
+use tokio::io::AsyncWriteExt as _;
 
 use crate::sigv4;
 use crate::spool::{Spool, Spooled};
@@ -29,6 +31,9 @@ pub trait Store: Send + Sync + 'static {
 
     /// Writes `content` at `key`.
     fn put(&self, key: &str, content: &Spooled) -> impl Future<Output = anyhow::Result<()>> + Send;
+
+    /// Whether an object is at `key`, without reading it.
+    fn exists(&self, key: &str) -> impl Future<Output = anyhow::Result<bool>> + Send;
 
     /// Whether [`Store::put`] can succeed at all (a public-read store without
     /// write credentials cannot).
@@ -109,6 +114,15 @@ impl Store for HttpStore {
         writer.put(&self.client, key, content).await
     }
 
+    async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+        let response = self.request(reqwest::Method::HEAD, key).await?;
+        match response.status() {
+            StatusCode::OK => Ok(true),
+            StatusCode::NOT_FOUND => Ok(false),
+            status => bail!("HEAD {key} on the mirror: {status}"),
+        }
+    }
+
     fn writable(&self) -> bool {
         self.writer.is_some()
     }
@@ -179,7 +193,7 @@ impl S3Writer {
                 },
                 &self.credentials,
             );
-            let body = reqwest::Body::wrap_stream(content.stream().await?);
+            let body = reqwest::Body::wrap_stream(content.stream());
             let result = client
                 .put(url.clone())
                 .header("authorization", authorization)
@@ -244,13 +258,23 @@ impl Store for DirStore {
         let path = self.path(key)?;
         let dir = path.parent().context("key has a directory")?;
         tokio::fs::create_dir_all(dir).await?;
-        let staged = tempfile::Builder::new()
+        let (file, staged) = tempfile::Builder::new()
             .prefix(".put-")
             .tempfile_in(dir)?
-            .into_temp_path();
-        tokio::fs::copy(content.path(), &staged).await?;
+            .into_parts();
+        let mut file = tokio::fs::File::from_std(file);
+        let mut stream = content.stream();
+        while let Some(chunk) = stream.next().await {
+            file.write_all(&chunk?).await?;
+        }
+        file.flush().await?;
+        drop(file);
         staged.persist(&path)?;
         Ok(())
+    }
+
+    async fn exists(&self, key: &str) -> anyhow::Result<bool> {
+        Ok(tokio::fs::try_exists(self.path(key)?).await?)
     }
 
     fn writable(&self) -> bool {

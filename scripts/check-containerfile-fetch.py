@@ -24,7 +24,12 @@ Unset, `CRATES` is empty and `cargo-fetch` is `cargo fetch`; CI sets it to the
 proxy's crates.io registry.
 
     scripts/check-containerfile-fetch.py [ROOT]   (default: the repository root)
+    scripts/check-containerfile-fetch.py --pins [ROOT]
     scripts/check-containerfile-fetch.py --self-test
+
+`--pins` prints each fetched URL with the SHA-256 its `--checksum` pins it to,
+one `<sha256> <url>` per line: the pins file the proxy holds Containerfile
+fetches to (its `--pins`), since BuildKit sends the proxy only the URL.
 
 Python 3 standard library only; no network, no Docker.
 """
@@ -109,14 +114,36 @@ def check_file(path, display):
     return errors
 
 
+def containerfiles(root):
+    return sorted(root.glob("oci/*/Containerfile")) + sorted(root.glob("scripts/*/Dockerfile"))
+
+
 def check(root):
-    files = sorted(root.glob("oci/*/Containerfile")) + sorted(root.glob("scripts/*/Dockerfile"))
+    files = containerfiles(root)
     if not files:
         return [f"no Containerfiles under {root}"]
     errors = []
     for path in files:
         errors += check_file(path, path.relative_to(root))
     return errors
+
+
+def pins(root):
+    """Sorted, distinct `(sha256, url)` pairs: every URL a Containerfile
+    fetches, with the SHA-256 of its `ADD`'s `--checksum`. Run after `check`,
+    which holds every such `ADD` to the template."""
+    found = set()
+    for path in containerfiles(root):
+        for _, instruction, _ in instructions(path.read_text()):
+            keyword, _, rest = instruction.partition(" ")
+            if keyword.upper() != "ADD" or "://" not in rest or rest.lstrip().startswith("["):
+                continue
+            words = rest.split()
+            checksums = [w.split(":", 1)[1] for w in words if CHECKSUM.match(w)]
+            for source in words:
+                if checksums and URL_SOURCE.match(source):
+                    found.add((checksums[0], source.removeprefix("${FETCH}")))
+    return sorted(found)
 
 
 GOOD = """FROM base AS fetch
@@ -154,6 +181,16 @@ BAD = {
 def self_test():
     h = "0" * 64
     failures = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "oci" / "x" / "Containerfile"
+        path.parent.mkdir(parents=True)
+        path.write_text(GOOD.format(h=h) + GOOD.format(h=h))
+        want = [(h, "https://example.org/a.tar.gz")]
+        if pins(Path(tmp)) != want:
+            failures += 1
+            print(f"FAIL: pins: expected {want}, got {pins(Path(tmp))}", file=sys.stderr)
+        else:
+            print("ok: pins")
     cases = [("the template", GOOD, True)] + [(name, text, False) for name, text in BAD.items()]
     for name, text, want_pass in cases:
         with tempfile.TemporaryDirectory() as tmp:
@@ -172,11 +209,20 @@ def self_test():
 def main(argv):
     if argv[1:] == ["--self-test"]:
         return self_test()
-    root = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parent.parent
+    args = argv[1:]
+    print_pins = args[:1] == ["--pins"]
+    if print_pins:
+        args = args[1:]
+    root = Path(args[0]) if args else Path(__file__).resolve().parent.parent
     errors = check(root)
     for error in errors:
         print(f"error: {error}", file=sys.stderr)
-    return 1 if errors else 0
+    if errors:
+        return 1
+    if print_pins:
+        for sha256, url in pins(root):
+            print(f"{sha256} {url}")
+    return 0
 
 
 if __name__ == "__main__":

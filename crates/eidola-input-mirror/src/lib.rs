@@ -7,17 +7,23 @@
 //! nothing more. It is not trusted: BuildKit verifies the `ADD` checksum and
 //! every image manifest and blob digest itself, and this proxy additionally
 //! refuses to serve or upload digest-addressed content whose bytes do not hash
-//! to the digest it was requested by.
+//! to the digest it was requested by, and publishes a URL's content only when
+//! it matches one of the URL's [`pins`].
 //!
-//! The proxy listens on `127.0.0.1` only and serves three interfaces:
+//! The proxy listens on `127.0.0.1` only, fetches upstream only from public
+//! addresses ([`destinations`]), and serves four interfaces:
 //!
 //! - `/http/<absolute URL>`, for Containerfile `ADD`s written as
-//!   `ADD --checksum=… ${FETCH}https://…`;
+//!   `ADD --checksum=… ${FETCH}https://…`, and `/http/sha256:<hex>/<URL>`
+//!   for downloads that name their pin;
 //! - the OCI distribution pull API (`/v2/…`), as a registry mirror for
 //!   `docker.io` that BuildKit is configured to try first;
 //! - crates.io's sparse registry (`/crates/…`), which the image builds fetch
 //!   their `Cargo.lock` through (`oci/cargo-fetch.sh`): packages by the
-//!   SHA-256 the lockfile pins, index files like `/http/` URLs.
+//!   SHA-256 the lockfile pins, index files like `/http/` URLs;
+//! - Nix binary caches (`/nix/…`): a substituter in front of cache.nixos.org,
+//!   and `/nix/upload/`, which takes the content-addressed paths a Nix build
+//!   fetched itself (`proxy::nix`).
 //!
 //! # Mirror layout
 //!
@@ -38,10 +44,12 @@
 //! - [`Mode::MirrorOnly`]: nothing is fetched upstream; a miss is an error.
 //!
 //! Digest-addressed content (image manifests and blobs, crates.io packages)
-//! is looked up in the mirror first. A `/http/` URL or a crates.io index file
-//! is fetched upstream first (outside mirror-only), so the URL pointer follows
-//! the URL's current content and a URL re-pinned to new bytes never serves
-//! the old ones; the mirror is the fallback when upstream fails.
+//! and Nix's archives, whose URLs never change what they serve, are looked
+//! up in the mirror first. A `/http/` URL, a crates.io index file or a
+//! narinfo is fetched upstream first (outside mirror-only), so the URL
+//! pointer follows the URL's current content and a URL re-pinned to new bytes
+//! never serves the old ones; the mirror is the fallback when upstream
+//! fails.
 //!
 //! # Records
 //!
@@ -53,6 +61,9 @@
 //! (and URL), which is everything a later step needs to copy a release's
 //! inputs from `cache/` into `release/`.
 
+pub mod destinations;
+pub mod nix_uploads;
+pub mod pins;
 pub mod proxy;
 pub mod record;
 pub mod registry;
@@ -60,6 +71,7 @@ pub mod sigv4;
 pub mod spool;
 pub mod store;
 
+pub use destinations::{Destinations, UpstreamClient};
 pub use proxy::{Mode, Proxy, Upstreams};
 
 /// The hex SHA-256 of `data`.
@@ -68,11 +80,18 @@ pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
     hex::encode(sha2::Sha256::digest(data.as_ref()))
 }
 
-/// The HTTP client every upstream and mirror request is made with: rustls
-/// over Eidola's RustCrypto provider and the Mozilla roots, bounded connect
-/// and per-read timeouts (a stalled upstream is abandoned for the mirror
-/// rather than waited on), and no overall timeout, since layers are large.
+/// The HTTP client the mirror's store is read and written with. Upstream
+/// requests use [`destinations::UpstreamClient`], which adds a destination
+/// policy to the same settings.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
+    Ok(client_builder()?.build()?)
+}
+
+/// Settings every client shares: rustls over Eidola's RustCrypto provider and
+/// the Mozilla roots, bounded connect and per-read timeouts (a stalled
+/// upstream is abandoned for the mirror rather than waited on), and no
+/// overall timeout, since layers are large.
+fn client_builder() -> anyhow::Result<reqwest::ClientBuilder> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls =
@@ -84,6 +103,5 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
         .tls_backend_preconfigured(tls)
         .connect_timeout(std::time::Duration::from_secs(20))
         .read_timeout(std::time::Duration::from_secs(60))
-        .user_agent(concat!("eidola-input-mirror/", env!("CARGO_PKG_VERSION")))
-        .build()?)
+        .user_agent(concat!("eidola-input-mirror/", env!("CARGO_PKG_VERSION"))))
 }

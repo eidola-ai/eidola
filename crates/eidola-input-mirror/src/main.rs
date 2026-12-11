@@ -1,5 +1,6 @@
 //! `eidola-input-mirror serve` runs the proxy; `eidola-input-mirror check`
-//! reads its record afterwards. See the library documentation and
+//! reads its record afterwards; `eidola-input-mirror nix-uploads` lists the
+//! store paths a Nix job uploads to it. See the library documentation and
 //! `docs/contributing/build-input-mirror.md`.
 
 use std::net::{Ipv4Addr, SocketAddr};
@@ -8,11 +9,12 @@ use std::sync::Arc;
 
 use anyhow::Context as _;
 use clap::{Args, Parser, Subcommand};
+use eidola_input_mirror::pins::Pins;
 use eidola_input_mirror::record::{self, Recorder};
 use eidola_input_mirror::sigv4::Credentials;
 use eidola_input_mirror::spool::Spool;
 use eidola_input_mirror::store::{DirStore, HttpStore, S3Writer, Store};
-use eidola_input_mirror::{Mode, Proxy, Upstreams};
+use eidola_input_mirror::{Destinations, Mode, Proxy, UpstreamClient, Upstreams};
 use reqwest::Url;
 
 #[derive(Parser)]
@@ -32,6 +34,16 @@ enum Command {
         /// The record `serve` wrote.
         #[arg(long)]
         record: PathBuf,
+    },
+    /// Print the store paths a job's Nix builds fetched themselves, which
+    /// `nix copy` uploads through `/nix/upload/`, one per line.
+    NixUploads {
+        /// The output of `nix path-info --all --json`.
+        #[arg(long)]
+        path_info: PathBuf,
+        /// The output of `nix flake archive --json --dry-run`.
+        #[arg(long)]
+        flake_archive: PathBuf,
     },
 }
 
@@ -61,10 +73,21 @@ struct ServeArgs {
     /// Where crates.io serves packages (`<URL><name>/<name>-<version>.crate`).
     #[arg(long, default_value = "https://static.crates.io/crates/")]
     crates_download: Url,
-    /// Directory for content in transit (default: a directory under the
-    /// system temporary directory).
+    /// The Nix binary cache the `/nix/` substituter fronts.
+    #[arg(long, default_value = "https://cache.nixos.org/")]
+    nix_cache: Url,
+    /// Directory for content in transit. One that does not exist is created
+    /// and removed on exit; an existing one must be owned by this user and
+    /// writable by no other, and is left in place (default: a new private
+    /// directory under the system temporary directory, removed on exit).
     #[arg(long)]
     work_dir: Option<PathBuf>,
+    /// The SHA-256 each `/http/` URL is pinned to where a request names no
+    /// pin of its own, one `<sha256> <url>` per line
+    /// (`scripts/check-containerfile-fetch.py --pins`). Content of a URL
+    /// pinned to nothing is served but never published.
+    #[arg(long)]
+    pins: Option<PathBuf>,
     #[command(flatten)]
     s3: S3Args,
 }
@@ -122,6 +145,23 @@ fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Serve(args) => tokio::runtime::Runtime::new()?.block_on(serve(*args)),
         Command::Check { record } => record::check(&record).map(drop),
+        Command::NixUploads {
+            path_info,
+            flake_archive,
+        } => {
+            let read = |path: &PathBuf| -> anyhow::Result<serde_json::Value> {
+                let text = std::fs::read_to_string(path)
+                    .with_context(|| format!("reading {}", path.display()))?;
+                serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+            };
+            for path in eidola_input_mirror::nix_uploads::select(
+                &read(&path_info)?,
+                &read(&flake_archive)?,
+            )? {
+                println!("{path}");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -129,16 +169,21 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     // Before anything is recorded, so a SIGTERM never finds the default
     // action (an exit without the record's clean-shutdown event).
     let shutdown = shutdown_signal()?;
-    let client = eidola_input_mirror::http_client()?;
-    let work_dir = args.work_dir.unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("eidola-input-mirror-{}", std::process::id()))
-    });
-    let spool = Spool::new(&work_dir)?;
+    let client = UpstreamClient::new(Destinations::public())?;
+    let spool = match &args.work_dir {
+        Some(dir) => Spool::new(dir)?,
+        None => Spool::private()?,
+    };
+    let pins = match &args.pins {
+        Some(path) => Pins::load(path)?,
+        None => Pins::default(),
+    };
     let recorder = Recorder::create(&args.record)?;
     let upstreams = Upstreams {
         registry: args.registry,
         crates_index: args.crates_index,
         crates_download: args.crates_download,
+        nix_cache: args.nix_cache,
     };
     let listener =
         tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, args.port)))
@@ -150,20 +195,22 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         Some(dir) => {
             let store = DirStore::new(dir);
             run(
-                args.mode, store, spool, client, upstreams, recorder, listener, addr, shutdown,
+                args.mode, store, spool, client, upstreams, pins, recorder, listener, addr,
+                shutdown,
             )
             .await
         }
         None => {
             let writer = args.s3.writer()?;
-            let store = HttpStore::new(args.mirror_url, client.clone(), writer);
+            let store =
+                HttpStore::new(args.mirror_url, eidola_input_mirror::http_client()?, writer);
             run(
-                args.mode, store, spool, client, upstreams, recorder, listener, addr, shutdown,
+                args.mode, store, spool, client, upstreams, pins, recorder, listener, addr,
+                shutdown,
             )
             .await
         }
     }?;
-    std::fs::remove_dir_all(&work_dir).ok();
     Ok(())
 }
 
@@ -172,14 +219,16 @@ async fn run<S: Store>(
     mode: Mode,
     store: S,
     spool: Spool,
-    client: reqwest::Client,
+    client: UpstreamClient,
     upstreams: Upstreams,
+    pins: Pins,
     recorder: Recorder,
     listener: tokio::net::TcpListener,
     addr: SocketAddr,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> anyhow::Result<()> {
-    let proxy = Arc::new(Proxy::new(mode, store, spool, client, upstreams, recorder));
+    let proxy =
+        Arc::new(Proxy::new(mode, store, spool, client, upstreams, recorder).with_pins(pins));
     tracing::info!(%addr, mode = %proxy.mode(), "listening");
     axum::serve(listener, proxy.clone().router())
         .with_graceful_shutdown(shutdown)
