@@ -1111,14 +1111,46 @@ pub fn derive_qwen4_host_pools(
     })
 }
 
+/// Why the node serves Qwen4 with the serial recurrence throughout instead of chunked
+/// prompt spans, or `None` when it runs them: they need the fast profile, a model of the
+/// chunked forward's DeltaNet widths, and a sizing whose blocks of at least two positions
+/// divide the 64-position chunk and whose step and prefill chunk each hold a chunk (the
+/// engine's conditions on a chunk grid).
+pub fn qwen4_serial_reason(qwen4: &Qwen4Config, sizing: &Sizing) -> Option<String> {
+    let grid = eidola_engine_cuda::qwen4::gdn_chunk::CHUNK;
+    if QWEN4_PROFILE != QwenProfile::Fast {
+        return Some("the exact profile".into());
+    }
+    if !chunked_widths(qwen4) {
+        return Some("the model's DeltaNet widths are not the chunked forward's".into());
+    }
+    if sizing.kv_block_size < 2 || !grid.is_multiple_of(sizing.kv_block_size) {
+        return Some(format!(
+            "{} ({}) does not divide the {grid}-position chunk in blocks of two or more",
+            env::KV_BLOCK_SIZE,
+            sizing.kv_block_size
+        ));
+    }
+    if sizing.max_batched_tokens < grid || sizing.max_prefill_chunk < grid {
+        return Some(format!(
+            "{} ({}) or {} ({}) is under the {grid}-position chunk",
+            env::MAX_BATCHED_TOKENS,
+            sizing.max_batched_tokens,
+            env::MAX_PREFILL_CHUNK,
+            sizing.max_prefill_chunk
+        ));
+    }
+    None
+}
+
 /// The Qwen4 CUDA executor's configuration from the node's measured one, with no device:
 /// one step shape (`MAX_SEQS` × `MAX_BATCHED_TOKENS`), as on the CPU executor; the pools
 /// from the device budget ([`derive_qwen4_pools`]) and the host tier's
 /// ([`derive_qwen4_host_pools`]); `DRAFT_TOKENS` drafts from the model's MTP layer; the live
 /// state strategy; the model's split BF16 projections; decode graphs as `graphs` says (the
-/// device must capture them, which the executor checks); in the fast profile, over a model
-/// of the chunked forward's DeltaNet widths, the chunked prompt spans with the serial
-/// recurrence overlapping them. A block size that is not a whole number of the indexer's
+/// device must capture them, which the executor checks); the chunked prompt spans with the
+/// serial recurrence overlapping them unless [`qwen4_serial_reason`] gives a reason not
+/// to, which it logs. A block size that is not a whole number of the indexer's
 /// groups is refused here, as the executor would.
 #[allow(clippy::too_many_arguments)]
 pub fn qwen4_config(
@@ -1145,7 +1177,14 @@ pub fn qwen4_config(
         )));
     }
     let dims = qwen4_dims(qwen4);
-    let hybrid = QWEN4_PROFILE == QwenProfile::Fast && chunked_widths(qwen4);
+    let serial = qwen4_serial_reason(qwen4, sizing);
+    if let Some(reason) = &serial {
+        tracing::info!(
+            reason,
+            "Qwen4 serves with the serial DeltaNet recurrence throughout"
+        );
+    }
+    let hybrid = serial.is_none();
     let pools = derive_qwen4_pools(&dims, kv_device_bytes, sizing)?;
     let host = derive_qwen4_host_pools(&dims, kv_host_bytes, sizing)?;
     Ok(Qwen4CudaExecutorConfig {
@@ -2853,5 +2892,68 @@ mod tests {
         )
         .unwrap();
         assert!(c.span_hybrid && c.dn_overlap);
+        assert_eq!(qwen4_serial_reason(&qwen4_released(), &sizing), None);
+    }
+
+    /// A sizing the chunk grid does not fit still boots, serving with the serial
+    /// recurrence throughout: blocks that do not divide the chunk, and a step or prefill
+    /// chunk under it.
+    #[test]
+    fn a_sizing_off_the_chunk_grid_serves_serially() {
+        let base = Sizing {
+            kv_block_size: 16,
+            max_model_len: 16_384,
+            max_seqs: 16,
+            max_batched_tokens: 2048,
+            max_prefill_chunk: 512,
+            draft_tokens: 3,
+            max_requests: 16,
+        };
+        for (sizing, want) in [
+            (
+                Sizing {
+                    kv_block_size: 128,
+                    ..base
+                },
+                env::KV_BLOCK_SIZE,
+            ),
+            (
+                Sizing {
+                    kv_block_size: 48,
+                    ..base
+                },
+                env::KV_BLOCK_SIZE,
+            ),
+            (
+                Sizing {
+                    max_batched_tokens: 48,
+                    ..base
+                },
+                env::MAX_BATCHED_TOKENS,
+            ),
+            (
+                Sizing {
+                    max_prefill_chunk: 32,
+                    ..base
+                },
+                env::MAX_PREFILL_CHUNK,
+            ),
+        ] {
+            let reason = qwen4_serial_reason(&qwen4_released(), &sizing)
+                .unwrap_or_else(|| panic!("{sizing:?}: no reason"));
+            assert!(reason.contains(want), "{sizing:?}: {reason}");
+            let c = qwen4_config(
+                &qwen4_released(),
+                &sizing,
+                80 << 30,
+                0,
+                CudaGraphs::On,
+                248_320,
+            )
+            .unwrap_or_else(|e| panic!("{sizing:?}: {e}"));
+            assert!(!c.span_hybrid && !c.dn_overlap, "{sizing:?}");
+        }
+        let reason = qwen4_serial_reason(&qwen4_tiny(), &base).expect("a reason");
+        assert!(reason.contains("widths"), "{reason}");
     }
 }
