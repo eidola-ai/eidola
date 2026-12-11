@@ -126,7 +126,7 @@ A release reaches clients in two steps:
 
 **`v0.1.0` starts the chain.** The `v0.0.x` releases predate the public ones and no client is installed from them, so a release they would precede names no previous release (`previous_release: null`). Such a release is attested by the release tool built from itself, its CI signature is checked against its own pin, and its attestation makes no claim about a previous release.
 
-The pin today is `https://github.com/eidola-ai/eidola/.github/workflows/sign-release.yml@refs/tags/v*`, a workflow that only signs, so nothing else a release runs can mint the identity. A signing workflow stays top-level, triggered by `v*` tags and never by `workflow_call`, because Fulcio's SAN names a reusable workflow's own file whoever calls it.
+The pin today is `https://github.com/eidola-ai/eidola/.github/workflows/sign-release.yml@refs/tags/v*`, a workflow that only signs, so nothing else a release runs can mint the identity. A signing workflow stays top-level, run on a `v*` tag (`artifacts.yml` dispatches it there once the release exists) and never by `workflow_call`, because Fulcio's SAN names a reusable workflow's own file whoever calls it. A dispatch and a tag push give the same SAN, this file at the tag.
 
 ### Changing attestation templates
 

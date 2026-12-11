@@ -1932,12 +1932,11 @@ jobs:
   #    (`scripts/check-manifest-determinism.sh`).
   #
   # Nothing here signs the manifest, and no job here holds `id-token: write`.
-  # Clients pin the identity of `sign-release.yml`, which waits for the
-  # release `release` creates and signs `artifact-manifest.json`; that wait
-  # is the one left across workflows, and `scripts/release-assets.sh
-  # wait-budget` holds its timeout above this file's path to `release` on
-  # every PR. `release.json` is assembled later, by a person dispatching
-  # `publish-release.yml` once the attestations are on the release.
+  # Clients pin the identity of `sign-release.yml`, which `dispatch-signing`
+  # starts on the tag once `release` has created the release, and which
+  # signs `artifact-manifest.json`. `release.json` is assembled later, by a
+  # person dispatching `publish-release.yml` once the attestations are on
+  # the release.
   #
   # To resume a tag's release, re-run the failed jobs: GitHub re-runs them
   # and the jobs that need them, and keeps the release already created.
@@ -2029,6 +2028,33 @@ jobs:
             "$RUNNER_TEMP/tinfoil-config.json" \
             "$RUNNER_TEMP/tinfoil-config.sha256" \
             "$RUNNER_TEMP"/tinfoil-inference-v*-manifest.json
+
+  # ── Start the manifest signing ───────────────────────────────────────────
+  # `sign-release.yml` signs only once the tag's release exists, and lives in
+  # a file of its own because clients pin its Fulcio identity, which names
+  # that file. A release created with this run's token triggers no workflow,
+  # but a dispatch does, so this starts it on the tag as soon as `release`
+  # has passed. Fulcio's SAN is that file at the tag whether a tag push or a
+  # dispatch started it, so the pin is unchanged.
+  #
+  # `actions: write` is what a dispatch needs, and it can also cancel or
+  # re-run workflows, so it is this job's only permission: no checkout, one
+  # command. Re-running this job signs the manifest again.
+  dispatch-signing:
+    name: Start the manifest signing
+    needs: release
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # dispatch sign-release.yml on the tag
+
+    steps:
+      - name: Dispatch sign-release.yml on the tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: gh workflow run sign-release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
 
   # ── Attach the measured files themselves ─────────────────────────────────
   # The signed manifest records a hash for every artifact and
