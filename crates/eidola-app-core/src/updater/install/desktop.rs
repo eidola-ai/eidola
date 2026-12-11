@@ -1058,12 +1058,34 @@ mod tests {
                 "\nWORK_ROOT=/var/tmp\n",
                 &format!("\nWORK_ROOT='{}'\n", self.work_root().display()),
             );
+            let script = replace_line(
+                script,
+                "\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\n",
+                &format!("\nPATH='{}'\n", self.tool_path().to_string_lossy()),
+            );
             Command::new("/bin/sh")
                 .args(["-c", &script, "eidola-install-update"])
                 .arg(package)
                 .arg(sha256)
                 .output()
                 .unwrap()
+        }
+
+        /// The tools the helper calls, from wherever this test finds them
+        /// (a Nix build sandbox has no `/usr/bin`), with a `sha256sum` made
+        /// from `shasum` where the host has only that.
+        fn tool_path(&self) -> std::ffi::OsString {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+            if !dirs.iter().any(|d| d.join("sha256sum").is_file()) {
+                let shim = self.dir.path().join("bin");
+                std::fs::create_dir_all(&shim).unwrap();
+                let tool = shim.join("sha256sum");
+                std::fs::write(&tool, "#!/bin/sh\nexec shasum -a 256 \"$@\"\n").unwrap();
+                std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+                dirs.insert(0, shim);
+            }
+            std::env::join_paths(dirs).unwrap()
         }
 
         fn left_nothing_behind(&self) -> bool {
