@@ -391,6 +391,15 @@ impl<E: Executor> Engine<E> {
                 self.spec.block_size
             ));
         }
+        // With blocks of one position a chunked span can reach the prompt's last position
+        // with one pending and a row there would draft; from two on, a chunked row never
+        // starts at the last position (it starts on the grid or at its span's start).
+        if self.spec.block_size < 2 {
+            return err(format!(
+                "a chunk grid ({g}) over blocks of {} position",
+                self.spec.block_size
+            ));
+        }
         if self.spec.window_chain.is_some() {
             return err("a chunk grid with a window chain".into());
         }

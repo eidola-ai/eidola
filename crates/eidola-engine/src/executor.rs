@@ -268,8 +268,8 @@
 //!
 //! # Chunked spans
 //!
-//! An executor may declare a chunk grid `G` ([`Executor::chunk_grid`], a multiple of the
-//! block size): it can run a row's recurrence chunked, in chunks of `G` positions, as well
+//! An executor may declare a chunk grid `G` ([`Executor::chunk_grid`], a multiple of a
+//! block size of at least two positions): it can run a row's recurrence chunked, in chunks of `G` positions, as well
 //! as serially. The two give different bits, so which positions run chunked is part of the
 //! request: its method map ([`crate::span`]), which the host derives from the request
 //! alone, keys the prefix cache by and passes per row as [`StepAux::chunked`]. The state at

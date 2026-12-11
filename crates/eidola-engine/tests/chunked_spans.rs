@@ -492,6 +492,17 @@ fn a_grid_needs_room_for_a_chunk() {
         sched_with(64, 64, false),
     );
     assert!(matches!(off, Err(ConfigError::Scheduler(_))));
+    // Blocks of one position: a chunked row could reach the prompt's last position with
+    // one pending, and draft.
+    let one = Engine::new(
+        MockExecutor::new(qspec(1, 1024, 16), MockConfig::default()).with_chunk_grid(16),
+        sched_with(64, 64, false),
+    );
+    assert!(
+        matches!(&one, Err(ConfigError::Scheduler(m)) if m.contains("blocks of 1")),
+        "{:?}",
+        one.as_ref().err()
+    );
 }
 
 #[test]
