@@ -36,7 +36,9 @@ name: Promote next to main
 #   * The push is non-force, so GitHub still rejects a non-fast-forward; the App
 #     can only ever advance `main` to a commit this job has verified.
 on:
-  issue_comment:
+  # No PR code is checked out or run; the commenter is gated on repository write
+  # access, and the App secrets live only on the main-only `promote` Environment.
+  issue_comment: # zizmor: ignore[dangerous-triggers] -- see the integrity model above
     types: [created]
 
 concurrency:
@@ -138,6 +140,12 @@ jobs:
           printf '%s\n' "$checks" | jq -r '.[] | "\(.bucket)\t\(.name)"'
           printf '%s\n' "$checks" | jq -e 'type == "array" and length > 0 and all(.[]; .bucket == "pass")' >/dev/null \
             || { echo "::error::required checks are not all green (each must pass; skipped, cancelled and pending do not)"; exit 1; }
+
+          # `gh pr checks` reports the PR's head at the time it runs, not $SHA.
+          # `next` only fast-forwards, so an unchanged head here means the
+          # checks above were $SHA's.
+          NOW="$(gh pr view "$PR" --repo "$REPO" --json headRefOid --jq .headRefOid)"
+          [ "$NOW" = "$SHA" ] || { echo "::error::next moved from $SHA to $NOW while checks were read; comment /promote again"; exit 1; }
 
           # Fast-forward main. force=false => the API refuses a non-fast-forward.
           gh api -X PATCH "repos/$REPO/git/refs/heads/main" \
