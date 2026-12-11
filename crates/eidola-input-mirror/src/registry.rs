@@ -15,6 +15,8 @@ use reqwest::{Method, StatusCode, Url};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 
+use crate::destinations::UpstreamClient;
+
 /// The manifest media types asked for when the client names none.
 pub const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
 application/vnd.oci.image.manifest.v1+json, \
@@ -23,7 +25,7 @@ application/vnd.docker.distribution.manifest.v2+json";
 
 pub struct Registry {
     base: Url,
-    client: reqwest::Client,
+    client: UpstreamClient,
     tokens: Mutex<HashMap<String, (String, Instant)>>,
 }
 
@@ -39,7 +41,7 @@ struct TokenResponse {
 
 impl Registry {
     /// `base` is the registry's URL (`https://registry-1.docker.io`).
-    pub fn new(base: Url, client: reqwest::Client) -> Self {
+    pub fn new(base: Url, client: UpstreamClient) -> Self {
         Self {
             base,
             client,
@@ -61,18 +63,18 @@ impl Registry {
         let accept = accept
             .cloned()
             .unwrap_or_else(|| HeaderValue::from_static(MANIFEST_ACCEPT));
-        let send = |token: Option<String>| {
+        let send = |token: Option<String>| -> anyhow::Result<_> {
             let mut request = self
                 .client
-                .request(method.clone(), url.clone())
+                .request(method.clone(), url.clone())?
                 .header(ACCEPT, accept.clone());
             if let Some(token) = token {
                 request = request.header(AUTHORIZATION, format!("Bearer {token}"));
             }
-            request.send()
+            Ok(request.send())
         };
 
-        let response = send(self.cached_token(&scope).await).await?;
+        let response = send(self.cached_token(&scope).await)?.await?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
@@ -83,7 +85,7 @@ impl Registry {
             .context("401 without a WWW-Authenticate challenge")?
             .to_owned();
         let token = self.fetch_token(&challenge, &scope).await?;
-        Ok(send(Some(token)).await?)
+        Ok(send(Some(token))?.await?)
     }
 
     async fn cached_token(&self, scope: &str) -> Option<String> {
@@ -111,7 +113,7 @@ impl Registry {
                 params.get("scope").map(String::as_str).unwrap_or(scope),
             );
         }
-        let response = self.client.get(url).send().await?;
+        let response = self.client.get(url)?.send().await?;
         if !response.status().is_success() {
             bail!("token service: {}", response.status());
         }

@@ -9,7 +9,8 @@
 //! refuses to serve or upload digest-addressed content whose bytes do not hash
 //! to the digest it was requested by.
 //!
-//! The proxy listens on `127.0.0.1` only and serves four interfaces:
+//! The proxy listens on `127.0.0.1` only, fetches upstream only from public
+//! addresses ([`destinations`]), and serves four interfaces:
 //!
 //! - `/http/<absolute URL>`, for Containerfile `ADD`s written as
 //!   `ADD --checksum=… ${FETCH}https://…`;
@@ -58,6 +59,7 @@
 //! (and URL), which is everything a later step needs to copy a release's
 //! inputs from `cache/` into `release/`.
 
+pub mod destinations;
 pub mod nix_uploads;
 pub mod proxy;
 pub mod record;
@@ -66,6 +68,7 @@ pub mod sigv4;
 pub mod spool;
 pub mod store;
 
+pub use destinations::{Destinations, UpstreamClient};
 pub use proxy::{Mode, Proxy, Upstreams};
 
 /// The hex SHA-256 of `data`.
@@ -74,11 +77,18 @@ pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
     hex::encode(sha2::Sha256::digest(data.as_ref()))
 }
 
-/// The HTTP client every upstream and mirror request is made with: rustls
-/// over Eidola's RustCrypto provider and the Mozilla roots, bounded connect
-/// and per-read timeouts (a stalled upstream is abandoned for the mirror
-/// rather than waited on), and no overall timeout, since layers are large.
+/// The HTTP client the mirror's store is read and written with. Upstream
+/// requests use [`destinations::UpstreamClient`], which adds a destination
+/// policy to the same settings.
 pub fn http_client() -> anyhow::Result<reqwest::Client> {
+    Ok(client_builder()?.build()?)
+}
+
+/// Settings every client shares: rustls over Eidola's RustCrypto provider and
+/// the Mozilla roots, bounded connect and per-read timeouts (a stalled
+/// upstream is abandoned for the mirror rather than waited on), and no
+/// overall timeout, since layers are large.
+fn client_builder() -> anyhow::Result<reqwest::ClientBuilder> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls =
@@ -90,6 +100,5 @@ pub fn http_client() -> anyhow::Result<reqwest::Client> {
         .tls_backend_preconfigured(tls)
         .connect_timeout(std::time::Duration::from_secs(20))
         .read_timeout(std::time::Duration::from_secs(60))
-        .user_agent(concat!("eidola-input-mirror/", env!("CARGO_PKG_VERSION")))
-        .build()?)
+        .user_agent(concat!("eidola-input-mirror/", env!("CARGO_PKG_VERSION"))))
 }

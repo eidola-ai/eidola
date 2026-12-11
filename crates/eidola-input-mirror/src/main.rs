@@ -13,7 +13,7 @@ use eidola_input_mirror::record::{self, Recorder};
 use eidola_input_mirror::sigv4::Credentials;
 use eidola_input_mirror::spool::Spool;
 use eidola_input_mirror::store::{DirStore, HttpStore, S3Writer, Store};
-use eidola_input_mirror::{Mode, Proxy, Upstreams};
+use eidola_input_mirror::{Destinations, Mode, Proxy, UpstreamClient, Upstreams};
 use reqwest::Url;
 
 #[derive(Parser)]
@@ -75,8 +75,9 @@ struct ServeArgs {
     /// The Nix binary cache the `/nix/` substituter fronts.
     #[arg(long, default_value = "https://cache.nixos.org/")]
     nix_cache: Url,
-    /// Directory for content in transit (default: a directory under the
-    /// system temporary directory).
+    /// Directory for content in transit, created if absent; an existing one
+    /// must be owned by this user and writable by no other (default: a new
+    /// private directory under the system temporary directory).
     #[arg(long)]
     work_dir: Option<PathBuf>,
     #[command(flatten)]
@@ -160,11 +161,11 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
     // Before anything is recorded, so a SIGTERM never finds the default
     // action (an exit without the record's clean-shutdown event).
     let shutdown = shutdown_signal()?;
-    let client = eidola_input_mirror::http_client()?;
-    let work_dir = args.work_dir.unwrap_or_else(|| {
-        std::env::temp_dir().join(format!("eidola-input-mirror-{}", std::process::id()))
-    });
-    let spool = Spool::new(&work_dir)?;
+    let client = UpstreamClient::new(Destinations::public())?;
+    let spool = match &args.work_dir {
+        Some(dir) => Spool::new(dir)?,
+        None => Spool::private()?,
+    };
     let recorder = Recorder::create(&args.record)?;
     let upstreams = Upstreams {
         registry: args.registry,
@@ -188,14 +189,17 @@ async fn serve(args: ServeArgs) -> anyhow::Result<()> {
         }
         None => {
             let writer = args.s3.writer()?;
-            let store = HttpStore::new(args.mirror_url, client.clone(), writer);
+            let store =
+                HttpStore::new(args.mirror_url, eidola_input_mirror::http_client()?, writer);
             run(
                 args.mode, store, spool, client, upstreams, recorder, listener, addr, shutdown,
             )
             .await
         }
     }?;
-    std::fs::remove_dir_all(&work_dir).ok();
+    if let Some(dir) = &args.work_dir {
+        std::fs::remove_dir_all(dir).ok();
+    }
     Ok(())
 }
 
@@ -204,7 +208,7 @@ async fn run<S: Store>(
     mode: Mode,
     store: S,
     spool: Spool,
-    client: reqwest::Client,
+    client: UpstreamClient,
     upstreams: Upstreams,
     recorder: Recorder,
     listener: tokio::net::TcpListener,
