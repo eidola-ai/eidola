@@ -251,6 +251,7 @@ impl QwenCpuExecutor {
             head_dim_qk: a.head_dim,
             head_dim_v: a.head_dim,
             tap_width: tap,
+            index_width: 0,
         };
         let mut layouts = vec![layout(attention.len(), 0)];
         if k > 0 {

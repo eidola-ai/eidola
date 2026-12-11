@@ -159,7 +159,8 @@ entries_json() {
         error("\($where): records \($metas) do not correspond one to one with entries \([$out[].meta])")
       else $out end'
 }
-mma_json() {
+# The opcodes of a cubin's SASS matching the extended regex $2, counted.
+opcode_json() {
   cuobjdump -sass "$1" >"$SCRATCH_DIR/sass.txt"
   # Opcode = first token after the address comment and any predicate guard,
   # without modifiers.
@@ -169,8 +170,16 @@ mma_json() {
          split(rest, tok, /[ .;]/)
          print tok[1]
        }' "$SCRATCH_DIR/sass.txt" |
-    grep -E '^(UTC|HMMA|QMMA|OMMA|IMMA|HGMMA|QGMMA)' | sort | uniq -c |
+    { grep -E "$2" || true; } | sort | uniq -c |
     awk '{ printf "{\"%s\": %d}\n", $2, $1 }' | jq -s 'add // {}'
+}
+mma_json() {
+  opcode_json "$1" '^(UTC|HMMA|QMMA|OMMA|IMMA|HGMMA|QGMMA)'
+}
+# Programmatic dependent launch: `griddepcontrol.wait` (ACQBULK) and
+# `griddepcontrol.launch_dependents` (PREEXIT).
+grid_json() {
+  opcode_json "$1" '^(ACQBULK|PREEXIT)$'
 }
 
 # For a source built without contraction: the floating-point instructions of
@@ -206,9 +215,11 @@ while IFS=$'\t' read -r name source profile arch; do
     --argjson entries "$entries" \
     --argjson meta "$(meta_json "$cubin")" \
     --argjson mma "$(mma_json "$cubin")" \
+    --argjson grid "$(grid_json "$cubin")" \
     --argjson float_ops "$float_ops" \
     '{name: $name, arch: $arch, source: $source, profile: $profile, file: $file,
-      sha256: $sha256, size: $size, entries: $entries, meta: $meta, mma_sass: $mma}
+      sha256: $sha256, size: $size, entries: $entries, meta: $meta, mma_sass: $mma,
+      grid_sass: $grid}
      + (if $float_ops == null then {} else {float_ops: $float_ops} end)' \
     >>"$kernels_json"
 done <"$SCRATCH_DIR/jobs.tsv"

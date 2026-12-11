@@ -136,6 +136,7 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
         watchdog,
     );
     let admission = Admission::new(4);
+    let preparing = Arc::new(tokio::sync::Semaphore::new(4));
     let state = Arc::new(AppState {
         model_id: common::MODEL_ID.into(),
         executor: "cpu",
@@ -146,7 +147,7 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
         salts: SaltDeriver::new(),
         engine: handle.clone(),
         admission: admission.clone(),
-        reading: Admission::new(4),
+        preparing: preparing.clone(),
         body_read_deadline: eidola_server_engine::http::BODY_READ_DEADLINE,
         overloaded: Default::default(),
         failed: Default::default(),
@@ -158,6 +159,7 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
         router: http::router(state),
         engine: handle.clone(),
         admission,
+        preparing,
         weights_hash: common::weights_hash().into(),
         engine_stopped: tokio::sync::oneshot::channel().1,
     })
@@ -234,6 +236,7 @@ fn run_one(handle: &EngineHandle, max_tokens: u32) -> bool {
                 sampling: SamplingParams::greedy(),
                 max_tokens,
                 required_cached_tokens: 0,
+                generated_spans: Vec::new(),
                 stop_token_ids: Vec::new(),
                 cache: CacheScope::Private,
             },

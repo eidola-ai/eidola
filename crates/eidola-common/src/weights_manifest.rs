@@ -11,9 +11,10 @@
 //! order. The weights hash is the SHA-256 of the manifest's bytes, in
 //! lowercase hex. `docs/model-identity.md` specifies it for reimplementation.
 //!
-//! **The covered names are the same for every architecture** ([`is_covered`]:
-//! the shards and [`COVERED_FILES`]), and the hash covers every covered file
-//! the directory holds, so one offline procedure computes it for any model.
+//! **The covered names are the same for every architecture** ([`is_covered_in`]:
+//! the shards, [`COVERED_FILES`], and [`TIKTOKEN_CONFIG_FILE`] beside a
+//! [`TIKTOKEN_FILE`]), and the hash covers every covered file the directory
+//! holds, so one offline procedure computes it for any model.
 //! What differs is which of them must be there: the files an architecture's
 //! node reads ([`required_files`]). A covered file it does not read (a
 //! template a compiled-in prompt encoder makes unnecessary, a shard of tensors
@@ -24,14 +25,25 @@ use crate::architecture::Architecture;
 /// The files the hash covers besides the shards (`*.safetensors`) when the
 /// directory holds them: the model's semantic files (`config.json`, the
 /// shard index) and the chat artifacts (tokenizer, template, generation
-/// defaults).
-pub const COVERED_FILES: [&str; 5] = [
+/// defaults, a tiktoken vocabulary).
+pub const COVERED_FILES: [&str; 6] = [
     "config.json",
     "model.safetensors.index.json",
     "tokenizer.json",
     "chat_template.jinja",
     "generation_config.json",
+    TIKTOKEN_FILE,
 ];
+
+/// A tiktoken vocabulary (Qwen4's tokenizer: its ranks, with its special
+/// tokens in [`TIKTOKEN_CONFIG_FILE`]).
+pub const TIKTOKEN_FILE: &str = "tiktoken.model";
+
+/// Covered only in a directory that holds [`TIKTOKEN_FILE`]: the special
+/// tokens and their ids that complete a tiktoken vocabulary. Beside a
+/// `tokenizer.json` it is a duplicate no node reads, and the hashes of the
+/// models published before it was covered leave it out.
+pub const TIKTOKEN_CONFIG_FILE: &str = "tokenizer_config.json";
 
 /// The files a MiMo-V2.6 or Qwen3.8 manifest must list besides its shards:
 /// the semantic file and the chat artifacts its node reads
@@ -61,6 +73,17 @@ pub const DEEPSEEK_V4_1_REQUIRED_FILES: [&str; 2] = ["config.json", "tokenizer.j
 pub const QWEN3_5_REQUIRED_FILES: [&str; 3] =
     ["config.json", "tokenizer.json", "chat_template.jinja"];
 
+/// The files a Qwen4 manifest must list besides its shards: the
+/// configuration, the generation defaults (its end-of-sequence ids and
+/// sampling defaults), and the tiktoken vocabulary with its special tokens.
+/// Its prompt encoder is compiled in, so its node reads no template.
+pub const QWEN4_REQUIRED_FILES: [&str; 4] = [
+    "config.json",
+    "generation_config.json",
+    TIKTOKEN_FILE,
+    TIKTOKEN_CONFIG_FILE,
+];
+
 /// The covered files a manifest of `architecture` must list besides its
 /// shards: those its node reads whatever else the directory holds.
 pub fn required_files(architecture: Architecture) -> &'static [&'static str] {
@@ -73,6 +96,7 @@ pub fn required_files(architecture: Architecture) -> &'static [&'static str] {
         }
         Architecture::DeepSeekV41Flash => &DEEPSEEK_V4_1_REQUIRED_FILES,
         Architecture::Qwen35Dense2B | Architecture::Qwen35Dense08B => &QWEN3_5_REQUIRED_FILES,
+        Architecture::Qwen4Moe35BA3B => &QWEN4_REQUIRED_FILES,
     }
 }
 
@@ -92,11 +116,18 @@ pub fn is_safe_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Whether the hash covers a file named `name` when the directory holds it:
-/// a shard, or one of [`COVERED_FILES`].
+/// Whether the hash covers a file named `name` in any directory that holds
+/// it: a shard, or one of [`COVERED_FILES`].
 pub fn is_covered(name: &str) -> bool {
     (name.len() > SHARD_SUFFIX.len() && name.ends_with(SHARD_SUFFIX))
         || COVERED_FILES.contains(&name)
+}
+
+/// Whether the hash covers a file named `name` in a directory that holds a
+/// [`TIKTOKEN_FILE`] (`holds_tiktoken`) or not: [`is_covered`], or
+/// [`TIKTOKEN_CONFIG_FILE`] beside a tiktoken vocabulary.
+pub fn is_covered_in(name: &str, holds_tiktoken: bool) -> bool {
+    is_covered(name) || (holds_tiktoken && name == TIKTOKEN_CONFIG_FILE)
 }
 
 /// Whether `digest` is a SHA-256 in lowercase hex.
@@ -130,8 +161,9 @@ pub fn canonical_manifest<'a>(
 
 /// The canonical manifest of a **complete** set of covered files of a model
 /// of `architecture`, given as `(file name, sha256 hex)` in any order: every
-/// name safe and covered, none repeated, every file [`required_files`] names
-/// present, at least one shard, every digest 64 lowercase hex digits.
+/// name safe and covered ([`is_covered_in`] a directory of these files),
+/// none repeated, every file [`required_files`] names present, at least one
+/// shard, every digest 64 lowercase hex digits.
 pub fn canonical_manifest_for<'a>(
     architecture: Architecture,
     files: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -143,16 +175,17 @@ pub fn canonical_manifest_for<'a>(
             return Err(ManifestError(format!("{} is listed twice", pair[0].0)));
         }
     }
+    let holds_tiktoken = sorted.iter().any(|(name, _)| *name == TIKTOKEN_FILE);
     for (name, digest) in &sorted {
         if !is_safe_name(name) {
             return Err(ManifestError(format!(
                 "{name:?} is not a safe file name ([A-Za-z0-9_][A-Za-z0-9._-]*)"
             )));
         }
-        if !is_covered(name) {
+        if !is_covered_in(name, holds_tiktoken) {
             return Err(ManifestError(format!(
-                "{name} is not a file the weights hash covers (a *{SHARD_SUFFIX} shard, or one \
-                 of {COVERED_FILES:?})"
+                "{name} is not a file the weights hash covers (a *{SHARD_SUFFIX} shard, one of \
+                 {COVERED_FILES:?}, or {TIKTOKEN_CONFIG_FILE} beside {TIKTOKEN_FILE})"
             )));
         }
         if !is_lower_hex_sha256(digest) {
@@ -287,9 +320,20 @@ mod tests {
                 ["config.json", "tokenizer.json", "chat_template.jinja"]
             );
         }
+        assert_eq!(
+            required_files(Architecture::Qwen4Moe35BA3B),
+            [
+                "config.json",
+                "generation_config.json",
+                "tiktoken.model",
+                "tokenizer_config.json"
+            ]
+        );
         for arch in Architecture::ALL {
-            for name in required_files(arch) {
-                assert!(is_covered(name), "{arch}: {name}");
+            let required = required_files(arch);
+            let holds_tiktoken = required.contains(&TIKTOKEN_FILE);
+            for name in required {
+                assert!(is_covered_in(name, holds_tiktoken), "{arch}: {name}");
             }
         }
         let text = canonical_manifest_for(ds, deepseek()).unwrap();
@@ -371,5 +415,58 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Qwen4 directory, as published: shards, the index, the
+    /// configuration, the generation defaults and the tiktoken vocabulary
+    /// with its special tokens; no `tokenizer.json` or template at its root.
+    fn qwen4() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("model-00001-of-00002.safetensors", A),
+            ("model-00002-of-00002.safetensors", A),
+            ("model.safetensors.index.json", A),
+            ("config.json", A),
+            ("generation_config.json", A),
+            ("tiktoken.model", A),
+            ("tokenizer_config.json", A),
+        ]
+    }
+
+    /// `tokenizer_config.json` is covered beside `tiktoken.model` and only
+    /// there: a Qwen4 manifest lists it, and every other directory's
+    /// manifest (so every hash published before it) stays as it was.
+    #[test]
+    fn the_tiktoken_config_is_covered_only_beside_a_tiktoken_vocabulary() {
+        let q4 = Architecture::Qwen4Moe35BA3B;
+        let text = canonical_manifest_for(q4, qwen4()).unwrap();
+        assert_eq!(text.lines().count(), 7);
+        assert!(text.contains("  tokenizer_config.json\n"));
+        let without = |name: &str| {
+            qwen4()
+                .into_iter()
+                .filter(|(n, _)| *n != name)
+                .collect::<Vec<_>>()
+        };
+        for required in QWEN4_REQUIRED_FILES {
+            assert!(
+                canonical_manifest_for(q4, without(required)).is_err(),
+                "{required}"
+            );
+        }
+        assert!(canonical_manifest_for(q4, without("model.safetensors.index.json")).is_ok());
+        // Without the vocabulary, its companion is not a covered file.
+        let err = canonical_manifest_for(
+            Architecture::MimoV26Flash,
+            without("tiktoken.model")
+                .into_iter()
+                .chain([("tokenizer.json", A), ("chat_template.jinja", A)]),
+        )
+        .unwrap_err();
+        assert!(err.0.contains("tokenizer_config.json"), "{err}");
+        assert!(is_covered("tiktoken.model"));
+        assert!(!is_covered("tokenizer_config.json"));
+        assert!(is_covered_in("tokenizer_config.json", true));
+        assert!(!is_covered_in("tokenizer_config.json", false));
+        assert!(!is_covered_in("README.md", true));
     }
 }

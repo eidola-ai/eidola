@@ -112,8 +112,8 @@ fn dense_logits_equal_the_reference_forward() {
 }
 
 /// The padded rung path (a decode rung's launch sequence over its table, as a graph
-/// records it, run directly: the host captures no graphs) against the CPU reference
-/// executor: the same scenarios, and rungs must have run.
+/// records it, run directly) against the CPU reference executor: the same scenarios, and
+/// rungs must have run.
 #[test]
 fn the_padded_rung_path_matches_the_reference() {
     use eidola_engine_cuda::qwen::{CudaGraphs, DecodePath};

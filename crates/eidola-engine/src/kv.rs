@@ -159,20 +159,32 @@
 //!   taken back from its entry and zeroed; the entry stays, its point no longer a hit.
 //!   Snapshots are ordered by when they were last attached, resumed from or released by
 //!   the sequence that left them, then by retention point: branch first, continuation
-//!   next, regeneration (where a client's declared prefix rests) last. Pressure on a KV
+//!   next, regeneration (where a client's declared prefix rests) last. A snapshot a
+//!   waiting request's hit would resume from is *awaited* ([`KvManager::await_snapshot`])
+//!   and reclaimed after every other: under a backlog the snapshot a queued request will
+//!   resume from is the least recently used of all, and taking it turns that request's
+//!   hit into a recomputation of its whole prompt. Pressure on a KV
 //!   pool demotes an entry's KV blocks alone, or evicts entries (their snapshots with
 //!   them), as it would without a state; pressure on the state's host tier zeroes the
 //!   least recently used host snapshot. No entry is evicted to make room for a state.
 //! - **Nonces.** A snapshot is handed to its entry rather than sealed with it, so its
 //!   nonce comes from its attachment, as a chain-covered block's does; within one
 //!   attachment the buffer is never written.
+//! - **Chunked spans.** With a chunk grid ([`crate::span`]) a sequence's cache keys carry
+//!   its positions' methods, a hit resumes only from a boundary legal under the
+//!   requester's own map (a chunked span's end is not a state of a request whose span runs
+//!   on), and branch and regeneration points are the last legal boundaries at or before
+//!   where they would be: the same number of snapshots, at most `grid - 1` positions
+//!   earlier. Rows end a chunked run only at legal boundaries, so every base, write and
+//!   continuation point is one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::executor::{Maintenance, Slot, StateRow, TableUpdate};
-use crate::hash::{BlockHash, extend_chain};
+use crate::hash::{BlockHash, extend_chain_with};
 use crate::kv_cipher::KvNonce;
 use crate::secret::{KvKey, Lineage};
+use crate::span::MethodMap;
 use crate::spec::{AttentionKind, Coverage, ModelSpec, NULL_BLOCK, NULL_STATE};
 
 /// Milliseconds on a monotonic clock supplied by the caller.
@@ -303,6 +315,44 @@ pub struct TierStats {
 
 type EntryId = u64;
 
+/// Hashes the keys of the cache's own maps: entry ids (a counter) and block hashes
+/// (digests under a salt no client knows), so no request can aim keys at one bucket and
+/// a flood-resistant hash buys nothing. A multiply-rotate over the key's words.
+#[derive(Clone, Copy, Default)]
+struct OwnKeys;
+
+impl std::hash::BuildHasher for OwnKeys {
+    type Hasher = OwnHasher;
+
+    fn build_hasher(&self) -> OwnHasher {
+        OwnHasher(0)
+    }
+}
+
+struct OwnHasher(u64);
+
+impl std::hash::Hasher for OwnHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for c in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..c.len()].copy_from_slice(c);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+    }
+
+    fn write_u64(&mut self, x: u64) {
+        self.0 = (self.0.rotate_left(5) ^ x).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    fn write_usize(&mut self, x: usize) {
+        self.write_u64(x as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// [`Pool::holder`] of a block no entry holds (entry ids start at 1).
 const NO_ENTRY: EntryId = 0;
 
@@ -358,7 +408,16 @@ struct Entry {
     /// Which retention point the snapshot is ([`RANK_BRANCH`] and the others): the order
     /// among snapshots last used at the same time.
     state_rank: u8,
+    /// Waiting requests whose hit would resume from the entry's snapshot
+    /// ([`KvManager::await_snapshot`]): while non-zero it is reclaimed after every
+    /// snapshot that is not awaited.
+    awaited: u32,
 }
+
+/// A waiting request's claim on the snapshot its hit would resume from, given back with
+/// [`KvManager::end_await`] when the request runs or ends.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AwaitedSnapshot(EntryId);
 
 /// A branch point's snapshot, reclaimed first among snapshots last used together.
 const RANK_BRANCH: u8 = 0;
@@ -396,6 +455,9 @@ struct SeqKv {
     deep_from: u32,
     /// With a recurrent state: its base, plan and retention.
     state: Option<SeqState>,
+    /// With a chunk grid: its method map, which its cache keys carry and its retention
+    /// points and hits respect.
+    methods: Option<MethodMap>,
 }
 
 /// A sequence's recurrent state as the host tracks it.
@@ -426,6 +488,11 @@ struct Chain {
     reach: u32,
 }
 
+/// The last boundary at or before block boundary `b` (in blocks) legal under `methods`.
+fn legal_block(methods: Option<&MethodMap>, bs: u32, b: u32) -> u32 {
+    methods.map_or(b, |m| m.legal_at_or_before(b * bs) / bs)
+}
+
 /// The paged KV manager. See the module documentation.
 #[derive(Debug)]
 pub struct KvManager {
@@ -437,8 +504,8 @@ pub struct KvManager {
     next_attachment: u64,
     policy: CachePolicy,
     pools: Vec<Pool>,
-    entries: HashMap<EntryId, Entry>,
-    map: HashMap<BlockHash, EntryId>,
+    entries: HashMap<EntryId, Entry, OwnKeys>,
+    map: HashMap<BlockHash, EntryId, OwnKeys>,
     lru: BTreeSet<(Millis, EntryId)>,
     next_entry: EntryId,
     seqs: HashMap<SeqId, SeqKv>,
@@ -471,6 +538,9 @@ pub struct KvManager {
     state: Option<usize>,
     /// State snapshots taken back from their entries to make room.
     stripped_states: u64,
+    /// Claims [`KvManager::await_snapshot`] made and [`KvManager::end_await`] has not
+    /// taken back, whether or not their entries remain.
+    claims: u64,
     /// States stored at release ([`Maintenance::SaveState`]).
     saved_states: u64,
     /// Entries dropped from the device pools to make room without a host tier.
@@ -497,8 +567,8 @@ impl KvManager {
                 .chain(spec.state.as_ref().map(|s| s.num_buffers))
                 .map(Pool::new)
                 .collect(),
-            entries: HashMap::new(),
-            map: HashMap::new(),
+            entries: HashMap::default(),
+            map: HashMap::default(),
             lru: BTreeSet::new(),
             next_entry: 1,
             seqs: HashMap::new(),
@@ -530,6 +600,7 @@ impl KvManager {
             kv_groups: spec.kv_groups.len(),
             state: spec.state_pool().map(|p| p as usize),
             stripped_states: 0,
+            claims: 0,
             saved_states: 0,
             evictions: 0,
         }
@@ -700,12 +771,31 @@ impl KvManager {
         prompt_len: u32,
         now: Millis,
     ) -> Option<u32> {
+        self.admit_with(id, lineage, retain, tokens, prompt_len, None, now)
+    }
+
+    /// [`KvManager::admit`] for a sequence with a method map ([`crate::span`]): its cache
+    /// keys carry its positions' methods, its hit resumes only from a boundary legal under
+    /// its map, and its branch and regeneration points are the last legal boundaries at or
+    /// before where they would be.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_with(
+        &mut self,
+        id: SeqId,
+        lineage: Lineage,
+        retain: bool,
+        tokens: &[u32],
+        prompt_len: u32,
+        methods: Option<MethodMap>,
+        now: Millis,
+    ) -> Option<u32> {
         assert!(!tokens.is_empty(), "a sequence needs at least one token");
         assert!(!self.seqs.contains_key(&id), "sequence admitted twice");
         let slot = self.free_slots.pop()?;
         self.reset_slot(slot);
         let groups = self.kv_groups;
         let bs = self.block_size;
+        let regen = legal_block(methods.as_ref(), bs, (prompt_len.max(1) - 1) / bs);
         let mut seq = SeqKv {
             slot,
             lineage,
@@ -724,17 +814,19 @@ impl KvManager {
                 base_len: 0,
                 plan: Vec::new(),
                 attached: Vec::new(),
-                regen: (prompt_len.max(1) - 1) / bs,
+                regen,
             }),
+            methods,
         };
 
         if self.policy.enabled {
-            let (mut hashes, mut chain, expired) = self.match_chain(&seq.lineage, tokens, now);
+            let (mut hashes, mut chain, expired) =
+                self.match_chain(&seq.lineage, tokens, seq.methods.as_ref(), Some(now));
             if let Some(eid) = expired {
                 self.remove_subtree(eid);
             }
-            let branch = chain.len() as u32;
-            let mut m = self.covered_hit(&chain);
+            let branch = legal_block(seq.methods.as_ref(), bs, chain.len() as u32);
+            let mut m = self.covered_hit(&chain, seq.methods.as_ref());
             if self.has_host_tier()
                 && let Some(&deepest) = chain.last()
             {
@@ -744,7 +836,7 @@ impl KvManager {
                 self.protect(deepest);
                 while m > 0 && !self.promote_hit(&chain, m) {
                     m -= 1;
-                    while m > 0 && !self.window_covered(&chain, m) {
+                    while m > 0 && !self.hit_at(&chain, m, seq.methods.as_ref()) {
                         m -= 1;
                     }
                 }
@@ -803,7 +895,6 @@ impl KvManager {
             // keyed sequence's entries outlive it, and only sliding groups need them.
             let sliding = self.attention.iter().any(|a| *a != AttentionKind::Full);
             if retain && (sliding || self.state.is_some()) {
-                let regen = (prompt_len.max(1) - 1) / bs;
                 let mut points: Vec<u32> = [branch, regen].into_iter().filter(|&p| p > m).collect();
                 points.sort_unstable();
                 points.dedup();
@@ -822,36 +913,93 @@ impl KvManager {
     /// mapped, promoted, decrypted or computed, so a request refused for a short hit
     /// leaves the cache exactly as it found it.
     pub fn lookup(&self, lineage: &Lineage, tokens: &[u32], now: Millis) -> u32 {
+        self.lookup_with(lineage, tokens, None, now)
+    }
+
+    /// [`KvManager::lookup`] for a sequence with a method map.
+    pub fn lookup_with(
+        &self,
+        lineage: &Lineage,
+        tokens: &[u32],
+        methods: Option<&MethodMap>,
+        now: Millis,
+    ) -> u32 {
         if !self.policy.enabled || tokens.is_empty() {
             return 0;
         }
-        let (_, chain, _) = self.match_chain(lineage, tokens, now);
-        self.covered_hit(&chain) * self.block_size
+        let (_, chain, _) = self.match_chain(lineage, tokens, methods, Some(now));
+        self.covered_hit(&chain, methods) * self.block_size
+    }
+
+    /// Marks the snapshot the hit [`KvManager::lookup`] would find for `tokens` resumes
+    /// from as awaited, for a request that waits to be admitted: it is then reclaimed
+    /// after every snapshot that is not. Returns the claim, `None` for a model without
+    /// state or a prompt with no hit. Expiry is not checked: an expired entry is only
+    /// ordered later until the next sweep removes it.
+    pub fn await_snapshot(&mut self, lineage: &Lineage, tokens: &[u32]) -> Option<AwaitedSnapshot> {
+        self.await_snapshot_with(lineage, tokens, None)
+    }
+
+    /// [`KvManager::await_snapshot`] for a sequence with a method map.
+    pub fn await_snapshot_with(
+        &mut self,
+        lineage: &Lineage,
+        tokens: &[u32],
+        methods: Option<&MethodMap>,
+    ) -> Option<AwaitedSnapshot> {
+        self.state?;
+        if !self.policy.enabled || tokens.is_empty() {
+            return None;
+        }
+        let (_, chain, _) = self.match_chain(lineage, tokens, methods, None);
+        let m = self.covered_hit(&chain, methods);
+        let eid = *chain.get((m as usize).checked_sub(1)?)?;
+        self.entries
+            .get_mut(&eid)
+            .expect("chain entry exists")
+            .awaited += 1;
+        self.claims += 1;
+        Some(AwaitedSnapshot(eid))
+    }
+
+    /// Gives back a claim [`KvManager::await_snapshot`] made (its entry may be gone).
+    pub fn end_await(&mut self, claim: AwaitedSnapshot) {
+        if let Some(e) = self.entries.get_mut(&claim.0) {
+            e.awaited -= 1;
+        }
+        self.claims -= 1;
+    }
+
+    /// Claims on snapshots not yet given back: one per waiting request that made one.
+    pub fn outstanding_claims(&self) -> u64 {
+        self.claims
     }
 
     /// The salted chain of `tokens`' full blocks before its last token, and the cached
-    /// entries it matches from the root, stopping at the first missing or expired one
-    /// (returned, for the caller to remove).
+    /// entries it matches from the root, stopping at the first missing one or, given a
+    /// time, the first expired one (returned, for the caller to remove).
     fn match_chain(
         &self,
         lineage: &Lineage,
         tokens: &[u32],
-        now: Millis,
+        methods: Option<&MethodMap>,
+        now: Option<Millis>,
     ) -> (Vec<BlockHash>, Vec<EntryId>, Option<EntryId>) {
         let bs = self.block_size;
         let cap_blocks = (tokens.len() as u32 - 1) / bs;
         let mut hashes = Vec::new();
-        extend_chain(
+        extend_chain_with(
             lineage.salt(),
             &tokens[..(cap_blocks * bs) as usize],
             bs as usize,
+            methods,
             &mut hashes,
         );
         let mut chain = Vec::new();
         let mut expired = None;
         for h in &hashes {
             let Some(&eid) = self.map.get(h) else { break };
-            if self.expired(eid, now) {
+            if now.is_some_and(|now| self.expired(eid, now)) {
                 expired = Some(eid);
                 break;
             }
@@ -861,13 +1009,19 @@ impl KvManager {
     }
 
     /// The longest hit, in blocks, along a matched `chain` whose every sliding window is
-    /// attached.
-    fn covered_hit(&self, chain: &[EntryId]) -> u32 {
+    /// attached, at a boundary legal under `methods`.
+    fn covered_hit(&self, chain: &[EntryId], methods: Option<&MethodMap>) -> u32 {
         let mut m = chain.len() as u32;
-        while m > 0 && !self.window_covered(chain, m) {
+        while m > 0 && !self.hit_at(chain, m, methods) {
             m -= 1;
         }
         m
+    }
+
+    /// Whether `m` blocks of `chain` are a hit for a sequence with `methods`: a legal
+    /// boundary under its map, its windows (and snapshot) attached.
+    fn hit_at(&self, chain: &[EntryId], m: u32, methods: Option<&MethodMap>) -> bool {
+        methods.is_none_or(|map| map.is_legal(m * self.block_size)) && self.window_covered(chain, m)
     }
 
     /// Ensures blocks are mapped for positions `[0, upto)` in every group, evicting cache
@@ -1175,10 +1329,11 @@ impl KvManager {
         // block covers (the executor contract), so a full block is final in every group.
         let sealable = computed / bs;
         if self.policy.enabled && !seq.chain_broken {
-            extend_chain(
+            extend_chain_with(
                 seq.lineage.salt(),
                 &tokens[..(sealable * bs) as usize],
                 bs as usize,
+                seq.methods.as_ref(),
                 &mut seq.hashes,
             );
             while (seq.entries.len() as u32) < sealable {
@@ -1762,7 +1917,7 @@ impl KvManager {
                     (b != NULL_STATE && idle).then_some((e.state_used, e.state_rank, eid, b))
                 })
                 .collect();
-            by_entries.sort_unstable();
+            by_entries.sort_unstable_by_key(|&v| (self.entries[&v.2].awaited > 0, v));
             assert_eq!(
                 self.state_victims(p, host),
                 by_entries,
@@ -2127,13 +2282,14 @@ impl KvManager {
                 self.pools[p].refs[b as usize] = 1;
                 return Some(b);
             }
-            let victims = self.state_victims(p, false);
-            let &(_, _, first, _) = victims.first()?;
+            let victims = self.state_victim_keys(p, false);
+            let &(_, _, _, first, _) = victims.iter().min()?;
             let demoted = self.has_host_tier()
                 && victims
                     .iter()
-                    .find(|v| self.settled_state(p, v.3))
-                    .is_some_and(|v| self.demote_state(p, v.2));
+                    .filter(|v| self.settled_state(p, v.4))
+                    .min()
+                    .is_some_and(|v| self.demote_state(p, v.3));
             if !demoted {
                 self.detach_block(first, p);
                 self.stripped_states += 1;
@@ -2142,18 +2298,30 @@ impl KvManager {
     }
 
     /// Idle snapshots on the device (`host` false) or the host tier, in the order they
-    /// are reclaimed: least recently used first, then by retention point, as
-    /// `(last use, rank, entry, buffer)`. None an admission is promoting into. Found
+    /// are reclaimed: those not awaited before those awaited, then least recently used
+    /// first, then by retention point, as `(last use, rank, entry, buffer)`. None an
+    /// admission is promoting into. Found
     /// through the pool's holders, so the cost is the state pool's size and not the
     /// cache's: few entries hold a snapshot.
     fn state_victims(&self, p: usize, host: bool) -> Vec<(Millis, u8, EntryId, u32)> {
+        let mut keys = self.state_victim_keys(p, host);
+        keys.sort_unstable();
+        keys.into_iter()
+            .map(|(_, used, rank, eid, b)| (used, rank, eid, b))
+            .collect()
+    }
+
+    /// [`Self::state_victims`] unordered, each with its reclaim order's key first (whether
+    /// it is awaited): the first reclaimed is the least, so a caller after one victim
+    /// takes the minimum rather than sorting them all.
+    fn state_victim_keys(&self, p: usize, host: bool) -> Vec<(bool, Millis, u8, EntryId, u32)> {
         let pool = &self.pools[p];
         let holders = if host {
             &self.host[p].holder
         } else {
             &pool.holder
         };
-        let mut out: Vec<_> = holders
+        holders
             .iter()
             .enumerate()
             .skip(1)
@@ -2162,11 +2330,15 @@ impl KvManager {
             })
             .filter_map(|(b, &eid)| {
                 let e = &self.entries[&eid];
-                (e.shield == 0).then_some((e.state_used, e.state_rank, eid, b as u32))
+                (e.shield == 0).then_some((
+                    e.awaited > 0,
+                    e.state_used,
+                    e.state_rank,
+                    eid,
+                    b as u32,
+                ))
             })
-            .collect();
-        out.sort_unstable();
-        out
+            .collect()
     }
 
     /// Whether an idle snapshot is ciphertext on the device as the next step begins.
@@ -2205,7 +2377,7 @@ impl KvManager {
                 self.pending_host_zero.remove(&(p as u32, h));
                 return Some(h);
             }
-            let &(_, _, eid, _) = self.state_victims(p, true).first()?;
+            let &(_, _, _, eid, _) = self.state_victim_keys(p, true).iter().min()?;
             self.detach_block(eid, p);
             self.tier.host_drops += 1;
         }
@@ -2796,6 +2968,7 @@ impl KvManager {
                 shield: 0,
                 state_used: now,
                 state_rank: RANK_BRANCH,
+                awaited: 0,
             },
         );
         self.map.insert(h, eid);
@@ -3185,6 +3358,95 @@ mod tests {
         kv.check_invariants();
         assert_eq!(kv.entries[&regen].state_used, 50);
         assert_eq!(kv.entries[&regen].state_rank, RANK_REGENERATION);
+    }
+
+    /// The snapshot demoted to make room is the first settled one in reclaim order. Two
+    /// conversations each leave a settled snapshot, the first released earlier; a third
+    /// lineage's first boundary then needs a buffer, and the earlier snapshot moves to
+    /// the host tier while the later one stays on the device.
+    #[test]
+    fn the_least_recently_used_snapshot_is_demoted() {
+        let spec = crate::mock::with_host_tier(crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0), 8);
+        let p = spec.state_pool().unwrap() as usize;
+        let mut kv = KvManager::new(&spec, CachePolicy::default());
+        let a: Vec<u32> = (0..13).collect();
+        let b: Vec<u32> = (100..113).collect();
+        let mut held = Vec::new();
+        for (id, l, tokens, at) in [(1, lineage(1), &a, 10), (2, lineage(2), &b, 20)] {
+            kv.admit(id, l, true, &tokens[..12], 13, at);
+            assert!(kv.allocate(id, 12));
+            assert!(kv.reserve_state(id, 12));
+            kv.commit(id, 12, tokens, at);
+            held.push(*kv.seqs[&id].entries.last().expect("a snapshot's entry"));
+            kv.release(id, Release::Finish, at);
+            kv.take_pending();
+        }
+        let c: Vec<u32> = (200..206).collect();
+        kv.admit(3, lineage(3), true, &c, 6, 30);
+        assert!(kv.allocate(3, 5));
+        assert!(kv.reserve_state(3, 5));
+        kv.check_invariants();
+        assert_eq!(kv.tier_stats().demoted_blocks, 1);
+        let (older, newer) = (&kv.entries[&held[0]], &kv.entries[&held[1]]);
+        assert!(older.blocks[p] == NULL_STATE && older.host[p] != NULL_STATE);
+        assert!(newer.blocks[p] != NULL_STATE && newer.host[p] == NULL_STATE);
+    }
+
+    /// A waiting request's snapshot is reclaimed after every snapshot no request awaits.
+    /// Two allocatable buffers: two conversations each leave one snapshot, the first
+    /// released earlier; a third lineage's first boundary then needs a buffer. The least
+    /// recently used snapshot goes, unless a request waiting to resume from it awaits it;
+    /// the other conversation's goes then, and the claim given back restores the order.
+    #[test]
+    fn an_awaited_snapshot_is_reclaimed_last() {
+        for awaited in [false, true] {
+            let spec = crate::mock::qwen_like_spec(32, 4, 64, 3, 4, 0);
+            let mut kv = KvManager::new(&spec, CachePolicy::default());
+            let a: Vec<u32> = (0..13).collect();
+            let b: Vec<u32> = (100..113).collect();
+            for (id, l, tokens, at) in [(1, lineage(1), &a, 10), (2, lineage(2), &b, 20)] {
+                kv.admit(id, l, true, &tokens[..12], 13, at);
+                assert!(kv.allocate(id, 12));
+                assert!(kv.reserve_state(id, 12));
+                kv.commit(id, 12, tokens, at);
+                kv.release(id, Release::Finish, at);
+                kv.take_pending();
+            }
+            assert_eq!(kv.lookup(&lineage(1), &a, 30), 12);
+            assert_eq!(kv.lookup(&lineage(2), &b, 30), 12);
+            let claim = if awaited {
+                kv.await_snapshot(&lineage(1), &a)
+            } else {
+                None
+            };
+            assert_eq!(claim.is_some(), awaited);
+            kv.check_invariants();
+
+            let c: Vec<u32> = (200..206).collect();
+            kv.admit(3, lineage(3), true, &c, 6, 30);
+            assert!(kv.allocate(3, 5));
+            assert!(kv.reserve_state(3, 5));
+            kv.check_invariants();
+            assert_eq!(kv.stripped_states(), 1);
+            let (kept, lost) = if awaited { (&a, &b) } else { (&b, &a) };
+            let (kept_l, lost_l) = if awaited { (1, 2) } else { (2, 1) };
+            assert_eq!(
+                kv.lookup(&lineage(kept_l), kept, 30),
+                12,
+                "awaited {awaited}"
+            );
+            assert_eq!(
+                kv.lookup(&lineage(lost_l), lost, 30),
+                0,
+                "awaited {awaited}"
+            );
+
+            if let Some(claim) = claim {
+                kv.end_await(claim);
+                assert!(kv.entries.values().all(|e| e.awaited == 0));
+                kv.check_invariants();
+            }
+        }
     }
 
     /// A state model rejects shapes the state cannot sit beside.

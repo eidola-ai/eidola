@@ -863,8 +863,8 @@ extern "C" __global__ void __launch_bounds__(kPermuteExperts)
 }
 EIDOLA_KERNEL_META(eidola_moe_permute_count, kPermuteExperts, 1, 1, 0, 1, 1, 1, 0);
 
-extern "C" __global__ void __launch_bounds__(kPermuteExperts)
-    eidola_moe_permute(int32_t* __restrict__ grouped_layout, int32_t* __restrict__ row_of,
+template <bool kWarpScan>
+__device__ __forceinline__ void moe_permute(int32_t* __restrict__ grouped_layout, int32_t* __restrict__ row_of,
                        const int32_t* __restrict__ topk_ids, const uint32_t* __restrict__ scratch,
                        uint32_t tokens, uint32_t top_k) {
   __shared__ uint32_t next[kPermuteWarps][kPermuteExperts];
@@ -895,15 +895,30 @@ extern "C" __global__ void __launch_bounds__(kPermuteExperts)
   }
   // Starts: an exclusive scan of the runs.
   const uint32_t rounded = (total + 127) / 128 * 128;
-  scan[e] = rounded;
-  __syncthreads();
-  for (uint32_t d = 1; d < kPermuteExperts; d *= 2) {
-    const uint32_t add = e >= d ? scan[e - d] : 0;
+  uint32_t start;
+  if constexpr (kWarpScan) {
+    uint32_t sum = rounded;
+#pragma unroll
+    for (uint32_t d = 1; d < 32; d <<= 1) {
+      const uint32_t add = __shfl_up_sync(0xffffffffu, sum, d);
+      if (lane >= d) sum += add;
+    }
+    if (lane == 31) scan[warp] = sum;
     __syncthreads();
-    scan[e] += add;
+    start = sum - rounded;
+#pragma unroll
+    for (uint32_t w = 0; w < kPermuteWarps; ++w) if (w < warp) start += scan[w];
+  } else {
+    scan[e] = rounded;
     __syncthreads();
+    for (uint32_t d = 1; d < kPermuteExperts; d *= 2) {
+      const uint32_t add = e >= d ? scan[e - d] : 0;
+      __syncthreads();
+      scan[e] += add;
+      __syncthreads();
+    }
+    start = scan[e] - rounded;
   }
-  const uint32_t start = scan[e] - rounded;
   if (b == 0) grouped_layout[e] = static_cast<int32_t>(start + total);
 #pragma unroll
   for (uint32_t w = 0; w < kPermuteWarps; ++w) next[w][e] += start + before;
@@ -920,7 +935,22 @@ extern "C" __global__ void __launch_bounds__(kPermuteExperts)
     __syncwarp();
   }
 }
+// Integer prefix sums use warp shuffles and one shared warp-total barrier.
+extern "C" __global__ void __launch_bounds__(kPermuteExperts)
+    eidola_moe_permute(int32_t* grouped_layout, int32_t* row_of,
+                       const int32_t* topk_ids, const uint32_t* scratch,
+                       uint32_t tokens, uint32_t top_k) {
+  moe_permute<true>(grouped_layout, row_of, topk_ids, scratch, tokens, top_k);
+}
 EIDOLA_KERNEL_META(eidola_moe_permute, kPermuteExperts, 1, 1, 0, 1, 1, 1, 0);
+
+extern "C" __global__ void __launch_bounds__(kPermuteExperts)
+    eidola_moe_permute_reference(int32_t* grouped_layout, int32_t* row_of,
+                                 const int32_t* topk_ids, const uint32_t* scratch,
+                                 uint32_t tokens, uint32_t top_k) {
+  moe_permute<false>(grouped_layout, row_of, topk_ids, scratch, tokens, top_k);
+}
+EIDOLA_KERNEL_META(eidola_moe_permute_reference, kPermuteExperts, 1, 1, 0, 1, 1, 1, 0);
 
 // Gather f32 token rows into DeepGEMM's FP8 A with packed UE8M0 scales:
 // a [rows][K], sf (see sfa_index). Every routed (token, slot) pair i gets

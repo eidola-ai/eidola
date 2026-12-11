@@ -9,18 +9,21 @@
 //! * every `*.safetensors` file in the directory (the shards);
 //! * `config.json`, and `model.safetensors.index.json` when present (the model crate's
 //!   semantic files, which decide how the shards are read);
-//! * `tokenizer.json`, `chat_template.jinja` and `generation_config.json` when present
+//! * `tokenizer.json`, `chat_template.jinja`, `generation_config.json` and
+//!   `tiktoken.model` when present, and `tokenizer_config.json` beside a `tiktoken.model`
 //!   (the chat artifacts, which decide the prompt, the EOS ids and the default sampling).
 //!
 //! The names are `eidola_common::weights_manifest`'s, the same for every architecture;
 //! which of them must be present is the served architecture's
 //! (`weights_manifest::required_files`): MiMo-V2.6 and Qwen3.8 read all three chat
 //! artifacts; Qwen3.5 reads its template and tokenizer and its EOS id from `config.json`
-//! (its checkpoints ship no generation config); and
+//! (its checkpoints ship no generation config);
 //! DeepSeek-V4.1 encodes its prompt with a compiled-in encoder and reads its EOS id from
-//! `config.json`, so it needs only the tokenizer. Qwen3.5 and DeepSeek-V4.1 read
-//! `generation_config.json` when there is one. A covered file the node does not read is
-//! hashed all the same.
+//! `config.json`, so it needs only the tokenizer; and Qwen4 encodes its prompt with a
+//! compiled-in encoder over its tiktoken vocabulary (`tiktoken.model` and its special
+//! tokens in `tokenizer_config.json`) and reads its EOS ids and sampling defaults from
+//! `generation_config.json`. Qwen3.5 and DeepSeek-V4.1 read `generation_config.json` when
+//! there is one. A covered file the node does not read is hashed all the same.
 //!
 //! The **manifest** is one line per file, `<sha256 hex, lowercase>  <file name>\n` (two
 //! spaces, as `sha256sum` prints), sorted by file name in byte order. The weights hash is
@@ -28,9 +31,12 @@
 //!
 //! ```sh
 //! LC_ALL=C ls *.safetensors config.json model.safetensors.index.json \
-//!     tokenizer.json chat_template.jinja generation_config.json 2>/dev/null \
+//!     tokenizer.json chat_template.jinja generation_config.json tiktoken.model 2>/dev/null \
 //!   | LC_ALL=C sort | xargs sha256sum | sha256sum
 //! ```
+//!
+//! with `tokenizer_config.json` added to the list in a directory that holds a
+//! `tiktoken.model`.
 //!
 //! Every name in the manifest is a **safe name**: ASCII letters, digits, `.`, `_` and `-`,
 //! not starting with `.` or `-` (`model-00001-of-00002.safetensors`). A shard named
@@ -49,47 +55,62 @@
 //! configuration the model crate parses (`qwen_architecture`): FP8 weights are
 //! Qwen3.8-27B and BF16 ones Qwen3.5-2B or -0.8B when every dimension is that model's,
 //! a synthetic dev model only on a `dev-writable` node and narrower than every released
-//! one, and refused otherwise; and anything else is read as MiMo-V2.6, whose
-//! configuration parser refuses what it is not.
+//! one, and refused otherwise; `qwen4_moe` is Qwen4-35B-A3B when every dimension is its
+//! (`qwen4_architecture`), or a synthetic dev model only on a `dev-writable` node and
+//! narrower than it; and anything else is read as MiMo-V2.6, whose configuration parser
+//! refuses what it is not.
 //!
 //! What is loaded depends on the executor: the CPU executor runs the reference model,
 //! built here (MiMo's dequantised to f32; DeepSeek's from the model crate's DeepSeek
 //! loader); the CUDA executor copies the checkpoint to the device as stored, from the
 //! same verified mapping ([`LoadedModel::store`]), so no reference model is built. Qwen3.8's
-//! reference model keeps its large weights in that mapping and decodes only its small
-//! ones, and both of its executors are built from it.
+//! and Qwen4's reference models keep their large weights in that mapping and decode only
+//! their small ones, and both of each one's executors are built from it.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use eidola_common::architecture::{
-    Architecture, HybridDims, QWEN35_2B_DIMS, QWEN35_08B_DIMS, QWEN38_DIMS,
+    Architecture, HybridDims, QWEN4_35B_A3B_DIMS, QWEN35_2B_DIMS, QWEN35_08B_DIMS, QWEN38_DIMS,
+    SparseMoeDims,
 };
-use eidola_common::weights_manifest;
+use eidola_common::weights_manifest::{self, TIKTOKEN_CONFIG_FILE, TIKTOKEN_FILE};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine_chat::mimo::template::CHAT_TEMPLATE_FILE;
 use eidola_engine_chat::mimo::{ChatTemplate, MimoTokenizer};
 use eidola_engine_chat::qwen;
+use eidola_engine_chat::qwen4::Qwen4Tokenizer;
 use eidola_engine_chat::tokenizer::{CONFIG_FILE, GENERATION_CONFIG_FILE, TOKENIZER_FILE};
 use eidola_engine_chat::{ChatFormat, Tokenizer};
 use eidola_engine_model::deepseek::{DsConfig, DsLoadOptions, DsModel, DsWeights};
 use eidola_engine_model::mimo::{LoadOptions, ModelConfig, ModelWeights, ReferenceModel};
 use eidola_engine_model::qwen::config::LayerKind;
 use eidola_engine_model::qwen::{QwenConfig, QwenModel, QwenWeights, WeightFormat};
+use eidola_engine_model::qwen4::{Qwen4Config, Qwen4Model, Qwen4Weights};
 use eidola_engine_model::safetensors::{SEMANTIC_FILES, WeightSet};
 use sha2::{Digest, Sha256};
 
 use crate::config::{ExecutorKind, WeightsStorage};
 
-/// The chat artifacts the weights hash covers besides the model crate's files.
-pub const CHAT_FILES: [&str; 3] = [TOKENIZER_FILE, CHAT_TEMPLATE_FILE, GENERATION_CONFIG_FILE];
+/// The chat artifacts the weights hash covers besides the model crate's files, in any
+/// directory that holds them; and [`TIKTOKEN_CONFIG_FILE`] beside a [`TIKTOKEN_FILE`]
+/// (`weights_manifest::is_covered_in`).
+pub const CHAT_FILES: [&str; 4] = [
+    TOKENIZER_FILE,
+    CHAT_TEMPLATE_FILE,
+    GENERATION_CONFIG_FILE,
+    TIKTOKEN_FILE,
+];
 
 /// `config.json`'s `model_type` for DeepSeek-V4.1.
 pub const DEEPSEEK_V4_1_MODEL_TYPE: &str = "deepseek_v41";
 
 /// `config.json`'s `model_type` for Qwen3.8 and Qwen3.5 (Transformers' `qwen3_5`).
 pub const QWEN3_5_MODEL_TYPE: &str = "qwen3_5";
+
+/// `config.json`'s `model_type` for Qwen4.
+pub const QWEN4_MODEL_TYPE: &str = "qwen4_moe";
 
 /// A tensor of DeepSeek-V4.1's Engram compressed-vocabulary map (one `int32` or `int64`
 /// per token id). The node derives the map from the tokenizer, as the reference does
@@ -228,6 +249,14 @@ pub enum Served {
         model: Arc<QwenModel>,
         template: qwen::ChatTemplate,
     },
+    /// Qwen4-35B-A3B, text only: the reference model over the verified mapping (its large
+    /// weights left there, as both executors read them) and its tiktoken tokenizer. The
+    /// prompt encoder and output parser are compiled into the chat crate
+    /// (`eidola_engine_chat::qwen4`).
+    Qwen4 {
+        model: Arc<Qwen4Model>,
+        tokenizer: Arc<Qwen4Tokenizer>,
+    },
 }
 
 /// The model this node serves, verified against its expected weights hash and loaded.
@@ -241,7 +270,9 @@ pub struct LoadedModel {
     served: Served,
     /// The verified shards, memory-mapped.
     store: Arc<WeightSet>,
-    tokenizer: Tokenizer,
+    /// The text tokenizer (`tokenizer.json`); `None` for Qwen4, whose tokenizer is
+    /// [`Served::Qwen4`]'s.
+    tokenizer: Option<Tokenizer>,
     defaults: GenerationDefaults,
 }
 
@@ -306,7 +337,7 @@ impl LoadedModel {
         // Every chat artifact the directory holds is hashed (and read once, from the
         // bytes hashed); which of them the architecture needs is checked after the hash.
         let mut chat: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
-        for name in CHAT_FILES {
+        for name in CHAT_FILES.into_iter().chain([TIKTOKEN_CONFIG_FILE]) {
             if !inventory.others.iter().any(|n| n == name) {
                 continue;
             }
@@ -375,7 +406,7 @@ impl LoadedModel {
                         token_map,
                         model,
                     },
-                    tokenizer,
+                    Some(tokenizer),
                     defaults,
                 )
             }
@@ -422,7 +453,37 @@ impl LoadedModel {
                         model: Arc::new(QwenModel::new(weights)),
                         template,
                     },
-                    tokenizer,
+                    Some(tokenizer),
+                    defaults,
+                )
+            }
+            Architecture::Qwen4Moe35BA3B => {
+                let config = eidola_engine_model::qwen4::config_of(&store)
+                    .map_err(|e| ModelError(format!("config.json: {e}")))?;
+                // The tokenizer refuses a vocabulary or special tokens other than the
+                // pinned ones; the end-of-sequence ids are the generation config's.
+                let tokenizer = Qwen4Tokenizer::from_bytes(
+                    &chat[TIKTOKEN_FILE],
+                    &chat[TIKTOKEN_CONFIG_FILE],
+                    &chat[GENERATION_CONFIG_FILE],
+                )
+                .map_err(|e| ModelError(e.to_string()))?;
+                let defaults = GenerationDefaults::parse(&chat[GENERATION_CONFIG_FILE])?;
+                if tokenizer.vocab_size() > config.vocab_size {
+                    return Err(ModelError(format!(
+                        "the tokenizer defines {} ids but the model's head has only {} rows",
+                        tokenizer.vocab_size(),
+                        config.vocab_size
+                    )));
+                }
+                let weights = Qwen4Weights::load(store.clone(), config)
+                    .map_err(|e| ModelError(format!("cannot load the weights: {e}")))?;
+                (
+                    Served::Qwen4 {
+                        model: Arc::new(Qwen4Model::new(weights)),
+                        tokenizer: Arc::new(tokenizer),
+                    },
+                    None,
                     defaults,
                 )
             }
@@ -466,7 +527,7 @@ impl LoadedModel {
                         reference,
                         template,
                     },
-                    tokenizer,
+                    Some(tokenizer),
                     defaults,
                 )
             }
@@ -502,12 +563,14 @@ impl LoadedModel {
         &self.served
     }
 
-    /// The chat format of the architecture served.
-    pub fn format(&self) -> ChatFormat {
+    /// The chat format of the architecture served; `None` for Qwen4, whose format is the
+    /// chat crate's `qwen4` module, outside [`ChatFormat`].
+    pub fn format(&self) -> Option<ChatFormat> {
         match &self.served {
-            Served::Mimo { .. } => ChatFormat::MimoV2_6,
-            Served::DeepSeek { .. } => ChatFormat::DeepSeekV4_1,
-            Served::Qwen { template, .. } => template.kind().format(),
+            Served::Mimo { .. } => Some(ChatFormat::MimoV2_6),
+            Served::DeepSeek { .. } => Some(ChatFormat::DeepSeekV4_1),
+            Served::Qwen { template, .. } => Some(template.kind().format()),
+            Served::Qwen4 { .. } => None,
         }
     }
 
@@ -517,6 +580,7 @@ impl LoadedModel {
             Served::Mimo { config, .. } => config.max_position_embeddings,
             Served::DeepSeek { config, .. } => config.max_positions.unwrap_or(usize::MAX),
             Served::Qwen { model, .. } => model.config().max_position_embeddings,
+            Served::Qwen4 { model, .. } => model.config().max_position_embeddings,
         };
         u32::try_from(n).unwrap_or(u32::MAX)
     }
@@ -527,9 +591,9 @@ impl LoadedModel {
     /// models' vision placeholders sit among their added tokens, so the whole vocabulary
     /// is sampleable.
     pub fn sampleable_vocab_size(&self) -> u32 {
-        let vocab = self.tokenizer.vocab_size() as u32;
+        let vocab = self.vocab_size() as u32;
         match &self.served {
-            Served::Mimo { .. } | Served::Qwen { .. } => vocab,
+            Served::Mimo { .. } | Served::Qwen { .. } | Served::Qwen4 { .. } => vocab,
             Served::DeepSeek { config, .. } => {
                 config.image_token_id.map_or(vocab, |i| i.min(vocab))
             }
@@ -545,7 +609,9 @@ impl LoadedModel {
         match &self.served {
             Served::Mimo { config, .. } => config,
             Served::DeepSeek { .. } => panic!("a DeepSeek-V4.1 model has no MiMo configuration"),
-            Served::Qwen { .. } => panic!("a Qwen model has no MiMo configuration"),
+            Served::Qwen { .. } | Served::Qwen4 { .. } => {
+                panic!("a Qwen model has no MiMo configuration")
+            }
         }
     }
 
@@ -559,12 +625,36 @@ impl LoadedModel {
     pub fn reference(&self) -> Option<&Arc<ReferenceModel>> {
         match &self.served {
             Served::Mimo { reference, .. } => reference.as_ref(),
-            Served::DeepSeek { .. } | Served::Qwen { .. } => None,
+            Served::DeepSeek { .. } | Served::Qwen { .. } | Served::Qwen4 { .. } => None,
         }
     }
 
+    /// The text tokenizer (`tokenizer.json`).
+    ///
+    /// # Panics
+    ///
+    /// For Qwen4, whose tokenizer is [`Served::Qwen4`]'s; [`LoadedModel::eos_token_ids`]
+    /// and [`LoadedModel::vocab_size`] answer for every architecture.
     pub fn tokenizer(&self) -> &MimoTokenizer {
-        &self.tokenizer
+        self.tokenizer
+            .as_ref()
+            .expect("a Qwen4 model's tokenizer is Served::Qwen4's")
+    }
+
+    /// The token ids that end a sequence, whichever tokenizer the model has.
+    pub fn eos_token_ids(&self) -> &[u32] {
+        match &self.served {
+            Served::Qwen4 { tokenizer, .. } => tokenizer.eos_token_ids(),
+            _ => self.tokenizer().eos_token_ids(),
+        }
+    }
+
+    /// The ids the tokenizer defines, whichever tokenizer the model has.
+    pub fn vocab_size(&self) -> usize {
+        match &self.served {
+            Served::Qwen4 { tokenizer, .. } => tokenizer.vocab_size(),
+            _ => self.tokenizer().vocab_size(),
+        }
     }
 
     /// MiMo-V2.6's chat template.
@@ -577,7 +667,9 @@ impl LoadedModel {
         match &self.served {
             Served::Mimo { template, .. } => template,
             Served::DeepSeek { .. } => panic!("a DeepSeek-V4.1 model has no chat template"),
-            Served::Qwen { .. } => panic!("a Qwen model has no MiMo chat template"),
+            Served::Qwen { .. } | Served::Qwen4 { .. } => {
+                panic!("a Qwen model has no MiMo chat template")
+            }
         }
     }
 
@@ -586,6 +678,14 @@ impl LoadedModel {
     pub fn qwen_config(&self) -> Option<&QwenConfig> {
         match &self.served {
             Served::Qwen { model, .. } => Some(model.config()),
+            _ => None,
+        }
+    }
+
+    /// Qwen4's configuration (`config.json`'s text model, verified), when serving it.
+    pub fn qwen4_config(&self) -> Option<&Qwen4Config> {
+        match &self.served {
+            Served::Qwen4 { model, .. } => Some(model.config()),
             _ => None,
         }
     }
@@ -612,9 +712,89 @@ fn architecture_of(
                     .map_err(|e| ModelError(format!("config.json: {e}")))?,
                 storage,
             )?,
+            Some(QWEN4_MODEL_TYPE) => qwen4_architecture(
+                &Qwen4Config::from_json_bytes(config_json, CONFIG_FILE)
+                    .map_err(|e| ModelError(format!("config.json: {e}")))?,
+                storage,
+            )?,
             _ => Architecture::MimoV26Flash,
         },
     )
+}
+
+/// The hidden size every `qwen4_moe` dev model is narrower than: Qwen4-35B-A3B's.
+pub const QWEN4_DEV_HIDDEN_BELOW: u64 = QWEN4_35B_A3B_DIMS.hidden;
+
+/// The architecture of a parsed `qwen4_moe` configuration, on a node whose weights
+/// storage is `storage`: Qwen4-35B-A3B when every dimension is its
+/// (`QWEN4_35B_A3B_DIMS`, by [`qwen4_dims`]), as for Qwen3.8 another checkpoint of
+/// exactly that shape being that architecture too. Any other shape is refused, except a
+/// synthetic dev model on a `dev-writable` node narrower than it (hidden size below
+/// [`QWEN4_DEV_HIDDEN_BELOW`]), read as Qwen4-35B-A3B: what it serves is what its own
+/// configuration says.
+pub fn qwen4_architecture(
+    config: &Qwen4Config,
+    storage: WeightsStorage,
+) -> Result<Architecture, ModelError> {
+    let dims = qwen4_dims(config);
+    let dev = storage == WeightsStorage::DevWritable && dims.hidden < QWEN4_DEV_HIDDEN_BELOW;
+    if dims == QWEN4_35B_A3B_DIMS || dev {
+        Ok(Architecture::Qwen4Moe35BA3B)
+    } else {
+        Err(ModelError(
+            "config.json: a qwen4_moe model of a shape no architecture names (Qwen4-35B-A3B's \
+             is the one served)"
+                .into(),
+        ))
+    }
+}
+
+/// The [`SparseMoeDims`] of a Qwen4 configuration: what the CUDA executor sizes its
+/// pools, seats and step scratch from, and what the node compares with
+/// Qwen4-35B-A3B's. The widest stacked projection is the executor's: a DeltaNet layer's
+/// (its convolved inputs, gate, decay and write rows), an attention layer's (query and
+/// gate, keys, values, the indexer's queries and key), or a layer's router with its
+/// shared expert's gate, up and scalar gate.
+pub fn qwen4_dims(c: &Qwen4Config) -> SparseMoeDims {
+    use eidola_engine_model::qwen4::LayerKind as Kind;
+    let attention_layers = c
+        .layers
+        .iter()
+        .filter(|l| l.kind == Kind::Attention)
+        .count();
+    let (a, d, ix, m) = (&c.attention, &c.deltanet, &c.indexer, &c.moe);
+    let projection = (d.conv_dim() + d.value_dim() + 2 * d.num_v_heads)
+        .max(2 * a.num_q_heads * a.head_dim + 2 * a.kv_width() + (ix.num_heads + 1) * ix.head_dim)
+        .max((m.num_experts + 2 * m.shared_intermediate + 1).next_multiple_of(8));
+    let n = |x: usize| x as u64;
+    SparseMoeDims {
+        hidden: n(c.hidden_size),
+        streams: n(c.streams),
+        mixer_rank: n(c.mixer_rank),
+        vocab: n(c.vocab_size),
+        attention_layers: n(attention_layers),
+        deltanet_layers: n(c.layers.len() - attention_layers),
+        ngram_injections: n(c.layers.iter().filter(|l| l.ngram.is_some()).count()),
+        q_heads: n(a.num_q_heads),
+        kv_heads: n(a.num_kv_heads),
+        head_dim: n(a.head_dim),
+        rotary: n(a.rotary_dim),
+        k_heads: n(d.num_k_heads),
+        v_heads: n(d.num_v_heads),
+        k_dim: n(d.k_head_dim),
+        v_dim: n(d.v_head_dim),
+        index_heads: n(ix.num_heads),
+        index_dim: n(ix.head_dim),
+        index_group: n(ix.group),
+        index_budget: n(ix.budget_groups),
+        experts: n(m.num_experts),
+        top_k: n(m.top_k),
+        expert_width: n(m.intermediate),
+        shared_width: n(m.shared_intermediate),
+        ngram_width: n(c.ngram.embed_dim),
+        ngram_history: n(c.ngram.conv_history()),
+        projection: n(projection),
+    }
 }
 
 /// The hidden size every `qwen3_5` dev model is narrower than: below every released
@@ -839,9 +1019,12 @@ impl Inventory {
                 "no *.safetensors files in the weights directory".into(),
             ));
         }
+        let holds_tiktoken = names.iter().any(|n| n == TIKTOKEN_FILE);
         let others = SEMANTIC_FILES
             .iter()
             .chain(CHAT_FILES.iter())
+            .chain([&TIKTOKEN_CONFIG_FILE])
+            .filter(|n| weights_manifest::is_covered_in(n, holds_tiktoken))
             .filter(|n| names.iter().any(|m| m == *n))
             .map(|n| n.to_string())
             .collect();
@@ -910,27 +1093,53 @@ mod tests {
 
     /// The files this node hashes are the files the gateway's build requires a catalog
     /// row's manifest to list (`eidola_common::weights_manifest`): the semantic files and
-    /// chat artifacts, the shard index optional, every other covered file a shard.
+    /// chat artifacts, every other covered file a shard, and the tiktoken vocabulary's
+    /// special tokens only beside it.
     #[test]
     fn the_hashed_files_are_the_catalogs() {
-        use eidola_common::weights_manifest::{COVERED_FILES, OPTIONAL_FILES, REQUIRED_FILES};
+        use eidola_common::weights_manifest::{
+            COVERED_FILES, OPTIONAL_FILES, QWEN4_REQUIRED_FILES, REQUIRED_FILES, is_covered,
+            is_covered_in,
+        };
         let mut node: Vec<&str> = SEMANTIC_FILES
             .iter()
             .chain(CHAT_FILES.iter())
             .copied()
             .collect();
         node.sort_unstable();
-        let mut shared: Vec<&str> = REQUIRED_FILES
-            .iter()
-            .chain(OPTIONAL_FILES.iter())
-            .copied()
-            .collect();
-        shared.sort_unstable();
-        assert_eq!(node, shared);
         let mut covered = COVERED_FILES.to_vec();
         covered.sort_unstable();
         assert_eq!(node, covered);
+        let mut shared: Vec<&str> = REQUIRED_FILES
+            .iter()
+            .chain(OPTIONAL_FILES.iter())
+            .chain(QWEN4_REQUIRED_FILES.iter())
+            .copied()
+            .filter(|n| is_covered(n))
+            .collect();
+        shared.sort_unstable();
+        shared.dedup();
+        assert_eq!(node, shared);
         assert_eq!(OPTIONAL_FILES, ["model.safetensors.index.json"]);
+        assert!(!is_covered(TIKTOKEN_CONFIG_FILE));
+        assert!(is_covered_in(TIKTOKEN_CONFIG_FILE, true));
+    }
+
+    /// A directory lists `tokenizer_config.json` among the files hashed only when it
+    /// holds a `tiktoken.model`.
+    #[test]
+    fn the_tiktoken_config_is_listed_only_beside_a_tiktoken_vocabulary() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["model.safetensors", "config.json", TIKTOKEN_CONFIG_FILE] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let listed = |dir: &Path| Inventory::list(dir).unwrap().others;
+        assert_eq!(listed(dir.path()), ["config.json"]);
+        std::fs::write(dir.path().join(TIKTOKEN_FILE), "ranks").unwrap();
+        assert_eq!(
+            listed(dir.path()),
+            ["config.json", TIKTOKEN_FILE, TIKTOKEN_CONFIG_FILE]
+        );
     }
 
     #[test]
@@ -1032,6 +1241,65 @@ mod tests {
             );
         }
         assert!(architecture_of(b"{", WeightsStorage::DevWritable).is_err());
+    }
+
+    /// `qwen4_moe` is Qwen4-35B-A3B at the released configuration's dimensions under
+    /// either storage (every one of them `QWEN4_35B_A3B_DIMS`'s, the widest stacked
+    /// projection the DeltaNet's 12,352 rows), a narrower dev model only on a
+    /// dev-writable node, and any other shape refused.
+    #[test]
+    fn qwen4_is_its_released_shape_or_a_dev_model() {
+        let read = |path: &str| {
+            std::fs::read(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../eidola-engine-model/tests")
+                    .join(path),
+            )
+            .unwrap()
+        };
+        let (dev, verified) = (
+            WeightsStorage::DevWritable,
+            WeightsStorage::VerifiedReadonly,
+        );
+        let released = read("data/qwen4-35b-a3b.config.json");
+        let config = Qwen4Config::from_json_bytes(&released, CONFIG_FILE).unwrap();
+        assert_eq!(qwen4_dims(&config), QWEN4_35B_A3B_DIMS);
+        for storage in [dev, verified] {
+            assert_eq!(
+                architecture_of(&released, storage).unwrap(),
+                Architecture::Qwen4Moe35BA3B
+            );
+        }
+        let tiny = read("fixtures/qwen4_tiny/config.json");
+        assert_eq!(
+            architecture_of(&tiny, dev).unwrap(),
+            Architecture::Qwen4Moe35BA3B
+        );
+        let e = architecture_of(&tiny, verified).unwrap_err();
+        assert!(e.0.contains("no architecture names"), "{e}");
+        // The released configuration with one more expert per token.
+        let mut other: serde_json::Value = serde_json::from_slice(&released).unwrap();
+        other["text_config"]["num_experts_per_tok"] = 9.into();
+        let other = serde_json::to_vec(&other).unwrap();
+        for storage in [dev, verified] {
+            assert!(architecture_of(&other, storage).is_err(), "{storage:?}");
+        }
+        assert!(architecture_of(br#"{"model_type": "qwen4_moe"}"#, dev).is_err());
+    }
+
+    #[test]
+    fn qwen4_dims_pads_the_widest_moe_projection() {
+        let mut config = Qwen4Config::from_json_bytes(
+            include_bytes!("../../eidola-engine-model/tests/fixtures/qwen4_tiny/config.json"),
+            CONFIG_FILE,
+        )
+        .unwrap();
+        // The shared expert makes the router/shared stack wider than attention or DeltaNet.
+        config.moe.shared_intermediate = 512;
+        for (experts, projection) in [(6, 1032), (7, 1032), (8, 1040)] {
+            config.moe.num_experts = experts;
+            assert_eq!(qwen4_dims(&config).projection, projection);
+        }
     }
 
     /// Only names the offline `sha256sum` procedure reproduces byte for byte.

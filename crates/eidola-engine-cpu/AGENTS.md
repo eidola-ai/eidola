@@ -1,6 +1,6 @@
 # eidola-engine-cpu
 
-CPU reference executors for Eidola's inference engine: `src/mimo/` (`CpuExecutor`), `src/deepseek/` (`DsCpuExecutor`), and `src/qwen/` (`QwenCpuExecutor`, Qwen3.8/3.5). Shared root: `src/page.rs` (`PageBuf`, `Tag`), `src/pool.rs`. Per-architecture state: [`../eidola-engine/architectures/README.md`](../eidola-engine/architectures/README.md). AGPL-3.0-only.
+CPU reference executors for Eidola's inference engine: `src/mimo/` (`CpuExecutor`), `src/deepseek/` (`DsCpuExecutor`), `src/qwen/` (`QwenCpuExecutor`, Qwen3.8/3.5), and `src/qwen4/` (`Qwen4CpuExecutor`). Shared root: `src/page.rs` (`PageBuf`, `Tag`), `src/pool.rs`, `src/state.rs` (state buffers and slot tails, laid out by each architecture). Per-architecture state: [`../eidola-engine/architectures/README.md`](../eidola-engine/architectures/README.md). AGPL-3.0-only.
 
 Oracle every GPU executor diffs against: proves paged, chunked, prefix-cached, preempted, and speculative execution through `Engine` reproduces `eidola-engine-model` **bit for bit** (`f32::to_bits`, zero tolerance).
 
@@ -25,6 +25,7 @@ Oracle every GPU executor diffs against: proves paged, chunked, prefix-cached, p
 - Decoder runs only from `chain_start`; exact `ToEncoder`/`ToDecoder` transfers are asserted; drafter reads context KV in ring-slot order (no taps).
 - **Qwen3.8 / Qwen3.5:** per-boundary DeltaNet buffers (`StatePool`) + per-slot tail (`block_size - 1 + k`); `SaveState` folds and stores before `ResetSlot`.
 - Qwen drafting recurses on MTP's normed output, then **canonically rewrites** accepted draft rows from target normed states in the same step.
+- **Qwen4:** one state image holds the DeltaNet and n-gram parts; the n-gram context comes from `history_ids`, never a slot. Attention rows keep `[K | V | raw indexer key | compressed key at a group's last row]`; block size is a multiple of the indexer group. Drafting recurses on the MTP's output streams; taps hold the target's four streams.
 
 ## Contract for faster executors
 

@@ -1,0 +1,7 @@
+{
+  "description": "Eight 2,048-position pieces from the zero state. Every piece starts its span; no serial runs or decoding seats ride along.",
+  "draft": 3,
+  "steps": [
+    {"step": 0, "pieces": [[0, 2048], [0, 2048], [0, 2048], [0, 2048], [0, 2048], [0, 2048], [0, 2048], [0, 2048]], "serial": [], "decode_seats": 0}
+  ]
+}

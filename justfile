@@ -294,7 +294,8 @@ run system *args:
       engine-server)
         # An inference node on 127.0.0.1:8090 serving the synthetic dev model (random
         # weights, gibberish output) through the CPU executor: MiMo-V2.6's, or with
-        # `qwen` (`qwen35`) as the first argument Qwen3.8's (Qwen3.5's). Gateway token: `dev-gateway-token`;
+        # `qwen` (`qwen35`, `qwen4`) as the first argument Qwen3.8's (Qwen3.5's, Qwen4's).
+        # Gateway token: `dev-gateway-token`;
         # the weights hash is printed below and served by GET /v1/engine/info. No
         # EIDOLA_ENV_PREFIX, so the names are read as written. See
         # crates/eidola-server-engine/AGENTS.md.
@@ -305,6 +306,9 @@ run system *args:
           shift
         elif [ "${1:-}" = qwen35 ]; then
           dir=target/engine-dev-model-qwen35 id=qwen35-dev family=--qwen35
+          shift
+        elif [ "${1:-}" = qwen4 ]; then
+          dir=target/engine-dev-model-qwen4 id=qwen4-dev family=--qwen4
           shift
         fi
         hash=$(cargo run -q -p eidola-server-engine --example dev_model -- ${family:+"$family"} "$dir")

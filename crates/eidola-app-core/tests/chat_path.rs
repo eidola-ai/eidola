@@ -767,8 +767,8 @@ fn a_new_credential_fills_what_the_wallet_cannot() {
 // Issuance sizing)
 // ---------------------------------------------------------------------------
 
-/// A prompt whose hold on [`MockConfig::mimo_priced`]'s row is about
-/// 1,225,000 credits: past one denomination, so no single credential this
+/// A prompt whose hold on [`MockConfig::mimo_priced`]'s rates, in
+/// [`chat_harness::WIDE_CONTEXT_LENGTH`]'s window, is about 1,225,000 credits: past one denomination, so no single credential this
 /// client issues pays it. Each byte is about half a credit there (two thirds
 /// of a chargeable token at 0.75 credits a token), and the completion side
 /// holds the ladder's lowest rung, 24,576: a turn's ceiling is lowered as far
@@ -792,8 +792,8 @@ fn wallet_states(core: &AppCore) -> Vec<(String, i64)> {
 }
 
 /// REGRESSION: **a hold past one denomination is issued one denomination,
-/// never its own size, and is paid by a drain and a fill.** On the shipped
-/// MiMo row a long prompt holds about 1.2 denominations. The wallet holds
+/// never its own size, and is paid by a drain and a fill.** On MiMo's rates
+/// in a window wider than MiMo's a long prompt holds about 1.2 denominations. The wallet holds
 /// 100,000 and 600,000: no pair of them pays, and a credential sized to fill
 /// beside the first (the hold less 100,000) would be issued for exactly the
 /// share its spend then shows, linking the account to the request by amount.
@@ -804,6 +804,7 @@ fn a_large_hold_is_issued_one_denomination_and_paid_by_a_drain_and_a_fill() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             mimo_priced: true,
+            context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -899,6 +900,7 @@ fn a_hold_past_a_residual_and_one_denomination_is_refused_before_anything_is_iss
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             mimo_priced: true,
+            context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -951,6 +953,7 @@ fn an_empty_wallets_hold_past_one_denomination_is_refused() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             mimo_priced: true,
+            context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
             balance: 100 * DEFAULT_ALLOCATION_CREDITS,
             ..MockConfig::default()
         });
@@ -969,9 +972,57 @@ fn an_empty_wallets_hold_past_one_denomination_is_refused() {
     });
 }
 
-/// **A hold is fitted under one denomination before it is refused.** On the
-/// shipped MiMo row this prompt held at the model's whole output limit passes
-/// one denomination, which an empty wallet could not pay. The ceiling ladder
+/// **A prompt the byte contract counts past the model's window is held at the
+/// window**, as the gateway holds it, so it is payable. On a row priced and
+/// sized as Qwen4-35B-A3B (a 1,048,576-token window, a 65,536-token output
+/// limit, two prompt tiers), about 900,000 real tokens of prompt count more
+/// than three windows by bytes; held there the request would need more than
+/// two denominations and could never be paid. Held at the window with the
+/// whole output limit it is under one denomination: an empty wallet converts
+/// one and pays it, and the mock gateway's own worst case agrees.
+#[test]
+fn a_prompt_counted_past_the_window_is_held_at_the_window_and_paid() {
+    run(|| {
+        let tier = |gte: u64, prompt: u64, completion: u64| {
+            serde_json::json!({
+                "prompt_tokens_gte": gte,
+                "per_prompt_token": { "value": prompt, "scale_factor": 1_000_000u64 },
+                "per_completion_token": { "value": completion, "scale_factor": 1_000_000u64 },
+            })
+        };
+        let window = 1_048_576u64;
+        let (mock, core, _dir) = setup(MockConfig {
+            token_rates: Some((60_000, 360_000)),
+            prompt_tiers: vec![
+                tier(131_072, 410_000, 910_000),
+                tier(524_288, 630_000, 1_630_000),
+            ],
+            context_length: Some(window),
+            declared_max_output: Some(65_536),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        turn(&core, &"hello ".repeat(900_000), None, None);
+
+        let body = &mock.chat_bodies()[0];
+        let bound = contract_prompt_tokens(body);
+        assert!(bound > 3 * window, "{bound}");
+        assert_eq!(body["max_completion_tokens"], 65_536);
+        // 1,048,576 × 0.63 = 660,603; 65,536 × 1.63 = 106,824.
+        let hold = chat_harness::REQUEST_FEE + 660_603 + 106_824;
+        assert_eq!(mock.chat_charges()[0], Some(hold));
+        assert!(hold < DEFAULT_ALLOCATION_CREDITS as u128);
+        // Uncapped, the top tier alone would price the prompt past two
+        // denominations.
+        assert!(u128::from(bound) * 630_000 / 1_000_000 > 2 * DEFAULT_ALLOCATION_CREDITS as u128);
+        assert_eq!(mock.issued_amounts(), vec![DEFAULT_ALLOCATION_CREDITS]);
+        assert_eq!(mock.hold_mismatches(), 0);
+    });
+}
+
+/// **A hold is fitted under one denomination before it is refused.** On
+/// MiMo's rates in a window wider than MiMo's this prompt held at the model's
+/// whole output limit passes one denomination, which an empty wallet could not pay. The ceiling ladder
 /// lowers the ceiling a rung at a time while the hold would pass the
 /// denomination, so the turn asks for less output, holds less than one
 /// denomination, and is paid by the one issued for it: the ladder's fit and
@@ -981,6 +1032,7 @@ fn a_long_prompt_is_fitted_under_one_denomination_instead_of_refused() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
             mimo_priced: true,
+            context_length: Some(chat_harness::WIDE_CONTEXT_LENGTH),
             ..MockConfig::default()
         });
         with_account(&core);

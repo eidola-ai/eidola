@@ -7,6 +7,7 @@
 //! * [`engine`] — the scheduler and request lifecycle.
 //! * [`sampling`] — CPU reference sampling and speculative acceptance.
 //! * [`secret`], [`hash`] — cache keys, salts, and the block-hash chain.
+//! * [`span`] — which positions an executor with a chunk grid runs chunked.
 //! * [`mock`] — a deterministic mock executor for tests and simulation.
 //!
 //! Doctrine lives in this crate's `AGENTS.md`.
@@ -19,4 +20,5 @@ pub mod kv_cipher;
 pub mod mock;
 pub mod sampling;
 pub mod secret;
+pub mod span;
 pub mod spec;

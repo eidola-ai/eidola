@@ -11,8 +11,15 @@
 //! (`"driver":false`: the swapped FP8 kernels') hold zeros for their
 //! descriptors, so for them the encode calls are compared and the descriptor
 //! bytes are not.
+//!
+//! The grouped FP8 GEMM's records (`"groups"`) are checked the same way against
+//! [`GroupedArgs`], and each carries one group's array entries as CUTLASS builds
+//! them, which [`GroupArrays::write`] must reproduce.
 
 use eidola_engine_cuda::mimo::gemm::{GemmArgs, GemmKind, PARAMS_BYTES, SplitTile, SwapTile};
+use eidola_engine_cuda::mimo::gemm_grouped::{
+    GROUPED_PARAMS_BYTES, Group, GroupArray, GroupArrays, GroupedArgs, workspace_bytes,
+};
 use eidola_engine_cuda::mimo::tma::{TmaSpec, TmaSwizzle, TmaType};
 use serde_json::Value;
 
@@ -35,11 +42,32 @@ struct Case {
     driver: bool,
 }
 
-fn cases() -> Vec<Case> {
+fn records() -> impl Iterator<Item = Value> {
     include_str!("data/cutlass_params.jsonl")
         .lines()
-        .map(|l| {
-            let v: Value = serde_json::from_str(l).unwrap();
+        .map(|l| serde_json::from_str(l).unwrap())
+}
+
+fn hex(v: &Value) -> Vec<u8> {
+    let hex = v.as_str().unwrap();
+    (0..hex.len() / 2)
+        .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+fn defined(v: &Value) -> Vec<bool> {
+    v["defined"]
+        .as_str()
+        .unwrap()
+        .bytes()
+        .map(|b| b == b'1')
+        .collect()
+}
+
+fn cases() -> Vec<Case> {
+    records()
+        .filter(|v| v.get("groups").is_none())
+        .map(|v| {
             // Records before the split kernels carry no split: one batch.
             let splits = v["splits"]
                 .as_u64()
@@ -47,6 +75,10 @@ fn cases() -> Vec<Case> {
             let kind = match v["kernel"].as_str().unwrap() {
                 "fp8_blockwise" => GemmKind::Fp8Blockwise,
                 "bf16" => GemmKind::Bf16,
+                "bf16_out" => GemmKind::Bf16Out,
+                "bf16_split" => GemmKind::Bf16Split(splits),
+                "bf16_swap16" => GemmKind::Bf16Swap,
+                "bf16_swap16_split" => GemmKind::Bf16SwapSplit(splits),
                 "fp8_swap16" => GemmKind::Fp8Swap(SwapTile::T16),
                 "fp8_swap32" => GemmKind::Fp8Swap(SwapTile::T32),
                 "fp8_swap64" => GemmKind::Fp8Swap(SwapTile::T64),
@@ -57,7 +89,6 @@ fn cases() -> Vec<Case> {
                 k => panic!("{k}"),
             };
             let u = |k: &str| u32::try_from(v[k].as_u64().unwrap()).unwrap();
-            let hex = v["params"].as_str().unwrap();
             Case {
                 kind,
                 args: GemmArgs {
@@ -73,15 +104,8 @@ fn cases() -> Vec<Case> {
                 },
                 can_implement: v["can_implement"].as_bool().unwrap(),
                 grid: [0, 1, 2].map(|i| u32::try_from(v["grid"][i].as_u64().unwrap()).unwrap()),
-                params: (0..hex.len() / 2)
-                    .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
-                    .collect(),
-                defined: v["defined"]
-                    .as_str()
-                    .unwrap()
-                    .bytes()
-                    .map(|b| b == b'1')
-                    .collect(),
+                params: hex(&v["params"]),
+                defined: defined(&v),
                 encodes: v["encodes"].as_array().unwrap().clone(),
                 driver: v["driver"].as_bool().unwrap_or(true),
             }
@@ -201,6 +225,133 @@ fn params_match_cutlass_with_recorded_descriptors() {
             "{t:?}"
         );
     }
+    // The BF16-output instance, and the BF16 split at one range and at several.
+    let has = |f: &dyn Fn(GemmKind) -> bool| cases().iter().any(|c| f(c.kind) && c.can_implement);
+    assert!(has(&|k| k == GemmKind::Bf16Out));
+    assert!(has(&|k| k == GemmKind::Bf16Split(1)));
+    assert!(has(&|k| matches!(k, GemmKind::Bf16Split(s) if s > 1)));
+    // The swapped BF16 instances: BF16 out, and f32 at one range and at several.
+    assert!(has(&|k| k == GemmKind::Bf16Swap));
+    assert!(has(&|k| k == GemmKind::Bf16SwapSplit(1)));
+    assert!(has(&|k| matches!(k, GemmKind::Bf16SwapSplit(s) if s > 1)));
+}
+
+/// The arrays' buffer the oracle's grouped records point into, and their workspace.
+const ARRAYS: u64 = 0x7f50_0000_0000;
+const WORKSPACE: u64 = 0x7e00_0000_0000;
+
+/// The descriptors' offsets the grouped Params share with the dense ones.
+#[test]
+fn grouped_params_match_cutlass_with_recorded_descriptors() {
+    let mut checked = 0;
+    for v in records().filter(|v| v.get("groups").is_some()) {
+        let u = |k: &str| u32::try_from(v[k].as_u64().unwrap()).unwrap();
+        let (groups, sm_count) = (u("groups"), u("sm_count"));
+        assert!(v["can_implement"].as_bool().unwrap());
+        assert_eq!(
+            usize::try_from(v["params_bytes"].as_u64().unwrap()).unwrap(),
+            GROUPED_PARAMS_BYTES
+        );
+        assert_eq!(v["workspace"].as_u64().unwrap(), workspace_bytes(sm_count));
+        let descriptors: Vec<usize> = v["descriptors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| usize::try_from(d.as_u64().unwrap()).unwrap())
+            .collect();
+        assert_eq!(descriptors, DESCRIPTORS);
+        let params = hex(&v["params"]);
+        let defined = defined(&v);
+        let driver = v["driver"].as_bool().unwrap();
+        let encodes = v["encodes"].as_array().unwrap();
+        // CUTLASS encodes A, B, A (fallback), B (fallback), D.
+        let order = [0usize, 1, 4];
+        let mut call = 0;
+        let args = GroupedArgs {
+            groups,
+            arrays: ARRAYS,
+            workspace: WORKSPACE,
+        };
+        let (ours, grid) = args
+            .params_with(sm_count, |spec| {
+                spec_matches(spec, &encodes[order[call]]);
+                let off = DESCRIPTORS[[0, 1, 4][call]];
+                call += 1;
+                Ok(params[off..off + 128].try_into().unwrap())
+            })
+            .unwrap();
+        assert_eq!(call, 3);
+        assert_eq!(
+            grid.to_vec(),
+            v["grid"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|g| u32::try_from(g.as_u64().unwrap()).unwrap())
+                .collect::<Vec<_>>()
+        );
+        for (i, (&o, &theirs)) in ours.iter().zip(&params).enumerate() {
+            if defined[i] && (driver || !in_descriptor(i)) {
+                assert_eq!(
+                    o, theirs,
+                    "{groups} groups at {sm_count} SMs: byte {i} differs"
+                );
+            }
+        }
+        checked += 1;
+    }
+    assert!(checked >= 3);
+}
+
+/// One group's entry in every array, as CUTLASS builds it for a packed group.
+#[test]
+fn group_arrays_match_cutlass() {
+    let mut checked = 0;
+    for v in records().filter(|v| v.get("groups").is_some()) {
+        let u = |k: &str| u32::try_from(v[k].as_u64().unwrap()).unwrap();
+        let g = &v["group"];
+        let rows = u32::try_from(g["rows"].as_u64().unwrap()).unwrap();
+        let (n, k) = (u("n"), u("k"));
+        let group = Group {
+            n,
+            k,
+            rows,
+            w: A,
+            w_scales: SFB,
+            a: B,
+            a_scales: SFA,
+            scale_stride: rows,
+            out: D,
+            out_stride: n,
+        };
+        let arrays = GroupArrays { groups: 1 };
+        let bytes = arrays.write(&[group]).unwrap();
+        let entry = |a: GroupArray| {
+            let off = arrays.offset(a);
+            &bytes[off..off + a.element()]
+        };
+        for (a, key) in [
+            (GroupArray::Shapes, "shape"),
+            (GroupArray::StrideA, "stride_a"),
+            (GroupArray::StrideB, "stride_b"),
+            (GroupArray::StrideD, "stride_d"),
+            (GroupArray::LayoutSfa, "layout_sfa"),
+            (GroupArray::LayoutSfb, "layout_sfb"),
+        ] {
+            assert_eq!(entry(a), hex(&g[key]), "{key} of {g}");
+        }
+        for (a, addr) in [
+            (GroupArray::PtrA, A),
+            (GroupArray::PtrB, B),
+            (GroupArray::PtrSfa, SFB),
+            (GroupArray::PtrSfb, SFA),
+            (GroupArray::PtrD, D),
+        ] {
+            assert_eq!(entry(a), addr.to_le_bytes(), "{a:?}");
+        }
+        checked += 1;
+    }
+    assert!(checked >= 3);
 }
 
 /// The full defined image, descriptors encoded by this machine's driver.
@@ -218,6 +369,13 @@ fn params_match_cutlass_with_driver_descriptors() {
             .unwrap();
         compare(&case, &ours);
     }
+    // The grouped kernel's placeholder descriptors encode on this driver.
+    let args = GroupedArgs {
+        groups: 3,
+        arrays: ARRAYS,
+        workspace: WORKSPACE,
+    };
+    args.params_with(148, |s| s.encode()).unwrap();
 }
 
 /// An f64 the JSON holds for an f32 field, which must round-trip exactly.

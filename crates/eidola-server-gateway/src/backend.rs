@@ -529,14 +529,33 @@ pub(crate) mod tests {
             serde_json::to_value(overridden.pricing.prompt_tiers).unwrap(),
             expected["prompt_tiers"]
         );
-        assert!(
-            Catalog::new(None)
-                .unwrap()
-                .list()
-                .data
+        // The compiled catalog: Qwen4-35B-A3B's two tiers, and none on any other model.
+        for m in Catalog::new(None).unwrap().list().data {
+            let tiers: Vec<_> = m
+                .pricing
+                .prompt_tiers
                 .iter()
-                .all(|m| m.pricing.prompt_tiers.is_empty())
-        );
+                .map(|t| {
+                    (
+                        t.prompt_tokens_gte,
+                        t.per_prompt_token.value,
+                        t.per_cached_prompt_token.as_ref().map(|p| p.value),
+                        t.per_completion_token.value,
+                    )
+                })
+                .collect();
+            if m.id == "qwen4-35b-a3b" {
+                assert_eq!(
+                    tiers,
+                    [
+                        (131_072, 410_000, Some(20_500), 910_000),
+                        (524_288, 630_000, Some(31_500), 1_630_000),
+                    ]
+                );
+            } else {
+                assert!(tiers.is_empty(), "{}", m.id);
+            }
+        }
     }
 
     #[test]

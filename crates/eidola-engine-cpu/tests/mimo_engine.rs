@@ -100,6 +100,24 @@ fn greedy_speculation_equals_plain_decoding() {
         assert_eq!(spec, plain, "depths {depths:?}");
         assert_eq!(stats.drafted as usize, sum.drafted);
         assert_eq!(stats.accepted as usize, sum.accepted);
+        for (d, &(drafted, accepted)) in sum.per_depth[..depths.len()].iter().enumerate() {
+            assert_eq!(
+                stats.drafted_by_depth[d] as usize,
+                drafted,
+                "depth {}",
+                d + 1
+            );
+            assert_eq!(
+                stats.accepted_by_depth[d] as usize,
+                accepted,
+                "depth {}",
+                d + 1
+            );
+        }
+        assert_eq!(
+            stats.drafted_by_depth[depths.len()..].iter().sum::<u64>(),
+            0
+        );
         eprintln!(
             "depths {depths:?}: accepted {}/{} drafts ({:.1} %), per depth {:?}",
             sum.accepted,
