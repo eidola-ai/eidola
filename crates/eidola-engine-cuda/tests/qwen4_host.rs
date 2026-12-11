@@ -100,6 +100,14 @@ fn span_hybrid_budgets_and_interleavings() {
     }
 }
 
+/// With the recurrence overlapped, a failing chunked forward still joins the side stream.
+#[test]
+fn span_hybrid_overlap_joins_on_failure() {
+    if let Some(lib) = qwen4_common::library() {
+        hybrid::overlap_joins_on_failure(pair::host_device_fast(lib));
+    }
+}
+
 /// A chunked span ending inside a chunk leaves the KV of the blocks before its end as a
 /// span running on past it does.
 #[test]
@@ -229,7 +237,7 @@ fn span_hybrid_refuses_ill_formed_chunked_rows() {
         .expect("the executor")
     };
     let run = |ex: &mut Qwen4CudaExecutor<HostDevice>, steps: &[hybrid::HandStep]| {
-        hybrid::hand_steps(ex, steps, &|p| p + 1)
+        hybrid::hand_steps(ex, 0, steps, &|p| p + 1)
     };
     let refused = |cfg, steps: Vec<hybrid::HandStep>, want: &str| {
         let mut ex = exec(cfg);

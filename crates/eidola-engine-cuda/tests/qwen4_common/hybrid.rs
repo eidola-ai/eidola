@@ -629,10 +629,12 @@ pub fn preemption<D: Qwen4Device>(make: &dyn Fn() -> D) {
 /// and its state writes `(length, buffer)`.
 pub type HandStep = (u32, u32, Vec<bool>, Vec<(u32, u32)>);
 
-/// The inputs of `steps` of slot 0 in order, each over the last state written before it,
-/// position `p` holding token `token(p)` and the slot's blocks numbered from 1.
+/// The inputs of `steps` of `slot` in order, each over the last state written before it,
+/// position `p` holding token `token(p)` and the slot's blocks numbered from
+/// `512 * slot + 1`.
 pub fn hand_steps<D: Qwen4Device>(
     ex: &Qwen4CudaExecutor<D>,
+    slot: u32,
     steps: &[HandStep],
     token: &dyn Fn(u32) -> u32,
 ) -> Vec<StepInput> {
@@ -650,15 +652,15 @@ pub fn hand_steps<D: Qwen4Device>(
                 table_updates: (0..groups)
                     .flat_map(|group| {
                         (c / bs..(c + n).div_ceil(bs)).map(move |index| TableUpdate {
-                            slot: 0,
+                            slot,
                             group,
                             index,
-                            block: index + 1,
+                            block: 512 * slot + index + 1,
                         })
                     })
                     .collect(),
                 seqs: vec![SeqEntry {
-                    slot: 0,
+                    slot,
                     token_start: 0,
                     num_tokens: n,
                     context_len: c,
@@ -714,7 +716,7 @@ pub fn partial_chunk_blocks<D: Qwen4Device>(make: &dyn Fn() -> D) {
             (0, g, vec![true], vec![(g, 1)]),
             (g, tail, vec![true], vec![(g + tail, 2)]),
         ];
-        for s in hand_steps(&ex, &steps, token) {
+        for s in hand_steps(&ex, 0, &steps, token) {
             ex.execute(&s).expect("a step");
         }
         ex
@@ -762,4 +764,65 @@ pub fn partial_chunk_blocks<D: Qwen4Device>(make: &dyn Fn() -> D) {
             "group {group}: a changed token left its block's KV as it was"
         );
     }
+}
+
+/// One step of the rows of `steps`, in order (each a one-row step of its own slot).
+pub fn joined_step(steps: Vec<StepInput>) -> StepInput {
+    let mut it = steps.into_iter();
+    let mut all = it.next().expect("a step");
+    for s in it {
+        let row = u32::try_from(all.seqs.len()).expect("small");
+        let start = u32::try_from(all.token_ids.len()).expect("small");
+        all.table_updates.extend(s.table_updates);
+        all.seqs.extend(s.seqs.into_iter().map(|e| SeqEntry {
+            token_start: start + e.token_start,
+            ..e
+        }));
+        all.token_ids.extend(s.token_ids);
+        all.positions.extend(s.positions);
+        all.aux.history_ids.extend(s.aux.history_ids);
+        all.aux.state_rows.extend(s.aux.state_rows);
+        all.aux
+            .state_writes
+            .extend(s.aux.state_writes.into_iter().map(|w| StateWrite {
+                row: row + w.row,
+                ..w
+            }));
+        all.aux.chunked.extend(s.aux.chunked);
+    }
+    all
+}
+
+/// With the recurrence overlapped, a step whose chunked forward fails still joins the
+/// side stream before it returns the failure: the device sees the fork, the side's
+/// recurrence, the refused chunked forward and the join, in that order, in a step of a
+/// chunked row beside a serial one.
+pub fn overlap_joins_on_failure(dev: eidola_engine_cuda::qwen::host::HostDevice) {
+    let model = fixture_hybrid();
+    let cfg = Qwen4CudaExecutorConfig {
+        dn_overlap: true,
+        ..hybrid_config(&model, &Setup::reference())
+    };
+    let mut ex = Qwen4CudaExecutor::new(dev, &model, cfg).expect("the executor");
+    let chunked = hand_steps(&ex, 0, &[(0, GRID, vec![true], vec![(GRID, 1)])], &|p| {
+        p + 1
+    });
+    let serial = hand_steps(&ex, 1, &[(0, 3, vec![false], vec![])], &|p| p + 7);
+    let step = joined_step(chunked.into_iter().chain(serial).collect());
+    ex.device().refuse_family(Some("qwen4_gdn_chunk"));
+    ex.device().start_log();
+    let e = ex.execute(&step).expect_err("a refused chunked forward");
+    let log = ex.device().take_log();
+    let at = |what: &str| log.iter().position(|c| c.starts_with(what));
+    let (fork, rec, chunk, join) = (
+        at("fork").expect("a fork"),
+        at("dn_rec").expect("the side's recurrence"),
+        at("qwen4_gdn_chunk").expect("the chunked forward"),
+        at("join").unwrap_or_else(|| panic!("no join after {e}: {log:?}")),
+    );
+    assert!(fork < rec && rec < chunk && chunk < join, "{log:?}");
+    assert!(
+        !log[join..].iter().any(|c| c.starts_with("qwen4_dn_out")),
+        "{log:?}"
+    );
 }

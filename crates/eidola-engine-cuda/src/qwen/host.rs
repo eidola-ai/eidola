@@ -39,6 +39,8 @@ pub struct HostDevice {
     profile: QwenProfile,
     mem: HostMemory,
     log: std::sync::Mutex<Log>,
+    /// A launch family every launch of which fails ([`HostDevice::refuse_family`]).
+    refused: std::sync::Mutex<Option<&'static str>>,
 }
 
 /// The device calls asked of a [`HostDevice`] while it logs: each call's name and
@@ -66,6 +68,7 @@ impl HostDevice {
             profile: QwenProfile::Exact,
             mem: HostMemory::new(),
             log: std::sync::Mutex::default(),
+            refused: std::sync::Mutex::default(),
         }
     }
 
@@ -84,7 +87,14 @@ impl HostDevice {
             profile: QwenProfile::Fast,
             mem: HostMemory::new(),
             log: std::sync::Mutex::default(),
+            refused: std::sync::Mutex::default(),
         }
+    }
+
+    /// Makes every launch of `family` fail after it is logged (none with `None`), for
+    /// tests of what a launch's failure leaves.
+    pub fn refuse_family(&self, family: Option<&'static str>) {
+        *self.refused.lock().expect("the refused family") = family;
     }
 
     /// Starts logging the device calls asked of it (dropping any logged before).
@@ -212,6 +222,9 @@ impl HostDevice {
         self.live()?;
         let g = grid?;
         self.note(family, &(g, p));
+        if *self.refused.lock().expect("the refused family") == Some(family) {
+            return Err(CudaError::new(format!("{family}: the launch was refused")));
+        }
         (self.launch)(family, (p as *const T).cast(), g[0], g[1]);
         Ok(())
     }

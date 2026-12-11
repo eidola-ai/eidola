@@ -1798,9 +1798,18 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             self.dev.q4_dn_in(&dn_in)?;
             let short = at.rec_staged <= DN_SHORT_RUN * at.runs;
             let side = self.cfg.dn_overlap && at.piece_count > 0 && at.runs > 0;
+            let slice = slice_for(at.piece_count);
             if side {
+                // Once forked, the main stream joins the side stream whatever fails
+                // between, so no later launch on it runs unordered with the side's.
                 self.dev.q4_fork()?;
-                self.dev.q4_dn_rec_side(&rec, short)?;
+                let ran = match self.dev.q4_dn_rec_side(&rec, short) {
+                    Ok(()) => self.dev.q4_gdn_chunk(&chunk, slice),
+                    Err(e) => Err(e),
+                };
+                let joined = self.dev.q4_join();
+                ran?;
+                joined?;
             } else {
                 match (self.fast, short) {
                     (false, true) => self.dev.dn_rec_short(&rec)?,
@@ -1808,12 +1817,9 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                     (true, true) => self.dev.q4_dn_rec_short(&rec)?,
                     (true, false) => self.dev.q4_dn_rec(&rec)?,
                 }
-            }
-            if at.piece_count > 0 {
-                self.dev.q4_gdn_chunk(&chunk, slice_for(at.piece_count))?;
-            }
-            if side {
-                self.dev.q4_join()?;
+                if at.piece_count > 0 {
+                    self.dev.q4_gdn_chunk(&chunk, slice)?;
+                }
             }
             self.dev.q4_dn_out(&out)?;
         }
