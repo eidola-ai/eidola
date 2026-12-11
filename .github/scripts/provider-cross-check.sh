@@ -117,10 +117,14 @@ cvmc_path() { printf '%s/cvmc-v%s' "$(release_dir)" "$tag"; }
 image_path() { printf '%s/tinfoil-%s-v%s.igvm' "$(release_dir)" "${1/sev_snp/snp}" "$version"; }
 cli_archive() { printf '%s/tinfoil-cli_%s_linux_amd64.tar.gz' "$dir" "$TINFOIL_CLI_VERSION"; }
 
+# Download URL to OUT, through the build-input mirror proxy when HOST_FETCH
+# names its `/http/` (docs/contributing/build-input-mirror.md). Nothing is
+# trusted for where it came from: every file is held to its pin and its
+# attestation before anything uses it.
 get() {
   local url="$1" out="$2"
   [[ -s "$out" ]] && return 0
-  curl -fsSL --retry 3 -A curl/8 -o "$out" "${url//+/%2B}"
+  curl -fsSL --retry 3 -A curl/8 -o "$out" "${HOST_FETCH:-}${url//+/%2B}"
 }
 
 checksum_of() {

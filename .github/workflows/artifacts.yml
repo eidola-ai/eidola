@@ -101,6 +101,11 @@ jobs:
       # proxy is mirror-only, crates are not among the inputs a tag requires
       # the mirror to hold, and its crates come from crates.io.
       CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
+      # The platform release files the gateway is measured from go through
+      # it too, except on v* tags: a tag's proxy is mirror-only, those files
+      # are not among the inputs a tag requires the mirror to hold, and they
+      # come from their hosts.
+      HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
       SERVER_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-server.json
       CLI_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli.json
       CLI_ARM64_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli-arm64.json
@@ -139,7 +144,9 @@ jobs:
         # Not gated on tags: CVM artifacts are content-addressed (the release
         # manifest against the config's pin, the SEV-SNP image against the
         # manifest, re-hashed on every use), so a restored entry cannot alter
-        # outputs.
+        # outputs. Skipped on main pushes, which fetch every input, and so
+        # fill the build-input mirror with them.
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/eidola/cvm
@@ -912,6 +919,16 @@ jobs:
     needs: guard
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # The downloads below go through the input mirror proxy, except on v*
+      # tags: a tag's proxy is mirror-only, these downloads are not among the
+      # inputs a tag requires the mirror to hold, and they come from their
+      # hosts.
+      HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
     permissions:
       contents: read # check out the tree
 
@@ -921,10 +938,50 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise.
+        # The provider's files go through it (HOST_FETCH, above;
+        # docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
       - name: Fetch and verify the provider's files
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./.github/scripts/provider-cross-check.sh fetch "$RUNNER_TEMP/provider"
+
+      # Stopped before the comparison runs the provider's binaries, so no
+      # process holding the mirror's credentials outlives the fetch.
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
 
       - name: Compare with the provider's own measurement
         run: ./.github/scripts/provider-cross-check.sh compare "$RUNNER_TEMP/provider"
@@ -944,6 +1001,16 @@ jobs:
     needs: guard
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # The downloads below go through the input mirror proxy, except on v*
+      # tags: a tag's proxy is mirror-only, these downloads are not among the
+      # inputs a tag requires the mirror to hold, and they come from their
+      # hosts.
+      HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
     permissions:
       contents: read
 
@@ -967,6 +1034,27 @@ jobs:
       - name: Build the measurer
         run: cargo build --locked -q -p measure-enclave --bin measure-engine-enclaves
 
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise.
+        # The platform's images go through it (HOST_FETCH, above;
+        # docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
       - name: Fetch and verify the release images
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -977,7 +1065,7 @@ jobs:
           ./target/debug/measure-engine-enclaves --images > "$RUNNER_TEMP/images.txt"
           while read -r tag manifest image sha256; do
             url="https://images.tinfoil.sh/cvm/$(printf '%s' "$image" | sed 's/+/%2B/g')"
-            curl -sfL --retry 3 -A curl/8 -o "$images/$image" "$url"
+            curl -sfL --retry 3 -A curl/8 -o "$images/$image" "${HOST_FETCH:-}$url"
             printf '%s  %s\n' "$sha256" "$images/$image" | sha256sum -c -
             for file in "$manifest" "$images/$image"; do
               gh attestation verify "$file" -R tinfoilsh/cvmimage \
@@ -987,6 +1075,23 @@ jobs:
             done
           done < "$RUNNER_TEMP/images.txt"
           echo "$(wc -l < "$RUNNER_TEMP/images.txt") release image(s) verified."
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
 
       - name: Re-measure and compare with the committed pins
         run: |
@@ -1416,6 +1521,10 @@ jobs:
       # proxy is mirror-only, crates are not among the inputs a tag requires
       # the mirror to hold, and its crates come from crates.io.
       CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
+      # The Android build tools go through it too, except on v* tags: a
+      # tag's proxy is mirror-only, those tools are not among the inputs a
+      # tag requires the mirror to hold, and they come from their hosts.
+      HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
     permissions:
@@ -1485,8 +1594,10 @@ jobs:
         # against its pin and unpacks it afresh before anything in it runs
         # (mobile/android/tools/fetch.sh; mobile/android/test-tools-cache.sh
         # holds that). Skipped entirely on v* release tags, like the cargo
-        # cache, so the attested release fetches its tools from their sources.
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        # cache, so the attested release fetches its tools from their sources,
+        # and on main pushes, which fetch every input, and so fill the
+        # build-input mirror with them.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/eidola/android-tools/archives
@@ -1564,6 +1675,16 @@ jobs:
       - mobile
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # The downloads below go through the input mirror proxy, except on v*
+      # tags: a tag's proxy is mirror-only, these downloads are not among the
+      # inputs a tag requires the mirror to hold, and they come from their
+      # hosts.
+      HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
     permissions:
       contents: read
       pull-requests: write # post REQUEST_CHANGES review when manifest is stale
@@ -1602,7 +1723,10 @@ jobs:
       - name: Cache CVM artifacts # zizmor: ignore[cache-poisoning]
         # The CVM release manifest and SEV-SNP image are hash-pinned and
         # Sigstore-verified by the --verify-attestations flag below, so a
-        # poisoned cache is rejected at verification time.
+        # poisoned cache is rejected at verification time. Skipped on main
+        # pushes, which fetch every input, and so fill the build-input mirror
+        # with them.
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/eidola/cvm
@@ -1665,6 +1789,28 @@ jobs:
           printf '%s' "$LINUX_DEB_MANIFEST" > /tmp/linux-deb-artifact-manifest.json
           printf '%s' "$MOBILE_MANIFEST" > /tmp/mobile-artifact-manifest.json
 
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise.
+        # The platform's release files, when the cache above does not hold
+        # them, go through it (HOST_FETCH, above;
+        # docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
       - name: Verify full artifact manifest
         id: verify
         env:
@@ -1689,6 +1835,23 @@ jobs:
           else
             echo "match=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
 
       - name: Request manifest update (PR only)
         if: (steps.verify.outputs.match == 'false' || steps.materialize.outputs.committed == 'false') && github.event_name == 'pull_request'

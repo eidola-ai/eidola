@@ -18,7 +18,8 @@ fi
 
 # fetch URL SHA256 [NAME] -> prints a directory holding the archive's contents, unpacked in this
 # run from an archive that hashed to SHA256 in this run. With NAME the download is a single file,
-# placed there under that name (a jar is not unpacked).
+# placed there under that name (a jar is not unpacked). HOST_FETCH, when set, prefixes the URL:
+# CI sets it to the build-input mirror proxy's `/http/` (docs/contributing/build-input-mirror.md).
 fetch() {
   local url="$1" sha="$2" name="${3:-}"
   local file="$ANDROID_TOOLS/archives/$sha/${name:-archive.zip}" dir="$ANDROID_TOOLS/unpacked/$sha"
@@ -33,7 +34,7 @@ fetch() {
   if [[ ! -f "$file" ]]; then
     echo "fetching $url" >&2
     mkdir -p "$(dirname "$file")"
-    curl -sSfL --retry 3 -o "$file.part" "$url"
+    curl -sSfL --retry 3 -o "$file.part" "${HOST_FETCH:-}$url"
     local got
     got="$(sha256 "$file.part" | cut -d' ' -f1)"
     if [[ "$got" != "$sha" ]]; then
