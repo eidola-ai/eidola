@@ -2249,7 +2249,7 @@ jobs:
   #
   # 3. **The signed macOS app** (`macos-sign`, then `macos-signed-assets`):
   #    the unsigned shipping zip just attached, signed with the Developer ID
-  #    identity and notarized on the self-hosted macOS runner, and its
+  #    identity and notarized on a GitHub-hosted macOS runner, and its
   #    signatures detached so anyone can rebuild the signed app from the
   #    reproducible one (`scripts/sign-macos-release.sh`). Runs for every
   #    tag, pre-releases included. Its outputs depend on a key, so they are
@@ -2476,9 +2476,11 @@ jobs:
   # before the signing step brings any into the job.
   #
   # The `apple-signing` environment holds the Developer ID identity and the
-  # notary API key, and admits only `v*` tags; the self-hosted runner gives
-  # each job a fresh macOS VM with nothing mounted, so the key reaches this
-  # job only through that environment and is gone with the VM. The job holds
+  # notary API key, and admits only `v*` tags. A GitHub-hosted runner gives
+  # each job a fresh macOS VM, discarded when the job ends, so the key
+  # reaches this job only through that environment and is gone with the
+  # VM. Nothing here compiles (the job runs Apple's tools on an app already
+  # built), so the hosted runner's size costs it little. The job holds
   # no write token and builds nothing: it runs Apple's tools and the shell
   # script, and hands the signed zip on as an artifact whose sha256 is a job
   # output. Everything that needs a Rust build or a write token happens in
@@ -2487,7 +2489,8 @@ jobs:
     name: Sign and notarize the macOS app
     needs: publish-assets
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
-    runs-on: self-hosted # zizmor: ignore[self-hosted-runner] -- codesign, notarytool and stapler run only on macOS
+    # codesign, notarytool and stapler run only on macOS.
+    runs-on: macos-26
     environment: apple-signing
     # Notarization usually returns in minutes; the script waits up to two
     # hours for it.
