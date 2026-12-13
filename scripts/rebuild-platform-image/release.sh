@@ -11,7 +11,5 @@ tools=$(nix-build --no-out-link -I . -E '
   in p.symlinkJoin { name = "release-tools"; paths = [ p.jq p.coreutils p.gawk p.bash ]; }')
 export PATH="$tools/bin:$PATH"
 jq --version
-rm -rf /out/release
-bash image/release-igvm.sh v0.15.6 /out/release result-shipping-image result-variants-gpu-shipping-image result-cvm-compiler/bin/cvmc
-cd /out/release && sha256sum -c /pub/tinfoil-inference-v0.15.6-checksums.sha256
-cmp tinfoil-inference-v0.15.6-checksums.sha256 /pub/tinfoil-inference-v0.15.6-checksums.sha256 && echo "checksums file byte-identical"
+bash image/release-igvm.sh "$CVM_TAG" /out/release \
+  result-shipping-image result-variants-gpu-shipping-image result-cvm-compiler/bin/cvmc

@@ -1,20 +1,16 @@
 #!/usr/bin/env bash
-# Runs inside the builder container as `builder`. Args: list of nix attrs to build.
+# Run as builder in a fresh volume. The host has checked out the exact commit
+# into /source (read-only). Keep all the Nix result links inside the volume.
 set -Eeuo pipefail
 export USER=builder PATH="$HOME/.nix-profile/bin:$PATH"
-tag=v0.15.6
-commit=dcdd74d3872c9dda6e6b59054c705839634260d0
-src="$HOME/cvmimage"
-if [ ! -d "$src" ]; then
-  git -c credential.helper= clone --quiet --branch "$tag" https://github.com/tinfoilsh/cvmimage.git "$src"
-fi
-cd "$src"
-[ "$(git rev-parse HEAD)" = "$commit" ] || { echo "wrong commit"; exit 1; }
-[ -z "$(git status --porcelain)" ] || { echo "dirty tree"; exit 1; }
+cp -R /source "$HOME/cvmimage"
+cd "$HOME/cvmimage"
+[[ "$(git rev-parse HEAD)" == "$CVM_COMMIT" && -z "$(git status --porcelain)" ]] ||
+  { echo "wrong commit or dirty tree" >&2; exit 1; }
 for attr in "$@"; do
   out="result-${attr//./-}"
   echo "=== $(date -u +%FT%TZ) building $attr"
   start=$(date +%s)
-  nix-build -I . -A "$attr" -o "$out" --cores "${CORES:-0}" --max-jobs "${JOBS:-4}"
+  nix-build -I . -A "$attr" -o "$out" --cores "${CORES:-0}" --max-jobs "${JOBS:-1}"
   echo "=== $(date -u +%FT%TZ) built $attr in $(( $(date +%s) - start ))s -> $(readlink "$out")"
 done

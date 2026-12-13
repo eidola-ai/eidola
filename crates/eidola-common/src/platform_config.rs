@@ -19,8 +19,8 @@
 //! # The translation
 //!
 //! The JSON form is the provider's `tinfoil-config` `yamlconfig.ToJSON`
-//! (v0.3.1, the version the provider's CLI and the platform's guest both
-//! build with), and this module reproduces it for the configs it accepts:
+//! (unchanged between v0.3.1 in the pinned CLI and v0.3.2 in the guest).
+//! This module reproduces it for the configs it accepts:
 //!
 //! - RFC 8785 canonical JSON: no whitespace, object members sorted by UTF-16
 //!   code units, minimal string escaping.

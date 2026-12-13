@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Run as `builder` with /nix owned by builder. Same pins as cvmimage nix/install.sh.
 set -Eeuo pipefail
-version=2.35.1
-sha256=c3fe29778acaa93b5095ee66e36f11ec7c6a284c40970a24cc83ac4f04809db3
-store_path=/nix/store/q6yfdws28aj556jlz5yayaggiddmb0b5-nix-2.35.1
+version=$(< /source/nix/nix-version)
+sha256=$(< /source/nix/nix-x86_64-linux.sha256)
+store_path=$(< /source/nix/nix-x86_64-linux-store-path)
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ &&
+   "$sha256" =~ ^[0-9a-f]{64}$ &&
+   "$store_path" =~ ^/nix/store/[a-z0-9]{32}-nix- &&
+   "${store_path##*-}" == "$version" ]] || exit 1
 release="nix-$version-x86_64-linux"
-if [ -x "$store_path/bin/nix" ]; then echo "nix already installed"; exit 0; fi
+
 tmp="$(mktemp -d)"
-curl --fail --location --proto '=https' --tlsv1.2 -A curl/8 \
+curl --retry 3 --fail --location --proto '=https' --tlsv1.2 -A curl/8 \
   --output "$tmp/$release.tar.xz" \
   "https://releases.nixos.org/nix/nix-$version/$release.tar.xz"
 echo "$sha256  $tmp/$release.tar.xz" | sha256sum --check --strict
