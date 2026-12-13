@@ -1361,11 +1361,13 @@ jobs:
     name: Apple builds
     needs: oci
     runs-on: self-hosted # zizmor: ignore[self-hosted-runner] -- macOS Nix universal-binary builds require an Apple-silicon runner
-    # 90 minutes covers a from-source build of both the cli and the GUI
-    # (gpui is a large dep tree) — the cold-cache case, and every v* tag
-    # run, which skips the project cache below; warm runs typically
-    # finish in <10.
-    timeout-minutes: 90
+    # A from-source build of both the cli and the GUI (gpui is a large dep
+    # tree) — the cold-cache case, and every v* tag run, which skips the
+    # project cache below — takes about 20 minutes on an idle host and
+    # well over an hour when the host is busy. 180 minutes leaves a tag
+    # run room to finish on a shared host; warm runs typically finish in
+    # <10.
+    timeout-minutes: 180
     # Only main pushes acquire write credentials, the Cachix token and the
     # build-input mirror's, gated by the branch-restricted `mirror-write`
     # environment in repo settings — that push is what warms both. v* tag
