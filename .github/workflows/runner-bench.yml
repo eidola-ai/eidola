@@ -204,6 +204,14 @@ jobs:
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
 
+      - name: Let setup-buildx install the pinned buildx
+        shell: bash
+        run: |
+          ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
+          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
+          cat "$HOME/.docker/config.json" 2>/dev/null || true
+
       - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
         # Pushes (v* tags and main) build without any layer cache, so
         # Sigstore-attested artifacts come from a clean compile; only the
@@ -528,6 +536,14 @@ jobs:
           MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
+
+      - name: Let setup-buildx install the pinned buildx
+        shell: bash
+        run: |
+          ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
+          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
+          cat "$HOME/.docker/config.json" 2>/dev/null || true
 
       - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
         # Same pinned buildx and BuildKit as the `oci` job, for the same
@@ -882,6 +898,14 @@ jobs:
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
 
+      - name: Let setup-buildx install the pinned buildx
+        shell: bash
+        run: |
+          ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
+          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
+          cat "$HOME/.docker/config.json" 2>/dev/null || true
+
       - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
         # Same pinned buildx and BuildKit as the `oci` job, for the same
         # reasons (see there).
@@ -1145,6 +1169,14 @@ jobs:
           MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
+
+      - name: Let setup-buildx install the pinned buildx
+        shell: bash
+        run: |
+          ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
+          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
+          cat "$HOME/.docker/config.json" 2>/dev/null || true
 
       - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
         # Same pinned buildx and BuildKit as the `oci` job, for the same
@@ -2367,6 +2399,14 @@ jobs:
           MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
           MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
         run: .github/scripts/input-mirror.sh start
+
+      - name: Let setup-buildx install the pinned buildx
+        shell: bash
+        run: |
+          ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
+          rm -f "$HOME/.docker/cli-plugins/docker-buildx"
+          cat "$HOME/.docker/config.json" 2>/dev/null || true
 
       - name: Set up Docker Buildx
         # Same pinned buildx and BuildKit as the `oci` job, for the same
