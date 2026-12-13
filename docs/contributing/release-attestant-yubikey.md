@@ -14,7 +14,7 @@ The attestant key authorizes software updates for every client. Generating it on
 Four decisions govern provisioning, and two of them are **immutable** once the key is generated:
 
 - **Slot `9c` ("Digital Signature").** The PIV standard mandates that slot `9c` requires the PIN on *every* private-key operation. The other slots are wrong for this role: `9a` (Authentication) caches the PIN for the whole session, `9e` (Card Authentication) requires no PIN at all, and `9d` (Key Management) is for decryption. Slot `9c` enforces "one PIN entry → one signature" in hardware.
-- **Algorithm `ECCP384` (NIST P-384).** The client verifier accepts only ECDSA P-384 over SHA-384 as the classical attestant key, which matches what `cosign` v3 produces for a P-384 key. Every YubiKey 5 firmware supports P-384 in PIV.
+- **Algorithm `ECCP384` (NIST P-384).** The client verifier accepts only ECDSA P-384 over SHA-384 as the classical attestant key. Stock `cosign` signs over SHA-256 with any PKCS#11 key, so build the patched `cosign` [below](#build-cosign-with-pkcs11-support). Every YubiKey 5 firmware supports P-384 in PIV.
 - **PIN policy `ALWAYS` (immutable).** Default for slot `9c`, set explicitly here: requires the PIN on every signature.
 - **Touch policy `ALWAYS` (immutable).** Requires a physical touch on every signature so malware that scrapes the PIN still cannot sign without a human present. Because `cosign sign-blob` makes one signature per invocation, `ALWAYS` costs one touch per attestation.
 
@@ -39,15 +39,21 @@ Install `yubikey-manager` (`ykman`), `yubico-piv-tool` (provides `libykcs11.so`)
 
 ### Build `cosign` with PKCS#11 support
 
-PKCS#11 support in `cosign` is a compile-time build tag. Prebuilt binaries from Homebrew and GitHub Releases omit `pivkey` / `pkcs11key`, so signing with a `pkcs11:` URI fails with `This cosign was not built with pkcs11-tool support!`. Build `cosign` from source with cgo and those tags enabled:
+PKCS#11 support in `cosign` is a compile-time build tag. Prebuilt binaries from Homebrew and GitHub Releases omit `pivkey` / `pkcs11key`, so signing with a `pkcs11:` URI fails with `This cosign was not built with pkcs11-tool support!`.
+
+`cosign`'s PKCS#11 signer also hashes with SHA-256 whatever the key's curve, while the verifier requires SHA-384 for a P-384 key. Unpatched, `cosign sign-blob` fails its own check with `invalid signature when validating ASN.1 encoded signature`. [`cosign-pkcs11-hash-for-curve.patch`](cosign-pkcs11-hash-for-curve.patch) makes the signer hash with SHA-384 for P-384 (and SHA-512 for P-521), as `cosign` does for file and KMS keys.
+
+Build `cosign` v3.1.6 from source with the patch, cgo, and the PKCS#11 tags:
 
 ```bash
-# Requires a C toolchain (on macOS: Xcode Command Line Tools).
-# This is the `go install` equivalent of cosign's `cosign-pivkey-pkcs11key` Makefile target.
-CGO_ENABLED=1 go install -tags=pivkey,pkcs11key github.com/sigstore/cosign/v3/cmd/cosign@latest
+# Requires Go and a C toolchain (on macOS: Xcode Command Line Tools).
+git clone --depth 1 --branch v3.1.6 https://github.com/sigstore/cosign.git
+cd cosign
+git apply /path/to/eidola/docs/contributing/cosign-pkcs11-hash-for-curve.patch
+CGO_ENABLED=1 go build -tags=pivkey,pkcs11key -o "$(go env GOPATH)/bin/cosign" ./cmd/cosign
 ```
 
-Make sure `$(go env GOPATH)/bin` precedes any Homebrew/system `cosign` on your `PATH` (confirm with `which cosign`). Use `cosign` v3: it hashes P-384 signatures with SHA-384 as the verifier requires (v2 used SHA-256 over PKCS#11). *(Note: `cosign-pivkey-pkcs11key` is only a Makefile target name, not a Go package path. Cloud KMS URIs such as `awskms:`, `gcpkms:`, `azurekms:`, and `hashivault:` work with stock `cosign` if you ever use KMS instead of PKCS#11.)*
+Make sure `$(go env GOPATH)/bin` precedes any Homebrew/system `cosign` on your `PATH` (confirm with `which cosign`). *(Cloud KMS URIs such as `awskms:`, `gcpkms:`, `azurekms:`, and `hashivault:` work with stock `cosign` if you ever use KMS instead of PKCS#11.)*
 
 ## Provisioning steps
 
@@ -213,7 +219,7 @@ just release-attest vX.Y.Z-rc.N --dry-run   # rehearse on a release candidate: n
 
 Both build `release-tool` from the release the tag's manifest names as `previous_release` (or from the tag itself for the first release), in a worktree under `target/release-tool/`: a release is attested with what its predecessor's clients embed (`releases/README.md`, "Who attests a release"). The first run for a predecessor takes a full build.
 
-When `EIDOLA_ATTESTANT_COSIGN_KEY` is a `pkcs11:` URI and `COSIGN_PKCS11_PIN` is unset, `release-attest` prompts for your PIN once (without echo) and passes it to its `cosign` subprocesses; it also prompts for your ML-DSA-87 key file's passphrase and unseals it before showing any claims. After you review and affirm each claim by typing `yes`, `cosign sign-blob` asks for a physical touch on the YubiKey for each signed document and `release-tool` writes the paired ML-DSA-87 signature over the same bytes. (`COSIGN_PASSWORD` is unused for PKCS#11 keys; `release-tool` also confirms both keys belong to one attestant pinned in the previous release and verifies every signature before uploading anything.)
+When `EIDOLA_ATTESTANT_COSIGN_KEY` is a `pkcs11:` URI and `COSIGN_PKCS11_PIN` is unset, `release-attest` prompts for your PIN once (without echo) and passes it to its `cosign` subprocesses, which it also tells not to embed the slot's self-signed certificate (`COSIGN_PKCS11_IGNORE_CERTIFICATE`): the verifier accepts only a bundle carrying the pinned public key. It also prompts for your ML-DSA-87 key file's passphrase and unseals it before showing any claims. After you review and affirm each claim by typing `yes`, `cosign sign-blob` asks for a physical touch on the YubiKey for each signed document and `release-tool` writes the paired ML-DSA-87 signature over the same bytes. (`COSIGN_PASSWORD` is unused for PKCS#11 keys; `release-tool` also confirms both keys belong to one attestant pinned in the previous release and verifies every signature before uploading anything.)
 
 `release-attest` uploads your attestation and your signatures over the release statement, and nothing else. Once enough attestations are on the release and CI has uploaded the signed macOS assets, a maintainer dispatches the Publish Release workflow, which assembles `release.json` and marks the release latest ([`release-macos-signing.md`](release-macos-signing.md)).
 
