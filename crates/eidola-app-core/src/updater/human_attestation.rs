@@ -537,7 +537,9 @@ fn verify_attestation_content(
 
     // Each claim. The first release of a chain has no previous release, so
     // its attestation makes exactly the claims that hold without one; every
-    // other release's makes them all.
+    // other release's makes them all. Clients refuse a release without a
+    // predecessor before verifying it (`check_continuity`), so only
+    // `release-tool publish` reaches the first-release case.
     let first_release = release.previous_release.is_none();
     let mut verified_claims: Vec<VerifiedClaim> = Vec::with_capacity(templates.claims.len());
     for (claim_id, claim_template) in &templates.claims {
