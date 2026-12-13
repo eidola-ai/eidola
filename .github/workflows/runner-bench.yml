@@ -82,7 +82,7 @@ jobs:
   oci:
     name: Build server OCI images + recompute enclave
     needs: guard
-    runs-on: namespace-profile-eidola-bench-4x16
+    runs-on: namespace-profile-eidola-bench-4x16;container.privileged=true
     # A release-profile gateway build, cold on every push (v* tags and
     # main), then the enclave measurement.
     timeout-minutes: 90
@@ -208,6 +208,7 @@ jobs:
         shell: bash
         run: |
           ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          mkdir -p "$HOME/.docker" 2>/dev/null || sudo mkdir -p "$HOME/.docker"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
           rm -f "$HOME/.docker/cli-plugins/docker-buildx"
           cat "$HOME/.docker/config.json" 2>/dev/null || true
@@ -434,7 +435,7 @@ jobs:
   oci-cli:
     name: Build the cli images
     needs: oci
-    runs-on: namespace-profile-eidola-bench-4x16
+    runs-on: namespace-profile-eidola-bench-4x16;container.privileged=true
     # Two release-profile client builds (the cli image, then its arm64
     # cross-build with its own musl and standard library), all cold on
     # every push (v* tags and main).
@@ -541,6 +542,7 @@ jobs:
         shell: bash
         run: |
           ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          mkdir -p "$HOME/.docker" 2>/dev/null || sudo mkdir -p "$HOME/.docker"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
           rm -f "$HOME/.docker/cli-plugins/docker-buildx"
           cat "$HOME/.docker/config.json" 2>/dev/null || true
@@ -798,7 +800,7 @@ jobs:
   oci-engine:
     name: Build the inference node image
     needs: guard
-    runs-on: namespace-profile-eidola-bench-4x16
+    runs-on: namespace-profile-eidola-bench-4x16;container.privileged=true
     timeout-minutes: 300
     # The mirror's write credentials, on main pushes only (the
     # branch-restricted `mirror-write` environment); see the input mirror
@@ -902,6 +904,7 @@ jobs:
         shell: bash
         run: |
           ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          mkdir -p "$HOME/.docker" 2>/dev/null || sudo mkdir -p "$HOME/.docker"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
           rm -f "$HOME/.docker/cli-plugins/docker-buildx"
           cat "$HOME/.docker/config.json" 2>/dev/null || true
@@ -1083,7 +1086,7 @@ jobs:
   oci-billing:
     name: Build the billing images
     needs: guard
-    runs-on: namespace-profile-eidola-bench-4x16
+    runs-on: namespace-profile-eidola-bench-4x16;container.privileged=true
     # Release-profile static builds, cold on every push (v* tags and main).
     timeout-minutes: 120
     # The mirror's write credentials, on main pushes only (the
@@ -1174,6 +1177,7 @@ jobs:
         shell: bash
         run: |
           ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          mkdir -p "$HOME/.docker" 2>/dev/null || sudo mkdir -p "$HOME/.docker"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
           rm -f "$HOME/.docker/cli-plugins/docker-buildx"
           cat "$HOME/.docker/config.json" 2>/dev/null || true
@@ -1548,7 +1552,7 @@ jobs:
   shipped-crate-tests:
     name: Test shipped crates as they are built
     needs: guard
-    runs-on: namespace-profile-eidola-bench-4x16
+    runs-on: namespace-profile-eidola-bench-4x16;container.privileged=true
     timeout-minutes: 180
     permissions:
       contents: read
@@ -1883,7 +1887,7 @@ jobs:
   linux-gui:
     name: Linux GUI build
     needs: oci
-    runs-on: namespace-profile-eidola-bench-4x16
+    runs-on: namespace-profile-eidola-bench-4x16;container.privileged=true
     # 120 minutes covers a cold cachix miss (gpui is a large dep tree);
     # warm runs typically finish in a few minutes.
     timeout-minutes: 240
@@ -2245,7 +2249,7 @@ jobs:
   mobile:
     name: Mobile bundle + Android shell
     needs: oci
-    runs-on: namespace-profile-eidola-bench-4x16
+    runs-on: namespace-profile-eidola-bench-4x16;container.privileged=true
     # One cold wasm32 release build (its standard library and the
     # wasm-bindgen CLI first; 6 to 9 minutes cold on an emulating x86-64
     # builder, which a native runner beats), then the APK, about a minute.
@@ -2350,6 +2354,7 @@ jobs:
         shell: bash
         run: |
           ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          mkdir -p "$HOME/.docker" 2>/dev/null || sudo mkdir -p "$HOME/.docker"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
           rm -f "$HOME/.docker/cli-plugins/docker-buildx"
           cat "$HOME/.docker/config.json" 2>/dev/null || true
