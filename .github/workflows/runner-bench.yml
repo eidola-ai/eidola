@@ -1,0 +1,3105 @@
+# Branch-only runner benchmark derived from artifacts.yml: cold builds
+# (no registry layer cache, no Cachix, no rust-cache), no image pushes,
+# and a CPU/memory/disk sampler in each compute-heavy job.
+
+name: Runner bench (ns-4x16)
+
+on:
+  push:
+    branches:
+      - bench/ns-4x16
+
+# Cancel superseded PR runs; let pushes to main and tag releases finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  # ── Guard: gate the expensive chain (cheap ubuntu runner) ───────────────────
+  # `pull_request: [main]` would otherwise fire the full Build & Verify chain
+  # (OCI builds + a self-hosted macOS Nix build) on *every* PR opened against
+  # `main`, including stray or fork PRs that enforce-branching-strategy.yml will
+  # immediately retarget onto `next`. This cheap gate fails fast for any PR whose
+  # head is not this repo's `next`; the downstream jobs all chain off `oci` via
+  # `needs`, so they are skipped instead of burning a macOS runner. Pushes to
+  # `main` and `v*` tags always proceed. The fail (rather than skip) keeps this
+  # workflow red on non-promotion PRs, consistent with base-guard.
+  guard:
+    name: Guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require this repo's next head for PRs into main
+        env:
+          EVENT_NAME: bench
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # Pushes to main and v* tags always run the full chain.
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "✅ ${EVENT_NAME} event — running full Build & Verify."
+            exit 0
+          fi
+
+          # PRs into main run the expensive chain only for this repo's genuine
+          # next -> main promotion PR (same-repo, so a fork branch coincidentally
+          # named `next` does not qualify — mirrors base-guard).
+          if [ "$HEAD_REF" = "next" ] && [ "$HEAD_REPO" = "$REPO" ]; then
+            echo "✅ Promotion PR: ${REPO}:next -> main — running full Build & Verify."
+            exit 0
+          fi
+
+          echo "::error::Build & Verify Artifacts runs only for this repo's 'next' -> 'main' promotion PR (got head '${HEAD_REPO}:${HEAD_REF}'). Failing fast to avoid the expensive OCI + macOS build; Enforce Branching Strategy will retarget this PR onto next."
+          exit 1
+
+  # ── The trust root: server images + enclave recompute (cheap ubuntu runner) ─
+  # Mirrors the local `just update-manifest` flow so every downstream
+  # consumer (the cli images, the apple, linux and mobile client builds,
+  # artifact-manifest verification) sees a single coherent trust root
+  # derived from the freshly-built gateway image:
+  #
+  #   Phase 1: bake server + postgres → gateway digest.
+  #   Phase 2: stamp the gateway digest into deploy/gateway/tinfoil-config.yml.
+  #   Phase 3: recompute the enclave from the stamped config and overwrite
+  #            releases/trust/server-enclave.json in the workspace.
+  #
+  # The stamped config and the recomputed enclave are this job's outputs,
+  # beside the server + postgres partial. Every client build installs them
+  # before it builds, so each embeds the enclave the actually-built gateway
+  # will produce: `oci-cli` (Phase 4, below), `apple`, `linux-gui`,
+  # `linux-deb-arm64` and `mobile` all start as soon as this job ends and
+  # build side by side. `artifact-manifest` holds the committed config and
+  # enclave to the same outputs, so CI's view of
+  # deploy/gateway/tinfoil-config.yml ↔ server-enclave.json ↔ client digests
+  # ↔ manifest is always internally consistent — and so is the PR-comment
+  # suggestion.
+  oci:
+    name: Build server OCI images + recompute enclave
+    needs: guard
+    runs-on: namespace-profile-eidola-bench-4x16
+    # A release-profile gateway build, cold on every push (v* tags and
+    # main), then the enclave measurement.
+    timeout-minutes: 90
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # Every Containerfile URL ADD is fetched through the input mirror proxy.
+      FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
+      # The platform release files the gateway is measured from go through
+      # it too, except on v* tags: a tag's proxy is mirror-only, those files
+      # are not among the inputs a tag requires the mirror to hold, and they
+      # come from their hosts.
+      HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
+      SERVER_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-server.json
+    outputs:
+      stamped_tinfoil_config: ${{ steps.stamp.outputs.config }}
+      server_enclave: ${{ steps.measure.outputs.content }}
+      artifact_manifest: ${{ steps.partial.outputs.actual }}
+    permissions:
+      contents: read
+      packages: write # push OCI images to ghcr.io on push events
+      pull-requests: write # surfaced through artifact-manifest job; declared here for parity
+
+    steps:
+      - name: Start the runner bench sampler
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cat > "$RUNNER_TEMP/bench/loop.sh" <<'SAMPLER'
+          out="$RUNNER_TEMP/bench/samples.txt"
+          while :; do
+            if [ -r /proc/stat ]; then
+              printf 'T %s CPU %s MEM %s DISK %s USED %s PSI %s %s\n' "$(date +%s)" \
+                "$(head -1 /proc/stat | cut -d' ' -f2-)" \
+                "$(awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "%s ", $2}' /proc/meminfo)" \
+                "$(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats)" \
+                "$(df -Pk / | awk 'NR==2{print $3}')" \
+                "$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null)" \
+                "$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null)" >> "$out"
+              sleep 5
+            else
+              printf 'T %s %s| SWAP %s| USED %s\n' "$(date +%s)" \
+                "$(top -l 2 -n 0 -s 3 | awk '/CPU usage|PhysMem/' | tail -2 | tr '\n' ' ')" \
+                "$(sysctl -n vm.swapusage)" \
+                "$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $3}')" >> "$out"
+              sleep 2
+            fi
+          done
+          SAMPLER
+          {
+            date -u
+            echo "job=$GITHUB_JOB runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH start=$(date +%s)"
+            if [ "$RUNNER_OS" = Linux ]; then
+              nproc; lscpu; free -m; cat /proc/pressure/cpu 2>/dev/null
+            else
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+              sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null
+              sw_vers; xcode-select -p; xcodebuild -version
+            fi
+            df -Pk
+          } > "$RUNNER_TEMP/bench/host-start.txt" 2>&1 || true
+          nohup bash "$RUNNER_TEMP/bench/loop.sh" > /dev/null 2>&1 &
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        # measure-enclave (Phase 3) is a workspace cargo binary.
+        run: rustup show
+
+      - name: Cache cargo registry and build artifacts # zizmor: ignore[cache-poisoning]
+        # Skipped entirely on v* release tags — no restore, no save — so the
+        # release builds measure-enclave from a clean cargo state, matching the
+        # cache-free StageX/OCI build below. save-if still scopes writes to main
+        # for non-tag runs.
+        if: false
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache CVM artifacts # zizmor: ignore[cache-poisoning]
+        # Not gated on tags: CVM artifacts are content-addressed (the release
+        # manifest against the config's pin, the SEV-SNP image against the
+        # manifest, re-hashed on every use), so a restored entry cannot alter
+        # outputs. Skipped on main pushes, which fetch every input, and so
+        # fill the build-input mirror with them.
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/eidola/cvm
+          key: cvm-${{ hashFiles('deploy/gateway/tinfoil-config.yml') }}
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise. Every
+        # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
+        # above) goes through it (docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
+      - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
+        # Pushes (v* tags and main) build without any layer cache, so
+        # Sigstore-attested artifacts come from a clean compile; only the
+        # promotion PR uses the registry layer cache (see Phase 1 below).
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.31.1
+          platforms: linux/amd64
+          # The buildx CLI plugin itself is never restored from the Actions
+          # cache: the restored bytes are keyed only by version string and
+          # not hash-checked, and this is the tool whose bake metadata the
+          # manifest digests come from — a poisoned cache entry could emit
+          # chosen digests on the very run that signs them. The BuildKit
+          # daemon below is digest-pinned; hold the CLI to the same bar by
+          # downloading it fresh (it is release-signed by Docker) each run.
+          cache-binary: false
+          driver-opts: |
+            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first (BuildKit falls
+          # back to docker.io itself when it fails; the proxy's record is what
+          # holds a tag to the mirror). Host networking lets the daemon reach
+          # the proxy on 127.0.0.1.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
+
+      - name: Log in to GHCR
+        # Push events need write to publish images; the promotion PR (this repo's
+        # next -> main) needs it to read/write the shared registry build cache.
+        # Everything else (stray or fork PRs to main) skips login — those runs
+        # also get an empty CACHE_REGISTRY below, so they neither read nor write
+        # the shared cache (a fork's token is read-only regardless).
+        if: github.event_name == 'push' || (github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine tags
+        if: false
+        id: tags
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          COMMIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          OWNER=$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')
+          REGISTRY="ghcr.io/${OWNER}"
+          SHORT_SHA=$(echo "${COMMIT_SHA}" | cut -c1-7)
+
+          TAGS="sha-${SHORT_SHA}"
+
+          if [ "${GIT_REF}" = "refs/heads/main" ]; then
+            TAGS="${TAGS},main"
+          elif [[ "${GIT_REF}" == refs/tags/v* ]]; then
+            VERSION="${GIT_REF#refs/tags/}"
+            TAGS="${TAGS},${VERSION}"
+          fi
+
+          echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Phase 1 — build server + postgres
+        env:
+          REGISTRY: ${{ steps.tags.outputs.registry || '' }}
+          TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
+          EVENT_NAME: bench
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+
+          # Shared registry layer cache (per-image refs in docker-bake.hcl, via
+          # the CACHE_REGISTRY bake variable). Read and written only by the
+          # promotion PR (this repo's next -> main), so a stray or fork PR to
+          # main can neither read nor write it. Empty on every push: v* release
+          # tags compile clean, and the push to main builds exactly as a tag
+          # does, so it fetches (and mirrors) every input the tag will replay
+          # from the build-input mirror (docs/contributing/build-input-mirror.md).
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
+            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          else
+            export CACHE_REGISTRY=""
+          fi
+
+          ./scripts/artifact-manifest.sh build \
+            ${PUSH_FLAG} --targets server \
+            --metadata-file "${SERVER_BAKE_METADATA_FILE}"
+
+      - name: Phase 2 — stamp deploy/gateway/tinfoil-config.yml with built gateway digest
+        id: stamp
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          ./scripts/artifact-manifest.sh stamp-config ${PUSH_FLAG} \
+            --metadata-file "${SERVER_BAKE_METADATA_FILE}"
+          {
+            echo 'config<<__EIDOLA_EOF__'
+            cat deploy/gateway/tinfoil-config.yml
+            echo '__EIDOLA_EOF__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Phase 3 — recompute server-enclave.json
+        id: measure
+        run: |
+          # Overwrite the workspace file in place; the job output below is
+          # what every client build (Phase 4 in `oci-cli`, and the apple,
+          # linux and mobile jobs) installs before it builds.
+          ./scripts/artifact-manifest.sh measure \
+            --server-enclave-output releases/trust/server-enclave.json
+          {
+            echo 'content<<__EIDOLA_EOF__'
+            cat releases/trust/server-enclave.json
+            echo '__EIDOLA_EOF__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Record the server OCI partial
+        id: partial
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          {
+            echo 'actual<<__EIDOLA_EOF__'
+            ./scripts/artifact-manifest.sh print ${PUSH_FLAG} \
+              --metadata-file "${SERVER_BAKE_METADATA_FILE}" --targets "server postgres"
+            echo '__EIDOLA_EOF__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify the server OCI artifacts
+        id: verify
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          if ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
+            --metadata-file "${SERVER_BAKE_METADATA_FILE}" --targets "server postgres" \
+            --manifest artifact-manifest.json; then
+            echo "match=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "match=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Debug build metadata
+        if: steps.verify.outputs.match == 'false'
+        run: |
+          echo "=== Builder info ==="
+          docker buildx version
+          docker buildx inspect --bootstrap 2>/dev/null | head -20
+
+          echo ""
+          echo "=== Server bake metadata ==="
+          jq . "${SERVER_BAKE_METADATA_FILE}"
+
+          echo ""
+          echo "=== Committed manifest ==="
+          jq . artifact-manifest.json
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold, even where BuildKit fell back to docker.io and the
+        # build itself succeeded.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Collect the runner bench samples
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          { date -u; echo "end=$(date +%s)"; df -Pk; } > "$RUNNER_TEMP/bench/host-end.txt" 2>&1 || true
+
+      - name: Upload the runner bench samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.job }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          overwrite: true
+
+  # ── Phase 4: the cli images (cheap ubuntu runner) ──────────────────────────
+  # The cli OCI image, built against the trust root `oci` produced (its
+  # Containerfile COPYs releases/trust/server-enclave.json into its build
+  # context, so the cli is hardcoded against the enclave the actually-built
+  # gateway will produce), then its static binary taken out of that image;
+  # then cli-arm64 (the same client cross-compiled for aarch64 from the same
+  # server-enclave.json, an image never pushed) and its static binary too.
+  # Its own job so the other client builds need not wait for it.
+  oci-cli:
+    name: Build the cli images
+    needs: oci
+    runs-on: namespace-profile-eidola-bench-4x16
+    # Two release-profile client builds (the cli image, then its arm64
+    # cross-build with its own musl and standard library), all cold on
+    # every push (v* tags and main).
+    timeout-minutes: 140
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # Every Containerfile URL ADD is fetched through the input mirror proxy.
+      FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
+      CLI_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli.json
+      CLI_ARM64_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli-arm64.json
+    outputs:
+      artifact_manifest: ${{ steps.partial.outputs.actual }}
+      static_cli_manifest: ${{ steps.static_cli.outputs.actual }}
+      static_cli_arm64_manifest: ${{ steps.static_cli_arm64.outputs.actual }}
+    permissions:
+      contents: read
+      packages: write # push OCI images to ghcr.io on push events
+
+    steps:
+      - name: Start the runner bench sampler
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cat > "$RUNNER_TEMP/bench/loop.sh" <<'SAMPLER'
+          out="$RUNNER_TEMP/bench/samples.txt"
+          while :; do
+            if [ -r /proc/stat ]; then
+              printf 'T %s CPU %s MEM %s DISK %s USED %s PSI %s %s\n' "$(date +%s)" \
+                "$(head -1 /proc/stat | cut -d' ' -f2-)" \
+                "$(awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "%s ", $2}' /proc/meminfo)" \
+                "$(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats)" \
+                "$(df -Pk / | awk 'NR==2{print $3}')" \
+                "$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null)" \
+                "$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null)" >> "$out"
+              sleep 5
+            else
+              printf 'T %s %s| SWAP %s| USED %s\n' "$(date +%s)" \
+                "$(top -l 2 -n 0 -s 3 | awk '/CPU usage|PhysMem/' | tail -2 | tr '\n' ' ')" \
+                "$(sysctl -n vm.swapusage)" \
+                "$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $3}')" >> "$out"
+              sleep 2
+            fi
+          done
+          SAMPLER
+          {
+            date -u
+            echo "job=$GITHUB_JOB runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH start=$(date +%s)"
+            if [ "$RUNNER_OS" = Linux ]; then
+              nproc; lscpu; free -m; cat /proc/pressure/cpu 2>/dev/null
+            else
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+              sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null
+              sw_vers; xcode-select -p; xcodebuild -version
+            fi
+            df -Pk
+          } > "$RUNNER_TEMP/bench/host-start.txt" 2>&1 || true
+          nohup bash "$RUNNER_TEMP/bench/loop.sh" > /dev/null 2>&1 &
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
+        env:
+          STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
+          SERVER_ENCLAVE: ${{ needs.oci.outputs.server_enclave }}
+        run: |
+          # The authoritative values `oci` produced from the gateway it
+          # built, in place of the workspace copies, so the cli images embed
+          # exactly the trust root every other client build embeds.
+          printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
+          printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise. Every
+        # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
+        # above) goes through it (docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
+      - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
+        # Same pinned buildx and BuildKit as the `oci` job, for the same
+        # reasons (see there).
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.31.1
+          platforms: linux/amd64
+          cache-binary: false
+          driver-opts: |
+            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first (BuildKit falls
+          # back to docker.io itself when it fails; the proxy's record is what
+          # holds a tag to the mirror). Host networking lets the daemon reach
+          # the proxy on 127.0.0.1.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
+
+      - name: Log in to GHCR
+        # Same gating as the `oci` job.
+        if: github.event_name == 'push' || (github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine tags
+        if: false
+        id: tags
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          COMMIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          OWNER=$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')
+          REGISTRY="ghcr.io/${OWNER}"
+          SHORT_SHA=$(echo "${COMMIT_SHA}" | cut -c1-7)
+
+          TAGS="sha-${SHORT_SHA}"
+
+          if [ "${GIT_REF}" = "refs/heads/main" ]; then
+            TAGS="${TAGS},main"
+          elif [[ "${GIT_REF}" == refs/tags/v* ]]; then
+            VERSION="${GIT_REF#refs/tags/}"
+            TAGS="${TAGS},${VERSION}"
+          fi
+
+          echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Phase 4 — build cli OCI image
+        env:
+          REGISTRY: ${{ steps.tags.outputs.registry || '' }}
+          TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
+          EVENT_NAME: bench
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+
+          # Same cache gating as the `oci` job's Phase 1 (see there): the
+          # promotion PR only.
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
+            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          else
+            export CACHE_REGISTRY=""
+          fi
+
+          ./scripts/artifact-manifest.sh build \
+            ${PUSH_FLAG} --targets cli \
+            --metadata-file "${CLI_BAKE_METADATA_FILE}"
+
+      - name: Extract the static Linux CLI from its image
+        # The image Phase 4 built, exported again from this builder's cache
+        # and refused unless it is the digest Phase 4 recorded; the binary
+        # comes out of that image's layer. Run on every build so the path is
+        # exercised before the manifest schema that records the binary is
+        # emitted; below that schema its partial is empty, and a file no
+        # manifest row covers is never published.
+        id: static_cli
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          ./scripts/artifact-manifest.sh extract-cli ${PUSH_FLAG} \
+            --metadata-file "${CLI_BAKE_METADATA_FILE}" \
+            --output /tmp/static-cli-artifact-manifest.json \
+            --artifact-dir /tmp/eidola-release-assets
+          {
+            echo 'actual<<__EIDOLA_EOF__'
+            cat /tmp/static-cli-artifact-manifest.json
+            echo '__EIDOLA_EOF__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build the arm64 static CLI image
+        # The same client for aarch64-unknown-linux-musl, cross-compiled by
+        # the same StageX toolchain on this runner (every build stage of
+        # oci/eidola-cli-arm64/Containerfile runs on linux/amd64), against
+        # the same server-enclave.json. The image is never pushed and no
+        # manifest row records it: it exists to carry its one file.
+        env:
+          EVENT_NAME: bench
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          # Same cache gating as the `oci` job's Phase 1 (see there): the
+          # promotion PR only.
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
+            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          else
+            export CACHE_REGISTRY=""
+          fi
+
+          ./scripts/artifact-manifest.sh build --targets cli-arm64 \
+            --metadata-file "${CLI_ARM64_BAKE_METADATA_FILE}"
+
+      - name: Extract the arm64 static CLI from its image
+        # The same extraction as the amd64 binary's, held to an aarch64
+        # static ELF; below the schema that records it, its partial is empty.
+        id: static_cli_arm64
+        run: |
+          ./scripts/artifact-manifest.sh extract-cli --arch arm64 \
+            --metadata-file "${CLI_ARM64_BAKE_METADATA_FILE}" \
+            --output /tmp/static-cli-arm64-artifact-manifest.json \
+            --artifact-dir /tmp/eidola-release-assets
+          {
+            echo 'actual<<__EIDOLA_EOF__'
+            cat /tmp/static-cli-arm64-artifact-manifest.json
+            echo '__EIDOLA_EOF__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload the static Linux CLIs
+        # Both architectures' binaries, kept for a tag's `publish-assets`,
+        # which attaches each only once the signed manifest records it and
+        # its hash matches.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-linux-cli
+          path: /tmp/eidola-release-assets
+          if-no-files-found: error
+          # A job re-run reaches the original failure instead of dying on the
+          # artifact this attempt already uploaded.
+          overwrite: true
+
+      - name: Record the cli OCI partial
+        id: partial
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          {
+            echo 'actual<<__EIDOLA_EOF__'
+            ./scripts/artifact-manifest.sh print ${PUSH_FLAG} \
+              --metadata-file "${CLI_BAKE_METADATA_FILE}" --targets cli
+            echo '__EIDOLA_EOF__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify the cli OCI artifact
+        id: verify
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          if ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
+            --metadata-file "${CLI_BAKE_METADATA_FILE}" --targets cli \
+            --manifest artifact-manifest.json; then
+            echo "match=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "match=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Debug build metadata
+        if: steps.verify.outputs.match == 'false'
+        run: |
+          echo "=== Builder info ==="
+          docker buildx version
+          docker buildx inspect --bootstrap 2>/dev/null | head -20
+
+          echo ""
+          echo "=== Cli bake metadata ==="
+          jq . "${CLI_BAKE_METADATA_FILE}"
+
+          echo ""
+          echo "=== Committed manifest ==="
+          jq . artifact-manifest.json
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold, even where BuildKit fell back to docker.io and the
+        # build itself succeeded.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Collect the runner bench samples
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          { date -u; echo "end=$(date +%s)"; df -Pk; } > "$RUNNER_TEMP/bench/host-end.txt" 2>&1 || true
+
+      - name: Upload the runner bench samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.job }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          overwrite: true
+
+  # ── The inference node's image (cheap ubuntu runner, long build) ────────────
+  # Its own job because nothing in the `oci` chain consumes it and its build
+  # is the longest of the images. One bake builds two: the GPU kernel image
+  # (Nix, fetching the pinned CUDA toolkit) and the node's StageX image, which
+  # takes that kernel build as its input. The build fails unless the kernel
+  # image's digest is the one the node's Containerfile pins, so the run that
+  # first builds a new pin is the run that publishes it (pushed with the node
+  # on push events). Built on every run, so the build is exercised before
+  # the manifest schema that records the node's digest is emitted; below that
+  # schema its partial is empty and `verify` checks nothing for it.
+  oci-engine:
+    name: Build the inference node image
+    needs: guard
+    runs-on: namespace-profile-eidola-bench-4x16
+    timeout-minutes: 300
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # Every Containerfile URL ADD is fetched through the input mirror proxy.
+      FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
+      ENGINE_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-server-engine.json
+    outputs:
+      artifact_manifest: ${{ steps.partial.outputs.actual }}
+    permissions:
+      contents: read
+      packages: write # push OCI images to ghcr.io on push events
+
+    steps:
+      - name: Start the runner bench sampler
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cat > "$RUNNER_TEMP/bench/loop.sh" <<'SAMPLER'
+          out="$RUNNER_TEMP/bench/samples.txt"
+          while :; do
+            if [ -r /proc/stat ]; then
+              printf 'T %s CPU %s MEM %s DISK %s USED %s PSI %s %s\n' "$(date +%s)" \
+                "$(head -1 /proc/stat | cut -d' ' -f2-)" \
+                "$(awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "%s ", $2}' /proc/meminfo)" \
+                "$(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats)" \
+                "$(df -Pk / | awk 'NR==2{print $3}')" \
+                "$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null)" \
+                "$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null)" >> "$out"
+              sleep 5
+            else
+              printf 'T %s %s| SWAP %s| USED %s\n' "$(date +%s)" \
+                "$(top -l 2 -n 0 -s 3 | awk '/CPU usage|PhysMem/' | tail -2 | tr '\n' ' ')" \
+                "$(sysctl -n vm.swapusage)" \
+                "$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $3}')" >> "$out"
+              sleep 2
+            fi
+          done
+          SAMPLER
+          {
+            date -u
+            echo "job=$GITHUB_JOB runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH start=$(date +%s)"
+            if [ "$RUNNER_OS" = Linux ]; then
+              nproc; lscpu; free -m; cat /proc/pressure/cpu 2>/dev/null
+            else
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+              sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null
+              sw_vers; xcode-select -p; xcodebuild -version
+            fi
+            df -Pk
+          } > "$RUNNER_TEMP/bench/host-start.txt" 2>&1 || true
+          nohup bash "$RUNNER_TEMP/bench/loop.sh" > /dev/null 2>&1 &
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free up disk space
+        # The builders hold the CUDA toolkit, the StageX toolchain and a
+        # release build's target directory.
+        run: |
+          before=$(df --output=avail -BG / | tail -1)
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift
+          echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise. Every
+        # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
+        # above) goes through it (docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
+      - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
+        # Same pinned buildx and BuildKit as the `oci` job, for the same
+        # reasons (see there).
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.31.1
+          platforms: linux/amd64
+          cache-binary: false
+          driver-opts: |
+            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first (BuildKit falls
+          # back to docker.io itself when it fails; the proxy's record is what
+          # holds a tag to the mirror). Host networking lets the daemon reach
+          # the proxy on 127.0.0.1.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
+
+      - name: Log in to GHCR
+        # Same gating as the `oci` job.
+        if: github.event_name == 'push' || (github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine tags
+        if: false
+        id: tags
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          COMMIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          OWNER=$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')
+          REGISTRY="ghcr.io/${OWNER}"
+          SHORT_SHA=$(echo "${COMMIT_SHA}" | cut -c1-7)
+
+          TAGS="sha-${SHORT_SHA}"
+
+          if [ "${GIT_REF}" = "refs/heads/main" ]; then
+            TAGS="${TAGS},main"
+          elif [[ "${GIT_REF}" == refs/tags/v* ]]; then
+            VERSION="${GIT_REF#refs/tags/}"
+            TAGS="${TAGS},${VERSION}"
+          fi
+
+          echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build the GPU kernel and inference node images
+        env:
+          REGISTRY: ${{ steps.tags.outputs.registry || '' }}
+          TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
+          EVENT_NAME: bench
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+
+          # Same gating of the shared registry cache as the `oci` job's
+          # phases (see Phase 1 there): the promotion PR only.
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
+            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          else
+            export CACHE_REGISTRY=""
+          fi
+
+          ./scripts/artifact-manifest.sh build \
+            ${PUSH_FLAG} --targets server-engine \
+            --metadata-file "${ENGINE_BAKE_METADATA_FILE}"
+
+      - name: Require every engine deployment to name this image
+        # Fatal, unlike the subset check below: the committed engine pins are
+        # measured over these configs, and no other job ties them to the
+        # image this tree builds.
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          ./scripts/artifact-manifest.sh check-engine-configs ${PUSH_FLAG} \
+            --metadata-file "${ENGINE_BAKE_METADATA_FILE}"
+
+      - name: Record the engine OCI partial
+        id: partial
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          jq . "${ENGINE_BAKE_METADATA_FILE}"
+          {
+            echo 'actual<<__EIDOLA_EOF__'
+            ./scripts/artifact-manifest.sh print ${PUSH_FLAG} \
+              --metadata-file "${ENGINE_BAKE_METADATA_FILE}" --targets server-engine
+            echo '__EIDOLA_EOF__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify the engine OCI artifact
+        # Reported, not fatal, like the `oci` job's subset check: the
+        # `artifact-manifest` job composes every partial, fails on any
+        # mismatch, and on a PR posts the regenerated files.
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
+            --metadata-file "${ENGINE_BAKE_METADATA_FILE}" --targets server-engine \
+            --manifest artifact-manifest.json \
+            || echo "::warning::the committed manifest does not record this engine image; the artifact-manifest job will fail"
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold, even where BuildKit fell back to docker.io and the
+        # build itself succeeded.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Collect the runner bench samples
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          { date -u; echo "end=$(date +%s)"; df -Pk; } > "$RUNNER_TEMP/bench/host-end.txt" 2>&1 || true
+
+      - name: Upload the runner bench samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.job }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          overwrite: true
+
+  # ── The billing images (cheap ubuntu runner) ──────────────────────────────
+  # The account service's image (the account API and the Stripe webhook
+  # receiver) and the billing worker's (with the private support commands),
+  # one static binary each, built side by side in one bake and pushed exactly
+  # as the gateway's is; and, while the emitted manifest schema records it,
+  # the combined image carrying both. Their own job because nothing in the
+  # `oci` chain consumes them: they run outside the attested boundary, so no
+  # config is stamped with their digests and no enclave is measured from
+  # them. Built on every run and pushed on push events, so each build is
+  # exercised before the manifest schema that records its digest is emitted;
+  # below that schema its row is absent from the partial and `verify` checks
+  # nothing for it.
+  oci-billing:
+    name: Build the billing images
+    needs: guard
+    runs-on: namespace-profile-eidola-bench-4x16
+    # Release-profile static builds, cold on every push (v* tags and main).
+    timeout-minutes: 120
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # Every Containerfile URL ADD is fetched through the input mirror proxy.
+      FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
+      BILLING_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-billing.json
+    outputs:
+      artifact_manifest: ${{ steps.partial.outputs.actual }}
+    permissions:
+      contents: read
+      packages: write # push OCI images to ghcr.io on push events
+
+    steps:
+      - name: Start the runner bench sampler
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cat > "$RUNNER_TEMP/bench/loop.sh" <<'SAMPLER'
+          out="$RUNNER_TEMP/bench/samples.txt"
+          while :; do
+            if [ -r /proc/stat ]; then
+              printf 'T %s CPU %s MEM %s DISK %s USED %s PSI %s %s\n' "$(date +%s)" \
+                "$(head -1 /proc/stat | cut -d' ' -f2-)" \
+                "$(awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "%s ", $2}' /proc/meminfo)" \
+                "$(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats)" \
+                "$(df -Pk / | awk 'NR==2{print $3}')" \
+                "$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null)" \
+                "$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null)" >> "$out"
+              sleep 5
+            else
+              printf 'T %s %s| SWAP %s| USED %s\n' "$(date +%s)" \
+                "$(top -l 2 -n 0 -s 3 | awk '/CPU usage|PhysMem/' | tail -2 | tr '\n' ' ')" \
+                "$(sysctl -n vm.swapusage)" \
+                "$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $3}')" >> "$out"
+              sleep 2
+            fi
+          done
+          SAMPLER
+          {
+            date -u
+            echo "job=$GITHUB_JOB runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH start=$(date +%s)"
+            if [ "$RUNNER_OS" = Linux ]; then
+              nproc; lscpu; free -m; cat /proc/pressure/cpu 2>/dev/null
+            else
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+              sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null
+              sw_vers; xcode-select -p; xcodebuild -version
+            fi
+            df -Pk
+          } > "$RUNNER_TEMP/bench/host-start.txt" 2>&1 || true
+          nohup bash "$RUNNER_TEMP/bench/loop.sh" > /dev/null 2>&1 &
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise. Every
+        # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
+        # above) goes through it (docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
+      - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
+        # Same pinned buildx and BuildKit as the `oci` job, for the same
+        # reasons (see there).
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.31.1
+          platforms: linux/amd64
+          cache-binary: false
+          driver-opts: |
+            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first (BuildKit falls
+          # back to docker.io itself when it fails; the proxy's record is what
+          # holds a tag to the mirror). Host networking lets the daemon reach
+          # the proxy on 127.0.0.1.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
+
+      - name: Log in to GHCR
+        # Same gating as the `oci` job.
+        if: github.event_name == 'push' || (github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine tags
+        if: false
+        id: tags
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          COMMIT_SHA: ${{ github.sha }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          OWNER=$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')
+          REGISTRY="ghcr.io/${OWNER}"
+          SHORT_SHA=$(echo "${COMMIT_SHA}" | cut -c1-7)
+
+          TAGS="sha-${SHORT_SHA}"
+
+          if [ "${GIT_REF}" = "refs/heads/main" ]; then
+            TAGS="${TAGS},main"
+          elif [[ "${GIT_REF}" == refs/tags/v* ]]; then
+            VERSION="${GIT_REF#refs/tags/}"
+            TAGS="${TAGS},${VERSION}"
+          fi
+
+          echo "registry=${REGISTRY}" >> "$GITHUB_OUTPUT"
+          echo "tags=${TAGS}" >> "$GITHUB_OUTPUT"
+
+      - name: Build the billing images
+        env:
+          REGISTRY: ${{ steps.tags.outputs.registry || '' }}
+          TAGS: ${{ steps.tags.outputs.tags || 'dev' }}
+          EVENT_NAME: bench
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+
+          # Same gating of the shared registry cache as the `oci` job's
+          # phases (see Phase 1 there): the promotion PR only.
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
+            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          else
+            export CACHE_REGISTRY=""
+          fi
+
+          ./scripts/artifact-manifest.sh build \
+            ${PUSH_FLAG} --targets billing \
+            --metadata-file "${BILLING_BAKE_METADATA_FILE}"
+
+      - name: Record the billing OCI partial
+        id: partial
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          jq . "${BILLING_BAKE_METADATA_FILE}"
+          {
+            echo 'actual<<__EIDOLA_EOF__'
+            ./scripts/artifact-manifest.sh print ${PUSH_FLAG} \
+              --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
+              --targets "billing server-accounts billing-worker"
+            echo '__EIDOLA_EOF__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Verify the billing OCI artifacts
+        # Reported, not fatal, like the `oci` job's subset check: the
+        # `artifact-manifest` job composes every partial, fails on any
+        # mismatch, and on a PR posts the regenerated files.
+        env:
+          EVENT_NAME: bench
+        run: |
+          PUSH_FLAG=""
+          if [ "${EVENT_NAME}" = "push" ]; then
+            PUSH_FLAG="--push"
+          fi
+          ./scripts/artifact-manifest.sh verify ${PUSH_FLAG} \
+            --metadata-file "${BILLING_BAKE_METADATA_FILE}" \
+            --targets "billing server-accounts billing-worker" \
+            --manifest artifact-manifest.json \
+            || echo "::warning::the committed manifest does not record these billing images; the artifact-manifest job will fail"
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold, even where BuildKit fell back to docker.io and the
+        # build itself succeeded.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Collect the runner bench samples
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          { date -u; echo "end=$(date +%s)"; df -Pk; } > "$RUNNER_TEMP/bench/host-end.txt" 2>&1 || true
+
+      - name: Upload the runner bench samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.job }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          overwrite: true
+
+  # ── Provider cross-check (cheap ubuntu runner) ──────────────────────────────
+  # The independent check, using none of our measurement code, that every
+  # enclave identity this tree pins (the gateway's in artifact-manifest.json,
+  # each engine deployment's in releases/trust/engine-enclaves.json) is the
+  # one the platform provider's own tools compute and its signed statements
+  # state: each config's measured digest from the provider's CLI, each image's
+  # launch measurement from the provider's measurer (`cvmc measure`, SEV-SNP
+  # and TDX alike), the release and image manifests' digests, guest policy,
+  # zero ID key and zero RTMRs. See .github/scripts/provider-cross-check.sh.
+  #
+  # It runs wherever the manifests are meant to be current, which is where
+  # this workflow runs: the promotion PR, `main` and `v*` tags. A tag's
+  # release (`release`, below) is created only once this job has passed, and
+  # sign-release.yml signs only a release that exists.
+  #
+  # It runs provider binaries, so it holds a read-only token, no OIDC token
+  # and no outputs: nothing but its pass or fail leaves it. Its files are
+  # fetched and verified in a step that runs none of them; the step that runs
+  # them holds no token and is the job's last, since a binary can write to the
+  # environment of the steps after it.
+  provider-cross-check:
+    name: Provider cross-check
+    needs: guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # The downloads below go through the input mirror proxy, except on v*
+      # tags: a tag's proxy is mirror-only, these downloads are not among the
+      # inputs a tag requires the mirror to hold, and they come from their
+      # hosts.
+      HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
+    permissions:
+      contents: read # check out the tree
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise.
+        # The provider's files go through it (HOST_FETCH, above;
+        # docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
+      - name: Fetch and verify the provider's files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./.github/scripts/provider-cross-check.sh fetch "$RUNNER_TEMP/provider"
+
+      # Stopped before the comparison runs the provider's binaries, so no
+      # process holding the mirror's credentials outlives the fetch.
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Compare with the provider's own measurement
+        run: ./.github/scripts/provider-cross-check.sh compare "$RUNNER_TEMP/provider"
+
+  # ── Engine pins, re-measured from the platform's images (cheap ubuntu) ──────
+  # Every gateway build holds each engine pin's launch measurement to the
+  # platform release manifest its config pins, vendored under
+  # releases/trust/cvm-releases/. This job closes the remaining link: it
+  # fetches each image those manifests name for a deployment's TEE (SEV-SNP or
+  # TDX), holds it to the manifest's hash and both files to the
+  # provider's build provenance (as `artifact-manifest` does the gateway's),
+  # reruns measure-engine-enclaves and requires the committed
+  # engine-enclaves.json byte for byte. With no deployment it fetches nothing
+  # and the committed file must be the empty pin set.
+  engine-enclaves:
+    name: Re-measure engine deployments
+    needs: guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # The downloads below go through the input mirror proxy, except on v*
+      # tags: a tag's proxy is mirror-only, these downloads are not among the
+      # inputs a tag requires the mirror to hold, and they come from their
+      # hosts.
+      HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo registry and build artifacts # zizmor: ignore[cache-poisoning]
+        # Skipped on v* release tags, as in `artifact-manifest`, so a release
+        # measures from a clean cargo state.
+        if: false
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build the measurer
+        run: cargo build --locked -q -p measure-enclave --bin measure-engine-enclaves
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise.
+        # The platform's images go through it (HOST_FETCH, above;
+        # docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
+      - name: Fetch and verify the release images
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          images="$RUNNER_TEMP/cvm-images"
+          mkdir -p "$images"
+          ./target/debug/measure-engine-enclaves --images > "$RUNNER_TEMP/images.txt"
+          while read -r tag manifest image sha256; do
+            url="https://images.tinfoil.sh/cvm/$(printf '%s' "$image" | sed 's/+/%2B/g')"
+            curl -sfL --retry 3 -A curl/8 -o "$images/$image" "${HOST_FETCH:+${HOST_FETCH}sha256:${sha256}/}$url"
+            printf '%s  %s\n' "$sha256" "$images/$image" | sha256sum -c -
+            for file in "$manifest" "$images/$image"; do
+              gh attestation verify "$file" -R tinfoilsh/cvmimage \
+                --signer-workflow tinfoilsh/cvmimage/.github/workflows/release.yml \
+                --source-ref "refs/tags/$tag" \
+                --deny-self-hosted-runners
+            done
+          done < "$RUNNER_TEMP/images.txt"
+          echo "$(wc -l < "$RUNNER_TEMP/images.txt") release image(s) verified."
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Re-measure and compare with the committed pins
+        run: |
+          set -euo pipefail
+          ./target/debug/measure-engine-enclaves \
+            --release-dir "$RUNNER_TEMP/cvm-images" \
+            --output "$RUNNER_TEMP/engine-enclaves.json"
+          diff -u releases/trust/engine-enclaves.json "$RUNNER_TEMP/engine-enclaves.json"
+
+  # ── Shipped crates' tests, built as they ship (cheap ubuntu runner) ─────────
+  # rust-checks runs one workspace-wide `cargo test`, and Cargo compiles each
+  # shared dependency once with every feature any workspace member enables. A
+  # release image builds its crate alone (`cargo build -p <crate>`), with only
+  # the features its own graph enables, so a test can pass in the workspace
+  # run only because some other member turned a feature on. Each step here
+  # tests one image's code in its own invocation, with the features its
+  # Containerfile builds with, so the tests hold for the build that ships.
+  # Dev-dependencies and the image's target still differ from the release
+  # build; what this closes is other members' features.
+  shipped-crate-tests:
+    name: Test shipped crates as they are built
+    needs: guard
+    runs-on: namespace-profile-eidola-bench-4x16
+    timeout-minutes: 180
+    permissions:
+      contents: read
+
+    steps:
+      - name: Start the runner bench sampler
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cat > "$RUNNER_TEMP/bench/loop.sh" <<'SAMPLER'
+          out="$RUNNER_TEMP/bench/samples.txt"
+          while :; do
+            if [ -r /proc/stat ]; then
+              printf 'T %s CPU %s MEM %s DISK %s USED %s PSI %s %s\n' "$(date +%s)" \
+                "$(head -1 /proc/stat | cut -d' ' -f2-)" \
+                "$(awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "%s ", $2}' /proc/meminfo)" \
+                "$(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats)" \
+                "$(df -Pk / | awk 'NR==2{print $3}')" \
+                "$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null)" \
+                "$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null)" >> "$out"
+              sleep 5
+            else
+              printf 'T %s %s| SWAP %s| USED %s\n' "$(date +%s)" \
+                "$(top -l 2 -n 0 -s 3 | awk '/CPU usage|PhysMem/' | tail -2 | tr '\n' ' ')" \
+                "$(sysctl -n vm.swapusage)" \
+                "$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $3}')" >> "$out"
+              sleep 2
+            fi
+          done
+          SAMPLER
+          {
+            date -u
+            echo "job=$GITHUB_JOB runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH start=$(date +%s)"
+            if [ "$RUNNER_OS" = Linux ]; then
+              nproc; lscpu; free -m; cat /proc/pressure/cpu 2>/dev/null
+            else
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+              sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null
+              sw_vers; xcode-select -p; xcodebuild -version
+            fi
+            df -Pk
+          } > "$RUNNER_TEMP/bench/host-start.txt" 2>&1 || true
+          nohup bash "$RUNNER_TEMP/bench/loop.sh" > /dev/null 2>&1 &
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free up disk space
+        # Three separate dependency graphs, each compiled with its tests,
+        # share one target directory; reclaim the preinstalled toolchains
+        # this job never uses, as rust-checks does.
+        run: |
+          before=$(df --output=avail -BG / | tail -1)
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/powershell \
+            /usr/share/miniconda \
+            /usr/lib/jvm \
+            /opt/microsoft \
+            /opt/az
+          echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo registry and build artifacts # zizmor: ignore[cache-poisoning]
+        # Skipped on v* release tags, as in `artifact-manifest`, so a release
+        # tests from a clean cargo state.
+        if: false
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test the gateway (the server image's crate)
+        run: cargo test --locked -p eidola-server-gateway
+
+      - name: Test the inference node with its image's features
+        # The image builds with `cuda`. Its tests need no GPU: those that do
+        # skip themselves, and the rest check that the node fails closed
+        # without a device.
+        run: cargo test --locked -p eidola-server-engine --features cuda
+
+      - name: Test billing (the billing images' crates)
+        # The images build `eidola-server-accounts` and `eidola-billing-worker`,
+        # and their billing logic lives in `eidola-billing`, so the three are
+        # tested, together and with nothing else.
+        run: cargo test --locked -p eidola-server-accounts -p eidola-billing-worker -p eidola-billing
+
+      - name: Collect the runner bench samples
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          { date -u; echo "end=$(date +%s)"; df -Pk; } > "$RUNNER_TEMP/bench/host-end.txt" 2>&1 || true
+
+      - name: Upload the runner bench samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.job }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          overwrite: true
+
+  # ── Apple (expensive macOS runner) ───────────────────────────────────────────
+  # This uses https://github.com/khoi/sand to provision a runner from a known image:
+  # ghcr.io/cirruslabs/macos-tahoe-xcode@sha256:a914e5b3fc1197d61832009778a77ca30717314fd32702cfdf90a42f2c279ea3
+  apple:
+    name: Apple builds
+    needs: oci
+    runs-on: namespace-profile-eidola-bench-macos-6x14
+    # 90 minutes covers a from-source build of both the cli and the GUI
+    # (gpui is a large dep tree) — the cold-cache case, and every v* tag
+    # run, which skips the project cache below; warm runs typically
+    # finish in <10.
+    timeout-minutes: 180
+    # Only main pushes acquire write credentials, the Cachix token and the
+    # build-input mirror's, gated by the branch-restricted `mirror-write`
+    # environment in repo settings — that push is what warms both. v* tag
+    # runs skip the cache step and the mirror steps entirely (below), so
+    # they get no environment and no credential: a release build has no use
+    # for one, and materializing one anyway would expose it to the entire
+    # build. Other runs (PRs, schedule, dispatch) likewise pull anonymously
+    # from the public cache and read through the mirror; pushes to `next`
+    # fill the cache before a promotion (nix-cache.yml).
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    outputs:
+      artifact_manifest: ${{ steps.partial.outputs.actual }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Start the runner bench sampler
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cat > "$RUNNER_TEMP/bench/loop.sh" <<'SAMPLER'
+          out="$RUNNER_TEMP/bench/samples.txt"
+          while :; do
+            if [ -r /proc/stat ]; then
+              printf 'T %s CPU %s MEM %s DISK %s USED %s PSI %s %s\n' "$(date +%s)" \
+                "$(head -1 /proc/stat | cut -d' ' -f2-)" \
+                "$(awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "%s ", $2}' /proc/meminfo)" \
+                "$(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats)" \
+                "$(df -Pk / | awk 'NR==2{print $3}')" \
+                "$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null)" \
+                "$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null)" >> "$out"
+              sleep 5
+            else
+              printf 'T %s %s| SWAP %s| USED %s\n' "$(date +%s)" \
+                "$(top -l 2 -n 0 -s 3 | awk '/CPU usage|PhysMem/' | tail -2 | tr '\n' ' ')" \
+                "$(sysctl -n vm.swapusage)" \
+                "$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $3}')" >> "$out"
+              sleep 2
+            fi
+          done
+          SAMPLER
+          {
+            date -u
+            echo "job=$GITHUB_JOB runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH start=$(date +%s)"
+            if [ "$RUNNER_OS" = Linux ]; then
+              nproc; lscpu; free -m; cat /proc/pressure/cpu 2>/dev/null
+            else
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+              sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null
+              sw_vers; xcode-select -p; xcodebuild -version
+            fi
+            df -Pk
+          } > "$RUNNER_TEMP/bench/host-start.txt" 2>&1 || true
+          nohup bash "$RUNNER_TEMP/bench/loop.sh" > /dev/null 2>&1 &
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
+        env:
+          STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
+          SERVER_ENCLAVE: ${{ needs.oci.outputs.server_enclave }}
+        run: |
+          # Overwrite the workspace copies with the authoritative values the
+          # `oci` job produced from its end-to-end run (gateway build →
+          # stamp → measure). The flake's source filter picks up the
+          # working-tree content (both files are git-tracked), so this
+          # makes the macOS cli embed exactly the same trust root the
+          # linux cli OCI image was built against.
+          printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
+          printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
+
+      - name: Install Nix
+        # Pinned, where the action would install the newest Nix. The macOS
+        # sandbox refuses a profile that compiles to more than 65535 bytes,
+        # Nix writes every input store path into that profile, and crane's
+        # vendor derivation takes one input per crate (about 1250). Nix
+        # 2.32.4 builds that derivation under `sandbox = true`; Nix 2.35.4
+        # fails it with "data object length 94456 exceeds maximum (65535)".
+        # Move the pin only with a macOS build of `.#eidola-cli-macos-universal`
+        # under the sandbox.
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          install_url: https://releases.nixos.org/nix/nix-2.32.4/install
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            sandbox = true
+            sandbox-fallback = false
+            # A path whose download fails (cache.nixos.org has answered HTTP 416)
+            # is built instead; a fixed-output path is still held to its hash.
+            fallback = true
+
+      # Skipped on v* release tags so the attested macOS artifacts are
+      # rebuilt from source instead of substituted from the project
+      # cache — the same exclusion as the linux-gui job and the OCI
+      # job's empty CACHE_REGISTRY on tags. (Upstream store paths still
+      # come from cache.nixos.org, pinned by flake.lock narHashes.)
+      - name: Configure Nix binary cache
+        if: false
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: eidola
+          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input, built with Nix (the runner has Nix,
+        # not necessarily cargo) before Nix is pointed at it, in a step that
+        # holds no mirror credential.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: nix build .#eidola-input-mirror --out-link "$RUNNER_TEMP/eidola-input-mirror"
+
+      - name: Start the input mirror proxy as Nix's substituter
+        # Read-write on main pushes, the only runs granted the mirror-write
+        # environment; read-through otherwise. Not yet on v* tags, whose Nix
+        # builds substitute from cache.nixos.org directly
+        # (docs/contributing/build-input-mirror.md).
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        id: input_mirror
+        env:
+          INPUT_MIRROR_BIN: ${{ runner.temp }}/eidola-input-mirror/bin/eidola-input-mirror
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: |
+          .github/scripts/input-mirror.sh start
+          .github/scripts/input-mirror.sh nix
+
+      - name: Build and record the macOS artifacts
+        # The `.app`, its archive, and the unsigned shipping zip built from
+        # the same `.app`: the container a macOS download arrives in before
+        # it is signed. Unsigned: signing needs a key, and no key reaches
+        # this job.
+        id: partial
+        run: |
+          ./scripts/artifact-manifest.sh build-macos \
+            --output /tmp/macos-artifact-manifest.json \
+            --artifact-dir /tmp/eidola-release-assets
+
+          echo "actual<<EOF" >> "$GITHUB_OUTPUT"
+          cat /tmp/macos-artifact-manifest.json >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the macOS archives
+        # The bytes `archiveSha256` and the zip's `sha256` cover, kept
+        # rather than discarded: docs/verification.md promises a
+        # `sha256sum` a user can run, which needs the file to exist
+        # somewhere they can fetch it. A tag's `publish-assets` takes
+        # these and re-checks each hash against the manifest before
+        # attaching them.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-macos
+          path: /tmp/eidola-release-assets
+          if-no-files-found: error
+          # A job re-run reaches the original failure instead of dying on the
+          # artifact this attempt already uploaded.
+          overwrite: true
+
+      - name: Verify detached Apple signature contract
+        run: ./scripts/apple-signature-differential.sh
+
+      - name: Upload what the Nix builds fetched to the input mirror
+        # Main pushes only: the sources, toolchains, crates and flake inputs
+        # the builds fetched rather than substituted. Content-addressed, so a
+        # later build takes them from the mirror without a signature.
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh nix-upload
+
+      - name: Stop the input mirror proxy and check its record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Collect the runner bench samples
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          { date -u; echo "end=$(date +%s)"; df -Pk; } > "$RUNNER_TEMP/bench/host-end.txt" 2>&1 || true
+
+      - name: Upload the runner bench samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.job }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          overwrite: true
+
+  # ── Linux GUI (cheap ubuntu runner, Nix) ─────────────────────────────────────
+  # The GUI's Linux release artifact is Nix-built (glibc dynamic binary; see
+  # flake.nix's eidola-gui-linux-nix for why it can't be a static musl OCI
+  # artifact like the server/cli). Mirrors the apple job: install the
+  # stamped trust root from the oci job, then record the narHash +
+  # archiveSha256 partial.
+  linux-gui:
+    name: Linux GUI build
+    needs: oci
+    runs-on: namespace-profile-eidola-bench-4x16
+    # 120 minutes covers a cold cachix miss (gpui is a large dep tree);
+    # warm runs typically finish in a few minutes.
+    timeout-minutes: 240
+    # Same write-credential gating as the apple job: only main pushes get
+    # the branch-restricted `mirror-write` environment (v* tag runs skip
+    # the cache and mirror steps, so they get no credential); other runs
+    # pull anonymously from the public cache and read through the mirror.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    outputs:
+      artifact_manifest: ${{ steps.partial.outputs.actual }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Start the runner bench sampler
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cat > "$RUNNER_TEMP/bench/loop.sh" <<'SAMPLER'
+          out="$RUNNER_TEMP/bench/samples.txt"
+          while :; do
+            if [ -r /proc/stat ]; then
+              printf 'T %s CPU %s MEM %s DISK %s USED %s PSI %s %s\n' "$(date +%s)" \
+                "$(head -1 /proc/stat | cut -d' ' -f2-)" \
+                "$(awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "%s ", $2}' /proc/meminfo)" \
+                "$(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats)" \
+                "$(df -Pk / | awk 'NR==2{print $3}')" \
+                "$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null)" \
+                "$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null)" >> "$out"
+              sleep 5
+            else
+              printf 'T %s %s| SWAP %s| USED %s\n' "$(date +%s)" \
+                "$(top -l 2 -n 0 -s 3 | awk '/CPU usage|PhysMem/' | tail -2 | tr '\n' ' ')" \
+                "$(sysctl -n vm.swapusage)" \
+                "$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $3}')" >> "$out"
+              sleep 2
+            fi
+          done
+          SAMPLER
+          {
+            date -u
+            echo "job=$GITHUB_JOB runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH start=$(date +%s)"
+            if [ "$RUNNER_OS" = Linux ]; then
+              nproc; lscpu; free -m; cat /proc/pressure/cpu 2>/dev/null
+            else
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+              sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null
+              sw_vers; xcode-select -p; xcodebuild -version
+            fi
+            df -Pk
+          } > "$RUNNER_TEMP/bench/host-start.txt" 2>&1 || true
+          nohup bash "$RUNNER_TEMP/bench/loop.sh" > /dev/null 2>&1 &
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free up disk space
+        # The Nix build compiles the full gpui tree from source on a cold
+        # Cachix cache and bundles Mesa's ~1 GB closure into /nix/store (on the
+        # root disk) — enough to exhaust the stock ubuntu runner's ~20 GB free
+        # (the same overflow that hit rust-checks). Reclaim the big preinstalled
+        # toolchains this job never uses (~25 GB), leaving
+        # /opt/hostedtoolcache/node for the node-based Nix/Cachix actions below.
+        # `rm -rf` ignores any path absent on a given image.
+        run: |
+          before=$(df --output=avail -BG / | tail -1)
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift
+          echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
+
+      - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
+        env:
+          STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
+          SERVER_ENCLAVE: ${{ needs.oci.outputs.server_enclave }}
+        run: |
+          # Same materialization as the apple job: the GUI depends on
+          # eidola-app-core, whose build.rs embeds the trust root from
+          # releases/, so the Linux GUI must be built against exactly the
+          # trust root the oci job produced.
+          printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
+          printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            sandbox = true
+            sandbox-fallback = false
+            # A path whose download fails (cache.nixos.org has answered HTTP 416)
+            # is built instead; a fixed-output path is still held to its hash.
+            fallback = true
+
+      # Skipped on v* release tags so the attested Linux artifact is
+      # rebuilt from source instead of substituted from the project
+      # cache — mirroring the OCI job's empty CACHE_REGISTRY on tags.
+      # (Upstream store paths still come from cache.nixos.org, pinned by
+      # flake.lock narHashes.)
+      - name: Configure Nix binary cache
+        if: false
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: eidola
+          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input, built with Nix (the runner has Nix,
+        # not necessarily cargo) before Nix is pointed at it, in a step that
+        # holds no mirror credential.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: nix build .#eidola-input-mirror --out-link "$RUNNER_TEMP/eidola-input-mirror"
+
+      - name: Start the input mirror proxy as Nix's substituter
+        # Read-write on main pushes, the only runs granted the mirror-write
+        # environment; read-through otherwise. Not yet on v* tags, whose Nix
+        # builds substitute from cache.nixos.org directly
+        # (docs/contributing/build-input-mirror.md).
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        id: input_mirror
+        env:
+          INPUT_MIRROR_BIN: ${{ runner.temp }}/eidola-input-mirror/bin/eidola-input-mirror
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: |
+          .github/scripts/input-mirror.sh start
+          .github/scripts/input-mirror.sh nix
+
+      - name: Build Linux GUI and the amd64 Debian package
+        id: partial
+        run: |
+          ./scripts/artifact-manifest.sh build-linux-gui \
+            --output /tmp/linux-gui-artifact-manifest.json \
+            --artifact-dir /tmp/eidola-release-assets
+
+          echo "actual<<EOF" >> "$GITHUB_OUTPUT"
+          cat /tmp/linux-gui-artifact-manifest.json >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the Linux amd64 release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-linux-amd64
+          path: /tmp/eidola-release-assets
+          if-no-files-found: error
+          # A job re-run reaches the original failure instead of dying on the
+          # artifact this attempt already uploaded.
+          overwrite: true
+
+      - name: Upload what the Nix builds fetched to the input mirror
+        # Main pushes only: the sources, toolchains, crates and flake inputs
+        # the builds fetched rather than substituted. Content-addressed, so a
+        # later build takes them from the mirror without a signature.
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh nix-upload
+
+      - name: Stop the input mirror proxy and check its record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Collect the runner bench samples
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          { date -u; echo "end=$(date +%s)"; df -Pk; } > "$RUNNER_TEMP/bench/host-end.txt" 2>&1 || true
+
+      - name: Upload the runner bench samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.job }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          overwrite: true
+
+  # ── Linux arm64 Debian package (native arm runner, Nix) ──────────────────────
+  # The arm64 `.deb` has no Nix-installable sibling — it is one artifact row
+  # and one release asset. It gets a *native* runner rather than emulation:
+  # the release build's fat LTO link peaks over 9 GiB of RSS, which under
+  # qemu is not a CI-shaped workload.
+  #
+  # Below the schema that records the arm64 deb, this job's manifest partial
+  # is deliberately empty: the build still runs on every main push, so the
+  # path is exercised long before the release that first records it, while
+  # the emitted manifest keeps the shape shipped clients expect.
+  linux-deb-arm64:
+    name: Linux arm64 .deb build
+    if: false
+    needs: oci
+    runs-on: ubuntu-24.04-arm
+    # Longer than the amd64 job's 120: the project cache starts with no
+    # aarch64-linux paths at all, so the first runs compile the whole gpui
+    # tree and the static sidecar from source. Warm runs finish in minutes.
+    timeout-minutes: 180
+    # Same write-credential gating as the apple and linux-gui jobs.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    outputs:
+      artifact_manifest: ${{ steps.partial.outputs.actual }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free up disk space
+        # Same reclaim as the linux-gui job: the Nix build compiles the full
+        # gpui tree from source on a cold Cachix cache. `rm -rf` ignores any
+        # path absent on a given image.
+        run: |
+          before=$(df --output=avail -BG / | tail -1)
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift
+          echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
+
+      - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
+        env:
+          STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
+          SERVER_ENCLAVE: ${{ needs.oci.outputs.server_enclave }}
+        run: |
+          # The package embeds app-core's trust root, so it must be built
+          # against exactly the trust root the oci job produced.
+          printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
+          printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+          extra_nix_config: |
+            sandbox = true
+            sandbox-fallback = false
+            # A path whose download fails (cache.nixos.org has answered HTTP 416)
+            # is built instead; a fixed-output path is still held to its hash.
+            fallback = true
+
+      # Skipped on v* release tags, like every other attested build here.
+      - name: Configure Nix binary cache
+        if: false
+        uses: cachix/cachix-action@982fc1dcbd6f7b2fc2fffb14df5755bd482f4a1d # v18.0.0
+        with:
+          name: eidola
+          authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input, built with Nix (the runner has Nix,
+        # not necessarily cargo) before Nix is pointed at it, in a step that
+        # holds no mirror credential.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: nix build .#eidola-input-mirror --out-link "$RUNNER_TEMP/eidola-input-mirror"
+
+      - name: Start the input mirror proxy as Nix's substituter
+        # Read-write on main pushes, the only runs granted the mirror-write
+        # environment; read-through otherwise. Not yet on v* tags, whose Nix
+        # builds substitute from cache.nixos.org directly
+        # (docs/contributing/build-input-mirror.md).
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        id: input_mirror
+        env:
+          INPUT_MIRROR_BIN: ${{ runner.temp }}/eidola-input-mirror/bin/eidola-input-mirror
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: |
+          .github/scripts/input-mirror.sh start
+          .github/scripts/input-mirror.sh nix
+
+      - name: Build the arm64 Debian package
+        id: partial
+        run: |
+          ./scripts/artifact-manifest.sh build-linux-deb \
+            --output /tmp/linux-deb-artifact-manifest.json \
+            --artifact-dir /tmp/eidola-release-assets
+
+          echo "actual<<EOF" >> "$GITHUB_OUTPUT"
+          cat /tmp/linux-deb-artifact-manifest.json >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the Linux arm64 release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-linux-arm64
+          path: /tmp/eidola-release-assets
+          if-no-files-found: error
+          # A job re-run reaches the original failure instead of dying on the
+          # artifact this attempt already uploaded.
+          overwrite: true
+
+      - name: Upload what the Nix builds fetched to the input mirror
+        # Main pushes only: the sources, toolchains, crates and flake inputs
+        # the builds fetched rather than substituted. Content-addressed, so a
+        # later build takes them from the mirror without a signature.
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh nix-upload
+
+      - name: Stop the input mirror proxy and check its record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+  # A required check, so it must always reach a verdict of its own: with a
+  # plain `needs` a failed build would skip it, and GitHub (and `gh pr
+  # checks`) count a skipped job as a satisfied check. `always()` rather than
+  # `!cancelled()`, because a job a cancelled run never starts can also end
+  # skipped rather than cancelled: this job starts even then, and its first
+  # step fails unless every job it needs succeeded. So it is red for an
+  # invalid head (Guard failed, the builds skipped) at the cost of a few
+  # seconds of an ubuntu runner, red after any failed, skipped or cancelled
+  # job, and cancelled (never green) if it is itself cancelled.
+  # ── The mobile app (cheap ubuntu runner) ───────────────────────────────────
+  # The release app bundle, built in the pinned StageX toolchain
+  # (oci/eidola-mobile-bundle/Containerfile) against the trust root the `oci`
+  # job stamped, as the client images are; then the Android shell's unsigned
+  # APK and App Bundle over that bundle, from the pinned, hash-checked
+  # Android tools. Built on every run, so the path is exercised before the
+  # manifest schema that records the bundle and the APK is emitted; below
+  # that schema its partial is empty, and a file no row covers is never
+  # published. Nothing here signs: the signed APK and the App Bundle Play
+  # takes are signed at release time, by a person, from the unsigned files
+  # this job keeps (releases/README.md, Signing the Android shell).
+  mobile:
+    name: Mobile bundle + Android shell
+    needs: oci
+    runs-on: namespace-profile-eidola-bench-4x16
+    # One cold wasm32 release build (its standard library and the
+    # wasm-bindgen CLI first; 6 to 9 minutes cold on an emulating x86-64
+    # builder, which a native runner beats), then the APK, about a minute.
+    timeout-minutes: 120
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # Every Containerfile URL ADD is fetched through the input mirror proxy.
+      FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
+      # The Android build tools go through it too, except on v* tags: a
+      # tag's proxy is mirror-only, those tools are not among the inputs a
+      # tag requires the mirror to hold, and they come from their hosts.
+      HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
+    outputs:
+      artifact_manifest: ${{ steps.partial.outputs.actual }}
+    permissions:
+      contents: read
+
+    steps:
+      - name: Start the runner bench sampler
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cat > "$RUNNER_TEMP/bench/loop.sh" <<'SAMPLER'
+          out="$RUNNER_TEMP/bench/samples.txt"
+          while :; do
+            if [ -r /proc/stat ]; then
+              printf 'T %s CPU %s MEM %s DISK %s USED %s PSI %s %s\n' "$(date +%s)" \
+                "$(head -1 /proc/stat | cut -d' ' -f2-)" \
+                "$(awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "%s ", $2}' /proc/meminfo)" \
+                "$(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats)" \
+                "$(df -Pk / | awk 'NR==2{print $3}')" \
+                "$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null)" \
+                "$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null)" >> "$out"
+              sleep 5
+            else
+              printf 'T %s %s| SWAP %s| USED %s\n' "$(date +%s)" \
+                "$(top -l 2 -n 0 -s 3 | awk '/CPU usage|PhysMem/' | tail -2 | tr '\n' ' ')" \
+                "$(sysctl -n vm.swapusage)" \
+                "$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $3}')" >> "$out"
+              sleep 2
+            fi
+          done
+          SAMPLER
+          {
+            date -u
+            echo "job=$GITHUB_JOB runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH start=$(date +%s)"
+            if [ "$RUNNER_OS" = Linux ]; then
+              nproc; lscpu; free -m; cat /proc/pressure/cpu 2>/dev/null
+            else
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+              sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null
+              sw_vers; xcode-select -p; xcodebuild -version
+            fi
+            df -Pk
+          } > "$RUNNER_TEMP/bench/host-start.txt" 2>&1 || true
+          nohup bash "$RUNNER_TEMP/bench/loop.sh" > /dev/null 2>&1 &
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
+        env:
+          STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
+          SERVER_ENCLAVE: ${{ needs.oci.outputs.server_enclave }}
+        run: |
+          # The bundle compiles in the same trust root the client images
+          # were built against (see the `apple` job).
+          printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
+          printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise. Every
+        # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
+        # above) goes through it (docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
+      - name: Set up Docker Buildx
+        # Same pinned buildx and BuildKit as the `oci` job, for the same
+        # reasons (see there). No registry layer cache: the build is short,
+        # and a v* tag would skip it anyway.
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.31.1
+          platforms: linux/amd64
+          cache-binary: false
+          driver-opts: |
+            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first (BuildKit falls
+          # back to docker.io itself when it fails; the proxy's record is what
+          # holds a tag to the mirror). Host networking lets the daemon reach
+          # the proxy on 127.0.0.1.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
+
+      - name: Cache the pinned Android build tools' archives # zizmor: ignore[cache-poisoning]
+        # Archives only, never an unpacked tool: every run hashes each archive
+        # against its pin and unpacks it afresh before anything in it runs
+        # (mobile/android/tools/fetch.sh; mobile/android/test-tools-cache.sh
+        # holds that). Skipped entirely on v* release tags, like the cargo
+        # cache, so the attested release fetches its tools from their sources,
+        # and on main pushes, which fetch every input, and so fill the
+        # build-input mirror with them.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') && !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/eidola/android-tools/archives
+          key: android-tools-${{ hashFiles('mobile/android/tools.sh', 'mobile/android/tools/fetch.sh') }}
+
+      - name: Build the release bundle and the Android shell over it
+        id: partial
+        run: |
+          ./scripts/artifact-manifest.sh build-mobile \
+            --output /tmp/mobile-artifact-manifest.json \
+            --artifact-dir /tmp/eidola-release-assets \
+            --unsigned-dir /tmp/eidola-mobile-unsigned
+          sha256sum /tmp/eidola-release-assets/* /tmp/eidola-mobile-unsigned/*
+
+          echo "actual<<EOF" >> "$GITHUB_OUTPUT"
+          cat /tmp/mobile-artifact-manifest.json >> "$GITHUB_OUTPUT"
+          echo "EOF" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the bundle container
+        # The asset `release.json` indexes for the bundle and the mobile
+        # updater downloads; a tag's `publish-assets` attaches it only
+        # once the signed manifest records it and its hash matches.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-mobile
+          path: /tmp/eidola-release-assets
+          if-no-files-found: error
+          # A job re-run reaches the original failure instead of dying on the
+          # artifact this attempt already uploaded.
+          overwrite: true
+
+      - name: Upload the unsigned APK and App Bundle
+        # The inputs of the release-time signing step, as the unsigned macOS
+        # zip is for its own: never a release asset as they are (the APK's
+        # row is recorded and deliberately not published).
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eidola-mobile-android-unsigned
+          path: /tmp/eidola-mobile-unsigned
+          if-no-files-found: error
+          overwrite: true
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold, even where BuildKit fell back to docker.io and the
+        # build itself succeeded.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Collect the runner bench samples
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          { date -u; echo "end=$(date +%s)"; df -Pk; } > "$RUNNER_TEMP/bench/host-end.txt" 2>&1 || true
+
+      - name: Upload the runner bench samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.job }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          overwrite: true
+
+  artifact-manifest:
+    name: Verify artifact manifest
+    if: ${{ always() }}
+    needs:
+      - guard
+      - oci
+      - oci-cli
+      - oci-engine
+      - oci-billing
+      - engine-enclaves
+      - provider-cross-check
+      - shipped-crate-tests
+      - apple
+      - linux-gui
+      - linux-deb-arm64
+      - mobile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # The downloads below go through the input mirror proxy, except on v*
+      # tags: a tag's proxy is mirror-only, these downloads are not among the
+      # inputs a tag requires the mirror to hold, and they come from their
+      # hosts.
+      HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
+    permissions:
+      contents: read
+      pull-requests: write # post REQUEST_CHANGES review when manifest is stale
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Full history and every tag: verify-full composes the manifest's
+          # `previous_release` from them.
+          fetch-depth: 0
+
+      - name: Require every needed job to have succeeded
+        # The provider cross-check fails while the committed pins are stale,
+        # which is exactly when the manifest update below must be posted, so
+        # its verdict is required in this job's last step instead.
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 -I scripts/require-needs-success.py --defer provider-cross-check
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo registry and build artifacts # zizmor: ignore[cache-poisoning]
+        # Skipped entirely on v* release tags so the release recomputes
+        # measurements from a clean cargo state (no restore, no save) — leaving
+        # no shared-cache common mode with the independent provider
+        # cross-check (`provider-cross-check`). save-if scopes writes to main
+        # otherwise; this job only verifies the manifest and publishes nothing.
+        if: false
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache CVM artifacts # zizmor: ignore[cache-poisoning]
+        # The CVM release manifest and SEV-SNP image are hash-pinned and
+        # Sigstore-verified by the --verify-attestations flag below, so a
+        # poisoned cache is rejected at verification time. Skipped on main
+        # pushes, which fetch every input, and so fill the build-input mirror
+        # with them.
+        if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/eidola/cvm
+          key: cvm-${{ hashFiles('deploy/gateway/tinfoil-config.yml') }}
+
+      - name: Materialize oci outputs and build partials
+        id: materialize
+        env:
+          STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
+          SERVER_ENCLAVE: ${{ needs.oci.outputs.server_enclave }}
+          OCI_MANIFEST: ${{ needs.oci.outputs.artifact_manifest }}
+          CLI_MANIFEST: ${{ needs.oci-cli.outputs.artifact_manifest }}
+          STATIC_CLI_MANIFEST: ${{ needs.oci-cli.outputs.static_cli_manifest }}
+          STATIC_CLI_ARM64_MANIFEST: ${{ needs.oci-cli.outputs.static_cli_arm64_manifest }}
+          ENGINE_MANIFEST: ${{ needs.oci-engine.outputs.artifact_manifest }}
+          BILLING_MANIFEST: ${{ needs.oci-billing.outputs.artifact_manifest }}
+          APPLE_MANIFEST: ${{ needs.apple.outputs.artifact_manifest }}
+          LINUX_GUI_MANIFEST: ${{ needs.linux-gui.outputs.artifact_manifest }}
+          LINUX_DEB_MANIFEST: ${{ needs.linux-deb-arm64.outputs.artifact_manifest }}
+          MOBILE_MANIFEST: ${{ needs.mobile.outputs.artifact_manifest }}
+        run: |
+          # The committed deploy/gateway/tinfoil-config.yml and server-enclave.json must be
+          # exactly what the oci job recomputed: the stamped config (the
+          # committed one with the built gateway's digest) and the enclave
+          # measured from it. Nothing below reads the committed copies, and
+          # both ship (the config is what the platform deploys and the
+          # provider cross-check measures; the enclave file is the cli's
+          # trust-root input), so a stale copy beside a correct manifest
+          # would otherwise pass.
+          printf '%s\n' "$STAMPED_CONFIG" > /tmp/stamped-tinfoil-config.yml
+          printf '%s\n' "$SERVER_ENCLAVE" > /tmp/recomputed-server-enclave.json
+          committed=true
+          if ! cmp -s deploy/gateway/tinfoil-config.yml /tmp/stamped-tinfoil-config.yml; then
+            echo "::error::the committed deploy/gateway/tinfoil-config.yml is not the config this build stamped"
+            diff -u deploy/gateway/tinfoil-config.yml /tmp/stamped-tinfoil-config.yml || true
+            committed=false
+          fi
+          if ! cmp -s releases/trust/server-enclave.json /tmp/recomputed-server-enclave.json; then
+            echo "::error::the committed releases/trust/server-enclave.json is not the enclave this build recomputed"
+            diff -u releases/trust/server-enclave.json /tmp/recomputed-server-enclave.json || true
+            committed=false
+          fi
+          echo "committed=$committed" >> "$GITHUB_OUTPUT"
+
+          # Overwrite the workspace deploy/gateway/tinfoil-config.yml and server-enclave.json
+          # with the authoritative values the oci job produced. verify-full
+          # below reads both via --config / --server-enclave and recomputes
+          # the enclave from the stamped config — by construction the
+          # recompute equals the server-enclave we just installed, so what
+          # it verifies is "does the committed artifact-manifest.json equal
+          # what the build actually produced?"
+          printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
+          printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
+          printf '%s' "$OCI_MANIFEST" > /tmp/oci-artifact-manifest.json
+          printf '%s' "$CLI_MANIFEST" > /tmp/cli-artifact-manifest.json
+          printf '%s' "$STATIC_CLI_MANIFEST" > /tmp/static-cli-artifact-manifest.json
+          printf '%s' "$STATIC_CLI_ARM64_MANIFEST" > /tmp/static-cli-arm64-artifact-manifest.json
+          printf '%s' "$ENGINE_MANIFEST" > /tmp/engine-artifact-manifest.json
+          printf '%s' "$BILLING_MANIFEST" > /tmp/billing-artifact-manifest.json
+          printf '%s' "$APPLE_MANIFEST" > /tmp/apple-artifact-manifest.json
+          printf '%s' "$LINUX_GUI_MANIFEST" > /tmp/linux-gui-artifact-manifest.json
+          printf '%s' "$LINUX_DEB_MANIFEST" > /tmp/linux-deb-artifact-manifest.json
+          printf '%s' "$MOBILE_MANIFEST" > /tmp/mobile-artifact-manifest.json
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise.
+        # The platform's release files, when the cache above does not hold
+        # them, go through it (HOST_FETCH, above;
+        # docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
+      - name: Verify full artifact manifest
+        id: verify
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ./scripts/artifact-manifest.sh verify-full \
+            --partial /tmp/oci-artifact-manifest.json \
+            --partial /tmp/cli-artifact-manifest.json \
+            --partial /tmp/static-cli-artifact-manifest.json \
+            --partial /tmp/static-cli-arm64-artifact-manifest.json \
+            --partial /tmp/engine-artifact-manifest.json \
+            --partial /tmp/billing-artifact-manifest.json \
+            --partial /tmp/apple-artifact-manifest.json \
+            --partial /tmp/linux-gui-artifact-manifest.json \
+            --partial /tmp/linux-deb-artifact-manifest.json \
+            --partial /tmp/mobile-artifact-manifest.json \
+            --manifest artifact-manifest.json \
+            --config deploy/gateway/tinfoil-config.yml \
+            --server-enclave releases/trust/server-enclave.json \
+            --output /tmp/artifact-manifest-actual.json \
+            --verify-attestations; then
+            echo "match=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "match=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+      - name: Request manifest update (PR only)
+        if: (steps.verify.outputs.match == 'false' || steps.materialize.outputs.committed == 'false') && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
+          SERVER_ENCLAVE: ${{ needs.oci.outputs.server_enclave }}
+        run: |
+          MANIFEST_FORMATTED=$(jq -S '.' /tmp/artifact-manifest-actual.json)
+          SERVER_ENCLAVE_FORMATTED=$(printf '%s' "$SERVER_ENCLAVE" | jq -S '.')
+
+          # Post a REQUEST_CHANGES review with all three expected files.
+          # The oci job built the gateway, stamped its digest into
+          # deploy/gateway/tinfoil-config.yml and recomputed the enclave;
+          # oci-cli and apple built the cli against that — so the three files
+          # below form an internally-consistent set: committing them
+          # verbatim is guaranteed to pass the next CI run. We avoid
+          # line-level suggestions because GitHub's UI cannot apply them
+          # when the diff contains deleted-and-replaced lines, which
+          # happens on virtually every manifest update.
+          BODY=$(printf '**Artifact Manifest Update Required**\n\nCI built the server, stamped its digest into `deploy/gateway/tinfoil-config.yml`, recomputed the enclave, then built the cli (OCI + macOS) against that. The three files below are the result and are internally consistent — committing them verbatim will pass the next CI run. Locally, `just update-manifest` produces the same set.\n\n`deploy/gateway/tinfoil-config.yml`:\n\n```yaml\n%s\n```\n\n`releases/trust/server-enclave.json`:\n\n```json\n%s\n```\n\n`artifact-manifest.json`:\n\n```json\n%s\n```' "$STAMPED_CONFIG" "$SERVER_ENCLAVE_FORMATTED" "$MANIFEST_FORMATTED")
+
+          jq -n \
+            --arg body "$BODY" \
+            '{
+              event: "REQUEST_CHANGES",
+              body: $body
+            }' | gh api --silent -X POST \
+              "repos/${REPO}/pulls/${PR_NUMBER}/reviews" \
+              --input -
+
+      - name: Fail on manifest mismatch
+        if: steps.verify.outputs.match == 'false' || steps.materialize.outputs.committed == 'false'
+        run: exit 1
+
+      - name: Require the provider cross-check to have succeeded
+        if: ${{ !cancelled() }}
+        env:
+          RESULT: ${{ needs.provider-cross-check.result }}
+        run: |
+          if [ "$RESULT" != success ]; then
+            echo "::error::the provider cross-check did not succeed (result: ${RESULT:-none}); this check cannot pass"
+            exit 1
+          fi
+
+  # ── The release (v* tags only) ──────────────────────────────────────────────
+  # The jobs from here on run only for a `v*` tag, after the jobs above have
+  # built and measured it: they create the tag's GitHub release, attach the
+  # files the signed manifest measures, then the Developer ID-signed macOS
+  # app. Each is gated on the tag, and each waits on its inputs through
+  # `needs`, so nothing sits on a runner waiting for the builds.
+  #
+  # 1. **The release** (`release`), created only once `provider-cross-check`
+  #    has passed: the enclave block of `artifact-manifest.json`, and every
+  #    engine pin, checked against the platform provider's own measurer and
+  #    statements. `sign-release.yml` signs only once the release exists, so
+  #    a tag whose enclaves disagree with the provider is neither released
+  #    nor signed. The release carries the gateway's config, its measured
+  #    form (`tinfoil-config.json`, whose SHA-256 is the gateway's HOST_DATA)
+  #    and the platform release manifest the config pins. Deploying is not
+  #    part of a release: an operator deploys the released config with the
+  #    platform's CLI, and the attested HOST_DATA binds what runs to it.
+  #
+  # 2. **The measured files** (`publish-assets`), the `release-assets-*`
+  #    artifacts of this run, re-hashed against the manifest before upload.
+  #
+  # 3. **The signed macOS app** (`macos-sign`, then `macos-signed-assets`):
+  #    the unsigned shipping zip just attached, signed with the Developer ID
+  #    identity and notarized on a GitHub-hosted macOS runner, and its
+  #    signatures detached so anyone can rebuild the signed app from the
+  #    reproducible one (`scripts/sign-macos-release.sh`). Runs for every
+  #    tag, pre-releases included. Its outputs depend on a key, so they are
+  #    never manifest rows: they are checked by rebuilding the signed app
+  #    from the unsigned build and the detached signatures. None of these
+  #    jobs is an ancestor of `artifact-manifest`
+  #    (`scripts/check-manifest-determinism.sh`).
+  #
+  # Nothing here signs the manifest, and no job here holds `id-token: write`.
+  # Clients pin the identity of `sign-release.yml`, which `dispatch-signing`
+  # starts on the tag once `release` has created the release, and which
+  # signs `artifact-manifest.json`. `release.json` is assembled later, by a
+  # person dispatching `publish-release.yml` once the attestations are on
+  # the release.
+  #
+  # To resume a tag's release, re-run the failed jobs: GitHub re-runs them
+  # and the jobs that need them, and keeps the release already created.
+  # Re-running all jobs reaches `release` again, which refuses a release that
+  # already exists, so nothing after it runs.
+  release:
+    name: Create the release
+    needs: provider-cross-check
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    # Mostly a cold build of `measured-config`.
+    timeout-minutes: 60
+    permissions:
+      contents: write # create the GitHub release for the tag
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Write the gateway config's measured form
+        run: |
+          set -euo pipefail
+          # The bytes HOST_DATA is the SHA-256 of, published so that a
+          # verifier can check it with `sha256sum` alone. The cross-check
+          # held the recorded HOST_DATA to the provider's own CLI; these
+          # bytes must hash to it.
+          cargo run --locked -q -p measure-enclave --bin measured-config -- \
+            deploy/gateway/tinfoil-config.yml > "$RUNNER_TEMP/tinfoil-config.json"
+          host_data="$(jq -er '.enclave.sev_snp.host_data' artifact-manifest.json)"
+          [ "$(sha256sum "$RUNNER_TEMP/tinfoil-config.json" | cut -d' ' -f1)" = "$host_data" ] || {
+            echo "::error::the measured config does not hash to the manifest's HOST_DATA"; exit 1; }
+
+      - name: Fetch the release manifest the config pins
+        run: |
+          set -euo pipefail
+          # Named by the manifest's enclave block, which the cross-check held
+          # to the provider's reading of the config. Only bytes that hash to
+          # its pin are attached.
+          raw="$(jq -er '.enclave.cvm_version' artifact-manifest.json)"
+          version="${raw%%@sha256:*}"
+          pin="${raw#*@sha256:}"
+          if [[ "$raw" != *@sha256:* || ! "$pin" =~ ^[0-9a-f]{64}$ || ! "$version" =~ ^[0-9][0-9A-Za-z.-]*$ ]]; then
+            echo "::error::the gateway must pin a CPU-image release manifest inline: $raw"
+            exit 1
+          fi
+          manifest="$RUNNER_TEMP/tinfoil-inference-v${version}-manifest.json"
+          curl -fsSL --retry 3 -o "$manifest" \
+            "https://github.com/tinfoilsh/cvmimage/releases/download/v${version}/$(basename "$manifest")"
+          [ "$(sha256sum "$manifest" | cut -d' ' -f1)" = "$pin" ] || {
+            echo "::error::the release manifest does not hash to the config's pin"; exit 1; }
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists; refusing to re-publish."
+            exit 1
+          fi
+          cp deploy/gateway/tinfoil-config.yml "$RUNNER_TEMP/tinfoil-config.yml"
+          # Published under their file names alone, as the checksum lines
+          # name them.
+          (cd "$RUNNER_TEMP" && sha256sum tinfoil-config.yml tinfoil-config.json) > "$RUNNER_TEMP/tinfoil-config.sha256"
+          printf 'Server enclave: SEV-SNP launch digest `%s`, HOST_DATA `%s` (the SHA-256 of `tinfoil-config.json`, the measured form of `tinfoil-config.yml`), guest policy `%s`, on cvmimage `%s`.\n' \
+            "$(jq -r '.enclave.sev_snp.measurement' artifact-manifest.json)" \
+            "$(jq -r '.enclave.sev_snp.host_data' artifact-manifest.json)" \
+            "$(jq -r '.enclave.sev_snp.guest_policy' artifact-manifest.json)" \
+            "$(jq -r '.enclave.cvm_version' artifact-manifest.json)" > "$RUNNER_TEMP/release-notes.md"
+          # A pre-release tag (`v1.0.0-rc.1`) is published as a GitHub
+          # pre-release, which GitHub never makes the latest release, so
+          # no client's discovery (`releases/latest`) can reach it.
+          prerelease=false
+          [[ "$TAG" == *-* ]] && prerelease=true
+          gh release create "$TAG" \
+            --verify-tag \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --latest=false \
+            --prerelease="$prerelease" \
+            "$RUNNER_TEMP/tinfoil-config.yml" \
+            "$RUNNER_TEMP/tinfoil-config.json" \
+            "$RUNNER_TEMP/tinfoil-config.sha256" \
+            "$RUNNER_TEMP"/tinfoil-inference-v*-manifest.json
+
+  # ── Start the manifest signing ───────────────────────────────────────────
+  # `sign-release.yml` signs only once the tag's release exists, and lives in
+  # a file of its own because clients pin its Fulcio identity, which names
+  # that file. A release created with this run's token triggers no workflow,
+  # but a dispatch does, so this starts it on the tag as soon as `release`
+  # has passed. Fulcio's SAN is that file at the tag whether a tag push or a
+  # dispatch started it, so the pin is unchanged.
+  #
+  # `actions: write` is what a dispatch needs, and it can also cancel or
+  # re-run workflows, so it is this job's only permission: no checkout, one
+  # command. Re-running this job signs the manifest again.
+  dispatch-signing:
+    name: Start the manifest signing
+    needs: release
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # dispatch sign-release.yml on the tag
+
+    steps:
+      - name: Dispatch sign-release.yml on the tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: gh workflow run sign-release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
+
+  # ── Attach the measured files themselves ─────────────────────────────────
+  # The signed manifest records a hash for every artifact and
+  # docs/verification.md promises that hash is checkable with nothing but
+  # `sha256sum` — which needs the file published, not just measured. The
+  # files are this run's own `release-assets-*` artifacts, uploaded by the
+  # jobs that built and measured them, rather than a rebuild: whichever job
+  # produced the bytes the manifest measured is the job whose bytes must be
+  # published, and a rebuild would make that an assumption instead of a
+  # fact.
+  #
+  # Nothing is taken on trust between the jobs either.
+  # `scripts/release-assets.sh` re-hashes every downloaded file against the
+  # manifest and decides what may be uploaded; a mismatch, a missing file,
+  # or an artifact class no one decided about fails this job before
+  # `gh release upload` runs. The release itself already exists at that
+  # point (the manifest and its Sigstore bundle are attached by
+  # `sign-release.yml`), so a failure here is loud and re-runnable rather
+  # than a half-created release — and `--clobber` makes the re-run
+  # idempotent.
+  publish-assets:
+    name: Attach verified release assets
+    # Every job of the run, not only those that upload `release-assets-*`: a
+    # tag publishes only what a wholly successful run built and verified.
+    needs:
+      - release
+      - guard
+      - oci
+      - oci-cli
+      - oci-engine
+      - oci-billing
+      - provider-cross-check
+      - engine-enclaves
+      - shipped-crate-tests
+      - apple
+      - linux-gui
+      - linux-deb-arm64
+      - mobile
+      - artifact-manifest
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    # Downloading, hashing and uploading every installable.
+    timeout-minutes: 30
+    permissions:
+      contents: write # attach assets to the tag's release
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the measured files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-assets-*
+          path: ${{ runner.temp }}/release-assets-raw
+
+      - name: Gather them in one directory
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/release-assets
+          # Every `release-assets-*` artifact, flattened into one directory:
+          # the names inside are the manifest keys, so a collision between
+          # two producers would be a duplicate key, which the manifest
+          # cannot have.
+          find "$RUNNER_TEMP/release-assets-raw" -type f -exec mv -n {} /tmp/release-assets/ \;
+          ls -l /tmp/release-assets
+
+      - name: Verify every file against the signed manifest
+        run: |
+          ./scripts/release-assets.sh verify \
+            --manifest artifact-manifest.json \
+            --dir /tmp/release-assets \
+            --list /tmp/release-assets.list
+
+      - name: Attach verified assets to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mapfile -t assets < /tmp/release-assets.list
+          gh release upload "$TAG" "${assets[@]}" \
+            --clobber \
+            --repo "$GITHUB_REPOSITORY"
+
+  # ── Sign and notarize the macOS app ──────────────────────────────────────
+  # The input is the unsigned shipping zip `publish-assets` has just attached
+  # after re-hashing it against the manifest. It is held to the tag's
+  # committed manifest row once more here, in a step that has no secret,
+  # before the signing step brings any into the job.
+  #
+  # The `apple-signing` environment holds the Developer ID identity and the
+  # notary API key, and admits only `v*` tags. A GitHub-hosted runner gives
+  # each job a fresh macOS VM, discarded when the job ends, so the key
+  # reaches this job only through that environment and is gone with the
+  # VM. Nothing here compiles (the job runs Apple's tools on an app already
+  # built), so the hosted runner's size costs it little. The job holds
+  # no write token and builds nothing: it runs Apple's tools and the shell
+  # script, and hands the signed zip on as an artifact whose sha256 is a job
+  # output. Everything that needs a Rust build or a write token happens in
+  # `macos-signed-assets`, on a hosted runner, with no Apple secret.
+  macos-sign:
+    name: Sign and notarize the macOS app
+    needs: publish-assets
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    # codesign, notarytool and stapler run only on macOS.
+    runs-on: macos-26
+    environment: apple-signing
+    # Notarization usually returns in minutes; the script waits up to two
+    # hours for it.
+    timeout-minutes: 150
+    permissions:
+      contents: read # check out the tag and read its release's assets
+    outputs:
+      shipped_sha256: ${{ steps.sign.outputs.sha256 }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Refuse a release that already carries the signed app
+        # A new signature never reproduces the old bytes, and a signed file
+        # already attached may have been downloaded, checked or named in the
+        # release's `release.json`, so CI never replaces one. Checked before
+        # signing, so a re-run spends no notarization on an upload that
+        # would be refused.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$REPO/releases/tags/$TAG" > "$RUNNER_TEMP/release-view.json"
+          python3 -I - "$RUNNER_TEMP/release-view.json" "${TAG#v}" <<'PY'
+          import json, sys
+          names = {asset["name"] for asset in json.load(open(sys.argv[1]))["assets"]}
+          version = sys.argv[2]
+          present = names & {
+              "Eidola-{}-macos-universal.zip".format(version),
+              "eidola-gui-{}-macos-universal.sigbundle.zip".format(version),
+          }
+          if present:
+              sys.exit("the release already carries {}; delete both deliberately to sign again".format(
+                  ", ".join(sorted(present))))
+          PY
+
+      - name: Download the unsigned build
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/unsigned"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/unsigned/eidola-gui-macos-universal-unsigned.zip" \
+            "https://github.com/$REPO/releases/download/$TAG/eidola-gui-macos-universal-unsigned.zip"
+
+      - name: Check it against the tag's manifest
+        run: |
+          ./scripts/sign-macos-release.sh check \
+            --unsigned "$RUNNER_TEMP/unsigned/eidola-gui-macos-universal-unsigned.zip" \
+            --manifest artifact-manifest.json
+
+      - name: Sign, notarize and staple
+        id: sign
+        env:
+          TAG: ${{ github.ref_name }}
+          APPLE_DEVELOPER_ID_P12_BASE64: ${{ secrets.APPLE_DEVELOPER_ID_P12_BASE64 }}
+          APPLE_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_P12_PASSWORD }}
+          APPLE_NOTARY_API_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_API_KEY_P8_BASE64 }}
+          APPLE_NOTARY_API_KEY_ID: ${{ secrets.APPLE_NOTARY_API_KEY_ID }}
+          APPLE_NOTARY_API_ISSUER_ID: ${{ secrets.APPLE_NOTARY_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          ./scripts/sign-macos-release.sh sign \
+            --unsigned "$RUNNER_TEMP/unsigned/eidola-gui-macos-universal-unsigned.zip" \
+            --manifest artifact-manifest.json \
+            --version "${TAG#v}" \
+            --out "$RUNNER_TEMP/signed"
+          echo "sha256=$(shasum -a 256 "$RUNNER_TEMP/signed/Eidola-${TAG#v}-macos-universal.zip" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Delete the signing keychain and key files
+        # The script deletes them itself on every exit it can trap; this
+        # covers one it cannot.
+        if: ${{ always() }}
+        run: ./scripts/sign-macos-release.sh cleanup
+
+      - name: Hand the signed app on
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-signed
+          path: ${{ runner.temp }}/signed
+          if-no-files-found: error
+          # A job re-run reaches its own result instead of dying on the
+          # artifact an earlier attempt uploaded.
+          overwrite: true
+
+  # ── Detach, check and attach the signed app ──────────────────────────────
+  # The signed zip, held to the sha256 `macos-sign` reported, and the
+  # unsigned build, held to the manifest, give the detached signature
+  # material (`release-tool apple detach`, built from the tag). All three
+  # files are then checked as a client and a verifier will read them
+  # (`release-tool apple check-signed`, `scripts/verify-apple.sh`) before
+  # either is attached. Never with `--clobber`: an attached signed asset is
+  # never replaced (see `macos-sign`).
+  macos-signed-assets:
+    name: Attach the signed macOS app
+    needs: macos-sign
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    # Mostly a cold build of the release tool.
+    timeout-minutes: 60
+    permissions:
+      contents: write # attach assets to the tag's release
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Download the signed app
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-signed
+          path: ${{ runner.temp }}/signed
+
+      - name: Hold it to the hash the signing job reported
+        env:
+          TAG: ${{ github.ref_name }}
+          SHIPPED_SHA256: ${{ needs.macos-sign.outputs.shipped_sha256 }}
+        run: |
+          set -euo pipefail
+          shipped="$RUNNER_TEMP/signed/Eidola-${TAG#v}-macos-universal.zip"
+          [[ "$SHIPPED_SHA256" =~ ^[0-9a-f]{64}$ ]] || {
+            echo "::error::the signing job reported no sha256 for the signed app"; exit 1; }
+          [ "$(sha256sum "$shipped" | cut -d' ' -f1)" = "$SHIPPED_SHA256" ] || {
+            echo "::error::the signed app is not the file the signing job produced"; exit 1; }
+
+      - name: Download the unsigned build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern eidola-gui-macos-universal-unsigned.zip \
+            --dir "$RUNNER_TEMP/unsigned"
+
+      - name: Build the release tool from the tag
+        run: cargo build --locked -q -p release-tool
+
+      - name: Detach the signatures and check all three files
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          ./scripts/sign-macos-release.sh detach \
+            --unsigned "$RUNNER_TEMP/unsigned/eidola-gui-macos-universal-unsigned.zip" \
+            --shipped "$RUNNER_TEMP/signed/Eidola-${TAG#v}-macos-universal.zip" \
+            --manifest artifact-manifest.json \
+            --version "${TAG#v}" \
+            --out "$RUNNER_TEMP/detached" \
+            --release-tool target/debug/release-tool
+
+      - name: Attach both to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release upload "$TAG" \
+            "$RUNNER_TEMP/signed/Eidola-${TAG#v}-macos-universal.zip" \
+            "$RUNNER_TEMP/detached/eidola-gui-${TAG#v}-macos-universal.sigbundle.zip" \
+            --repo "$GITHUB_REPOSITORY"
