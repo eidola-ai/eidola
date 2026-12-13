@@ -208,6 +208,7 @@ jobs:
         shell: bash
         run: |
           ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          mkdir -p "$HOME/.docker" 2>/dev/null || sudo mkdir -p "$HOME/.docker"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
           rm -f "$HOME/.docker/cli-plugins/docker-buildx"
           cat "$HOME/.docker/config.json" 2>/dev/null || true
@@ -541,6 +542,7 @@ jobs:
         shell: bash
         run: |
           ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          mkdir -p "$HOME/.docker" 2>/dev/null || sudo mkdir -p "$HOME/.docker"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
           rm -f "$HOME/.docker/cli-plugins/docker-buildx"
           cat "$HOME/.docker/config.json" 2>/dev/null || true
@@ -902,6 +904,7 @@ jobs:
         shell: bash
         run: |
           ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          mkdir -p "$HOME/.docker" 2>/dev/null || sudo mkdir -p "$HOME/.docker"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
           rm -f "$HOME/.docker/cli-plugins/docker-buildx"
           cat "$HOME/.docker/config.json" 2>/dev/null || true
@@ -1174,6 +1177,7 @@ jobs:
         shell: bash
         run: |
           ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          mkdir -p "$HOME/.docker" 2>/dev/null || sudo mkdir -p "$HOME/.docker"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
           rm -f "$HOME/.docker/cli-plugins/docker-buildx"
           cat "$HOME/.docker/config.json" 2>/dev/null || true
@@ -2404,6 +2408,7 @@ jobs:
         shell: bash
         run: |
           ls -la "$HOME/.docker" "$HOME/.docker/cli-plugins" 2>&1 || true
+          mkdir -p "$HOME/.docker" 2>/dev/null || sudo mkdir -p "$HOME/.docker"
           sudo chown -R "$(id -u):$(id -g)" "$HOME/.docker"
           rm -f "$HOME/.docker/cli-plugins/docker-buildx"
           cat "$HOME/.docker/config.json" 2>/dev/null || true
