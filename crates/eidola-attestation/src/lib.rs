@@ -51,6 +51,42 @@ pub use trust_shapes::{
 /// for the transition release's signing pass.
 pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
+/// Claims whose statement holds without a previous release.
+pub const STANDALONE_CLAIMS: &[&str] = &[
+    "manifest_reproduced",
+    "no_coercion",
+    "no_compelled_subversion",
+    "no_gag_preventing_attestation",
+    "signing_freely",
+];
+
+/// Claims that speak of the previous release, or rest on the review of the
+/// diff from it ("based on the review described above").
+pub const PREVIOUS_RELEASE_CLAIMS: &[&str] = &[
+    "code_delivers_guarantees",
+    "diff_reviewed",
+    "no_known_backdoor",
+    "privacy_guarantees_not_weakened",
+];
+
+/// Whether an attestation of the first release of a chain, which has no
+/// previous release, makes `claim_id`. It makes every standalone claim and
+/// no previous-release claim; every other release makes them all. Each
+/// claim in the templates is classified by reading its text, so a new
+/// claim fails here, for signer and verifier alike, until someone decides.
+pub fn made_by_first_release(claim_id: &str) -> Result<bool> {
+    if STANDALONE_CLAIMS.contains(&claim_id) {
+        Ok(true)
+    } else if PREVIOUS_RELEASE_CLAIMS.contains(&claim_id) {
+        Ok(false)
+    } else {
+        bail!(
+            "claim `{claim_id}` is not classified as made with or without a previous release \
+             (STANDALONE_CLAIMS / PREVIOUS_RELEASE_CLAIMS in eidola-attestation)"
+        )
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Templates {

@@ -535,9 +535,32 @@ fn verify_attestation_content(
         });
     }
 
-    // Each claim.
+    // Each claim. The first release of a chain has no previous release, so
+    // its attestation makes exactly the claims that hold without one; every
+    // other release's makes them all. Clients refuse a release without a
+    // predecessor before verifying it (`check_continuity`), so only
+    // `release-tool publish` reaches the first-release case.
+    let first_release = release.previous_release.is_none();
     let mut verified_claims: Vec<VerifiedClaim> = Vec::with_capacity(templates.claims.len());
     for (claim_id, claim_template) in &templates.claims {
+        if first_release {
+            let made = eidola_attestation::made_by_first_release(claim_id).map_err(|e| {
+                AppError::Update {
+                    message: format!("pinned attestation templates: {e}"),
+                }
+            })?;
+            if !made {
+                if prose.claims.contains_key(claim_id) {
+                    return Err(AppError::Update {
+                        message: format!(
+                            "attestation of the first release of a chain makes claim \
+                             `{claim_id}`, which speaks of a previous release"
+                        ),
+                    });
+                }
+                continue;
+            }
+        }
         let signed_claim = prose.claims.get(claim_id).ok_or_else(|| AppError::Update {
             message: format!(
                 "attestation missing required claim `{claim_id}` (pinned by the template manifest)"
@@ -1049,6 +1072,94 @@ mod tests {
         attestation["claims"]["no_coercion"]["statement"] = serde_json::json!("Something else.");
         let err = verify_fixture(&attestation, &[1]).expect_err("altered claim text");
         assert!(format!("{err}").contains("no_coercion"), "got: {err}");
+    }
+
+    /// The fixture release as the first of its chain: no previous release.
+    fn first_release() -> ReleaseIndex {
+        let mut release = fixture_release();
+        release.previous_release = None;
+        release
+    }
+
+    /// The fixture as `release-tool attest` writes it for the first release
+    /// of a chain: no previous release, and no claim that speaks of one.
+    fn first_release_fixture() -> serde_json::Value {
+        let mut attestation = fixture();
+        let object = attestation.as_object_mut().unwrap();
+        object.remove("previous_release_git_commit");
+        let claims = object["claims"].as_object_mut().unwrap();
+        for id in eidola_attestation::PREVIOUS_RELEASE_CLAIMS {
+            claims.remove(*id).expect("the fixture makes every claim");
+        }
+        attestation
+    }
+
+    fn verify_first_release(
+        attestation: &serde_json::Value,
+    ) -> Result<VerifiedAttestation, AppError> {
+        let bytes = serde_json::to_vec(attestation).unwrap();
+        verify_attestation_content(
+            &bytes,
+            &first_release(),
+            FIXTURE_FINGERPRINT,
+            42,
+            trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
+        )
+    }
+
+    #[test]
+    fn the_first_release_of_a_chain_verifies_without_previous_release_claims() {
+        let verified = verify_first_release(&first_release_fixture())
+            .expect("a first-release attestation makes exactly the standalone claims");
+        let claims: Vec<&str> = verified
+            .claims
+            .iter()
+            .map(|c| c.claim_id.as_str())
+            .collect();
+        let mut standalone = eidola_attestation::STANDALONE_CLAIMS.to_vec();
+        standalone.sort_unstable();
+        assert_eq!(claims, standalone);
+    }
+
+    #[test]
+    fn the_first_release_of_a_chain_refuses_a_previous_release_claim() {
+        let mut attestation = first_release_fixture();
+        attestation["claims"]["code_delivers_guarantees"] =
+            fixture()["claims"]["code_delivers_guarantees"].clone();
+        let err = verify_first_release(&attestation)
+            .expect_err("a first release makes no claim about a previous one");
+        assert!(
+            format!("{err}").contains("code_delivers_guarantees"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn the_first_release_of_a_chain_still_requires_every_standalone_claim() {
+        let mut attestation = first_release_fixture();
+        attestation["claims"]
+            .as_object_mut()
+            .unwrap()
+            .remove("manifest_reproduced");
+        let err = verify_first_release(&attestation).expect_err("a standalone claim is missing");
+        assert!(
+            format!("{err}").contains("missing required claim `manifest_reproduced`"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn a_release_with_a_previous_release_requires_every_claim() {
+        for id in eidola_attestation::PREVIOUS_RELEASE_CLAIMS {
+            let mut attestation = fixture();
+            attestation["claims"].as_object_mut().unwrap().remove(*id);
+            let err = verify_fixture(&attestation, &[1])
+                .expect_err("a release that follows another makes every claim");
+            assert!(
+                format!("{err}").contains(&format!("missing required claim `{id}`")),
+                "{id}: {err}"
+            );
+        }
     }
 
     fn synthesize_empty_trust() -> TrustedRoot {

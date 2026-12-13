@@ -260,7 +260,7 @@ pub fn run(args: Args) -> Result<()> {
     for (claim_id, claim) in &templates.claims {
         // The first release has no previous release, so it makes no claim
         // that speaks of one.
-        if previous.is_none() && !makes_without_previous_release(claim_id)? {
+        if previous.is_none() && !eidola_attestation::made_by_first_release(claim_id)? {
             println!();
             println!("=== Claim: {claim_id} ===");
             println!("    (not made: {} has no previous release)", args.tag);
@@ -601,41 +601,6 @@ fn sign_both(
     Ok(())
 }
 
-/// Claims whose statement holds without a previous release.
-const STANDALONE_CLAIMS: &[&str] = &[
-    "manifest_reproduced",
-    "no_coercion",
-    "no_compelled_subversion",
-    "no_gag_preventing_attestation",
-    "signing_freely",
-];
-
-/// Claims that speak of the previous release, or rest on the review of the
-/// diff from it ("based on the review described above"). The first release
-/// of a chain does not make them.
-const PREVIOUS_RELEASE_CLAIMS: &[&str] = &[
-    "code_delivers_guarantees",
-    "diff_reviewed",
-    "no_known_backdoor",
-    "privacy_guarantees_not_weakened",
-];
-
-/// Whether the first release of a chain makes `claim_id`. Every claim in
-/// the templates is classified by reading its text, so a new claim fails
-/// here until someone decides.
-fn makes_without_previous_release(claim_id: &str) -> Result<bool> {
-    if STANDALONE_CLAIMS.contains(&claim_id) {
-        Ok(true)
-    } else if PREVIOUS_RELEASE_CLAIMS.contains(&claim_id) {
-        Ok(false)
-    } else {
-        bail!(
-            "claim `{claim_id}` is not classified as made with or without a previous release \
-             (STANDALONE_CLAIMS / PREVIOUS_RELEASE_CLAIMS in release-tool)"
-        )
-    }
-}
-
 fn print_quoted(s: &str) {
     for line in s.lines() {
         println!("    {line}");
@@ -686,14 +651,15 @@ mod tests {
         .unwrap();
         let ids: std::collections::BTreeSet<&str> =
             templates.claims.keys().map(String::as_str).collect();
-        let classified: std::collections::BTreeSet<&str> = super::STANDALONE_CLAIMS
+        let classified: std::collections::BTreeSet<&str> = eidola_attestation::STANDALONE_CLAIMS
             .iter()
-            .chain(super::PREVIOUS_RELEASE_CLAIMS)
+            .chain(eidola_attestation::PREVIOUS_RELEASE_CLAIMS)
             .copied()
             .collect();
         assert_eq!(
             classified.len(),
-            super::STANDALONE_CLAIMS.len() + super::PREVIOUS_RELEASE_CLAIMS.len(),
+            eidola_attestation::STANDALONE_CLAIMS.len()
+                + eidola_attestation::PREVIOUS_RELEASE_CLAIMS.len(),
             "a claim is classified both ways"
         );
         assert_eq!(ids, classified);
@@ -705,10 +671,13 @@ mod tests {
                 .values()
                 .any(|p| p.contains("previous_release"))
             {
-                assert!(!super::makes_without_previous_release(id).unwrap(), "{id}");
+                assert!(
+                    !eidola_attestation::made_by_first_release(id).unwrap(),
+                    "{id}"
+                );
             }
         }
-        assert!(super::makes_without_previous_release("an_unknown_claim").is_err());
+        assert!(eidola_attestation::made_by_first_release("an_unknown_claim").is_err());
     }
 
     #[test]
