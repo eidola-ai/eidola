@@ -50,7 +50,7 @@ services:
     volumes:
       - ./.dev-certs/engine:/engine-certs:ro
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://localhost:8080/health"]
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://localhost:8080/health/ready"]
       interval: 5s
       timeout: 6s
       retries: 60
@@ -92,7 +92,7 @@ services:
     volumes:
       - ${EIDOLA_DEV_WEIGHTS_DIR:-./.dev-models/qwen3.5-2b}:/weights:ro
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://localhost:8080/healthz"]
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://localhost:8080/health/ready"]
       interval: 5s
       timeout: 6s
       start_period: 120s
@@ -113,7 +113,7 @@ services:
     ports:
       - "127.0.0.1:8453:8443"
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "--max-time", "5", "--cacert", "/engine-certs/tls-ca.pem", "https://localhost:8443/healthz"]
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "--cacert", "/engine-certs/tls-ca.pem", "https://localhost:8443/health/ready"]
       interval: 5s
       timeout: 6s
       retries: 60
@@ -201,7 +201,7 @@ services:
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       BIND_ADDR: 0.0.0.0:8080
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://localhost:8080/healthz"]
+      test: ["CMD", "curl", "-fsS", "--max-time", "5", "http://localhost:8080/health/ready"]
       interval: 5s
       timeout: 6s
       retries: 24

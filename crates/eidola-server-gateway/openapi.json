@@ -24,19 +24,74 @@
         "tags": [
           "Public"
         ],
-        "summary": "Health check endpoint.",
+        "summary": "Legacy liveness check. Use `/health/live` for new deployments.",
         "operationId": "health",
         "responses": {
           "200": {
-            "description": "Server is healthy",
+            "description": "Gateway is responsive",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {
+                  "status": "ok"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health/live": {
+      "get": {
+        "tags": [
+          "Public"
+        ],
+        "summary": "The gateway can respond to HTTP requests.",
+        "operationId": "live",
+        "responses": {
+          "200": {
+            "description": "Gateway is responsive",
             "content": {
               "text/plain": {
                 "schema": {
                   "type": "string"
                 },
-                "example": {
-                  "status": "ok"
-                }
+                "example": "ok"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "tags": [
+          "Public"
+        ],
+        "summary": "The gateway has started and can reach PostgreSQL.\nEngine availability is tracked separately for each model.",
+        "operationId": "ready",
+        "responses": {
+          "200": {
+            "description": "Ready for traffic",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "ok"
+              }
+            }
+          },
+          "503": {
+            "description": "Unavailable",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "unavailable"
               }
             }
           }

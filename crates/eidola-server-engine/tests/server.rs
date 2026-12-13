@@ -1205,6 +1205,21 @@ async fn admission_is_bounded() {
     let (status, v) = node.chat_json(&request("hi", 2)).await;
     assert_eq!(status, 503);
     assert_eq!(v["error"]["type"], "overloaded");
+    // The only admission permit is busy. Neither health probe needs a permit
+    // or reveals the node's occupancy.
+    for path in ["/health/live", "/health/ready"] {
+        let response = node
+            .client
+            .get(format!("{}{path}", node.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200, "{path}");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let body = response.text().await.unwrap();
+        assert_eq!(body.trim_end(), "ok");
+        assert_eq!(body.len(), eidola_common::stream_shape::body_bucket(2));
+    }
     // The overloaded request was never submitted.
     let s = node
         .wait_for(Duration::from_secs(5), |s| s.submitted >= 1)

@@ -2543,10 +2543,15 @@ pub fn check_weights_pack(
     Ok(())
 }
 
-/// The node routes the shim must expose: the chat route the gateway sends
-/// requests to, the info route it checks a node's weights with, and the
-/// health route probes read.
-pub const NODE_ROUTES: &[&str] = &["/v1/chat/completions", "/v1/engine/info", "/healthz"];
+/// The shim must expose chat, both routes the gateway probes before
+/// routing traffic, and the operator's liveness and readiness probes.
+pub const NODE_ROUTES: &[&str] = &[
+    "/v1/chat/completions",
+    "/v1/engine/info",
+    "/healthz",
+    "/health/live",
+    "/health/ready",
+];
 
 /// Whether a shim path pattern matches a request path, as the shim decides
 /// it (cvmimage `tinfoil/cmd/shim/api.go`, `pathMatchesPattern`): an exact
@@ -4129,12 +4134,19 @@ mod tests {
         assert!(!shim_path_matches("/v1*", "/v10"));
 
         assert!(check_shim_paths(&["/*"]).is_ok());
-        assert!(check_shim_paths(&["/v1/*", "/healthz"]).is_ok());
+        assert!(check_shim_paths(&["/v1/*", "/healthz", "/health/*"]).is_ok());
+        for route in NODE_ROUTES {
+            let partial: Vec<_> = NODE_ROUTES.iter().copied().filter(|r| r != route).collect();
+            assert_eq!(
+                check_shim_paths(&partial).unwrap_err(),
+                format!("shim.paths must expose {route}")
+            );
+        }
         assert!(check_shim_paths(NODE_ROUTES).is_ok());
         assert!(check_shim_paths(&[]).is_err());
         assert!(check_shim_paths(&["/v1/chat/completions"]).is_err());
         assert!(check_shim_paths(&["/*", "/admin"]).is_err());
-        assert!(check_shim_paths(&["v1/*", "/healthz"]).is_err());
+        assert!(check_shim_paths(&["v1/*", "/healthz", "/health/*"]).is_err());
     }
 
     #[test]

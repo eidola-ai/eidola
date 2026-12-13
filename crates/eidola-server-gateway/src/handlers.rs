@@ -7,6 +7,7 @@ use anonymous_credits::p384::scalar_to_credit;
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request, State};
+use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -32,17 +33,55 @@ use crate::types::{
     ModelsResponse, Usage,
 };
 
-/// Health check endpoint.
+/// Legacy liveness check. Use `/health/live` for new deployments.
 #[utoipa::path(
     get,
     path = "/health",
     tag = "Public",
     responses(
-        (status = 200, description = "Server is healthy", body = String, example = json!({"status": "ok"}))
+        (status = 200, description = "Gateway is responsive", body = Object, example = json!({"status": "ok"}))
     )
 )]
 pub async fn health() -> impl IntoResponse {
-    Json(serde_json::json!({"status": "ok"}))
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"status": "ok"})),
+    )
+}
+
+/// The gateway can respond to HTTP requests.
+#[utoipa::path(
+    get,
+    path = "/health/live",
+    tag = "Public",
+    responses(
+        (status = 200, description = "Gateway is responsive", body = String, content_type = "text/plain", example = "ok")
+    )
+)]
+pub async fn live() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-store")], "ok")
+}
+
+/// The gateway has started and can reach PostgreSQL.
+/// Engine availability is tracked separately for each model.
+#[utoipa::path(
+    get,
+    path = "/health/ready",
+    tag = "Public",
+    responses(
+        (status = 200, description = "Ready for traffic", body = String, content_type = "text/plain", example = "ok"),
+        (status = 503, description = "Unavailable", body = String, content_type = "text/plain", example = "unavailable")
+    )
+)]
+pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
+    // A checkout establishes a connection or validates a pooled one with
+    // a round trip (RecyclingMethod::Verified in db::create_pool).
+    let check = tokio::time::timeout(Duration::from_secs(2), state.db_pool.get()).await;
+    let (status, body) = match check {
+        Ok(Ok(_)) => (StatusCode::OK, "ok"),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")], body)
 }
 
 /// Response for `GET /v1/accounts`.
@@ -1788,6 +1827,74 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::backend::PRICING_SCALE_FACTOR;
+
+    #[tokio::test]
+    async fn database_failure_only_fails_readiness() {
+        use tower::ServiceExt;
+
+        let state = crate::credentials::tests::unreachable_state(Default::default());
+        state.db_pool.close();
+        let (router, _) = crate::build_router().with_state(state).split_for_parts();
+        let app = padding::shape(router);
+        for (path, expected, body) in [
+            ("/health/live", StatusCode::OK, "ok"),
+            (
+                "/health/ready",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+            ),
+            ("/health", StatusCode::OK, r#"{"status":"ok"}"#),
+        ] {
+            let req = Request::builder()
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+            assert_eq!(
+                response.headers()[header::CACHE_CONTROL],
+                "no-store, no-transform"
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(bytes.len(), padding::MIN_BODY_BUCKET);
+            assert_eq!(std::str::from_utf8(&bytes).unwrap().trim_end(), body);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn readiness_recovers_when_a_database_connection_is_free() {
+        let pool = crate::db::create_pool(
+            &std::env::var("DATABASE_URL").unwrap(),
+            None,
+            crate::db::test_ssl_cert().as_deref(),
+        )
+        .unwrap();
+        let state = AppState::new(
+            crate::backend::Catalog::new(None).unwrap(),
+            None,
+            pool.clone(),
+            [0; 32],
+            Default::default(),
+            None,
+            None,
+        );
+        let mut held = Vec::new();
+        for _ in 0..pool.status().max_size {
+            held.push(pool.get().await.unwrap());
+        }
+        let check = async || ready(State(state.clone())).await.into_response().status();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), check())
+                .await
+                .unwrap(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(held);
+        assert_eq!(check().await, StatusCode::OK);
+    }
 
     /// Compute the worst-case cost in credits for a request — the hold it must
     /// present, exactly ([`RequestPrice::hold`]).

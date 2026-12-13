@@ -79,3 +79,5 @@ shim:
     - /v1/chat/completions
     - /v1/engine/info
     - /healthz
+    - /health/live
+    - /health/ready

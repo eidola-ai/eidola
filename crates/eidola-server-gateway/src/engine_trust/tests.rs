@@ -1807,7 +1807,7 @@ fn the_engine_container_has_the_gpu_access_its_executor_needs() {
     }
 }
 
-/// The shim exposes exactly the node's routes (chat, info, health), by the
+/// The shim exposes exactly the node's routes (chat, info, probes), by the
 /// shim's own matching: an empty list (which the shim reads as "everything"),
 /// a partial one, or a pattern reaching none of the node's routes is refused.
 #[test]
@@ -1834,7 +1834,7 @@ fn the_shim_exposes_exactly_the_nodes_routes() {
     let mut tree = Tree::fixture();
     tree.edit_config(
         "  paths:\n    - /*\n",
-        "  paths:\n    - /v1/*\n    - /healthz\n",
+        "  paths:\n    - /v1/*\n    - /healthz\n    - /health/*\n",
     );
     tree.check().expect("the node's routes, listed by prefix");
 }
