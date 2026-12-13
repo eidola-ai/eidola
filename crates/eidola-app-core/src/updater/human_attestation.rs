@@ -123,6 +123,28 @@ pub fn verify_human_attestation_with(
     )
 }
 
+/// Check an attestation document as clients check it, short of its
+/// signatures: the schema version, its binding to `release`, and every
+/// claim against the pinned templates, including that a chain's first
+/// release makes exactly the claims that hold without a previous release.
+/// `release-tool attest` runs it on the document before anything is
+/// signed, in a dry run too, so a document clients would refuse is never
+/// signed or uploaded.
+pub fn check_attestation_content(
+    attestation_bytes: &[u8],
+    release: &ReleaseIndex,
+    fingerprint_hex: &str,
+) -> Result<(), AppError> {
+    verify_attestation_content(
+        attestation_bytes,
+        release,
+        fingerprint_hex,
+        0,
+        trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS,
+    )
+    .map(drop)
+}
+
 /// Verify one attestant's two signatures over `statement`: the Sigstore
 /// bundle of its P-384 signature, including Rekor binding, and its detached
 /// ML-DSA-87 signature under `context`. Shared by attestation prose and the
@@ -1142,6 +1164,25 @@ mod tests {
             .unwrap()
             .remove("manifest_reproduced");
         let err = verify_first_release(&attestation).expect_err("a standalone claim is missing");
+        assert!(
+            format!("{err}").contains("missing required claim `manifest_reproduced`"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn the_content_check_holds_an_unsigned_document_to_the_client_rules() {
+        let made = serde_json::to_vec(&first_release_fixture()).unwrap();
+        check_attestation_content(&made, &first_release(), FIXTURE_FINGERPRINT)
+            .expect("the document release-tool writes for a first release");
+        let mut attestation = first_release_fixture();
+        attestation["claims"]
+            .as_object_mut()
+            .unwrap()
+            .remove("manifest_reproduced");
+        let missing = serde_json::to_vec(&attestation).unwrap();
+        let err = check_attestation_content(&missing, &first_release(), FIXTURE_FINGERPRINT)
+            .expect_err("a standalone claim is missing");
         assert!(
             format!("{err}").contains("missing required claim `manifest_reproduced`"),
             "got: {err}"

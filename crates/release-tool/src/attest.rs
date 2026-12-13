@@ -320,6 +320,37 @@ pub fn run(args: Args) -> Result<()> {
     fs::write(&attestation_path, serialized.as_bytes())
         .with_context(|| format!("writing {}", attestation_path.display()))?;
 
+    // Held to what the clients checking this release will hold it to before
+    // anything is signed. The release index carries what an attestation
+    // binds to; publish fills in the rest, which this check never reads.
+    let index = eidola_attestation::ReleaseIndex {
+        schema_version: eidola_attestation::update_policy::RELEASE_SCHEMA,
+        version: release_version.clone(),
+        git_commit: git_commit.clone(),
+        git_tag: args.tag.clone(),
+        released_at: attested_at.clone(),
+        previous_release: previous.clone(),
+        artifact_manifest: eidola_attestation::trust_shapes::ArtifactManifestRef {
+            url: String::new(),
+            sigstore_bundle_url: String::new(),
+        },
+        human_attestations: Vec::new(),
+        transition: Some(transition.clone()),
+        release_signatures: None,
+        artifacts: None,
+        apple_signature_bundle: None,
+        apple_shipped_artifact: None,
+    };
+    eidola_app_core::updater::human_attestation::check_attestation_content(
+        serialized.as_bytes(),
+        &index,
+        &key_fingerprint_sha256,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+    .context("the attestation would not verify as clients verify it")?;
+    println!();
+    println!("  ✓ the attestation's content verifies as clients verify it");
+
     if !args.dry_run {
         println!();
         println!("=== Signing (ECDSA-P384 via cosign, logged in Rekor; ML-DSA-87) ===");
