@@ -24,7 +24,7 @@ CI signs and notarizes the app for every `v*` tag, pre-releases included, so eac
 
 Signing is two jobs at the end of `artifacts.yml`, run only for a tag, after `publish-assets` has attached the unsigned zip.
 
-**`macos-sign`** runs on the self-hosted macOS runner, in the `apple-signing` environment, with read-only repository access. It:
+**`macos-sign`** runs on a GitHub-hosted macOS runner, in the `apple-signing` environment, with read-only repository access. It:
 
 1. refuses a release that already carries either signed file;
 2. downloads `eidola-gui-macos-universal-unsigned.zip` from the release and checks its sha256 against the tag's committed manifest row, in a step that has no secret;
@@ -53,7 +53,7 @@ The Apple secrets exist only as secrets of the `apple-signing` environment (repo
 
   For example, `base64 -i developer-id.p12 | gh secret set APPLE_DEVELOPER_ID_P12_BASE64 --env apple-signing`. The signing identity is whichever Developer ID Application identity the `.p12` holds; it must hold exactly one, and its chain must validate on the runner (export the intermediate certificate with it).
 
-The runner gives each job a fresh macOS VM with nothing mounted, so no key material lives on the runner: the identity exists in the job only as the environment's secret and, for the minutes it is needed, in a keychain the job deletes. No repository or organization secret holds Apple material.
+GitHub's hosted runner gives each job a fresh macOS VM, discarded when the job ends, so no key material outlives the job: the identity exists in the job only as the environment's secret and, for the minutes it is needed, in a keychain the job deletes. No repository or organization secret holds Apple material.
 
 ## Running it by hand
 
