@@ -1,0 +1,905 @@
+name: Runner bench (rust-ns-4x16-cold)
+
+# Cheap cargo gates (fmt, clippy, test, markdown lint, OpenAPI freshness,
+# dependency policy). Split
+# out of the `Build & Verify Artifacts` workflow so it runs on PRs to *both*
+# `next` and `main` — that expensive chain (oci/apple/artifact-manifest) stays
+# scoped to `main`. See
+# AGENTS.md "Branch flow".
+#
+# All Rust builds, ordinary tests, specialized checks and doctests run on every
+# PR. Only expensive engine test execution is selective on `next` PRs: after
+# the full workspace build, rustc dep-info plus Cargo path dependencies decide
+# which suites to run. Bubblewrap enforces those suites' runtime repository
+# inputs, including on full push/promotion runs. OCI rehearsal is independently
+# scoped to its manifest, Containerfile and kernel inputs.
+# Every job always reports; `rust-checks` remains the required aggregate gate.
+#
+# Build cache: each build job restores its own cargo target directory with
+# actions/cache (key: the job, the toolchain, and every cargo input file and
+# this workflow), and trunk pushes save it when the key is new, pruned to the
+# dependency units that run used (`.github/scripts/prune-cargo-target.py`).
+# A restore from an older key keeps every unit it carries: cargo rebuilds what
+# changed and reuses the rest. rust-cache, which would delete every restored
+# unit compiled more than a week ago on any inexact restore, caches only the
+# cargo registry and git checkouts here.
+on:
+  push:
+    branches:
+      - bench/rust-ns-4x16-cold
+
+# Cancel superseded PR runs; let pushes to main and tag releases finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  scope:
+    name: Rust check scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      markdown: ${{ steps.scope.outputs.markdown }}
+      oci: ${{ steps.scope.outputs.oci }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Determine which checks to run
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # Only OCI rehearsal and markdown lint are scoped before compilation.
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT" != "pull_request" ] || [ "$BASE_REF" = "main" ]; then
+            echo "Full run (event=$EVENT base=${BASE_REF:-n/a})."
+            python3 -I .github/scripts/rust-check-scope.py --full >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # `diff BASE_SHA HEAD` needs only the two trees, not shared history, so
+          # a single-commit fetch of the PR base is enough on the shallow
+          # checkout. HEAD is the PR's merge commit; BASE_SHA is its base parent.
+          #
+          # Retried: git 2.54.0 (current runner image) has a shallow-fetch
+          # regression (upstream 3ef68ff40e, fixed in 2.55) that intermittently
+          # kills a --depth fetch into an already-shallow checkout with
+          # "fatal: shallow file has changed since we read it"; a rerun
+          # succeeds. Drop the retry loops (here and in the legal-doc step)
+          # once runner images ship git >= 2.55.
+          for attempt in 1 2 3; do
+            git fetch --no-tags --depth=1 origin "$BASE_SHA" && break
+            [ "$attempt" -lt 3 ] || exit 1
+            echo "git fetch attempt $attempt failed; retrying..." >&2
+            sleep 2
+          done
+          # No rename detection: both the removed and added path are inputs.
+          # NUL separation preserves spaces, newlines and non-ASCII filenames.
+          git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$RUNNER_TEMP/changed-paths"
+          python3 -I .github/scripts/rust-check-scope.py < "$RUNNER_TEMP/changed-paths" \
+            | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+      - name: Test check scope planner
+        run: |
+          python3 -I .github/scripts/test-rust-check-scope.py
+          python3 -I .github/scripts/test-run-workspace-tests.py
+
+  workspace:
+    name: Rust checks (workspace)
+    needs: scope
+    runs-on: namespace-profile-eidola-bench-4x16;container.privileged=true
+    # 180 rather than 30: dev builds compile dependencies at opt-level 2 (see
+    # the root Cargo.toml profile block), so a run with nothing to restore —
+    # the first after a toolchain move — compiles the whole dependency graph
+    # and took about 95 minutes on this runner (the tests' build and run
+    # alone about 55). Only a run that finishes saves the cache, so this
+    # limit must leave a cold run room to reach the save. A run that
+    # restores an older key's cache rebuilds only what the change touched.
+    # The `qwen4-35b` integration branch carries a fifth engine
+    # architecture's suites, so its runs get 240.
+    timeout-minutes: 360
+    env:
+      # Nothing here is debugged interactively, and full debuginfo for every
+      # gpui-linked test binary overflows the runner's disk at link time.
+      # Line tables keep file:line in backtraces.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # Incremental state is rebuilt from a fresh checkout's mtimes anyway and
+      # would only enlarge the cache.
+      CARGO_INCREMENTAL: "0"
+    permissions:
+      contents: read
+
+    steps:
+      - name: Start the runner bench sampler
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cat > "$RUNNER_TEMP/bench/loop.sh" <<'SAMPLER'
+          out="$RUNNER_TEMP/bench/samples.txt"
+          while :; do
+            if [ -r /proc/stat ]; then
+              printf 'T %s CPU %s MEM %s DISK %s USED %s PSI %s %s\n' "$(date +%s)" \
+                "$(head -1 /proc/stat | cut -d' ' -f2-)" \
+                "$(awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "%s ", $2}' /proc/meminfo)" \
+                "$(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats)" \
+                "$(df -Pk / | awk 'NR==2{print $3}')" \
+                "$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null)" \
+                "$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null)" >> "$out"
+              sleep 5
+            else
+              printf 'T %s %s| SWAP %s| USED %s\n' "$(date +%s)" \
+                "$(top -l 2 -n 0 -s 3 | awk '/CPU usage|PhysMem/' | tail -2 | tr '\n' ' ')" \
+                "$(sysctl -n vm.swapusage)" \
+                "$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $3}')" >> "$out"
+              sleep 2
+            fi
+          done
+          SAMPLER
+          {
+            date -u
+            echo "job=$GITHUB_JOB runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH start=$(date +%s)"
+            if [ "$RUNNER_OS" = Linux ]; then
+              nproc; lscpu; free -m; cat /proc/pressure/cpu 2>/dev/null
+            else
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+              sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null
+              sw_vers; xcode-select -p; xcodebuild -version
+            fi
+            df -Pk
+          } > "$RUNNER_TEMP/bench/host-start.txt" 2>&1 || true
+          nohup bash "$RUNNER_TEMP/bench/loop.sh" > /dev/null 2>&1 &
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fetch the pull request's base
+        # The checkout is shallow; the legal-document check
+        # diffs against the base. Retried around the git 2.54
+        # shallow-fetch regression described on the scope job's fetch.
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2> /dev/null; then
+            for attempt in 1 2 3; do
+              git fetch --no-tags --depth=1 origin "$BASE_SHA" && break
+              [ "$attempt" -lt 3 ] || exit 1
+              echo "git fetch attempt $attempt failed; retrying..." >&2
+              sleep 2
+            done
+          fi
+
+      - name: Check artifact-manifest determinism
+        # The invariant (no key-dependent value reaches artifact-manifest.json)
+        # can be broken by workflow, manifest and script changes alike.
+        # The run includes the check's own bad fixtures, so a check that
+        # stopped catching anything fails here too.
+        run: ./scripts/check-manifest-determinism.sh
+
+      - name: Check the Rust toolchain is StageX's
+        # A drift between the toolchain, StageX pin and its record means
+        # the cargo gates lint and test on a compiler the
+        # release images are not built with. The test runs the check's own
+        # mismatches, so a check that stopped catching anything fails here.
+        run: |
+          ./scripts/check-rust-toolchain.sh
+          ./scripts/test-check-rust-toolchain.sh
+
+      - name: Check every Containerfile ADD can go through the input mirror
+        # A URL ADD without a checksum is unpinned, and one without the
+        # ${FETCH} prefix bypasses the mirror that release builds read from
+        # (docs/contributing/build-input-mirror.md). The self-test runs the check's own
+        # bad fixtures, so a check that stopped catching anything fails here.
+        run: |
+          python3 -I scripts/check-containerfile-fetch.py
+          python3 -I scripts/check-containerfile-fetch.py --self-test
+
+      - name: Check no server image links the release version
+        # A server crate inheriting the workspace version moves every
+        # server pin on each client
+        # release. `cargo metadata --no-deps` only reads the manifests.
+        run: ./scripts/check-server-crate-versions.py
+
+      - name: Test the needs gate of required jobs
+        # Deliberately ungated: the script decides whether a required
+        # check may pass — this workflow's `Rust checks` and the `main`
+        # chain's artifacts check — so every case it decides is driven here.
+        # Python 3 only.
+        run: ./scripts/test-require-needs-success.sh
+
+      - name: Test the cargo build cache pruning
+        # Deliberately ungated: the pruning runs only on trunk pushes, where
+        # a mistake in it either empties the cache every PR restores or keeps
+        # what no build uses. Bash and python3, no toolchain.
+        run: .github/scripts/test-prune-cargo-target.sh
+
+      - name: Test the OCI stub rehearsal
+        run: python3 -I scripts/test-check-oci-stub-workspace.py
+
+      - name: Check artifact-manifest completeness
+        # The committed manifest must carry exactly the artifact set the
+        # emitted schema requires. A schema change that forgets a row is
+        # caught here rather than at release time — or, worse, by every
+        # installed client's claims dialog.
+        run: ./scripts/artifact-manifest.sh check-complete
+
+      - name: Test macOS shipping-zip recipe
+        # Info-ZIP flags only (no Nix, no toolchain): the symlink and
+        # determinism regressions behind flake.nix's mkShippingZip.
+        run: ./scripts/test-shipping-zip.sh
+
+      - name: Test release-asset verification
+        # Deliberately ungated, like the determinism check above: this is
+        # the gate between the signed manifest and the files a tagged
+        # release attaches, and it otherwise runs only on a real `v*` tag.
+        # Bash + python3, no toolchain.
+        run: ./scripts/test-release-assets.sh
+
+      - name: Test the next manifest schema's emit side
+        # Deliberately ungated, like the two above: what
+        # MANIFEST_SCHEMA_VERSION turns on otherwise runs only on a build
+        # that measures real artifacts. Bash, jq and python3; builds
+        # nothing.
+        run: ./scripts/test-manifest-schema-flip.sh
+
+      - name: Test manifest client concurrency
+        # Fake builds exercise ordering, failure propagation and cancellation.
+        run: python3 -I scripts/test-manifest-client-jobs.py
+
+      - name: Test the release signing-identity guard
+        # Deliberately ungated: the guard runs only on a real `v*` tag,
+        # where a mistake in it either signs a release the previous
+        # release's clients reject or stops a correct one. Bash, git and
+        # python3, no toolchain.
+        run: ./scripts/test-check-signing-identity.sh
+
+      - name: Test the release tag-version guard
+        # Deliberately ungated, like the signing-identity guard: it runs
+        # only on a real `v*` tag. Bash and python3, no toolchain.
+        run: ./scripts/test-check-tag-version.sh
+
+      - name: Test the weights-hash recompute script
+        # Deliberately ungated: scripts/weights-hash.py is what a user runs
+        # to check a model's weights hash without our code. It must
+        # reach the hash the gateway's tests hold the catalog fixture's
+        # weights directory to, and refuse each way a directory can be
+        # wrong. python3 (3.11+) stdlib, no toolchain.
+        run: ./scripts/test-weights-hash.sh
+
+      - name: Test the platform endorsements drift script
+        # Deliberately ungated: scripts/platform-endorsements-drift.py runs
+        # only on a schedule against the default branch, so a change to it
+        # is otherwise first exercised by a scheduled run. python3 stdlib, no
+        # toolchain.
+        run: ./scripts/test-platform-endorsements-drift.sh
+
+      - name: Check legal document versioning
+        # The published legal documents (www/pages/terms.md, privacy.md)
+        # are accepted by the SHA-256 of their exact bytes, ordered by a
+        # front-matter `version` integer — any change to a document's bytes
+        # must increment it by exactly one (see the script header). Runs on
+        # every PR into either trunk (cheap: git + sed, no toolchain);
+        # pushes are exempt because next/main only receive PR-vetted
+        # commits (the promotion is a fast-forward of a vetted next head).
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: ./scripts/check-legal-doc-versions.sh "$BASE_SHA"
+
+      - name: Free up disk space
+        # gpui is a very large dep tree, and the debug + `--all-targets` build
+        # (with the `inspector` feature) plus the cargo registry/git and the
+        # restored build cache overflows the ~20 GB free on the stock ubuntu
+        # runner root disk — linking failed with "No space left on device".
+        # Reclaim the big preinstalled toolchains this job never uses (~25 GB).
+        # Deliberately does NOT touch /opt/hostedtoolcache/node — the
+        # node-based actions below (the caches) run from it. `rm -rf` ignores
+        # any path absent on a given image.
+        run: |
+          before=$(df --output=avail -BG / | tail -1)
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/powershell \
+            /usr/share/miniconda \
+            /usr/lib/jvm \
+            /opt/microsoft \
+            /opt/az
+          echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
+
+      - name: Install Linux GUI build dependencies
+        # The eidola-gui crate builds gpui's Wayland backend on Linux (the
+        # `wayland` feature in its Cargo.toml), which links fontconfig,
+        # freetype, libxkbcommon, wayland, and the Vulkan loader via
+        # pkg-config — the same set `nix develop .#gui` / `guiLinuxLibs`
+        # supplies locally. Without them the cargo gates fail in the
+        # fontconfig-sys build script. `libxkbcommon-x11-dev` is required at
+        # link time even for the Wayland-only build (upstream gpui_linux
+        # hardcodes the xkbcommon `x11` crate feature — see the GUI AGENTS.md).
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bubblewrap \
+            apparmor-profiles \
+            pkg-config \
+            cmake \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libvulkan-dev
+
+      - name: Verify engine test input isolation
+        # Ubuntu's packaged profile grants bwrap user namespaces without
+        # disabling AppArmor's user-namespace policy for the whole runner.
+        env:
+          EIDOLA_REQUIRE_TEST_SANDBOX: "1"
+        run: |
+          if [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]; then
+            sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          fi
+          python3 -I .github/scripts/test-run-workspace-tests.py
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache the cargo registry and git checkouts # zizmor: ignore[cache-poisoning]
+        # The registry index, crate archives and git checkouts only
+        # (`cache-targets: false`); the build cache is the next step's. On an
+        # inexact restore rust-cache deletes, from every listed workspace's
+        # target directory, each entry older than a week, so it runs before
+        # the target directories are restored, while they do not exist yet.
+        # Saved from pushes to the trunks, including by a failed job.
+        if: false
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/qwen4-35b' || github.base_ref == 'qwen4-35b' }}
+          cache-on-failure: true
+          # Both workspaces, so the registry keeps the dev tools' crates too.
+          workspaces: |
+            . -> target
+            crates/devtools -> target
+
+      - name: Restore the cargo build cache
+        # Restorable from the PR's own trunk and `main`; written only by trunk
+        # pushes (the save step at the end of this job). The key moves with
+        # every cargo input and this workflow, and the prefix holds the job
+        # and the toolchain, so a PR that changes a dependency restores its
+        # trunk's latest build of the job and rebuilds only what changed.
+        # Nothing is cached across a toolchain move: no unit would be reused.
+        id: target-cache
+        if: false
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target
+            crates/devtools/target
+          key: cargo-target-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', '.github/workflows/rust-checks.yml') }}
+          restore-keys: |
+            cargo-target-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Clippy
+        # Cargo's messages go to the units file the cache pruning reads;
+        # diagnostics are rendered to the log as usual.
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-units"
+          echo "::add-matcher::.github/rust-problem-matcher.json"
+          cargo clippy --all-targets --message-format=json-render-diagnostics -- -D warnings \
+            > "$RUNNER_TEMP/cargo-units/clippy.json"
+          echo "::remove-matcher owner=rust::"
+
+      - name: Markdown lint
+        if: needs.scope.outputs.markdown == 'true'
+        # rumdl is pinned by the crates/devtools workspace and, locally, is
+        # on PATH via direnv (.envrc). CI deliberately doesn't install
+        # direnv (no apt in the build chain); instead it emulates .envrc —
+        # build the one tool it needs and prepend its target/debug to PATH —
+        # so the `rumdl` invocation matches the local one without compiling
+        # the rest of the pinned toolset (e.g. just).
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-units"
+          cargo build --quiet --manifest-path crates/devtools/Cargo.toml -p rumdl \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/cargo-units/rumdl.json"
+          export PATH="$PWD/crates/devtools/target/debug:$PATH"
+          rumdl check .
+
+      - name: Build the workspace tests
+        # Everything `cargo test` builds, including unaffected test packages:
+        # a build of fewer packages resolves
+        # features over those alone and compiles its own variant of the
+        # shared dependencies.
+        run: cargo test --no-run
+
+      - name: List the workspace test build
+        # The steps after this one run the test executables the build above
+        # made, from this listing, rather than `cargo test -p <crate>` or
+        # `cargo test --test <name>`: cargo resolves features over the
+        # targets it is asked to build, so each of those compiled its own
+        # variant of hundreds of shared dependencies (tokio, serde, hyper,
+        # rustls, …) into every cold run and the cache. Listing the
+        # workspace build with the same arguments compiles nothing; the step
+        # fails if it ever does, so the listing and the build cannot drift
+        # apart unnoticed. The listing is also the test build's units file
+        # for the cache pruning.
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cargo-units"
+          artifacts="$RUNNER_TEMP/cargo-units/test.json"
+          cargo test --no-run --message-format=json > "$artifacts"
+          rebuilt="$(jq -r 'select(.reason == "compiler-artifact" and .fresh == false) | .target.name' "$artifacts")"
+          if [ -n "$rebuilt" ]; then
+            echo "::error::listing the workspace test build compiled units the build step should already have built; its cargo arguments and this step's have drifted apart:"
+            echo "$rebuilt"
+            exit 1
+          fi
+
+      - name: Run the workspace tests
+        # Reuse the exact full workspace build. Ordinary tests always run;
+        # selected engine suites run with restricted runtime repository inputs.
+        # Pushes and promotion PRs run every suite under the same restrictions.
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          args=()
+          if [ "$EVENT" = pull_request ] && [ "$BASE_REF" = next ]; then
+            args+=(--base "$BASE_SHA")
+          fi
+          python3 -I .github/scripts/run-workspace-tests.py \
+            --artifacts "$RUNNER_TEMP/cargo-units/test.json" "${args[@]}"
+
+      - name: Run the chat path over the host-socket transport
+        # The chat harness's cases again, with every request on the
+        # transport the mobile app uses (a host-dialed stream, HTTP/1.1 run
+        # in process) instead of reqwest: the `chat_path` executable the
+        # workspace test build made, from the listing above.
+        env:
+          EIDOLA_TEST_TRANSPORT: pipe
+        run: |
+          set -euo pipefail
+          tests="$RUNNER_TEMP/chat-path-tests.tsv"
+          jq -r 'select(.reason == "compiler-artifact" and .target.name == "chat_path" and .profile.test and .executable != null)
+                 | "\(.manifest_path | rtrimstr("/Cargo.toml"))\t\(.executable)"' \
+            "$RUNNER_TEMP/cargo-units/test.json" > "$tests"
+          if [ ! -s "$tests" ]; then
+            echo "::error::the workspace test build produced no chat_path test executable"
+            exit 1
+          fi
+          # Each executable runs from its package's directory, as cargo runs it.
+          while IFS=$'\t' read -r dir executable; do
+            (cd "$dir" && "$executable" < /dev/null)
+          done < "$tests"
+
+      - name: Test billing transactions and recovery with PostgreSQL
+        # Runs the test executables the workspace test build made, from the
+        # listing above, rather than `cargo test -p <crate>`, which would
+        # compile its own variant of the shared dependencies. The database
+        # environment is exported after that listing, so it cannot reach a
+        # build.
+        run: |
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/cargo-units/test.json"
+          # Each package's test executables, as "<package dir><TAB><executable>".
+          tests="$RUNNER_TEMP/billing-tests.tsv"
+          : > "$tests"
+          for package in eidola-billing eidola-billing-worker eidola-server-accounts eidola-server-gateway; do
+            id="$(cargo metadata --no-deps --format-version 1 \
+              | jq -r --arg name "$package" '.packages[] | select(.name == $name) | .id')"
+            jq -r --arg id "$id" \
+              'select(.reason == "compiler-artifact" and .package_id == $id and .profile.test and .executable != null)
+               | "\(.manifest_path | rtrimstr("/Cargo.toml"))\t\(.executable)"' \
+              "$artifacts" > "$tests.part"
+            if [ ! -s "$tests.part" ]; then
+              echo "::error::the workspace test build produced no test executable for $package"
+              exit 1
+            fi
+            cat "$tests.part" >> "$tests"
+          done
+
+          trap 'docker rm -f eidola-billing-tests >/dev/null 2>&1 || true' EXIT
+          # The database serves only TLS, as every one Eidola connects to
+          # does; the tests trust the root made here (DATABASE_SSL_CERT). The
+          # server reads its key as the image's postgres user (999), and
+          # refuses one anyone else can read.
+          tls="${RUNNER_TEMP}/postgres-tls"
+          scripts/dev-postgres-tls.sh "$tls"
+          sudo install -m 600 -o 999 -g 999 "$tls/server.key" "$tls/server-owned.key"
+          # Docker picks a free host port: a fixed one can already be taken,
+          # by anything on the runner that was handed it as an ephemeral port.
+          docker run --detach --name eidola-billing-tests \
+            --publish 127.0.0.1::5432 \
+            --volume "$tls:/tls:ro" \
+            --env POSTGRES_USER=billing_test --env POSTGRES_DB=billing_test \
+            --env POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:17@sha256:ff87138949ad9a46f32ff23bd6852b52ce024a13dffe9b4087be98292cdd3b4f \
+            -c ssl=on -c ssl_min_protocol_version=TLSv1.3 \
+            -c ssl_cert_file=/tls/server.pem -c ssl_key_file=/tls/server-owned.key \
+            -c hba_file=/tls/pg_hba.conf
+          for attempt in $(seq 1 60); do
+            if docker exec eidola-billing-tests pg_isready -h 127.0.0.1 -U billing_test; then break; fi
+            if [ "$attempt" -eq 60 ]; then docker logs eidola-billing-tests; exit 1; fi
+            sleep 1
+          done
+          docker exec -i eidola-billing-tests psql -U billing_test -d billing_test -v ON_ERROR_STOP=1 \
+            < crates/eidola-server-gateway/schema/schema.sql
+          # Plaintext over the network is refused by the server too.
+          if docker exec eidola-billing-tests psql \
+            "host=127.0.0.1 user=billing_test dbname=billing_test sslmode=disable" -c 'SELECT 1' >/dev/null 2>&1; then
+            echo "::error::the test database accepted a plaintext connection"
+            exit 1
+          fi
+          published="$(docker port eidola-billing-tests 5432/tcp)"
+          export DATABASE_URL="postgres://billing_test@${published}/billing_test?sslmode=verify-full"
+          DATABASE_SSL_CERT="$(cat "$tls/ca.pem")"
+          export DATABASE_SSL_CERT
+          export BILLING_TEST_DATABASE_URL="${DATABASE_URL}"
+          # Each executable runs from its package's directory, as cargo runs it.
+          while IFS=$'\t' read -r dir executable; do
+            echo "::group::$executable"
+            (cd "$dir" && "$executable" --ignored --test-threads=1 < /dev/null)
+            echo "::endgroup::"
+          done < "$tests"
+
+      - name: Check OpenAPI spec freshness
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-units"
+          cargo build -q -p generate-openapi --message-format=json-render-diagnostics \
+            > "$RUNNER_TEMP/cargo-units/generate-openapi.json"
+          stale=0
+          for server in gateway accounts; do
+            cargo run -q -p generate-openapi -- "$server" > "/tmp/openapi-$server.json"
+            if ! diff "/tmp/openapi-$server.json" "crates/eidola-server-$server/openapi.json"; then
+              echo ""
+              echo "ERROR: Committed $server OpenAPI spec doesn't match generated one!"
+              stale=1
+            fi
+          done
+          if [ "$stale" -ne 0 ]; then
+            echo "Run: just update-openapi"
+            exit 1
+          fi
+
+      - name: Check dependency policy (cargo-deny)
+        # Validates the entire resolved graph against deny.toml — licenses,
+        # bans, and sources. This complements dependency-review.yml, which
+        # only inspects each PR's Cargo.lock *diff* and so never re-checks the
+        # standing graph; the two share one license policy (see the alignment
+        # note in deny.toml). `advisories` is deliberately excluded here:
+        # advisories publish on their own clock, so gating PRs on them fails
+        # work that didn't introduce anything — the scheduled advisories
+        # workflow covers those. cargo-deny is pinned by the crates/devtools
+        # workspace and built from its lockfile, same as rumdl above. That
+        # workspace's own graph is checked for licenses and sources; the
+        # bans describe what the product builds (the tools need `ring`).
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-units"
+          cargo build --quiet --manifest-path crates/devtools/Cargo.toml -p cargo-deny \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/cargo-units/cargo-deny.json"
+          ./crates/devtools/target/debug/cargo-deny check licenses bans sources
+          ./crates/devtools/target/debug/cargo-deny --manifest-path crates/devtools/Cargo.toml check licenses sources
+
+      - name: Prune the cargo build cache to this run's dependencies
+        # Only when this run saves (a trunk push whose key is new). After a
+        # passing run, every target directory keeps exactly the dependency
+        # units the cargo messages above name; a failed run's messages are
+        # incomplete, so it drops only the workspace's own units and keeps
+        # every dependency.
+        id: prune
+        if: >-
+          ${{ !cancelled()
+              && (github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main')
+              && steps.target-cache.outcome == 'success'
+              && steps.target-cache.outputs.cache-hit != 'true' }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          metadata="$RUNNER_TEMP/cargo-metadata"
+          mkdir -p "$metadata"
+          cargo metadata --no-deps --format-version 1 > "$metadata/workspace.json"
+          cargo metadata --no-deps --format-version 1 --manifest-path crates/devtools/Cargo.toml \
+            > "$metadata/devtools.json"
+          units=()
+          if [ "$JOB_STATUS" = success ]; then
+            units=("$RUNNER_TEMP"/cargo-units/*.json)
+          else
+            echo "::warning::the job did not pass, so the cache keeps every dependency unit it holds"
+          fi
+          python3 -I .github/scripts/prune-cargo-target.py \
+            --workspace "$metadata/workspace.json" --workspace "$metadata/devtools.json" "${units[@]}"
+          df -h /
+
+      - name: Save the cargo build cache
+        # A failed job saves too: what it compiled is as valid as what a
+        # passing one has, and the first trunk push after a toolchain move is
+        # the only run that can warm the new prefix. Never from a tag: the
+        # prune step runs only for the trunks.
+        if: ${{ !cancelled() && steps.prune.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            target
+            crates/devtools/target
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}
+
+      - name: Collect the runner bench samples
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          { date -u; echo "end=$(date +%s)"; df -Pk; } > "$RUNNER_TEMP/bench/host-end.txt" 2>&1 || true
+
+      - name: Upload the runner bench samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.job }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          overwrite: true
+
+  targets:
+    name: Rust checks (per-package builds and image stubs)
+    needs: scope
+    runs-on: namespace-profile-eidola-bench-4x16;container.privileged=true
+    # Each build here resolves features for its own packages and target, so
+    # it compiles its own variant of the shared dependencies: with nothing to
+    # restore, about a quarter of an hour of building on this runner for the
+    # wasm32 and no-desktop builds alone. The image rehearsal adds about
+    # seven minutes and the Apple verifier about five, restored or not.
+    timeout-minutes: 360
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_INCREMENTAL: "0"
+    permissions:
+      contents: read
+
+    steps:
+      - name: Start the runner bench sampler
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          cat > "$RUNNER_TEMP/bench/loop.sh" <<'SAMPLER'
+          out="$RUNNER_TEMP/bench/samples.txt"
+          while :; do
+            if [ -r /proc/stat ]; then
+              printf 'T %s CPU %s MEM %s DISK %s USED %s PSI %s %s\n' "$(date +%s)" \
+                "$(head -1 /proc/stat | cut -d' ' -f2-)" \
+                "$(awk '/^(MemTotal|MemAvailable|SwapTotal|SwapFree):/{printf "%s ", $2}' /proc/meminfo)" \
+                "$(awk '$3 ~ /^(nvme[0-9]+n[0-9]+|sd[a-z]+|vd[a-z]+|xvd[a-z]+)$/ {r+=$6; w+=$10} END {print r+0, w+0}' /proc/diskstats)" \
+                "$(df -Pk / | awk 'NR==2{print $3}')" \
+                "$(awk '/^some/{print $2}' /proc/pressure/cpu 2>/dev/null)" \
+                "$(awk '/^full/{print $2}' /proc/pressure/memory 2>/dev/null)" >> "$out"
+              sleep 5
+            else
+              printf 'T %s %s| SWAP %s| USED %s\n' "$(date +%s)" \
+                "$(top -l 2 -n 0 -s 3 | awk '/CPU usage|PhysMem/' | tail -2 | tr '\n' ' ')" \
+                "$(sysctl -n vm.swapusage)" \
+                "$(df -Pk /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $3}')" >> "$out"
+              sleep 2
+            fi
+          done
+          SAMPLER
+          {
+            date -u
+            echo "job=$GITHUB_JOB runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH start=$(date +%s)"
+            if [ "$RUNNER_OS" = Linux ]; then
+              nproc; lscpu; free -m; cat /proc/pressure/cpu 2>/dev/null
+            else
+              sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+              sysctl hw.perflevel0.physicalcpu hw.perflevel1.physicalcpu 2>/dev/null
+              sw_vers; xcode-select -p; xcodebuild -version
+            fi
+            df -Pk
+          } > "$RUNNER_TEMP/bench/host-start.txt" 2>&1 || true
+          nohup bash "$RUNNER_TEMP/bench/loop.sh" > /dev/null 2>&1 &
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free up disk space
+        # The same reclaim as the workspace job's: the no-desktop test build
+        # links large test executables, and the restored cache shares the
+        # root disk.
+        run: |
+          before=$(df --output=avail -BG / | tail -1)
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/share/swift \
+            /usr/local/share/powershell \
+            /usr/share/miniconda \
+            /usr/lib/jvm \
+            /opt/microsoft \
+            /opt/az
+          echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
+
+      - name: Check OCI stub-source resolution
+        # The image builds resolve the workspace from manifests plus stub
+        # sources before copying real code; a target whose path cargo infers
+        # from disk breaks that stage, which otherwise first runs on `main`.
+        # Runs cargo inside each Containerfile's own base image (Docker), so
+        # it needs no host toolchain or cache and covers checker-only changes
+        # too.
+        if: needs.scope.outputs.oci == 'true'
+        run: scripts/check-oci-stub-workspace.sh
+
+      - name: Install Rust toolchain
+        # The wasm32 target is added here rather than in rust-toolchain.toml,
+        # whose hash the Nix toolchain pins.
+        run: |
+          rustup show
+          rustup target add wasm32-unknown-unknown
+
+      - name: Cache the cargo registry and git checkouts # zizmor: ignore[cache-poisoning]
+        # As the workspace job's: before the target directory is restored,
+        # whose old entries rust-cache would otherwise delete.
+        if: false
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-targets: false
+          save-if: ${{ github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/qwen4-35b' || github.base_ref == 'qwen4-35b' }}
+          cache-on-failure: true
+
+      - name: Restore the cargo build cache
+        # As the workspace job's, under this job's own prefix.
+        id: target-cache
+        if: false
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: cargo-target-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml', '.cargo/config.toml', '.github/workflows/rust-checks.yml') }}
+          restore-keys: |
+            cargo-target-v1-${{ github.job }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+
+      - name: Clippy for wasm32 without desktop
+        # The mobile app (eidola-mobile) builds eidola-app-core and
+        # tinfoil-verifier for wasm32-unknown-unknown without app-core's
+        # `desktop` feature, and no other gate compiles that build, so it
+        # would rot unnoticed. Clippy compiles everything `cargo check` does,
+        # so this is the check too; the self-test and dev features are linted
+        # with it. Its rustflags come from .cargo/config.toml, which a
+        # RUSTFLAGS variable would replace, so this job sets none.
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-units"
+          units="$RUNNER_TEMP/cargo-units"
+          echo "::add-matcher::.github/rust-problem-matcher.json"
+          cargo clippy -p eidola-app-core -p tinfoil-verifier -p eidola-mobile \
+            --target wasm32-unknown-unknown --no-default-features \
+            --message-format=json-render-diagnostics -- -D warnings > "$units/wasm32.json"
+          cargo clippy -p eidola-mobile --target wasm32-unknown-unknown \
+            --features self-test --message-format=json-render-diagnostics -- -D warnings \
+            > "$units/wasm32-self-test.json"
+          cargo clippy -p eidola-mobile --target wasm32-unknown-unknown \
+            --features dev --message-format=json-render-diagnostics -- -D warnings \
+            > "$units/wasm32-dev.json"
+          echo "::remove-matcher owner=rust::"
+
+      - name: Run app-core tests without desktop
+        # app-core's shared paths (the chat path, the wallet, sub-spaces, the
+        # real runtime and database lock) as the mobile build compiles them:
+        # `desktop` off, its suites skipped by `required-features`. Built
+        # first with cargo's messages kept for the cache pruning, then run by
+        # the same command, which compiles nothing more.
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-units"
+          cargo test -p eidola-app-core --no-default-features --no-run \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/cargo-units/app-core-no-desktop.json"
+          cargo test -p eidola-app-core --no-default-features
+
+      - name: Test Apple archive verifier (tar + zip, read-only directories)
+        # The harness runs its body under the host userland and again under GNU
+        # tar + mawk, because bsdtar and BSD awk on a developer's Mac hide
+        # differences that bite on the GNU/Linux userland most people verifying
+        # a download run. This runner is that userland, so the second pass needs
+        # no Nix here — but it may only ever be skipped on a developer machine,
+        # never in CI, which is what this variable enforces. The verifier runs
+        # `cargo run -p release-tool`, a build with its own feature
+        # resolution; it is built first with the same selection, so its
+        # messages reach the cache pruning.
+        env:
+          EIDOLA_TEST_REQUIRE_GNU_USERLAND: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/cargo-units"
+          cargo build -q -p release-tool --message-format=json-render-diagnostics \
+            > "$RUNNER_TEMP/cargo-units/release-tool.json"
+          ./scripts/test-verify-apple.sh
+
+      - name: Prune the cargo build cache to this run's dependencies
+        # As the workspace job's.
+        id: prune
+        if: >-
+          ${{ !cancelled()
+              && (github.ref == 'refs/heads/next' || github.ref == 'refs/heads/main')
+              && steps.target-cache.outcome == 'success'
+              && steps.target-cache.outputs.cache-hit != 'true' }}
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set -euo pipefail
+          metadata="$RUNNER_TEMP/cargo-metadata"
+          mkdir -p "$metadata"
+          cargo metadata --no-deps --format-version 1 > "$metadata/workspace.json"
+          units=()
+          if [ "$JOB_STATUS" = success ]; then
+            units=("$RUNNER_TEMP"/cargo-units/*.json)
+          else
+            echo "::warning::the job did not pass, so the cache keeps every dependency unit it holds"
+          fi
+          python3 -I .github/scripts/prune-cargo-target.py --workspace "$metadata/workspace.json" "${units[@]}"
+          df -h /
+
+      - name: Save the cargo build cache
+        # As the workspace job's.
+        if: ${{ !cancelled() && steps.prune.outcome == 'success' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: ${{ steps.target-cache.outputs.cache-primary-key }}
+
+      - name: Collect the runner bench samples
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bench"
+          { date -u; echo "end=$(date +%s)"; df -Pk; } > "$RUNNER_TEMP/bench/host-end.txt" 2>&1 || true
+
+      - name: Upload the runner bench samples
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-${{ github.job }}
+          path: ${{ runner.temp }}/bench
+          if-no-files-found: warn
+          overwrite: true
+
+  rust-checks:
+    # The required status check. `always()` rather than `!cancelled()`, as
+    # for the artifacts check: a job a cancelled run never starts can end
+    # skipped, which GitHub counts as satisfied; this one starts and fails.
+    name: Rust checks
+    needs: [scope, workspace, targets]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Require every needed job to have succeeded
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: python3 -I scripts/require-needs-success.py
