@@ -5251,6 +5251,73 @@ mod tests {
         }
     }
 
+    /// An export into a folder that gives new files an access control list
+    /// (here one letting everyone read them) is refused, and writes nothing:
+    /// the file's owner-only mode would not be who could read the secret.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_export_into_a_folder_others_can_read_through_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session = Session::open(dir.path().into(), dir.path().into(), true).expect("embedded");
+        run_cli(
+            &session,
+            &[
+                "eidola",
+                "backend",
+                "add",
+                "eidola",
+                "gw-2",
+                "--base-url",
+                "http://127.0.0.1:9",
+            ],
+        )
+        .expect("added");
+        run_cli(
+            &session,
+            &[
+                "eidola",
+                "account",
+                "--backend",
+                "gw-2",
+                "configure",
+                "--id",
+                "acct",
+                "--secret",
+                "s3cret",
+            ],
+        )
+        .expect("linked");
+        let shared = dir.path().join("shared");
+        std::fs::create_dir(&shared).expect("the folder");
+        let granted = std::process::Command::new("chmod")
+            .args(["+a", "everyone allow read,file_inherit"])
+            .arg(&shared)
+            .status()
+            .expect("chmod runs");
+        assert!(granted.success(), "the folder's ACL is set");
+        let file = shared.join("kept.toml");
+
+        match run_cli(
+            &session,
+            &[
+                "eidola",
+                "account",
+                "--backend",
+                "gw-2",
+                "export",
+                "--file",
+                file.to_str().unwrap(),
+            ],
+        ) {
+            Err(Failure::App(AppError::Config { message })) => {
+                assert!(message.contains("access control list"), "{message}")
+            }
+            other => panic!("exported into a shared folder: {:?}", other.map(|_| ())),
+        }
+        let left: Vec<_> = std::fs::read_dir(&shared).expect("the folder").collect();
+        assert!(left.is_empty(), "nothing is written: {left:?}");
+    }
+
     /// A direct engine's status: its URL, whether a token is set, and the
     /// pins it is verified against, with the weights each compiled one is
     /// bound to.
