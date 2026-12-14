@@ -1659,9 +1659,15 @@ fn pick_chain_target<'a>(
         0
     };
 
+    // Siblings are in source order and never overlap, so the ones that
+    // can hold `cursor` (start at or before it, end at or after it) are a
+    // run found by bisection: a query costs the same however many blocks
+    // the document has.
+    let first = nodes.partition_point(|n| n.range.end < cursor);
+    let last = nodes.partition_point(|n| n.range.start <= cursor);
     let mut target: Option<&crate::syntax::SyntaxNode> = None;
     let mut target_is_strict = false;
-    for node in nodes {
+    for node in &nodes[first..last.max(first)] {
         let effective_end = effective_node_end(node, bytes);
         if cursor < node.range.start || cursor > effective_end {
             continue;

@@ -15,6 +15,7 @@
 //! A `#fragment` naming no heading here reports nothing: there is nowhere to
 //! go.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use crate::syntax::{NodeKind, SyntaxNode};
@@ -37,14 +38,41 @@ pub struct LinkSpan {
     pub target: LinkTarget,
 }
 
-/// Every clickable span in `tree`, in document order.
+/// Every clickable span in `tree`, in document order. The headings' ids
+/// are worked out only when a `#fragment` link needs one.
 pub fn link_spans(source: &str, tree: &[SyntaxNode]) -> Vec<LinkSpan> {
-    let headings = heading_ids(source);
+    spans_and_headings(source, tree).0
+}
+
+fn spans_and_headings(source: &str, tree: &[SyntaxNode]) -> (Vec<LinkSpan>, Headings) {
+    let mut headings = Headings::Unread;
     let mut notes: Vec<(usize, usize)> = Vec::new();
     collect_notes(tree, &mut notes);
     let mut out = Vec::new();
-    collect_spans(tree, &headings, &notes, &mut out);
-    out
+    collect_spans(source, tree, &mut headings, &notes, &mut out);
+    (out, headings)
+}
+
+/// The document's heading ids, read on first use.
+enum Headings {
+    Unread,
+    Read(HashMap<String, usize>),
+}
+
+impl Headings {
+    fn offset_of(&mut self, source: &str, id: &str) -> Option<usize> {
+        if let Headings::Unread = self {
+            let mut by_id = HashMap::new();
+            for (id, at) in heading_ids(source) {
+                by_id.entry(id).or_insert(at);
+            }
+            *self = Headings::Read(by_id);
+        }
+        match self {
+            Headings::Read(by_id) => by_id.get(id).copied(),
+            Headings::Unread => None,
+        }
+    }
 }
 
 /// The span under `offset`, if any. A span claims its edges too, so a click
@@ -57,8 +85,9 @@ pub fn span_at(spans: &[LinkSpan], offset: usize) -> Option<&LinkSpan> {
 }
 
 fn collect_spans(
+    source: &str,
     nodes: &[SyntaxNode],
-    headings: &[(String, usize)],
+    headings: &mut Headings,
     notes: &[(usize, usize)],
     out: &mut Vec<LinkSpan>,
 ) {
@@ -71,9 +100,8 @@ fn collect_spans(
             } => {
                 let target = match dest_url.strip_prefix('#') {
                     Some(fragment) => headings
-                        .iter()
-                        .find(|(id, _)| *id == decode_fragment(fragment))
-                        .map(|(_, at)| LinkTarget::Offset(*at)),
+                        .offset_of(source, &decode_fragment(fragment))
+                        .map(LinkTarget::Offset),
                     None => Some(LinkTarget::Url(dest_url.clone())),
                 };
                 if let Some(target) = target {
@@ -93,7 +121,7 @@ fn collect_spans(
             }
             _ => {}
         }
-        collect_spans(&node.children, headings, notes, out);
+        collect_spans(source, &node.children, headings, notes, out);
     }
 }
 
@@ -106,19 +134,43 @@ fn collect_notes(nodes: &[SyntaxNode], out: &mut Vec<(usize, usize)>) {
     }
 }
 
-/// Each heading's id, as the website assigns it, and where it starts.
+/// Each heading's id, as the website assigns it, and where it starts: the
+/// first of `base`, `base-2`, `base-3`, … no earlier heading took.
+///
+/// The suffix search for a base resumes where its last one stopped (ids
+/// are only ever added, so every suffix below it is still taken), which
+/// keeps a run of identical headings linear rather than quadratic.
 pub fn heading_ids(source: &str) -> Vec<(String, usize)> {
-    let mut used: Vec<String> = Vec::new();
+    let bases = headings(source)
+        .into_iter()
+        .map(|(explicit, text, at)| (explicit.unwrap_or_else(|| slugify(&text)), at));
+    unique_ids(bases, &mut 0)
+}
+
+/// [`heading_ids`]' suffix rule over `(base, start)` pairs, counting each
+/// id it tries in `probes`.
+fn unique_ids(
+    bases: impl IntoIterator<Item = (String, usize)>,
+    probes: &mut usize,
+) -> Vec<(String, usize)> {
+    let mut used: HashSet<String> = HashSet::new();
+    let mut last_suffix: HashMap<String, usize> = HashMap::new();
     let mut out = Vec::new();
-    for (explicit, text, at) in headings(source) {
-        let base = explicit.unwrap_or_else(|| slugify(&text));
-        let mut id = base.clone();
-        let mut n = 1;
+    for (base, at) in bases {
+        let mut n = last_suffix.get(&base).copied().unwrap_or(1);
+        let mut id = if n == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        };
+        *probes += 1;
         while used.contains(&id) {
             n += 1;
             id = format!("{base}-{n}");
+            *probes += 1;
         }
-        used.push(id.clone());
+        last_suffix.insert(base, n);
+        used.insert(id.clone());
         out.push((id, at));
     }
     out
@@ -285,6 +337,70 @@ mod tests {
         let s = spans(src);
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].target, LinkTarget::Offset(src.find("[^n]:").unwrap()));
+    }
+
+    /// The suffix rule, stated plainly: the first of `base`, `base-2`, …
+    /// no earlier heading took.
+    fn reference_ids(bases: &[&str]) -> Vec<String> {
+        let mut used: Vec<String> = Vec::new();
+        for base in bases {
+            let mut id = base.to_string();
+            let mut n = 1;
+            while used.contains(&id) {
+                n += 1;
+                id = format!("{base}-{n}");
+            }
+            used.push(id);
+        }
+        used
+    }
+
+    fn ids(bases: &[&str]) -> (Vec<String>, usize) {
+        let mut probes = 0;
+        let ids = unique_ids(bases.iter().map(|b| (b.to_string(), 0)), &mut probes);
+        (ids.into_iter().map(|(id, _)| id).collect(), probes)
+    }
+
+    #[test]
+    fn repeated_and_explicit_ids_take_the_first_free_suffix() {
+        let cases: &[&[&str]] = &[
+            &["a", "a", "a"],
+            &["a-2", "a", "a", "a"],
+            &["a", "a", "a-2", "a-2", "a"],
+            &["a", "a-3", "a", "a", "a", "a-3"],
+            &["x", "x-2-2", "x-2", "x", "x-2", "x-2"],
+        ];
+        for bases in cases {
+            assert_eq!(ids(bases).0, reference_ids(bases), "{bases:?}");
+        }
+    }
+
+    #[test]
+    fn identical_headings_take_linear_work() {
+        for n in [1_000usize, 4_000] {
+            let bases = vec!["same"; n];
+            let (got, probes) = ids(&bases);
+            assert_eq!(got.last().unwrap(), &format!("same-{n}"));
+            assert!(probes <= 2 * n, "{n} headings tried {probes} ids");
+        }
+        // Explicit ids squatting on the suffixes are each stepped over once.
+        let squatters: Vec<String> = (2..1_000).map(|n| format!("a-{n}")).collect();
+        let mut bases: Vec<&str> = squatters.iter().map(String::as_str).collect();
+        bases.extend(std::iter::repeat_n("a", 3_000));
+        let (got, probes) = ids(&bases);
+        assert_eq!(got.last().unwrap(), "a-3998");
+        assert!(probes <= 2 * bases.len(), "tried {probes} ids");
+    }
+
+    #[test]
+    fn spans_without_a_fragment_link_never_read_the_headings() {
+        let src = "# a\n\n# a\n\n[out](https://example.com) and a note[^n].\n\n[^n]: n";
+        let (spans, headings) = spans_and_headings(src, &crate::parser::parse(src));
+        assert_eq!(spans.len(), 2);
+        assert!(matches!(headings, Headings::Unread));
+        let src = "# a\n\n[in](#a)";
+        let (_, headings) = spans_and_headings(src, &crate::parser::parse(src));
+        assert!(matches!(headings, Headings::Read(_)));
     }
 
     #[test]

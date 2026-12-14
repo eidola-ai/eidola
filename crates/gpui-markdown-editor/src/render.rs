@@ -114,6 +114,9 @@ use crate::syntax::{Alert, ListKind, NodeKind, SyntaxNode};
 /// Reaching for raw `\n` boundaries or hand-built `"> "` strings is a
 /// bug; we've fixed several of those by migrating to the canonical
 /// helpers.
+///
+/// `tree` is `parse(&state.markdown)`; every structural query the render
+/// makes reads it rather than parsing again.
 pub fn render(state: &EditorState, tree: &[SyntaxNode]) -> RenderSpec {
     render_with_cursor(state, tree, CursorRange::from(&state.selection))
 }
@@ -125,13 +128,53 @@ pub fn render_readonly(state: &EditorState, tree: &[SyntaxNode]) -> RenderSpec {
     render_with_cursor(state, tree, CursorRange::nowhere())
 }
 
+/// The parsed document a render walks, with what its per-line queries
+/// ask of the whole tree worked out once: a query per line that re-read
+/// the document would make rendering quadratic in its length.
+struct Doc<'a> {
+    /// `parse` of the rendered markdown.
+    tree: &'a [SyntaxNode],
+    /// Fenced code and block display math, `(range, terminated)`, in
+    /// source order. They never overlap, so the one that can hold a byte
+    /// is the last to start before it.
+    verbatim: Vec<(Range<usize>, bool)>,
+}
+
+impl<'a> Doc<'a> {
+    fn new(tree: &'a [SyntaxNode], source: &str) -> Self {
+        let bytes = source.as_bytes();
+        let mut verbatim: Vec<(Range<usize>, bool)> =
+            crate::analysis::fenced_code_blocks_in_tree(tree, bytes)
+                .into_iter()
+                .map(|b| (b.range, b.terminated))
+                .chain(
+                    crate::analysis::display_math_blocks_in_tree(tree, bytes)
+                        .into_iter()
+                        .map(|b| (b.range, b.terminated)),
+                )
+                .collect();
+        verbatim.sort_by_key(|(range, _)| range.start);
+        Self { tree, verbatim }
+    }
+
+    /// [`crate::analysis::is_in_verbatim_region`] for this document.
+    fn in_verbatim(&self, p: usize) -> bool {
+        let before = self.verbatim.partition_point(|(range, _)| range.start < p);
+        before > 0 && {
+            let (range, terminated) = &self.verbatim[before - 1];
+            p < range.end || (!terminated && p == range.end)
+        }
+    }
+}
+
 fn render_with_cursor(state: &EditorState, tree: &[SyntaxNode], cursor: CursorRange) -> RenderSpec {
+    let doc = Doc::new(tree, &state.markdown);
     let mut real_blocks = Vec::new();
     for node in tree {
-        render_node(node, tree, &state.markdown, cursor, &[], &mut real_blocks);
+        render_node(node, &doc, &state.markdown, cursor, &[], &mut real_blocks);
     }
     promote_embeds(&mut real_blocks, &state.markdown, &state.embeds);
-    let mut blocks = inject_empty_paragraphs(&state.markdown, tree, cursor, real_blocks);
+    let mut blocks = inject_empty_paragraphs(&state.markdown, &doc, cursor, real_blocks);
     // Read-only, a block of nothing but HTML comments takes no room, as
     // the website prints nothing for it. It is dropped only now, after
     // the empty-paragraph pass has counted it as a block: dropped earlier,
@@ -693,7 +736,7 @@ impl CursorRange {
 
 fn render_node(
     node: &SyntaxNode,
-    tree: &[SyntaxNode],
+    doc: &Doc<'_>,
     source: &str,
     cursor: CursorRange,
     containers: &[Container],
@@ -710,13 +753,13 @@ fn render_node(
             node,
             prefix_ranges,
             alert.as_ref(),
-            tree,
+            doc,
             source,
             cursor,
             containers,
             out,
         ),
-        NodeKind::List { kind } => render_list(node, *kind, tree, source, cursor, containers, out),
+        NodeKind::List { kind } => render_list(node, *kind, doc, source, cursor, containers, out),
         NodeKind::ThematicBreak => render_thematic_break(node, source, cursor, containers, out),
         // Top-level DisplayMath — pulldown emits `$$..$$` constructs
         // that sit on their own lines (block form, after the
@@ -743,7 +786,7 @@ fn render_node(
             node,
             *number,
             marker_range,
-            tree,
+            doc,
             source,
             cursor,
             containers,
@@ -836,7 +879,7 @@ fn render_footnote_definition(
     node: &SyntaxNode,
     number: usize,
     marker_range: &Range<usize>,
-    tree: &[SyntaxNode],
+    doc: &Doc<'_>,
     source: &str,
     cursor: CursorRange,
     containers: &[Container],
@@ -844,7 +887,7 @@ fn render_footnote_definition(
 ) {
     let first = out.len();
     for child in &node.children {
-        render_node(child, tree, source, cursor, containers, out);
+        render_node(child, doc, source, cursor, containers, out);
     }
     if out.len() == first {
         // A note with nothing in it: the marker alone, as a paragraph.
@@ -1321,7 +1364,7 @@ fn render_blockquote(
     node: &SyntaxNode,
     prefix_ranges: &[Range<usize>],
     alert: Option<&Alert>,
-    tree: &[SyntaxNode],
+    doc: &Doc<'_>,
     source: &str,
     cursor: CursorRange,
     containers: &[Container],
@@ -1349,7 +1392,7 @@ fn render_blockquote(
         out.push(render_alert_title(alert, bytes, cursor, &child_chain));
     }
     for child in &node.children {
-        render_node(child, tree, source, cursor, &child_chain, out);
+        render_node(child, doc, source, cursor, &child_chain, out);
     }
     // **Same-line opening marker.** The parser's
     // `blockquote_prefix_ranges` walks each line from `line_start`
@@ -1398,19 +1441,35 @@ fn render_blockquote(
     // chain-aware hide pass on them after all markers are attached.
     let mut synth_indices: Vec<usize> = Vec::new();
     let mut deferred: Option<Range<usize>> = None;
+    // While this quote's own leaves run in source order without
+    // overlapping (they do unless a nested construct emitted them
+    // otherwise), the leaf for each prefix is found by bisection rather
+    // than a scan, so a quote of many paragraphs renders in linear time.
+    let leaves_end = out.len();
+    let mut ordered = leaves_are_ordered(&out[start..leaves_end]);
     for prefix in prefix_ranges {
-        if let Some(leaf) = find_leaf_for_prefix(&mut out[start..], prefix, source) {
+        let found = if ordered {
+            ordered_leaf_for_prefix(&out[start..leaves_end], prefix, source, doc)
+        } else {
+            leaf_for_prefix(&out[start..], prefix, source, doc)
+        };
+        if let Some(i) = found {
+            let i = start + i;
             // Pulldown ranges most leaves to start *after* the line's
             // marker; extend so the marker falls inside the leaf and
             // the element layer can hide / overlay it.
-            if prefix.start < leaf.source_range.start {
-                leaf.source_range.start = prefix.start;
+            if prefix.start < out[i].source_range.start {
+                out[i].source_range.start = prefix.start;
+                ordered &= i == start || out[i - 1].source_range.end <= prefix.start;
             }
-            attach_marker(leaf, prefix, cursor_inside, level);
+            attach_marker(&mut out[i], prefix, cursor_inside, level);
             deferred = None;
         } else if is_after_hard_break(bytes, prefix.start)
             && let Some(leaf) = find_leaf_ending_at(&mut out[start..], prefix.start)
         {
+            // Extending this leaf forward may run it into the next one;
+            // the scan, which assumes nothing, takes over from here.
+            ordered = false;
             // Hard-break continuation: the prefix sits at the start
             // of a line that follows a `  \n` / `\\\n` hard break.
             // It's a continuation of the previous paragraph (same
@@ -1440,7 +1499,7 @@ fn render_blockquote(
             // walking-down from this BQ, doesn't see.
             let line_end = source_line_end(bytes, prefix.end);
             let mut synth = RenderBlock::new(prefix.start..line_end, BlockKind::Paragraph);
-            synth.containers = chain_for_position(tree, source, cursor, prefix.start);
+            synth.containers = chain_for_position(doc, source, cursor, prefix.start);
             attach_marker(&mut synth, prefix, cursor_inside, level);
             synth_indices.push(out.len());
             out.push(synth);
@@ -1456,7 +1515,7 @@ fn render_blockquote(
     if let Some(prefix) = deferred {
         let line_end = source_line_end(bytes, prefix.end);
         let mut synth = RenderBlock::new(prefix.start..line_end, BlockKind::Paragraph);
-        synth.containers = chain_for_position(tree, source, cursor, prefix.start);
+        synth.containers = chain_for_position(doc, source, cursor, prefix.start);
         attach_marker(&mut synth, &prefix, cursor_inside, level);
         synth_indices.push(out.len());
         out.push(synth);
@@ -1548,7 +1607,7 @@ fn extend_synth_to_line_start(leaf: &mut RenderBlock, bytes: &[u8]) {
 fn render_list(
     node: &SyntaxNode,
     kind: ListKind,
-    tree: &[SyntaxNode],
+    doc: &Doc<'_>,
     source: &str,
     cursor: CursorRange,
     containers: &[Container],
@@ -1585,7 +1644,7 @@ fn render_list(
             marker_range,
             item_kind,
             &max_marker_text,
-            tree,
+            doc,
             source,
             cursor,
             containers,
@@ -1692,7 +1751,7 @@ fn render_list_item(
     marker_range: &Range<usize>,
     item_kind: ListItemKind,
     list_max_marker_text: &str,
-    tree: &[SyntaxNode],
+    doc: &Doc<'_>,
     source: &str,
     cursor: CursorRange,
     containers: &[Container],
@@ -1818,7 +1877,7 @@ fn render_list_item(
                     }
                     let before = out.len();
                     let was_first = !emitted_first;
-                    render_node(child, tree, source, cursor, &chain, out);
+                    render_node(child, doc, source, cursor, &chain, out);
                     if out.len() > before {
                         // When this is the *first* leaf the item
                         // emits, extend the leftmost recursed leaf's
@@ -2092,27 +2151,25 @@ fn source_line_end(bytes: &[u8], pos: usize) -> usize {
 /// same source line (no intervening `\n`) and attach the marker to
 /// it — otherwise the deferred-pair logic would emit a phantom synth
 /// leaf overlapping the real inner leaf.
-fn find_leaf_for_prefix<'a>(
-    slice: &'a mut [RenderBlock],
+fn leaf_for_prefix(
+    slice: &[RenderBlock],
     prefix: &Range<usize>,
     source: &str,
-) -> Option<&'a mut RenderBlock> {
+    doc: &Doc<'_>,
+) -> Option<usize> {
     let bytes = source.as_bytes();
     let target = prefix.end;
     // Compute the line bound: the smallest byte position at-or-after
     // `target` that is a `\n` (or `bytes.len()` if none). Any leaf
     // whose `source_range.start` lies in `target..line_end` is on the
     // same source line as the prefix.
-    let mut line_end = target;
-    while line_end < bytes.len() && bytes[line_end] != b'\n' {
-        line_end += 1;
-    }
+    let line_end = source_line_end_excl(bytes, target);
     // Prefer the strict containment match; if none exists, fall back
     // to the leftmost leaf that *starts* somewhere on the same line.
     let mut found_idx: Option<usize> = None;
     for (i, b) in slice.iter().enumerate() {
         if b.source_range.start <= target && target < b.source_range.end {
-            return Some(&mut slice[i]);
+            return Some(i);
         }
         if b.source_range.start > target && b.source_range.start <= line_end {
             // Pick the leftmost same-line leaf so the marker attaches
@@ -2126,34 +2183,78 @@ fn find_leaf_for_prefix<'a>(
             }
         }
     }
-    if let Some(i) = found_idx {
-        return Some(&mut slice[i]);
+    if found_idx.is_some() {
+        return found_idx;
     }
-    // **Unterminated-fence boundary.** When the BQ contains an
-    // unterminated fenced code block, the CodeBlock leaf's
-    // `source_range.end` sits at `bytes.len()`. The strict
-    // `target < end` test above misses any prefix on the *last* body
-    // line (where `prefix.end == bytes.len() == leaf.source_range.end`),
-    // and without this match the deferred-pair logic emits a phantom
-    // empty paragraph at the prefix's range — overlapping the
-    // CodeBlock leaf at the same bytes (see
-    // `bugs.md::render_walker_emits_phantom_paragraph_inside_unterminated_fenced_code`).
-    // Detect "prefix lies inside an unterminated verbatim region"
-    // (fenced code or block-level `$$..$$` math) via the verbatim
-    // predicate and attach the marker to the existing leaf instead.
-    if crate::analysis::is_in_verbatim_region(source, prefix.start) {
-        for (i, b) in slice.iter().enumerate() {
-            if matches!(
-                b.kind,
-                BlockKind::CodeBlock { .. } | BlockKind::DisplayMath { .. }
-            ) && b.source_range.start <= prefix.start
-                && prefix.start <= b.source_range.end
-            {
-                return Some(&mut slice[i]);
-            }
-        }
+    verbatim_leaf_for_prefix(slice, prefix, doc)
+}
+
+/// [`leaf_for_prefix`] over leaves that run in source order without
+/// overlapping ([`leaves_are_ordered`]): the only leaf that can contain
+/// the prefix's end is the last to start at or before it, and the
+/// leftmost to start after it is the next one.
+fn ordered_leaf_for_prefix(
+    slice: &[RenderBlock],
+    prefix: &Range<usize>,
+    source: &str,
+    doc: &Doc<'_>,
+) -> Option<usize> {
+    let target = prefix.end;
+    let next = slice.partition_point(|b| b.source_range.start <= target);
+    if next > 0 && target < slice[next - 1].source_range.end {
+        return Some(next - 1);
     }
-    None
+    if next < slice.len()
+        && slice[next].source_range.start <= source_line_end_excl(source.as_bytes(), target)
+    {
+        return Some(next);
+    }
+    verbatim_leaf_for_prefix(slice, prefix, doc)
+}
+
+/// Whether `leaves` run in source order, none overlapping the next.
+fn leaves_are_ordered(leaves: &[RenderBlock]) -> bool {
+    leaves
+        .windows(2)
+        .all(|w| w[0].source_range.end <= w[1].source_range.start)
+}
+
+/// The end of the source line holding `pos`, before its `\n`.
+fn source_line_end_excl(bytes: &[u8], pos: usize) -> usize {
+    let mut end = pos;
+    while end < bytes.len() && bytes[end] != b'\n' {
+        end += 1;
+    }
+    end
+}
+
+/// **Unterminated-fence boundary.** When the BQ contains an
+/// unterminated fenced code block, the CodeBlock leaf's
+/// `source_range.end` sits at `bytes.len()`. The strict
+/// `target < end` test misses any prefix on the *last* body
+/// line (where `prefix.end == bytes.len() == leaf.source_range.end`),
+/// and without this match the deferred-pair logic emits a phantom
+/// empty paragraph at the prefix's range — overlapping the
+/// CodeBlock leaf at the same bytes (see
+/// `bugs.md::render_walker_emits_phantom_paragraph_inside_unterminated_fenced_code`).
+/// Detect "prefix lies inside an unterminated verbatim region"
+/// (fenced code or block-level `$$..$$` math) and attach the marker to
+/// the existing leaf instead.
+fn verbatim_leaf_for_prefix(
+    slice: &[RenderBlock],
+    prefix: &Range<usize>,
+    doc: &Doc<'_>,
+) -> Option<usize> {
+    if !doc.in_verbatim(prefix.start) {
+        return None;
+    }
+    slice.iter().position(|b| {
+        matches!(
+            b.kind,
+            BlockKind::CodeBlock { .. } | BlockKind::DisplayMath { .. }
+        ) && b.source_range.start <= prefix.start
+            && prefix.start <= b.source_range.end
+    })
 }
 
 fn render_code_block(
@@ -2611,7 +2712,7 @@ fn apply_delimiter_visibility(
 
 fn inject_empty_paragraphs(
     source: &str,
-    tree: &[SyntaxNode],
+    doc: &Doc<'_>,
     cursor: CursorRange,
     real_blocks: Vec<RenderBlock>,
 ) -> Vec<RenderBlock> {
@@ -2706,7 +2807,7 @@ fn inject_empty_paragraphs(
         // instead of inheriting the closed container's chain via a
         // boundary-equality match in `pick_chain_target_for_position`.
         let probe = (start + 1).min(bytes.len());
-        synth.containers = chain_for_position(tree, source, cursor, probe);
+        synth.containers = chain_for_position(doc, source, cursor, probe);
         out.push(synth);
     }
 
@@ -2737,7 +2838,7 @@ fn inject_empty_paragraphs(
                 // chain reports "outside the closed container" when
                 // the synth is structurally past it.
                 let probe = (start + 1).min(bytes.len());
-                synth.containers = chain_for_position(tree, source, cursor, probe);
+                synth.containers = chain_for_position(doc, source, cursor, probe);
                 out.push(synth);
             }
         }
@@ -2789,7 +2890,7 @@ fn inject_empty_paragraphs(
         // covers those bytes — a synth here would emit a phantom
         // Paragraph leaf overlapping it. See
         // `bugs.md::render_walker_emits_phantom_…`.
-        if crate::analysis::is_in_verbatim_region(source, start) {
+        if doc.in_verbatim(start) {
             continue;
         }
         let mut synth = RenderBlock::new(start..end, BlockKind::Paragraph);
@@ -2797,7 +2898,7 @@ fn inject_empty_paragraphs(
         // Query past the leading boundary `\n` so a trailing synth that
         // sits past a just-closed container reports an empty chain.
         let probe = (start + 1).min(bytes.len());
-        synth.containers = chain_for_position(tree, source, cursor, probe);
+        synth.containers = chain_for_position(doc, source, cursor, probe);
         hide_synth_continuation_indent(&mut synth, bytes);
         out.push(synth);
     }
@@ -2933,13 +3034,14 @@ fn hide_chain_continuation_prefix(leaf: &mut RenderBlock, bytes: &[u8]) {
 ///     `List` node in `tree` that owns this item via its
 ///     `marker_range`.
 fn chain_for_position(
-    tree: &[SyntaxNode],
+    doc: &Doc<'_>,
     source: &str,
     cursor: CursorRange,
     position: usize,
 ) -> Vec<Container> {
-    let chain = crate::analysis::enclosing_containers_at(source, position);
-    translate_enclosing_chain(tree, source, cursor, chain)
+    let chain =
+        crate::analysis::enclosing_containers_at_in_tree(doc.tree, source.as_bytes(), position);
+    translate_enclosing_chain(doc.tree, source, cursor, chain)
 }
 
 fn translate_enclosing_chain(
@@ -5344,5 +5446,87 @@ mod tests {
         };
         assert_eq!(start_of("One"), 0);
         assert_eq!(start_of("Two"), src.find("> Two").unwrap());
+    }
+
+    /// A reply of nothing but quote markers renders in the same shape
+    /// whether it nests a few hundred levels or a few thousand: the chain
+    /// stops at the parser's budget and the rest reads as text, in the
+    /// read-only render, the editable one, and an edit.
+    #[test]
+    fn quote_nesting_past_the_budget_renders_as_text() {
+        use crate::parser::MAX_BLOCK_NESTING;
+        let shape = |n: usize| {
+            let src = format!("{}x\n", "> ".repeat(n)).repeat(2);
+            let state = EditorState {
+                markdown: src.clone(),
+                selection: Selection::Cursor(src.len()),
+                ..Default::default()
+            };
+            let tree = parse(&src);
+            let readonly = render_readonly(&state, &tree);
+            let editable = render(&state, &tree);
+            for spec in [&readonly, &editable] {
+                for block in &spec.blocks {
+                    assert!(block.containers.len() <= MAX_BLOCK_NESTING);
+                }
+            }
+            let block = &readonly.blocks[0];
+            let shown: String = src[block.source_range.clone()]
+                .char_indices()
+                .filter(|(i, _)| {
+                    let at = block.source_range.start + i;
+                    !block.hidden_ranges.iter().any(|r| r.contains(&at))
+                })
+                .map(|(_, c)| c)
+                .collect();
+            let edited = crate::update::update(
+                state.clone(),
+                crate::event::EditorEvent::InsertText("y".into()),
+            );
+            assert!(edited.markdown.contains('y'));
+            (
+                readonly.blocks.len(),
+                editable.blocks.len(),
+                block.hidden_ranges.len(),
+                shown,
+            )
+        };
+        let (ro, ed, hidden, shown) = shape(300);
+        let (ro_large, ed_large, hidden_large, shown_large) = shape(1_200);
+        assert_eq!((ro, ed, hidden), (ro_large, ed_large, hidden_large));
+        // Past the budget the markers show as written.
+        let extra = |n: usize| "> ".repeat(n - MAX_BLOCK_NESTING);
+        assert!(shown.starts_with(extra(300).trim_end()), "{shown:?}");
+        assert!(shown_large.starts_with(extra(1_200).trim_end()));
+    }
+
+    /// Rendering reads the tree it is handed and never parses again: a
+    /// query per line or per empty row that re-read the document made a
+    /// few kilobytes of blank lines or empty quote lines take seconds.
+    #[test]
+    fn rendering_never_reparses_the_document() {
+        let shapes = [
+            "> a\n>\n".repeat(200),
+            "a\n\n\n\n".repeat(200),
+            format!("a{}", "\n".repeat(400)),
+            format!("> a\n{}", ">\n".repeat(400)),
+            format!("> ```\n{}", "> code\n>\n".repeat(100)),
+            format!("1. a\n{}", "\n   b\n\n".repeat(100)),
+        ];
+        for src in shapes {
+            let tree = parse(&src);
+            for at in [0, src.len() / 2, src.len()] {
+                let state = EditorState {
+                    markdown: src.clone(),
+                    selection: Selection::Cursor(at),
+                    ..Default::default()
+                };
+                crate::parser::PARSES.with(|n| n.set(0));
+                let _ = render(&state, &tree);
+                let _ = render_readonly(&state, &tree);
+                let parses = crate::parser::PARSES.with(|n| n.get());
+                assert_eq!(parses, 0, "{:?} reparsed {parses} times", &src[..12]);
+            }
+        }
     }
 }
