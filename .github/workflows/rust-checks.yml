@@ -29,6 +29,7 @@ on:
       - next
       - main
       - qwen4-35b
+      - bench/rust-gh-par
     tags:
       - "v*"
   pull_request:
@@ -115,7 +116,7 @@ jobs:
     # itself: only the repository's approval requirement for outside
     # contributors' runs stops that. Both runners restore the same build
     # cache: they share the OS, architecture and workspace path.
-    runs-on: ${{ (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) && 'namespace-profile-eidola-bench-4x16;container.privileged=true' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     # 180 rather than 30: dev builds compile dependencies at opt-level 2 (see
     # the root Cargo.toml profile block), so a run with nothing to restore —
     # the first after a toolchain move — compiles the whole dependency graph
@@ -633,7 +634,7 @@ jobs:
     name: Rust checks (per-package builds and image stubs)
     needs: scope
     # As in the workspace job.
-    runs-on: ${{ (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]')) && 'namespace-profile-eidola-bench-4x16;container.privileged=true' || 'ubuntu-24.04' }}
+    runs-on: ubuntu-24.04
     # Each build here resolves features for its own packages and target, so
     # it compiles its own variant of the shared dependencies: with nothing to
     # restore, about a quarter of an hour of building on GitHub's runner for the
