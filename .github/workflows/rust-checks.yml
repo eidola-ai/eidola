@@ -107,11 +107,16 @@ jobs:
   workspace:
     name: Rust checks (workspace)
     needs: scope
-    runs-on: ubuntu-24.04
+    # Pushes and same-repository PRs run on Namespace's 4-vCPU, 16 GB
+    # profile (`container.privileged` gives bubblewrap its namespaces); fork
+    # PRs, whose code must not run on a runner holding Namespace's workspace
+    # credentials, run on GitHub's. Both restore the same build cache: the
+    # runners share the OS, architecture and workspace path.
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-eidola-bench-4x16;container.privileged=true' || 'ubuntu-24.04' }}
     # 180 rather than 30: dev builds compile dependencies at opt-level 2 (see
     # the root Cargo.toml profile block), so a run with nothing to restore —
     # the first after a toolchain move — compiles the whole dependency graph
-    # and took about 95 minutes on this runner (the tests' build and run
+    # and took about 95 minutes on GitHub's runner (the tests' build and run
     # alone about 55). Only a run that finishes saves the cache, so this
     # limit must leave a cold run room to reach the save. A run that
     # restores an older key's cache rebuilds only what the change touched.
@@ -329,7 +334,9 @@ jobs:
         env:
           EIDOLA_REQUIRE_TEST_SANDBOX: "1"
         run: |
-          if [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]; then
+          # Namespace's runner containers have no AppArmor, and bwrap needs no
+          # profile there.
+          if [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ] && [ -d /sys/kernel/security/apparmor ]; then
             sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           fi
           python3 -I .github/scripts/test-run-workspace-tests.py
@@ -622,10 +629,11 @@ jobs:
   targets:
     name: Rust checks (per-package builds and image stubs)
     needs: scope
-    runs-on: ubuntu-24.04
+    # As in the workspace job.
+    runs-on: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'namespace-profile-eidola-bench-4x16;container.privileged=true' || 'ubuntu-24.04' }}
     # Each build here resolves features for its own packages and target, so
     # it compiles its own variant of the shared dependencies: with nothing to
-    # restore, about a quarter of an hour of building on this runner for the
+    # restore, about a quarter of an hour of building on GitHub's runner for the
     # wasm32 and no-desktop builds alone. The image rehearsal adds about
     # seven minutes and the Apple verifier about five, restored or not.
     timeout-minutes: 75
