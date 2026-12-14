@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -175,6 +177,45 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(runner.execute(self.metadata(), self.artifacts, plan), 0)
         self.assertEqual(commands[:len(commands)//2], commands[len(commands)//2:])
         self.assertEqual(sum(c[0] == "bwrap" for c in commands), 4)
+
+    def test_executables_run_concurrently_longest_first_with_grouped_output(self):
+        self.package("eidola-engine-cuda")
+        self.artifact("eidola-engine-cuda", test=True)
+        plan = self.plan([], full=True)
+        lock, running, peak, order = threading.Lock(), [0], [0], []
+
+        def run(command, **kwargs):
+            if command[0] == "cargo":
+                return subprocess.CompletedProcess(command, 0)
+            executable = command[-1]
+            with lock:
+                order.append(Path(executable).name)
+                running[0] += 1
+                peak[0] = max(peak[0], running[0])
+            kwargs["stdout"].write(f"output of {Path(executable).name}\n".encode())
+            time.sleep(0.05)
+            with lock:
+                running[0] -= 1
+            return subprocess.CompletedProcess(command, 0)
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), patch.object(runner.subprocess, "run", side_effect=run), \
+                patch.object(runner, "SLOW_FIRST", (("app", "app"),)):
+            self.assertEqual(runner.execute(self.metadata(), self.artifacts, plan, jobs=1), 0)
+            self.assertEqual(order, ["app-test", "eidola_engine_model-test", "eidola_engine-test",
+                                     "eidola_engine_cuda-test", "common-test"])
+            order.clear()
+            self.assertEqual(runner.execute(self.metadata(), self.artifacts, plan, jobs=3), 0)
+        self.assertEqual(peak[0], 3)
+        self.assertEqual(sorted(order), sorted(["app-test", "eidola_engine_model-test", "eidola_engine-test",
+                                                "eidola_engine_cuda-test", "common-test"]))
+        # Each executable's output sits inside its own group.
+        lines = out.getvalue().splitlines()
+        for line in lines:
+            if line.startswith("output of "):
+                group = next(l for l in reversed(lines[:lines.index(line)]) if l.startswith("::"))
+                name = line.removeprefix("output of ").removesuffix("-test").replace("_", "-")
+                self.assertTrue(group.startswith(f"::group::{name} / "), (group, line))
 
     def test_no_executables_fails(self):
         with self.assertRaisesRegex(ValueError, "no test executables"):

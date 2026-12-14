@@ -16,6 +16,9 @@ No workspace build scripts or proc macros currently occur in engine closures.
 If added, run that suite on every PR: arbitrary compile-time filesystem reads
 cannot be inferred soundly from rerun-if-changed. Missing/unrecognized dep-info
 also runs the suite. A sandbox setup failure fails the job, never runs unconfined.
+
+Test executables run concurrently, `--jobs` at a time (default: the usable CPUs),
+longest first. Each one's output is printed as one group when it exits.
 """
 
 import argparse
@@ -24,7 +27,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 ENGINES = frozenset((
     "eidola-engine", "eidola-engine-model", "eidola-engine-chat",
@@ -34,6 +40,21 @@ ENGINES = frozenset((
 # This cheap repository policy audit intentionally scans all sources/manifests
 # and invokes Cargo. It is ALWAYS run, outside the selective engine suites.
 ALWAYS = {("eidola-engine-cuda", "deepseek_staged_release")}
+# The suites that took longest on CI, longest first, start before every other
+# suite: the job takes at least as long as its longest suite, so that one must
+# not start last. Only the order depends on this list.
+SLOW_FIRST = (
+    ("eidola-engine-cuda", "qwen4_host"),
+    ("eidola-engine-cuda", "deepseek_host"),
+    ("eidola-engine-cuda", "qwen4_whole"),
+    ("eidola-engine-cuda", "qwen_host"),
+    ("eidola-engine-kernels", "deepseek_gemm_tc_host"),
+    ("eidola-app-core", "chat_path"),
+    ("eidola-server-engine", "live_memory"),
+    ("eidola-engine-cpu", "qwen4_engine"),
+    ("eidola-server-engine", "prepare_memory"),
+    ("eidola-engine-cpu", "qwen_engine"),
+)
 
 
 def global_change(path):
@@ -184,7 +205,48 @@ def sandbox_command(directories, directory, executable, target):
     return command
 
 
-def execute(metadata, artifacts, plan, summary=None):
+def usable_cpus():
+    try:
+        return len(os.sched_getaffinity(0))
+    except AttributeError:
+        return os.cpu_count() or 1
+
+
+class MemoryPeak:
+    """Sample the host's memory in use (RAM and swap) while the suites run."""
+
+    def __init__(self, interval=2.0):
+        self.peak, self.interval = None, interval
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.sample, daemon=True)
+
+    def __enter__(self):
+        if Path("/proc/meminfo").is_file():
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        if self.thread.is_alive():
+            self.thread.join()
+
+    def sample(self):
+        while True:
+            try:
+                info = {}
+                for line in Path("/proc/meminfo").read_text().splitlines():
+                    key, _, value = line.partition(":")
+                    info[key] = int(value.split()[0]) * 1024
+                used = (info["MemTotal"] - info["MemAvailable"]
+                        + info.get("SwapTotal", 0) - info.get("SwapFree", 0))
+                self.peak = max(self.peak or 0, used)
+            except (OSError, ValueError, KeyError, IndexError):
+                return
+            if self.stop.wait(self.interval):
+                return
+
+
+def execute(metadata, artifacts, plan, summary=None, jobs=1):
     packages = {p["id"]: p for p in metadata["packages"]}
     tests = [a for a in artifacts if a.get("reason") == "compiler-artifact"
              and a["profile"]["test"] and a.get("executable")]
@@ -193,12 +255,13 @@ def execute(metadata, artifacts, plan, summary=None):
     missing = set(plan) - {a["package_id"] for a in tests}
     if missing:
         raise ValueError(f"engine packages without test executables: {sorted(missing)}")
-    failed = []
+    runs = []
     for artifact in tests:
         pid = artifact["package_id"]
         name = packages[pid]["name"]
+        key = (name, artifact["target"]["name"])
         label = f"{name} / {artifact['target']['name']}"
-        engine = plan.get(pid) if (name, artifact["target"]["name"]) not in ALWAYS else None
+        engine = plan.get(pid) if key not in ALWAYS else None
         if engine and not engine["run"]:
             print(f"Skip {label}: {engine['reason']}", flush=True)
             continue
@@ -207,24 +270,50 @@ def execute(metadata, artifacts, plan, summary=None):
         command = (sandbox_command(engine["directories"], directory, executable,
                                    Path(metadata["target_directory"]))
                    if engine else [str(executable)])
-        print(f"::group::{label}", flush=True)
+        rank = (SLOW_FIRST.index(key) if key in SLOW_FIRST
+                else len(SLOW_FIRST) + (0 if name in ENGINES else 1))
+        runs.append((rank, label, command, directory))
+    # A stable sort: within a rank, suites keep Cargo's order.
+    runs.sort(key=lambda run: run[0])
+    failed, lock = [], threading.Lock()
+
+    def run(entry):
+        _, label, command, directory = entry
         start = time.monotonic()
-        try:
-            status = subprocess.run(command, cwd=directory, stdin=subprocess.DEVNULL).returncode
-        except OSError as error:
-            print(f"Could not run {label}: {error}", file=sys.stderr)
-            status = 1
-        elapsed = time.monotonic() - start
-        if summary:
-            with open(summary, "a") as out:
-                out.write(f"{label}: {elapsed:.1f}s{' (FAILED)' if status else ''}\n")
-        print("::endgroup::", flush=True)
-        if status:
-            failed.append(label)
+        with tempfile.TemporaryFile() as log:
+            try:
+                status = subprocess.run(command, cwd=directory, stdin=subprocess.DEVNULL,
+                                        stdout=log, stderr=subprocess.STDOUT).returncode
+            except OSError as error:
+                log.write(f"Could not run {label}: {error}\n".encode())
+                status = 1
+            elapsed = time.monotonic() - start
+            log.seek(0)
+            with lock:
+                print(f"::group::{label} ({elapsed:.1f}s{', FAILED' if status else ''})",
+                      flush=True)
+                sys.stdout.write(log.read().decode(errors="replace"))
+                print("::endgroup::", flush=True)
+                if summary:
+                    with open(summary, "a") as out:
+                        out.write(f"{label}: {elapsed:.1f}s{' (FAILED)' if status else ''}\n")
+                if status:
+                    failed.append(label)
+
+    start = time.monotonic()
+    with MemoryPeak() as memory, ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        list(pool.map(run, runs))
+    report = f"{len(runs)} test executables, {max(1, jobs)} at a time: {time.monotonic() - start:.1f}s"
+    if memory.peak is not None:
+        report += f", peak memory in use {memory.peak / 2**30:.1f} GiB"
+    print(report, flush=True)
+    if summary:
+        with open(summary, "a") as out:
+            out.write(report + "\n")
     # Preserve the full workspace doctest pass, including when a binary fails.
     if subprocess.run(["cargo", "test", "--doc"]).returncode:
         failed.append("workspace doctests")
-    for label in failed:
+    for label in sorted(failed):
         print(f"::error::test executable failed: {label}")
     return int(bool(failed))
 
@@ -234,6 +323,8 @@ def main():
     parser.add_argument("--artifacts", required=True, type=Path)
     parser.add_argument("--base", help="PR base commit; omitted for full push/promotion runs")
     parser.add_argument("--plan-only", action="store_true")
+    parser.add_argument("--jobs", type=int, default=usable_cpus(),
+                        help="test executables to run at once (default: the usable CPUs)")
     args = parser.parse_args()
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"], text=True))
@@ -245,7 +336,7 @@ def main():
         print(f"{pid}: {'RUN' if decision['run'] else 'SKIP'}: {decision['reason']}", flush=True)
     if args.plan_only:
         return 0
-    return execute(metadata, artifacts, plan, os.environ.get("GITHUB_STEP_SUMMARY"))
+    return execute(metadata, artifacts, plan, os.environ.get("GITHUB_STEP_SUMMARY"), args.jobs)
 
 
 if __name__ == "__main__":
