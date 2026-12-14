@@ -119,6 +119,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
+
       - name: Install Rust toolchain
         # measure-enclave (Phase 3) is a workspace cargo binary.
         run: rustup show
@@ -401,6 +404,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
+
       - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
         env:
           STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
@@ -649,6 +655,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
+
       - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
         env:
           STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
@@ -820,6 +829,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
 
       - name: Free up disk space
         # The builders hold the CUDA toolkit, the StageX toolchain and a
@@ -1043,6 +1055,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
 
       - name: Build the input mirror proxy
         # A tool, not a release input: its crates come from crates.io as
@@ -1430,6 +1445,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
+
       - name: Free up disk space
         # Three separate dependency graphs, each compiled with its tests,
         # share one target directory; reclaim the preinstalled toolchains
@@ -1510,6 +1528,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
 
       - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
         env:
@@ -1666,6 +1687,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
+
       - name: Free up disk space
         # The Nix build compiles the full gpui tree from source on a cold
         # Cachix cache and bundles Mesa's ~1 GB closure into /nix/store (on the
@@ -1817,6 +1841,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
 
       - name: Free up disk space
         # Same reclaim as the linux-gui job: the Nix build compiles the full
@@ -1982,6 +2009,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
 
       - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
         env:
