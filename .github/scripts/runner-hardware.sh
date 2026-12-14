@@ -9,7 +9,7 @@ gib() { awk -v b="$1" 'BEGIN { printf "%.1f GiB", b / 1073741824 }'; }
 
 case "$(uname -s)" in
 Linux)
-  cpu="$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1)"
+  cpu="$(lscpu | awk -F':[[:space:]]*' '/^Model name:/ && !seen { print $2; seen = 1 }')"
   cpus="$(nproc)"
   mem="$(gib "$(awk '/^MemTotal:/ { print $2 * 1024 }' /proc/meminfo)")"
   swap="$(gib "$(awk '/^SwapTotal:/ { print $2 * 1024 }' /proc/meminfo)")"

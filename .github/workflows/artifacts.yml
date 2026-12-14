@@ -739,8 +739,9 @@ jobs:
               http = true
 
       - name: Log in to GHCR
-        # Same gating as the `oci` job.
-        if: github.event_name == 'push' || (github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository)
+        # Only for the promotion PR's registry layer cache: this job pushes
+        # nothing, so a push event's run has no use for the credential.
+        if: github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
