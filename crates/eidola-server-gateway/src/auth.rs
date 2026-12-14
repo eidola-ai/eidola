@@ -81,6 +81,23 @@ pub struct ActSpend {
     pub live: Option<std::sync::Arc<crate::credentials::LiveSpend>>,
 }
 
+impl ActSpend {
+    /// The spend as presented, without this gateway's record of it (its
+    /// provisional refund and its place in the live set): what a proof
+    /// verification off the request's task takes, so that holding it there
+    /// keeps nothing of the request alive.
+    pub(crate) fn detached(&self) -> Self {
+        Self {
+            challenge_digest: self.challenge_digest,
+            issuer_key_hash: self.issuer_key_hash,
+            spend_proof: self.spend_proof.clone(),
+            refund_key: self.refund_key.clone(),
+            provisional: None,
+            live: None,
+        }
+    }
+}
+
 /// A client's refund recovery key (`eidola_common::refund_key`), held only in
 /// enclave memory for the request that carried it.
 ///

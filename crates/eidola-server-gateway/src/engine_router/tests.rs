@@ -2177,7 +2177,7 @@ async fn a_credential_is_issued_spent_refunded_and_spent_again_async() {
         .encode();
     let axum::Json(issued) = crate::credentials::issue_credentials(
         State(state.clone()),
-        axum::Json(crate::credentials::IssueCredentialsRequest {
+        crate::handlers::LoggedJson(crate::credentials::IssueCredentialsRequest {
             issuance_request: URL_SAFE_NO_PAD.encode(&cbor),
             authorization,
         }),
