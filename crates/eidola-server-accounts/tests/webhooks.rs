@@ -108,6 +108,18 @@ impl Receiver {
         }
     }
 
+    async fn check_probe(&self, path: &str, status: StatusCode, body: &str) {
+        let response = self
+            .client
+            .get(format!("{}{path}", self.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{path}");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.text().await.unwrap(), body);
+    }
+
     async fn post(&self, body: Vec<u8>, signature: String) -> reqwest::Response {
         self.client
             .post(format!("{}/v1/webhooks/stripe", self.url))
@@ -450,6 +462,9 @@ async fn receiver_accepts_rotating_signatures_and_reports_incompatible_ingress()
         .batch_execute("UPDATE billing_protocol SET execution_version=999")
         .await
         .unwrap();
+    receiver
+        .check_probe("/health/ready", StatusCode::OK, "ok")
+        .await;
     let body = event("evt_rotation", "v1.refund.created", "re_rotation");
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -471,16 +486,19 @@ async fn receiver_accepts_rotating_signatures_and_reports_incompatible_ingress()
         .batch_execute("UPDATE billing_protocol SET ingress_version=999")
         .await
         .unwrap();
-    assert_eq!(
-        receiver
-            .client
-            .get(format!("{}/healthz", receiver.url))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    receiver
+        .check_probe("/health/live", StatusCode::OK, "ok")
+        .await;
+    receiver
+        .check_probe(
+            "/health/ready",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        )
+        .await;
+    receiver
+        .check_probe("/healthz", StatusCode::SERVICE_UNAVAILABLE, "")
+        .await;
     assert_eq!(
         receiver
             .post(body.clone(), signature(&body, SECRET))
@@ -488,6 +506,40 @@ async fn receiver_accepts_rotating_signatures_and_reports_incompatible_ingress()
             .status(),
         StatusCode::INTERNAL_SERVER_ERROR
     );
+    receiver.finish().await;
+    db.finish().await;
+}
+
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_blocked_ingress_check_fails_only_readiness_and_recovers() {
+    let db = TestDb::new().await;
+    let receiver = Receiver::start(db.pool.clone()).await;
+    let mut locker = db.pool.get().await.unwrap();
+    let transaction = locker.transaction().await.unwrap();
+    transaction
+        .batch_execute("LOCK TABLE billing_protocol IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+
+    // The server must answer before the client's five-second timeout.
+    receiver
+        .check_probe("/health/live", StatusCode::OK, "ok")
+        .await;
+    receiver
+        .check_probe(
+            "/health/ready",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        )
+        .await;
+    transaction.rollback().await.unwrap();
+    drop(locker);
+    receiver
+        .check_probe("/health/ready", StatusCode::OK, "ok")
+        .await;
+    receiver.check_probe("/healthz", StatusCode::OK, "").await;
+
     receiver.finish().await;
     db.finish().await;
 }

@@ -10,3 +10,17 @@ The account service and the billing worker are not enclaves and have no file her
 A config says what an enclave runs and how it is set up. It names the secrets the enclave is given, but never their values: those are credentials for services outside the enclave, trusted as their operator is, and supplied at deployment (`crates/eidola-server-gateway/AGENTS.md` → Tinfoil Containers / TEE integration).
 
 Deploying is not part of a release and is not described here. A release publishes the gateway's config; an operator deploys those exact bytes with the platform's CLI (`tinfoil container create <name> --config <file>`), and a client accepts the result only if it attests to the identity that release measured.
+
+## Health checks
+
+Use `GET /health/live` to decide whether to restart an instance and `GET /health/ready` to decide whether to route traffic to it. Both run on the application listener without authentication. Check the status code (`200` or `503`). Bodies are fixed text (`ok` or `unavailable`) with the usual padding on the gateway and engine. Responses specify `Cache-Control: no-store`.
+
+| Service | Liveness | Readiness | Existing path |
+|---|---|---|---|
+| Gateway | HTTP responds | A verified PostgreSQL connection is available within two seconds | `/health` keeps its liveness JSON |
+| Accounts | HTTP responds | PostgreSQL accepts this build's billing ingress protocol within two seconds | `/healthz` keeps its empty readiness response |
+| Engine | The engine watchdog reports a healthy executor | Same as liveness. The listener opens after model verification and loading. A full request queue is temporary. | `/healthz` keeps the storage-mode response the gateway checks |
+
+Give the engine enough time to load its weights before enforcing liveness. Deploy engines with the matching measured shim paths before deploying the gateway that pins them, then roll out clients. The gateway continues to check `/healthz` and `/v1/engine/info` for each engine.
+
+Monitor individual models and the Stripe-backed price catalog separately. A single unavailable model or payment provider leaves other routes usable. The billing worker has no HTTP listener. Monitor [billing work and failures](../crates/eidola-billing-worker/README.md) through its metrics.

@@ -4,7 +4,9 @@
 //! |---|---|---|
 //! | `POST /v1/chat/completions` | gateway token + weights hash | the strict chat subset, answered as a stream |
 //! | `GET /v1/engine/info` | gateway token | model id, weights hash, build, executor, device, instance id |
-//! | `GET /healthz` | none | content-free liveness/readiness |
+//! | `GET /health/live` | none | engine thread health |
+//! | `GET /health/ready` | none | model loaded and engine healthy |
+//! | `GET /healthz` | none | gateway probe with storage mode |
 //!
 //! A chat request is refused, in this order and before anything is computed: a missing
 //! or wrong gateway token; a missing or different `X-Eidola-Weights-Sha256` (checked
@@ -153,6 +155,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             require_gateway,
         ));
     Router::new()
+        .route("/health/live", get(health))
+        .route("/health/ready", get(health))
         .route("/healthz", get(healthz))
         .merge(authenticated)
         .with_state(state)
@@ -215,17 +219,28 @@ async fn require_gateway(
     next.run(request).await
 }
 
-async fn healthz(State(state): State<Arc<AppState>>) -> Response {
-    if state.engine.is_healthy() {
-        match state.model.storage() {
-            WeightsStorage::VerifiedReadonly => (StatusCode::OK, "ok").into_response(),
-            WeightsStorage::DevWritable => {
-                (StatusCode::OK, "ok; weights-storage=dev-writable").into_response()
-            }
-        }
+// The listener opens only after the verified model and executor have loaded.
+// Both probes then track the engine watchdog. A busy node remains healthy.
+async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    probe(&state, "ok")
+}
+
+// The gateway checks this exact response against the deployment's storage mode.
+async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let ok = match state.model.storage() {
+        WeightsStorage::VerifiedReadonly => "ok",
+        WeightsStorage::DevWritable => "ok; weights-storage=dev-writable",
+    };
+    probe(&state, ok)
+}
+
+fn probe(state: &AppState, ok: &'static str) -> Response {
+    let (status, body) = if state.engine.is_healthy() {
+        (StatusCode::OK, ok)
     } else {
-        (StatusCode::SERVICE_UNAVAILABLE, "unavailable").into_response()
-    }
+        (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")], body).into_response()
 }
 
 /// The engine build's identity. `git_sha` is the `EIDOLA_GIT_SHA` value the build was

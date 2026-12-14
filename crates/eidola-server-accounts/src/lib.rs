@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
-use axum::http::{Method, StatusCode};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use eidola_billing::BillingError;
 use eidola_billing::runtime::DatabaseHealth;
@@ -97,6 +97,9 @@ impl std::ops::Deref for AppState {
 /// publishes.
 pub fn build_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(api_doc::ApiDoc::openapi())
+        .routes(routes!(live))
+        .routes(routes!(ready))
+        .routes(routes!(healthz))
         .routes(routes!(account::list_prices))
         .routes(routes!(account::create_account, account::get_account))
         .routes(routes!(account::get_terms))
@@ -114,7 +117,7 @@ pub fn build_router() -> OpenApiRouter<AppState> {
 }
 
 /// Every route this server serves: the account API, its OpenAPI document,
-/// the Stripe webhook and the health check.
+/// the Stripe webhook and the health checks.
 pub fn app(state: AppState) -> axum::Router {
     let (router, api) = build_router().split_for_parts();
     let spec = api.to_json().expect("OpenAPI spec serialization failed");
@@ -127,18 +130,68 @@ pub fn app(state: AppState) -> axum::Router {
             }),
         )
         .route("/v1/webhooks/stripe", post(webhooks::stripe_webhook))
-        .route("/healthz", get(health))
         .route_layer(axum::middleware::from_fn(measure))
         .layer(DefaultBodyLimit::max(webhooks::MAX_WEBHOOK_BYTES))
         .with_state(state)
 }
 
-/// `GET /healthz`: the database answers and admits this build's ingress
-/// protocol.
-async fn health(State(state): State<AppState>) -> StatusCode {
-    let result = Store::new(state.db_pool.clone())
-        .check_ingress_protocol()
-        .await;
+/// The account service can respond to HTTP requests.
+#[utoipa::path(
+    get,
+    path = "/health/live",
+    tag = "Public",
+    responses(
+        (status = 200, description = "Account service is responsive", body = String, content_type = "text/plain", example = "ok")
+    )
+)]
+async fn live() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-store")], "ok")
+}
+
+/// The database answers and admits this build's billing ingress protocol.
+/// Stripe is optional and is never contacted by a health check.
+#[utoipa::path(
+    get,
+    path = "/health/ready",
+    tag = "Public",
+    responses(
+        (status = 200, description = "Ready for traffic", body = String, content_type = "text/plain", example = "ok"),
+        (status = 503, description = "Unavailable", body = String, content_type = "text/plain", example = "unavailable")
+    )
+)]
+async fn ready(State(state): State<AppState>) -> impl IntoResponse {
+    let status = readiness(&state).await;
+    let body = if status.is_success() {
+        "ok"
+    } else {
+        "unavailable"
+    };
+    (status, [(header::CACHE_CONTROL, "no-store")], body)
+}
+
+/// Legacy readiness check with an empty body. Use `/health/ready` for new deployments.
+#[utoipa::path(
+    get,
+    path = "/healthz",
+    tag = "Public",
+    responses(
+        (status = 200, description = "Ready for traffic"),
+        (status = 503, description = "Unavailable")
+    )
+)]
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        readiness(&state).await,
+        [(header::CACHE_CONTROL, "no-store")],
+    )
+}
+
+async fn readiness(state: &AppState) -> StatusCode {
+    // Bound the complete check, including waiting for a connection.
+    let store = Store::new(state.db_pool.clone());
+    let result = tokio::time::timeout(Duration::from_secs(2), store.check_ingress_protocol())
+        .await
+        .unwrap_or_else(|_| Err(BillingError::Database("readiness check timed out".into())));
     state
         .database
         .observe("server", result.as_ref().map(|_| ()));

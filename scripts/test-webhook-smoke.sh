@@ -93,9 +93,9 @@ docker compose --profile billing --profile stripe up -d accounts billing-worker 
 
 # ── Poll account service health ──────────────────────────────────────────────
 
-echo "==> Waiting for account service /healthz..."
+echo "==> Waiting for account service /health/ready..."
 for i in $(seq 1 30); do
-    if curl -sf http://localhost:8081/healthz >/dev/null 2>&1; then
+    if curl -sf http://localhost:8081/health/ready >/dev/null 2>&1; then
         echo "    account service healthy"
         break
     fi
@@ -153,7 +153,7 @@ FAILED=0
 BILLING_LOGS=$(docker compose --profile billing --profile stripe logs accounts billing-worker 2>&1)
 
 # The account service is still running
-if ! curl -sf http://localhost:8081/healthz >/dev/null 2>&1; then
+if ! curl -sf http://localhost:8081/health/ready >/dev/null 2>&1; then
     echo "FAIL: account service is no longer healthy"
     FAILED=1
 fi

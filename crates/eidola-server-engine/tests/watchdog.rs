@@ -188,13 +188,17 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
     );
 
     assert!(!handle.is_healthy());
-    let health = node
-        .client
-        .get(format!("{}/healthz", node.base))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(health.status().as_u16(), 503);
+    for path in ["/health/live", "/health/ready", "/healthz"] {
+        let health = node
+            .client
+            .get(format!("{}{path}", node.base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(health.status().as_u16(), 503, "{path}");
+        assert_eq!(health.headers()["cache-control"], "no-store");
+        assert_eq!(health.text().await.unwrap().trim_end(), "unavailable");
+    }
     let exit = exited
         .recv_timeout(Duration::from_secs(5))
         .expect("the exit hook ran");

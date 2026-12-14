@@ -147,6 +147,8 @@ impl std::ops::Deref for AppState {
 pub fn build_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(api_doc::ApiDoc::openapi())
         .routes(routes!(handlers::health))
+        .routes(routes!(handlers::live))
+        .routes(routes!(handlers::ready))
         .routes(routes!(handlers::list_models))
         .routes(routes!(handlers::chat_completions))
         .routes(routes!(handlers::accounts))

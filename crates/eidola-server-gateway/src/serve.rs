@@ -417,10 +417,9 @@ mod tests {
         assert_eq!(spec.info.version, "0.1.0");
 
         // Verify paths exist
-        assert!(
-            spec.paths.paths.contains_key("/health"),
-            "missing /health path"
-        );
+        for path in ["/health/live", "/health/ready", "/health"] {
+            assert!(spec.paths.paths.contains_key(path), "missing {path}");
+        }
         assert!(
             spec.paths.paths.contains_key("/v1/models"),
             "missing /v1/models path"
