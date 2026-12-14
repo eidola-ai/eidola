@@ -192,30 +192,34 @@ class SelectionTests(unittest.TestCase):
                 order.append(Path(executable).name)
                 running[0] += 1
                 peak[0] = max(peak[0], running[0])
-            kwargs["stdout"].write(f"output of {Path(executable).name}\n".encode())
+            # No final newline: the group must still close.
+            kwargs["stdout"].write(f"output of {Path(executable).name}".encode())
             time.sleep(0.05)
             with lock:
                 running[0] -= 1
             return subprocess.CompletedProcess(command, 0)
 
         out = io.StringIO()
-        with contextlib.redirect_stdout(out), patch.object(runner.subprocess, "run", side_effect=run), \
+        with patch.object(runner.subprocess, "run", side_effect=run), \
                 patch.object(runner, "SLOW_FIRST", (("app", "app"),)):
-            self.assertEqual(runner.execute(self.metadata(), self.artifacts, plan, jobs=1), 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(runner.execute(self.metadata(), self.artifacts, plan, jobs=1), 0)
             self.assertEqual(order, ["app-test", "eidola_engine_model-test", "eidola_engine-test",
                                      "eidola_engine_cuda-test", "common-test"])
             order.clear()
-            self.assertEqual(runner.execute(self.metadata(), self.artifacts, plan, jobs=3), 0)
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(runner.execute(self.metadata(), self.artifacts, plan, jobs=3), 0)
         self.assertEqual(peak[0], 3)
         self.assertEqual(sorted(order), sorted(["app-test", "eidola_engine_model-test", "eidola_engine-test",
                                                 "eidola_engine_cuda-test", "common-test"]))
-        # Each executable's output sits inside its own group.
+        # Each executable's output sits alone inside its own closed group.
         lines = out.getvalue().splitlines()
-        for line in lines:
-            if line.startswith("output of "):
-                group = next(l for l in reversed(lines[:lines.index(line)]) if l.startswith("::"))
-                name = line.removeprefix("output of ").removesuffix("-test").replace("_", "-")
-                self.assertTrue(group.startswith(f"::group::{name} / "), (group, line))
+        outputs = [i for i, line in enumerate(lines) if line.startswith("output of ")]
+        self.assertEqual(len(outputs), 5)
+        for i in outputs:
+            name = lines[i].removeprefix("output of ").removesuffix("-test").replace("_", "-")
+            self.assertTrue(lines[i - 1].startswith(f"::group::{name} / "), lines[i - 1:i + 2])
+            self.assertEqual(lines[i + 1], "::endgroup::")
 
     def test_no_executables_fails(self):
         with self.assertRaisesRegex(ValueError, "no test executables"):

@@ -292,7 +292,9 @@ def execute(metadata, artifacts, plan, summary=None, jobs=1):
             with lock:
                 print(f"::group::{label} ({elapsed:.1f}s{', FAILED' if status else ''})",
                       flush=True)
-                sys.stdout.write(log.read().decode(errors="replace"))
+                output = log.read().decode(errors="replace")
+                # Workflow commands are read only at the start of a line.
+                sys.stdout.write(output if not output or output.endswith("\n") else output + "\n")
                 print("::endgroup::", flush=True)
                 if summary:
                     with open(summary, "a") as out:
