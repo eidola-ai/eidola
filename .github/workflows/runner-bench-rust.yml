@@ -353,7 +353,7 @@ jobs:
         env:
           EIDOLA_REQUIRE_TEST_SANDBOX: "1"
         run: |
-          if [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ]; then
+          if [ -f /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ] && [ -d /sys/kernel/security/apparmor ]; then
             sudo apparmor_parser -r /usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           fi
           python3 -I .github/scripts/test-run-workspace-tests.py
