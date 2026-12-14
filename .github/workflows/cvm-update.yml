@@ -1,0 +1,147 @@
+name: Reproduce Tinfoil CVM releases
+
+on:
+  schedule:
+    - cron: "17 9 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: cvm-update
+  cancel-in-progress: false
+
+env:
+  RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+
+jobs:
+  discover:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      digest: ${{ steps.release.outputs.digest }}
+      base: ${{ steps.release.outputs.base }}
+    steps:
+      # Schedules run on main. The update is always relative to next.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: next
+          persist-credentials: false
+
+      - name: Find an unreported stable release and verify its provenance
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/rebuild-platform-image/automation.py discover
+
+  reproduce:
+    name: Reproduce CVM
+    needs: discover
+    if: needs.discover.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.discover.outputs.tag }}
+      COMMIT: ${{ needs.discover.outputs.commit }}
+      DIGEST: ${{ needs.discover.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.discover.outputs.base }}
+          persist-credentials: false
+
+      - name: Make room for the Nix store and both disk images
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/share/swift
+          df -h /
+
+      # Ubuntu restricts nested user namespaces. Grant them to the Nix
+      # containers only, leaving the runner's system-wide policy intact.
+      - name: Allow the containerized Nix sandbox to create user namespaces
+        run: |
+          if [ -d /sys/kernel/security/apparmor ]; then
+            sudo apparmor_parser -r <<'PROFILE'
+          profile eidola-cvm-nix flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+            echo 'CVM_APPARMOR_PROFILE=eidola-cvm-nix' >> "$GITHUB_ENV"
+          fi
+
+      - name: Check all published files against the attested checksums
+        run: python3 -I scripts/rebuild-platform-image/cvm.py fetch "$RUNNER_TEMP" "$TAG" "$COMMIT" --digest "$DIGEST"
+
+      # Last step. No credentials, outputs or artifacts from this job. Silence
+      # workflow commands in provider logs. Only the host compares the files.
+      - name: Build from source and compare every file
+        run: |
+          marker=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$marker"
+          scripts/rebuild-platform-image/reproduce.sh "$RUNNER_TEMP" "$TAG" "$COMMIT"
+          printf '\n::%s::\n' "$marker"
+          python3 -I scripts/rebuild-platform-image/cvm.py compare "$RUNNER_TEMP" "$TAG" "$COMMIT" --digest "$DIGEST"
+
+  report:
+    needs: [discover, reproduce]
+    if: failure() && needs.reproduce.result == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      issues: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.discover.outputs.base }}
+          persist-credentials: false
+
+      - name: File an issue only for a completed build with different hashes
+        env:
+          TAG: ${{ needs.discover.outputs.tag }}
+          COMMIT: ${{ needs.discover.outputs.commit }}
+          DIGEST: ${{ needs.discover.outputs.digest }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/rebuild-platform-image/automation.py report
+
+  propose:
+    needs: [discover, reproduce]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    env:
+      TAG: ${{ needs.discover.outputs.tag }}
+      COMMIT: ${{ needs.discover.outputs.commit }}
+      DIGEST: ${{ needs.discover.outputs.digest }}
+      BASE: ${{ needs.discover.outputs.base }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.discover.outputs.base }}
+          persist-credentials: false
+
+      # Fetch data afresh. Never run code or take a patch from the builder.
+      - name: Recompute the gateway and engine pins from the verified release
+        run: |
+          python3 -I scripts/rebuild-platform-image/cvm.py fetch "$RUNNER_TEMP" "$TAG" "$COMMIT" --digest "$DIGEST" --pins-only
+          python3 -I scripts/rebuild-platform-image/cvm.py adopt "$RUNNER_TEMP" "$TAG" "$COMMIT" --digest "$DIGEST" --run-url "$RUN_URL"
+          cargo check --locked -p eidola-server-gateway
+
+      - name: Open a signed bot PR into next
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/rebuild-platform-image/automation.py propose

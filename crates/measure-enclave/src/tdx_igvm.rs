@@ -603,58 +603,8 @@ pub(crate) mod tests {
         assert!(err.contains("format_version"), "{err}");
     }
 
-    /// Published TDX images and the MRTD each release manifest states:
-    /// `(file name, image SHA-256, MRTD)`. The images (about 9 MB of kernel and
-    /// initramfs each) are not committed; the hashes come from each release's
-    /// `tinfoil-inference-<version>-manifest.json` (`igvm.tdx`,
-    /// `igvm.tdx_launch.mrtd`).
-    const PUBLISHED: &[(&str, &str, &str)] = &[
-        (
-            "tinfoil-tdx-v0.15.0-rc8.igvm",
-            "e5203a5369996bc80abe038049166b71f2db334864f68409089dac197c0d3048",
-            "5cfedb59d5a8baba6d8de85cafaae0277d242b69f760aacfb10d19f9de7d0031\
-             743da0fb4ce538a1871efb00e188ddd8",
-        ),
-        (
-            "tinfoil-tdx-v0.15.3-rc.1.igvm",
-            "ee12b6eefe090fb098818d593524651651a0b1aa3f7309fe7b485693fcde9099",
-            "cc56391d1066167bd93935f0e3232d8af092c12a6067ce13c0737ddf6dfbde6a\
-             efae8a4404a5b577c039e95934ad577d",
-        ),
-        (
-            "tinfoil-tdx-v0.15.3-rc.1+gpu.igvm",
-            "f5c91b2b4ba764dc63a3a4c86a11c572afc4f0554a68a48cba8b42148435e615",
-            "bf582997bf2145f275db3bc2542d703fdd889c85927b3ee199138298f8636317\
-             11f41b37d8d347d5aee18036ff02c16c",
-        ),
-        (
-            "tinfoil-tdx-v0.15.4-rc.2.igvm",
-            "460aae05ee9d877d6a0a21e17520085fbb44e048d08dd905058081761362bfc5",
-            "e3d165d38d1504e0b34155bd9a55637bd01147c4b3f28af658a954b12440965d\
-             1414c80dc602fc0dd1ae7fc0ae21017d",
-        ),
-        (
-            "tinfoil-tdx-v0.15.4-rc.2+gpu.igvm",
-            "9286ab924473ed6cad59bd7e22dd7833adb93034bb0e8886c1318c66ba8a61f2",
-            "5d4ccd0da195adf465c058a101a9c1330550a6b0bb18461a4dd3d124bfcb0732\
-             6a7217bb2957f07c9b0f3641eb784de5",
-        ),
-        (
-            "tinfoil-tdx-v0.15.6.igvm",
-            "6b40329695a153cdc1f341accdd651637b1d5d208a00aa3baedf8cc891f2aebe",
-            "f95f7ad6b9f7eb33c9d16398fda82fbdd079ca6fa331a747f47e3fb9725eea0c\
-             6915a6e98d69fd9f953740b859121942",
-        ),
-        (
-            "tinfoil-tdx-v0.15.6+gpu.igvm",
-            "43f7f92ff0c2b1956c9b47acd6bb69dc639b814a8ee6f95974ff22b4044b7483",
-            "788d62bfa4e9c5e5091a1d9113523d008eb867c649f38497785b0289f3ea0235\
-             fb96ebe091c85d792d017a62acc80c17",
-        ),
-    ];
-
     /// Known answers against published releases: set `TDX_IGVM_DIR` to a
-    /// directory holding the images [`PUBLISHED`] names (from
+    /// directory holding published images for this TEE (from
     /// `https://images.tinfoil.sh/cvm/<file name>`). Each image present must
     /// hash to its manifest's record and reproduce its MRTD; at least one must
     /// be present. Alternatively, `TDX_IGVM` names any one image and
@@ -672,17 +622,13 @@ pub(crate) mod tests {
             return;
         };
         let mut checked = 0;
-        for (name, sha256, mrtd) in PUBLISHED {
+        for (name, sha256, mrtd) in crate::published_images("tdx") {
             let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(name)) else {
                 eprintln!("{name}: not in {dir}");
                 continue;
             };
-            assert_eq!(hex::encode(Sha256::digest(&bytes)), *sha256, "{name}");
-            assert_eq!(
-                hex::encode(mrtd_from_igvm(&bytes).unwrap()),
-                *mrtd,
-                "{name}"
-            );
+            assert_eq!(hex::encode(Sha256::digest(&bytes)), sha256, "{name}");
+            assert_eq!(hex::encode(mrtd_from_igvm(&bytes).unwrap()), mrtd, "{name}");
             checked += 1;
         }
         assert!(checked > 0, "no published image in {dir}");

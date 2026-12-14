@@ -9,7 +9,5 @@ RUN useradd -m -u 1000 builder && mkdir -p /etc/nix && printf '%s\n' \
       'sandbox-fallback = false' \
       'restrict-eval = true' \
       'allowed-uris = https://github.com/NixOS/nixpkgs/archive/' \
-      '# Deviation: Rosetta cannot load x86_64 seccomp BPF; Nix syscall filter off.' \
-      'filter-syscalls = false' \
       > /etc/nix/nix.conf
 COPY install-nix.sh /usr/local/bin/install-nix.sh

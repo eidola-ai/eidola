@@ -18,11 +18,11 @@
 # headers its telemetry goes to (empty, it exports none); none is measured,
 # so setting or rotating one changes no identity.
 #
-# Platform release 0.15.6+gpu was rebuilt from source on 2026-12-04 and every
+# Platform release 0.15.8+gpu was rebuilt from source on 2026-12-13 and every
 # published file was byte-identical (docs/contributing/
 # rebuilding-platform-images.md). Rebuild again, and update this note, when
 # the version below changes.
-cvm-version: 0.15.6+gpu@sha256:7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11
+cvm-version: 0.15.8+gpu@sha256:5f328fdbb69cb1430e15bcc0f4ca11ecffd9afd85301fe27691a147b81511883
 cpus: 24
 memory: 196608
 gpus: 1
