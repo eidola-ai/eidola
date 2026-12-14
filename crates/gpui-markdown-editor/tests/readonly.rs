@@ -175,6 +175,19 @@ fn readonly_editor_refuses_mutating_events(cx: &mut TestAppContext) {
     });
 }
 
+/// A post whose quotes nest thousands deep (a line of `> ` is a level per
+/// two bytes) lays out like any other: past the parser's nesting budget
+/// the markers read as text, so the walk stays shallow and cheap.
+#[gpui::test]
+fn a_post_nesting_quotes_thousands_deep_lays_out(cx: &mut TestAppContext) {
+    let src = format!("{}deep\n", "> ".repeat(5_000)).repeat(2);
+    let (vcx, editor) = open_readonly_editor(cx, &src);
+    editor.read_with(&vcx, |e, _| {
+        assert_eq!(e.value(), src);
+        assert!(!e.debug_line_geometry().is_empty(), "the post laid out");
+    });
+}
+
 #[test]
 fn update_readonly_preserves_the_buffer_where_update_normalizes() {
     // The same SetSelection that makes the editable pipeline canonicalize a

@@ -126,7 +126,9 @@ stop() {
 nix_substituter() {
   echo "substituters = http://127.0.0.1:${port}/nix" | sudo tee -a /etc/nix/nix.conf >/dev/null
   case "$(uname -s)" in
-    Linux) sudo systemctl restart nix-daemon.service ;;
+    # Without systemd (Namespace's runners) Nix is installed single-user:
+    # there is no daemon, and each nix command reads the file itself.
+    Linux) if [ -d /run/systemd/system ]; then sudo systemctl restart nix-daemon.service; fi ;;
     Darwin) sudo launchctl kickstart -k system/org.nixos.nix-daemon ;;
     *)
       echo "::error::no way to restart the Nix daemon on $(uname -s)"

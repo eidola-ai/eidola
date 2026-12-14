@@ -135,6 +135,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
+
       - name: Fetch the pull request's base
         # The checkout is shallow; the legal-document check
         # diffs against the base. Retried around the git 2.54
@@ -255,6 +258,9 @@ jobs:
         # is otherwise first exercised by a scheduled run. python3 stdlib, no
         # toolchain.
         run: ./scripts/test-platform-endorsements-drift.sh
+
+      - name: Test CVM release discovery, comparison and updates
+        run: python3 -I scripts/rebuild-platform-image/test_cvm.py
 
       - name: Check legal document versioning
         # The published legal documents (www/pages/terms.md, privacy.md)
@@ -634,6 +640,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - name: Record the runner's hardware
+        run: .github/scripts/runner-hardware.sh
 
       - name: Free up disk space
         # The same reclaim as the workspace job's: the no-desktop test build

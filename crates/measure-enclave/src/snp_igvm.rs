@@ -767,52 +767,8 @@ pub(crate) mod tests {
         assert_eq!(guest_policy_hex(0x1), "0x1");
     }
 
-    /// Published SEV-SNP images and the launch digest each release manifest
-    /// states: `(file name, image SHA-256, digest)`. The images (about 9 MB
-    /// of kernel and initramfs each) are not committed; the hashes come from
-    /// each release's `tinfoil-inference-<version>-manifest.json`
-    /// (`igvm.snp`, `igvm.snp_launch.measurement`).
-    const PUBLISHED: &[(&str, &str, &str)] = &[
-        (
-            "tinfoil-snp-v0.15.3-rc.1.igvm",
-            "8fe54c46ceb111b7cc41f12f60bd479211870c7bc5186c8566d71f286ad0d5ac",
-            "d712705df47368b82a283ba74501c5cf807f5a099c67906a5e1d861037514b9e\
-             fe382024d4eb6245bb8c9877c7fe6858",
-        ),
-        (
-            "tinfoil-snp-v0.15.3-rc.1+gpu.igvm",
-            "eacdbedae52b674e1fb71e3860aec72af85f4a55c51304f718ec4f47ce9c683a",
-            "605c0b29196443fe02c3fc9b6c0bf4efda8948dc93d32a1bbcb25da1f969eda6\
-             ddbdd08d9e5358c9a9bf57f2b0c0ab98",
-        ),
-        (
-            "tinfoil-snp-v0.15.4-rc.2.igvm",
-            "112501c5b3fa891cf05c96841903b000bd012bfa13cdc780692ce8f625470216",
-            "cea56f9f4f8440ae96e6e6528a7571f4179a062e7a0919b1021c98dd3bc9f44e\
-             eeda321568407130745f80057533c015",
-        ),
-        (
-            "tinfoil-snp-v0.15.4-rc.2+gpu.igvm",
-            "c29b3fa99cea7d6fa03a6e757a371363b31a5487bb23059189d9c1f5a5699a6b",
-            "49ed764e8e395b236936837fe5244553806d552afb74f75ccee145d42aa7f2f0\
-             0b87d336e7bd0dd036afd854abc35df0",
-        ),
-        (
-            "tinfoil-snp-v0.15.6.igvm",
-            "42fff5214bf3efb3916d79eb7d4aaa6dc0fb29d66c756329b3f8244d553d78d6",
-            "34980d382ad1235b0d5a6a2da6c99d384c787445e9436f46dc348ce4f62a001e\
-             551c073acd691c6926da0b70c20202a7",
-        ),
-        (
-            "tinfoil-snp-v0.15.6+gpu.igvm",
-            "a08d4c77b9ab2e275c5a0aded444793c6c35d5b1d64a245a6e55d1d4bb00c49a",
-            "e0fd172394014bbb69b0ba4f547ac30e155559bfed0cb5b3672351f2f0177fd7\
-             a840e9c662b56590e7ac09c2488c9927",
-        ),
-    ];
-
     /// Known answers against published releases: set `SNP_IGVM_DIR` to a
-    /// directory holding the images [`PUBLISHED`] names (from
+    /// directory holding published images for this TEE (from
     /// `https://images.tinfoil.sh/cvm/<file name>`). Each image present must
     /// hash to its manifest's record, reproduce its digest and ask for guest
     /// policy `0x30133`; at least one must be present.
@@ -823,14 +779,14 @@ pub(crate) mod tests {
             return;
         };
         let mut checked = 0;
-        for (name, sha256, measurement) in PUBLISHED {
+        for (name, sha256, measurement) in crate::published_images("snp") {
             let Ok(bytes) = std::fs::read(std::path::Path::new(&dir).join(name)) else {
                 eprintln!("{name}: not in {dir}");
                 continue;
             };
-            assert_eq!(hex::encode(Sha256::digest(&bytes)), *sha256, "{name}");
+            assert_eq!(hex::encode(Sha256::digest(&bytes)), sha256, "{name}");
             let image = launch_digest_from_igvm(&bytes).unwrap();
-            assert_eq!(hex::encode(image.measurement), *measurement, "{name}");
+            assert_eq!(hex::encode(image.measurement), measurement, "{name}");
             assert_eq!(image.guest_policy, POLICY, "{name}");
             checked += 1;
         }

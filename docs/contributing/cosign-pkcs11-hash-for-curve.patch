@@ -1,0 +1,88 @@
+--- a/pkg/cosign/pkcs11key/pkcs11key.go
++++ b/pkg/cosign/pkcs11key/pkcs11key.go
+@@ -23,7 +23,8 @@
+ 	"crypto/ecdsa"
+ 	"crypto/rand"
+ 	"crypto/rsa"
+-	"crypto/sha256"
++	_ "crypto/sha256"
++	_ "crypto/sha512"
+ 	"crypto/x509"
+ 	"errors"
+ 	"fmt"
+@@ -195,6 +196,28 @@
+ 	}
+ 
+ 	return &Key{ctx: ctx, signer: signer, cert: cert}, nil
++}
++
++// hashFor picks the digest the key's curve is used with: SHA-384 for P-384
++// and SHA-512 for P-521, matching sigstore's algorithm registry; SHA-256
++// otherwise.
++func hashFor(pub crypto.PublicKey) crypto.Hash {
++	if ec, ok := pub.(*ecdsa.PublicKey); ok {
++		switch ec.Curve.Params().BitSize {
++		case 384:
++			return crypto.SHA384
++		case 521:
++			return crypto.SHA512
++		}
++	}
++	return crypto.SHA256
++}
++
++func digestFor(pub crypto.PublicKey, msg []byte) (crypto.Hash, []byte) {
++	h := hashFor(pub)
++	d := h.New()
++	d.Write(msg)
++	return h, d.Sum(nil)
+ }
+ 
+ func (k *Key) Certificate() (*x509.Certificate, error) {
+@@ -214,16 +237,16 @@
+ 	if err != nil {
+ 		return fmt.Errorf("read message: %w", err)
+ 	}
+-	digest := sha256.Sum256(msg)
++	hash, digest := digestFor(k.signer.Public(), msg)
+ 
+ 	switch kt := k.signer.Public().(type) {
+ 	case *ecdsa.PublicKey:
+-		if ecdsa.VerifyASN1(kt, digest[:], sig) {
++		if ecdsa.VerifyASN1(kt, digest, sig) {
+ 			return nil
+ 		}
+ 		return errors.New("invalid ecdsa signature")
+ 	case *rsa.PublicKey:
+-		return rsa.VerifyPKCS1v15(kt, crypto.SHA256, digest[:], sig)
++		return rsa.VerifyPKCS1v15(kt, hash, digest, sig)
+ 	}
+ 
+ 	return fmt.Errorf("unsupported key type: %T", k.PublicKey)
+@@ -240,20 +263,21 @@
+ }
+ 
+ func (k *Key) Sign(ctx context.Context, rawPayload []byte) ([]byte, []byte, error) {
+-	h := sha256.Sum256(rawPayload)
+-	sig, err := k.signer.Sign(rand.Reader, h[:], crypto.SHA256)
++	hash, h := digestFor(k.signer.Public(), rawPayload)
++	sig, err := k.signer.Sign(rand.Reader, h, hash)
+ 	if err != nil {
+ 		return nil, nil, err
+ 	}
+-	return sig, h[:], err
++	return sig, h, err
+ }
+ 
+ func (k *Key) SignMessage(message io.Reader, opts ...signature.SignOption) ([]byte, error) {
+-	h := sha256.New()
++	hash := hashFor(k.signer.Public())
++	h := hash.New()
+ 	if _, err := io.Copy(h, message); err != nil {
+ 		return nil, err
+ 	}
+-	sig, err := k.signer.Sign(rand.Reader, h.Sum(nil), crypto.SHA256)
++	sig, err := k.signer.Sign(rand.Reader, h.Sum(nil), hash)
+ 	if err != nil {
+ 		return nil, err
+ 	}

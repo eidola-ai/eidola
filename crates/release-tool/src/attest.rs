@@ -565,8 +565,17 @@ fn is_local_key_path(cosign_key: &str) -> bool {
 /// (SHA-384 for a P-384 key), the signature, Rekor upload, and bundle
 /// serialization in one shot. `--yes` skips the confirmation prompt; the engineer has
 /// already affirmed every claim before we get here.
+///
+/// For a `pkcs11:` key, `COSIGN_PKCS11_IGNORE_CERTIFICATE` keeps cosign from
+/// embedding the token's self-signed slot certificate: the verifier pins the
+/// attestant's public key and accepts only a bundle whose verification
+/// material is that key, not a certificate.
 fn cosign_sign_blob(cosign_key: &str, attestation_path: &Path, bundle_path: &Path) -> Result<()> {
-    let status = Command::new("cosign")
+    let mut cosign = Command::new("cosign");
+    if cosign_key.starts_with("pkcs11:") {
+        cosign.env("COSIGN_PKCS11_IGNORE_CERTIFICATE", "1");
+    }
+    let status = cosign
         .args([
             "sign-blob",
             "--yes",

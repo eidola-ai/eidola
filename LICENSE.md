@@ -50,7 +50,7 @@ The Newsreader faces (`crates/eidola-theme/assets/fonts/`, and the website's `ww
 
 ## Documentation and website
 
-The documentation (`docs/`) and website content (`www/`) are licensed under [CC-BY-4.0](LICENSES/CC-BY-4.0.txt).
+The documentation (`docs/`) and website content (`www/`) are licensed under [CC-BY-4.0](LICENSES/CC-BY-4.0.txt). The exception is `docs/contributing/cosign-pkcs11-hash-for-curve.patch`, a patch to cosign, which is licensed under [Apache-2.0](LICENSES/Apache-2.0.txt) like cosign itself.
 
 **Exception:** the legal instruments of Eidola, Inc. — the terms of service (`www/pages/terms.md`), the privacy policy (`www/pages/privacy.md`), and the contributor license agreements (`CLA-INDIVIDUAL.md`, `CLA-CORPORATE.md`) — are published for transparency, not reuse. See [`LICENSES/LicenseRef-Eidola-Legal.txt`](LICENSES/LicenseRef-Eidola-Legal.txt).
 

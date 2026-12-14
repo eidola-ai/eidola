@@ -449,8 +449,53 @@ impl Config {
 /// synced, then renamed over, owner-only on Unix — so a reader or a crash
 /// never sees it truncated: [`Config::save_to`]'s write, for any file that
 /// may hold a secret (the config, an account's recovery file). `Ok` means
-/// the new file is in place.
+/// the new file is in place. An access control list the file inherits from
+/// its folder is kept: that folder is the profile's, which holds the database
+/// and its secrets too.
 pub(crate) fn save_private_file(path: &Path, contents: &str) -> Result<(), AppError> {
+    write_private_file(path, contents, Acl::Kept)
+}
+
+/// [`save_private_file`] for a secret written where the reader chose
+/// (`AppCore::export_account`), whose folder this profile does not vouch for:
+/// refused, before the file holds a byte, when the new file came out of its
+/// creation with an access control list — one its folder gives new files —
+/// since who could read it would then be more than its owner-only mode says.
+/// The file is removed rather than stripped: a reader that opened it in the
+/// meantime would keep its descriptor, but never gets a byte of the secret.
+// wasm32 has no `export_account`: a host's profile has no folders to export into.
+#[cfg_attr(target_family = "wasm", expect(dead_code))]
+pub(crate) fn export_private_file(path: &Path, contents: &str) -> Result<(), AppError> {
+    write_private_file(path, contents, Acl::Refused)
+}
+
+/// Whether [`write_private_file`] writes into a new file that has an access
+/// control list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Acl {
+    Kept,
+    Refused,
+}
+
+/// Why a new file's access control list refuses a [`export_private_file`],
+/// or `None` when it has none.
+fn acl_refusal(file: &fs::File, path: &Path) -> Option<AppError> {
+    let why = match crate::file_acl::on_file(file) {
+        Ok(false) => return None,
+        Ok(true) => "its folder gives new files an access control list, which could let \
+                     others read the secret it would hold; choose another folder"
+            .to_string(),
+        Err(e) => format!(
+            "whether its folder gives new files an access control list, which could let \
+             others read the secret it would hold, could not be checked: {e}"
+        ),
+    };
+    Some(AppError::Config {
+        message: format!("nothing was written to {}: {why}", path.display()),
+    })
+}
+
+fn write_private_file(path: &Path, contents: &str, acl: Acl) -> Result<(), AppError> {
     use std::io::Write;
 
     // Directories created here are synced in *their* parents below, after
@@ -490,9 +535,16 @@ pub(crate) fn save_private_file(path: &Path, contents: &str) -> Result<(), AppEr
     // or renamed.
     let written = {
         let mut file = options.open(&tmp).map_err(write_err)?;
-        file.write_all(contents.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(write_err)
+        let refused = (acl == Acl::Refused)
+            .then(|| acl_refusal(&file, path))
+            .flatten();
+        match refused {
+            Some(refusal) => Err(refusal),
+            None => file
+                .write_all(contents.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(write_err),
+        }
     };
     if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
@@ -1117,6 +1169,91 @@ mod tests {
         saved.expect("the rename succeeded, so the save did");
         let on_disk = Config::load_for_update(&path).unwrap();
         assert_eq!(on_disk.language(), Some("de"));
+    }
+
+    /// Give another principal read access to every file created in `dir`
+    /// from now on (`chmod +a` on macOS, a default ACL on Linux). `Err` says
+    /// why the system could not, which skips a test only on Linux, where
+    /// `setfacl` or ACL support may be missing. The twin of Notepad's
+    /// `grant_read` fixture (`eidola-notepad/src/file.rs`).
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn grant_inherited_read(dir: &Path) -> Result<(), String> {
+        let mut command = if cfg!(target_os = "macos") {
+            let mut c = std::process::Command::new("chmod");
+            c.args(["+a", "everyone allow read,file_inherit"]);
+            c
+        } else {
+            let mut c = std::process::Command::new("setfacl");
+            c.args(["-d", "-m", "u:nobody:r"]);
+            c
+        };
+        let out = command
+            .arg(dir)
+            .output()
+            .map_err(|e| format!("{command:?} could not run: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{command:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))
+        }
+    }
+
+    /// **An exported secret is never written where a folder's access control
+    /// list would let another principal read it**: the file is created
+    /// owner-only, but an ACL its folder gives new files survives that and the
+    /// rename. The export is refused before a byte is written, and nothing
+    /// (neither the file nor its temporary) is left behind.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_export_into_a_folder_whose_acl_new_files_inherit_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        if let Err(why) = grant_inherited_read(dir.path()) {
+            if cfg!(target_os = "linux") {
+                eprintln!("skipped: this system cannot set an ACL here ({why})");
+                return;
+            }
+            panic!("{why}");
+        }
+        let path = dir.path().join("account.toml");
+
+        let error = export_private_file(&path, "account_secret = \"s3cret\"\n")
+            .expect_err("the export is refused");
+
+        assert!(
+            error.to_string().contains("access control list"),
+            "the refusal says why: {error}"
+        );
+        let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "nothing is left behind: {left:?}");
+    }
+
+    /// Outside a folder with an access control list, an export is the same
+    /// owner-only, whole write as a config save.
+    #[cfg(unix)]
+    #[test]
+    fn an_ordinary_export_is_written_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("account.toml");
+
+        export_private_file(&path, "account_secret = \"s3cret\"\n").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "account_secret = \"s3cret\"\n"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "no temporary left"
+        );
     }
 
     /// Saves can overlap (a background account create against a GUI

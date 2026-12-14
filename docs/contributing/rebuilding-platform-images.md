@@ -4,9 +4,11 @@ The gateway and every inference engine boot confidential-VM images built by our 
 
 This runbook documents how to independently rebuild a pinned `cvmimage` release from its public source, confirm byte-for-byte parity with the published files, and record the result.
 
-**When to run this:** Before attesting a release and whenever any `cvm-version` pin changes. After verifying a new release, update the rebuild comment above `cvm-version` in every `tinfoil-config.yml` that pins it (a comment is not part of a config's measured form, so this leaves `HOST_DATA` / `MRCONFIGID` unchanged on releases from 0.15.5-rc.1 on; on earlier releases the file's own bytes are measured, so it changes them), prepend a row to **Rebuilt releases** below, and replace the **Last rebuild log** section at the bottom.
+The [daily CVM check](../../.github/workflows/cvm-update.yml) looks for a newer stable `vX.Y.Z` release than the [source pin](../../scripts/rebuild-platform-image/pin) on `next`. It ignores drafts, prereleases and the separate `platform-v…` endorsement series. It skips a release with an open update PR or mismatch issue. The schedule runs from `main` at 09:17 UTC and can also be dispatched manually.
 
-Helper scripts live in [`scripts/rebuild-platform-image/`](../../scripts/rebuild-platform-image/) (`Dockerfile`, `install-nix.sh`, `build.sh`, `compile-igvm.sh`, and `release.sh`). When bumping to a new `cvmimage` release, update its tag, commit hash, and Nix pins in those scripts first.
+The workflow verifies the checksum file's GitHub attestation against the provider's release workflow, tag and exact source commit, then checks every published artifact against that file. The isolated rebuild has read-only repository access. Only a successful build with a complete but different set of hashes raises a mismatch issue, with the expected and observed SHA-256 values. A failed download, invalid provenance, missing output or compiler failure fails the run and is retried on the next schedule.
+
+On a match, a fresh runner fetches just the manifests and four IGVM images, bound to the same attested checksum file. It verifies the measurements with Eidola's own code and opens a bot-signed PR against `next`. The PR changes the deployment configs, vendored manifests, measurements, test cases and this record. Review the upstream changes, especially the guest's config schema and trust assumptions, before merging. A maintainer may need to approve the PR checks. The [release process](../../releases/README.md) still builds the actual OCI images, stamps their digests and regenerates the final client pins and artifact manifest. Deploy the new gateway under its new name before publishing clients.
 
 ## Rebuilt releases
 
@@ -17,111 +19,50 @@ Every `cvmimage` release rebuilt so far, with the SHA-256 of its CPU release man
 
 | Release | Rebuilt | CPU manifest SHA-256 | GPU manifest SHA-256 | Result |
 | --- | --- | --- | --- | --- |
+| v0.15.8 | 2026-12-13 | `d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4` | `5f328fdbb69cb1430e15bcc0f4ca11ecffd9afd85301fe27691a147b81511883` | every file byte-identical |
 | v0.15.6 | 2026-12-04 | `4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d` | `7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11` | every file byte-identical |
 | v0.15.4-rc.2 | 2026-11-20 | `689c945f62d8f8507d5051dfdc97abc019e7ea5c9cc153557fe8b6850db45dc2` | `de67844398b970d5bbddd9ab42f7cded933b49d268ca0b7f8e86861b2e1f2094` | every file byte-identical |
 | v0.15.3-rc.1 | 2026-11-11 | `ddd2e76a629df1bd4ec507441a387ac5db010ebc1bda3e372756e095df8692eb` | `1421cbb45dc428f6270d106d8eb68faab3ce7ca02ff2fbb2dc0968605004579f` | every file byte-identical |
 
 ## Procedure
 
-### Prerequisites
+Run from the repository root with Docker, Git, Bash, curl, Python 3.11+, the GitHub CLI signed in for public attestation checks, and the repository's Rust toolchain for measurement. Use native x86-64 Linux or Docker Desktop with Rosetta on Apple Silicon. Allow at least 16 GB of RAM and 35 GB of free disk for both kernels, the Nix store, the downloaded artifacts and the rebuilt copies.
 
-- **Docker** (native `linux/amd64`, or Apple Silicon with Docker Desktop + Rosetta x86_64 emulation enabled).
-- **Memory:** Allocate at least **16 GB** to the Docker VM (14 GB+ for the GPU build container — the GPU kernel's final `vmlinux` link exceeds 12 GB under parallel jobs, so the GPU build runs with `JOBS=1`).
-- **Disk:** About **25 GB** free (~15 GB for the Nix store volume and ~8.5 GB in the scratch directory for published and rebuilt `.raw` disks).
-- **Isolation:** Do not pass `--privileged`, do not mount the Docker socket, and do not mount your home directory or credentials. Containers receive only the scratch directory, named volumes for `/nix` and the builder's home, and network access for Nix substitutes and fixed-output fetches.
+### Reproduce the pinned release
 
-Set `V` to the `cvmimage` release tag, `R` to an empty working directory outside the repository, and `S` to the repository's `scripts/rebuild-platform-image` directory.
-
-### 0. Fetch the published release and check it against our pins
-
-```sh
-V=v0.15.6
-mkdir -p "$R/published" && cd "$R/published"
-
-for f in \
-  "tinfoil-inference-$V-manifest.json" \
-  "tinfoil-inference-$V%2Bgpu-manifest.json" \
-  "tinfoil-inference-$V-checksums.sha256"
-do
-  curl -sfL -A curl/8 -O "https://github.com/tinfoilsh/cvmimage/releases/download/$V/$f"
-done
-mv "tinfoil-inference-$V%2Bgpu-manifest.json" "tinfoil-inference-$V+gpu-manifest.json"
-
-for f in \
-  "cvmc-$V" \
-  "tinfoil-inference-$V."{initrd,vmlinuz,raw} \
-  "tinfoil-inference-$V+gpu."{initrd,vmlinuz,raw} \
-  "tinfoil-"{snp,tdx}"-$V.igvm"{,.manifest.json} \
-  "tinfoil-"{snp,tdx}"-$V+gpu.igvm"{,.manifest.json}
-do
-  curl -sfL -A curl/8 -o "$f" "https://images.tinfoil.sh/cvm/$(printf %s "$f" | sed 's/+/%2B/g')"
-done
-
-# Confirm the manifest hash matches the gateway's cvm-version pin and all checksums pass:
-shasum -a 256 "tinfoil-inference-$V-manifest.json"
-sed 's#  \./#  #' "tinfoil-inference-$V-checksums.sha256" | shasum -a 256 -c
+```bash
+set -euo pipefail
+S=scripts/rebuild-platform-image
+R=$(mktemp -d)
+read -r tag commit < "$S/pin"
+python3 -I "$S/cvm.py" fetch "$R" "$tag" "$commit"
+"$S/reproduce.sh" "$R" "$tag" "$commit"
+python3 -I "$S/cvm.py" compare "$R" "$tag" "$commit"
 ```
 
-The download is about 4.4 GB (mostly the two ~2.17 GB `.raw` disks).
+To use a local clone, set `CVM_REPOSITORY="$HOME/Code/cvmimage"` for `reproduce.sh`. The builder copies a clean checkout of the specified tag, checks its commit and never switches the original checkout. Use a fresh scratch directory for each run. The wrapper removes its temporary Docker volumes on exit. The published files in `$R/published` and the results in `$R/out/release` remain available for inspection.
 
-### 1. Build the builder image and install pinned Nix
+The [builder](../../scripts/rebuild-platform-image/) installs the Nix release pinned by the source checkout. It builds `cvm-compiler`, `shipping-image` and `variants.gpu.shipping-image`, then runs upstream's `image/release-igvm.sh` unchanged. Set `JOBS` for parallel Nix builds (default 1) and `CORES` for parallelism within each build (default all). Only the checkout, builder scripts, dedicated volumes and output directory are mounted. Keep the Docker socket, credentials, published files and host home directory outside the container.
 
-`Dockerfile` starts from a digest-pinned `debian:bookworm-slim` image with `curl`, `xz-utils`, `ca-certificates`, and `git`, and writes `/etc/nix/nix.conf` (`sandbox=true`, `sandbox-fallback=false`, `restrict-eval=true`, `allowed-uris=https://github.com/NixOS/nixpkgs/archive/`). `install-nix.sh` follows upstream's `nix/install.sh`, verifying the Nix tarball checksum, installing single-user (`--no-daemon`), and asserting the expected Nix store path and settings.
+The host hashes all 17 rebuilt outputs and the regenerated checksums file itself. It requires exactly the expected names and regular files. To compare the directories directly as well, run `diff -qr "$R/published" "$R/out/release"`.
 
-```sh
-cd "$S"
-docker build --platform linux/amd64 -t cvmrepro-builder:1 .
-docker volume create cvmrepro-nix
-docker run --rm --platform linux/amd64 -v cvmrepro-nix:/nix \
-  debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc \
-  chown 1000:1000 /nix
+### Adopt a newer release locally
 
-SEC="--security-opt seccomp=unconfined --security-opt systempaths=unconfined"
-docker run --rm --platform linux/amd64 $SEC \
-  -v cvmrepro-nix:/nix -v cvmrepro-home:/home/builder \
-  -u builder cvmrepro-builder:1 install-nix.sh
+Set `tag` and `commit` to the new stable tag and its full source commit instead of reading the old pin, then repeat the commands above. After a successful comparison, run the following in a clean worktree.
+
+```bash
+python3 -I "$S/cvm.py" adopt "$R" "$tag" "$commit"
+cargo check --locked -p eidola-server-gateway
+git diff --stat
 ```
 
-### 2. Build `cvm-compiler` and both shipping images
-
-`build.sh` clones the `cvmimage` tag into the builder's home volume, refuses to continue unless `HEAD` matches the exact expected commit hash and the tree is clean, and runs `nix-build -I . -A <attr>` for each target.
-
-```sh
-# CPU variant + cvmc compiler
-docker run --rm --platform linux/amd64 --memory 12g --cpus 12 $SEC \
-  -v cvmrepro-nix:/nix -v cvmrepro-home:/home/builder -v "$S:/scripts:ro" \
-  -u builder cvmrepro-builder:1 /scripts/build.sh cvm-compiler shipping-image
-
-# GPU variant (JOBS=1 and >=14 GB RAM to avoid OOM during vmlinux link)
-docker run --rm --platform linux/amd64 --memory 14g --cpus 12 -e JOBS=1 $SEC \
-  -v cvmrepro-nix:/nix -v cvmrepro-home:/home/builder -v "$S:/scripts:ro" \
-  -u builder cvmrepro-builder:1 /scripts/build.sh variants.gpu.shipping-image
-```
-
-### 3. Compile IGVM images and compare against published checksums
-
-`release.sh` runs upstream's unmodified `image/release-igvm.sh` using `jq`, `coreutils`, and `gawk` from the pinned nixpkgs, verifies every rebuilt output against the published checksums file, and compares the regenerated checksums file byte for byte with `cmp`.
-
-```sh
-docker run --rm --platform linux/amd64 --memory 8g $SEC \
-  -v cvmrepro-nix:/nix -v cvmrepro-home:/home/builder \
-  -v "$R/out:/out" -v "$R/published:/pub:ro" -v "$S:/scripts:ro" \
-  -u builder cvmrepro-builder:1 /scripts/release.sh
-```
-
-*(For a smaller, offline check with `--network none`, `compile-igvm.sh` runs `cvmc build` and `cvmc measure` standalone over any given kernel, initrd, and root hash.)*
-
-### 4. Clean up
-
-```sh
-docker volume rm cvmrepro-nix cvmrepro-home && docker image rm cvmrepro-builder:1
-```
+The updater checks the comparison again, vendors both manifests, appends the four known answers, checks all four launch measurements and remeasures the deployments against the OCI digests currently in their configs. Keep the old table rows for the gateway attestation fixtures. Avoid running `just update-manifest` in a feature PR.
 
 ## Deviations and host notes
 
 1. **Single-user Nix in a container instead of `nix/install.sh --daemon`.** Upstream's installer expects systemd and refuses a pre-existing `/nix`. The Nix tarball, checksum, store path, and `nix.conf` settings match upstream.
 2. **`filter-syscalls = false` under Rosetta.** On Apple Silicon under Rosetta, Nix cannot load its `x86_64` seccomp BPF filter (`Invalid argument`). That filter blocks setuid/setgid and xattr/ACL creation inside builds — hardening that does not affect NAR output. On a native `x86_64` Linux host, leave `filter-syscalls` at its default (`true`).
-3. **Container flags `seccomp=unconfined` and `systempaths=unconfined`** (without `--privileged` or added capabilities). Nix's build sandbox requires `unshare(CLONE_NEWUSER)` and `/proc` mounts, which Docker's default seccomp profile and masked `/proc` reject.
+3. **Container flags `seccomp=unconfined` and `systempaths=unconfined`** (without `--privileged` or added capabilities). Nix's build sandbox requires `unshare(CLONE_NEWUSER)` and `/proc` mounts, which Docker's default seccomp profile and masked `/proc` reject. On Ubuntu 24.04 the workflow also loads a user namespace profile for just the two Nix containers.
 4. **Pinned nixpkgs `jq` for `release-igvm.sh`.** Upstream's CI workflow uses whatever `jq` sits on the runner; manifest bytes depend on `jq`'s JSON formatting, which nixpkgs's `jq 1.8.2` reproduced identically.
 5. **Single cross-host rebuild.** Running this once independently compares against the provider's CI build; `--check` repeated builds are not run here.
 
@@ -131,9 +72,9 @@ docker volume rm cvmrepro-nix cvmrepro-home && docker image rm cvmrepro-builder:
 
 **What it still trusts:**
 
-- **The NixOS binary cache (`cache.nixos.org`).** Substituters stay enabled to match upstream's build configuration (~480 signed store paths come from the cache: compilers, binutils, `systemd-repart`, `erofs-utils`, bootstrap Go, etc.). The measured guest outputs themselves are built locally: kernel, `nvidia-open` modules, Go toolchain, Tinfoil Go binaries, initrd, rootfs, disk images, `cvmc`, and `nvattest`. Passing `--option substituters ''` would eliminate cache trust at a steep wall-clock cost.
+- **The NixOS binary cache (`cache.nixos.org`).** Substituters stay enabled to match upstream's build configuration (signed store paths come from the cache: compilers, binutils, `systemd-repart`, `erofs-utils`, bootstrap Go, etc.). The measured guest outputs themselves are built locally: kernel, `nvidia-open` modules, Go toolchain, Tinfoil Go binaries, initrd, rootfs, disk images, `cvmc`, and `nvattest`. Passing `--option substituters ''` would eliminate cache trust at a steep wall-clock cost.
 - **Hash-pinned binary archives inside the measured rootfs (not built from source):**
-  - Ubuntu 26.04 `.deb` packages from `snapshot.ubuntu.com` (`libc6`, `ca-certificates`, `e2fsprogs`, `iproute2`, `nftables`, `busybox-static`, etc.).
+  - Ubuntu 26.04 `.deb` packages from `snapshot.ubuntu.com` or the Ubuntu archive with the same hash (`libc6`, `ca-certificates`, `e2fsprogs`, `iproute2`, `nftables`, `busybox-static`, etc.).
   - Prebuilt static Docker binaries (`dockerd`, `containerd`, `containerd-shim-runc-v2`, `runc`).
   - GPU variant only: NVIDIA userspace libraries, fabric manager, `persistenced`, container toolkit, and GPU firmware blobs (from NVIDIA's CUDA apt repo).
   - *(The kernel itself is built from Ubuntu's `linux-source` deb, and NVIDIA kernel modules are built from the open-source `nvidia-open` tree.)*
@@ -142,28 +83,34 @@ docker volume rm cvmrepro-nix cvmrepro-home && docker image rm cvmrepro-builder:
 
 **Checked separately:** Sigstore build-provenance attestations on the release files are verified by `scripts/artifact-manifest.sh --verify-attestations`, and `measure-enclave`'s known-answer tests verify that Eidola's independent measurement calculation reproduces all four launch digests from the IGVM images.
 
-## Last rebuild log: v0.15.6 (2026-12-04)
+## Last rebuild log for v0.15.8 (2026-12-13)
 
-**Result:** All 17 entries in `tinfoil-inference-v0.15.6-checksums.sha256` — both variants' kernel, initrd, raw disk, SEV-SNP and TDX IGVM images and their `cvmc` manifests, both release manifests, and `cvmc` — plus the checksums file itself rebuilt **byte-identical** (`cmp`).
+All 17 published files and the checksum file itself reproduced byte for byte.
 
-- **Source:** `https://github.com/tinfoilsh/cvmimage`, annotated tag `v0.15.6` (tag object `bf291e35cc7ae48e358d5efe14286693e37102a3`, commit `dcdd74d3872c9dda6e6b59054c705839634260d0`, 2026-12-01; tag is unsigned so the commit hash is the pin).
-- **Upstream pins:** unchanged from `v0.15.4-rc.2`: Nix 2.35.1; nixpkgs `f49e816f5626998d0b70d713bd2cdc70d2207c56`; Ubuntu snapshot `20261027`; `docker-29.6.2.tgz`; `linux-source-7.0.0`; NVIDIA CUDA apt `595.71.05`; 477 Hydra cache paths.
-- **Host:** Apple Silicon Mac, Docker Desktop 29.10.1 (32 GB Linux VM, Rosetta `x86_64` emulation enabled).
-- **Wall-clock time (~1 h 14 min total):** fetch and check 3m 27s · `cvm-compiler` (cold store) 7m 30s · CPU `shipping-image` 16m 11s · GPU `shipping-image` (`JOBS=1`) 46m 24s · `release-igvm.sh` 37s. Scratch directory ~8.2 GB.
-- **Changes from `v0.15.4-rc.2`:** The guest boots only from a JSON config, and the measured config is its canonical JSON form (tinfoil-config v0.3.x `yamlconfig`; from `v0.15.5-rc.1`), so HOST_DATA / MRCONFIGID are the SHA-256 of that form, not of the YAML file. Debug mode is now read from the measured config (the host's debug toolbox is part of the config, so it changes the config hash and no pin accepts it). Both kernels are byte-identical to `v0.15.4-rc.2`'s; the initrd changed and is identical for both variants. SEV-SNP guest policy (`0x30133`) and every pin above are unchanged.
-- **Launch values (matched published & `measure-enclave`):** CPU SEV-SNP `34980d38…02a7`, CPU TDX MRTD `f95f7ad6…1942`, GPU SEV-SNP `e0fd1723…9927`, GPU TDX MRTD `788d62bf…0c17`, CPU dm-verity root `566fb19e…1086`.
+- [Source commit `a62cc18c2ed4777ccfa50afe83538f7c7257db89`](https://github.com/tinfoilsh/cvmimage/commit/a62cc18c2ed4777ccfa50afe83538f7c7257db89)
+- [Release checksums](https://github.com/tinfoilsh/cvmimage/releases/download/v0.15.8/tinfoil-inference-v0.15.8-checksums.sha256) with SHA-256 `02a42d69f24ea8f66456e1823825cd938d0409bfe553981a3500a955461cfbdb`
+- The annotated tag object was `206f7eb93bc0edfd918ee4eb0a7c292858610afd`. GitHub verified the provenance of both release manifests and the checksum file at this tag and commit.
+- The build used a fresh Nix store on Apple Silicon with Docker Desktop, Rosetta, 14 CPUs and a 24 GiB memory limit. Two Nix jobs ran with up to 12 cores each. The compiler took 4m 39s, the CPU image 19m 05s, the GPU image 45m 06s and packaging 32s. A direct `diff -qr` also matched all 18 files.
+- Inputs included Nix 2.35.1, nixpkgs `f49e816f5626998d0b70d713bd2cdc70d2207c56`, Ubuntu snapshot `20261209`, Linux `7.0.0-48.48`, Docker 29.10.1 and NVIDIA 595.112.13.
 
-| Artifact | SHA-256 (published = rebuilt) |
+This release includes the [Secure TSC frequency fix](https://github.com/tinfoilsh/cvmimage/pull/551) for AMD guests and [periodic clock correction](https://github.com/tinfoilsh/cvmimage/pull/552) using signed timestamps. The SEV-SNP guest policy remains `0x30133`. Eidola independently reproduced all four launch measurements. The provider's CLI agreed with all five measured config hashes.
+
+| Artifact | SHA-256 (published and rebuilt) |
 | --- | --- |
-| `tinfoil-snp-v0.15.6.igvm` (pinned `igvm_sha256`) | `42fff5214bf3efb3916d79eb7d4aaa6dc0fb29d66c756329b3f8244d553d78d6` |
-| `tinfoil-inference-v0.15.6-manifest.json` (gateway and CPU engine `cvm-version` pin) | `4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d` |
-| `tinfoil-inference-v0.15.6+gpu-manifest.json` (GPU engines' `cvm-version` pin) | `7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11` |
-| `tinfoil-tdx-v0.15.6.igvm` | `6b40329695a153cdc1f341accdd651637b1d5d208a00aa3baedf8cc891f2aebe` |
-| `tinfoil-snp-v0.15.6+gpu.igvm` | `a08d4c77b9ab2e275c5a0aded444793c6c35d5b1d64a245a6e55d1d4bb00c49a` |
-| `tinfoil-tdx-v0.15.6+gpu.igvm` | `43f7f92ff0c2b1956c9b47acd6bb69dc639b814a8ee6f95974ff22b4044b7483` |
-| `tinfoil-inference-v0.15.6.vmlinuz` (identical to `v0.15.4-rc.2`) | `e71c23ddd20d70972dd215bb188b35bce907c291c10ae5070683818832b57915` |
-| `tinfoil-inference-v0.15.6+gpu.vmlinuz` (identical to `v0.15.4-rc.2`) | `3819a7d90aa695fc70c54c10716c038f637990192eb3b6693a73a4b060705c82` |
-| `initrd` (identical for both variants) | `5e353bf4a2d96811e8b0a4e50a6645cdbc1c5b6d02db659f94af9b473b878cdb` |
-| `tinfoil-inference-v0.15.6.raw` | `4b127a9ff5954f797f6a2ab9ee278a4afb0dec712d1e0943acea37da44312a85` |
-| `tinfoil-inference-v0.15.6+gpu.raw` | `4b0fb56f1bfded137ed6cedc0b4e4c581aec51cb381c2e29fe7b02d02bfc8e4d` |
-| `cvmc-v0.15.6` | `c9ab3cfe13a2337c6851905bef81ada641d547a443bee13b3e8602f2ab4c2375` |
+| `cvmc-v0.15.8` | `c4d5f08db18d1e3a8bd897c9ea01e4bfbb2808cb550c435ac88e70658265f95c` |
+| `tinfoil-inference-v0.15.8+gpu-manifest.json` | `5f328fdbb69cb1430e15bcc0f4ca11ecffd9afd85301fe27691a147b81511883` |
+| `tinfoil-inference-v0.15.8+gpu.initrd` | `a911d202298dea84397bfa45846cf55bf38fe426df784ec9f252380a4f284c7e` |
+| `tinfoil-inference-v0.15.8+gpu.raw` | `6d5baaa53ddae56e6dbe790d60fd3faf3a7660b5de9555d9d20bdf994c315fac` |
+| `tinfoil-inference-v0.15.8+gpu.vmlinuz` | `5c7a6d22ef0dd00fe550b5974aef136a0ab78836b6dbb884a724470b1ce3b53d` |
+| `tinfoil-inference-v0.15.8-manifest.json` | `d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4` |
+| `tinfoil-inference-v0.15.8.initrd` | `a911d202298dea84397bfa45846cf55bf38fe426df784ec9f252380a4f284c7e` |
+| `tinfoil-inference-v0.15.8.raw` | `594dbd4b87938f3b573e5c1e96962b80cbe80f451c2f06d49f91f2e209c959c5` |
+| `tinfoil-inference-v0.15.8.vmlinuz` | `0832496525e20437be2d02674af3720f1cf14299f04a920e28c489f00fbca3a7` |
+| `tinfoil-snp-v0.15.8+gpu.igvm` | `9de525d92ed112e0f8d2c2569add2b7cdb35c1f3a152bb84f289be493e20ba4d` |
+| `tinfoil-snp-v0.15.8+gpu.igvm.manifest.json` | `083321a2a964e66be1a3afd1a08ace52fae0d401cbd8a50fc5e8c31043cd47a3` |
+| `tinfoil-snp-v0.15.8.igvm` | `d93be863e3ade3f813d74162b0031d3b976d51b38924928aa5ff998002e9d340` |
+| `tinfoil-snp-v0.15.8.igvm.manifest.json` | `c81145573817999ab06e1663eec2a72ac144cff801c326876ec1e3e81aaa1dbd` |
+| `tinfoil-tdx-v0.15.8+gpu.igvm` | `b7163268552ac944a03dbeb6d30e70c9628d995f6416b026a1c8931a30519123` |
+| `tinfoil-tdx-v0.15.8+gpu.igvm.manifest.json` | `3c545e44111c4c2dd4d813a8d59334d8df051e13f62c3bea64dba8538739c76b` |
+| `tinfoil-tdx-v0.15.8.igvm` | `0939bfb8e3c90d4b7ade97eaf992f3a940b85f43f4351aa00779a8ae6265cf7d` |
+| `tinfoil-tdx-v0.15.8.igvm.manifest.json` | `c135829e3cbe3a209b4e189d34ddce4fdab7005547e82ea3934cf769ae09be71` |
