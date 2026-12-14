@@ -73,10 +73,10 @@ jobs:
   # The stamped config and the recomputed enclave are this job's outputs,
   # beside the server + postgres partial. Every client build installs them
   # before it builds, so each embeds the enclave the actually-built gateway
-  # will produce: `oci-cli` (Phase 4, below), `apple`, `linux-gui`,
-  # `linux-deb-arm64` and `mobile` all start as soon as this job ends and
-  # build side by side. `artifact-manifest` holds the committed config and
-  # enclave to the same outputs, so CI's view of
+  # will produce: `oci-cli` (Phase 4, below), `oci-cli-arm64`, `apple`,
+  # `linux-gui`, `linux-deb-arm64` and `mobile` all start as soon as this job
+  # ends and build side by side. `artifact-manifest` holds the committed
+  # config and enclave to the same outputs, so CI's view of
   # deploy/gateway/tinfoil-config.yml ↔ server-enclave.json ↔ client digests
   # ↔ manifest is always internally consistent — and so is the PR-comment
   # suggestion.
@@ -285,8 +285,8 @@ jobs:
         id: measure
         run: |
           # Overwrite the workspace file in place; the job output below is
-          # what every client build (Phase 4 in `oci-cli`, and the apple,
-          # linux and mobile jobs) installs before it builds.
+          # what every client build (Phase 4 in `oci-cli`, `oci-cli-arm64`,
+          # and the apple, linux and mobile jobs) installs before it builds.
           ./scripts/artifact-manifest.sh measure \
             --server-enclave-output releases/trust/server-enclave.json
           {
@@ -370,13 +370,12 @@ jobs:
   # server-enclave.json, an image never pushed) and its static binary too.
   # Its own job so the other client builds need not wait for it.
   oci-cli:
-    name: Build the cli images
+    name: Build the cli image
     needs: oci
     runs-on: ubuntu-24.04
-    # Two release-profile client builds (the cli image, then its arm64
-    # cross-build with its own musl and standard library), all cold on
-    # every push (v* tags and main).
-    timeout-minutes: 70
+    # One release-profile client build, cold on every push (v* tags and
+    # main). The arm64 static CLI is `oci-cli-arm64`'s, built beside it.
+    timeout-minutes: 45
     # The mirror's write credentials, on main pushes only (the
     # branch-restricted `mirror-write` environment); see the input mirror
     # steps.
@@ -389,11 +388,9 @@ jobs:
       # the mirror to hold, and its crates come from crates.io.
       CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
       CLI_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli.json
-      CLI_ARM64_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli-arm64.json
     outputs:
       artifact_manifest: ${{ steps.partial.outputs.actual }}
       static_cli_manifest: ${{ steps.static_cli.outputs.actual }}
-      static_cli_arm64_manifest: ${{ steps.static_cli_arm64.outputs.actual }}
     permissions:
       contents: read
       packages: write # push OCI images to ghcr.io on push events
@@ -410,7 +407,7 @@ jobs:
           SERVER_ENCLAVE: ${{ needs.oci.outputs.server_enclave }}
         run: |
           # The authoritative values `oci` produced from the gateway it
-          # built, in place of the workspace copies, so the cli images embed
+          # built, in place of the workspace copies, so the cli image embeds
           # exactly the trust root every other client build embeds.
           printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
@@ -542,49 +539,9 @@ jobs:
             echo '__EIDOLA_EOF__'
           } >> "$GITHUB_OUTPUT"
 
-      - name: Build the arm64 static CLI image
-        # The same client for aarch64-unknown-linux-musl, cross-compiled by
-        # the same StageX toolchain on this runner (every build stage of
-        # oci/eidola-cli-arm64/Containerfile runs on linux/amd64), against
-        # the same server-enclave.json. The image is never pushed and no
-        # manifest row records it: it exists to carry its one file.
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          REPO: ${{ github.repository }}
-          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
-          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
-        run: |
-          # Same cache gating as the `oci` job's Phase 1 (see there): the
-          # promotion PR only.
-          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
-            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          else
-            export CACHE_REGISTRY=""
-          fi
-
-          ./scripts/artifact-manifest.sh build --targets cli-arm64 \
-            --metadata-file "${CLI_ARM64_BAKE_METADATA_FILE}"
-
-      - name: Extract the arm64 static CLI from its image
-        # The same extraction as the amd64 binary's, held to an aarch64
-        # static ELF; below the schema that records it, its partial is empty.
-        id: static_cli_arm64
-        run: |
-          ./scripts/artifact-manifest.sh extract-cli --arch arm64 \
-            --metadata-file "${CLI_ARM64_BAKE_METADATA_FILE}" \
-            --output /tmp/static-cli-arm64-artifact-manifest.json \
-            --artifact-dir /tmp/eidola-release-assets
-          {
-            echo 'actual<<__EIDOLA_EOF__'
-            cat /tmp/static-cli-arm64-artifact-manifest.json
-            echo '__EIDOLA_EOF__'
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Upload the static Linux CLIs
-        # Both architectures' binaries, kept for a tag's `publish-assets`,
-        # which attaches each only once the signed manifest records it and
-        # its hash matches.
+      - name: Upload the static Linux CLI
+        # Kept for a tag's `publish-assets`, which attaches it only once the
+        # signed manifest records it and its hash matches.
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets-linux-cli
@@ -641,6 +598,171 @@ jobs:
           echo ""
           echo "=== Committed manifest ==="
           jq . artifact-manifest.json
+
+      - name: Stop the input mirror proxy and check its record
+        # Fails a mirror-only (v* tag) run that fetched anything the mirror
+        # does not hold, even where BuildKit fell back to docker.io and the
+        # build itself succeeded.
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        run: .github/scripts/input-mirror.sh stop
+
+      - name: Upload the input mirror record
+        if: ${{ always() && steps.input_mirror.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: input-mirror-${{ github.job }}
+          path: |
+            ${{ runner.temp }}/input-mirror/record.jsonl
+            ${{ runner.temp }}/input-mirror/proxy.log
+          if-no-files-found: warn
+          overwrite: true
+
+  oci-cli-arm64:
+    name: Build the arm64 static CLI
+    needs: oci
+    runs-on: ubuntu-24.04
+    # One release-profile cross-build (its own musl and standard library),
+    # cold on every push (v* tags and main). Its own job, beside `oci-cli`,
+    # because each build ends in a long single-threaded link.
+    timeout-minutes: 45
+    # The mirror's write credentials, on main pushes only (the
+    # branch-restricted `mirror-write` environment); see the input mirror
+    # steps.
+    environment: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'mirror-write' || '' }}
+    env:
+      # Every Containerfile URL ADD is fetched through the input mirror proxy.
+      FETCH: http://127.0.0.1:5055/http/
+      # And every crate (oci/cargo-fetch.sh), except on v* tags: a tag's
+      # proxy is mirror-only, crates are not among the inputs a tag requires
+      # the mirror to hold, and its crates come from crates.io.
+      CRATES: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/crates/' || '' }}
+      CLI_ARM64_BAKE_METADATA_FILE: ${{ github.workspace }}/.bake-cli-arm64.json
+    outputs:
+      static_cli_arm64_manifest: ${{ steps.static_cli_arm64.outputs.actual }}
+    permissions:
+      contents: read
+      packages: write # the promotion PR's registry layer cache
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install stamped deploy/gateway/tinfoil-config.yml + recomputed server-enclave.json
+        env:
+          STAMPED_CONFIG: ${{ needs.oci.outputs.stamped_tinfoil_config }}
+          SERVER_ENCLAVE: ${{ needs.oci.outputs.server_enclave }}
+        run: |
+          # The authoritative values `oci` produced from the gateway it
+          # built, in place of the workspace copies, so the arm64 CLI embeds
+          # exactly the trust root every other client build embeds.
+          printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
+          printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
+
+      - name: Build the input mirror proxy
+        # A tool, not a release input: its crates come from crates.io as
+        # Cargo.lock pins them. Built in a step that holds no mirror
+        # credential.
+        run: |
+          rustup show
+          cargo build --locked --release -p eidola-input-mirror
+
+      - name: Start the input mirror proxy
+        # Mirror-only on v* tags; read-write on main pushes, the only runs
+        # granted the mirror-write environment; read-through otherwise. Every
+        # BuildKit pull from docker.io and every Containerfile ADD (FETCH,
+        # above) goes through it (docs/contributing/build-input-mirror.md).
+        id: input_mirror
+        env:
+          MIRROR_S3_ENDPOINT: ${{ vars.MIRROR_S3_ENDPOINT }}
+          MIRROR_S3_BUCKET: ${{ vars.MIRROR_S3_BUCKET }}
+          MIRROR_S3_ACCESS_KEY_ID: ${{ secrets.MIRROR_S3_ACCESS_KEY_ID }}
+          MIRROR_S3_SECRET_ACCESS_KEY: ${{ secrets.MIRROR_S3_SECRET_ACCESS_KEY }}
+        run: .github/scripts/input-mirror.sh start
+
+      - name: Set up Docker Buildx # zizmor: ignore[cache-poisoning]
+        # Same pinned buildx and BuildKit as the `oci` job, for the same
+        # reasons (see there).
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.31.1
+          platforms: linux/amd64
+          cache-binary: false
+          driver-opts: |
+            image=moby/buildkit:v0.28.0@sha256:60bfb07e39a6e524e78e6c4723114902c6b61ee36714493e357e39861bea753b
+            network=host
+          # docker.io pulls go to the input mirror proxy first (BuildKit falls
+          # back to docker.io itself when it fails; the proxy's record is what
+          # holds a tag to the mirror). Host networking lets the daemon reach
+          # the proxy on 127.0.0.1.
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["127.0.0.1:5055"]
+            [registry."127.0.0.1:5055"]
+              http = true
+
+      - name: Log in to GHCR
+        # Same gating as the `oci` job.
+        if: github.event_name == 'push' || (github.event.pull_request.head.ref == 'next' && github.event.pull_request.head.repo.full_name == github.repository)
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build the arm64 static CLI image
+        # The client `oci-cli` builds, for aarch64-unknown-linux-musl,
+        # cross-compiled by the same StageX toolchain on this runner (every
+        # build stage of oci/eidola-cli-arm64/Containerfile runs on
+        # linux/amd64), against the same server-enclave.json. The image is
+        # never pushed and no manifest row records it: it exists to carry its
+        # one file.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.repository }}
+          PR_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          # Same cache gating as the `oci` job's Phase 1 (see there): the
+          # promotion PR only.
+          if [[ "${EVENT_NAME}" == "pull_request" ]] && [[ "${PR_HEAD_REF}" == "next" ]] && [[ "${PR_HEAD_REPO}" == "${REPO}" ]]; then
+            export CACHE_REGISTRY="ghcr.io/$(echo "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          else
+            export CACHE_REGISTRY=""
+          fi
+
+          ./scripts/artifact-manifest.sh build --targets cli-arm64 \
+            --metadata-file "${CLI_ARM64_BAKE_METADATA_FILE}"
+
+      - name: Extract the arm64 static CLI from its image
+        # The same extraction as `oci-cli`'s amd64 binary, held to an
+        # aarch64 static ELF; below the schema that records it, its partial
+        # is empty.
+        id: static_cli_arm64
+        run: |
+          ./scripts/artifact-manifest.sh extract-cli --arch arm64 \
+            --metadata-file "${CLI_ARM64_BAKE_METADATA_FILE}" \
+            --output /tmp/static-cli-arm64-artifact-manifest.json \
+            --artifact-dir /tmp/eidola-release-assets
+          {
+            echo 'actual<<__EIDOLA_EOF__'
+            cat /tmp/static-cli-arm64-artifact-manifest.json
+            echo '__EIDOLA_EOF__'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload the arm64 static CLI
+        # Kept for a tag's `publish-assets`, which attaches it only once the
+        # signed manifest records it and its hash matches.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-linux-cli-arm64
+          path: /tmp/eidola-release-assets
+          if-no-files-found: error
+          # A job re-run reaches the original failure instead of dying on the
+          # artifact this attempt already uploaded.
+          overwrite: true
 
       - name: Stop the input mirror proxy and check its record
         # Fails a mirror-only (v* tag) run that fetched anything the mirror
@@ -1990,6 +2112,7 @@ jobs:
       - guard
       - oci
       - oci-cli
+      - oci-cli-arm64
       - oci-engine
       - oci-billing
       - engine-enclaves
@@ -2066,7 +2189,7 @@ jobs:
           OCI_MANIFEST: ${{ needs.oci.outputs.artifact_manifest }}
           CLI_MANIFEST: ${{ needs.oci-cli.outputs.artifact_manifest }}
           STATIC_CLI_MANIFEST: ${{ needs.oci-cli.outputs.static_cli_manifest }}
-          STATIC_CLI_ARM64_MANIFEST: ${{ needs.oci-cli.outputs.static_cli_arm64_manifest }}
+          STATIC_CLI_ARM64_MANIFEST: ${{ needs.oci-cli-arm64.outputs.static_cli_arm64_manifest }}
           ENGINE_MANIFEST: ${{ needs.oci-engine.outputs.artifact_manifest }}
           BILLING_MANIFEST: ${{ needs.oci-billing.outputs.artifact_manifest }}
           APPLE_MANIFEST: ${{ needs.apple.outputs.artifact_manifest }}
@@ -2197,12 +2320,12 @@ jobs:
           # Post a REQUEST_CHANGES review with all three expected files.
           # The oci job built the gateway, stamped its digest into
           # deploy/gateway/tinfoil-config.yml and recomputed the enclave;
-          # oci-cli and apple built the cli against that — so the three files
-          # below form an internally-consistent set: committing them
-          # verbatim is guaranteed to pass the next CI run. We avoid
-          # line-level suggestions because GitHub's UI cannot apply them
-          # when the diff contains deleted-and-replaced lines, which
-          # happens on virtually every manifest update.
+          # oci-cli, oci-cli-arm64 and apple built the cli against that —
+          # so the three files below form an internally-consistent set:
+          # committing them verbatim is guaranteed to pass the next CI run.
+          # We avoid line-level suggestions because GitHub's UI cannot
+          # apply them when the diff contains deleted-and-replaced lines,
+          # which happens on virtually every manifest update.
           BODY=$(printf '**Artifact Manifest Update Required**\n\nCI built the server, stamped its digest into `deploy/gateway/tinfoil-config.yml`, recomputed the enclave, then built the cli (OCI + macOS) against that. The three files below are the result and are internally consistent — committing them verbatim will pass the next CI run. Locally, `just update-manifest` produces the same set.\n\n`deploy/gateway/tinfoil-config.yml`:\n\n```yaml\n%s\n```\n\n`releases/trust/server-enclave.json`:\n\n```json\n%s\n```\n\n`artifact-manifest.json`:\n\n```json\n%s\n```' "$STAMPED_CONFIG" "$SERVER_ENCLAVE_FORMATTED" "$MANIFEST_FORMATTED")
 
           jq -n \
@@ -2413,6 +2536,7 @@ jobs:
       - guard
       - oci
       - oci-cli
+      - oci-cli-arm64
       - oci-engine
       - oci-billing
       - provider-cross-check
