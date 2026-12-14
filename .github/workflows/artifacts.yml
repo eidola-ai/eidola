@@ -20,7 +20,7 @@ permissions: {}
 jobs:
   # ── Guard: gate the expensive chain (cheap ubuntu runner) ───────────────────
   # `pull_request: [main]` would otherwise fire the full Build & Verify chain
-  # (OCI builds + a self-hosted macOS Nix build) on *every* PR opened against
+  # (OCI builds + a macOS Nix build) on *every* PR opened against
   # `main`, including stray or fork PRs that enforce-branching-strategy.yml will
   # immediately retarget onto `next`. This cheap gate fails fast for any PR whose
   # head is not this repo's `next`; the downstream jobs all chain off `oci` via
@@ -59,7 +59,7 @@ jobs:
           echo "::error::Build & Verify Artifacts runs only for this repo's 'next' -> 'main' promotion PR (got head '${HEAD_REPO}:${HEAD_REF}'). Failing fast to avoid the expensive OCI + macOS build; Enforce Branching Strategy will retarget this PR onto next."
           exit 1
 
-  # ── The trust root: server images + enclave recompute (cheap ubuntu runner) ─
+  # ── The trust root: server images + enclave recompute (Namespace runner) ────
   # Mirrors the local `just update-manifest` flow so every downstream
   # consumer (the cli images, the apple, linux and mobile client builds,
   # artifact-manifest verification) sees a single coherent trust root
@@ -83,7 +83,11 @@ jobs:
   oci:
     name: Build server OCI images + recompute enclave
     needs: guard
-    runs-on: ubuntu-24.04
+    # Namespace's 8-vCPU, 16 GB (plus 32 GB swap) profile, as for every
+    # long build in this workflow; `container.privileged` gives Nix the
+    # kernel namespaces its sandbox needs. Signing and short jobs stay on
+    # GitHub-hosted runners.
+    runs-on: namespace-profile-eidola-bench-8x16;container.privileged=true
     # A release-profile gateway build, cold on every push (v* tags and
     # main), then the enclave measurement.
     timeout-minutes: 45
@@ -373,7 +377,7 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
-  # ── Phase 4: the cli images (cheap ubuntu runner) ──────────────────────────
+  # ── Phase 4: the cli images (Namespace runners) ────────────────────────────
   # The cli OCI image, built against the trust root `oci` produced (its
   # Containerfile COPYs releases/trust/server-enclave.json into its build
   # context, so the cli is hardcoded against the enclave the actually-built
@@ -384,7 +388,7 @@ jobs:
   oci-cli:
     name: Build the cli image
     needs: oci
-    runs-on: ubuntu-24.04
+    runs-on: namespace-profile-eidola-bench-8x16;container.privileged=true
     # One release-profile client build, cold on every push (v* tags and
     # main). The arm64 static CLI is `oci-cli-arm64`'s, built beside it.
     timeout-minutes: 45
@@ -642,7 +646,7 @@ jobs:
   oci-cli-arm64:
     name: Build the arm64 static CLI
     needs: oci
-    runs-on: ubuntu-24.04
+    runs-on: namespace-profile-eidola-bench-8x16;container.privileged=true
     # One release-profile cross-build (its own musl and standard library),
     # cold on every push (v* tags and main). Its own job, beside `oci-cli`,
     # because each build ends in a long single-threaded link.
@@ -814,7 +818,7 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
-  # ── The inference node's image (cheap ubuntu runner, long build) ────────────
+  # ── The inference node's image (Namespace runner, long build) ───────────────
   # Its own job because nothing in the `oci` chain consumes it and its build
   # is the longest of the images. One bake builds two: the GPU kernel image
   # (Nix, fetching the pinned CUDA toolkit) and the node's StageX image, which
@@ -827,7 +831,7 @@ jobs:
   oci-engine:
     name: Build the inference node image
     needs: guard
-    runs-on: ubuntu-24.04
+    runs-on: namespace-profile-eidola-bench-8x16;container.privileged=true
     timeout-minutes: 150
     # The mirror's write credentials, on main pushes only (the
     # branch-restricted `mirror-write` environment); see the input mirror
@@ -1044,7 +1048,7 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
-  # ── The billing images (cheap ubuntu runner) ──────────────────────────────
+  # ── The billing images (Namespace runner) ─────────────────────────────────
   # The account service's image (the account API and the Stripe webhook
   # receiver) and the billing worker's (with the private support commands),
   # one static binary each, built side by side in one bake and pushed exactly
@@ -1059,7 +1063,7 @@ jobs:
   oci-billing:
     name: Build the billing images
     needs: guard
-    runs-on: ubuntu-24.04
+    runs-on: namespace-profile-eidola-bench-8x16;container.privileged=true
     # Release-profile static builds, cold on every push (v* tags and main).
     timeout-minutes: 60
     # The mirror's write credentials, on main pushes only (the
@@ -1458,7 +1462,7 @@ jobs:
             --output "$RUNNER_TEMP/engine-enclaves.json"
           diff -u releases/trust/engine-enclaves.json "$RUNNER_TEMP/engine-enclaves.json"
 
-  # ── Shipped crates' tests, built as they ship (cheap ubuntu runner) ─────────
+  # ── Shipped crates' tests, built as they ship (Namespace runner) ────────────
   # rust-checks runs one workspace-wide `cargo test`, and Cargo compiles each
   # shared dependency once with every feature any workspace member enables. A
   # release image builds its crate alone (`cargo build -p <crate>`), with only
@@ -1471,7 +1475,7 @@ jobs:
   shipped-crate-tests:
     name: Test shipped crates as they are built
     needs: guard
-    runs-on: ubuntu-24.04
+    runs-on: namespace-profile-eidola-bench-8x16;container.privileged=true
     timeout-minutes: 90
     permissions:
       contents: read
@@ -1532,19 +1536,16 @@ jobs:
         run: cargo test --locked -p eidola-server-accounts -p eidola-billing-worker -p eidola-billing
 
   # ── Apple (expensive macOS runner) ───────────────────────────────────────────
-  # This uses https://github.com/khoi/sand to provision a runner from a known image:
-  # ghcr.io/cirruslabs/macos-tahoe-xcode@sha256:a914e5b3fc1197d61832009778a77ca30717314fd32702cfdf90a42f2c279ea3
   apple:
     name: Apple builds
     needs: oci
-    runs-on: self-hosted # zizmor: ignore[self-hosted-runner] -- macOS Nix universal-binary builds require an Apple-silicon runner
+    # Namespace's 6-vCPU, 14 GB Apple-silicon macOS profile.
+    runs-on: namespace-profile-eidola-bench-macos-6x14
     # A from-source build of both the cli and the GUI (gpui is a large dep
     # tree) — the cold-cache case, and every v* tag run, which skips the
-    # project cache below — takes about 20 minutes on an idle host and
-    # well over an hour when the host is busy. 180 minutes leaves a tag
-    # run room to finish on a shared host; warm runs typically finish in
-    # <10.
-    timeout-minutes: 180
+    # project cache below — takes about 40 minutes on this profile, which
+    # it keeps fully busy and close to its memory.
+    timeout-minutes: 90
     # Only main pushes acquire write credentials, the Cachix token and the
     # build-input mirror's, gated by the branch-restricted `mirror-write`
     # environment in repo settings — that push is what warms both. v* tag
@@ -1695,7 +1696,7 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
-  # ── Linux GUI (cheap ubuntu runner, Nix) ─────────────────────────────────────
+  # ── Linux GUI (Namespace runner, Nix) ────────────────────────────────────────
   # The GUI's Linux release artifact is Nix-built (glibc dynamic binary; see
   # flake.nix's eidola-gui-linux-nix for why it can't be a static musl OCI
   # artifact like the server/cli). Mirrors the apple job: install the
@@ -1704,7 +1705,7 @@ jobs:
   linux-gui:
     name: Linux GUI build
     needs: oci
-    runs-on: ubuntu-24.04
+    runs-on: namespace-profile-eidola-bench-8x16;container.privileged=true
     # 120 minutes covers a cold cachix miss (gpui is a large dep tree);
     # warm runs typically finish in a few minutes.
     timeout-minutes: 120
@@ -2006,7 +2007,7 @@ jobs:
   # invalid head (Guard failed, the builds skipped) at the cost of a few
   # seconds of an ubuntu runner, red after any failed, skipped or cancelled
   # job, and cancelled (never green) if it is itself cancelled.
-  # ── The mobile app (cheap ubuntu runner) ───────────────────────────────────
+  # ── The mobile app (Namespace runner) ──────────────────────────────────────
   # The release app bundle, built in the pinned StageX toolchain
   # (oci/eidola-mobile-bundle/Containerfile) against the trust root the `oci`
   # job stamped, as the client images are; then the Android shell's unsigned
@@ -2020,7 +2021,7 @@ jobs:
   mobile:
     name: Mobile bundle + Android shell
     needs: oci
-    runs-on: ubuntu-24.04
+    runs-on: namespace-profile-eidola-bench-8x16;container.privileged=true
     # One cold wasm32 release build (its standard library and the
     # wasm-bindgen CLI first; 6 to 9 minutes cold on an emulating x86-64
     # builder, which a native runner beats), then the APK, about a minute.

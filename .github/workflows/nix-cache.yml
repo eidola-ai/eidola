@@ -32,7 +32,7 @@ permissions:
 jobs:
   macos:
     name: macOS packages
-    runs-on: self-hosted # zizmor: ignore[self-hosted-runner] -- the artifacts workflow's macOS Nix builds run on the same Apple-silicon runner
+    runs-on: self-hosted # zizmor: ignore[self-hosted-runner] -- macOS Nix universal-binary builds require an Apple-silicon runner
     timeout-minutes: 90
     environment: cachix-write
     permissions:
