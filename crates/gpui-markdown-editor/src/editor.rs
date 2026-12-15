@@ -164,12 +164,27 @@ actions!(
 );
 
 /// Cap on the number of undo entries retained. Each entry is a full
-/// pre-edit [`EditorState`] snapshot (markdown + selection); the buffers
-/// this editor hosts (chat composer, inline posts) are small, so a few
-/// hundred whole-document snapshots is a negligible memory cost while
-/// still bounding a pathological session. The oldest entry is dropped
-/// (FIFO) once the stack exceeds this.
+/// pre-edit [`EditorState`] snapshot (markdown + selection). The oldest
+/// entry is dropped (FIFO) once the stack exceeds this or
+/// [`MAX_HISTORY_BYTES`].
 const MAX_HISTORY: usize = 256;
+
+/// Cap on the markdown bytes the undo snapshots hold together, so a large
+/// document keeps fewer steps instead of [`MAX_HISTORY`] copies of itself.
+/// The newest step is always kept.
+const MAX_HISTORY_BYTES: usize = 128 << 20;
+
+/// Drop the oldest snapshots of `stack` until at most `max_entries` remain
+/// and their markdown totals at most `max_bytes`, always keeping the newest.
+fn trim_history(stack: &mut Vec<EditorState>, max_entries: usize, max_bytes: usize) {
+    let mut held: usize = stack.iter().map(|s| s.markdown.len()).sum();
+    let mut oldest = 0;
+    while stack.len() - oldest > 1 && (stack.len() - oldest > max_entries || held > max_bytes) {
+        held -= stack[oldest].markdown.len();
+        oldest += 1;
+    }
+    stack.drain(..oldest);
+}
 
 /// Which wrapped display row a caret sitting EXACTLY on a soft-wrap boundary
 /// belongs to. The same byte offset is both the end of one wrapped row and the
@@ -438,7 +453,8 @@ pub struct MarkdownEditorState {
     /// oldest at the front. Every buffer-mutating edit pushes the state
     /// *before* the edit (unless it coalesces into the previous typing
     /// run — see [`coalesce_anchor`](Self::coalesce_anchor)). `undo`
-    /// pops the top back into `state`. Capped at [`MAX_HISTORY`].
+    /// pops the top back into `state`. Capped at [`MAX_HISTORY`] entries
+    /// and [`MAX_HISTORY_BYTES`].
     undo_stack: Vec<EditorState>,
     /// Redo history — states popped off `state` by `undo`, newest on
     /// top. `redo` pops the top back into `state`. Cleared on any fresh
@@ -1426,9 +1442,7 @@ impl MarkdownEditorState {
         };
         if !coalesce {
             self.undo_stack.push(before);
-            if self.undo_stack.len() > MAX_HISTORY {
-                self.undo_stack.remove(0);
-            }
+            trim_history(&mut self.undo_stack, MAX_HISTORY, MAX_HISTORY_BYTES);
         }
         // A coalescing type extends the existing top entry (the snapshot
         // from the start of the run) — we simply don't push a new one.
@@ -3230,7 +3244,33 @@ pub fn init(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{line_range_at, word_range_at};
+    use super::{line_range_at, trim_history, word_range_at};
+    use crate::EditorState;
+
+    #[test]
+    fn history_keeps_the_newest_steps_within_both_caps() {
+        let stack = |sizes: &[usize]| -> Vec<EditorState> {
+            sizes
+                .iter()
+                .map(|&n| EditorState::with_markdown("x".repeat(n)))
+                .collect()
+        };
+        let sizes = |stack: &[EditorState]| -> Vec<usize> {
+            stack.iter().map(|s| s.markdown.len()).collect()
+        };
+
+        let mut s = stack(&[1, 2, 3, 4]);
+        trim_history(&mut s, 3, 100);
+        assert_eq!(sizes(&s), [2, 3, 4], "the entry cap drops the oldest");
+
+        let mut s = stack(&[40, 40, 40]);
+        trim_history(&mut s, 10, 100);
+        assert_eq!(sizes(&s), [40, 40], "the byte cap drops the oldest");
+
+        let mut s = stack(&[500]);
+        trim_history(&mut s, 10, 100);
+        assert_eq!(sizes(&s), [500], "the newest step stays, however large");
+    }
 
     #[test]
     fn word_range_selects_the_alphanumeric_run() {
