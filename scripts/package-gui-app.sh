@@ -61,7 +61,12 @@ cp "$EXECUTABLE" "$APP_DIR/Contents/MacOS/Eidola"
 # `eidola` would be the same file as `Eidola` above.
 cp "$CLI" "$APP_DIR/Contents/MacOS/eidola-cli"
 
-cp "$REPO_ROOT/crates/eidola-gui/Support/Info.plist" "$APP_DIR/Contents/"
+# The Info.plist, with the workspace version in place of its 0.0.0
+# placeholder, as the Nix-built release bundle has it.
+PLIST="$REPO_ROOT/crates/eidola-gui/Support/Info.plist"
+VERSION="$(python3 "$REPO_ROOT/scripts/workspace-version.py")"
+grep -q '<string>0.0.0</string>' "$PLIST" || { echo "error: $PLIST has no 0.0.0 placeholder" >&2; exit 1; }
+sed "s|<string>0\.0\.0</string>|<string>$VERSION</string>|g" "$PLIST" >"$APP_DIR/Contents/Info.plist"
 
 # App icon. Committed, generated from the vector master by `just update-brand`
 # (see brand/AGENTS.md). The .icns matches CFBundleIconFile (pre-Tahoe);

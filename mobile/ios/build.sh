@@ -38,8 +38,12 @@ else
   SDK=(-sdk iphonesimulator -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO)
   PRODUCTS="$CONFIG-iphonesimulator"
 fi
+# The project's versions are the placeholder 0.0.0; the build carries the workspace version in
+# Cargo.toml, as both the marketing version and the build number.
+VERSION="$(python3 "$HERE/../../scripts/workspace-version.py")"
 xcodebuild -project "$HERE/EidolaShell.xcodeproj" -scheme EidolaShell -configuration "$CONFIG" \
-  -derivedDataPath "$HERE/build/DerivedData" "${SDK[@]}" -quiet build
+  -derivedDataPath "$HERE/build/DerivedData" "${SDK[@]}" \
+  MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$VERSION" -quiet build
 echo "app:    $HERE/build/DerivedData/Build/Products/$PRODUCTS/EidolaShell.app"
 echo "bundle: $BUNDLE"
 echo "digest: $DIGEST"

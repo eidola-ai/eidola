@@ -71,6 +71,8 @@
 
         # Parse workspace Cargo.toml to get member patterns
         workspaceCargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+        # The release version, as the clients report it (scripts/workspace-version.py).
+        workspaceVersion = workspaceCargoToml.workspace.package.version;
         memberPatterns = workspaceCargoToml.workspace.members or [ ];
 
         # Expand member patterns (handles both explicit paths and globs like "crates/*")
@@ -1313,8 +1315,10 @@ with open(path, "wb") as f:
                 # Static bundle resources. Info.plist is referenced as a
                 # direct path (outside the filtered cargo source) so its
                 # content participates in the derivation hash — any edit
-                # invalidates the cached build.
-                cp ${./crates/eidola-gui/Support/Info.plist} "$APP/Contents/Info.plist"
+                # invalidates the cached build. Its two version strings are
+                # the placeholder 0.0.0, replaced with the workspace version.
+                substitute ${./crates/eidola-gui/Support/Info.plist} "$APP/Contents/Info.plist" \
+                  --replace-fail '<string>0.0.0</string>' '<string>${workspaceVersion}</string>'
                 chmod -w "$APP/Contents/Info.plist"
 
                 # The app icon. AppIcon.icns matches CFBundleIconFile
@@ -1805,7 +1809,7 @@ with open(path, "wb") as f:
           }
           .${system} or null;
 
-        debVersion = workspaceCargoToml.workspace.package.version;
+        debVersion = workspaceVersion;
 
         # The installed tree, exactly as it lands on the host.
         #

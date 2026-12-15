@@ -6,54 +6,54 @@
       "type": "oci"
     },
     "eidola-cli": {
-      "digest": "sha256:e44d8d8ad96207ba7f816fae3c7543dc2d8b4276cd78cd4c6bb4a94d486cb646",
+      "digest": "sha256:7e1678e021ce9a343dcbdb383ad18a5a2881220325b01863e4aa4badadc27042",
       "platform": "linux/amd64",
       "type": "oci"
     },
     "eidola-cli-linux-static-amd64": {
       "platform": "linux/amd64",
-      "sha256": "sha256:59e843e9d47365a50c51bb378f3ca89fae476ed0a3a1c035a50e023f344895b4",
+      "sha256": "sha256:0c0f4dce1dd1d3fd031907d44dfcb586454aa6343cabee6ada7e1983f7c1168e",
       "type": "file"
     },
     "eidola-cli-linux-static-arm64": {
       "platform": "linux/arm64",
-      "sha256": "sha256:a6f218b3c34b71fbe5c0f5a0e2396e094c937763791e312e24f6b3b7d5b2e620",
+      "sha256": "sha256:fcda27847c64b20d4686c3146f5475137278e9d7d5b7c41aaae04609024199e5",
       "type": "file"
     },
     "eidola-gui-linux-deb-amd64": {
       "platform": "linux/amd64",
-      "sha256": "sha256:d464f1406684385d149e0dc8949e65fbc94d30c35e8f2feb95728e402704dc45",
+      "sha256": "sha256:e3751d5c0fd707a3f932f9a875ab586c3e1c8df18e512f9212f7175566c1e898",
       "type": "file"
     },
     "eidola-gui-linux-deb-arm64": {
       "platform": "linux/arm64",
-      "sha256": "sha256:05845a549ab1dd251dfe8a00c481582205e707688990fc7c33158ebcc04625af",
+      "sha256": "sha256:c4659a31d6514e8fd9e3dbf01b59fd647905dab901f406ef60f34046026265e2",
       "type": "file"
     },
     "eidola-gui-linux-nix-amd64": {
-      "archiveSha256": "sha256:d688eca277d46733b809249d743bfdafd6e3caf59eea88303f13fa459a194ac0",
-      "narHash": "sha256-8ir79lF1Wp9uXXlC3mOlsQzlwqzZwL7OkJW8w20Jync=",
+      "archiveSha256": "sha256:780709c69f8eb73983489ee371d1d4441124f9d22215e0dd86e25248ddb97598",
+      "narHash": "sha256-GGrU15G7lC0Kexd2WISkTIVDISYbVzPeiwtMJoAwAoo=",
       "platform": "linux/amd64",
       "type": "nix"
     },
     "eidola-gui-macos-universal": {
-      "archiveSha256": "sha256:11aecb2e14ec182f8a91f5752068e48ffaaf53e3ba7542daed88245be0ec75cb",
-      "narHash": "sha256-pHgE3KIy8Tw32zNxVra37TPhEdnQvp1tIKWWiCLlc8g=",
+      "archiveSha256": "sha256:905431be49d45e151c3382a75be1e55411a4d3aff41fd5f97706092ab91dc1ee",
+      "narHash": "sha256-uVOFkZGlpHEieH2oKLT6eH3urdvMKJLVHaCzReIwcw8=",
       "platform": "darwin/universal",
       "type": "nix"
     },
     "eidola-gui-macos-universal-zip": {
       "platform": "darwin/universal",
-      "sha256": "sha256:284b38f59766b9a8970b83202d1203de8f0a5d096a40355d3d871249a184e23a",
+      "sha256": "sha256:8e42e3599846082f3556172acd3bac95b5d8e5fb7ca53ca54741d26db77d880b",
       "type": "file"
     },
     "eidola-mobile-android-apk": {
       "platform": "android/universal",
-      "sha256": "sha256:6a044288f650be6d496931e7239749158bb9a945ac85b4df66e00724b0b6a8e6",
+      "sha256": "sha256:d186a69ba81cb8eb96017768840bdcc6f284fa51bb5a343e4f5e526691ef2f68",
       "type": "file"
     },
     "eidola-mobile-bundle": {
-      "digest": "sha256:9c38379258eefb14d77da2ab7f2f339dd9edff0d6f7d29838d5f638728785898",
+      "digest": "sha256:d19a778d79d8b7b18cd19655d568af54e05fb3afad4e1d8ab9f1b125badb9d9b",
       "files": [
         {
           "path": "app.css",
@@ -67,13 +67,13 @@
         },
         {
           "path": "eidola_mobile.js",
-          "sha256": "sha256:5294e1abe31bc1694fc0ede758c0d6b32678d9445ac706849b87652e8830f7da",
+          "sha256": "sha256:8691bce9d7973bf9da0012b671e63b88694f2e6946cd5da4e8d89dec52436dc2",
           "size": 170346
         },
         {
           "path": "eidola_mobile_bg.wasm",
-          "sha256": "sha256:5e149d4fccc8e77902da7d637f6230f8a19ab843295871b3c59d7a8351b319e0",
-          "size": 41954773
+          "sha256": "sha256:fd6d557a362f73c6fc368c49c78a296ec9aa99462e33a58669f67cd9b9b89e7d",
+          "size": 41977670
         },
         {
           "path": "index.html",
@@ -82,27 +82,27 @@
         },
         {
           "path": "licences.json",
-          "sha256": "sha256:7a7799ae26a24879fec8c9c482abdba4a2619daedc24644c230f78ea508736dd",
+          "sha256": "sha256:4fb021c1d70f505c0f30c1a8bc0f35a7a812ecdd2026925e4e289ee952c73200",
           "size": 990012
         },
         {
-          "path": "snippets/eidola-mobile-bb50b38d3eef0824/js/bridge.js",
+          "path": "snippets/eidola-mobile-e0fe4893cc1c1c72/js/bridge.js",
           "sha256": "sha256:daa39efbfe60f7506e8132c42fc6925e3285cb6bc501cc127d97e6316368087e",
           "size": 1582
         },
         {
-          "path": "snippets/eidola-mobile-bb50b38d3eef0824/js/nav.js",
+          "path": "snippets/eidola-mobile-e0fe4893cc1c1c72/js/nav.js",
           "sha256": "sha256:15f9d92393b7d66ce9eef0f53c1b26abcbd87558fb802d5213972a084b3b9378",
           "size": 1125
         },
         {
-          "path": "snippets/eidola-mobile-bb50b38d3eef0824/js/page.js",
+          "path": "snippets/eidola-mobile-e0fe4893cc1c1c72/js/page.js",
           "sha256": "sha256:e126ba9f8c76bef20972e00a445766ec67f8ebdeab517d62cc22b629a383f63e",
           "size": 1320
         }
       ],
       "platform": "webview/wasm32",
-      "sha256": "sha256:26d7b31be09cec1cfe6a5e33ddd2705433f74c783ce33c2d8d834c702fe18723",
+      "sha256": "sha256:260ed169cda5fb2022449182bca3fd31ed18bbf4b3f2ad738a88ae4d88b814f5",
       "type": "bundle"
     },
     "eidola-postgres": {
@@ -111,31 +111,34 @@
       "type": "oci"
     },
     "eidola-server": {
-      "digest": "sha256:edc60931966e8b3e411a9fd65cf9a124f7aed5a0b1f71a3338a92a2ea458c1f3",
+      "digest": "sha256:694d5691601229ece2b92a22acc3cedf8603f9fd239e28210868b101c87541be",
       "platform": "linux/amd64",
       "type": "oci"
     },
     "eidola-server-accounts": {
-      "digest": "sha256:34b3b4be7214219f20f4d4ad29f9bc2ee3ffc882f7a50862cdeebd5717ae2c14",
+      "digest": "sha256:5600f673c293c89c05b39e692783d42c00d29877954a25e0fdaed28ff59dfeda",
       "platform": "linux/amd64",
       "type": "oci"
     },
     "eidola-server-engine": {
-      "digest": "sha256:b6ece84c972a2cf91ea355a78624a1e66743ecc235667f5ae47e87fa4dc89e91",
+      "digest": "sha256:81b9ec82b896bf1dccefea901f6499a9db7b58c0ba7491333446819228002526",
       "platform": "linux/amd64",
       "type": "oci"
     }
   },
   "enclave": {
-    "cvm_version": "0.15.6@sha256:4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d",
-    "igvm_sha256": "42fff5214bf3efb3916d79eb7d4aaa6dc0fb29d66c756329b3f8244d553d78d6",
+    "cvm_version": "0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4",
+    "igvm_sha256": "d93be863e3ade3f813d74162b0031d3b976d51b38924928aa5ff998002e9d340",
     "sev_snp": {
       "guest_policy": "0x30133",
-      "host_data": "53da4f41a2ffdc3e3296980b4224decd7aea79e3b85536f2c624c87337cbae56",
-      "measurement": "34980d382ad1235b0d5a6a2da6c99d384c787445e9436f46dc348ce4f62a001e551c073acd691c6926da0b70c20202a7"
+      "host_data": "fa3103187c32d2f0e2761d5bf2a450e31132ff1eadf8c4526bee97f2c02811bb",
+      "measurement": "f0fe0afafc6896108c0e0f8b102297fd0cf7d1181b629a6b6e8f2326f23e310606dcd02127a6658acf96afaf9661f365"
     }
   },
-  "previous_release": null,
+  "previous_release": {
+    "git_commit": "3232a343ab1ddc67c9ae2b6ed59e6237a7937bad",
+    "version": "0.1.0"
+  },
   "privacy_guarantees_sha256": "8baa5bda7a718667c1b522a1187bbaaa51b34d58ca010974eacb78b590beaf86",
   "schema_version": 7,
   "update_policy_sha256": "7f4281584fea491f769b1b8d4c3affc8f42e4364dc28a625fd8e25029ff2a2a8"
