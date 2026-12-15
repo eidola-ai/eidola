@@ -3549,6 +3549,7 @@ dependencies = [
  "tokio-postgres",
  "tower",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "utoipa",
  "utoipa-axum",

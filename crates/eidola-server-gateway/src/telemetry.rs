@@ -38,57 +38,14 @@ use std::time::Duration;
 
 use eidola_common::env::Env;
 use eidola_telemetry::OtlpConfig;
+use eidola_telemetry::trace::ClientDirectedSampler;
 use opentelemetry::KeyValue;
-use opentelemetry::trace::{Link, SpanKind, TraceContextExt, TraceId, TracerProvider as _};
+use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::trace::{SamplingDecision, SamplingResult, ShouldSample, SpanProcessor};
+use opentelemetry_sdk::trace::SpanProcessor;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-
-/// Sampler that records every span in process and exports only those whose
-/// trace was explicitly requested.
-///
-/// - `RecordOnly` for a trace with no sampled parent. The span is built and
-///   run through the processors, so the aggregator sees it, but its sampled
-///   flag stays clear and the exporting processor drops it. This is *not*
-///   `Drop`, which produces a non-recording span: `on_end` would never fire
-///   and every aggregate would read zero.
-/// - `RecordAndSample` when the parent context is already sampled. Middleware
-///   installs a sampled remote parent for a request carrying a `traceparent`
-///   that asks to be sampled; every child span then inherits it, so such a
-///   request exports its whole tree rather than a disconnected fragment.
-///
-/// The sampler never promotes a trace on its own — it propagates the decision
-/// middleware made, which keeps that decision in one place.
-#[derive(Debug, Clone)]
-pub struct ClientDirectedSampler;
-
-impl ShouldSample for ClientDirectedSampler {
-    fn should_sample(
-        &self,
-        parent_context: Option<&opentelemetry::Context>,
-        _trace_id: TraceId,
-        _name: &str,
-        _span_kind: &SpanKind,
-        _attributes: &[KeyValue],
-        _links: &[Link],
-    ) -> SamplingResult {
-        let parent_sampled = parent_context
-            .map(|cx| cx.span().span_context().is_sampled())
-            .unwrap_or(false);
-
-        SamplingResult {
-            decision: if parent_sampled {
-                SamplingDecision::RecordAndSample
-            } else {
-                SamplingDecision::RecordOnly
-            },
-            attributes: Vec::new(),
-            trace_state: Default::default(),
-        }
-    }
-}
 
 /// Span processor that converts finished spans into metrics and discards them.
 ///
@@ -939,25 +896,6 @@ mod tests {
         }
     }
 
-    /// With no parent — the shape of every ordinary request — the decision
-    /// must be `RecordOnly`. That is load-bearing and easy to break by
-    /// reaching for the more obvious `AlwaysOff`, which yields `Drop`: spans
-    /// become non-recording, `on_end` never fires, and every aggregate
-    /// silently reads zero. It would look like "tracing is off" rather than
-    /// "the metrics are broken".
-    #[test]
-    fn unauthorized_requests_record_without_sampling() {
-        let result = ClientDirectedSampler.should_sample(
-            None,
-            TraceId::from_bytes([1; 16]),
-            "http.request",
-            &SpanKind::Server,
-            &[],
-            &[],
-        );
-        assert_eq!(result.decision, SamplingDecision::RecordOnly);
-    }
-
     /// An unknown span name must land on a shared bucket, never mint a label
     /// of its own — that is what bounds the cardinality of `SPAN_DURATION`.
     #[test]
@@ -992,7 +930,9 @@ mod tests {
     /// ambient context again.
     #[test]
     fn exported_logs_carry_no_trace_context() {
-        use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceState};
+        use opentelemetry::trace::{
+            SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+        };
         use opentelemetry_sdk::logs::InMemoryLogExporter;
         use tracing_opentelemetry::OpenTelemetrySpanExt;
 

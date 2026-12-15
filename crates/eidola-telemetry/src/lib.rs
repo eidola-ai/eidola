@@ -12,9 +12,10 @@
 //!   export timeouts, in milliseconds
 //!
 //! Everything else the SDK would read from the environment by itself is set
-//! explicitly ([`OtlpConfig`]). What a server records — its instruments, its
-//! sampler, which signals it exports — stays with that server; this crate
-//! only builds the exporters and providers.
+//! explicitly ([`OtlpConfig`]). What a server records — its instruments and
+//! which signals it exports — stays with that server; this crate builds the
+//! exporters and providers, and holds the one rule by which any server
+//! exports a trace ([`trace`]).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -24,6 +25,8 @@ use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
+
+pub mod trace;
 
 /// How often metrics are exported: each export covers this interval, so it is the
 /// finest time resolution any exported metric has.

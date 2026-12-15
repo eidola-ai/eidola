@@ -1,18 +1,32 @@
-//! OpenTelemetry for the account service: metrics and logs over OTLP, enabled
-//! when `OTEL_EXPORTER_OTLP_ENDPOINT` is set and not empty, read under the
-//! process's prefix like every other variable (`eidola_telemetry::OtlpConfig`
-//! lists the rest).
-//!
-//! No traces are exported: a span per request would carry each account's
-//! request timing for no signal the counters below do not already give.
+//! OpenTelemetry for the account service: metrics, logs and client-directed
+//! traces over OTLP, enabled when `OTEL_EXPORTER_OTLP_ENDPOINT` is set and not
+//! empty, read under the process's prefix like every other variable
+//! (`eidola_telemetry::OtlpConfig` lists the rest).
 //!
 //! Labels come from fixed sets only (`eidola_billing::metrics` holds the
 //! shared billing instruments and their rules): never an account, customer,
 //! event or issuance identifier, and never an amount. Logs are for operator
 //! misconfiguration and incidents, once per condition or change of state,
 //! never a line per request or delivery.
+//!
+//! # Traces are exported only on request
+//!
+//! Every request opens an `http.request` span ([`crate::app`]'s middleware),
+//! but a trace leaves the process only when the request asked for it with a
+//! sampled `traceparent` (`eidola_telemetry::trace`), as on the gateway.
+//! Ordinary traffic exports no spans: a trace per request would carry each
+//! account's request timing for no signal the counters below do not already
+//! give.
+//!
+//! The one rule for adding a span anywhere in this crate: **`skip_all`**.
+//! `#[instrument]` captures every function argument as a span field by
+//! default, which here would put account secrets, account ids and issuance
+//! digests into the attributes of a requested trace. Write
+//! `#[instrument(skip_all)]` and add fields explicitly, or do not instrument.
 
 use eidola_common::env::Env;
+use eidola_telemetry::trace::ClientDirectedSampler;
+use opentelemetry::trace::TracerProvider as _;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -23,13 +37,17 @@ pub const SERVICE_NAME: &str = "eidola-server-accounts";
 
 /// Holds the OTel providers so they can be flushed and shut down.
 pub struct OtelGuard {
+    tracer_provider: opentelemetry_sdk::trace::SdkTracerProvider,
     meter_provider: opentelemetry_sdk::metrics::SdkMeterProvider,
     logger_provider: opentelemetry_sdk::logs::SdkLoggerProvider,
 }
 
 impl OtelGuard {
-    /// Flush and shut down both providers.
+    /// Flush and shut down every provider.
     pub fn shutdown(self) {
+        if let Err(e) = self.tracer_provider.shutdown() {
+            eprintln!("otel: trace provider shutdown error: {e}");
+        }
         if let Err(e) = self.meter_provider.shutdown() {
             eprintln!("otel: meter provider shutdown error: {e}");
         }
@@ -39,16 +57,16 @@ impl OtelGuard {
     }
 }
 
-/// Install the log subscriber (stderr, plus the OTLP log bridge when
-/// enabled) and, when enabled, the global meter provider. Returns the guard
-/// when OTLP export is enabled.
+/// Install the subscriber (stderr, plus the OTLP trace layer and log bridge
+/// when enabled) and, when enabled, the global meter provider. Returns the
+/// guard when OTLP export is enabled.
 pub fn init(env: &Env) -> Option<OtelGuard> {
     let otel =
         eidola_telemetry::OtlpConfig::read(|name| env.var(name), SERVICE_NAME).map(|config| {
             let timeouts = config.timeouts();
-            let [metrics_client, logs_client] = eidola_telemetry::otlp_http_clients(
+            let [traces_client, metrics_client, logs_client] = eidola_telemetry::otlp_http_clients(
                 eidola_billing::tls_config(),
-                [timeouts.metrics, timeouts.logs],
+                [timeouts.traces, timeouts.metrics, timeouts.logs],
             );
             // Replicas share a service name; the instance keeps
             // their cumulative series apart. It names this process only.
@@ -56,27 +74,64 @@ pub fn init(env: &Env) -> Option<OtelGuard> {
                 "service.instance.id",
                 uuid::Uuid::new_v4().to_string(),
             )]);
+            // The batch exporter drops unsampled spans before batching, and
+            // `ClientDirectedSampler` samples only a trace a request asked
+            // for, so the export path stays empty for ordinary traffic.
+            let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+                .with_resource(resource.clone())
+                .with_sampler(ClientDirectedSampler)
+                .with_span_limits(opentelemetry_sdk::trace::SpanLimits::default())
+                .with_span_processor(config.span_batch_processor(traces_client))
+                .build();
             let meter_provider = config.meter_provider(resource.clone(), metrics_client);
             opentelemetry::global::set_meter_provider(meter_provider.clone());
             let logger_provider = config.logger_provider(resource, logs_client);
             OtelGuard {
+                tracer_provider,
                 meter_provider,
                 logger_provider,
             }
         });
 
-    let log_layer = otel.as_ref().map(|guard| {
-        opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
-            &guard.logger_provider,
-        )
-    });
+    let (trace_layer, log_layer) = match &otel {
+        Some(guard) => (
+            Some(otel_trace_layer(guard.tracer_provider.tracer(SERVICE_NAME))),
+            Some(
+                opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
+                    &guard.logger_provider,
+                ),
+            ),
+        ),
+        None => (None, None),
+    };
     tracing_subscriber::registry()
         .with(log_filter(&env.var("RUST_LOG").unwrap_or_default()))
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(trace_layer)
         .with(log_layer)
         .init();
 
     otel
+}
+
+/// The OTel trace layer exactly as production runs it.
+///
+/// Context activation (the `tracing-opentelemetry` default) would attach each
+/// entered span's OpenTelemetry context to the ambient task-local, and the SDK
+/// logger stamps that context's trace and span ids onto every log record it
+/// exports, sampled or not: each request's log lines would share a trace id.
+/// Nothing here consumes the ambient context (no propagator, no OTel-API
+/// spans), so activation stays off, as on the gateway. The tests build their
+/// stack through this function.
+fn otel_trace_layer<S>(
+    tracer: opentelemetry_sdk::trace::SdkTracer,
+) -> tracing_opentelemetry::OpenTelemetryLayer<S, opentelemetry_sdk::trace::SdkTracer>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    tracing_opentelemetry::layer()
+        .with_tracer(tracer)
+        .with_context_activation(false)
 }
 
 /// The prefixed `RUST_LOG`, defaulting to `error`, with billing's own crates
@@ -225,6 +280,21 @@ pub mod metrics {
         CREDENTIAL_DEBITED_CREDITS.add(credits.unsigned_abs(), &[]);
     }
 
+    /// Inbound `traceparent` headers, by `outcome`: `sampled` (honored, the
+    /// request's trace is exported), `not_sampled` or `malformed` (both
+    /// treated as untraced). A sustained rate means something sends
+    /// `traceparent` on requests it does not mean to trace.
+    static TRACEPARENT_RECEIVED: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        meter()
+            .u64_counter("traceparent.received")
+            .with_description("Inbound traceparent headers by outcome")
+            .build()
+    });
+
+    pub fn traceparent_received(outcome: &'static str) {
+        TRACEPARENT_RECEIVED.add(1, &[KeyValue::new("outcome", outcome)]);
+    }
+
     /// Terms-feed polls, by `document` (the fixed list in `terms`) and
     /// `outcome`: `recorded` (a new version), `unchanged`, `conflict` (a
     /// published version's bytes changed without a new version),
@@ -235,4 +305,159 @@ pub mod metrics {
             .with_description("Terms-feed polls per document, by outcome")
             .build()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use opentelemetry::trace::{
+        SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+    };
+    use opentelemetry_sdk::logs::InMemoryLogExporter;
+    use opentelemetry_sdk::trace::InMemorySpanExporter;
+    use tower::ServiceExt;
+    use tracing_opentelemetry::OpenTelemetrySpanExt;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::*;
+
+    const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+    /// Providers that must outlive the subscriber: dropping one shuts it
+    /// down.
+    type Providers = (
+        opentelemetry_sdk::trace::SdkTracerProvider,
+        opentelemetry_sdk::logs::SdkLoggerProvider,
+    );
+
+    /// A tracing stack built like production's (the same filter, trace layer
+    /// and log bridge), exporting through `spans` and `logs`.
+    fn stack(
+        spans: &InMemorySpanExporter,
+        logs: &InMemoryLogExporter,
+    ) -> (impl tracing::Subscriber + Send + Sync, Providers) {
+        let tracer_provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+            .with_sampler(ClientDirectedSampler)
+            .with_simple_exporter(spans.clone())
+            .build();
+        let logger_provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
+            .with_simple_exporter(logs.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(log_filter(""))
+            .with(otel_trace_layer(tracer_provider.tracer(SERVICE_NAME)))
+            .with(
+                opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
+                    &logger_provider,
+                ),
+            );
+        (subscriber, (tracer_provider, logger_provider))
+    }
+
+    /// The router as served, over a pool that never connects: `/health/live`
+    /// touches no database.
+    fn app() -> axum::Router {
+        let pool = deadpool_postgres::Config {
+            host: Some("localhost".into()),
+            dbname: Some("unused".into()),
+            ..Default::default()
+        }
+        .create_pool(
+            Some(deadpool_postgres::Runtime::Tokio1),
+            tokio_postgres::NoTls,
+        )
+        .unwrap();
+        crate::app(crate::AppState::new(pool, None, None, None).unwrap())
+    }
+
+    async fn live(traceparent: Option<String>) {
+        let mut request = Request::get("/health/live");
+        if let Some(traceparent) = traceparent {
+            request = request.header("traceparent", traceparent);
+        }
+        let response = app()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+    }
+
+    /// A request carrying a sampled `traceparent` exports its request span
+    /// under the caller's trace id; one carrying none, an unsampled one or a
+    /// malformed one exports nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_a_requested_trace_is_exported() {
+        let spans = InMemorySpanExporter::default();
+        let logs = InMemoryLogExporter::default();
+        let (subscriber, _providers) = stack(&spans, &logs);
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        live(None).await;
+        live(Some(format!("00-{TRACE_ID}-00f067aa0ba902b7-00"))).await;
+        live(Some(format!("00-{TRACE_ID}-00f067aa0ba902b7"))).await;
+        assert!(
+            spans.get_finished_spans().unwrap().is_empty(),
+            "an unrequested trace was exported"
+        );
+
+        live(Some(format!("00-{TRACE_ID}-00f067aa0ba902b7-01"))).await;
+        let exported = spans.get_finished_spans().unwrap();
+        assert_eq!(exported.len(), 1, "{exported:?}");
+        let span = &exported[0];
+        assert_eq!(span.name, "http.request");
+        assert_eq!(span.span_context.trace_id().to_string(), TRACE_ID);
+        assert!(span.span_context.is_sampled());
+        let attribute = |key: &str| {
+            span.attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == key)
+                .map(|kv| kv.value.to_string())
+        };
+        assert_eq!(attribute("http.route").as_deref(), Some("/health/live"));
+        assert_eq!(
+            attribute("http.response.status_code").as_deref(),
+            Some("200")
+        );
+    }
+
+    /// Exported log records carry no trace context, for ordinary requests and
+    /// requested traces alike: context activation stays off.
+    #[test]
+    fn exported_logs_carry_no_trace_context() {
+        let spans = InMemorySpanExporter::default();
+        let logs = InMemoryLogExporter::default();
+        let (subscriber, _providers) = stack(&spans, &logs);
+
+        tracing::subscriber::with_default(subscriber, || {
+            {
+                let span = tracing::info_span!("http.request");
+                let _entered = span.enter();
+                tracing::error!("log inside an ordinary request span");
+            }
+            {
+                let span = tracing::info_span!("http.request");
+                let parent = SpanContext::new(
+                    TraceId::from_bytes([7; 16]),
+                    SpanId::from_bytes([7; 8]),
+                    TraceFlags::SAMPLED,
+                    true,
+                    TraceState::default(),
+                );
+                let _ =
+                    span.set_parent(opentelemetry::Context::new().with_remote_span_context(parent));
+                let _entered = span.enter();
+                tracing::error!("log inside a requested trace");
+            }
+        });
+
+        let logs = logs.get_emitted_logs().expect("reading emitted logs");
+        assert_eq!(logs.len(), 2, "both log events must reach the exporter");
+        for log in &logs {
+            assert!(
+                log.record.trace_context().is_none(),
+                "an exported log record carries a trace context"
+            );
+        }
+    }
 }
