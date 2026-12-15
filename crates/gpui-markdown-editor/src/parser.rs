@@ -7,6 +7,7 @@
 // later split delimiter ranges), not a vec containing every offset.
 #![allow(clippy::single_range_in_vec_init)]
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use pulldown_cmark::{
@@ -241,9 +242,8 @@ struct Walker<'a> {
     source: &'a str,
     stack: Vec<Frame>,
     output: Vec<SyntaxNode>,
-    /// Footnote labels in the order they first appeared; a label's number
-    /// is its position plus one.
-    footnotes: Vec<String>,
+    /// Each footnote label's number: the order it first appeared in.
+    footnotes: HashMap<String, usize>,
     overflow: Option<Overflow>,
 }
 
@@ -278,7 +278,7 @@ impl<'a> Walker<'a> {
             source,
             stack: Vec::new(),
             output: Vec::new(),
-            footnotes: Vec::new(),
+            footnotes: HashMap::new(),
             overflow: None,
         }
     }
@@ -289,13 +289,8 @@ impl<'a> Walker<'a> {
     /// whitespace one space (`[^A]` is the note `[^a]:`).
     fn footnote_number(&mut self, label: &str) -> usize {
         let key = footnote_key(label);
-        match self.footnotes.iter().position(|l| *l == key) {
-            Some(i) => i + 1,
-            None => {
-                self.footnotes.push(key);
-                self.footnotes.len()
-            }
-        }
+        let next = self.footnotes.len() + 1;
+        *self.footnotes.entry(key).or_insert(next)
     }
 
     fn finish(mut self) -> Vec<SyntaxNode> {

@@ -273,8 +273,58 @@ pub fn is_in_fenced_code_blocks(blocks: &[FencedCodeBlock], p: usize) -> bool {
         .any(|b| p > b.range.start && (p < b.range.end || (!b.terminated && p == b.range.end)))
 }
 
-pub(crate) fn is_in_ranges(p: usize, ranges: &[Range<usize>]) -> bool {
-    ranges.iter().any(|r| p >= r.start && p < r.end)
+/// A set of byte ranges, any of which may overlap, answering whether one
+/// holds a position by bisection — for passes that ask it of every byte
+/// or line, where a scan of the ranges would cost the number of blocks
+/// the document has on each question.
+pub(crate) struct RangeIndex {
+    /// The ranges, by start.
+    ranges: Vec<Range<usize>>,
+    /// `reach[i]`: the furthest end among `ranges[..=i]`.
+    reach: Vec<usize>,
+}
+
+impl RangeIndex {
+    pub(crate) fn new(ranges: impl IntoIterator<Item = Range<usize>>) -> Self {
+        let mut ranges: Vec<_> = ranges.into_iter().filter(|r| r.start < r.end).collect();
+        ranges.sort_by_key(|r| r.start);
+        let reach = ranges
+            .iter()
+            .scan(0, |far, r| {
+                *far = r.end.max(*far);
+                Some(*far)
+            })
+            .collect();
+        Self { ranges, reach }
+    }
+
+    /// Whether some range holds `p` (`start <= p < end`): of the ranges
+    /// starting at or before `p`, the one reaching furthest does.
+    pub(crate) fn contains(&self, p: usize) -> bool {
+        let starting = self.ranges.partition_point(|r| r.start <= p);
+        starting > 0 && self.reach[starting - 1] > p
+    }
+
+    /// Whether some range starts at `p`.
+    pub(crate) fn starts_at(&self, p: usize) -> bool {
+        self.ranges.binary_search_by_key(&p, |r| r.start).is_ok()
+    }
+}
+
+/// The positions [`is_in_fenced_code_blocks`] and
+/// [`is_in_display_math_blocks`] count as inside, as one [`RangeIndex`]:
+/// after the opener's first byte, through the end — and the end itself
+/// while the block is unterminated.
+pub(crate) fn verbatim_interior_index(
+    code: &[FencedCodeBlock],
+    math: &[DisplayMathBlock],
+) -> RangeIndex {
+    let code = code.iter().map(|b| (&b.range, b.terminated));
+    let math = math.iter().map(|b| (&b.range, b.terminated));
+    RangeIndex::new(
+        code.chain(math)
+            .map(|(r, terminated)| r.start + 1..r.end + usize::from(!terminated)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -463,29 +513,111 @@ pub fn is_forbidden_position_with(
     embeds: &crate::embed::EmbedMap,
     p: usize,
 ) -> bool {
-    if crate::embed::embed_interior_at(markdown, embeds, p).is_some() {
-        return true;
+    CursorRules::new(markdown, embeds).is_forbidden(p)
+}
+
+/// The forbidden-position rules over one buffer, holding the parse and
+/// the block lists they read. A snap asks about every byte of a forbidden
+/// run (a deep line's hidden prefix, a blank-line pair) and a vertical
+/// move about every byte of a line's prefix; reading one parse keeps each
+/// question from parsing the document again.
+pub struct CursorRules<'a> {
+    markdown: &'a str,
+    tree: Vec<crate::syntax::SyntaxNode>,
+    /// Positions inside fenced code or block math, where blank-line and
+    /// chain pairs are lines of the block rather than paragraph breaks.
+    verbatim: RangeIndex,
+    /// Mapped embed blocks, in source order.
+    embeds: Vec<crate::embed::EmbedBlock>,
+}
+
+impl<'a> CursorRules<'a> {
+    pub fn new(markdown: &'a str, embeds: &crate::embed::EmbedMap) -> Self {
+        let tree = crate::parser::parse(markdown);
+        let bytes = markdown.as_bytes();
+        let verbatim = verbatim_interior_index(
+            &fenced_code_blocks_in_tree(&tree, bytes),
+            &display_math_blocks_in_tree(&tree, bytes),
+        );
+        let embeds = crate::embed::embed_blocks_in_tree(markdown, &tree, embeds);
+        Self {
+            markdown,
+            tree,
+            verbatim,
+            embeds,
+        }
     }
-    let bytes = markdown.as_bytes();
-    // Compute verbatim membership once and reuse it across the two
-    // exemption checks below — each predicate call re-parses the
-    // buffer. "Verbatim" covers fenced code AND block-level `$$..$$`
-    // math: both follow code-block-like rules where `\n`s are literal
-    // line separators rather than structural pair shapes.
-    let in_verbatim = is_in_verbatim_region(markdown, p);
-    if is_paragraph_break_interior(bytes, p) && !in_verbatim {
-        return true;
+
+    /// [`is_forbidden_position_with`].
+    pub fn is_forbidden(&self, p: usize) -> bool {
+        let after = self.embeds.partition_point(|b| b.range.start < p);
+        if after > 0 && p < self.embeds[after - 1].range.end {
+            return true;
+        }
+        let bytes = self.markdown.as_bytes();
+        let in_verbatim = self.verbatim.contains(p);
+        if is_paragraph_break_interior(bytes, p) && !in_verbatim {
+            return true;
+        }
+        if self.is_list_indent_interior(p) {
+            return true;
+        }
+        if is_chain_pair_interior_in_tree(&self.tree, self.markdown, p) && !in_verbatim {
+            return true;
+        }
+        if is_table_chrome_position_in_tree(&self.tree, self.markdown, p) {
+            return true;
+        }
+        false
     }
-    if is_list_indent_interior(markdown, p) {
-        return true;
+
+    /// [`is_list_indent_interior`].
+    pub fn is_list_indent_interior(&self, p: usize) -> bool {
+        is_list_indent_interior_in_tree(&self.tree, self.markdown.as_bytes(), p)
     }
-    if is_chain_pair_interior(markdown, p) && !in_verbatim {
-        return true;
+
+    /// [`next_allowed_position_with`].
+    pub fn next_allowed(&self, mut p: usize) -> usize {
+        let len = self.markdown.len();
+        while p < len && self.is_forbidden(p) {
+            p += 1;
+        }
+        p
     }
-    if is_table_chrome_position(markdown, p) {
-        return true;
+
+    /// [`prev_allowed_position_with`].
+    pub fn prev_allowed(&self, mut p: usize) -> usize {
+        while p > 0 && self.is_forbidden(p) {
+            p -= 1;
+        }
+        p
     }
-    false
+
+    /// [`nearest_allowed_position_with`].
+    pub fn nearest_allowed(&self, p: usize) -> usize {
+        if !self.is_forbidden(p) {
+            return p;
+        }
+        let next = self.next_allowed(p);
+        let next_ok = !self.is_forbidden(next);
+        if self.is_list_indent_interior(p) && next_ok {
+            return next;
+        }
+        let prev = self.prev_allowed(p);
+        let prev_ok = !self.is_forbidden(prev);
+        match (prev_ok, next_ok) {
+            (true, true) => {
+                if next.saturating_sub(p) <= p.saturating_sub(prev) {
+                    next
+                } else {
+                    prev
+                }
+            }
+            (true, false) => prev,
+            (false, true) => next,
+            (false, false) => p,
+        }
+    }
 }
 
 /// Table flavor of forbidden: `p` sits inside a top-level table's
@@ -495,7 +627,11 @@ pub fn is_forbidden_position_with(
 /// table analog of the hidden list-indent interior above. A cheap
 /// pipe-on-the-line prefilter skips the parse for the overwhelmingly
 /// common non-table case.
-fn is_table_chrome_position(markdown: &str, p: usize) -> bool {
+fn is_table_chrome_position_in_tree(
+    tree: &[crate::syntax::SyntaxNode],
+    markdown: &str,
+    p: usize,
+) -> bool {
     let bytes = markdown.as_bytes();
     let p_clamped = p.min(markdown.len());
     let line_start = markdown[..p_clamped]
@@ -509,8 +645,7 @@ fn is_table_chrome_position(markdown: &str, p: usize) -> bool {
     if !bytes[line_start..line_end].contains(&b'|') {
         return false;
     }
-    let tree = crate::parser::parse(markdown);
-    crate::table::is_table_chrome_interior(markdown, &tree, p)
+    crate::table::is_table_chrome_interior(markdown, tree, p)
 }
 
 /// Chain-aware analog of [`is_paragraph_break_interior`]: is byte `p`
@@ -532,10 +667,19 @@ fn is_table_chrome_position(markdown: &str, p: usize) -> bool {
 /// [`is_list_indent_interior`]; this helper only fires for chains
 /// that contain at least one BQ.
 pub fn is_chain_pair_interior(markdown: &str, p: usize) -> bool {
+    is_chain_pair_interior_in_tree(&crate::parser::parse(markdown), markdown, p)
+}
+
+/// [`is_chain_pair_interior`] over `tree`, the parse of `markdown`.
+fn is_chain_pair_interior_in_tree(
+    tree: &[crate::syntax::SyntaxNode],
+    markdown: &str,
+    p: usize,
+) -> bool {
     if p == 0 || p > markdown.len() {
         return false;
     }
-    let chain = enclosing_containers_at(markdown, p);
+    let chain = enclosing_containers_at_in_tree(tree, markdown.as_bytes(), p);
     if !chain
         .iter()
         .any(|c| matches!(c, EnclosingContainer::BlockQuote { .. }))
@@ -649,12 +793,26 @@ pub fn is_chain_pair_interior(markdown: &str, p: usize) -> bool {
 /// and forbidding it would leave `nearest_allowed_position` with
 /// no allowed predecessor to fall back to.
 pub fn is_list_indent_interior(markdown: &str, p: usize) -> bool {
+    is_list_indent_interior_in_tree(&crate::parser::parse(markdown), markdown.as_bytes(), p)
+}
+
+/// [`is_list_indent_interior`] over `tree`, the parse of `bytes`.
+fn is_list_indent_interior_in_tree(
+    tree: &[crate::syntax::SyntaxNode],
+    bytes: &[u8],
+    p: usize,
+) -> bool {
     if p == 0 {
         return false;
     }
-    let bytes = markdown.as_bytes();
     let line_start = line_start_offset(bytes, p);
-    let total = list_line_indent_at(markdown, line_start);
+    let total = {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        sum_overlapping_item_marker_widths_in_tree(tree, line_start, line_end)
+    };
     if total == 0 {
         return false;
     }
@@ -672,11 +830,10 @@ pub fn is_list_indent_interior(markdown: &str, p: usize) -> bool {
     p < hidden_end
 }
 
-/// Sum of marker_byte_lens for every list item whose source range
-/// *overlaps* the line at `line_start` — i.e., every item whose
-/// hide-continuation-indent pass would touch this line during
-/// rendering. This is the right summation for "what's hidden at the
-/// start of this line":
+/// Sum of marker widths for every list item whose source range overlaps
+/// `[start, end)` — called with a line's bounds, every item whose
+/// hide-continuation-indent pass would touch the line during rendering,
+/// so "what's hidden at the start of this line":
 ///
 /// * On a continuation line of an item, the item's range covers the
 ///   line, so the item contributes its marker_byte_len of leading
@@ -689,27 +846,20 @@ pub fn is_list_indent_interior(markdown: &str, p: usize) -> bool {
 ///   between two siblings), the *previous* sibling's range ends at
 ///   `line_start` and so does *not* overlap the line — only the
 ///   next sibling's marker contributes.
-fn list_line_indent_at(markdown: &str, line_start: usize) -> usize {
-    let bytes = markdown.as_bytes();
-    let mut line_end = line_start;
-    while line_end < bytes.len() && bytes[line_end] != b'\n' {
-        line_end += 1;
-    }
-    sum_overlapping_item_marker_widths(markdown, line_start, line_end)
-}
-
-/// Sum of marker widths for every list item whose source range
-/// overlaps `[start, end)`. Walks the parse tree once. This is the
-/// non-cursor analog of the LI-only piece of
-/// [`chain_continuation_prefix_bytes`] — it answers "how much hidden
-/// indent overlaps this byte range?" rather than "how much indent
-/// encloses this cursor?".
-fn sum_overlapping_item_marker_widths(markdown: &str, start: usize, end: usize) -> usize {
+///
+/// The non-cursor analog of the LI-only piece of
+/// [`chain_continuation_prefix_bytes`]. Siblings are in source order and
+/// never overlap, so the ones overlapping the range are found by
+/// bisection at each level.
+fn sum_overlapping_item_marker_widths_in_tree(
+    tree: &[crate::syntax::SyntaxNode],
+    start: usize,
+    end: usize,
+) -> usize {
     fn walk(nodes: &[crate::syntax::SyntaxNode], start: usize, end: usize, total: &mut usize) {
-        for node in nodes {
-            if node.range.start >= end || node.range.end <= start {
-                continue;
-            }
+        let first = nodes.partition_point(|n| n.range.end <= start);
+        let last = nodes.partition_point(|n| n.range.start < end);
+        for node in &nodes[first..last.max(first)] {
             if let crate::syntax::NodeKind::ListItem { marker_range, .. } = &node.kind {
                 *total += marker_range.end - marker_range.start;
             }
@@ -717,7 +867,7 @@ fn sum_overlapping_item_marker_widths(markdown: &str, start: usize, end: usize) 
         }
     }
     let mut total = 0;
-    walk(&crate::parser::parse(markdown), start, end, &mut total);
+    walk(tree, start, end, &mut total);
     total
 }
 
@@ -744,6 +894,8 @@ fn sum_overlapping_item_marker_widths(markdown: &str, start: usize, end: usize) 
 /// of `  ` or `\\` doesn't satisfy the `' '/'>'/'\n'` predicate, so
 /// the walk stops before counting them.
 pub fn is_paragraph_break_interior(bytes: &[u8], p: usize) -> bool {
+    #[cfg(test)]
+    PAIR_WALKS.with(|n| n.set(n.get() + 1));
     if p == 0 || p > bytes.len() {
         return false;
     }
@@ -883,13 +1035,9 @@ pub fn next_allowed_position(markdown: &str, p: usize) -> usize {
 pub fn next_allowed_position_with(
     markdown: &str,
     embeds: &crate::embed::EmbedMap,
-    mut p: usize,
+    p: usize,
 ) -> usize {
-    let len = markdown.len();
-    while p < len && is_forbidden_position_with(markdown, embeds, p) {
-        p += 1;
-    }
-    p
+    CursorRules::new(markdown, embeds).next_allowed(p)
 }
 
 pub fn prev_allowed_position(markdown: &str, p: usize) -> usize {
@@ -900,12 +1048,9 @@ pub fn prev_allowed_position(markdown: &str, p: usize) -> usize {
 pub fn prev_allowed_position_with(
     markdown: &str,
     embeds: &crate::embed::EmbedMap,
-    mut p: usize,
+    p: usize,
 ) -> usize {
-    while p > 0 && is_forbidden_position_with(markdown, embeds, p) {
-        p -= 1;
-    }
-    p
+    CursorRules::new(markdown, embeds).prev_allowed(p)
 }
 
 /// Snap `p` to the closest allowed position. Forward wins ties. This is
@@ -939,31 +1084,7 @@ pub fn nearest_allowed_position_with(
     embeds: &crate::embed::EmbedMap,
     p: usize,
 ) -> usize {
-    if !is_forbidden_position_with(markdown, embeds, p) {
-        return p;
-    }
-    if is_list_indent_interior(markdown, p) {
-        let next = next_allowed_position_with(markdown, embeds, p);
-        if !is_forbidden_position_with(markdown, embeds, next) {
-            return next;
-        }
-    }
-    let next = next_allowed_position_with(markdown, embeds, p);
-    let prev = prev_allowed_position_with(markdown, embeds, p);
-    let prev_ok = !is_forbidden_position_with(markdown, embeds, prev);
-    let next_ok = !is_forbidden_position_with(markdown, embeds, next);
-    match (prev_ok, next_ok) {
-        (true, true) => {
-            if next.saturating_sub(p) <= p.saturating_sub(prev) {
-                next
-            } else {
-                prev
-            }
-        }
-        (true, false) => prev,
-        (false, true) => next,
-        (false, false) => p,
-    }
+    CursorRules::new(markdown, embeds).nearest_allowed(p)
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,10 +1149,14 @@ pub fn is_soft_break(bytes: &[u8], p: usize) -> bool {
     if p >= 2 && bytes[p - 1] == b' ' && bytes[p - 2] == b' ' {
         return false;
     }
-    if is_paragraph_break_interior(bytes, p) || is_paragraph_break_interior(bytes, p + 1) {
+    // The line-local rule before the pair detector, which walks the whole
+    // run of blank lines around `p`: every `\n` inside a run borders a
+    // marker-only line, so the walk is left to `\n`s between two lines of
+    // content, where it stops within those lines.
+    if is_marker_only_line_ending_at(bytes, p) || is_marker_only_line_starting_at(bytes, p + 1) {
         return false;
     }
-    if is_marker_only_line_ending_at(bytes, p) || is_marker_only_line_starting_at(bytes, p + 1) {
+    if is_paragraph_break_interior(bytes, p) || is_paragraph_break_interior(bytes, p + 1) {
         return false;
     }
     true
@@ -1527,7 +1652,19 @@ pub fn effective_range_end(range: &Range<usize>, bytes: &[u8]) -> usize {
     if trailing >= 2 { p } else { raw_end }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Calls to [`effective_node_end`] on this thread: how many blocks a
+    /// chain query looked at.
+    static NODE_ENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Calls to [`is_paragraph_break_interior`] on this thread, each a walk
+    /// over a whole run of blank lines.
+    static PAIR_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn effective_node_end(node: &crate::syntax::SyntaxNode, bytes: &[u8]) -> usize {
+    #[cfg(test)]
+    NODE_ENDS.with(|n| n.set(n.get() + 1));
     let raw_end = node.range.end;
     let trims = matches!(
         node.kind,
@@ -1720,6 +1857,11 @@ fn walk_chain_inner(
             // item's positional index in the list (for
             // `next_marker_text` numbering), so we open-code rather
             // than reusing `pick_chain_target`.
+            //
+            // A list's children are all items (or, past the parser's
+            // nesting budget, none are), so a child's position is its
+            // item index, and the items that can hold `cursor` are found
+            // by bisection as in `pick_chain_target`.
             let mut item_target: Option<(
                 usize,
                 &crate::syntax::SyntaxNode,
@@ -1727,8 +1869,10 @@ fn walk_chain_inner(
                 Option<bool>,
             )> = None;
             let mut item_is_strict = false;
-            let mut idx = 0;
-            for child in &node.children {
+            let items = &node.children;
+            let first = items.partition_point(|n| n.range.end < cursor);
+            let last = items.partition_point(|n| n.range.start <= cursor);
+            for (idx, child) in items.iter().enumerate().take(last.max(first)).skip(first) {
                 if let crate::syntax::NodeKind::ListItem { marker_range, task } = &child.kind {
                     let effective_end = effective_node_end(child, bytes);
                     if cursor >= child.range.start && cursor <= effective_end {
@@ -1738,7 +1882,6 @@ fn walk_chain_inner(
                             item_is_strict = is_strict || item_is_strict;
                         }
                     }
-                    idx += 1;
                 }
             }
             if let Some((item_idx, item, marker_range, task)) = item_target {
@@ -3849,6 +3992,82 @@ fn line_starts_nested_construct(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `f`'s result and how far `counter` moved while it ran.
+    fn counting<T>(
+        counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>,
+        f: impl FnOnce() -> T,
+    ) -> (T, usize) {
+        counter.with(|n| n.set(0));
+        let out = f();
+        (out, counter.with(|n| n.get()))
+    }
+
+    #[test]
+    fn a_range_index_answers_as_a_scan_does() {
+        let ranges = [5..9, 0..3, 6..20, 12..13, 30..30, 25..31, 2..4];
+        let index = RangeIndex::new(ranges.iter().cloned());
+        for p in 0..40 {
+            assert_eq!(
+                index.contains(p),
+                ranges.iter().any(|r| r.start <= p && p < r.end),
+                "contains({p})"
+            );
+            assert_eq!(
+                index.starts_at(p),
+                ranges.iter().any(|r| r.start == p && r.start < r.end),
+                "starts_at({p})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chain_query_looks_at_the_items_around_the_cursor_only() {
+        let src = "- item\n".repeat(4000);
+        let tree = crate::parser::parse(&src);
+        let middle = src.len() / 2 + 3;
+        let (chain, looked_at) = counting(&NODE_ENDS, || {
+            enclosing_containers_at_in_tree(&tree, src.as_bytes(), middle)
+        });
+        let Some(EnclosingContainer::ListItem(item)) = chain.first() else {
+            panic!("the cursor is in an item: {chain:?}");
+        };
+        assert_eq!(item.item_index, 2000);
+        assert!(looked_at <= 8, "looked at {looked_at} blocks for one query");
+    }
+
+    #[test]
+    fn snapping_across_a_deep_paragraph_break_parses_once() {
+        let embeds = crate::embed::EmbedMap::default();
+        let parses_to_snap = |depth: usize| {
+            let prefix = "> ".repeat(depth);
+            let src = format!("{prefix}a\n{prefix}\n{prefix}b\n");
+            let gap = src.find('\n').unwrap() + 1;
+            let (to, parses) = counting(&crate::parser::PARSES, || {
+                next_allowed_position_with(&src, &embeds, gap)
+            });
+            assert_eq!(to, src.find('b').unwrap(), "crosses the break");
+            parses
+        };
+        assert_eq!(parses_to_snap(2), 1);
+        assert_eq!(parses_to_snap(24), 1);
+    }
+
+    #[test]
+    fn soft_break_checks_do_not_walk_runs_of_blank_lines() {
+        let walks = |pairs: usize| {
+            let src = format!("> a\n{}> b\n", "> \n".repeat(2 * pairs));
+            let bytes = src.as_bytes();
+            let (soft, walks) = counting(&PAIR_WALKS, || {
+                (0..bytes.len())
+                    .filter(|&p| is_soft_break(bytes, p))
+                    .count()
+            });
+            assert_eq!(soft, 0, "a run of blank lines holds no soft break");
+            walks
+        };
+        assert_eq!(walks(10), walks(1000));
+    }
 
     #[test]
     fn paragraph_break_interior_is_forbidden() {
