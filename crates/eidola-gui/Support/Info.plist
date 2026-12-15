@@ -35,10 +35,15 @@
 	<string>Eidola</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<!--
+		Both versions are filled in when the bundle is assembled, from the
+		workspace version in Cargo.toml (scripts/workspace-version.py); 0.0.0
+		is a placeholder and never a release.
+	-->
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>0.0.0</string>
 	<!--
 		Required for AppKit to treat the binary as a real app: without an
 		Info.plist visible to the launched binary, NSApplication runs in a

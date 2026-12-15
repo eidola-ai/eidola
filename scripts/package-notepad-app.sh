@@ -41,7 +41,12 @@ echo "Assembling Eidola Notepad.app from $CONFIG build..."
 
 # Renamed to match CFBundleExecutable; a mismatch falls back to tool mode.
 cp "$EXECUTABLE" "$APP_DIR/Contents/MacOS/EidolaNotepad"
-cp "$REPO_ROOT/crates/eidola-notepad/Support/Info.plist" "$APP_DIR/Contents/"
+# The Info.plist, with the workspace version in place of its 0.0.0
+# placeholder.
+PLIST="$REPO_ROOT/crates/eidola-notepad/Support/Info.plist"
+VERSION="$(python3 "$REPO_ROOT/scripts/workspace-version.py")"
+grep -q '<string>0.0.0</string>' "$PLIST" || { echo "error: $PLIST has no 0.0.0 placeholder" >&2; exit 1; }
+sed "s|<string>0\.0\.0</string>|<string>$VERSION</string>|g" "$PLIST" >"$APP_DIR/Contents/Info.plist"
 
 # The Eidola mark, copied from the generated app icon (see brand/AGENTS.md);
 # the notepad has no identity asset of its own.

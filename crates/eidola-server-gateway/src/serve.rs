@@ -414,7 +414,7 @@ mod tests {
 
         // Verify basic info
         assert_eq!(spec.info.title, "Eidola API");
-        assert_eq!(spec.info.version, "0.1.0");
+        assert_eq!(spec.info.version, "0.0.0");
 
         // Verify paths exist
         for path in ["/health/live", "/health/ready", "/health"] {

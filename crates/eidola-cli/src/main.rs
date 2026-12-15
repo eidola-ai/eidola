@@ -2751,8 +2751,8 @@ fn choose_detected<'a>(
 /// is the app's answer, not this `eidola`'s, and that is said every time.
 ///
 /// **Matching versions are not a matching build.** A version names a release;
-/// two binaries built from different commits report the same one, and today
-/// every source build reports `0.1.0`. Their expected claims and their
+/// two binaries built from different commits report the same one, as every
+/// commit between two version bumps does. Their expected claims and their
 /// embedded trust roots can differ regardless, which is exactly what the
 /// verdict is computed from — so suppressing the note when the numbers agree
 /// would present the app's answer as one this build had reached, on the

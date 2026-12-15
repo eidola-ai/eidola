@@ -20,6 +20,7 @@ ARGS=("$@")
 # where its checkout is cannot pass.
 mkdir -p "$T/elsewhere/mobile"
 (cd "$HERE/.." && tar -cf - --exclude build --exclude .keys android tools) | tar -xf - -C "$T/elsewhere/mobile"
+(cd "$HERE/../.." && tar -cf - Cargo.toml scripts/workspace-version.py) | tar -xf - -C "$T/elsewhere"
 for x in a b; do
   SRC="$HERE"
   [[ $x == b ]] && SRC="$T/elsewhere/mobile/android"
