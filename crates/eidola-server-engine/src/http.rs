@@ -40,6 +40,16 @@
 //! the waiters are bounded by the admission bound; a body that has not arrived within
 //! [`BODY_READ_DEADLINE`] of its slot is refused, so a stalled upload holds a slot for
 //! that long at most.
+//!
+//! **A caller that goes away releases its permit within one engine step**: the connection's
+//! end drops the response, whose guard cancels the request in the engine, and the permit
+//! comes back once the engine has dropped it between steps (`worker`). One that keeps its
+//! connection open but stops reading stops the engine within `worker::EVENT_BUFFER` steps,
+//! and its connection fails once the node's writes to it have stalled for
+//! [`WRITE_STALL_DEADLINE`] ([`Listener`]), with the same effect. A caller that leaves
+//! while waiting for a preparation slot is noticed once its whole body has been read off
+//! the connection (a short one with the head, a long one only once it has a slot): until
+//! then it holds its permit and nothing more, and it never reaches the engine.
 
 use std::convert::Infallible;
 use std::pin::Pin;
@@ -144,6 +154,139 @@ pub const STREAM_BACKLOG_BYTES: usize = 1 << 20;
 /// under this; an upload that stalls past it is refused as a broken upload (400) and
 /// gives its slot to the requests waiting for one.
 pub const BODY_READ_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long a connection may leave what the node has written to it unaccepted
+/// ([`Listener`]). A stream writes a frame every tick, so a reader that stops reading
+/// stalls the node's writes within a few socket buffers; past this the connection
+/// fails, which drops its response and with it the request's guard and admission permit.
+/// The gateway gives up on a node that sends nothing for as long
+/// (`eidola_server_gateway::engine_router::STREAM_IDLE_LIMIT`).
+pub const WRITE_STALL_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The node's listener: TCP, with every connection's writes under a stall deadline
+/// ([`WriteDeadline`]).
+///
+/// Without one a caller that keeps its connection open but stops reading would pin its
+/// request's admission permit, and the output buffered for it, for as long as it liked:
+/// the engine stops computing for a reader whose buffer is full (`worker::EVENT_BUFFER`),
+/// but the response that holds the request's guard lives until the connection ends.
+pub struct Listener {
+    tcp: tokio::net::TcpListener,
+    write_stall: std::time::Duration,
+}
+
+impl Listener {
+    pub fn new(tcp: tokio::net::TcpListener, write_stall: std::time::Duration) -> Self {
+        Listener { tcp, write_stall }
+    }
+}
+
+impl axum::serve::Listener for Listener {
+    type Io = WriteDeadline<tokio::net::TcpStream>;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let (io, addr) = axum::serve::Listener::accept(&mut self.tcp).await;
+        (WriteDeadline::new(io, self.write_stall), addr)
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.tcp.local_addr()
+    }
+}
+
+/// A connection whose output must be accepted within `limit` once the peer stops taking
+/// it: from the first write it refuses (`Pending`) until a flush completes (everything
+/// handed to it accepted), at most `limit` may pass, or the write fails with `TimedOut`.
+/// A slow reader passes as long as it empties the server's write buffer within each
+/// `limit`.
+pub struct WriteDeadline<S> {
+    io: S,
+    limit: std::time::Duration,
+    stalled: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteDeadline<S> {
+    pub fn new(io: S, limit: std::time::Duration) -> Self {
+        WriteDeadline {
+            io,
+            limit,
+            stalled: None,
+        }
+    }
+
+    fn written<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        polled: Poll<std::io::Result<T>>,
+    ) -> Poll<std::io::Result<T>> {
+        if polled.is_ready() {
+            return polled;
+        }
+        let limit = self.limit;
+        let stalled = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        match stalled.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the peer stopped reading",
+            ))),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteDeadline<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteDeadline<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.io).poll_write(cx, buf);
+        this.written(cx, polled)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.io).poll_write_vectored(cx, bufs);
+        this.written(cx, polled)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.io).poll_flush(cx);
+        if matches!(polled, Poll::Ready(Ok(()))) {
+            this.stalled = None;
+        }
+        this.written(cx, polled)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let polled = Pin::new(&mut this.io).poll_shutdown(cx);
+        this.written(cx, polled)
+    }
+}
 
 /// The node's router, every response shaped ([`shape_response`]).
 pub fn router(state: Arc<AppState>) -> Router {
@@ -697,7 +840,8 @@ impl Events {
 /// depend on nothing the engine did. Writes nothing between ticks, and nothing more once
 /// the frame carrying `[DONE]` or the error is out. A reader that stops reading stops
 /// the ticks, and so the reading of the engine's output: the engine cuts the request off
-/// once its buffer is full, as before.
+/// once its buffer is full, and the connection fails once its writes have stalled for
+/// [`WRITE_STALL_DEADLINE`], which drops this stream.
 struct Shaped {
     events: Events,
     framer: Framer,
