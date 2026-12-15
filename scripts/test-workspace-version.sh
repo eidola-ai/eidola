@@ -20,16 +20,18 @@ expect() {
   fi
 }
 
-expect 0.1.1 0.1.1 1001
-expect 1.2.3 1.2.3 1002003
-expect 0.0.1 0.0.1 1
-expect 2100.0.0 2100.0.0 2100000000
-expect 0.999.999 0.999.999 999999
+expect 0.1.1 0.1.1 10100
+expect 1.2.3 1.2.3 10020300
+expect 0.0.1 0.0.1 100
+expect 0.999.0 0.999.0 9990000
+expect 210.0.0 210.0.0 2100000000
+expect 209.999.99 209.999.99 2099999900
 # The placeholder is a version, but never an Android release.
 expect 0.0.0 0.0.0 fail
 expect 0.1000.0 0.1000.0 fail
-expect 0.0.1000 0.0.1000 fail
-expect 2101.0.0 2101.0.0 fail
+expect 0.0.100 0.0.100 fail
+expect 210.0.1 210.0.1 fail
+expect 211.0.0 211.0.0 fail
 expect 0.1.1-rc.1 fail fail
 expect 0.1.1+build fail fail
 expect 01.1.1 fail fail
