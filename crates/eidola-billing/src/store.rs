@@ -760,8 +760,17 @@ impl Store {
     }
     /// Receiver / gateway producers only depend on the stable command envelope.
     pub async fn check_ingress_protocol(&self) -> Result<(), BillingError> {
-        let client = self.client().await?;
-        check_protocol(&client, true).await
+        crate::metrics::in_span(
+            tracing::info_span!(
+                "db.check_ingress_protocol",
+                otel.status_code = tracing::field::Empty
+            ),
+            async {
+                let client = self.client().await?;
+                check_protocol(&client, true).await
+            },
+        )
+        .await
     }
     /// Retry windows use the database clock that stamped submission, never a
     /// support operator's potentially skewed laptop clock.
@@ -1156,9 +1165,15 @@ impl Store {
             .collect())
     }
     pub async fn debts(&self, account: Uuid) -> Result<Vec<Debt>, BillingError> {
-        Ok(self.client().await?.query("SELECT p.currency,SUM(d.debt_minor)::TEXT AS amount FROM billing_dispute d \
-            JOIN billing_purchase p ON p.id=d.purchase_id WHERE p.account_id=$1 AND d.debt_minor>0 GROUP BY p.currency ORDER BY p.currency", &[&account]).await.map_err(db)?
-            .into_iter().map(|r|Debt{currency:r.get(0),amount_minor:r.get(1)}).collect())
+        crate::metrics::in_span(
+            tracing::info_span!("db.debts", otel.status_code = tracing::field::Empty),
+            async {
+                Ok(self.client().await?.query("SELECT p.currency,SUM(d.debt_minor)::TEXT AS amount FROM billing_dispute d \
+                    JOIN billing_purchase p ON p.id=d.purchase_id WHERE p.account_id=$1 AND d.debt_minor>0 GROUP BY p.currency ORDER BY p.currency", &[&account]).await.map_err(db)?
+                    .into_iter().map(|r|Debt{currency:r.get(0),amount_minor:r.get(1)}).collect())
+            },
+        )
+        .await
     }
     pub async fn account_state(&self, account: Uuid) -> Result<String, BillingError> {
         self.client()
@@ -1252,25 +1267,31 @@ impl Store {
         kind: &str,
         object_id: &str,
     ) -> Result<bool, BillingError> {
-        let c = self.client().await?;
-        check_protocol(&c, true).await?;
-        let inserted=c.execute("INSERT INTO billing_event(id,kind,object_id) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING", &[&id,&kind,&object_id]).await.map_err(db)?;
-        if inserted == 0 {
-            let old = c
-                .query_one(
-                    "SELECT kind,object_id,protocol_version FROM billing_event WHERE id=$1",
-                    &[&id],
-                )
-                .await
-                .map_err(db)?;
-            if old.get::<_, String>(0) != kind || old.get::<_, String>(1) != object_id {
-                return Err(BillingError::Conflict("event id payload changed".into()));
-            }
-            if old.get::<_, i32>(2) != INGRESS_PROTOCOL_VERSION {
-                return Err(BillingError::Conflict("event protocol changed".into()));
-            }
-        }
-        Ok(inserted > 0)
+        crate::metrics::in_span(
+            tracing::info_span!("db.enqueue_event", otel.status_code = tracing::field::Empty),
+            async {
+                let c = self.client().await?;
+                check_protocol(&c, true).await?;
+                let inserted=c.execute("INSERT INTO billing_event(id,kind,object_id) VALUES($1,$2,$3) ON CONFLICT(id) DO NOTHING", &[&id,&kind,&object_id]).await.map_err(db)?;
+                if inserted == 0 {
+                    let old = c
+                        .query_one(
+                            "SELECT kind,object_id,protocol_version FROM billing_event WHERE id=$1",
+                            &[&id],
+                        )
+                        .await
+                        .map_err(db)?;
+                    if old.get::<_, String>(0) != kind || old.get::<_, String>(1) != object_id {
+                        return Err(BillingError::Conflict("event id payload changed".into()));
+                    }
+                    if old.get::<_, i32>(2) != INGRESS_PROTOCOL_VERSION {
+                        return Err(BillingError::Conflict("event protocol changed".into()));
+                    }
+                }
+                Ok(inserted > 0)
+            },
+        )
+        .await
     }
 
     /// One row per account bounds storage for repeated repair requests. Each
@@ -1280,40 +1301,52 @@ impl Store {
         &self,
         account: Uuid,
     ) -> Result<RepairStatus, BillingError> {
-        let c = self.client().await?;
-        check_protocol(&c, true).await?;
-        let id = format!("billing.reconcile:{account}");
-        let row = c.query_opt(
-            "INSERT INTO billing_event(id,kind,object_id) \
-             SELECT $1,'billing.account.reconcile',$2 FROM account WHERE id=$3 \
-             ON CONFLICT(id) DO UPDATE SET generation=billing_event.generation+1,completed_at=NULL, \
-             next_attempt_at=CASE WHEN billing_event.completed_at IS NOT NULL THEN clock_timestamp() ELSE billing_event.next_attempt_at END, \
-             attempts=CASE WHEN billing_event.completed_at IS NOT NULL THEN 0 ELSE billing_event.attempts END, \
-             last_error=CASE WHEN billing_event.completed_at IS NOT NULL THEN NULL ELSE billing_event.last_error END \
-             WHERE billing_event.kind='billing.account.reconcile' AND billing_event.object_id=$2 \
-             AND billing_event.protocol_version=1 \
-             RETURNING generation,completed_generation,report,last_error",
-            &[&id, &account.to_string(), &account],
-        ).await.map_err(db)?.ok_or_else(|| BillingError::Conflict("account repair cannot be requested".into()))?;
-        row_repair_status(row)
+        crate::metrics::in_span(
+            tracing::info_span!("db.request_reconciliation", otel.status_code = tracing::field::Empty),
+            async {
+                let c = self.client().await?;
+                check_protocol(&c, true).await?;
+                let id = format!("billing.reconcile:{account}");
+                let row = c.query_opt(
+                    "INSERT INTO billing_event(id,kind,object_id) \
+                     SELECT $1,'billing.account.reconcile',$2 FROM account WHERE id=$3 \
+                     ON CONFLICT(id) DO UPDATE SET generation=billing_event.generation+1,completed_at=NULL, \
+                     next_attempt_at=CASE WHEN billing_event.completed_at IS NOT NULL THEN clock_timestamp() ELSE billing_event.next_attempt_at END, \
+                     attempts=CASE WHEN billing_event.completed_at IS NOT NULL THEN 0 ELSE billing_event.attempts END, \
+                     last_error=CASE WHEN billing_event.completed_at IS NOT NULL THEN NULL ELSE billing_event.last_error END \
+                     WHERE billing_event.kind='billing.account.reconcile' AND billing_event.object_id=$2 \
+                     AND billing_event.protocol_version=1 \
+                     RETURNING generation,completed_generation,report,last_error",
+                    &[&id, &account.to_string(), &account],
+                ).await.map_err(db)?.ok_or_else(|| BillingError::Conflict("account repair cannot be requested".into()))?;
+                row_repair_status(row)
+            },
+        )
+        .await
     }
 
     pub async fn reconciliation_status(&self, account: Uuid) -> Result<RepairStatus, BillingError> {
-        let c = self.client().await?;
-        check_protocol(&c, true).await?;
-        let Some(row) = c.query_opt(
-            "SELECT kind,object_id,protocol_version,generation,completed_generation,report,last_error \
-             FROM billing_event WHERE id=$1", &[&format!("billing.reconcile:{account}")],
-        ).await.map_err(db)? else { return Ok(RepairStatus::default()); };
-        if row.get::<_, String>("kind") != "billing.account.reconcile"
-            || row.get::<_, String>("object_id") != account.to_string()
-            || row.get::<_, i32>("protocol_version") != INGRESS_PROTOCOL_VERSION
-        {
-            return Err(BillingError::ServiceUnavailable(
-                "account repair protocol is incompatible".into(),
-            ));
-        }
-        row_repair_status(row)
+        crate::metrics::in_span(
+            tracing::info_span!("db.reconciliation_status", otel.status_code = tracing::field::Empty),
+            async {
+                let c = self.client().await?;
+                check_protocol(&c, true).await?;
+                let Some(row) = c.query_opt(
+                    "SELECT kind,object_id,protocol_version,generation,completed_generation,report,last_error \
+                     FROM billing_event WHERE id=$1", &[&format!("billing.reconcile:{account}")],
+                ).await.map_err(db)? else { return Ok(RepairStatus::default()); };
+                if row.get::<_, String>("kind") != "billing.account.reconcile"
+                    || row.get::<_, String>("object_id") != account.to_string()
+                    || row.get::<_, i32>("protocol_version") != INGRESS_PROTOCOL_VERSION
+                {
+                    return Err(BillingError::ServiceUnavailable(
+                        "account repair protocol is incompatible".into(),
+                    ));
+                }
+                row_repair_status(row)
+            },
+        )
+        .await
     }
 
     pub async fn pending_events(&self, limit: i64) -> Result<Vec<PendingEvent>, BillingError> {
@@ -1455,9 +1488,15 @@ impl Store {
     /// Checkout publishes v1 purchase metadata and coordinates with account
     /// reconciliation, but never executes the worker's evolving billing rules.
     pub async fn lock_checkout(&self, account: Uuid) -> Result<CheckoutGuard, BillingError> {
-        Ok(CheckoutGuard {
-            inner: self.lock_account_work(account, true).await?,
-        })
+        crate::metrics::in_span(
+            tracing::info_span!("db.lock_checkout", otel.status_code = tracing::field::Empty),
+            async {
+                Ok(CheckoutGuard {
+                    inner: self.lock_account_work(account, true).await?,
+                })
+            },
+        )
+        .await
     }
 
     async fn lock_account_work(

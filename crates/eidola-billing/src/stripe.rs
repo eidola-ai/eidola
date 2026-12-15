@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 use crate::{BillingError as ServerError, error::parse_error_summary, tls_config};
@@ -913,11 +914,21 @@ impl StripeClient {
     /// Send one request, counted and timed under `operation` (a fixed name
     /// from [`STRIPE_OPERATIONS`]), and read its whole body. A 401 or 403 is
     /// reported once per operation ([`report_rejected_key`]).
+    ///
+    /// Each request runs in a `stripe.request` span carrying only the
+    /// operation, failed when no response arrived or the status is not a
+    /// success. The process's subscriber decides whether it goes anywhere:
+    /// the account service exports it only within a requested trace.
     async fn send(
         &self,
         operation: &'static str,
         request: reqwest::RequestBuilder,
     ) -> Result<(reqwest::StatusCode, Vec<u8>), ServerError> {
+        let span = tracing::info_span!(
+            "stripe.request",
+            stripe.operation = operation,
+            otel.status_code = tracing::field::Empty,
+        );
         let started = std::time::Instant::now();
         let result = async {
             let response = request.send().await?;
@@ -925,8 +936,12 @@ impl StripeClient {
             let body = response.bytes().await?;
             Ok::<_, reqwest::Error>((status, body.to_vec()))
         }
+        .instrument(span.clone())
         .await;
         let elapsed = started.elapsed();
+        if !matches!(&result, Ok((status, _)) if status.is_success()) {
+            span.record("otel.status_code", "error");
+        }
         match &result {
             Ok((status, body)) => {
                 let error_type = if status.is_success() {
