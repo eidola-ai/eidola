@@ -9,7 +9,12 @@
 -- (eidola-billing's store and service tests, the account service's billing
 -- support test) onto the account service's queries or direct SQL.
 BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '10s';
+-- squawk-ignore ban-drop-function -- no running account service calls it (Requires)
 DROP FUNCTION record_credential_issuance(UUID, BYTEA, BYTEA, TEXT, BIGINT);
+-- squawk-ignore ban-drop-function -- no running account service calls it (Requires)
 DROP FUNCTION debit_account(UUID, BIGINT, TEXT, TEXT, TEXT, BOOLEAN, TEXT, TEXT);
+-- squawk-ignore ban-drop-function -- no running account service calls it (Requires)
 DROP FUNCTION available_balance(UUID);
 COMMIT;

@@ -10,6 +10,8 @@
 -- instead of queueing every ledger query behind it, and it can be rerun.
 BEGIN;
 SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '10s';
+-- squawk-ignore ban-set-default -- older binaries' entries move from their transaction's start to their insert, and no reader compares the two
 ALTER TABLE credit_ledger ALTER COLUMN created_at SET DEFAULT clock_timestamp();
 COMMENT ON COLUMN credit_ledger.created_at IS
     'When this ledger entry was written in our system, by the clock read at '
