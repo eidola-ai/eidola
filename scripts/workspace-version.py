@@ -11,8 +11,12 @@ Those files carry `0.0.0`, which is never a release.
     scripts/workspace-version.py [--android-version-code] [CARGO_TOML]
 
 CARGO_TOML defaults to this repository's. With --android-version-code it
-prints the Android `versionCode` instead: MAJOR * 1000000 + MINOR * 1000 +
-PATCH, which rises with every release, as Android requires of an update.
+prints the Android `versionCode` instead, MMMmmmppbb: MAJOR * 10000000 +
+MINOR * 10000 + PATCH * 100 + BUILD. It rises with every release, as
+Android requires of an update. BUILD is 00: the two digits are kept for a
+second upload of one version to a store, which needs a higher code for the
+same version, so that adding them later renumbers nothing. Play's ceiling,
+2100000000, bounds MAJOR at 210; MINOR is at most 999 and PATCH at most 99.
 
 Only a final version (MAJOR.MINOR.PATCH) is accepted: Apple's bundle version
 strings and Android's version code have no place for anything else, and a
@@ -57,9 +61,14 @@ def main() -> None:
         print(version)
         return
     major, minor, patch = (int(g) for g in m.groups())
-    if minor > 999 or patch > 999 or not 0 < major * 1_000_000 + minor * 1_000 + patch <= 2_100_000_000:
-        sys.exit(f"error: {version} has no Android version code (MINOR and PATCH below 1000)")
-    print(major * 1_000_000 + minor * 1_000 + patch)
+    build = 0
+    code = major * 10_000_000 + minor * 10_000 + patch * 100 + build
+    if minor > 999 or patch > 99 or not 0 < code <= 2_100_000_000:
+        sys.exit(
+            f"error: {version} has no Android version code "
+            "(MMMmmmppbb: MAJOR at most 210, MINOR at most 999, PATCH at most 99)"
+        )
+    print(code)
 
 
 if __name__ == "__main__":
