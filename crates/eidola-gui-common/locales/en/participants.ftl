@@ -65,8 +65,9 @@ participants-model-dismiss-update = Dismiss
 participants-model-switch-newer-for = Switch { $name } to the newer weights
 participants-model-dismiss-update-for = Dismiss the model update for { $name }
 
-# A model in a picker whose backend says nothing is serving it right now
-# (its engines are down). It can still be chosen: the label only warns, and
-# a turn that finds it still unavailable is refused before anything is sent.
+# A model in a picker whose backend said nothing was serving it when its
+# list was last read (at launch, or when the backend's address changed). It
+# can still be chosen: the label only warns, and a turn reads the list again
+# and is refused before anything is sent if the model is still unavailable.
 # $model is the option's own label, an id or a pinned model.
-participants-model-unavailable = { $model } (unavailable right now)
+participants-model-unavailable = { $model } (unavailable at last check)

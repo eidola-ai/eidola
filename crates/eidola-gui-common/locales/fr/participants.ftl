@@ -15,4 +15,4 @@ participants-model-updated = Modèle mis à jour : { $tag } désigne désormais 
 participants-model-updated-local = Modèle mis à jour : { $tag } est un autre fichier que celui de la dernière réponse de cet agent.
 participants-model-dismiss-update = Ignorer
 participants-model-dismiss-update-for = Ignorer la mise à jour du modèle de { $name }
-participants-model-unavailable = { $model } (indisponible pour le moment)
+participants-model-unavailable = { $model } (indisponible lors de la dernière vérification)

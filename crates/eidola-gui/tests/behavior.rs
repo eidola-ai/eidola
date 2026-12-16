@@ -18545,7 +18545,7 @@ async fn a_model_with_nothing_serving_it_is_marked_and_its_refusal_says_so(
             ("served".to_string(), "served".to_string()),
             (
                 "down".to_string(),
-                "down (unavailable right now)".to_string()
+                "down (unavailable at last check)".to_string()
             ),
         ]
     );
