@@ -2545,6 +2545,7 @@ pub(crate) mod tests {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let master_key = [0u8; 32];
@@ -2682,7 +2683,13 @@ pub(crate) mod tests {
     #[ignore]
     async fn pruning_and_lookup_honour_the_retention_margin() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
+        let pool = db::create_pool(
+            &url,
+            None,
+            db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
         let master_key = [0u8; 32];
         let now = SystemTime::now();
         // This exercises the database's own filters, which read the plain
@@ -3428,6 +3435,7 @@ pub(crate) mod tests {
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
             db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let master_key: [u8; 32] =
@@ -3637,6 +3645,7 @@ pub(crate) mod tests {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         AppState::new(
@@ -3859,6 +3868,7 @@ pub(crate) mod tests {
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
             db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let master_key: [u8; 32] =
@@ -4248,6 +4258,7 @@ pub(crate) mod tests {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let mut keys = Cache::new();
@@ -4491,6 +4502,7 @@ pub(crate) mod tests {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let mut keys = Cache::new();
@@ -4570,7 +4582,13 @@ pub(crate) mod tests {
     #[ignore]
     async fn keys_stay_on_the_calendar_across_restarts_and_an_edited_row_is_refused() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
+        let pool = db::create_pool(
+            &url,
+            None,
+            db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
         let master_key: [u8; 32] =
             hex::decode(std::env::var("CREDENTIAL_MASTER_KEY").unwrap_or_else(|_| "00".repeat(32)))
                 .unwrap()
@@ -4663,6 +4681,7 @@ pub(crate) mod tests {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         AppState::new(
@@ -4937,7 +4956,13 @@ pub(crate) mod tests {
     fn a_key_the_database_does_not_hold_is_retired() {
         run_on_large_stack(|| async {
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-            let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
+            let pool = db::create_pool(
+                &url,
+                None,
+                db::test_ssl_cert().as_deref(),
+                eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+            )
+            .unwrap();
             let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut held = Cache::new();
             let params_key = add_key(&mut held, SystemTime::now() + DAY);

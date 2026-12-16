@@ -775,8 +775,7 @@ impl Store {
             .get(0))
     }
     async fn client(&self) -> Result<Client, BillingError> {
-        self.pool
-            .get()
+        crate::connection::checkout(&self.pool)
             .await
             .map_err(|_| BillingError::Database("database pool unavailable".into()))
     }

@@ -6,19 +6,25 @@
 //! trusted through `DATABASE_SSL_CERT`, which is how a local development
 //! database and the test database are reached (`scripts/dev-postgres-tls.sh`).
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Instant;
 
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use tokio_postgres::config::SslMode;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-/// Create a connection pool from a PostgreSQL connection string.
+/// Create a connection pool of at most `max_size` connections from a
+/// PostgreSQL connection string. The store detaches up to eight more from it
+/// to hold session locks (`Store::claim_event` and reconciliation), outside
+/// that bound.
 pub fn create_pool(
     database_url: &str,
     database_password: Option<&str>,
     database_ssl_cert: Option<&str>,
+    max_size: NonZeroUsize,
 ) -> Result<Pool, String> {
     let mut pg_config = parse_database_url(database_url)?;
     let tls = tls_connector(database_ssl_cert)?;
@@ -37,9 +43,19 @@ pub fn create_pool(
     let manager = Manager::from_config(pg_config, tls, manager_config);
 
     Pool::builder(manager)
-        .max_size(8)
+        .max_size(max_size.get())
         .build()
         .map_err(|e| format!("failed to build connection pool: {}", e))
+}
+
+/// Check a connection out of `pool`, recording how long that took
+/// (`db.pool.checkout.duration`): the wait for a free slot, plus a new
+/// connection's handshake or a pooled one's recycling check.
+pub async fn checkout(pool: &Pool) -> Result<Object, PoolError> {
+    let started = Instant::now();
+    let result = pool.get().await;
+    crate::metrics::db_pool_checkout(started.elapsed(), result.is_ok());
+    result
 }
 
 /// Parse a connection string into a configuration that requires TLS.
@@ -145,7 +161,10 @@ mod tests {
                 error.contains("sslmode=disable is refused"),
                 "{url}: {error}"
             );
-            assert!(create_pool(url, None, None).is_err(), "{url}");
+            assert!(
+                create_pool(url, None, None, NonZeroUsize::MIN).is_err(),
+                "{url}"
+            );
         }
     }
 

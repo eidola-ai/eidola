@@ -5,6 +5,7 @@
 //! set:
 //!
 //! - `DATABASE_URL` (required), `DATABASE_PASSWORD`, `DATABASE_SSL_CERT`
+//! - `DATABASE_POOL_SIZE`: connections in the pool, 1 to 128 (default 8)
 //! - `BIND_ADDR` (default `0.0.0.0:8080`)
 //! - `STRIPE_API_KEY`: prices, checkout, subscription and portal (absent: `503`)
 //! - `STRIPE_WEBHOOK_SECRET`: the webhook destination's signing secret
@@ -76,7 +77,9 @@ async fn run(env: &Env) -> Result<(), String> {
         &database_url,
         optional(env, "DATABASE_PASSWORD").as_deref(),
         optional(env, "DATABASE_SSL_CERT").as_deref(),
+        env.database_pool_size()?,
     )?;
+    eidola_billing::metrics::register_db_pool(pool.clone());
 
     let stripe = optional(env, "STRIPE_API_KEY").map(StripeClient::new);
     if stripe.is_none() {
@@ -132,7 +135,11 @@ async fn run(env: &Env) -> Result<(), String> {
         info!("terms feed: polling {base_url} every {terms_refresh:?}");
         terms::spawn_terms_feed_task(pool.clone(), base_url, terms_refresh);
     } else if terms_seed.is_empty() {
-        match db::get_required_documents(&pool).await {
+        let required = match db::checkout(&pool).await {
+            Ok(client) => db::get_required_documents(&client).await,
+            Err(e) => Err(e),
+        };
+        match required {
             Ok(required) if required.is_empty() => warn!(
                 "terms gate is off: neither {} nor a terms seed is set, and no required \
                  document is on record, so accounts are never asked to accept terms",

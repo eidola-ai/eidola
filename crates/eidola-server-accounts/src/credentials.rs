@@ -259,11 +259,17 @@ async fn issue(
     let digest = issuance_request_digest(&issuance_cbor, request.credits, &request.issuer_key_id);
     *outcome = "failed";
 
+    // The lookups before the proof check share one connection, and the terms
+    // gate and the debit after it another, so none is held while the proof is
+    // checked. Each statement still commits on its own, and one that fails is
+    // answered with its error, never sent again.
+    let client = db::checkout(&state.db_pool).await?;
+
     // A retry of an issuance already paid for is authorized again from what
     // was stored, whatever has changed since: the terms in force, the current
     // key.
     if let Some(stored) =
-        db::find_credential_issuance(&state.db_pool, account_id, &idempotency_key).await?
+        db::find_credential_issuance(&client, account_id, &idempotency_key).await?
     {
         return replay(authorization_key, stored, &digest, outcome);
     }
@@ -276,7 +282,7 @@ async fn issue(
     // `409` final for the client and a retry arriving after its stored
     // authorization was pruned safe.
     match db::resolve_issuance_key(
-        &state.db_pool,
+        &client,
         account_id,
         &idempotency_key,
         &request.issuer_key_id,
@@ -299,9 +305,10 @@ async fn issue(
 
     // A request the gateway would refuse to sign is never debited for: its
     // refusal comes after the debit, and nothing could then complete it.
-    let domain_separator = db::issuer_key_domain_separator(&state.db_pool, &request.issuer_key_id)
+    let domain_separator = db::issuer_key_domain_separator(&client, &request.issuer_key_id)
         .await?
         .ok_or_else(|| ServerError::Internal("an issuing key has no row".into()))?;
+    drop(client);
     if !gateway_would_sign(&issuance_request, credit_scalar, &domain_separator) {
         *outcome = "invalid";
         return Err(ServerError::BadRequest {
@@ -313,7 +320,8 @@ async fn issue(
     // currently required documents (a no-op when the gate is off). After the
     // key check, so a retry under a retired key is answered with the final
     // refusal whatever the terms in force.
-    crate::account::ensure_terms_accepted(state, account_id)
+    let client = db::checkout(&state.db_pool).await?;
+    crate::account::ensure_terms_accepted(&client, account_id)
         .await
         .inspect_err(|e| {
             if matches!(e, ServerError::TermsAcceptanceRequired { .. }) {
@@ -325,7 +333,7 @@ async fn issue(
     // same idempotency key that committed meanwhile is found here, and
     // authorized again instead of debited a second time.
     let issuance_id = match db::record_credential_issuance(
-        &state.db_pool,
+        &client,
         account_id,
         &idempotency_key,
         &digest,

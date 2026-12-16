@@ -344,14 +344,14 @@ pub(crate) fn missing_documents<'a>(
 /// terms-feed poller and/or the startup env seed). A no-op when the table
 /// is empty (gate disabled).
 pub(crate) async fn ensure_terms_accepted(
-    state: &AppState,
+    client: &deadpool_postgres::Object,
     account_id: Uuid,
 ) -> Result<(), ServerError> {
-    let required = db::get_required_documents(&state.db_pool).await?;
+    let required = db::get_required_documents(client).await?;
     if required.is_empty() {
         return Ok(());
     }
-    let accepted = db::get_accepted_versions(&state.db_pool, account_id).await?;
+    let accepted = db::get_accepted_versions(client, account_id).await?;
     let missing = missing_documents(&required, &accepted);
     if missing.is_empty() {
         Ok(())
@@ -416,7 +416,7 @@ pub async fn create_account(
     )
 )]
 pub async fn get_terms(State(state): State<AppState>) -> Result<Json<TermsResponse>, ServerError> {
-    let documents = db::get_required_documents(&state.db_pool)
+    let documents = db::get_required_documents(&db::checkout(&state.db_pool).await?)
         .await?
         .into_iter()
         .map(|d| RequiredDocument {
@@ -449,7 +449,7 @@ pub async fn accept_terms(
     Json(req): Json<AcceptTermsRequest>,
 ) -> Result<StatusCode, ServerError> {
     let sha256 = req.sha256.to_lowercase();
-    let required = db::get_required_documents(&state.db_pool).await?;
+    let required = db::get_required_documents(&db::checkout(&state.db_pool).await?).await?;
     let Some(current) = required
         .iter()
         .find(|d| d.document == req.document && d.sha256 == sha256)
@@ -741,7 +741,7 @@ pub async fn create_checkout(
         });
     }
 
-    ensure_terms_accepted(&state, account_id).await?;
+    ensure_terms_accepted(&db::checkout(&state.db_pool).await?, account_id).await?;
 
     if checkout_req.price_id.is_empty() {
         return Err(ServerError::BadRequest {

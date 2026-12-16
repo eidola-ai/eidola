@@ -73,11 +73,15 @@ pub async fn live() -> impl IntoResponse {
     )
 )]
 pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
-    // A checkout establishes a connection or validates a pooled one with
-    // a round trip (RecyclingMethod::Verified in db::create_pool).
-    let check = tokio::time::timeout(Duration::from_secs(2), state.db_pool.get()).await;
+    // A query of its own, so readiness holds whatever the pool's recycling
+    // policy checks when it hands out a pooled connection.
+    let check = tokio::time::timeout(Duration::from_secs(2), async {
+        let client = crate::db::checkout(&state.db_pool).await.ok()?;
+        client.simple_query("SELECT 1").await.ok()
+    })
+    .await;
     let (status, body) = match check {
-        Ok(Ok(_)) => (StatusCode::OK, "ok"),
+        Ok(Some(_)) => (StatusCode::OK, "ok"),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
     (status, [(header::CACHE_CONTROL, "no-store")], body)
@@ -1973,6 +1977,7 @@ pub(crate) mod tests {
             &std::env::var("DATABASE_URL").unwrap(),
             None,
             crate::db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let state = AppState::new(
@@ -1997,6 +2002,45 @@ pub(crate) mod tests {
         );
         drop(held);
         assert_eq!(check().await, StatusCode::OK);
+    }
+
+    /// Readiness asks the database a question of its own: a connection the
+    /// pool hands out that cannot answer one is not ready, whatever the
+    /// pool's recycling policy checked before handing it out.
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn readiness_queries_the_connection_it_checks_out() {
+        use deadpool_postgres::RecyclingMethod;
+
+        for recycling in [RecyclingMethod::Verified, RecyclingMethod::Fast] {
+            let pool = crate::db::build_pool(
+                &std::env::var("DATABASE_URL").unwrap(),
+                None,
+                crate::db::test_ssl_cert().as_deref(),
+                std::num::NonZeroUsize::MIN,
+                recycling,
+            )
+            .unwrap();
+            let state = AppState::new(
+                crate::backend::Catalog::new(None).unwrap(),
+                None,
+                pool.clone(),
+                [0; 32],
+                Default::default(),
+                None,
+                None,
+            );
+            let check = async || ready(State(state.clone())).await.into_response().status();
+            assert_eq!(check().await, StatusCode::OK);
+            // Return the pool's one connection inside an aborted transaction:
+            // it is open, and answers every query with an error.
+            {
+                let client = pool.get().await.unwrap();
+                client.simple_query("BEGIN").await.unwrap();
+                assert!(client.simple_query("SELECT 1/0").await.is_err());
+            }
+            assert_eq!(check().await, StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 
     /// Compute the worst-case cost in credits for a request — the hold it must
@@ -2446,6 +2490,7 @@ pub(crate) mod tests {
                 "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
                 None,
                 None,
+                eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
             )
             .unwrap(),
             [0u8; 32],
