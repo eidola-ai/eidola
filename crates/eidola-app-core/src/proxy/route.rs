@@ -782,7 +782,9 @@ impl Inner {
     ///
     /// Only exposed backends contribute, and an engine-backed backend
     /// contributes what the exposure setting says: every downloaded model, or
-    /// only those with an engine already running.
+    /// only those with an engine already running. A model its backend lists
+    /// as unavailable is included, with that availability, for the listing
+    /// to leave out and a lookup by name to tell apart from an unknown one.
     pub(crate) async fn proxy_models(&self) -> Result<Vec<ModelInfo>, AppError> {
         let settings = self.proxy_settings().await?;
         // **The registry is authoritative for engine membership; the scan only
@@ -895,10 +897,7 @@ impl Inner {
             let Some(models) = scanned else {
                 continue;
             };
-            // A model its backend lists with nothing serving it now is one
-            // every request for would be refused: not offered, for the
-            // same reason a stopped engine's model is not.
-            out.extend(models.into_iter().filter(ModelInfo::listed_available));
+            out.extend(models);
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out.dedup_by(|a, b| a.id == b.id);

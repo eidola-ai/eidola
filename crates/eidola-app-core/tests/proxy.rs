@@ -422,6 +422,13 @@ fn a_model_with_nothing_serving_it_is_neither_offered_nor_sent() {
         let listed = offered(&core);
         assert!(!listed.is_empty(), "the other models are still offered");
         assert!(!listed.iter().any(|id| id == MODEL), "{listed:?}");
+        // Asked for by name, it is unavailable, not unknown.
+        let (status, body) = core.runtime().block_on(exchange(
+            &core,
+            &get(&format!("/v1/models/{MODEL}"), Some(&key)),
+        ));
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("model_not_available"), "{body}");
 
         for (status, body) in ask_both_ways(&core, &key, MODEL) {
             assert_eq!(status, 503, "{body}");
@@ -433,6 +440,11 @@ fn a_model_with_nothing_serving_it_is_neither_offered_nor_sent() {
 
         unavailable.lock().expect("unavailable").clear();
         assert!(offered(&core).iter().any(|id| id == MODEL));
+        let (status, body) = core.runtime().block_on(exchange(
+            &core,
+            &get(&format!("/v1/models/{MODEL}"), Some(&key)),
+        ));
+        assert_eq!(status, 200, "{body}");
     });
 }
 
