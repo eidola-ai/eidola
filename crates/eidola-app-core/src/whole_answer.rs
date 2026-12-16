@@ -520,7 +520,7 @@ pub(crate) fn node_event(
 }
 
 /// The `object` of the gateway's terminal metadata event.
-const METADATA_OBJECT: &str = "eidola.chat.completion.metadata";
+pub(crate) const METADATA_OBJECT: &str = "eidola.chat.completion.metadata";
 
 /// One choice as its deltas arrive.
 #[derive(Default)]
@@ -735,7 +735,7 @@ impl Assembler {
             .collect();
         let mut body = serde_json::Map::new();
         body.insert("id".into(), self.id.unwrap_or_else(|| "".into()));
-        body.insert("object".into(), "eidola.chat.completion".into());
+        body.insert("object".into(), "chat.completion".into());
         body.insert("created".into(), self.created.unwrap_or_else(|| 0.into()));
         body.insert("model".into(), self.model.unwrap_or_else(|| "".into()));
         body.insert("choices".into(), Value::Array(choices));
