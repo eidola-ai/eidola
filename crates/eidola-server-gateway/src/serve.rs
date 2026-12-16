@@ -343,6 +343,7 @@ pub async fn run(
     );
 
     // Build the router with OpenAPI integration
+    let live_spends = state.live_spends.clone();
     let (router, api) = eidola_server_gateway::build_router()
         .with_state(state)
         .split_for_parts();
@@ -364,9 +365,7 @@ pub async fn run(
 
     let listener = TcpListener::bind(config.bind_addr).await?;
     info!(target: "eidola_server_gateway", "Listening on http://{}", config.bind_addr);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    eidola_server_gateway::shutdown::serve(listener, app, live_spends, shutdown_signal()).await?;
 
     // Flush OTel data before exiting.
     if let Some(guard) = otel_guard {
@@ -376,7 +375,7 @@ pub async fn run(
     Ok(())
 }
 
-/// Wait for SIGINT or SIGTERM for graceful shutdown.
+/// Wait for SIGINT or SIGTERM, which start the drain (`shutdown::serve`).
 async fn shutdown_signal() {
     use tokio::signal;
 
