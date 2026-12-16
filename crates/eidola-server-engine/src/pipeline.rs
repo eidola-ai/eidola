@@ -117,6 +117,12 @@ pub fn prepare(
             "this model's format cannot continue a message: its answers are never continuable",
         ));
     }
+    if !model.architecture().takes_later_system_messages() && has_later_system(&messages) {
+        return Err(ApiError::invalid(
+            "this model takes a system message only first: merge the instruction into the \
+             leading system message",
+        ));
+    }
     // Qwen4's prompts report the spans earlier turns generated, which an engine that
     // chunks prompt spans runs serially (`eidola_engine::span`).
     let (tokens, generated_spans, output) = match model.served() {
@@ -220,6 +226,20 @@ fn render_mimo(
     Ok((prompt, output))
 }
 
+/// Whether a `system` message follows the first message
+/// (`Architecture::takes_later_system_messages`).
+fn has_later_system(messages: &Json) -> bool {
+    let Json::Array(messages) = messages else {
+        return false;
+    };
+    messages.iter().skip(1).any(|message| match message {
+        Json::Object(members) => members.iter().any(|(key, value)| {
+            key == "role" && matches!(value, Json::Str(role) if role == "system")
+        }),
+        _ => false,
+    })
+}
+
 /// The DeepSeek-V4.1 encoder's options for a request: the format's request defaults
 /// (`EncodeOptions::from_request`), since the node's request subset carries neither a
 /// thinking switch nor a `reasoning_effort`: thinking on, effort `high`.
@@ -230,9 +250,9 @@ pub fn deepseek_options() -> EncodeOptions {
 /// DeepSeek-V4.1: the compiled-in encoder over the request (the request's tools on its
 /// system message, history tool-call arguments as sent), opening a new assistant turn.
 /// The format has no continuation (its answers are never continuable; refused in
-/// [`prepare`] by `Architecture::continues_messages`), and a request whose last message the format does not answer (an assistant
-/// message, or a system message that is the only one) is refused rather than encoded
-/// without a generation header. The header must be the encoder's own text: request data
+/// [`prepare`] by `Architecture::continues_messages`), and a request whose last message
+/// the format does not answer (an assistant message, or a system message that is the
+/// only one) is refused rather than encoded without a generation header. The header must be the encoder's own text: request data
 /// ending the prompt with the same characters is encoded as text, so it is no header.
 fn render_deepseek(
     messages: Json,

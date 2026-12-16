@@ -1716,7 +1716,7 @@ impl Inner {
     /// | `resolve_proxy_target` | the backend is not exposed, was removed or disabled; the profile's read failed; a target that cannot be built |
     /// | `supported::for_eidola` | on an Eidola backend, a request outside the node's subset (messages, roles, content parts, `tool_choice`, `stop`, sampling, continuation) |
     /// | `open_proxy_route` | an engine the exposure setting does not permit starting, auto-start off, a load that failed, an engine unloaded while starting; a catalog that did not answer, did not attest, or does not list the model |
-    /// | `supported::check_model`, `supported::check_wire` | a `stop` or a continuation the model's architecture does not do; a body its reader would refuse for its size or JSON shape, its spend counted |
+    /// | `supported::check_model`, `supported::check_wire` | a later `system` message, a `stop` or a continuation the model's architecture does not do; a body its reader would refuse for its size or JSON shape, its spend counted |
     /// | `db_conn` | the profile's database cannot be opened |
     /// | the zero-charge refusal | catalog pricing that computes no charge |
     /// | `acquire_spend` | no account, no credential to spend, the wallet read or write failed |
@@ -1728,7 +1728,7 @@ impl Inner {
     /// has a route and a hold, and the transport's own arms record it.
     async fn proxy_preflight(
         &self,
-        request: &ProxyChatRequest,
+        request: &mut ProxyChatRequest,
         stream: bool,
     ) -> Result<ProxyPreflight, AppError> {
         let refused = |refusal| AppError::UnsupportedRequest { refusal };
@@ -1736,34 +1736,25 @@ impl Inner {
         // **Judged before the route opens**: an Eidola route's subset needs
         // nothing the opening reads, and its members that say nothing are
         // removed before the request is keyed, priced or sent.
-        let normalized;
-        let request = match target.kind {
-            backends::BackendKind::Eidola => {
-                let forwarded = super::supported::Forwarded {
-                    tool_choice: request.tool_choice.as_ref(),
-                    stop: request.stop.as_ref(),
-                    temperature: request.temperature.as_ref(),
-                    top_p: request.top_p.as_ref(),
-                    continue_final_message: request.continue_final_message.as_ref(),
-                    add_generation_prompt: request.add_generation_prompt.as_ref(),
-                };
-                match super::supported::for_eidola(&request.messages, &forwarded)
-                    .map_err(refused)?
-                {
-                    Some(messages) => {
-                        normalized = ProxyChatRequest {
-                            messages,
-                            ..request.clone()
-                        };
-                        &normalized
-                    }
-                    None => request,
-                }
+        if matches!(target.kind, backends::BackendKind::Eidola) {
+            let forwarded = super::supported::Forwarded {
+                tool_choice: request.tool_choice.as_ref(),
+                stop: request.stop.as_ref(),
+                temperature: request.temperature.as_ref(),
+                top_p: request.top_p.as_ref(),
+                continue_final_message: request.continue_final_message.as_ref(),
+                add_generation_prompt: request.add_generation_prompt.as_ref(),
+            };
+            if let Some(messages) =
+                super::supported::for_eidola(&request.messages, &forwarded).map_err(refused)?
+            {
+                request.messages = messages;
             }
-            backends::BackendKind::Local | backends::BackendKind::OpenAi => request,
-        };
+        }
+        let request = &*request;
         let route = self.open_proxy_route(&target, epoch, request).await?;
         super::supported::check_model(
+            &request.messages,
             request.stop.as_ref(),
             request.continue_final_message.as_ref(),
             route.architecture,
@@ -1937,10 +1928,11 @@ impl Inner {
     }
 
     /// [`Self::proxy_preflight`], with every refusal written into the Record
-    /// on its way out.
+    /// on its way out. The request's messages leave normalized for its route
+    /// (`supported::for_eidola`).
     async fn preflighted(
         &self,
-        request: &ProxyChatRequest,
+        request: &mut ProxyChatRequest,
         stream: bool,
     ) -> Result<ProxyPreflight, AppError> {
         let arrived_at = now_ms();
@@ -2014,7 +2006,7 @@ impl Inner {
     /// One non-streaming proxied completion.
     pub(crate) async fn proxy_chat(
         &self,
-        request: ProxyChatRequest,
+        mut request: ProxyChatRequest,
     ) -> Result<ProxyChatResponse, AppError> {
         let ProxyPreflight {
             mut route,
@@ -2024,7 +2016,7 @@ impl Inner {
             auth_value,
             whole,
             mut declared,
-        } = self.preflighted(&request, false).await?;
+        } = self.preflighted(&mut request, false).await?;
         // **At most two attempts**: a request whose declared cached prefix the
         // engine refused is sent once more undeclared ([`Self::resend_proxy_undeclared`]).
         loop {
@@ -2320,7 +2312,7 @@ impl Inner {
     /// `Result` is the terminal outcome.
     pub(crate) async fn proxy_chat_stream(
         &self,
-        request: ProxyChatRequest,
+        mut request: ProxyChatRequest,
         sender: tokio::sync::mpsc::Sender<ProxyStreamEvent>,
     ) -> Result<(), AppError> {
         let ProxyPreflight {
@@ -2331,7 +2323,7 @@ impl Inner {
             auth_value,
             whole: _,
             mut declared,
-        } = self.preflighted(&request, true).await?;
+        } = self.preflighted(&mut request, true).await?;
         // At most two attempts, as the blocking transport's.
         loop {
             let nonce = spend.as_ref().map(|s| s.first_nonce().to_string());

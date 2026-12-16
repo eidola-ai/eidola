@@ -134,6 +134,18 @@ pub const MAX_REQUEST_JSON_VALUES: usize = 1 << 18;
 /// parser's recursion short, below `serde_json`'s own limit of 128.
 pub const MAX_REQUEST_JSON_DEPTH: usize = 64;
 
+/// The members a chat message may carry: the gateway's and the node's
+/// `Message` each read exactly these (a test of each holds it to this list),
+/// and refuse any other. A client refuses any other before paying.
+pub const MESSAGE_MEMBERS: [&str; 6] = [
+    "role",
+    "content",
+    "name",
+    "tool_calls",
+    "tool_call_id",
+    "reasoning_content",
+];
+
 /// Deepest nesting a node's chat formats decode a string's JSON to (a history
 /// tool call's `arguments`; [`check_tool_call_arguments`]): their parsers
 /// refuse deeper text, so a deeper one is refused here. It is the bound of the

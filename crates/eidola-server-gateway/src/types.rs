@@ -947,6 +947,36 @@ impl ErrorResponse {
 mod tests {
     use super::*;
 
+    /// A message carries exactly the members the shared list names, which a
+    /// client checks a request against before paying for it: every field of
+    /// [`Message`], filled, serializes to the list.
+    #[test]
+    fn a_message_carries_exactly_the_shared_members() {
+        let full = Message {
+            role: Role::Assistant,
+            content: Some(MessageContent::Text("a".into())),
+            name: Some("n".into()),
+            tool_calls: Some(Vec::new()),
+            tool_call_id: Some("c".into()),
+            reasoning_content: Some("r".into()),
+        };
+        let value = serde_json::to_value(&full).unwrap();
+        let mut got: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut expected = eidola_common::engine_protocol::MESSAGE_MEMBERS.to_vec();
+        got.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(got, expected);
+        serde_json::from_value::<Message>(value.clone()).unwrap();
+        let mut extra = value;
+        extra["refusal"] = serde_json::json!("x");
+        assert!(serde_json::from_value::<Message>(extra).is_err());
+    }
+
     #[test]
     fn test_parse_simple_request() {
         let json = r#"{

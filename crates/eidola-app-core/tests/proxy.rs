@@ -834,6 +834,53 @@ fn a_request_its_route_cannot_honor_is_refused_before_anything_is_spent() {
     });
 }
 
+/// **A `system` message after the first is refused before anything is spent
+/// where the model takes one only first** (Qwen3.5's template), naming the
+/// message; the same conversation with its instruction leading is answered.
+#[test]
+fn a_later_system_message_is_refused_where_the_model_takes_one_only_first() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            declared_architecture: Some("Qwen35Dense2B"),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let later = serde_json::json!([
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "again"},
+        ]);
+        for stream in [false, true] {
+            let body = body_with(later.clone(), serde_json::json!({"stream": stream}));
+            let (status, answer) = core
+                .runtime()
+                .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_eq!(status, 400, "{answer}");
+            let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+            assert_eq!(error["error"]["param"], "messages[1].role", "{answer}");
+        }
+        assert_eq!(mock.issuance_requests(), 0, "no credential was issued");
+        assert_eq!(mock.chat_hits(), 0, "no completion reached the upstream");
+        let leading = serde_json::json!([
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "hi"},
+        ]);
+        let (status, answer) = core.runtime().block_on(exchange(
+            &core,
+            &post(
+                "/v1/chat/completions",
+                &key,
+                &body_with(leading, serde_json::json!({})),
+            ),
+        ));
+        assert_eq!(status, 200, "{answer}");
+        assert_eq!(mock.chat_hits(), 1);
+    });
+}
+
 /// **Forms that say nothing are removed, and the request is answered.** An
 /// SDK replaying an assistant message sends `"refusal": null` and
 /// `"annotations": []`, and a tool written for another provider marks parts

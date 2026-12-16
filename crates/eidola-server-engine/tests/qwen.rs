@@ -589,6 +589,16 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     cont["add_generation_prompt"] = false.into();
     let (status, v) = node.chat_json(&cont).await;
     assert_invalid(status, &v, "cannot continue");
+    let later = body(
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "again"},
+        ]),
+        2,
+    );
+    let (status, v) = node.chat_json(&later).await;
+    assert_invalid(status, &v, "system message only first");
 }
 
 /// What the Qwen3.8 CPU executor cannot run is refused at boot, never panicking on the

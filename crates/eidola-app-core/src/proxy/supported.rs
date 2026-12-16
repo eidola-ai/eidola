@@ -365,8 +365,8 @@ fn eidola_message(message: &Value, at: &str) -> Result<Option<Value>, Unsupporte
         Some("developer") => {
             return Err(Unsupported::not_honored(
                 format!("{at}.role"),
-                "Eidola's models take no `developer` role: send the instruction as a \
-                 `system` message",
+                "Eidola's models take no `developer` role: put the instruction in the \
+                 leading `system` message",
             ));
         }
         _ => {
@@ -399,6 +399,8 @@ fn eidola_message(message: &Value, at: &str) -> Result<Option<Value>, Unsupporte
             }
             "name" | "tool_call_id" | "reasoning_content" => typed(value.is_string(), "a string")?,
             "tool_calls" => typed(value.is_array(), "a list")?,
+            // A member both readers take, left to them to read.
+            _ if protocol::MESSAGE_MEMBERS.contains(&key.as_str()) => {}
             _ if key == CACHE_HINT || says_nothing(value) => {
                 kept.get_or_insert_with(|| object.clone()).remove(key);
             }
@@ -530,11 +532,13 @@ fn check_sampling(temperature: Option<&Value>, top_p: Option<&Value>) -> Result<
     })
 }
 
-/// Refuse what the selected model's architecture does not do: a `stop`
-/// ([`Architecture::takes_stop_sequences`]) or a continuation of the final
-/// message ([`Architecture::continues_messages`]), the node's own rules. An
-/// architecture this build does not know is left to the route to judge.
+/// Refuse what the selected model's architecture does not do: a `system`
+/// message after the first ([`Architecture::takes_later_system_messages`]), a
+/// `stop` ([`Architecture::takes_stop_sequences`]) or a continuation of the
+/// final message ([`Architecture::continues_messages`]), the node's own rules.
+/// An architecture this build does not know is left to the route to judge.
 pub(crate) fn check_model(
+    messages: &[Value],
     stop: Option<&Value>,
     continue_final_message: Option<&Value>,
     architecture: Option<Architecture>,
@@ -542,6 +546,18 @@ pub(crate) fn check_model(
     let Some(architecture) = architecture else {
         return Ok(());
     };
+    if !architecture.takes_later_system_messages()
+        && let Some(i) = messages
+            .iter()
+            .skip(1)
+            .position(|m| m.get("role").and_then(Value::as_str) == Some("system"))
+    {
+        return Err(Unsupported::not_honored(
+            format!("messages[{}].role", i + 1),
+            "this model takes a system message only first: merge the instruction into the \
+             leading system message",
+        ));
+    }
     if !architecture.takes_stop_sequences() && !stop_list(stop).is_empty() {
         return Err(Unsupported::not_honored(
             "stop",
@@ -927,23 +943,57 @@ mod tests {
     fn a_stop_or_continuation_is_refused_only_where_the_architecture_has_none() {
         let qwen4 = Some(Architecture::Qwen4Moe35BA3B);
         let stop = json!(["\n"]);
-        let refused = check_model(Some(&stop), None, qwen4).unwrap_err();
+        let refused = check_model(&[], Some(&stop), None, qwen4).unwrap_err();
         assert_eq!(refused.param, "stop");
-        check_model(Some(&json!([])), None, qwen4).unwrap();
-        check_model(None, None, qwen4).unwrap();
-        check_model(Some(&stop), None, Some(Architecture::Qwen35Dense2B)).unwrap();
-        check_model(Some(&stop), None, None).unwrap();
+        check_model(&[], Some(&json!([])), None, qwen4).unwrap();
+        check_model(&[], None, None, qwen4).unwrap();
+        check_model(&[], Some(&stop), None, Some(Architecture::Qwen35Dense2B)).unwrap();
+        check_model(&[], Some(&stop), None, None).unwrap();
 
         for continues in [json!(true), json!("content"), json!("reasoning_content")] {
             for architecture in [Architecture::Qwen4Moe35BA3B, Architecture::Qwen38Dense27B] {
-                let refused = check_model(None, Some(&continues), Some(architecture)).unwrap_err();
+                let refused =
+                    check_model(&[], None, Some(&continues), Some(architecture)).unwrap_err();
                 assert_eq!(refused.param, "continue_final_message", "{architecture}");
             }
-            check_model(None, Some(&continues), Some(Architecture::MimoV26Flash)).unwrap();
-            check_model(None, Some(&continues), None).unwrap();
+            check_model(
+                &[],
+                None,
+                Some(&continues),
+                Some(Architecture::MimoV26Flash),
+            )
+            .unwrap();
+            check_model(&[], None, Some(&continues), None).unwrap();
         }
-        check_model(None, Some(&json!(false)), qwen4).unwrap();
-        check_model(None, Some(&Value::Null), qwen4).unwrap();
+        check_model(&[], None, Some(&json!(false)), qwen4).unwrap();
+        check_model(&[], None, Some(&Value::Null), qwen4).unwrap();
+    }
+
+    #[test]
+    fn a_later_system_message_is_refused_only_where_the_architecture_takes_none() {
+        let first = [
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "user", "content": "u"}),
+        ];
+        let later = [
+            json!({"role": "user", "content": "u"}),
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "user", "content": "u"}),
+        ];
+        for architecture in [Architecture::Qwen35Dense2B, Architecture::Qwen38Dense27B] {
+            check_model(&first, None, None, Some(architecture)).unwrap();
+            let refused = check_model(&later, None, None, Some(architecture)).unwrap_err();
+            assert_eq!(refused.param, "messages[1].role", "{architecture}");
+            assert!(
+                refused.message.contains("leading system message"),
+                "{}",
+                refused.message
+            );
+        }
+        for architecture in [Architecture::Qwen4Moe35BA3B, Architecture::MimoV26Flash] {
+            check_model(&later, None, None, Some(architecture)).unwrap();
+        }
+        check_model(&later, None, None, None).unwrap();
     }
 
     #[test]

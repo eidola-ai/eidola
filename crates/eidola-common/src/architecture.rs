@@ -184,6 +184,23 @@ impl Architecture {
             | Architecture::Qwen4Moe35BA3B => false,
         }
     }
+
+    /// Whether a node serving this architecture takes a `system` message after
+    /// the first message. The Qwen3.5 and Qwen3.8 templates take one only
+    /// first; MiMo's template and the Qwen4 and DeepSeek encoders render one
+    /// anywhere. The node refuses a later one by this rule, and a client
+    /// refuses it before paying for the request.
+    pub const fn takes_later_system_messages(self) -> bool {
+        match self {
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::DeepSeekV41Flash
+            | Architecture::Qwen4Moe35BA3B => true,
+            Architecture::Qwen38Dense27B
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B => false,
+        }
+    }
 }
 
 impl core::fmt::Display for Architecture {

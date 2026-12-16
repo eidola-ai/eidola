@@ -39,7 +39,8 @@ A request asking for something the proxy will not deliver gets a `400` error nam
 
 - Several choices (`n` above 1), JSON or schema output (`response_format`), a `seed`, log probabilities, penalties, logit biases, a reasoning effort, or the legacy `functions`. The proxy does not forward these to any model, so answering without them would answer a different request.
 - A token limit that is not a whole number of at least 1.
-- On Eidola's hosted models: `tool_choice` other than `auto` or `none`, images, audio or other non-text content, the `developer` role (send a `system` message instead), message fields other than the standard ones, and a request too large for the gateway.
+- On Eidola's hosted models: `tool_choice` other than `auto` or `none`, images, audio or other non-text content, the `developer` role (put the instruction in the leading `system` message instead), message fields other than the standard ones, and a request too large for the gateway.
+- A `system` message after the first, on a model that takes one only first, such as Qwen3.5 and Qwen3.8.
 - `stop` on a model that takes no stop sequences, such as Qwen4-35B-A3B. Its answers are parsed from token IDs, so a stop sequence cannot cut them.
 - Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, only MiMo continues one.
 

@@ -622,6 +622,17 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     stop["stop"] = json!(["\n"]);
     let (status, v) = node.chat_json(&stop).await;
     assert_invalid(status, &v, "no stop sequences");
+    // A system message after the first is the format's to render.
+    let later = body(
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "again"},
+        ]),
+        2,
+    );
+    let (status, v) = node.chat_json(&later).await;
+    assert_eq!(status, 200, "{v}");
 }
 
 /// What the Qwen4 CPU executor cannot run is refused at boot, never panicking on the

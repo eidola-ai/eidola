@@ -381,6 +381,35 @@ const CACHED_PREFIX_SHAPE: &str =
 
 #[cfg(test)]
 mod tests {
+    /// A message reads exactly the members the shared list names.
+    #[test]
+    fn a_message_reads_exactly_the_shared_members() {
+        use eidola_common::engine_protocol::MESSAGE_MEMBERS;
+        let full = serde_json::json!({
+            "role": "assistant",
+            "content": "a",
+            "name": "n",
+            "tool_calls": [],
+            "tool_call_id": "c",
+            "reasoning_content": "r",
+        });
+        let keys: Vec<&str> = full
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut expected = MESSAGE_MEMBERS.to_vec();
+        let mut got = keys.clone();
+        expected.sort_unstable();
+        got.sort_unstable();
+        assert_eq!(got, expected);
+        serde_json::from_value::<Message>(full.clone()).unwrap();
+        let mut extra = full;
+        extra["refusal"] = serde_json::json!("x");
+        assert!(serde_json::from_value::<Message>(extra).is_err());
+    }
+
     use super::*;
     use std::cell::RefCell;
 
