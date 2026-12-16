@@ -7,6 +7,8 @@ Each file here describes something Eidola runs, and every enclave's file is meas
 
 The account service and the billing worker are not enclaves and have no file here. They run as ordinary containers outside the attested boundary, deployed by the digests a release's `artifact-manifest.json` records (`crates/eidola-billing-worker/README.md`). The gateway's config names, as secrets, where it sends clients to find the account service (`GATEWAY_ACCOUNTS_BASE_URL`) and the keys used to verify issuance authorizations (`GATEWAY_ISSUANCE_AUTHORIZATION_KEYS`); the account service holds an active key as its own secret.
 
+The gateway's two capacity settings are secrets too, so they can be sized to the host without a release: `GATEWAY_DATABASE_POOL_SIZE` (database connections, 1 to 128; every replica's pool counts against the database's connection limit) and `GATEWAY_PROOF_VERIFICATION_THREADS` (spend proofs verified at once). The platform deploys a config only once every secret it declares exists, so create both first: `8` and `1` keep the gateway's defaults on its two vCPUs.
+
 A config says what an enclave runs and how it is set up. It names the secrets the enclave is given, but never their values: those are credentials for services outside the enclave, trusted as their operator is, and supplied at deployment (`crates/eidola-server-gateway/AGENTS.md` → Tinfoil Containers / TEE integration).
 
 Deploying is not part of a release and is not described here. A release publishes the gateway's config; an operator deploys those exact bytes with the platform's CLI (`tinfoil container create <name> --config <file>`), and a client accepts the result only if it attests to the identity that release measured.
@@ -17,7 +19,7 @@ Use `GET /health/live` to decide whether to restart an instance and `GET /health
 
 | Service | Liveness | Readiness | Existing path |
 |---|---|---|---|
-| Gateway | HTTP responds | A verified PostgreSQL connection is available within two seconds | `/health` keeps its liveness JSON |
+| Gateway | HTTP responds | PostgreSQL answers a query over a verified connection within two seconds | `/health` keeps its liveness JSON |
 | Accounts | HTTP responds | PostgreSQL accepts this build's billing ingress protocol within two seconds | `/healthz` keeps its empty readiness response |
 | Engine | The engine watchdog reports a healthy executor | Same as liveness. The listener opens after model verification and loading. A full request queue is temporary. | `/healthz` keeps the storage-mode response the gateway checks |
 
