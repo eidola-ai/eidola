@@ -13,7 +13,10 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./crates/eidola-server-gateway/schema:/docker-entrypoint-initdb.d:ro
+      # The schema crate's directory, not the file alone: a file mount would
+      # keep pointing at the inode an editor or a checkout replaces. The
+      # entrypoint runs only the top-level `*.sql`, which is `schema.sql`.
+      - ./crates/eidola-schema:/docker-entrypoint-initdb.d:ro
       # TLS-only: its certificate, key and hba rules, from
       # scripts/dev-postgres-tls.sh (which scripts/dev.sh runs).
       - ./.dev-certs/postgres:/tls:ro

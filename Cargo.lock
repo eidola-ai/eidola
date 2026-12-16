@@ -3233,6 +3233,7 @@ version = "0.0.0"
 dependencies = [
  "axum",
  "deadpool-postgres",
+ "eidola-schema",
  "eidola-tls",
  "hex",
  "hmac 0.13.0",
@@ -3260,6 +3261,7 @@ dependencies = [
  "deadpool-postgres",
  "eidola-billing",
  "eidola-common",
+ "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
  "opentelemetry",
@@ -3521,6 +3523,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "eidola-schema"
+version = "0.0.0"
+dependencies = [
+ "eidola-tls",
+ "rustls",
+ "rustls-pki-types",
+ "sha2 0.11.1",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+ "webpki-roots",
+]
+
+[[package]]
 name = "eidola-server-accounts"
 version = "0.0.0"
 dependencies = [
@@ -3531,6 +3547,7 @@ dependencies = [
  "deadpool-postgres",
  "eidola-billing",
  "eidola-common",
+ "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
  "hex",
@@ -3605,6 +3622,7 @@ dependencies = [
  "bytes",
  "deadpool-postgres",
  "eidola-common",
+ "eidola-schema",
  "eidola-telemetry",
  "eidola-tls",
  "futures-util",

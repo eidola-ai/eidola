@@ -2742,7 +2742,7 @@ pub(crate) mod tests {
     /// parameterized by the margin the gateway passes in.
     #[test]
     fn the_schema_prunes_on_the_shared_deadline() {
-        let schema = include_str!("../schema/schema.sql");
+        let schema = eidola_schema::SCHEMA;
         assert!(schema.contains(
             "CREATE OR REPLACE FUNCTION prune_expired_nullifiers(p_retain_past_accept INTERVAL)"
         ));
