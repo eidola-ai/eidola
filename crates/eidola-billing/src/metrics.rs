@@ -355,8 +355,9 @@ const CHECKOUT_BUCKETS: &[f64] = &[
 ];
 
 /// How long checking a connection out of the database pool took, by
-/// `outcome` (`ok` or `error`): the wait for a free slot plus the
-/// connection's recycling check or handshake (`connection::checkout`).
+/// `outcome` (`ok`, `error`, or `canceled` when the caller stopped waiting):
+/// the wait for a free slot plus the connection's recycling check or
+/// handshake (`connection::checkout`).
 static DB_POOL_CHECKOUT_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
     meter()
         .f64_histogram("db.pool.checkout.duration")
@@ -366,11 +367,8 @@ static DB_POOL_CHECKOUT_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         .build()
 });
 
-pub(crate) fn db_pool_checkout(elapsed: Duration, ok: bool) {
-    DB_POOL_CHECKOUT_DURATION.record(
-        elapsed.as_secs_f64(),
-        &[KeyValue::new("outcome", if ok { "ok" } else { "error" })],
-    );
+pub(crate) fn db_pool_checkout(elapsed: Duration, outcome: &'static str) {
+    DB_POOL_CHECKOUT_DURATION.record(elapsed.as_secs_f64(), &[KeyValue::new("outcome", outcome)]);
 }
 
 /// Register the observable gauges read from `pool` at each export, named as

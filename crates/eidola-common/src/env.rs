@@ -112,7 +112,8 @@ impl Env {
 
     /// The database pool size ([`DATABASE_POOL_SIZE_VAR`]) through `lookup`:
     /// [`DEFAULT_DATABASE_POOL_SIZE`] when unset or empty, else a whole number
-    /// from 1 to [`MAX_DATABASE_POOL_SIZE`].
+    /// from 1 to [`MAX_DATABASE_POOL_SIZE`]. A refusal never quotes the value,
+    /// which may be a credential set under the wrong name.
     pub fn database_pool_size_with(
         &self,
         lookup: impl Fn(&str) -> Option<String>,
@@ -129,7 +130,7 @@ impl Env {
             .ok_or_else(|| {
                 format!(
                     "{} must be a whole number of connections from 1 to \
-                     {MAX_DATABASE_POOL_SIZE}; got {raw:?}",
+                     {MAX_DATABASE_POOL_SIZE}",
                     self.name(DATABASE_POOL_SIZE_VAR)
                 )
             })
@@ -230,6 +231,7 @@ mod tests {
             " 8",
             "eight",
             "99999999999999999999999",
+            "postgres://gateway:hunter2@db.example.com/eidola",
         ] {
             let lookup =
                 |name: &str| (name == "GATEWAY_DATABASE_POOL_SIZE").then(|| invalid.to_string());
@@ -237,6 +239,10 @@ mod tests {
             assert!(
                 error.contains("GATEWAY_DATABASE_POOL_SIZE"),
                 "the error names the variable: {error}"
+            );
+            assert!(
+                !error.contains(invalid),
+                "the error quotes the value: {error}"
             );
         }
     }

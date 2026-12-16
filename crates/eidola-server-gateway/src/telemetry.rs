@@ -714,8 +714,9 @@ pub mod metrics {
     ];
 
     /// How long checking a connection out of the database pool took, by
-    /// `outcome` (`ok` or `error`): the wait for a free slot plus the
-    /// connection's recycling check or handshake (`db::checkout`).
+    /// `outcome` (`ok`, `error`, or `canceled` when the caller stopped
+    /// waiting): the wait for a free slot plus the connection's recycling
+    /// check or handshake (`db::checkout`).
     static DB_POOL_CHECKOUT_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
         meter()
             .f64_histogram("db.pool.checkout.duration")
@@ -726,11 +727,9 @@ pub mod metrics {
     });
 
     /// Record one database pool checkout.
-    pub fn db_pool_checkout(elapsed: std::time::Duration, ok: bool) {
-        DB_POOL_CHECKOUT_DURATION.record(
-            elapsed.as_secs_f64(),
-            &[KeyValue::new("outcome", if ok { "ok" } else { "error" })],
-        );
+    pub fn db_pool_checkout(elapsed: std::time::Duration, outcome: &'static str) {
+        DB_POOL_CHECKOUT_DURATION
+            .record(elapsed.as_secs_f64(), &[KeyValue::new("outcome", outcome)]);
     }
 
     /// Register the observable gauges read from the database pool at each

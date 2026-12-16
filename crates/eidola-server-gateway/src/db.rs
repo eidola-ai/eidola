@@ -2,7 +2,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use rustls_pki_types::CertificateDer;
@@ -69,10 +69,37 @@ pub(crate) fn build_pool(
 /// (`db.pool.checkout.duration`): the wait for a free slot, plus a new
 /// connection's handshake or a pooled one's recycling check.
 pub async fn checkout(pool: &Pool) -> Result<Object, ServerError> {
-    let started = Instant::now();
-    let result = pool.get().await;
-    crate::telemetry::metrics::db_pool_checkout(started.elapsed(), result.is_ok());
-    result.map_err(|e| ServerError::Internal(format!("db pool error: {e}")))
+    timed(pool.get(), crate::telemetry::metrics::db_pool_checkout)
+        .await
+        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))
+}
+
+/// Await a pool checkout, recording its duration through `record` exactly
+/// once: as `ok` or `error` when it returns, or as `canceled` when it is
+/// dropped first (a deadline, such as readiness's, gave up waiting), so the
+/// waits that fail readiness are counted too.
+async fn timed<T, E>(
+    get: impl std::future::Future<Output = Result<T, E>>,
+    record: fn(Duration, &'static str),
+) -> Result<T, E> {
+    struct Timer {
+        started: Instant,
+        record: fn(Duration, &'static str),
+        outcome: &'static str,
+    }
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            (self.record)(self.started.elapsed(), self.outcome);
+        }
+    }
+    let mut timer = Timer {
+        started: Instant::now(),
+        record,
+        outcome: "canceled",
+    };
+    let result = get.await;
+    timer.outcome = if result.is_ok() { "ok" } else { "error" };
+    result
 }
 
 /// Parse a connection string into a configuration that requires TLS.
@@ -742,6 +769,33 @@ pub async fn get_refund_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static RECORDED: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record(_: Duration, outcome: &'static str) {
+        RECORDED.with(|recorded| recorded.borrow_mut().push(outcome));
+    }
+
+    #[tokio::test]
+    async fn every_checkout_is_recorded_once_even_when_abandoned() {
+        let ready = timed(async { Ok::<_, ()>(()) }, record).await;
+        assert!(ready.is_ok());
+        let failed = timed(async { Err::<(), _>(()) }, record).await;
+        assert!(failed.is_err());
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(10),
+            timed(std::future::pending::<Result<(), ()>>(), record),
+        )
+        .await;
+        assert!(abandoned.is_err());
+        assert_eq!(
+            RECORDED.with(|recorded| recorded.take()),
+            ["ok", "error", "canceled"]
+        );
+    }
 
     fn ssl_mode(url: &str) -> SslMode {
         parse_database_url(url).unwrap().get_ssl_mode()
