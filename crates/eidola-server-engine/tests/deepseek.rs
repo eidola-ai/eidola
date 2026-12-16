@@ -642,3 +642,53 @@ fn boot_verifies_the_deepseek_weights() {
     let e = boot_without_swap(config_from(&map).unwrap()).unwrap_err();
     assert!(e.to_string().contains("weights hash"), "{e}");
 }
+
+/// The architecture's stated message rules are the encoder's: a `null` user or tool
+/// content and a message spelling the image placeholder are refused by the node, as a
+/// client refuses them before paying (`Architecture::takes_null_user_content`,
+/// `Architecture::reserved_text`), while an assistant's `null` content is taken.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_message_rules_are_the_encoders() {
+    use eidola_common::architecture::Architecture;
+    let architecture = Architecture::DeepSeekV41Flash;
+    assert_eq!(
+        architecture.reserved_text(),
+        Some(deepseek::IMAGE_PLACEHOLDER)
+    );
+    assert!(!architecture.takes_null_user_content());
+    let node = TestNode::start_deepseek(&[]).await;
+    let placeholder = deepseek::IMAGE_PLACEHOLDER;
+    for messages in [
+        json!([{"role": "user", "content": null}]),
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c", "content": null},
+        ]),
+        json!([{"role": "user", "content": format!("see {placeholder}")}]),
+        json!([{"role": "user", "content": [{"type": "text", "text": placeholder}]}]),
+        json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "a", "reasoning_content": placeholder},
+            {"role": "user", "content": "again"},
+        ]),
+    ] {
+        let (status, v) = node.chat_json(&body(messages.clone(), 1)).await;
+        assert_eq!(status, 400, "{messages}: {v}");
+    }
+    let (status, v) = node
+        .chat_json(&body(
+            json!([
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c", "content": "r"},
+            ]),
+            1,
+        ))
+        .await;
+    assert_eq!(status, 200, "{v}");
+}

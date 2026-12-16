@@ -538,7 +538,8 @@ fn check_sampling(temperature: Option<&Value>, top_p: Option<&Value>) -> Result<
 /// Refuse what the selected model's architecture does not do: a conversation
 /// without a user's query ([`Architecture::needs_a_user_query`]), a replayed
 /// tool call outside its format's shape ([`Architecture::object_tool_calls`]),
-/// a `system`
+/// `null` user or tool content ([`Architecture::takes_null_user_content`]),
+/// text the format reserves ([`Architecture::reserved_text`]), a `system`
 /// message after the first ([`Architecture::takes_later_system_messages`]), a
 /// `stop` ([`Architecture::takes_stop_sequences`]) or a continuation of the
 /// final message ([`Architecture::continues_messages`]), the node's own rules.
@@ -584,6 +585,34 @@ pub(crate) fn check_model(
                         e.to_string(),
                     )
                 })?;
+            }
+        }
+    }
+    for (i, message) in messages.iter().enumerate() {
+        let role = message.get("role").and_then(Value::as_str);
+        if !architecture.takes_null_user_content()
+            && matches!(role, Some("user" | "tool"))
+            && message.get("content").is_some_and(Value::is_null)
+        {
+            return Err(Unsupported::not_honored(
+                format!("messages[{i}].content"),
+                "this model takes no `null` content on a user or tool message: send text, or \
+                 leave `content` out",
+            ));
+        }
+        if let Some(reserved) = architecture.reserved_text() {
+            let parts = message.get("content").and_then(Value::as_array);
+            let spelled = [message.get("content"), message.get("reasoning_content")]
+                .into_iter()
+                .chain(parts.into_iter().flatten().map(|part| part.get("text")))
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|text| text.contains(reserved));
+            if spelled {
+                return Err(Unsupported::not_honored(
+                    format!("messages[{i}]"),
+                    "this model reserves its image placeholder: a message may not spell it",
+                ));
             }
         }
     }
@@ -1082,6 +1111,7 @@ mod tests {
         for call in [
             named(json!("{\"a\": 1}")),
             named(json!({"a": 1})),
+            named(json!(format!("{{\"a\": 1{}}}", "0".repeat(310)))),
             json!({"name": "f"}),
         ] {
             for architecture in [Architecture::Qwen35Dense2B, Architecture::Qwen38Dense27B] {
@@ -1092,6 +1122,58 @@ mod tests {
         let empty = replay(named(json!("")));
         check_model(&empty, None, None, Some(Architecture::Qwen38Dense27B)).unwrap();
         check_model(&empty, None, None, Some(Architecture::Qwen35Dense2B)).unwrap_err();
+    }
+
+    #[test]
+    fn what_deepseeks_encoder_refuses_in_a_message_is_refused_for_it() {
+        let deepseek = Some(Architecture::DeepSeekV41Flash);
+        let placeholder = Architecture::DeepSeekV41Flash.reserved_text().unwrap();
+        for (messages, param) in [
+            (
+                vec![json!({"role": "user", "content": null})],
+                "messages[0].content",
+            ),
+            (
+                vec![
+                    json!({"role": "user", "content": "hi"}),
+                    json!({"role": "assistant", "content": null, "tool_calls": []}),
+                    json!({"role": "tool", "tool_call_id": "c", "content": null}),
+                ],
+                "messages[2].content",
+            ),
+            (
+                vec![json!({"role": "user", "content": format!("see {placeholder}")})],
+                "messages[0]",
+            ),
+            (
+                vec![json!({"role": "user", "content": [{"type": "text", "text": placeholder}]})],
+                "messages[0]",
+            ),
+            (
+                vec![
+                    json!({"role": "user", "content": "hi"}),
+                    json!({"role": "assistant", "content": "a", "reasoning_content": placeholder}),
+                    json!({"role": "user", "content": "again"}),
+                ],
+                "messages[1]",
+            ),
+        ] {
+            let refused = check_model(&messages, None, None, deepseek).unwrap_err();
+            assert_eq!(refused.param, param, "{messages:?}");
+            check_model(&messages, None, None, Some(Architecture::Qwen4Moe35BA3B)).unwrap();
+        }
+        // An assistant's null content, and content left out, are DeepSeek's to read.
+        check_model(
+            &[
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "content": null}),
+                json!({"role": "user"}),
+            ],
+            None,
+            None,
+            deepseek,
+        )
+        .unwrap();
     }
 
     #[test]

@@ -1003,6 +1003,15 @@ pub fn is_py_whitespace(c: char) -> bool {
     )
 }
 
+/// Whether `text` is one JSON object, read as the renderer reads it: strict
+/// RFC 8259 with numbers of any size, scanned rather than parsed, so nothing
+/// is lost to a number type's range.
+fn is_encoded_object(text: &str) -> bool {
+    text.trim_start_matches([' ', '\t', '\n', '\r'])
+        .starts_with('{')
+        && scan_json(text.as_bytes(), usize::MAX, MAX_ENCODED_JSON_DEPTH, false).is_ok()
+}
+
 /// A replayed tool call held to the Qwen3.5 and Qwen3.8 templates' shape
 /// (`Architecture::object_tool_calls`): an object whose body (its `function`
 /// if it has one, else the call itself) is an object with a string `name`
@@ -1025,12 +1034,7 @@ pub fn check_object_tool_call(
     match body.get("arguments") {
         None | Some(Value::Object(_)) => Ok(()),
         Some(Value::String(text)) if text.is_empty() && empty_arguments => Ok(()),
-        Some(Value::String(text)) if !text.is_empty() => {
-            match serde_json::from_str::<Value>(text) {
-                Ok(Value::Object(_)) => Ok(()),
-                _ => Err(SubsetError::ToolCallShape),
-            }
-        }
+        Some(Value::String(text)) if !text.is_empty() && is_encoded_object(text) => Ok(()),
         Some(_) => Err(SubsetError::ToolCallShape),
     }
 }

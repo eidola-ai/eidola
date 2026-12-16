@@ -609,6 +609,8 @@ pub fn tool_call_replays() -> Vec<(Value, Value)> {
         named(json!(" {\"a\": 1}\n")),
         named(json!("{\"a\": 1, \"a\": 2}")),
         named(json!({"a": 1})),
+        // A number past every float's range, which the renderer keeps exact.
+        named(json!(format!("{{\"a\": 1{}}}", "0".repeat(310)))),
         json!({"id": "c", "type": "function", "function": {"arguments": "{}"}}),
         json!({"id": "c", "type": "function", "function": "f"}),
         json!({"id": "c", "type": "function", "function": {"name": 1}}),

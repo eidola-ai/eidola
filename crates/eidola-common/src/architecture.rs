@@ -220,6 +220,38 @@ impl Architecture {
         }
     }
 
+    /// Whether this architecture's format takes a `user` or `tool` message
+    /// whose `content` is an explicit `null`. DeepSeek's encoder does not (an
+    /// absent `content` it reads as empty). The node's encoder refuses by this
+    /// rule, and a client refuses before paying for the request.
+    pub const fn takes_null_user_content(self) -> bool {
+        match self {
+            Architecture::DeepSeekV41Flash => false,
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::Qwen38Dense27B
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B
+            | Architecture::Qwen4Moe35BA3B => true,
+        }
+    }
+
+    /// Text this architecture's format refuses in a message's content or
+    /// reasoning: DeepSeek's image placeholder, which its encoder reserves.
+    /// The node's encoder refuses by this rule, and a client refuses before
+    /// paying for the request.
+    pub const fn reserved_text(self) -> Option<&'static str> {
+        match self {
+            Architecture::DeepSeekV41Flash => Some("<\u{ff5c}deepseek_image\u{ff5c}>"),
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::Qwen38Dense27B
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B
+            | Architecture::Qwen4Moe35BA3B => None,
+        }
+    }
+
     /// Whether a node serving this architecture answers only a conversation
     /// holding a user's query: a `user` message that is not a tool response
     /// ([`crate::engine_protocol::is_user_query`]). The Qwen3.5 and Qwen3.8
