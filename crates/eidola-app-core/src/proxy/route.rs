@@ -1241,11 +1241,9 @@ impl Inner {
                 Ok(ProxyRoute {
                     client,
                     base_url: eidola.base_url.clone(),
-                    // A node is named by its weights, and bills nothing.
-                    wire_model: match &engine_route {
-                        Some(route) => route.sha256.clone(),
-                        None => target.model.clone(),
-                    },
+                    // Pinned to the row this request was judged and priced
+                    // by ([`pinned_wire_model`]).
+                    wire_model: pinned_wire_model(&target.model, entry, engine_route.as_deref()),
                     canonical: target.canonical.clone(),
                     backend_id: backend.id.clone(),
                     padding: crate::Padding::of_route(true, engine_route.is_some()),
@@ -1397,18 +1395,7 @@ impl Inner {
         // moved it between this read and the completion would send the key
         // bound to these weights, and a declaration of what they cached, to
         // others.
-        let wire_model = match (
-            &engine_route,
-            weights,
-            eidola_common::model_reference::ModelReference::parse(&target.model),
-        ) {
-            // A node is named by its weights, bare.
-            (Some(route), _, _) => route.sha256.clone(),
-            (None, Some(sha256), Ok(reference)) => {
-                eidola_common::model_reference::pinned(reference.tag(), sha256)
-            }
-            _ => target.model.clone(),
-        };
+        let wire_model = pinned_wire_model(&target.model, entry, engine_route.as_deref());
         let cache = entry.declared_prompt_cache().map(|policy| RouteCache {
             lineage,
             scope: CacheScope {
@@ -3178,6 +3165,35 @@ fn gateway_event_for_caller(json: &Value, include_usage: bool) -> bool {
         .and_then(Value::as_array)
         .is_some_and(Vec::is_empty);
     include_usage || !usage_only
+}
+
+/// The model an Eidola route's request names: a node by its weights, bare;
+/// a gateway by the reference pinned to the weights the catalog row it read
+/// names (`tag@sha256:<hex>`), when the row publishes them. The row is what
+/// the request was checked and priced by, and an unpinned tag is resolved
+/// again at the gateway: a release moving it between the read and the
+/// completion would have the request answered by other weights than the ones
+/// it was judged for.
+fn pinned_wire_model(
+    model: &str,
+    entry: &crate::ModelListEntry,
+    engine: Option<&crate::direct_engine::EngineRoute>,
+) -> String {
+    let weights = entry
+        .sha256
+        .as_deref()
+        .filter(|hex| eidola_common::model_reference::is_digest_hex(hex));
+    match (
+        engine,
+        weights,
+        eidola_common::model_reference::ModelReference::parse(model),
+    ) {
+        (Some(route), _, _) => route.sha256.clone(),
+        (None, Some(sha256), Ok(reference)) => {
+            eidola_common::model_reference::pinned(reference.tag(), sha256)
+        }
+        _ => model.to_string(),
+    }
 }
 
 /// A request body's `tools`, `messages` and completion ceiling, as the pricing

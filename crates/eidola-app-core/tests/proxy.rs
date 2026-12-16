@@ -5453,6 +5453,50 @@ fn a_keyed_request_is_pinned_to_the_catalogs_weights() {
     });
 }
 
+/// REGRESSION: **an unkeyed request names the weights it was judged and
+/// priced by.** The route checks a request against the catalog row it read
+/// (its architecture's stop and continuation rules, its price), but sent the
+/// bare tag, which the gateway resolves again: a release moving the tag in
+/// between would have a request funded for weights that may refuse it.
+#[test]
+fn an_unkeyed_request_is_pinned_to_the_catalogs_weights() {
+    run(|| {
+        let config = MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        };
+        let sha = "b".repeat(64);
+        *config.published_sha256.lock().unwrap() = Some(sha.clone());
+        let (mock, core, _dir) = core_for(config);
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+        for stream in [false, true] {
+            let body = body_with(
+                serde_json::json!([{"role": "user", "content": "hello"}]),
+                serde_json::json!({"stream": stream}),
+            );
+            let (status, answer) =
+                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_eq!(status, 200, "{answer}");
+            if !stream {
+                let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                assert_eq!(answer["model"].as_str(), Some(MODEL), "{answer}");
+            }
+        }
+        let sent = mock.chat_bodies();
+        assert_eq!(sent.len(), 2);
+        for body in sent {
+            assert_eq!(
+                body["model"].as_str(),
+                Some(format!("{MODEL}@sha256:{sha}").as_str()),
+                "{body}"
+            );
+        }
+    });
+}
+
 /// **A second Eidola gateway is exposed, routed and paid as its own.** Only
 /// the added gateway is ticked: its models are listed by the names the
 /// registry spells them (`<model>@<id>`), a completion naming one goes to its

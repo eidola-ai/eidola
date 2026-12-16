@@ -29,8 +29,6 @@
 //!   the model's architecture does not do, and a body past the reader's size or
 //!   JSON-shape limits, with room left for the spend this request would carry.
 
-use std::borrow::Cow;
-
 use serde_json::{Map, Value};
 
 use eidola_common::architecture::Architecture;
@@ -405,14 +403,30 @@ fn eidola_message(message: &Value, at: &str) -> Result<Option<Value>, Unsupporte
                 kept.get_or_insert_with(|| object.clone()).remove(key);
             }
             _ => {
-                return Err(Unsupported::not_honored(
-                    path.clone(),
-                    format!("Eidola's models take no `{key}` on a message"),
-                ));
+                return Err(match quotable(key) {
+                    Some(key) => Unsupported::not_honored(
+                        path.clone(),
+                        format!("Eidola's models take no `{key}` on a message"),
+                    ),
+                    None => Unsupported::not_honored(
+                        at,
+                        "Eidola's models take no such member on a message",
+                    ),
+                });
             }
         }
     }
     Ok(kept.map(Value::Object))
+}
+
+/// The longest member name a refusal names; a longer one is refused by the
+/// path of what holds it, so a refusal (and the Record row keeping it) never
+/// carries an arbitrarily long name from the request.
+const MAX_QUOTED_NAME_BYTES: usize = 64;
+
+/// `key`, when it is short enough to name in a refusal.
+fn quotable(key: &str) -> Option<&str> {
+    (key.len() <= MAX_QUOTED_NAME_BYTES).then_some(key)
 }
 
 /// `null`, or an empty list or object: a member that is there and asks for
@@ -467,7 +481,7 @@ fn eidola_content(content: &Value, at: &str) -> Result<Option<Value>, Unsupporte
                 }
                 _ => {
                     return Err(Unsupported::not_honored(
-                        format!("{path}.{key}"),
+                        quotable(key).map_or_else(|| path.clone(), |key| format!("{path}.{key}")),
                         "a content part may carry only `type` and `text`",
                     ));
                 }
@@ -503,28 +517,17 @@ fn stop_list(stop: Option<&Value>) -> Vec<&str> {
     }
 }
 
-/// The node's sampling ranges, read as the gateway reads them (an `f32`, so a
-/// number past its range is infinite): a temperature finite and at least 0,
-/// a `top_p` greater than 0 and at most 1.
+/// The node's sampling ranges ([`protocol::check_sampling`]), over the values
+/// as the gateway reads them (an `f32`).
 fn check_sampling(temperature: Option<&Value>, top_p: Option<&Value>) -> Result<(), Unsupported> {
     let as_f32 = |v: Option<&Value>| v.and_then(Value::as_f64).map(|x| x as f32);
-    if let Some(t) = as_f32(temperature)
-        && !(t.is_finite() && t >= 0.0)
-    {
-        return Err(Unsupported::invalid(
-            "temperature",
-            "temperature must be finite and at least 0",
-        ));
-    }
-    if let Some(p) = as_f32(top_p)
-        && !(p > 0.0 && p <= 1.0)
-    {
-        return Err(Unsupported::invalid(
-            "top_p",
-            "top_p must be greater than 0 and at most 1",
-        ));
-    }
-    Ok(())
+    protocol::check_sampling(as_f32(temperature), as_f32(top_p)).map_err(|e| {
+        let param = match e {
+            SubsetError::TopP => "top_p",
+            _ => "temperature",
+        };
+        Unsupported::invalid(param, e.to_string())
+    })
 }
 
 /// Refuse what the selected model's architecture does not do: a `stop`
@@ -570,30 +573,9 @@ pub const SPEND_TOKEN_TEXT_ALLOWANCE: usize = 16 * 1024;
 /// [`SPEND_TOKEN_TEXT_ALLOWANCE`] for each Token, so a body that passes here is
 /// not refused once its spend is added.
 pub(crate) fn check_wire(body: &Value, limit: usize, spends: bool) -> Result<(), Unsupported> {
-    use eidola_common::spend_credentials::{CREDENTIALS_MEMBER, MAX_CREDENTIALS_PER_REQUEST};
-    let measured: Cow<'_, Value> = if spends {
-        let mut with = body.clone();
-        if let Some(object) = with.as_object_mut() {
-            let placeholder = serde_json::json!({
-                "token": "",
-                "refund_key": "0".repeat(eidola_common::refund_key::REFUND_KEY_TEXT_LEN),
-            });
-            object.insert(
-                CREDENTIALS_MEMBER.to_string(),
-                Value::Array(vec![placeholder; MAX_CREDENTIALS_PER_REQUEST]),
-            );
-        }
-        Cow::Owned(with)
-    } else {
-        Cow::Borrowed(body)
-    };
-    let bytes = serde_json::to_vec(measured.as_ref()).expect("a JSON value serializes");
-    let reserved = if spends {
-        MAX_CREDENTIALS_PER_REQUEST * SPEND_TOKEN_TEXT_ALLOWANCE
-    } else {
-        0
-    };
-    if bytes.len().saturating_add(reserved) > limit {
+    let bytes = serde_json::to_vec(body).expect("a JSON value serializes");
+    let (spend_bytes, spend_values) = if spends { spend_allowance() } else { (0, 0) };
+    if bytes.len().saturating_add(spend_bytes) > limit {
         return Err(Unsupported::too_large(format!(
             "the request is larger than this model's route accepts ({} MiB with its payment)",
             limit / (1024 * 1024)
@@ -601,6 +583,12 @@ pub(crate) fn check_wire(body: &Value, limit: usize, spends: bool) -> Result<(),
     }
     let shape =
         protocol::check_request_json(&bytes).map_err(|e| Unsupported::too_large(e.to_string()))?;
+    let values = shape.values + spend_values;
+    if values > protocol::MAX_REQUEST_JSON_VALUES {
+        return Err(Unsupported::too_large(
+            protocol::JsonShapeError::TooManyValues.to_string(),
+        ));
+    }
     let calls = body
         .get("messages")
         .and_then(Value::as_array)
@@ -608,9 +596,37 @@ pub(crate) fn check_wire(body: &Value, limit: usize, spends: bool) -> Result<(),
         .flatten()
         .filter_map(|m| m.get("tool_calls").and_then(Value::as_array))
         .flatten();
-    protocol::check_tool_call_arguments(shape.values, calls)
+    protocol::check_tool_call_arguments(values, calls)
         .map_err(|e| Unsupported::too_large(e.to_string()))?;
     Ok(())
+}
+
+/// What a spend adds to a body, in bytes and JSON values: its `credentials`
+/// member at [`MAX_CREDENTIALS_PER_REQUEST`] inputs, each refund key at its
+/// fixed text and each Token at [`SPEND_TOKEN_TEXT_ALLOWANCE`], with the comma
+/// joining it to the body's other members. Measured apart from the body, so a
+/// prompt is never copied to be measured.
+///
+/// [`MAX_CREDENTIALS_PER_REQUEST`]: eidola_common::spend_credentials::MAX_CREDENTIALS_PER_REQUEST
+fn spend_allowance() -> (usize, usize) {
+    use eidola_common::spend_credentials::{CREDENTIALS_MEMBER, MAX_CREDENTIALS_PER_REQUEST};
+    let placeholder = serde_json::json!({
+        "token": "",
+        "refund_key": "0".repeat(eidola_common::refund_key::REFUND_KEY_TEXT_LEN),
+    });
+    let mut member = serde_json::Map::new();
+    member.insert(
+        CREDENTIALS_MEMBER.to_string(),
+        Value::Array(vec![placeholder; MAX_CREDENTIALS_PER_REQUEST]),
+    );
+    let alone = serde_json::to_vec(&Value::Object(member)).expect("a JSON value serializes");
+    let values = protocol::check_request_json(&alone)
+        .expect("a credentials member is small JSON")
+        .values;
+    // Without the braces of the object it was measured in, with a comma;
+    // without that object's own value.
+    let bytes = alone.len() - 1 + MAX_CREDENTIALS_PER_REQUEST * SPEND_TOKEN_TEXT_ALLOWANCE;
+    (bytes, values - 1)
 }
 
 #[cfg(test)]
@@ -840,6 +856,30 @@ mod tests {
         }
     }
 
+    /// A member name too long to quote is refused by the path holding it.
+    #[test]
+    fn a_long_member_name_is_never_quoted() {
+        let long = "k".repeat(MAX_QUOTED_NAME_BYTES + 1);
+        let mut message = json!({"role": "user", "content": "hi"});
+        message[&long] = json!(1);
+        let refused = eidola(Value::Array(vec![message]), json!({})).unwrap_err();
+        assert_eq!(refused.param, "messages[0]");
+        assert!(!refused.message.contains(&long), "{}", refused.message);
+        let mut part = json!({"type": "text", "text": "a"});
+        part[&long] = json!(1);
+        let message = json!({"role": "user", "content": [part]});
+        let refused = eidola(Value::Array(vec![message]), json!({})).unwrap_err();
+        assert_eq!(refused.param, "messages[0].content[0]");
+        let mut part = json!({"type": "text", "text": "a"});
+        part[&long[..MAX_QUOTED_NAME_BYTES]] = json!(1);
+        let message = json!({"role": "user", "content": [part]});
+        let refused = eidola(Value::Array(vec![message]), json!({})).unwrap_err();
+        assert_eq!(
+            refused.param,
+            format!("messages[0].content[0].{}", &long[..MAX_QUOTED_NAME_BYTES])
+        );
+    }
+
     #[test]
     fn what_says_nothing_is_removed_and_what_says_something_is_kept() {
         let messages = json!([
@@ -927,6 +967,33 @@ mod tests {
             UnsupportedKind::TooLarge
         );
         check_wire(&body_of("hi"), limit, true).unwrap();
+        // The spend's room is what its member adds to a body, measured apart.
+        let body = body_of("hi");
+        let mut with = body.clone();
+        with["credentials"] = json!(
+            vec![
+                json!({"token": "", "refund_key": "0".repeat(eidola_common::refund_key::REFUND_KEY_TEXT_LEN)});
+                eidola_common::spend_credentials::MAX_CREDENTIALS_PER_REQUEST
+            ]
+        );
+        let measure = |v: &Value| {
+            let bytes = serde_json::to_vec(v).unwrap();
+            (
+                bytes.len(),
+                protocol::check_request_json(&bytes).unwrap().values,
+            )
+        };
+        let (with_bytes, with_values) = measure(&with);
+        let (bare_bytes, bare_values) = measure(&body);
+        let reserved = eidola_common::spend_credentials::MAX_CREDENTIALS_PER_REQUEST
+            * SPEND_TOKEN_TEXT_ALLOWANCE;
+        assert_eq!(
+            spend_allowance(),
+            (
+                with_bytes - bare_bytes + reserved,
+                with_values - bare_values
+            )
+        );
         // Values and depth, the tool calls' arguments counted.
         let many =
             json!({"messages": [{"role": "user", "content": vec![0; MAX_REQUEST_JSON_VALUES]}]});

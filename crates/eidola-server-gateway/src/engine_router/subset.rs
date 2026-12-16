@@ -14,14 +14,15 @@
 //! the content-part shape (the node's `api::ContentPart` denies unknown keys
 //! on every variant, while the gateway's type ignores them, so the parts are
 //! read again from the request's bytes), and the sampling ranges
-//! (`eidola_engine::sampling::SamplingParams::new`).
+//! (`eidola_engine::sampling::SamplingParams::new`, stated once as
+//! `engine_protocol::check_sampling`, which a client checks too).
 //!
 //! Every refusal is a fixed message: nothing from the request is quoted, so
 //! the error is log-safe as well as client-facing.
 
 use eidola_common::engine_protocol::{
     SubsetError, check_cached_prefix, check_continuation, check_max_completion_tokens,
-    check_request_json, check_stop, check_tool_call_arguments, check_tool_choice,
+    check_request_json, check_sampling, check_stop, check_tool_call_arguments, check_tool_choice,
 };
 use serde::Deserialize;
 
@@ -76,28 +77,7 @@ pub fn check(request: &ValidatedRequest) -> Result<(), ServerError> {
             .flat_map(|m| m.tool_calls.iter().flatten()),
     )
     .map_err(refuse)?;
-    check_sampling(parsed.temperature, parsed.top_p)
-}
-
-/// The engine's sampling ranges (`SamplingParams::new`): a temperature finite
-/// and at least 0, a `top_p` in (0, 1]. A JSON number too large for an `f32`
-/// parses to infinity, which the node refuses.
-fn check_sampling(temperature: Option<f32>, top_p: Option<f32>) -> Result<(), ServerError> {
-    if let Some(t) = temperature
-        && !(t.is_finite() && t >= 0.0)
-    {
-        return Err(ServerError::BadRequest {
-            message: "temperature must be finite and at least 0".to_string(),
-        });
-    }
-    if let Some(p) = top_p
-        && !(p > 0.0 && p <= 1.0)
-    {
-        return Err(ServerError::BadRequest {
-            message: "top_p must be greater than 0 and at most 1".to_string(),
-        });
-    }
-    Ok(())
+    check_sampling(parsed.temperature, parsed.top_p).map_err(refuse)
 }
 
 /// The messages as the node reads their content parts. Every other member is

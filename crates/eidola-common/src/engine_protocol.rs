@@ -868,6 +868,10 @@ pub enum SubsetError {
     /// A tool call's string `arguments` nesting JSON deeper than
     /// [`MAX_ENCODED_JSON_DEPTH`].
     ArgumentsTooDeep,
+    /// A `temperature` that is not finite or is below 0 ([`check_sampling`]).
+    Temperature,
+    /// A `top_p` not greater than 0 and at most 1 ([`check_sampling`]).
+    TopP,
 }
 
 impl core::fmt::Display for SubsetError {
@@ -912,6 +916,8 @@ impl core::fmt::Display for SubsetError {
                 "the body holds more than {MAX_REQUEST_JSON_VALUES} JSON values, counting those \
                  its tool calls' string arguments encode"
             ),
+            SubsetError::Temperature => f.write_str("temperature must be finite and at least 0"),
+            SubsetError::TopP => f.write_str("top_p must be greater than 0 and at most 1"),
             SubsetError::ArgumentsTooDeep => write!(
                 f,
                 "a tool call's string arguments nest JSON deeper than {MAX_ENCODED_JSON_DEPTH} \
@@ -944,6 +950,20 @@ pub fn check_stop<S: AsRef<str>>(stops: &[S]) -> Result<(), SubsetError> {
     }
     if stops.iter().any(|s| s.as_ref().len() > MAX_STOP_BYTES) {
         return Err(SubsetError::StopTooLong);
+    }
+    Ok(())
+}
+
+/// The node's sampling ranges (`eidola_engine::sampling::SamplingParams::new`),
+/// over the values as an `f32` reads them (a number past its range is
+/// infinite): a temperature finite and at least 0, a `top_p` greater than 0
+/// and at most 1.
+pub fn check_sampling(temperature: Option<f32>, top_p: Option<f32>) -> Result<(), SubsetError> {
+    if temperature.is_some_and(|t| !(t.is_finite() && t >= 0.0)) {
+        return Err(SubsetError::Temperature);
+    }
+    if top_p.is_some_and(|p| !(p > 0.0 && p <= 1.0)) {
+        return Err(SubsetError::TopP);
     }
     Ok(())
 }
