@@ -511,16 +511,7 @@ async fn the_eidola_backend_is_reached_through_a_dialer_on_every_transport() {
     };
     let pins = &pins;
     let build = |transport: Transport, via: Via| async move {
-        attesting_client(
-            &transport,
-            via,
-            pins,
-            "https://127.0.0.1:1",
-            None,
-            None,
-            None,
-        )
-        .await
+        attesting_client(&transport, via, pins, "https://127.0.0.1:1", None, None).await
     };
     for (transport, route) in [
         (Transport::default(), Route::Direct),

@@ -399,8 +399,10 @@ fn download_persists_model_and_emits() {
             "got {changes:?}"
         );
         assert!(
-            changes.iter().all(|c| *c == Change::LocalModels),
-            "downloads must not touch other domains: {changes:?}"
+            changes
+                .iter()
+                .all(|c| matches!(c, Change::LocalModels | Change::Record)),
+            "downloads touch no other domain than the Record of their request: {changes:?}"
         );
     });
 }

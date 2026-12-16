@@ -708,7 +708,7 @@ pub(crate) fn plain_http_client(
 ///
 /// - **No `User-Agent`.** The proxy's upstream header set is an enumerated
 ///   allowlist whose "and nothing else" is a claim the Record repeats back to
-///   the reader (`proxy::route::UpstreamHeaders::for_record`), so a header the
+///   the reader (`proxy::route::UpstreamHeaders`), so a header the
 ///   *builder* adds would travel on every proxied completion — a version
 ///   fingerprint on an external backend's wire — while the row said it did not.
 /// - **No redirects.** reqwest's default follows up to ten and replays a

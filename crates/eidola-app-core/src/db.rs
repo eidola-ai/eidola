@@ -20,7 +20,7 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 /// incompatible build and [`initialize`] refuses to open it (delete the dev
 /// database; see the error text). Bump this on every fresh-start reset so
 /// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 32;
+const LATEST_VERSION: i64 = 33;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -2278,31 +2278,24 @@ pub async fn upsert_attestation(
 // Layer 1 — Transport: Connection operations
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-pub async fn insert_connection(
+/// The `connection` row of an attested connection (`transport::record`).
+pub(crate) async fn insert_connection(
     conn: &Connection,
     id: &str,
-    provider_id: &str,
     base_url: &str,
     transport: &str,
     attestation_hash: Option<&str>,
     opened_at: i64,
-    created_at: i64,
 ) -> Result<(), AppError> {
     conn.execute(
-        "INSERT INTO connection (id, provider_id, base_url, transport, attestation_hash, opened_at, closed_at, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+        "INSERT INTO connection (id, base_url, transport, attestation_hash, opened_at, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
         (
             Value::Text(id.to_string()),
-            Value::Text(provider_id.to_string()),
             Value::Text(base_url.to_string()),
             Value::Text(transport.to_string()),
-            match attestation_hash {
-                Some(h) => Value::Text(h.to_string()),
-                None => Value::Null,
-            },
+            opt_str(attestation_hash),
             Value::Integer(opened_at),
-            Value::Integer(created_at),
         ),
     )
     .await
@@ -2316,12 +2309,19 @@ pub async fn insert_connection(
 // Layer 1 — Transport: Request operations
 // ---------------------------------------------------------------------------
 
+/// A `request` row as it is first written: the request, before its exchange
+/// ends ([`finish_request`]).
+#[derive(Default)]
 pub struct Request {
     pub id: String,
     pub connection_id: Option<String>,
     pub action_id: Option<String>,
     pub method: String,
+    /// `scheme://host[:port]`; `None` for a request never sent anywhere.
+    pub origin: Option<String>,
     pub path: String,
+    /// The Record's name for the route it took.
+    pub transport: Option<String>,
     pub request_headers: Option<String>,
     pub request_body: Option<Vec<u8>>,
     pub response_status: Option<i64>,
@@ -2357,46 +2357,38 @@ pub(crate) async fn attach_requests(
 }
 
 pub async fn insert_request(conn: &Connection, entry: &Request) -> Result<(), AppError> {
-    // 17 parameters — beyond turso's tuple IntoParams impls, so a Vec.
+    // Beyond turso's tuple IntoParams impls, so a Vec.
     let params: Vec<Value> = vec![
         Value::Text(entry.id.clone()),
         opt_text(&entry.connection_id),
         opt_text(&entry.action_id),
         Value::Text(entry.method.clone()),
+        opt_text(&entry.origin),
         Value::Text(entry.path.clone()),
+        opt_text(&entry.transport),
         opt_text(&entry.request_headers),
-        match &entry.request_body {
-            Some(b) => Value::Blob(b.clone()),
-            None => Value::Null,
-        },
-        match entry.response_status {
-            Some(s) => Value::Integer(s),
-            None => Value::Null,
-        },
+        opt_blob(&entry.request_body),
+        opt_int(entry.response_status),
         opt_text(&entry.response_headers),
-        match &entry.response_body {
-            Some(b) => Value::Blob(b.clone()),
-            None => Value::Null,
-        },
+        opt_blob(&entry.response_body),
         Value::Integer(entry.request_at),
-        match entry.response_at {
-            Some(t) => Value::Integer(t),
-            None => Value::Null,
-        },
-        match entry.duration_ms {
-            Some(d) => Value::Integer(d),
-            None => Value::Null,
-        },
+        opt_int(entry.response_at),
+        opt_int(entry.duration_ms),
         opt_text(&entry.error),
         opt_text(&entry.credential_nonce),
-        Value::Integer(entry.created_at),
+        Value::Integer(if entry.created_at == 0 {
+            entry.request_at
+        } else {
+            entry.created_at
+        }),
         opt_text(&entry.backend_id),
     ];
     conn.execute(
-        "INSERT INTO request (id, connection_id, action_id, method, path, \
+        "INSERT INTO request (id, connection_id, action_id, method, origin, path, transport, \
          request_headers, request_body, response_status, response_headers, response_body, \
          request_at, response_at, duration_ms, error, credential_nonce, created_at, backend_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+         ?18, ?19)",
         params,
     )
     .await
@@ -2404,6 +2396,83 @@ pub async fn insert_request(conn: &Connection, entry: &Request) -> Result<(), Ap
         message: format!("failed to insert request: {e}"),
     })?;
     Ok(())
+}
+
+/// How a recorded exchange ended ([`finish_request`]).
+pub(crate) struct FinishedRequest {
+    /// A deferred request body, produced after the row was first written.
+    pub(crate) request_body: Option<Vec<u8>>,
+    pub(crate) response_status: Option<i64>,
+    pub(crate) response_headers: Option<String>,
+    pub(crate) response_body: Option<Vec<u8>>,
+    pub(crate) response_at: i64,
+    pub(crate) duration_ms: i64,
+    pub(crate) error: Option<String>,
+    pub(crate) connection_id: Option<String>,
+}
+
+/// Write how a recorded exchange ended. A verdict a caller already stated
+/// ([`note_request_error`]) stays: it is the more specific of the two.
+pub(crate) async fn finish_request(
+    conn: &Connection,
+    id: &str,
+    finished: &FinishedRequest,
+) -> Result<(), AppError> {
+    let params: Vec<Value> = vec![
+        Value::Text(id.to_string()),
+        opt_blob(&finished.request_body),
+        opt_int(finished.response_status),
+        opt_text(&finished.response_headers),
+        opt_blob(&finished.response_body),
+        Value::Integer(finished.response_at),
+        Value::Integer(finished.duration_ms),
+        opt_text(&finished.error),
+        opt_text(&finished.connection_id),
+    ];
+    conn.execute(
+        "UPDATE request SET request_body = COALESCE(?2, request_body), \
+         response_status = ?3, response_headers = ?4, response_body = ?5, \
+         response_at = ?6, duration_ms = ?7, error = COALESCE(error, ?8), \
+         connection_id = COALESCE(?9, connection_id) WHERE id = ?1",
+        params,
+    )
+    .await
+    .map_err(|e| AppError::Database {
+        message: format!("failed to finish request: {e}"),
+    })?;
+    Ok(())
+}
+
+/// State this app's own verdict on a recorded exchange whose status does not
+/// describe it: a body that was not the shape asked for, a read this app
+/// stopped at its ceiling, an answer refused. It replaces the transport's
+/// account of the ending, which it is more specific than.
+pub(crate) async fn note_request_error(
+    conn: &Connection,
+    id: &str,
+    error: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE request SET error = ?2 WHERE id = ?1",
+        (Value::Text(id.to_string()), Value::Text(error.to_string())),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
+}
+
+fn opt_blob(v: &Option<Vec<u8>>) -> Value {
+    match v {
+        Some(b) => Value::Blob(b.clone()),
+        None => Value::Null,
+    }
+}
+
+fn opt_int(v: Option<i64>) -> Value {
+    match v {
+        Some(i) => Value::Integer(i),
+        None => Value::Null,
+    }
 }
 
 fn opt_text(v: &Option<String>) -> Value {
@@ -10465,8 +10534,8 @@ pub async fn get_attestation(
 }
 
 /// One row of the request listing — the summary line, without the (possibly
-/// large) header/body payloads. Joined against `connection` for transport
-/// metadata and the attestation link.
+/// large) header/body payloads. Joined against `connection` for the
+/// attestation link.
 pub struct RequestListRow {
     pub id: String,
     pub method: String,
@@ -10491,7 +10560,7 @@ pub async fn list_requests(
         .prepare(
             "SELECT r.id, r.method, r.path, r.response_status, r.duration_ms, \
                     r.request_at, r.error, r.attempt_number, r.credential_nonce, \
-                    c.transport, c.base_url, c.attestation_hash \
+                    r.transport, r.origin, c.attestation_hash \
              FROM request r \
              LEFT JOIN connection c ON c.id = r.connection_id \
              ORDER BY r.request_at DESC, r.id DESC \
@@ -10559,7 +10628,7 @@ pub async fn get_request(
                     r.response_status, r.response_headers, r.response_body, \
                     r.request_at, r.response_at, r.duration_ms, r.error, \
                     r.retry_of_id, r.attempt_number, r.credential_nonce, r.action_id, \
-                    c.transport, c.base_url, c.attestation_hash, \
+                    r.transport, r.origin, c.attestation_hash, \
                     a.space_id, s.title, r.backend_id, b.display_name \
              FROM request r \
              LEFT JOIN connection c ON c.id = r.connection_id \
@@ -13590,7 +13659,7 @@ mod tests {
         .unwrap();
 
         // Transport: provider, attestations, connection.
-        let provider = ensure_provider(conn, "eidola", "inference", 1_000)
+        ensure_provider(conn, "eidola", "inference", 1_000)
             .await
             .unwrap();
         upsert_attestation(conn, "att-old", b"{\"v\":1}", None, 1_000)
@@ -13602,11 +13671,9 @@ mod tests {
         insert_connection(
             conn,
             "conn-1",
-            &provider,
             "https://e.example",
             "clearnet",
             Some("att-new"),
-            2_100,
             2_100,
         )
         .await
@@ -13664,6 +13731,8 @@ mod tests {
                 credential_nonce: None,
                 created_at: 1_500,
                 backend_id: None,
+                origin: None,
+                transport: None,
             },
         )
         .await
@@ -13688,6 +13757,8 @@ mod tests {
                 credential_nonce: Some("nonce-1".into()),
                 created_at: 2_200,
                 backend_id: Some("eidola".into()),
+                origin: Some("https://e.example".into()),
+                transport: Some("clearnet".into()),
             },
         )
         .await
@@ -13737,7 +13808,7 @@ mod tests {
 
         let rows = list_requests(&conn, 10, 0).await.unwrap();
         assert_eq!(rows.len(), 2);
-        // Newest first, joined connection metadata present.
+        // Newest first, with its destination and attested connection.
         assert_eq!(rows[0].id, "req-chat");
         assert_eq!(rows[0].method, "POST");
         assert_eq!(rows[0].response_status, Some(200));
@@ -13746,7 +13817,7 @@ mod tests {
         assert_eq!(rows[0].credential_nonce.as_deref(), Some("nonce-1"));
         assert_eq!(rows[0].transport.as_deref(), Some("clearnet"));
         assert_eq!(rows[0].attestation_hash.as_deref(), Some("att-new"));
-        // Connection-less request still lists, with NULL transport.
+        // A request that names no destination still lists.
         assert_eq!(rows[1].id, "req-err");
         assert_eq!(rows[1].error.as_deref(), Some("connection refused"));
         assert!(rows[1].transport.is_none());

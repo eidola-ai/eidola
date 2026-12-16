@@ -206,10 +206,14 @@ fn a_blocking_turns_duration_covers_its_generation() {
             .expect("chat should succeed");
         let requests = core
             .runtime()
-            .block_on(core.list_requests(10, 0))
+            .block_on(core.list_requests(20, 0))
             .expect("requests");
-        assert_eq!(requests.len(), 1);
-        let duration = requests[0].duration_ms.expect("a duration");
+        let chats: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .collect();
+        assert_eq!(chats.len(), 1);
+        let duration = chats[0].duration_ms.expect("a duration");
         assert!(
             duration >= answer_ms as i64,
             "recorded {duration} ms for an answer that took {answer_ms} ms to arrive"
@@ -272,11 +276,41 @@ fn blocking_chat_persists_and_emits() {
 
         let requests = core
             .runtime()
-            .block_on(core.list_requests(10, 0))
+            .block_on(core.list_requests(20, 0))
             .expect("requests");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].path, "/v1/chat/completions");
-        assert_eq!(requests[0].response_status, Some(200));
+        // **Every request the turn made is in the Record**, the catalog
+        // fetch and the account service's included, each with its status.
+        let mut paths: Vec<(&str, &str, Option<i64>)> = requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.response_status))
+            .collect();
+        paths.reverse();
+        assert_eq!(
+            paths,
+            vec![
+                ("GET", "/v1/models", Some(200)),
+                ("GET", "/v1/accounts", Some(200)),
+                ("GET", "/v1/account/balances", Some(200)),
+                ("GET", "/v1/keys", Some(200)),
+                ("POST", "/v1/account/credentials", Some(200)),
+                ("POST", "/v1/credentials/issue", Some(200)),
+                ("POST", "/v1/chat/completions", Some(200)),
+            ]
+        );
+        // The account's credential keeps its scheme and loses its value.
+        let authorized = requests
+            .iter()
+            .find(|r| r.path == "/v1/account/credentials")
+            .expect("the issuance authorization's row");
+        let detail = request_detail(&core, &authorized.id);
+        let headers = detail.request_headers.expect("its headers");
+        let secret = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "00000000-0000-0000-0000-000000000001:mock-secret",
+        );
+        assert!(headers.contains("Basic <redacted>"), "{headers}");
+        assert!(!headers.contains(&secret), "{headers}");
+        assert!(!headers.contains("mock-secret"), "{headers}");
 
         // The inline refund recovered a successor credential — no recovery hit.
         assert_eq!(mock.refund_hits(), 0);
@@ -934,9 +968,12 @@ fn a_hold_past_a_residual_and_one_denomination_is_refused_before_anything_is_iss
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
         assert!(
-            !changes.iter().any(|c| matches!(c, Change::Wallet(_)))
-                && !changes.contains(&Change::Record),
-            "no Wallet or Record on a refusal before the spend; got {changes:?}"
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
+            "no Wallet on a refusal before the spend; got {changes:?}"
+        );
+        assert!(
+            completion_rows(&core).is_empty(),
+            "and no completion in the Record"
         );
         let messages = core
             .runtime()
@@ -2591,9 +2628,16 @@ fn regenerate_replaces_answer_with_a_new_generation() {
         assert_eq!(mock.chat_hits(), 2);
         let requests = core
             .runtime()
-            .block_on(core.list_requests(10, 0))
+            .block_on(core.list_requests(30, 0))
             .expect("requests");
-        assert_eq!(requests.len(), 2, "two inference requests recorded");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.path == "/v1/chat/completions")
+                .count(),
+            2,
+            "two inference requests recorded"
+        );
     });
 }
 
@@ -5112,10 +5156,7 @@ fn no_account_persists_post_then_fails_routing_to_onboarding() {
             "got {changes:?}"
         );
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
-        assert!(
-            !changes.contains(&Change::Record),
-            "no Record before any request; got {changes:?}"
-        );
+        assert!(completion_rows(&core).is_empty(), "no completion was sent");
 
         let spaces = core
             .runtime()
@@ -5153,17 +5194,13 @@ fn insufficient_balance_persists_post_then_fails_routing_to_plans() {
         let space_id = only_space(&core);
 
         let changes = drain(&mut rx);
-        // The post emitted Space + SpaceIndex; the request never spent, so no
-        // Record/Wallet.
+        // The post emitted Space + SpaceIndex; the completion was never sent.
         assert!(
             !space_changes(&changes).is_empty(),
             "post should emit Space(id); got {changes:?}"
         );
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
-        assert!(
-            !changes.contains(&Change::Record),
-            "no Record on a pre-spend failure; got {changes:?}"
-        );
+        assert!(completion_rows(&core).is_empty(), "no completion was sent");
 
         let spaces = core
             .runtime()
@@ -5203,7 +5240,8 @@ fn network_error_after_send_emits_user_turn_and_keeps_the_post() {
 
         let changes = drain(&mut rx);
         // User turn committed → Space(id) + SpaceIndex (new space) emitted.
-        // Wallet was emitted at spend start. No Record (request row not written).
+        // Wallet was emitted at spend start, and the failed send is in the
+        // Record with its failure.
         assert!(
             changes.contains(&Change::Space(space_id.clone())),
             "got {changes:?}"
@@ -5215,10 +5253,11 @@ fn network_error_after_send_emits_user_turn_and_keeps_the_post() {
             )),
             "got {changes:?}"
         );
-        assert!(
-            !changes.contains(&Change::Record),
-            "no Record before request row; got {changes:?}"
-        );
+        assert!(changes.contains(&Change::Record), "got {changes:?}");
+        let chats = completion_rows(&core);
+        assert_eq!(chats.len(), 1, "the failed send is recorded");
+        assert_eq!(chats[0].response_status, None);
+        assert!(chats[0].error.is_some(), "with its failure");
 
         // The committed user turn is durable and discoverable by the wrapped id.
         let messages = core
@@ -5268,10 +5307,14 @@ fn non_2xx_emits_record_and_space_and_persists_request_row() {
         // Request row persisted with the 500 status.
         let requests = core
             .runtime()
-            .block_on(core.list_requests(10, 0))
+            .block_on(core.list_requests(20, 0))
             .expect("requests");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].response_status, Some(500));
+        let chats: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .collect();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].response_status, Some(500));
     });
 }
 
@@ -5307,10 +5350,14 @@ fn streaming_non_2xx_emits_record_and_space() {
 
         let requests = core
             .runtime()
-            .block_on(core.list_requests(10, 0))
+            .block_on(core.list_requests(20, 0))
             .expect("requests");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].response_status, Some(503));
+        let chats: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .collect();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].response_status, Some(503));
     });
 }
 
@@ -5803,15 +5850,21 @@ fn streaming_setup_failure_keeps_single_space() {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, "user");
 
-        // post emitted Space+SpaceIndex; the setup failure itself emits nothing
-        // further (no request row, no spend).
+        // post emitted Space+SpaceIndex; the failed models fetch is in the
+        // Record with its status, and nothing was spent or sent after it.
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Space(space_id.clone())));
         assert!(changes.contains(&Change::SpaceIndex));
-        assert!(
-            !changes.contains(&Change::Record),
-            "no request row on a models-fetch failure; got {changes:?}"
-        );
+        assert!(changes.contains(&Change::Record), "got {changes:?}");
+        let listing = core
+            .runtime()
+            .block_on(core.list_requests(20, 0))
+            .expect("requests")
+            .into_iter()
+            .find(|r| r.path == "/v1/models")
+            .expect("the failed models fetch is recorded");
+        assert_eq!(listing.response_status, Some(503));
+        assert!(completion_rows(&core).is_empty(), "no completion was sent");
         assert!(
             !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
             "no spend started before the models fetch; got {changes:?}"
@@ -11331,7 +11384,7 @@ fn a_blocking_answer_past_the_read_ceiling_is_refused_rather_than_parsed() {
             .expect("a recorded body");
         let text = String::from_utf8_lossy(&recorded);
         assert!(
-            text.contains("the read stopped at the"),
+            text.contains("this app stopped reading the response here"),
             "the row says where reading stopped: {}",
             &text[text.len().saturating_sub(300)..]
         );
@@ -11735,14 +11788,12 @@ fn a_local_turn_carries_the_key_of_the_engine_it_leased() {
     });
 }
 
-/// **An attested route writes no plain row.** Its destination comes from the
-/// handshake's own `connection` row, and a clearnet row with no attestation
-/// beside it would claim an unverified transport for a route that verifies
-/// every connection. The harness's injected client observes no handshake, so
-/// the Eidola turn here records no connection at all — which is exactly what
-/// distinguishes "not a plain route" from "a plain route".
+/// **A request names its destination, and a connection only where one was
+/// attested.** The row states the origin and route it went to; a
+/// `connection` beside it is the handshake's own, so the harness's injected
+/// client, which observes no handshake, leaves the Eidola turn naming none.
 #[test]
-fn an_attested_turn_writes_no_plain_connection() {
+fn a_request_names_its_destination_and_no_unattested_connection() {
     run(|| {
         let (_mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
@@ -11751,7 +11802,16 @@ fn an_attested_turn_writes_no_plain_connection() {
             .expect("the turn completes");
         let rows = completion_rows(&core);
         let detail = request_detail(&core, &rows[0].id);
-        assert_eq!(detail.transport, None, "{:?}", detail.base_url);
+        assert_eq!(detail.transport.as_deref(), Some("clearnet"));
+        assert!(
+            detail
+                .base_url
+                .as_deref()
+                .is_some_and(|origin| origin.starts_with("http://127.0.0.1:")),
+            "{:?}",
+            detail.base_url
+        );
+        assert_eq!(detail.attestation_hash, None);
     });
 }
 
@@ -13873,6 +13933,40 @@ fn a_retry_refused_at_authentication_is_kept_until_the_secret_is_right() {
             active_credentials(&core),
             vec![(DEFAULT_ALLOCATION_CREDITS, 0)]
         );
+    });
+}
+
+/// REGRESSION: **the account service's answers are in the Record, a refusal
+/// included.** An issuance authorization the account service refused (`400`
+/// here) left no row, though it left the machine with the account's
+/// credential: the Record kept only completions. It is the transport's now,
+/// and every request is in it, with the credential's scheme and never its
+/// value.
+#[test]
+fn a_refused_issuance_authorization_is_in_the_record() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        mock.issuance_knobs().refuse_with(Some(400));
+        core.runtime()
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect_err("refused");
+        let row = core
+            .runtime()
+            .block_on(core.list_requests(20, 0))
+            .expect("requests")
+            .into_iter()
+            .find(|r| r.method == "POST" && r.path == "/v1/account/credentials")
+            .expect("the refused authorization is recorded");
+        assert_eq!(row.response_status, Some(400));
+        let detail = request_detail(&core, &row.id);
+        let body = String::from_utf8(detail.response_body.expect("the refusal's body")).unwrap();
+        assert!(body.contains("issuance refused"), "{body}");
+        let sent = String::from_utf8(detail.request_body.expect("what was asked")).unwrap();
+        assert!(sent.contains("idempotency_key"), "{sent}");
+        let headers = detail.request_headers.expect("its headers");
+        assert!(headers.contains("Basic <redacted>"), "{headers}");
+        assert!(!headers.contains("mock-secret"), "{headers}");
     });
 }
 
@@ -16773,8 +16867,8 @@ fn chores_recovery_and_issuance_attest_connections_of_their_own() {
         let named = chat_request_attestations(&core);
         assert_eq!(
             named.len(),
-            2,
-            "the two turns' requests (a chore records none)"
+            3,
+            "the two turns' requests and the router chore's"
         );
     });
 }
