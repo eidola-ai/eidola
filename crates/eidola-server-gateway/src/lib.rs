@@ -21,6 +21,7 @@ pub mod middleware;
 pub mod models;
 pub mod padding;
 pub mod response;
+pub mod shutdown;
 pub mod telemetry;
 pub mod types;
 pub mod verification;

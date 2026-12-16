@@ -417,35 +417,120 @@ impl RefundStage {
 /// outside the enclave and would learn when each request ran), and counted,
 /// so two requests presenting one nullifier (a double spend, refused at
 /// recording) do not end each other's entry.
+///
+/// **Shutting down** ([`LiveSpends::drain`]) closes the set: no spend enters
+/// it again, so no nullifier is recorded from then on, and the process exits
+/// only once every spend in it has left, or at a deadline past which those
+/// left are a crash's, settled by recovery.
+pub struct LiveSpends {
+    serving: std::sync::Mutex<Serving>,
+    /// Woken each time the set empties.
+    emptied: tokio::sync::Notify,
+    /// Set once every request still served is to end at once.
+    ending: tokio::sync::watch::Sender<bool>,
+}
+
 #[derive(Default)]
-pub struct LiveSpends(std::sync::Mutex<HashMap<(String, Vec<u8>), usize>>);
+struct Serving {
+    spends: HashMap<(String, Vec<u8>), usize>,
+    /// No spend enters once set.
+    closed: bool,
+}
+
+impl Default for LiveSpends {
+    fn default() -> Self {
+        Self {
+            serving: Default::default(),
+            emptied: tokio::sync::Notify::new(),
+            ending: tokio::sync::watch::Sender::new(false),
+        }
+    }
+}
 
 impl LiveSpends {
     /// Mark `act` as being served by this process until the returned guard,
-    /// and every clone of the `Arc` it is held in, is dropped.
-    pub fn serve(self: &Arc<Self>, act: &crate::auth::ActSpend) -> LiveSpend {
+    /// and every clone of the `Arc` it is held in, is dropped; refused (`503`)
+    /// once the process is shutting down, before anything is recorded.
+    pub fn serve(self: &Arc<Self>, act: &crate::auth::ActSpend) -> Result<LiveSpend, ServerError> {
         let entry = (
             hex::encode(act.issuer_key_hash),
             act.spend_proof.nullifier().to_bytes().to_vec(),
         );
-        *self
-            .0
-            .lock()
-            .expect("live spends lock")
-            .entry(entry.clone())
-            .or_default() += 1;
-        LiveSpend {
+        let mut serving = self.serving.lock().expect("live spends lock");
+        if serving.closed {
+            return Err(ServerError::ServiceUnavailable(
+                "the gateway is shutting down and takes no new paid requests".to_string(),
+            ));
+        }
+        *serving.spends.entry(entry.clone()).or_default() += 1;
+        Ok(LiveSpend {
             set: Arc::clone(self),
             entry,
-        }
+        })
     }
 
     /// Whether this process is serving the spend `(issuer_key_id, nullifier)`.
     pub fn is_live(&self, issuer_key_id: &str, nullifier: &[u8]) -> bool {
-        self.0
+        self.serving
             .lock()
             .expect("live spends lock")
+            .spends
             .contains_key(&(issuer_key_id.to_string(), nullifier.to_vec()))
+    }
+
+    /// How many spends this process is serving.
+    pub fn count(&self) -> usize {
+        self.serving.lock().expect("live spends lock").spends.len()
+    }
+
+    /// Stop serving, for a process that is shutting down: take no spend from
+    /// now on, let the requests being served end on their own until `end_at`,
+    /// end every one still running then, as early as it can be
+    /// (`handlers::RequestLimit`), and wait for the last to leave, after its
+    /// final refund's write, until `give_up_at`. Returns how many spends were
+    /// still served then: each is left with the provisional refund recorded
+    /// with it, which recovery in the next process declares final, as after
+    /// a crash.
+    pub async fn drain(
+        &self,
+        end_at: tokio::time::Instant,
+        give_up_at: tokio::time::Instant,
+    ) -> usize {
+        self.serving.lock().expect("live spends lock").closed = true;
+        if tokio::time::timeout_at(end_at, self.emptied())
+            .await
+            .is_err()
+        {
+            self.ending.send_replace(true);
+            let _ = tokio::time::timeout_at(give_up_at, self.emptied()).await;
+        }
+        self.count()
+    }
+
+    /// Resolves once every request still served is to end at once
+    /// ([`LiveSpends::drain`]).
+    pub(crate) async fn ending(&self) {
+        let mut ending = self.ending.subscribe();
+        // The sender is `self`, so the wait ends only when it is set.
+        let _ = ending.wait_for(|ending| *ending).await;
+    }
+
+    /// Whether every request still served is to end at once.
+    pub(crate) fn is_ending(&self) -> bool {
+        *self.ending.borrow()
+    }
+
+    /// Resolves once no spend is served.
+    async fn emptied(&self) {
+        loop {
+            let emptied = self.emptied.notified();
+            tokio::pin!(emptied);
+            emptied.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            emptied.await;
+        }
     }
 }
 
@@ -458,12 +543,15 @@ pub struct LiveSpend {
 
 impl Drop for LiveSpend {
     fn drop(&mut self) {
-        let mut set = self.set.0.lock().expect("live spends lock");
-        if let Some(count) = set.get_mut(&self.entry) {
+        let mut serving = self.set.serving.lock().expect("live spends lock");
+        if let Some(count) = serving.spends.get_mut(&self.entry) {
             *count -= 1;
             if *count == 0 {
-                set.remove(&self.entry);
+                serving.spends.remove(&self.entry);
             }
+        }
+        if serving.spends.is_empty() {
+            self.set.emptied.notify_waiters();
         }
     }
 }
@@ -2993,9 +3081,9 @@ pub(crate) mod tests {
         let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
         let live = Arc::new(LiveSpends::default());
         assert!(!live.is_live(&key_id, &nullifier));
-        let first = Arc::new(live.serve(&act));
+        let first = Arc::new(live.serve(&act).unwrap());
         let task_copy = Arc::clone(&first);
-        let duplicate = live.serve(&act);
+        let duplicate = live.serve(&act).unwrap();
         drop(duplicate);
         assert!(
             live.is_live(&key_id, &nullifier),
@@ -3008,6 +3096,86 @@ pub(crate) mod tests {
         );
         drop(task_copy);
         assert!(!live.is_live(&key_id, &nullifier));
+    }
+
+    /// **A shutdown records no spend and waits for the ones it serves.**
+    /// Draining closes the set at once: a spend presented after that is
+    /// refused (`503`) before anything could record it, while every spend
+    /// already served stays live. The drain lets them end on their own until
+    /// its first bound, ends the rest then (each request's
+    /// `LiveSpends::ending` resolves), and returns as soon as the last one
+    /// leaves; past its second bound it gives up and says how many were
+    /// left.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_takes_no_spend_and_waits_for_the_served_ones() {
+        let mut keys = Cache::new();
+        let hash = add_key(&mut keys, SystemTime::now() + DAY);
+        let (quick, _) = spend(&keys[&hash], 1000, 300);
+        let (slow, _) = spend(&keys[&hash], 1000, 300);
+        let (stuck, _) = spend(&keys[&hash], 1000, 300);
+        let (late, _) = spend(&keys[&hash], 1000, 300);
+        let start = tokio::time::Instant::now();
+        let (end_at, give_up_at) = (
+            start + Duration::from_secs(5),
+            start + Duration::from_secs(8),
+        );
+
+        // Settles on its own, inside the first bound.
+        let live = Arc::new(LiveSpends::default());
+        let quick = live.serve(&quick).unwrap();
+        let ended_quick = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(quick);
+        });
+        // Settles once ended.
+        let slow = live.serve(&slow).unwrap();
+        let ended_slow = tokio::spawn({
+            let live = live.clone();
+            async move {
+                live.ending().await;
+                assert_eq!(
+                    tokio::time::Instant::now(),
+                    end_at,
+                    "ended at the first bound"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(slow);
+            }
+        });
+        let drained = tokio::spawn({
+            let live = live.clone();
+            async move { live.drain(end_at, give_up_at).await }
+        });
+        tokio::task::yield_now().await;
+        match live.serve(&late) {
+            Err(ServerError::ServiceUnavailable(_)) => {}
+            Err(e) => panic!("expected 503, got {e:?}"),
+            Ok(_) => panic!("a draining process took a new spend"),
+        }
+        assert_eq!(drained.await.unwrap(), 0, "both settled");
+        assert_eq!(
+            tokio::time::Instant::now(),
+            end_at + Duration::from_millis(100),
+            "the drain ends when the last spend leaves"
+        );
+        ended_quick.await.unwrap();
+        ended_slow.await.unwrap();
+
+        // One that never leaves: the drain gives up at its second bound.
+        let live = Arc::new(LiveSpends::default());
+        let start = tokio::time::Instant::now();
+        let stuck = live.serve(&stuck).unwrap();
+        assert_eq!(
+            live.drain(
+                start + Duration::from_secs(5),
+                start + Duration::from_secs(8)
+            )
+            .await,
+            1
+        );
+        assert_eq!(tokio::time::Instant::now(), start + Duration::from_secs(8));
+        drop(stuck);
+        assert_eq!(live.count(), 0);
     }
 
     /// **No forks.** A spend can be answered by two refunds: the provisional
@@ -3316,7 +3484,7 @@ pub(crate) mod tests {
                 br#"{"model":"unknown","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
             ))
             .unwrap();
-        let live = Arc::new(state.live_spends.serve(&act));
+        let live = Arc::new(state.live_spends.serve(&act).unwrap());
         let recording = async move {
             Ok(crate::handlers::tests::paid_inputs(
                 vec![crate::auth::ActSpend {
@@ -3575,8 +3743,8 @@ pub(crate) mod tests {
         let (fill, fill_pre) = input(next, 5_000, 2_000, 91).await;
         let (p_drain, p_fill) = (provisional_of(&drain).await, provisional_of(&fill).await);
         let lives = [
-            Arc::new(state.live_spends.serve(&drain)),
-            Arc::new(state.live_spends.serve(&fill)),
+            Arc::new(state.live_spends.serve(&drain).unwrap()),
+            Arc::new(state.live_spends.serve(&fill).unwrap()),
         ];
         let sealed = record_spends(&state, &[(&drain, &p_drain), (&fill, &p_fill)], stage)
             .await
@@ -4027,7 +4195,7 @@ pub(crate) mod tests {
         // so; once the request settles, the final one replaces it.
         let (in_flight, in_flight_pre) = spend(1000, 300).await;
         let in_flight_act = act_of(in_flight.clone(), ck.clone());
-        let serving = Arc::new(state.live_spends.serve(&in_flight_act));
+        let serving = Arc::new(state.live_spends.serve(&in_flight_act).unwrap());
         let provisional = {
             let cache = cache.read().await;
             verify_presented_spend(cache.get(&key_hash).unwrap(), &in_flight_act).unwrap()
@@ -4171,6 +4339,207 @@ pub(crate) mod tests {
                 Ok(_) => panic!("a token planted on another row was returned"),
             }
         }
+    }
+
+    /// **A shutdown writes the final refunds it can, records nothing new,
+    /// and leaves the rest to recovery**, against Postgres. Two paid
+    /// requests are being settled by their own tasks when the drain starts:
+    /// one settles once the drain ends what is left, and its final refund is
+    /// stored before the drain returns; the other cannot settle before the
+    /// drain gives up, and its row keeps its provisional refund. A spend
+    /// presented once the drain has started is refused, its nullifier
+    /// unrecorded. In the next process (a state of its own, serving
+    /// nothing), recovery answers the first with its final refund and
+    /// declares the second's provisional one final, as after a crash; the
+    /// second's settlement, writing late, then changes nothing, and asked
+    /// again recovery gives the same answer.
+    ///
+    /// `DATABASE_URL` and `CREDENTIAL_MASTER_KEY` as `just test-integration`
+    /// sets them.
+    #[test]
+    #[ignore]
+    fn a_shutdown_settles_what_it_can_and_recovery_the_rest() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(a_shutdown_settles_what_it_can())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn a_shutdown_settles_what_it_can() {
+        use crate::auth::ActSpend;
+        use crate::backend::Catalog;
+        use crate::handlers::{record_inputs, settle_inputs};
+
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+        let pool = db::create_pool(
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
+            None,
+            db::test_ssl_cert().as_deref(),
+        )
+        .unwrap();
+        let master_key: [u8; 32] =
+            hex::decode(std::env::var("CREDENTIAL_MASTER_KEY").unwrap_or_else(|_| "00".repeat(32)))
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let cache: KeyCache = Arc::new(RwLock::new(HashMap::new()));
+        let key_hash = ensure_keys(&cache, &master_key, &pool).await.unwrap();
+        let key_id = hex::encode(key_hash);
+        let process = || {
+            AppState::new(
+                Catalog::new(None).unwrap(),
+                None,
+                pool.clone(),
+                master_key,
+                cache.clone(),
+                None,
+                None,
+            )
+        };
+        let state = process();
+        let ck = client_key(7);
+
+        // A spend of `share` from a credential of 1,000, with its
+        // provisional refund.
+        let spend = async |share: u128| {
+            let cache = cache.read().await;
+            let key = cache.get(&key_hash).unwrap();
+            let pre = PreIssuance::random(OsRng);
+            let request = pre.request(&key.params, OsRng);
+            let response = key
+                .secret_key
+                .issue::<ACT_L>(
+                    &key.params,
+                    &request,
+                    credit_to_scalar::<ACT_L>(1000).unwrap(),
+                    key.request_context_scalar,
+                    OsRng,
+                )
+                .unwrap();
+            let (proof, _) = pre
+                .to_credit_token::<ACT_L>(&key.params, key.secret_key.public(), &request, &response)
+                .unwrap()
+                .prove_spend::<ACT_L>(
+                    &key.params,
+                    credit_to_scalar::<ACT_L>(share).unwrap(),
+                    OsRng,
+                )
+                .unwrap();
+            let act = ActSpend {
+                challenge_digest: compute_challenge_digest(),
+                issuer_key_hash: key_hash,
+                spend_proof: proof,
+                refund_key: ck.clone(),
+                provisional: None,
+                live: None,
+            };
+            let provisional = verify_presented_spend(key, &act).unwrap();
+            (act, provisional)
+        };
+        let recover = async |state: &AppState, act: &ActSpend| {
+            let Json(r) = recover_presented_refund(state, act).await.unwrap();
+            (r.refunds[0].refund.clone(), r.provisional)
+        };
+
+        // Two requests recorded and being served, each settled by a task of
+        // its own: the first once the drain ends it, the second only once
+        // let go, after the drain.
+        let (settles, settles_provisional) = spend(300).await;
+        let (stays, stays_provisional) = spend(300).await;
+        let (refused, refused_provisional) = spend(300).await;
+        let stays_provisional_cbor = stays_provisional.cbor.clone();
+        let record = async |act: &ActSpend, provisional: SignedRefund| {
+            record_inputs(
+                state.clone(),
+                vec![act.clone()],
+                vec![300],
+                vec![provisional],
+            )
+            .await
+        };
+        let settling = record(&settles, settles_provisional).await.unwrap();
+        let settled = tokio::spawn({
+            let state = state.clone();
+            async move {
+                state.live_spends.ending().await;
+                settle_inputs(&state, &settling, 100).await
+            }
+        });
+        let staying = record(&stays, stays_provisional).await.unwrap();
+        let (let_go, held) = tokio::sync::oneshot::channel::<()>();
+        let late = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let _ = held.await;
+                settle_inputs(&state, &staying, 100).await
+            }
+        });
+
+        let now = tokio::time::Instant::now();
+        let drain = tokio::spawn({
+            let live = state.live_spends.clone();
+            async move {
+                live.drain(
+                    now + Duration::from_millis(200),
+                    now + Duration::from_secs(2),
+                )
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+        match record(&refused, refused_provisional).await {
+            Err(ServerError::ServiceUnavailable(_)) => {}
+            Err(e) => panic!("expected 503, got {e:?}"),
+            Ok(_) => panic!("a draining process recorded a spend"),
+        }
+        assert!(
+            db::get_refund_token(&pool, &key_id, &refused.spend_proof.nullifier().to_bytes())
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused spend's nullifier is not recorded"
+        );
+        assert_eq!(drain.await.unwrap(), 1, "one request was left unsettled");
+        let settled = settled.await.unwrap();
+        assert_eq!(settled.len(), 1);
+
+        // In this process, the unsettled one is still served: provisional.
+        let (_, provisional) = recover(&state, &stays).await;
+        assert!(provisional, "served by this process, so still provisional");
+
+        // The next process.
+        let next = process();
+        let (refund, provisional) = recover(&next, &settles).await;
+        assert!(!provisional, "settled before the exit");
+        assert_eq!(refund, settled[0].refund, "its final refund was stored");
+        let (declared, provisional) = recover(&next, &stays).await;
+        assert!(
+            !provisional,
+            "nothing serves it, so its provisional refund is final"
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(&declared).unwrap(),
+            stays_provisional_cbor
+        );
+        let _ = let_go.send(());
+        let in_band = late.await.unwrap();
+        assert_ne!(
+            in_band[0].refund, declared,
+            "the late settlement signed another refund"
+        );
+        assert_eq!(
+            recover(&next, &stays).await,
+            (declared, false),
+            "and stored none of it"
+        );
     }
 
     /// **Recovery refuses a share of zero before it verifies or reads

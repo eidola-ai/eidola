@@ -1008,7 +1008,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
         .unwrap();
     assert_eq!(verification_count::of(&proof), 1);
 
-    let live = Arc::new(state.live_spends.serve(&act));
+    let live = Arc::new(state.live_spends.serve(&act).unwrap());
     let recording = async move {
         Ok(crate::handlers::tests::paid_inputs(
             vec![crate::auth::ActSpend {
@@ -2061,7 +2061,7 @@ async fn paid_handler_on(
     crate::handlers::check_presented_spends(state, std::slice::from_ref(&act))
         .await
         .unwrap();
-    let live = Arc::new(state.live_spends.serve(&act));
+    let live = Arc::new(state.live_spends.serve(&act).unwrap());
     let recording = async move {
         Ok(crate::handlers::tests::paid_inputs(
             vec![crate::auth::ActSpend {
@@ -3066,4 +3066,117 @@ async fn local_cpu_wiring_attests_and_checks_the_catalog_weights() {
             .await
             .is_err()
     );
+}
+
+/// **A shutdown ends the paid requests it still serves and settles each as
+/// its deadline would have.** Once the drain ends what is left
+/// (`LiveSpends::drain`), a stream whose engine holds its answer open, its
+/// client still reading, ends early: charged what the same stream ended at
+/// its deadline is charged, its refund handed over in band, and no `[DONE]`.
+/// A request that declares a cached prefix, still waiting for its engine's
+/// admission, is refused for the request fee, and so is one the shutdown
+/// ended before it was sent to any engine. Each leaves the live set once
+/// settled, so the drain returns with nothing unsettled.
+#[test]
+fn a_shutdown_ends_and_settles_the_requests_it_serves() {
+    // Signing a refund needs more stack than a test thread has.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(a_shutdown_ends_and_settles())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn a_shutdown_ends_and_settles() {
+    let fee = eidola_common::pricing::REQUEST_FEE_CREDITS as u128;
+    // Answered under a drain that ends what it serves `end_after` from its
+    // start, which is before the request runs: the answer, and how many
+    // spends the drain left unsettled.
+    let drained = async |router: &EngineRouter,
+                         validated: ValidatedRequest,
+                         hold: u128,
+                         end_after: Duration| {
+        let (handler, c, state, _, _) =
+            paid_handler_for(router, validated, hold, MAX_REQUEST_DURATION).await;
+        let drain = tokio::spawn({
+            let live = state.live_spends.clone();
+            async move {
+                let now = tokio::time::Instant::now();
+                live.drain(now + end_after, now + Duration::from_secs(5))
+                    .await
+            }
+        });
+        while end_after.is_zero() && !state.live_spends.is_ending() {
+            tokio::task::yield_now().await;
+        }
+        let (status, finished, token, body) = answered(handler, &c).await;
+        let credits = anonymous_credits::p384::scalar_to_credit::<
+            { eidola_common::spend_credentials::ACT_L },
+        >(&token.credits())
+        .unwrap();
+        let unsettled = drain.await.unwrap();
+        assert_eq!(state.live_spends.count(), 0);
+        (status, finished, credits, body, unsettled)
+    };
+    let routed = async |mode: Mode| {
+        let e = engine(Identity::of(MODEL_A)).await;
+        let router = router_for(&[&e], models());
+        router
+            .apply_placement(&[e.row(MODEL_A, DEPLOYMENT_A)])
+            .await;
+        router.probe_due().await;
+        e.set_mode(mode);
+        (e, router)
+    };
+    let plain = || request(MODEL_A, None, true);
+    let plain_hold =
+        crate::handlers::tests::worst_case_cost(plain().request(), &catalog_model()).unwrap();
+
+    // A stream its engine holds open.
+    let (a, router) = routed(Mode::Hold).await;
+    let (status, finished, at_deadline, _) =
+        paid_request_for(&router, plain(), plain_hold, Duration::from_millis(500)).await;
+    assert_eq!(status, 200);
+    assert!(!finished);
+    assert!(at_deadline < CREDITS, "charged for what it held");
+    let (status, finished, credits, body, unsettled) =
+        drained(&router, plain(), plain_hold, Duration::from_millis(500)).await;
+    assert_eq!(status, 200);
+    assert!(!finished, "an ended stream is no finished answer");
+    assert_eq!(body["object"], "eidola.chat.completion.metadata");
+    assert_eq!(credits, at_deadline, "charged as at its deadline");
+    assert_eq!(unsettled, 0);
+    a.state.release.notify_waiters();
+
+    // A declared prefix its engine has not admitted.
+    let (b, router) = routed(Mode::Stall).await;
+    let declared = declared_request(&key_text(3));
+    let hold =
+        crate::handlers::tests::worst_case_cost(declared.request(), &catalog_model()).unwrap();
+    let (status, finished, credits, body, unsettled) =
+        drained(&router, declared, hold, Duration::from_millis(500)).await;
+    assert_eq!(status, 503);
+    assert!(!finished);
+    assert_eq!(body["error"]["type"], "service_unavailable");
+    assert_eq!(credits, CREDITS - fee, "charged the fee alone");
+    assert_eq!(unsettled, 0);
+    b.state.release.notify_waiters();
+
+    // Ended before it was sent.
+    let (c, router) = routed(Mode::Serve).await;
+    let (status, finished, credits, body, unsettled) =
+        drained(&router, plain(), plain_hold, Duration::ZERO).await;
+    assert_eq!(status, 503);
+    assert!(!finished);
+    assert_eq!(body["error"]["type"], "service_unavailable");
+    assert_eq!(credits, CREDITS - fee, "charged the fee alone");
+    assert_eq!(unsettled, 0);
+    assert!(c.chats().is_empty(), "no engine was asked");
 }
