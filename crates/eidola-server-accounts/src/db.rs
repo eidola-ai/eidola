@@ -1,11 +1,13 @@
 //! Queries over the account tables of the shared schema
-//! (`crates/eidola-schema/schema.sql`). Balance mutations go
-//! through the schema's functions or `eidola_billing::store`; this module adds
-//! none of its own. Of `issuer_key` it reads only public columns.
+//! (`crates/eidola-schema/schema.sql`). The one balance mutation here is the
+//! issuance debit ([`record_credential_issuance`]); every other one goes
+//! through `eidola_billing::store`. Of `issuer_key` it reads only public
+//! columns.
 
 use std::time::SystemTime;
 
 use deadpool_postgres::{Object, Pool};
+use tokio_postgres::types::ToSql;
 use uuid::Uuid;
 
 use crate::error::ServerError;
@@ -349,9 +351,92 @@ pub async fn resolve_issuance_key(
     })
 }
 
+/// Locks the account row, which every balance mutation takes first and holds
+/// until it commits.
+const LOCK_ACCOUNT: &str = "SELECT 1 FROM account WHERE id = $1 FOR UPDATE";
+
+/// The issuance decision and debit, as one statement run after
+/// [`LOCK_ACCOUNT`] in the same transaction, so its snapshot is taken under
+/// the lock. `$1` account, `$2` idempotency key, `$3` request digest, `$4`
+/// issuer key id, `$5` credits.
+///
+/// In order: the issuance stored under the idempotency key; the named key's
+/// issue window, by one clock reading taken under the lock; the account's
+/// billing state; then the debit. The account's unexpired lots are read once,
+/// as two index ranges over `idx_ledger_account_lots` (expired history is
+/// never read). If their total covers the amount, the positive lots are
+/// taken earliest expiry first, never-expiring credits last, each as one
+/// `credential_issuance` entry, and the issuance and its allocations are
+/// written with them. A total that falls short is exactly an available
+/// balance that does: debt only lowers a total already at or below zero.
+/// Nothing is written unless the entries taken add up to the amount.
+const ISSUE: &str = "\
+WITH clock AS MATERIALIZED (SELECT clock_timestamp() AS now),
+stored AS MATERIALIZED (
+    SELECT request_digest, issuer_key_id, credits, issuance_id
+    FROM credential_issuance WHERE account_id = $1 AND idempotency_key = $2),
+verdict AS MATERIALIZED (
+    SELECT CASE
+        WHEN EXISTS (SELECT 1 FROM stored) THEN 'stored'
+        WHEN NOT EXISTS (SELECT 1 FROM issuer_key ik, clock
+                         WHERE ik.id = $4 AND ik.issue_until > clock.now) THEN 'retired'
+        WHEN EXISTS (SELECT 1 FROM issuer_key ik, clock
+                     WHERE ik.id = $4 AND ik.issue_from > clock.now) THEN 'pending'
+        WHEN NOT EXISTS (SELECT 1 FROM account WHERE id = $1) THEN 'unknown'
+        WHEN EXISTS (SELECT 1 FROM account WHERE id = $1 AND billing_state <> 'open') THEN 'closed'
+        ELSE 'debit' END AS outcome),
+lots AS MATERIALIZED (
+    SELECT purchase_id, expires_at, SUM(delta)::BIGINT AS amount
+    FROM (SELECT purchase_id, expires_at, delta FROM credit_ledger
+          WHERE account_id = $1 AND expires_at > (SELECT now FROM clock)
+          UNION ALL
+          SELECT purchase_id, expires_at, delta FROM credit_ledger
+          WHERE account_id = $1 AND expires_at IS NULL) live
+    WHERE (SELECT outcome FROM verdict) = 'debit'
+    GROUP BY purchase_id, expires_at),
+funds AS MATERIALIZED (SELECT COALESCE(SUM(amount), 0)::BIGINT AS total FROM lots),
+takes AS MATERIALIZED (
+    SELECT purchase_id, expires_at, ord, LEAST(amount, $5::BIGINT - before) AS take
+    FROM (SELECT purchase_id, expires_at, amount,
+                 row_number() OVER w AS ord,
+                 COALESCE(SUM(amount) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)::BIGINT
+                     AS before
+          FROM lots WHERE amount > 0
+          WINDOW w AS (ORDER BY expires_at NULLS LAST, purchase_id NULLS LAST)) positive
+    WHERE before < $5::BIGINT AND (SELECT total FROM funds) >= $5::BIGINT),
+covered AS MATERIALIZED (SELECT COALESCE(SUM(take), 0) = $5::BIGINT AS ok FROM takes),
+debits AS (
+    INSERT INTO credit_ledger (account_id, delta, reason, expires_at, purchase_id,
+                               credential_key_id, credential_credits)
+    SELECT $1, -take, 'credential_issuance', expires_at, purchase_id, $4, take
+    FROM takes WHERE (SELECT ok FROM covered) ORDER BY ord
+    RETURNING id),
+issuance AS (
+    INSERT INTO credential_issuance (account_id, idempotency_key, request_digest,
+                                     issuer_key_id, credits)
+    SELECT $1, $2, $3, $4, $5::BIGINT WHERE (SELECT ok FROM covered)
+    RETURNING issuance_id),
+allocations AS (
+    INSERT INTO credential_issuance_allocation (issuance_id, account_id, issuer_key_id,
+                                                ledger_entry_id)
+    SELECT issuance.issuance_id, $1, $4, debits.id FROM issuance, debits)
+SELECT CASE
+           WHEN v.outcome <> 'debit' THEN v.outcome
+           WHEN (SELECT ok FROM covered) THEN 'issued'
+           WHEN (SELECT total FROM funds) < $5::BIGINT THEN 'insufficient'
+           ELSE 'unallocated' END AS outcome,
+       s.request_digest, s.issuer_key_id, s.credits,
+       COALESCE(s.issuance_id, (SELECT issuance_id FROM issuance)) AS issuance_id
+FROM verdict v LEFT JOIN stored s ON TRUE";
+
 /// Debit an account for a credential issuance and store it, once per
-/// idempotency key: one transaction, serialized per account by the
-/// account row lock (see the schema's `record_credential_issuance`).
+/// idempotency key, in one transaction under the account row lock.
+///
+/// The transaction is sent as one pipeline (`BEGIN`, [`LOCK_ACCOUNT`],
+/// [`ISSUE`], `COMMIT`), so the lock is held for the server's work alone,
+/// never a round trip to this process; `COMMIT` after a failed statement
+/// rolls back. Once sent, the pipeline runs to its end even if this future
+/// is dropped, as a single statement would.
 pub async fn record_credential_issuance(
     client: &Object,
     account_id: Uuid,
@@ -360,20 +445,32 @@ pub async fn record_credential_issuance(
     issuer_key_id: &str,
     credits: i64,
 ) -> Result<IssuanceRecord, ServerError> {
-    let row = client
-        .query_one(
-            "SELECT outcome, request_digest, issuer_key_id, credits, issuance_id \
-             FROM record_credential_issuance($1, $2, $3, $4, $5)",
-            &[
-                &account_id,
-                &idempotency_key,
-                &request_digest,
-                &issuer_key_id,
-                &credits,
-            ],
-        )
+    let lock = client
+        .prepare_cached(LOCK_ACCOUNT)
         .await
-        .map_err(failed("credential issuance debit"))?;
+        .map_err(failed("credential issuance prepare"))?;
+    let issue = client
+        .prepare_cached(ISSUE)
+        .await
+        .map_err(failed("credential issuance prepare"))?;
+    let lock_params: [&(dyn ToSql + Sync); 1] = [&account_id];
+    let issue_params: [&(dyn ToSql + Sync); 5] = [
+        &account_id,
+        &idempotency_key,
+        &request_digest,
+        &issuer_key_id,
+        &credits,
+    ];
+    // `biased`: polled in order, so the four requests are sent in order on
+    // the first poll.
+    let (_, _, row, _) = tokio::try_join!(
+        biased;
+        client.batch_execute("BEGIN"),
+        client.query(&lock, &lock_params),
+        client.query_one(&issue, &issue_params),
+        client.batch_execute("COMMIT"),
+    )
+    .map_err(failed("credential issuance debit"))?;
     let outcome: String = row.get("outcome");
     Ok(match outcome.as_str() {
         "issued" => IssuanceRecord::Issued {
@@ -428,11 +525,30 @@ pub async fn prune_expired_issuances(
 
 // --- Balances and ledger ---
 
+/// An account's available balance: its unexpired credits, read as two
+/// index ranges over `idx_ledger_account_lots` so expired history is never
+/// read. Cash debt from lost disputes is money in its original currency,
+/// never an at-par overdraft, so its credit equivalent is shown only when no
+/// positive credits remain.
+const AVAILABLE_BALANCE: &str = "\
+WITH balance AS (
+    SELECT COALESCE(SUM(delta), 0)::BIGINT AS credits
+    FROM (SELECT delta FROM credit_ledger WHERE account_id = $1 AND expires_at > now()
+          UNION ALL
+          SELECT delta FROM credit_ledger WHERE account_id = $1 AND expires_at IS NULL) live
+), debt AS (
+    SELECT COALESCE(SUM(CEIL(d.debt_minor * p.credits / NULLIF(p.paid_minor, 0))), 0)::BIGINT AS credits
+    FROM billing_dispute d JOIN billing_purchase p ON p.id = d.purchase_id
+    WHERE p.account_id = $1
+) SELECT CASE WHEN balance.credits > 0 THEN balance.credits
+              ELSE balance.credits - debt.credits END AS balance
+FROM balance, debt";
+
 /// Current balance, including the shared billing ledger's outstanding debt.
 pub async fn get_available_balance(pool: &Pool, account_id: Uuid) -> Result<i64, ServerError> {
     Ok(checkout(pool)
         .await?
-        .query_one("SELECT available_balance($1) as balance", &[&account_id])
+        .query_one(AVAILABLE_BALANCE, &[&account_id])
         .await
         .map_err(failed("balance query"))?
         .get("balance"))
@@ -445,7 +561,9 @@ pub struct BalancePoolRow {
     pub source_reason: Option<String>,
 }
 
-/// Balance pools and total available balance for an account.
+/// Balance pools and total available balance for an account. Unexpired
+/// entries are read as two index ranges (`idx_ledger_account_lots`), never
+/// the expired history.
 pub async fn get_balance_pools(
     pool: &Pool,
     account_id: Uuid,
@@ -454,11 +572,16 @@ pub async fn get_balance_pools(
     let rows = checkout(pool)
         .await?
         .query(
-            "SELECT cl.expires_at, SUM(cl.delta)::bigint AS pool_amount, p.kind AS source_reason \
-             FROM credit_ledger cl LEFT JOIN billing_purchase p ON p.id = cl.purchase_id \
-             WHERE cl.account_id = $1 AND (cl.expires_at IS NULL OR cl.expires_at > now()) \
-             GROUP BY cl.purchase_id, cl.expires_at, p.kind \
-             HAVING SUM(cl.delta) != 0 ORDER BY cl.expires_at NULLS LAST, cl.purchase_id",
+            "SELECT cl.expires_at, cl.pool_amount, p.kind AS source_reason \
+             FROM (SELECT purchase_id, expires_at, SUM(delta)::bigint AS pool_amount \
+                   FROM (SELECT purchase_id, expires_at, delta FROM credit_ledger \
+                         WHERE account_id = $1 AND expires_at > now() \
+                         UNION ALL \
+                         SELECT purchase_id, expires_at, delta FROM credit_ledger \
+                         WHERE account_id = $1 AND expires_at IS NULL) live \
+                   GROUP BY purchase_id, expires_at HAVING SUM(delta) != 0) cl \
+             LEFT JOIN billing_purchase p ON p.id = cl.purchase_id \
+             ORDER BY cl.expires_at NULLS LAST, cl.purchase_id",
             &[&account_id],
         )
         .await
@@ -498,33 +621,64 @@ pub async fn has_stripe_ledger_history(pool: &Pool, account_id: Uuid) -> Result<
         .get(0))
 }
 
-/// All ledger entries for an account, sorted by created_at ASC, id ASC.
-pub async fn get_ledger_entries(
+/// Up to `limit` of an account's ledger entries in `(created_at, id)` order,
+/// starting after the entry `after` when given. `None` when `after` is not
+/// one of this account's entries. An account's entries commit in this order
+/// (`credit_ledger.created_at`), so a page never skips one committed later.
+pub async fn get_ledger_page(
     pool: &Pool,
     account_id: Uuid,
-) -> Result<Vec<LedgerEntryRow>, ServerError> {
-    let rows = checkout(pool)
-        .await?
-        .query(
-            "SELECT id, delta, reason, expires_at, created_at, credential_key_id, credential_credits \
-             FROM credit_ledger WHERE account_id = $1 \
-             ORDER BY created_at ASC, id ASC",
-            &[&account_id],
-        )
-        .await
-        .map_err(failed("ledger query"))?;
-    Ok(rows
-        .iter()
-        .map(|row| LedgerEntryRow {
-            id: row.get("id"),
-            delta: row.get("delta"),
-            reason: row.get("reason"),
-            expires_at: row.get("expires_at"),
-            created_at: row.get("created_at"),
-            credential_key_id: row.get("credential_key_id"),
-            credential_credits: row.get("credential_credits"),
-        })
-        .collect())
+    after: Option<Uuid>,
+    limit: i64,
+) -> Result<Option<Vec<LedgerEntryRow>>, ServerError> {
+    let client = checkout(pool).await?;
+    let rows = match after {
+        None => {
+            client
+                .query(
+                    "SELECT id, delta, reason, expires_at, created_at, credential_key_id, \
+                     credential_credits FROM credit_ledger WHERE account_id = $1 \
+                     ORDER BY created_at, id LIMIT $2",
+                    &[&account_id, &limit],
+                )
+                .await
+        }
+        Some(after) => {
+            let Some(anchor) = client
+                .query_opt(
+                    "SELECT created_at FROM credit_ledger WHERE id = $1 AND account_id = $2",
+                    &[&after, &account_id],
+                )
+                .await
+                .map_err(failed("ledger cursor query"))?
+            else {
+                return Ok(None);
+            };
+            let created_at: SystemTime = anchor.get("created_at");
+            client
+                .query(
+                    "SELECT id, delta, reason, expires_at, created_at, credential_key_id, \
+                     credential_credits FROM credit_ledger WHERE account_id = $1 \
+                     AND (created_at, id) > ($2, $3) ORDER BY created_at, id LIMIT $4",
+                    &[&account_id, &created_at, &after, &limit],
+                )
+                .await
+        }
+    }
+    .map_err(failed("ledger query"))?;
+    Ok(Some(
+        rows.iter()
+            .map(|row| LedgerEntryRow {
+                id: row.get("id"),
+                delta: row.get("delta"),
+                reason: row.get("reason"),
+                expires_at: row.get("expires_at"),
+                created_at: row.get("created_at"),
+                credential_key_id: row.get("credential_key_id"),
+                credential_credits: row.get("credential_credits"),
+            })
+            .collect(),
+    ))
 }
 
 /// Keep the pool warm and a serverless Postgres from suspending in quiet

@@ -1,11 +1,12 @@
 //! Account management HTTP handlers.
 
 use axum::Json;
-use axum::extract::State;
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde::{Deserialize, Serialize};
-use utoipa::ToSchema;
+use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -271,9 +272,33 @@ pub struct BalancePool {
     pub expires_at: Option<String>,
 }
 
+/// Entries in a ledger page when the request names no `limit`.
+pub const LEDGER_PAGE_DEFAULT: u32 = 100;
+/// The most entries a ledger page holds.
+pub const LEDGER_PAGE_MAX: u32 = 1000;
+
+/// Which page of the ledger to return.
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct LedgerQuery {
+    /// Entries per page, from 1 to 1000; 100 when absent.
+    #[param(minimum = 1, maximum = 1000)]
+    pub limit: Option<u32>,
+    /// The id of the last entry already read, such as the previous page's
+    /// `next_cursor`: the page starts after it. Absent for the first page.
+    pub cursor: Option<String>,
+}
+
+/// One page of the ledger, oldest entries first (by creation time, then id).
 #[derive(Serialize, ToSchema)]
 pub struct LedgerResponse {
     pub data: Vec<LedgerEntry>,
+    /// The id of this page's last entry when another page follows: pass it
+    /// as `cursor`. Absent on the last page. An entry recorded later always
+    /// comes after every entry already returned, so a reader can resume from
+    /// the last id it holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -956,22 +981,47 @@ pub async fn get_balances(
     }))
 }
 
-/// GET /v1/account/ledger — get credit ledger entries (authenticated).
+/// GET /v1/account/ledger — one page of credit ledger entries, oldest first
+/// (authenticated). Follow `next_cursor` for the rest.
 #[utoipa::path(
     get,
     path = "/v1/account/ledger",
     tag = "Linked",
     security(("basic" = [])),
+    params(LedgerQuery),
     responses(
-        (status = 200, description = "Ledger entries", body = LedgerResponse),
+        (status = 200, description = "A page of ledger entries", body = LedgerResponse),
+        (status = 400, description = "Invalid limit or cursor", body = crate::error::ErrorResponse),
         (status = 401, description = "Invalid credentials", body = crate::error::ErrorResponse)
     )
 )]
 pub async fn get_ledger(
     BasicAuth(account_id): BasicAuth,
     State(state): State<AppState>,
+    query: Result<Query<LedgerQuery>, QueryRejection>,
 ) -> Result<Json<LedgerResponse>, ServerError> {
-    let rows = db::get_ledger_entries(&state.db_pool, account_id).await?;
+    let invalid = |message: &str| ServerError::BadRequest {
+        message: message.to_string(),
+    };
+    let Query(query) = query.map_err(|_| invalid("invalid ledger query"))?;
+    let limit = query.limit.unwrap_or(LEDGER_PAGE_DEFAULT);
+    if !(1..=LEDGER_PAGE_MAX).contains(&limit) {
+        return Err(invalid("limit must be from 1 to 1000"));
+    }
+    let after = query
+        .cursor
+        .map(|cursor| Uuid::parse_str(&cursor).map_err(|_| invalid("invalid cursor")))
+        .transpose()?;
+    // One entry past the page says whether another page follows.
+    let mut rows = db::get_ledger_page(&state.db_pool, account_id, after, i64::from(limit) + 1)
+        .await?
+        .ok_or_else(|| invalid("invalid cursor"))?;
+    let next_cursor = if rows.len() > limit as usize {
+        rows.truncate(limit as usize);
+        rows.last().map(|row| row.id.to_string())
+    } else {
+        None
+    };
 
     let data: Vec<LedgerEntry> = rows
         .into_iter()
@@ -997,7 +1047,7 @@ pub async fn get_ledger(
         })
         .collect();
 
-    Ok(Json(LedgerResponse { data }))
+    Ok(Json(LedgerResponse { data, next_cursor }))
 }
 
 #[cfg(test)]
