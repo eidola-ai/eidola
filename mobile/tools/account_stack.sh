@@ -62,7 +62,7 @@ PRESENT="$(cd "$ROOT" && docker compose exec -T postgres psql -U eidola -d eidol
   "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='account'" 2>/dev/null || true)"
 if [[ -z "$PRESENT" ]]; then
   (cd "$ROOT" && docker compose exec -T postgres psql -U eidola -d eidola -v ON_ERROR_STOP=1 \
-    -f /docker-entrypoint-initdb.d/schema.sql -q)
+    -f - -q < crates/eidola-schema/schema.sql)
 fi
 
 (cd "$ROOT" && cargo build -q -p eidola-server-gateway -p eidola-server-accounts -p tinfoil-shim-mock)

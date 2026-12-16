@@ -98,7 +98,7 @@ engine-direct:
 db-reset:
     docker compose exec postgres dropdb -U eidola --if-exists eidola
     docker compose exec postgres createdb -U eidola eidola
-    docker compose exec postgres psql -U eidola -d eidola -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/schema.sql
+    docker compose exec -T postgres psql -U eidola -d eidola -v ON_ERROR_STOP=1 -f - < crates/eidola-schema/schema.sql
 
 # --- Build (local toolchain, fast iteration) ---
 
@@ -405,10 +405,21 @@ test-billing:
         DATABASE_SSL_CERT="$(cat .dev-certs/postgres/ca.pem)"
         export DATABASE_SSL_CERT
     fi
-    cargo test -p eidola-schema -- --ignored --test-threads=1
     cargo test -p eidola-billing -- --ignored --test-threads=1
     cargo test -p eidola-billing-worker -- --ignored --test-threads=1
     cargo test -p eidola-server-accounts -- --ignored --test-threads=1
+
+# Schema migration tests create and drop databases of their own, so the role
+# in BILLING_TEST_DATABASE_URL needs CREATEDB.
+test-schema:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${BILLING_TEST_DATABASE_URL:?set BILLING_TEST_DATABASE_URL to a disposable Postgres database}"
+    if [ -z "${DATABASE_SSL_CERT:-}" ] && [ -f .dev-certs/postgres/ca.pem ]; then
+        DATABASE_SSL_CERT="$(cat .dev-certs/postgres/ca.pem)"
+        export DATABASE_SSL_CERT
+    fi
+    cargo test -p eidola-schema -- --include-ignored --test-threads=1
 
 # Run E2E webhook smoke tests (requires STRIPE_API_KEY)
 test-webhook-smoke:

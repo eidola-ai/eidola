@@ -99,6 +99,24 @@ jobs:
           python3 -I .github/scripts/rust-check-scope.py < "$RUNNER_TEMP/changed-paths" \
             | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
 
+      - name: Keep merged schema migrations unchanged
+        # Databases that applied a numbered migration never apply it again,
+        # so a merged one is fixed forward, never edited. BASE_SHA was fetched
+        # by the scope step; HEAD is the PR's merge commit, so migrations the
+        # base gained since the branch point count as present on both sides.
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only --no-renames --diff-filter=MDT "$BASE_SHA" HEAD \
+            -- 'crates/eidola-schema/migrations/[0-9]*.sql')"
+          if [ -n "$changed" ]; then
+            echo "::error::Merged migrations changed or removed; add a new migration instead:"
+            echo "$changed"
+            exit 1
+          fi
+
       - name: Test check scope planner
         run: |
           python3 -I .github/scripts/test-rust-check-scope.py

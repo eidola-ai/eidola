@@ -3529,9 +3529,11 @@ dependencies = [
  "eidola-tls",
  "rustls",
  "rustls-pki-types",
+ "sha2 0.11.1",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "webpki-roots",
 ]
 
 [[package]]

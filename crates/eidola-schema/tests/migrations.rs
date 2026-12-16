@@ -1,12 +1,13 @@
 //! The migrations directory against `schema.sql`.
 //!
 //! Without a database: every file is named, numbered and headed as
-//! `README.md` describes, and splits into statements. With one (the
-//! `#[ignore]`d tests, given `BILLING_TEST_DATABASE_URL` and
-//! `DATABASE_SSL_CERT`): the anchor with every numbered migration applied has
-//! the catalog a fresh `schema.sql` has, and every deferred step applies to a
-//! fresh `schema.sql`. The database tests create and drop databases of their
-//! own, so the role needs `CREATEDB`.
+//! `README.md` describes, the anchor is unchanged, and every file splits into
+//! statements. With one (the `#[ignore]`d tests, given
+//! `BILLING_TEST_DATABASE_URL`, and `DATABASE_SSL_CERT` for a root outside the
+//! WebPKI): the anchor with every numbered migration applied has the catalog a
+//! fresh `schema.sql` has, and every deferred step applies to a fresh
+//! `schema.sql`. The database tests create and drop databases of their own, so
+//! the role needs `CREATEDB`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use std::sync::Arc;
 
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
+use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 use tokio_postgres::config::SslMode;
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -21,6 +23,13 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 /// The anchor: `schema.sql` exactly as v0.1.0 released it, the schema the
 /// live database was created from.
 const ANCHOR: &str = "0000_v0.1.0.sql";
+
+/// SHA-256 of the anchor's bytes: those of
+/// `crates/eidola-server-gateway/schema/schema.sql` at the v0.1.0 tag. A
+/// change to the schema is a migration, never an edit to the anchor, which
+/// would make `schema.sql` and the replay agree while the live database never
+/// changes.
+const ANCHOR_SHA256: &str = "4c8ba6db1f15538c4aecc78c0a6535e78e21fc946cc03939940e5ddadc3278db";
 
 fn migrations_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations")
@@ -36,6 +45,18 @@ struct Migration {
     sql: String,
 }
 
+impl Migration {
+    /// How many times the database tests apply it: a `Transaction: none`
+    /// migration twice, since one that stopped partway is finished by running
+    /// it again.
+    fn runs(&self) -> usize {
+        match header(&self.sql).get("Transaction").map(String::as_str) {
+            Some("none") => 2,
+            _ => 1,
+        }
+    }
+}
+
 /// The numbered migrations, in order. Panics on any file the layout does not
 /// allow, a gap or a repeated number.
 fn numbered() -> Vec<Migration> {
@@ -45,10 +66,15 @@ fn numbered() -> Vec<Migration> {
     for entry in std::fs::read_dir(&dir).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name().into_string().unwrap();
-        if entry.file_type().unwrap().is_dir() {
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
             assert_eq!(name, "deferred", "unexpected directory migrations/{name}");
             continue;
         }
+        assert!(
+            kind.is_file(),
+            "migrations/{name}: a regular file, not a link"
+        );
         let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
         let number = numbered_stem(stem)
             .unwrap_or_else(|| panic!("migrations/{name}: not NNNN_snake_case.sql or .md"));
@@ -80,6 +106,11 @@ fn numbered() -> Vec<Migration> {
         );
     }
     assert_eq!(migrations.first().map(|m| m.name.as_str()), Some(ANCHOR));
+    let digest: String = Sha256::digest(migrations[0].sql.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(digest, ANCHOR_SHA256, "migrations/{ANCHOR} is frozen");
     migrations
 }
 
@@ -173,18 +204,22 @@ fn check_header(path: &str, m: &Migration, deferred: bool) {
     );
     let statements = split_statements(&m.sql).unwrap_or_else(|e| panic!("{path}: {e}"));
     assert!(!statements.is_empty(), "{path}: no statements");
+    let control: Vec<Option<Control>> = statements.iter().map(Statement::control).collect();
     match fields.get("Transaction").map(String::as_str) {
         Some("none") => assert!(
-            !statements
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case("BEGIN") || s.eq_ignore_ascii_case("COMMIT")),
-            "{path}: `Transaction: none` runs statement by statement, without BEGIN or COMMIT"
+            control.iter().all(Option::is_none),
+            "{path}: `Transaction: none` runs statement by statement, with no transaction control"
         ),
-        None => assert!(
-            statements[0].eq_ignore_ascii_case("BEGIN")
-                && statements[statements.len() - 1].eq_ignore_ascii_case("COMMIT"),
-            "{path}: wrap the statements in BEGIN; ... COMMIT; or say `-- Transaction: none`"
-        ),
+        None => {
+            let last = control.len() - 1;
+            assert!(
+                control[0] == Some(Control::Begin)
+                    && control[last] == Some(Control::Commit)
+                    && control[1..last].iter().all(Option::is_none),
+                "{path}: one transaction, BEGIN; first and COMMIT; last with no other \
+                 transaction control between, or say `-- Transaction: none`"
+            );
+        }
         Some(other) => panic!("{path}: Transaction is `none` or absent, not `{other}`"),
     }
 }
@@ -209,14 +244,19 @@ fn migration_files_follow_the_layout() {
 // ---------------------------------------------------------------------------
 
 /// Splits a file into its statements as `psql -f` would send them: at each
-/// semicolon outside a comment, a quoted string or identifier, or a
-/// dollar-quoted body. Each is sent on its own, so a `Transaction: none`
+/// semicolon outside parentheses, a comment, a quoted string or identifier, or
+/// a dollar-quoted body. Each is sent on its own, so a `Transaction: none`
 /// migration's `CREATE INDEX CONCURRENTLY` runs outside a transaction block,
 /// as it does under psql. Refuses psql meta-commands and `BEGIN ATOMIC`
 /// bodies, which this does not parse.
-fn split_statements(sql: &str) -> Result<Vec<String>, String> {
+fn split_statements(sql: &str) -> Result<Vec<Statement>, String> {
     let bytes = sql.as_bytes();
+    // The text with every comment, string and dollar-quoted body blanked
+    // out, for telling what a statement is; the statement itself is sent as
+    // written.
+    let mut code = bytes.to_vec();
     let mut statements = Vec::new();
+    let mut depth = 0usize;
     let mut start = 0;
     let mut i = 0;
     let mut at_line_start = true;
@@ -229,12 +269,14 @@ fn split_statements(sql: &str) -> Result<Vec<String>, String> {
         match b {
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 while i < bytes.len() && bytes[i] != b'\n' {
+                    code[i] = b' ';
                     i += 1;
                 }
                 continue;
             }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 let mut depth = 0;
+                let from = i;
                 while i < bytes.len() {
                     if bytes[i..].starts_with(b"/*") {
                         depth += 1;
@@ -249,6 +291,7 @@ fn split_statements(sql: &str) -> Result<Vec<String>, String> {
                         i += 1;
                     }
                 }
+                code[from..i].fill(b' ');
                 if depth != 0 {
                     return Err("unterminated block comment".into());
                 }
@@ -258,6 +301,7 @@ fn split_statements(sql: &str) -> Result<Vec<String>, String> {
                 let escapes = i > 0
                     && (bytes[i - 1] == b'E' || bytes[i - 1] == b'e')
                     && (i == 1 || !bytes[i - 2].is_ascii_alphanumeric() && bytes[i - 2] != b'_');
+                let from = i;
                 i += 1;
                 loop {
                     match bytes.get(i) {
@@ -268,6 +312,7 @@ fn split_statements(sql: &str) -> Result<Vec<String>, String> {
                         Some(_) => i += 1,
                     }
                 }
+                code[from..=i].fill(b' ');
             }
             b'"' => {
                 i += 1;
@@ -294,43 +339,77 @@ fn split_statements(sql: &str) -> Result<Vec<String>, String> {
                     let close = sql[body..]
                         .find(tag)
                         .ok_or_else(|| format!("unterminated {tag} body"))?;
+                    let from = i;
                     i = body + close + tag.len();
+                    code[from..i].fill(b' ');
                     continue;
                 }
             }
-            b';' => {
-                push_statement(&mut statements, &sql[start..i])?;
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b';' if depth == 0 => {
+                push_statement(&mut statements, &sql[start..i], &code[start..i])?;
                 start = i + 1;
             }
             _ => {}
         }
         i += 1;
     }
-    push_statement(&mut statements, &sql[start..])?;
+    push_statement(&mut statements, &sql[start..], &code[start..])?;
     Ok(statements)
 }
 
-fn push_statement(statements: &mut Vec<String>, raw: &str) -> Result<(), String> {
-    let code: String = raw
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("--"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let code = code.trim();
-    if code.is_empty() {
-        return Ok(());
+/// One statement: its text as written, and its words outside comments,
+/// strings and dollar-quoted bodies.
+struct Statement {
+    sql: String,
+    words: Vec<String>,
+}
+
+/// A statement that starts or ends a transaction.
+#[derive(Debug, PartialEq, Eq)]
+enum Control {
+    Begin,
+    Commit,
+    Other,
+}
+
+impl Statement {
+    fn control(&self) -> Option<Control> {
+        let first = self.words.first().map(String::as_str);
+        let second = self.words.get(1).map(String::as_str);
+        match (first, second) {
+            (Some("BEGIN"), _) | (Some("START"), Some("TRANSACTION")) => Some(Control::Begin),
+            (Some("COMMIT" | "END"), _) => Some(Control::Commit),
+            (Some("ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE"), _)
+            | (Some("PREPARE"), Some("TRANSACTION")) => Some(Control::Other),
+            _ => None,
+        }
     }
+}
+
+fn push_statement(statements: &mut Vec<Statement>, raw: &str, code: &[u8]) -> Result<(), String> {
+    // Spans are blanked whole, delimiters included, so a multi-byte character
+    // inside one becomes spaces entirely and the rest stays valid UTF-8.
+    let code = String::from_utf8_lossy(code);
     let words: Vec<String> = code
-        .split_whitespace()
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .filter(|w| !w.is_empty())
         .map(|w| w.to_ascii_uppercase())
         .collect();
+    if words.is_empty() {
+        return Ok(());
+    }
     if words
         .windows(2)
         .any(|w| w[0] == "BEGIN" && w[1] == "ATOMIC")
     {
         return Err("BEGIN ATOMIC bodies are not supported; use a dollar-quoted body".into());
     }
-    statements.push(code.to_string());
+    statements.push(Statement {
+        sql: raw.trim().to_string(),
+        words,
+    });
     Ok(())
 }
 
@@ -340,12 +419,22 @@ fn statements_split_where_psql_splits_them() {
         /* block; /* nested; */ */\nCREATE FUNCTION f() RETURNS INT LANGUAGE plpgsql AS $body$\n\
         BEGIN RETURN 1; END; $body$;\nSELECT E'\\';', $$;$$;\nCOMMIT;\n";
     let statements = split_statements(sql).unwrap();
-    assert_eq!(statements.len(), 5, "{statements:#?}");
-    assert_eq!(statements[0], "BEGIN");
-    assert!(statements[1].starts_with("CREATE TABLE \"a;b\""));
-    assert!(statements[2].contains("RETURN 1; END; $body$"));
-    assert_eq!(statements[3], "SELECT E'\\';', $$;$$");
-    assert_eq!(statements[4], "COMMIT");
+    let texts: Vec<&str> = statements.iter().map(|s| s.sql.as_str()).collect();
+    assert_eq!(texts.len(), 5, "{texts:#?}");
+    assert_eq!(texts[0], "-- a; comment\nBEGIN");
+    assert_eq!(statements[0].control(), Some(Control::Begin));
+    assert!(texts[1].starts_with("CREATE TABLE \"a;b\""));
+    assert!(texts[2].contains("RETURN 1; END; $body$"));
+    assert_eq!(texts[3], "SELECT E'\\';', $$;$$");
+    assert_eq!(statements[4].control(), Some(Control::Commit));
+    // A line that looks like a comment inside a string or a body is text.
+    let quoted =
+        split_statements("INSERT INTO t VALUES ('a\n-- kept\n');\nSELECT $$\n-- kept$$;").unwrap();
+    assert!(quoted[0].sql.contains("-- kept") && quoted[1].sql.contains("-- kept"));
+    assert_eq!(quoted[0].control(), None);
+    assert!(split_statements("COMMENT ON TABLE t IS 'not BEGIN ATOMIC';").is_ok());
+    let rule = "CREATE RULE r AS ON INSERT TO t DO ALSO (SELECT 1; SELECT 2);\nSELECT 3;";
+    assert_eq!(split_statements(rule).unwrap().len(), 2);
     assert!(split_statements("\\i other.sql\n").is_err());
     assert!(split_statements("SELECT 'open").is_err());
     assert!(
@@ -357,9 +446,9 @@ fn statements_split_where_psql_splits_them() {
 // Database
 // ---------------------------------------------------------------------------
 
-/// A database of the test's own, dropped when the test finishes with it.
+/// A database of the test's own, dropped when it goes out of scope, a failed
+/// test included.
 struct Scratch {
-    admin: Client,
     name: String,
     config: tokio_postgres::Config,
     tls: MakeRustlsConnect,
@@ -379,15 +468,10 @@ impl Scratch {
             .as_nanos();
         let name = format!("eidola_schema_{}_{nanos}_{label}", std::process::id());
         admin
-            .batch_execute(&format!("CREATE DATABASE {name}"))
+            .batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))
             .await
             .unwrap();
-        Scratch {
-            admin,
-            name,
-            config,
-            tls,
-        }
+        Scratch { name, config, tls }
     }
 
     async fn connect(&self) -> Client {
@@ -399,12 +483,30 @@ impl Scratch {
         });
         client
     }
+}
 
-    async fn remove(self) {
-        self.admin
-            .batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", self.name))
-            .await
-            .unwrap();
+impl Drop for Scratch {
+    /// Drops the database on a thread and runtime of its own, over a
+    /// connection of its own: the test's runtime cannot be relied on here,
+    /// since this may run while a failed test unwinds.
+    fn drop(&mut self) {
+        let (config, tls) = (self.config.clone(), self.tls.clone());
+        let statement = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
+        let dropped = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let (admin, connection) = config.connect(tls).await?;
+                tokio::spawn(connection);
+                admin.batch_execute(&statement).await
+            })
+        })
+        .join();
+        if !std::thread::panicking() {
+            dropped.unwrap().unwrap();
+        }
     }
 }
 
@@ -422,12 +524,17 @@ fn parse_url(url: &str) -> tokio_postgres::Config {
     config
 }
 
+/// Verified TLS, as the services connect: the WebPKI roots, plus the root in
+/// `DATABASE_SSL_CERT` (PEM) when given.
 fn tls() -> MakeRustlsConnect {
-    let pem = std::env::var("DATABASE_SSL_CERT")
-        .expect("DATABASE_SSL_CERT must hold the test database's root (PEM)");
     let mut roots = rustls::RootCertStore::empty();
-    for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
-        roots.add(cert.unwrap()).unwrap();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Ok(pem) = std::env::var("DATABASE_SSL_CERT")
+        && !pem.is_empty()
+    {
+        for cert in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(eidola_tls::provider()))
         .with_safe_default_protocol_versions()
@@ -440,18 +547,19 @@ fn tls() -> MakeRustlsConnect {
 /// Applies a file statement by statement, as `psql -v ON_ERROR_STOP=1 -f`.
 async fn apply(client: &Client, file: &str, sql: &str) {
     for (n, statement) in split_statements(sql).unwrap().iter().enumerate() {
-        if let Err(e) = client.batch_execute(statement).await {
-            let first = statement.lines().next().unwrap_or_default();
-            panic!("{file}, statement {}: `{first}`: {e:?}", n + 1);
+        if let Err(e) = client.batch_execute(&statement.sql).await {
+            let start = statement.words[..statement.words.len().min(6)].join(" ");
+            panic!("{file}, statement {} (`{start} ...`): {e:?}", n + 1);
         }
     }
 }
 
 /// What a schema is, as the catalog of `public` states it: every relation,
-/// column, constraint, index, function, view, trigger, type, sequence, policy
-/// and comment, and the rows of every table. Objects an extension owns are
-/// left out. Grants and owners are not the schema's (they are set per
-/// deployment), so they are left out too.
+/// column, constraint, index, function, view, rule, trigger, type, sequence,
+/// policy and comment, and the rows of every table and populated materialized
+/// view; and which schemas and extensions the database has. Objects an
+/// extension owns are left out. Grants and owners are not the schema's (they
+/// are set per deployment), so they are left out too.
 async fn catalog(client: &Client) -> BTreeMap<&'static str, Vec<String>> {
     const NOT_EXTENSION: &str = "NOT EXISTS (SELECT 1 FROM pg_depend d \
         WHERE d.classid = $1::regclass AND d.objid = $2 AND d.deptype = 'e')";
@@ -462,10 +570,26 @@ async fn catalog(client: &Client) -> BTreeMap<&'static str, Vec<String>> {
     };
     let queries: Vec<(&'static str, String)> = vec![
         (
+            "schemas",
+            "SELECT nspname::TEXT FROM pg_namespace \
+             WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema'"
+                .into(),
+        ),
+        (
+            "extensions",
+            "SELECT e.extname || ' ' || e.extversion || ' in ' || n.nspname FROM pg_extension e \
+             JOIN pg_namespace n ON n.oid = e.extnamespace"
+                .into(),
+        ),
+        (
             "relations",
             format!(
                 "SELECT c.relname || ' ' || c.relkind::TEXT || ' ' || c.relpersistence::TEXT || ' rls=' \
-                 || c.relrowsecurity || ' ' || coalesce(array_to_string(c.reloptions, ','), '') \
+                 || c.relrowsecurity || ' forced=' || c.relforcerowsecurity || ' ' || coalesce(array_to_string(c.reloptions, ','), '') \
+                 || coalesce(' partition by ' || pg_get_partkeydef(c.oid), '') \
+                 || coalesce(' of ' || (SELECT string_agg(i.inhparent::regclass::TEXT, ',' \
+                     ORDER BY i.inhseqno) FROM pg_inherits i WHERE i.inhrelid = c.oid), '') \
+                 || coalesce(' ' || pg_get_expr(c.relpartbound, c.oid), '') \
                  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
                  WHERE n.nspname = 'public' AND {}",
                 in_public("pg_class", "c.oid")
@@ -516,17 +640,32 @@ async fn catalog(client: &Client) -> BTreeMap<&'static str, Vec<String>> {
             ),
         ),
         (
+            "rules",
+            "SELECT c.relname || ' ' || pg_get_ruledef(r.oid) || ' enabled=' || r.ev_enabled::TEXT \
+             FROM pg_rewrite r \
+             JOIN pg_class c ON c.oid = r.ev_class JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'public' AND r.rulename <> '_RETURN'"
+                .to_string(),
+        ),
+        (
             "views",
-            "SELECT c.relname || ' ' || pg_get_viewdef(c.oid) FROM pg_class c \
+            "SELECT c.relname || ' populated=' || c.relispopulated || ' ' || pg_get_viewdef(c.oid) \
+             FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE n.nspname = 'public' AND c.relkind IN ('v', 'm')"
                 .to_string(),
         ),
         (
             "triggers",
-            "SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
+            // A constraint's own triggers are named by the constraint, since
+            // their names are generated; every trigger with its firing mode.
+            "SELECT CASE WHEN t.tgisinternal \
+                 THEN c.relname || ' ' || coalesce(con.conname, '?') || ' ' || t.tgfoid::regproc::TEXT \
+                 ELSE pg_get_triggerdef(t.oid) END || ' enabled=' || t.tgenabled::TEXT \
+             FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = 'public' AND NOT t.tgisinternal"
+             LEFT JOIN pg_constraint con ON con.oid = t.tgconstraint \
+             WHERE n.nspname = 'public'"
                 .to_string(),
         ),
         (
@@ -534,7 +673,8 @@ async fn catalog(client: &Client) -> BTreeMap<&'static str, Vec<String>> {
             format!(
                 "SELECT t.typname || ' ' || t.typtype::TEXT || ' ' || coalesce(format_type(t.typbasetype, \
                  t.typtypmod), '') || ' ' || coalesce((SELECT string_agg(e.enumlabel, ',' ORDER BY \
-                 e.enumsortorder) FROM pg_enum e WHERE e.enumtypid = t.oid), '') \
+                 e.enumsortorder) FROM pg_enum e WHERE e.enumtypid = t.oid), '') || ' ' \
+                 || t.typnotnull || ' ' || coalesce(pg_get_expr(t.typdefaultbin, 0), '') \
                  FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
                  WHERE n.nspname = 'public' AND t.typtype IN ('e', 'd', 'r', 'm') AND {}",
                 in_public("pg_type", "t.oid")
@@ -543,14 +683,16 @@ async fn catalog(client: &Client) -> BTreeMap<&'static str, Vec<String>> {
         (
             "sequences",
             "SELECT sequencename || ' ' || data_type || ' ' || start_value || ' ' || increment_by \
-             || ' ' || min_value || ' ' || max_value || ' ' || cycle FROM pg_sequences \
+             || ' ' || min_value || ' ' || max_value || ' ' || cycle \
+             || ' last=' || coalesce(last_value::TEXT, 'none') FROM pg_sequences \
              WHERE schemaname = 'public'"
                 .to_string(),
         ),
         (
             "policies",
             "SELECT tablename || ' ' || policyname || ' ' || permissive || ' ' || cmd || ' ' \
-             || coalesce(qual, '') || ' ' || coalesce(with_check, '') FROM pg_policies \
+             || coalesce(qual, '') || ' ' || coalesce(with_check, '') || ' to ' \
+             || (SELECT string_agg(r, ',' ORDER BY r) FROM unnest(roles) r) FROM pg_policies \
              WHERE schemaname = 'public'"
                 .to_string(),
         ),
@@ -579,7 +721,8 @@ async fn catalog(client: &Client) -> BTreeMap<&'static str, Vec<String>> {
         .query(
             "SELECT quote_ident(c.relname) FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') ORDER BY 1",
+             WHERE n.nspname = 'public' \
+             AND (c.relkind IN ('r', 'p') OR c.relkind = 'm' AND c.relispopulated) ORDER BY 1",
             &[],
         )
         .await
@@ -591,7 +734,7 @@ async fn catalog(client: &Client) -> BTreeMap<&'static str, Vec<String>> {
     for table in tables {
         for row in client
             .query(
-                &format!("SELECT t::TEXT FROM public.{table} t ORDER BY 1"),
+                &format!("SELECT (t.*)::TEXT FROM public.{table} t ORDER BY 1"),
                 &[],
             )
             .await
@@ -604,24 +747,40 @@ async fn catalog(client: &Client) -> BTreeMap<&'static str, Vec<String>> {
     out
 }
 
-/// The differences between two catalogs, section by section, or `None`.
+/// The differences between two catalogs, section by section, or `None`. A
+/// line is compared with how many times it occurs, so a duplicated row is a
+/// difference.
 fn difference(
-    fresh: &BTreeMap<&str, Vec<String>>,
-    migrated: &BTreeMap<&str, Vec<String>>,
+    (left, fresh): (&str, &BTreeMap<&str, Vec<String>>),
+    (right, migrated): (&str, &BTreeMap<&str, Vec<String>>),
 ) -> Option<String> {
     let mut report = String::new();
     for (section, lines) in fresh {
-        let other = &migrated[section];
-        for line in lines.iter().filter(|l| !other.contains(l)) {
-            report.push_str(&format!("[{section}] only in schema.sql:\n  {line}\n"));
+        let mut counts: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        for line in lines {
+            counts.entry(line).or_default().0 += 1;
         }
-        for line in other.iter().filter(|l| !lines.contains(l)) {
+        for line in &migrated[section] {
+            counts.entry(line).or_default().1 += 1;
+        }
+        for (line, (want, got)) in counts.into_iter().filter(|(_, (w, g))| w != g) {
             report.push_str(&format!(
-                "[{section}] only after the migrations:\n  {line}\n"
+                "[{section}] {want} {left}, {got} {right}:\n  {line}\n"
             ));
         }
     }
     (!report.is_empty()).then_some(report)
+}
+
+#[test]
+fn a_repeated_line_is_a_difference() {
+    let once = BTreeMap::from([("rows", vec!["t (1)".to_string()])]);
+    let twice = BTreeMap::from([("rows", vec!["t (1)".to_string(), "t (1)".to_string()])]);
+    assert_eq!(difference(("here", &once), ("there", &once)), None);
+    assert!(
+        difference(("here", &once), ("there", &twice))
+            .is_some_and(|r| r.contains("1 here, 2 there"))
+    );
 }
 
 /// `schema.sql` is the anchor with every numbered migration applied: the two
@@ -632,30 +791,45 @@ async fn the_migrations_reproduce_the_schema() {
     let migrations = numbered();
     let fresh = Scratch::new("fresh").await;
     let migrated = Scratch::new("migrated").await;
-    let (fresh_client, migrated_client) = (fresh.connect().await, migrated.connect().await);
-
-    apply(&fresh_client, "schema.sql", eidola_schema::SCHEMA).await;
+    apply(&fresh.connect().await, "schema.sql", eidola_schema::SCHEMA).await;
+    // Each file in a session of its own, as each `psql -f` runs, and each
+    // side read from a fresh session, so no file's session settings shape
+    // what the comparison sees. A second
+    // run of a `Transaction: none` migration must change nothing.
     for m in &migrations {
-        apply(&migrated_client, &format!("migrations/{}", m.name), &m.sql).await;
+        let file = format!("migrations/{}", m.name);
+        apply(&migrated.connect().await, &file, &m.sql).await;
+        if m.runs() == 2 {
+            let once = catalog(&migrated.connect().await).await;
+            apply(&migrated.connect().await, &file, &m.sql).await;
+            let twice = catalog(&migrated.connect().await).await;
+            if let Some(report) = difference(("after one run", &once), ("after two", &twice)) {
+                panic!("{file} changes the database when run again:\n{report}");
+            }
+        }
     }
+    let migrated_client = migrated.connect().await;
     let (want, got) = (
-        catalog(&fresh_client).await,
+        catalog(&fresh.connect().await).await,
         catalog(&migrated_client).await,
     );
     assert!(
-        want["functions"].len() > 1 && want["comments"].len() > 10 && !want["rows"].is_empty(),
+        !want["relations"].is_empty()
+            && !want["columns"].is_empty()
+            && !want["constraints"].is_empty(),
         "the catalog query sees the schema"
     );
-    if let Some(report) = difference(&want, &got) {
+    assert_eq!(
+        want["schemas"],
+        ["public"],
+        "the comparison covers `public`; extend it before adding another schema"
+    );
+    if let Some(report) = difference(("in schema.sql", &want), ("after the migrations", &got)) {
         panic!(
             "schema.sql differs from {ANCHOR} with migrations 0001..{:04} applied:\n{report}",
             migrations.len() - 1
         );
     }
-
-    drop((fresh_client, migrated_client));
-    fresh.remove().await;
-    migrated.remove().await;
 }
 
 /// Every deferred step still applies to the current schema, so one cannot
@@ -665,15 +839,15 @@ async fn the_migrations_reproduce_the_schema() {
 async fn deferred_steps_apply_to_the_current_schema() {
     for (n, step) in deferred().iter().enumerate() {
         let db = Scratch::new(&format!("deferred{n}")).await;
-        let client = db.connect().await;
-        apply(&client, "schema.sql", eidola_schema::SCHEMA).await;
-        apply(
-            &client,
-            &format!("migrations/deferred/{}", step.name),
-            &step.sql,
-        )
-        .await;
-        drop(client);
-        db.remove().await;
+        apply(&db.connect().await, "schema.sql", eidola_schema::SCHEMA).await;
+        for _ in 0..step.runs() {
+            let session = db.connect().await;
+            apply(
+                &session,
+                &format!("migrations/deferred/{}", step.name),
+                &step.sql,
+            )
+            .await;
+        }
     }
 }
