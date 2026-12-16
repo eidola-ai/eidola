@@ -276,20 +276,20 @@ impl Inner {
                         (self.engine_listing(&route), Some(route))
                     }
                 };
-                // A chore's model reference goes stale exactly as a turn's
-                // does, and takes the same refusal (see
-                // [`AppError::ModelUnavailable`]). What each chore then does
+                // A chore's model reference goes stale, or finds nothing
+                // serving it, exactly as a turn's does, and takes the same
+                // refusal (see [`AppError::ModelUnavailable`] and
+                // [`AppError::ModelNotServing`]). What each chore then does
                 // with it is its own doctrine — the router degrades and lets
                 // the post through, unrefined, rather than routing through
                 // some other model.
                 // Matched as the gateway resolves the reference: a digest
                 // by hash, a tag by the row it names.
-                let entry =
-                    crate::find_catalog_entry(&models.data, &target.model).ok_or_else(|| {
-                        AppError::ModelUnavailable {
-                            model: target.canonical.clone(),
-                        }
-                    })?;
+                let entry = crate::catalog_entry_for_new_work(
+                    &models.data,
+                    &target.model,
+                    &target.canonical,
+                )?;
                 let reasoning_room = (entry.declared_budget_class()
                     == Some(crate::OutputBudgetClass::Reasoning))
                 .then(|| {

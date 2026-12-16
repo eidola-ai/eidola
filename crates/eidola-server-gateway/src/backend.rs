@@ -14,9 +14,10 @@ use utoipa::ToSchema;
 use crate::engine_trust::{self, PinnedModel};
 use crate::models::{self, CatalogRow, Lifecycle, MODEL_CATALOG, ModelRefError, RowPrice};
 use crate::types::{
-    Capability, ChatCompletionChunk, EngineDeploymentPin, LifecycleStatus, Model,
-    ModelCapabilities, ModelLifecycle, ModelPricing, ModelsResponse, PinnedWeightsCapability,
-    PromptCacheCapability, PromptPriceTier, ScaledPrice, WeightsFileEntry, WeightsProvenance,
+    Capability, ChatCompletionChunk, EngineDeploymentPin, LifecycleStatus, ListedModel, Model,
+    ModelAvailability, ModelCapabilities, ModelLifecycle, ModelPricing, ModelsResponse,
+    PinnedWeightsCapability, PromptCacheCapability, PromptPriceTier, ScaledPrice, WeightsFileEntry,
+    WeightsProvenance,
 };
 
 // ---------------------------------------------------------------------------
@@ -320,10 +321,27 @@ impl Catalog {
         Ok(ResolvedModel { model, echo })
     }
 
-    /// The published list.
-    pub fn list(&self) -> ModelsResponse {
+    /// Every served row's published entry, as the catalog fixes it.
+    pub fn models(&self) -> &[Model] {
+        &self.models
+    }
+
+    /// The published list, each model with its availability: whether
+    /// `serving` says an engine for its weights hash takes traffic now.
+    pub fn list(&self, serving: impl Fn(&str) -> bool) -> ModelsResponse {
         ModelsResponse {
-            data: self.models.clone(),
+            data: self
+                .models
+                .iter()
+                .map(|model| ListedModel {
+                    availability: if serving(&model.sha256) {
+                        ModelAvailability::Available
+                    } else {
+                        ModelAvailability::Unavailable
+                    },
+                    model: model.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -530,7 +548,7 @@ pub(crate) mod tests {
             expected["prompt_tiers"]
         );
         // The compiled catalog: Qwen4-35B-A3B's two tiers, and none on any other model.
-        for m in Catalog::new(None).unwrap().list().data {
+        for m in Catalog::new(None).unwrap().models() {
             let tiers: Vec<_> = m
                 .pricing
                 .prompt_tiers
@@ -746,7 +764,7 @@ pub(crate) mod tests {
     #[test]
     fn the_catalog_reaches_the_wire_whole() {
         for (rows, catalog) in catalogs() {
-            let models = catalog.list().data;
+            let models = catalog.models();
             assert_eq!(models.len(), served(rows).count(), "catalog size");
 
             for row in served(rows) {
@@ -878,7 +896,7 @@ pub(crate) mod tests {
     #[test]
     fn pricing_overrides_are_keyed_by_weights_hash() {
         let overrides = format!(r#"{{"{ENGINE_SHA}": {{"input": 2.0, "output": 6.0}}}}"#);
-        let models = fixture(Some(&overrides)).list().data;
+        let models = fixture(Some(&overrides)).models().to_vec();
         let overridden = models.iter().find(|m| m.sha256 == ENGINE_SHA).unwrap();
         assert_eq!(overridden.pricing.per_prompt_token.value, 2_000_000);
         assert_eq!(overridden.pricing.per_completion_token.value, 6_000_000);
@@ -897,7 +915,7 @@ pub(crate) mod tests {
     /// override's `cached_input` sets it, on a row that sold one or not.
     #[test]
     fn the_cached_prompt_rate_is_published_and_overridable() {
-        let models = fixture(None).list().data;
+        let models = fixture(None).models().to_vec();
         let engine = models.iter().find(|m| m.sha256 == ENGINE_SHA).unwrap();
         assert_eq!(
             engine
@@ -926,8 +944,8 @@ pub(crate) mod tests {
         let cached_pins = [ENGINE_PIN, pin(STANDARD_SHA, true)];
         let models = Catalog::from_parts(FIXTURE_CATALOG, &cached_pins, Some(&overrides))
             .unwrap()
-            .list()
-            .data;
+            .models()
+            .to_vec();
         let engine = models.iter().find(|m| m.sha256 == ENGINE_SHA).unwrap();
         assert_eq!(
             engine
@@ -1078,7 +1096,7 @@ pub(crate) mod tests {
     #[test]
     fn test_per_request_model_pricing() {
         let catalog = Catalog::from_parts(PER_REQUEST_FIXTURE, PER_REQUEST_PINS, None).unwrap();
-        let model = &catalog.list().data[0];
+        let model = &catalog.models()[0];
         assert_eq!(model.pricing.per_prompt_token.value, 0);
         assert_eq!(model.pricing.per_completion_token.value, 0);
         // $0.01 * 1e6 * 1.0 * 1e6 = 10_000_000_000
@@ -1091,7 +1109,7 @@ pub(crate) mod tests {
         let catalog =
             Catalog::from_parts(PER_REQUEST_FIXTURE, PER_REQUEST_PINS, Some(&overrides)).unwrap();
         assert_eq!(
-            catalog.list().data[0]
+            catalog.models()[0]
                 .pricing
                 .per_request
                 .as_ref()
@@ -1106,7 +1124,7 @@ pub(crate) mod tests {
             ..PER_REQUEST_FIXTURE[0]
         }];
         let free = Catalog::from_parts(FREE, PER_REQUEST_PINS, Some(&overrides)).unwrap();
-        let free = &free.list().data[0];
+        let free = &free.models()[0];
         assert_eq!(
             free.pricing.per_request.as_ref().unwrap().value,
             20_000_000_000
@@ -1214,9 +1232,9 @@ pub(crate) mod tests {
     #[test]
     fn the_shipped_catalog_lists_only_its_pinned_rows() {
         let catalog = Catalog::new(None).unwrap();
-        let listed = catalog.list().data;
+        let listed = catalog.models();
         assert_eq!(listed.len(), served(MODEL_CATALOG).count());
-        for model in &listed {
+        for model in listed {
             assert!(
                 engine_trust::pinned_model(&model.sha256).is_some(),
                 "{} is listed without a pin",
@@ -1229,7 +1247,8 @@ pub(crate) mod tests {
     /// A row publishes its pin's weights and prompt-cache retention.
     #[test]
     fn a_row_publishes_what_its_pin_fixes() {
-        let engine = &fixture(None).list().data[0];
+        let engine = fixture(None).models()[0].clone();
+        let engine = &engine;
         assert_eq!(
             engine.capabilities.prompt_cache,
             PromptCacheCapability {
@@ -1254,6 +1273,33 @@ pub(crate) mod tests {
         assert_eq!(wire["lifecycle"], serde_json::json!({"status": "current"}));
     }
 
+    /// The listing is the catalog, each model with the availability its
+    /// weights hash is given, flattened into the model's own object: a
+    /// reader of the catalog's members reads them where they always were.
+    #[test]
+    fn every_catalog_model_is_listed_with_its_availability() {
+        let catalog = fixture(None);
+        let listed = catalog.list(|sha256| sha256 == ENGINE_SHA).data;
+        assert_eq!(listed.len(), catalog.models().len());
+        for (entry, model) in listed.iter().zip(catalog.models()) {
+            assert_eq!(entry.model.sha256, model.sha256);
+            let expected = if model.sha256 == ENGINE_SHA {
+                ModelAvailability::Available
+            } else {
+                ModelAvailability::Unavailable
+            };
+            assert_eq!(entry.availability, expected);
+            let mut wire = serde_json::to_value(entry).unwrap();
+            let availability = wire.as_object_mut().unwrap().remove("availability");
+            assert_eq!(wire, serde_json::to_value(model).unwrap());
+            assert_eq!(availability, Some(serde_json::to_value(expected).unwrap()));
+        }
+        assert_eq!(
+            serde_json::to_value(ModelAvailability::Unavailable).unwrap(),
+            "unavailable"
+        );
+    }
+
     /// A disabled cache publishes no retention bounds.
     #[test]
     fn a_disabled_prompt_cache_is_published_as_unsupported() {
@@ -1261,7 +1307,7 @@ pub(crate) mod tests {
             engine_capabilities(&pin(ENGINE_SHA, false)).0,
             PromptCacheCapability::unsupported()
         );
-        let models = fixture(None).list().data;
+        let models = fixture(None).models().to_vec();
         let wire = serde_json::to_value(&models[1]).unwrap();
         assert_eq!(
             wire["capabilities"]["prompt_cache"],

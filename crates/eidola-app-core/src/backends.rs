@@ -1773,6 +1773,7 @@ impl Inner {
                             prompt_credits_per_token: 0.0,
                             completion_credits_per_token: 0.0,
                             request_credits: None,
+                            availability: crate::ModelAvailability::Available,
                         }
                     })
                     .collect())
@@ -1797,6 +1798,7 @@ fn plain_model_info(id: String) -> ModelInfo {
         prompt_credits_per_token: 0.0,
         completion_credits_per_token: 0.0,
         request_credits: None,
+        availability: crate::ModelAvailability::Available,
     }
 }
 

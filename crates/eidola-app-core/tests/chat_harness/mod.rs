@@ -722,6 +722,12 @@ pub struct MockConfig {
     /// participant, the space router or the recorded model a regeneration
     /// replays. Empty by default, so every other test sees the full catalog.
     pub catalog_omits: CatalogOmissions,
+    /// Model ids `GET /v1/models` lists with `"availability": "unavailable"`,
+    /// as a gateway does a model none of whose engines takes traffic; every
+    /// other listed row says `"available"`. Shared and interior-mutable, like
+    /// [`Self::catalog_omits`], so a model can go down (and come back) after
+    /// something selected it.
+    pub catalog_unavailable: CatalogOmissions,
     /// The calls [`ChatBehavior::ToolScript`] serves (ignored otherwise).
     pub tool_script: ToolScript,
     /// What `GET /v1/models` declares about [`MODEL`]'s tool calling.
@@ -1147,6 +1153,7 @@ impl Default for MockConfig {
             balances_delay: std::time::Duration::ZERO,
             models_status: None,
             catalog_omits: catalog_omissions(),
+            catalog_unavailable: catalog_omissions(),
             tool_script: tool_script(),
             declared_tool_calling: None,
             declared_prompt_cache: None,
@@ -5209,6 +5216,11 @@ fn models_body(config: &MockConfig) -> String {
         .lock()
         .expect("catalog omissions lock poisoned")
         .clone();
+    let unavailable = config
+        .catalog_unavailable
+        .lock()
+        .expect("catalog availability lock poisoned")
+        .clone();
     let listed: Vec<serde_json::Value> = [primary, router]
         .into_iter()
         .chain(config.list_flat_model.then_some(flat))
@@ -5216,6 +5228,16 @@ fn models_body(config: &MockConfig) -> String {
         .filter(|entry| {
             let id = entry["id"].as_str().unwrap_or_default();
             !omitted.iter().any(|o| o == id)
+        })
+        .map(|mut entry| {
+            let id = entry["id"].as_str().unwrap_or_default();
+            let availability = if unavailable.iter().any(|u| u == id) {
+                "unavailable"
+            } else {
+                "available"
+            };
+            entry["availability"] = serde_json::json!(availability);
+            entry
         })
         .collect();
     serde_json::json!({ "data": listed }).to_string()

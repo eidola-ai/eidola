@@ -124,7 +124,13 @@ pub async fn accounts(
 /// List available models.
 ///
 /// One entry per weights hash, with its tags, source, per-file manifest,
-/// lifecycle and the engine deployments that serve it (`docs/model-identity.md`).
+/// lifecycle and the engine deployments that serve it (`docs/model-identity.md`),
+/// and whether an engine for it is taking traffic as the list is answered
+/// (`availability`). Every model this build serves and has not retired is
+/// listed, available or not, so a reference to it keeps resolving; a request
+/// for an unavailable one is refused as unavailable and charged the request
+/// fee, so a client should not send one. Availability is advisory: it can
+/// change between this answer and a request.
 #[utoipa::path(
     get,
     path = "/v1/models",
@@ -133,8 +139,15 @@ pub async fn accounts(
         (status = 200, description = "List of available models", body = ModelsResponse)
     )
 )]
-pub async fn list_models(State(state): State<AppState>) -> Json<ModelsResponse> {
-    Json(state.catalog.list())
+pub async fn list_models(State(state): State<AppState>) -> impl IntoResponse {
+    let listed = state.catalog.list(|sha256| {
+        state
+            .engines
+            .as_ref()
+            .is_some_and(|engines| engines.serving(sha256))
+    });
+    // Availability is live state: no cache may answer for this process.
+    ([(header::CACHE_CONTROL, "no-store")], Json(listed))
 }
 
 // ---------------------------------------------------------------------------

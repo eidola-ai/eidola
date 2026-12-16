@@ -18,6 +18,7 @@ space-footnote-delegation-failed = se detuvo: { $reason ->
 
 space-regenerating = Regenerando…
 space-error-model-unavailable = { $model } ya no está disponible en su backend, y ningún otro modelo responderá en su lugar. No se envió nada ni se cobró nada: elige otro modelo e inténtalo de nuevo.
+space-error-model-not-serving = { $model } no está disponible ahora mismo: nada lo está sirviendo, y ningún otro modelo responderá en su lugar. No se envió nada ni se cobró nada: vuelve a intentarlo en un rato o elige otro modelo.
 space-error-local-model-not-added = { $model } funciona en este ordenador, pero no es uno de los modelos añadidos allí, así que no se envió nada. Añade o descarga un modelo en Settings ▸ Backends ▸ Local, o elige otro, y vuelve a intentarlo.
 space-error-local-model-missing = El archivo de { $model } ya no está ({ $path }), así que no se envió nada. Vuelve a ponerlo, u olvida el modelo en Settings ▸ Backends ▸ Local y elige otro.
 space-error-local-model-changed = El archivo de { $model } ha cambiado desde que se añadió, así que no se envió nada. Si querías cambiarlo, acepta el archivo nuevo en Settings ▸ Backends ▸ Local; si no, vuelve a poner el anterior.

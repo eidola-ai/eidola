@@ -364,15 +364,27 @@ async fn models_response(core: &AppCore, one: Option<String>) -> Response<ProxyB
         Err(e) => return app_error_response(&e),
     };
     match one {
+        // A model its backend lists with nothing serving it now is one every
+        // request for would be refused: not offered, for the same reason a
+        // stopped engine's model is not.
         None => json_response(
             StatusCode::OK,
             json!({
                 "object": "list",
-                "data": models.iter().map(model_entry).collect::<Vec<Value>>(),
+                "data": models
+                    .iter()
+                    .filter(|m| m.listed_available())
+                    .map(model_entry)
+                    .collect::<Vec<Value>>(),
             }),
         ),
+        // Asked for by name, it is told apart from one that does not exist:
+        // the refusal a completion for it would get, which passes.
         Some(id) => match models.iter().find(|m| m.id == id) {
-            Some(model) => json_response(StatusCode::OK, model_entry(model)),
+            Some(model) if model.listed_available() => {
+                json_response(StatusCode::OK, model_entry(model))
+            }
+            Some(_) => app_error_response(&AppError::ModelNotServing { model: id }),
             None => error_response(
                 StatusCode::NOT_FOUND,
                 "invalid_request_error",
@@ -585,6 +597,14 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
             StatusCode::NOT_FOUND,
             "invalid_request_error",
             Some("model_not_found"),
+            Disclosure::Detail,
+        ),
+        // Listed, with nothing serving it now: worth asking again later,
+        // and nothing was spent finding out.
+        AppError::ModelNotServing { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            Some("model_not_available"),
             Disclosure::Detail,
         ),
         AppError::Config { .. } | AppError::ProxyRefused { .. } => (
@@ -969,6 +989,7 @@ mod tests {
             prompt_credits_per_token: 0.0,
             completion_credits_per_token: 0.0,
             request_credits: None,
+            availability: crate::ModelAvailability::Available,
         });
         assert_eq!(entry["id"], "gemma@local");
         assert_eq!(entry["object"], "model");
@@ -981,6 +1002,10 @@ mod tests {
         assert_eq!(
             status(AppError::ModelUnavailable { model: "m".into() }),
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(AppError::ModelNotServing { model: "m".into() }),
+            StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
             status(AppError::Config {

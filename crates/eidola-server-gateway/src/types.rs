@@ -596,7 +596,34 @@ pub struct ChunkDelta {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ModelsResponse {
     /// The list of models.
-    pub data: Vec<Model>,
+    pub data: Vec<ListedModel>,
+}
+
+/// A catalog model as `/v1/models` lists it: what the model is, and whether
+/// this gateway can route a request for it at the moment it answered.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ListedModel {
+    #[serde(flatten)]
+    pub model: Model,
+
+    /// Whether an engine serving these weights is taking traffic now. Read
+    /// from this gateway process's routing state when the listing is built,
+    /// and advisory: it can change before a request arrives, and a request
+    /// is routed (or refused) by the state it finds then. A listed model is
+    /// still the model its references resolve to whatever this says.
+    pub availability: ModelAvailability,
+}
+
+/// Whether a listed model can be served now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelAvailability {
+    /// At least one of its engines has passed its checks and is taking
+    /// traffic.
+    Available,
+    /// None of its engines is taking traffic: a request for it now would be
+    /// refused as unavailable, charged the request fee.
+    Unavailable,
 }
 
 /// A model descriptor.

@@ -388,6 +388,66 @@ fn only_the_backends_the_reader_ticked_are_offered() {
     });
 }
 
+/// **A model its gateway lists with nothing serving it is neither offered nor
+/// sent.** The proxy's listing leaves it out, as it leaves out an engine that
+/// is not running, and a tool that names it anyway is refused `503` before
+/// any hold, recorded like every refusal before sending; once the gateway
+/// serves it again, it is offered again.
+#[test]
+fn a_model_with_nothing_serving_it_is_neither_offered_nor_sent() {
+    run(|| {
+        let unavailable = chat_harness::catalog_omissions();
+        unavailable.lock().expect("unavailable").push(MODEL.into());
+        let (mock, core, _dir) = core_for(MockConfig {
+            catalog_unavailable: unavailable.clone(),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let offered = |core: &Arc<AppCore>| -> Vec<String> {
+            let (status, body) = core
+                .runtime()
+                .block_on(exchange(core, &get("/v1/models", Some(&key))));
+            assert_eq!(status, 200, "{body}");
+            let listing: serde_json::Value = serde_json::from_str(&body).expect("json");
+            listing["data"]
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|m| m["id"].as_str().expect("an id").to_string())
+                .collect()
+        };
+
+        let listed = offered(&core);
+        assert!(!listed.is_empty(), "the other models are still offered");
+        assert!(!listed.iter().any(|id| id == MODEL), "{listed:?}");
+        // Asked for by name, it is unavailable, not unknown.
+        let (status, body) = core.runtime().block_on(exchange(
+            &core,
+            &get(&format!("/v1/models/{MODEL}"), Some(&key)),
+        ));
+        assert_eq!(status, 503, "{body}");
+        assert!(body.contains("model_not_available"), "{body}");
+
+        for (status, body) in ask_both_ways(&core, &key, MODEL) {
+            assert_eq!(status, 503, "{body}");
+            assert!(body.contains("model_not_available"), "{body}");
+            assert!(body.contains(MODEL), "named back to the tool: {body}");
+        }
+        assert_eq!(mock.chat_hits(), 0, "nothing reached the upstream");
+        assert_refused_before_sending(&core, 2, MODEL);
+
+        unavailable.lock().expect("unavailable").clear();
+        assert!(offered(&core).iter().any(|id| id == MODEL));
+        let (status, body) = core.runtime().block_on(exchange(
+            &core,
+            &get(&format!("/v1/models/{MODEL}"), Some(&key)),
+        ));
+        assert_eq!(status, 200, "{body}");
+    });
+}
+
 #[test]
 fn only_loaded_means_a_request_cannot_start_an_engine() {
     run(|| {

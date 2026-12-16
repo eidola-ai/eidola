@@ -445,6 +445,20 @@ pub enum AppError {
     #[error("the backend no longer offers the model `{model}`")]
     ModelUnavailable { model: String },
 
+    /// A selection names a model its backend still lists, but lists as
+    /// having nothing serving it right now (an Eidola gateway with no engine
+    /// for those weights taking traffic).
+    ///
+    /// Refused where [`AppError::ModelUnavailable`] is, for the same reason
+    /// and with the same promise: before the credential and before any
+    /// request, so nothing is spent, and never answered by another model.
+    /// Unlike that one it is passing: the selection is kept, and the same
+    /// ask can succeed once the backend serves the model again.
+    ///
+    /// **Data, not prose.** `model` is the selection as it was persisted.
+    #[error("the backend has nothing serving the model `{model}` right now")]
+    ModelNotServing { model: String },
+
     /// A direct engine (an Eidola backend whose role is engine) refused a
     /// request, or the client refused what the engine answered: no token, a
     /// model this build's catalog does not serve, an attestation not bound to

@@ -1551,6 +1551,7 @@ impl WireError {
                 ("RegenerationInFlight", json!({ "item_id": item_id }))
             }
             AppError::ModelUnavailable { model } => ("ModelUnavailable", json!({ "model": model })),
+            AppError::ModelNotServing { model } => ("ModelNotServing", json!({ "model": model })),
             AppError::EngineRefused { backend, refusal } => (
                 "EngineRefused",
                 json!({ "backend": backend, "refusal": refusal }),
@@ -1691,6 +1692,7 @@ impl WireError {
                 item_id: s("item_id")?,
             },
             "ModelUnavailable" => AppError::ModelUnavailable { model: s("model")? },
+            "ModelNotServing" => AppError::ModelNotServing { model: s("model")? },
             "EngineRefused" => AppError::EngineRefused {
                 backend: s("backend")?,
                 refusal: serde_json::from_value(f.get("refusal")?.clone()).ok()?,
@@ -2631,6 +2633,9 @@ mod tests {
                 message: "bad measurement".into(),
             },
             AppError::ModelUnavailable {
+                model: "gemma4-31b".into(),
+            },
+            AppError::ModelNotServing {
                 model: "gemma4-31b".into(),
             },
             AppError::LocalModelNotDownloaded {

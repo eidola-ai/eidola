@@ -115,6 +115,17 @@ impl Breaker {
         }
     }
 
+    /// Whether it takes traffic at all: healthy, or half-open whether or not
+    /// its one slot is taken. A taken slot is a request in flight, not a
+    /// sign the upstream is gone, so what the catalog publishes does not
+    /// flicker with it.
+    pub fn serving(&self) -> bool {
+        match self.state {
+            State::Healthy { .. } | State::HalfOpen { .. } => true,
+            State::Unverified | State::Open { .. } => false,
+        }
+    }
+
     /// Admit one request now, or refuse it: every request to a healthy
     /// upstream, and to a half-open one only while its slot is free, which
     /// this takes.
@@ -293,6 +304,27 @@ mod tests {
         assert!(!failed.routable());
         assert!(!failed.probe_due(now));
         assert!(failed.probe_due(now + CONFIG.initial_backoff));
+    }
+
+    /// Serving is taking traffic at all: verified and not open. A half-open
+    /// upstream whose one slot is taken admits nothing more now, but serves.
+    #[test]
+    fn an_upstream_serves_from_its_first_passing_probe_until_it_opens() {
+        let now = Instant::now();
+        let later = now + CONFIG.initial_backoff;
+        let mut b = Breaker::new();
+        assert!(!b.serving(), "unverified");
+        probe(&mut b, true, now);
+        assert!(b.serving());
+        b.trip(now, &CONFIG);
+        assert!(!b.serving(), "open");
+        probe(&mut b, true, later);
+        assert!(b.serving(), "half-open");
+        let trial = b.admit().unwrap();
+        assert!(!b.routable());
+        assert!(b.serving(), "half-open, its slot taken");
+        b.on_failure(trial, later, &CONFIG);
+        assert!(!b.serving(), "open again");
     }
 
     #[test]

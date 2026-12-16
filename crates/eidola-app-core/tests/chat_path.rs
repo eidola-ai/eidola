@@ -6031,6 +6031,129 @@ fn a_regeneration_replaying_a_retired_catalog_row_is_refused_by_name() {
 }
 
 // ===========================================================================
+// A listed model with nothing serving it: the gateway still lists it (its
+// references resolve, old conversations name it), and says it is unavailable.
+// New work for it is refused by name before anything is spent, never answered
+// by another model, and the selection is kept for when it is served again.
+// The listing is advisory: one read as available can still be refused by the
+// gateway, which settles as any refusal does.
+// ===========================================================================
+
+/// The ask a participant makes of a model listed unavailable is refused
+/// before any request or spend, through both doors; once the listing says
+/// it is served again, the same selection answers.
+#[test]
+fn a_turn_whose_model_has_nothing_serving_it_is_refused_before_any_spend() {
+    run(|| {
+        let unavailable = chat_harness::catalog_omissions();
+        let (mock, core, _dir) = setup(MockConfig {
+            catalog_unavailable: unavailable.clone(),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+
+        let first = core
+            .runtime()
+            .block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
+            .expect("the model is served");
+        let sent_before = mock.chat_hits();
+        let spent_before = spent_credentials(&core);
+
+        // Its engines go down; the gateway still lists it.
+        unavailable.lock().expect("unavailable").push(MODEL.into());
+
+        let res = core.runtime().block_on(core.chat(
+            "and the neap tides?".into(),
+            MODEL.into(),
+            Some(first.space_id.clone()),
+        ));
+        match &res {
+            Err(AppError::ModelNotServing { model }) => assert_eq!(model, MODEL),
+            other => panic!("expected a typed refusal naming the model; got {other:?}"),
+        }
+        let (tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let (res, deltas) = core.runtime().block_on(async {
+            let run = core.chat_stream(
+                "and spring tides?".into(),
+                MODEL.into(),
+                Some(first.space_id.clone()),
+                tx,
+            );
+            tokio::join!(run, collect_deltas(events_rx))
+        });
+        assert!(
+            matches!(&res, Err(AppError::ModelNotServing { model }) if model == MODEL),
+            "{res:?}"
+        );
+        assert_eq!(deltas, (String::new(), String::new()), "nothing streamed");
+        assert_eq!(
+            mock.chat_hits(),
+            sent_before,
+            "no completion request at all — nothing could have been substituted"
+        );
+        assert_eq!(
+            spent_credentials(&core),
+            spent_before,
+            "no credential was spent"
+        );
+
+        // Served again: the kept selection answers, in the same space.
+        unavailable.lock().expect("unavailable").clear();
+        core.runtime()
+            .block_on(core.chat(
+                "and the neap tides, then?".into(),
+                MODEL.into(),
+                Some(first.space_id.clone()),
+            ))
+            .expect("served again");
+        assert_eq!(mock.chat_hits(), sent_before + 1);
+        let messages = core
+            .runtime()
+            .block_on(core.get_space_messages(first.space_id))
+            .expect("messages");
+        assert_eq!(
+            messages.iter().filter(|m| m.role == "assistant").count(),
+            2,
+            "the first answer and the one after recovery; got {messages:#?}"
+        );
+    });
+}
+
+/// A model read as available whose engines are gone by the time the request
+/// arrives is the gateway's to refuse: the turn is sent and settles from the
+/// refund the refusal carries, exactly as any pre-stream refusal does.
+#[test]
+fn a_model_listed_available_but_refused_by_the_gateway_settles_as_any_refusal() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::Non2xxWithRefund(503),
+            refund: RefundMode::NotStored,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+
+        let err = stream_once(&core, "stream me").expect_err("the gateway refused it");
+        assert!(
+            matches!(err, AppError::Server { status: 503, .. }),
+            "the gateway's own refusal, not a local one: {err:?}"
+        );
+        assert_eq!(mock.chat_hits(), 1, "the listing did not stop it");
+        assert_settled(&core);
+        assert_eq!(mock.refund_hits(), 0, "the refusal's own refund settled it");
+    });
+}
+
+/// How many of the backend's credentials have been spent.
+fn spent_credentials(core: &AppCore) -> usize {
+    core.runtime()
+        .block_on(core.wallet_lifecycle("eidola"))
+        .expect("wallet")
+        .iter()
+        .filter(|c| c.state == "spent")
+        .count()
+}
+
+// ===========================================================================
 // Refund-recovery variants: succeed vs fail on the non-2xx path
 // ===========================================================================
 

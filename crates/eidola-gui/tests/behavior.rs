@@ -3110,6 +3110,7 @@ fn inspector_participants_render_with_scroll_indicator(cx: &mut TestAppContext) 
                 prompt_credits_per_token: 1.0,
                 completion_credits_per_token: 2.0,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             })
             .collect();
     });
@@ -18496,6 +18497,102 @@ async fn a_stale_model_selection_says_which_model_and_substitutes_none(
         french.contains("gemma4-31b@eidola"),
         "the model id survives translation verbatim: {french}"
     );
+    cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+}
+
+/// **A model with nothing serving it is marked so in the pickers, and a turn
+/// refused for it says so by name.**
+///
+/// The gateway still lists it (references to it keep resolving), marked
+/// unavailable: the participant and router pickers say so beside it and
+/// keep it choosable, since their list is read at launch and the model may
+/// be served again by the time it is picked. The refusal app-core makes at
+/// turn time (`AppError::ModelNotServing`) names the model and says nothing
+/// answered in its place and nothing was charged, in the reader's locale.
+#[gpui::test]
+async fn a_model_with_nothing_serving_it_is_marked_and_its_refusal_says_so(
+    cx: &mut gpui::TestAppContext,
+) {
+    let model = |id: &str, availability| eidola_app_core::ModelInfo {
+        id: id.into(),
+        sha256: None,
+        tags: Vec::new(),
+        context_length: 131_072,
+        max_output_tokens: None,
+        output_budget_class: None,
+        capabilities: eidola_app_core::ModelCapabilities::default(),
+        prompt_tiers: Vec::new(),
+        prompt_credits_per_token: 1.0,
+        completion_credits_per_token: 2.0,
+        request_credits: None,
+        availability,
+    };
+    let stores = stub_stores(cx, |s| {
+        s.models = vec![
+            model("served", eidola_app_core::ModelAvailability::Available),
+            model("down", eidola_app_core::ModelAvailability::Unavailable),
+        ];
+    });
+    let offered: Vec<(String, String)> = cx.update(|cx| {
+        eidola_gui::participants::model_groups(&stores, cx)
+            .into_iter()
+            .flat_map(|(_, options)| options)
+            .collect()
+    });
+    assert_eq!(
+        offered,
+        vec![
+            ("served".to_string(), "served".to_string()),
+            (
+                "down".to_string(),
+                "down (unavailable at last check)".to_string()
+            ),
+        ]
+    );
+
+    let stores = stub_stores_with_agents(cx, "s");
+    let (window, view) = open_space(cx, &stores, Some("s".into()));
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    cx.update_window(window, |_, _, cx| {
+        space.update(cx, |s, cx| {
+            s.set_post_tree_for_test(vec![fixture_user_post("a1", "the only post")], cx)
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, _, cx| {
+        space.update(cx, |s, cx| {
+            s.apply_turn_failure_for_test(
+                "agent-b",
+                "a1",
+                AppError::ModelNotServing {
+                    model: "gemma4-31b@eidola".into(),
+                },
+                cx,
+            )
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let english = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"));
+    assert!(english.contains("gemma4-31b@eidola"), "{english}");
+    assert!(english.contains("unavailable right now"), "{english}");
+    assert!(
+        english.contains("nothing will answer in its place"),
+        "{english}"
+    );
+    assert!(
+        !english.contains("nothing serving the model `"),
+        "the raw Display must not be what a reader sees: {english}"
+    );
+    space.read_with(cx, |s, _| assert!(s.can_retry(), "waiting is a way out"));
+
+    cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
+    cx.run_until_parked();
+    let french = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("a notice is shown"));
+    assert_ne!(french, english, "the refusal is localized");
+    assert!(french.contains("gemma4-31b@eidola"), "{french}");
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 }
 

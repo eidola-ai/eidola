@@ -37,7 +37,7 @@ The weights hash is deliberately simple to compute without Eidola's code:
 2. Compute the lowercase hex SHA-256 of each covered file and build a manifest with one line per file in standard `sha256sum` format: `<sha256>  <filename>\n` (two spaces between hash and name), sorted by filename in ASCII byte order. (Filenames are restricted to ASCII letters, digits, `.`, `_`, and `-`, never starting with `.` or `-`, so standard shell tools reproduce the manifest identically.)
 3. Take the lowercase hex SHA-256 of that manifest's bytes. That digest is the **weights hash**.
 
-The gateway publishes each served model's weights hash, upstream repository and revision, per-file hashes and sizes, lifecycle status, and pinned engine measurements on `/v1/models`. Inside Eidola, the model picker shows the hash and source repository directly — and on the command line, `eidola model show <tag>` prints the full manifest and any update or retirement notices.
+The gateway publishes each served model's weights hash, upstream repository and revision, per-file hashes and sizes, lifecycle status, pinned engine measurements, and whether an engine for it is taking traffic right now on `/v1/models`. A model with no engine taking traffic stays listed, so references to it keep resolving; Eidola's app marks it as unavailable and refuses new work for it, before spending anything, until it is served again. Inside Eidola, the model picker shows the hash and source repository directly — and on the command line, `eidola model show <tag>` prints the full manifest and any update or retirement notices.
 
 ## Checking weights yourself
 
