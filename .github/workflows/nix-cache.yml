@@ -32,7 +32,8 @@ permissions:
 jobs:
   macos:
     name: macOS packages
-    runs-on: self-hosted # zizmor: ignore[self-hosted-runner] -- macOS Nix universal-binary builds require an Apple-silicon runner
+    # The artifacts workflow's apple job's Namespace macOS profile.
+    runs-on: namespace-profile-eidola-bench-macos-6x14
     timeout-minutes: 90
     environment: cachix-write
     permissions:

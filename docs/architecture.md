@@ -274,7 +274,7 @@ The account service reads and writes account balances, credit conversions, terms
 
 #### Telemetry
 
-The gateway, inference engines, account service, and billing worker export operational metrics and incident logs to Grafana Cloud.
+The gateway, inference engines, account service, and billing worker export operational metrics and incident logs to Grafana Cloud. When the measured launch configuration identifies the service, its OpenTelemetry resource includes the pinned image reference, image digest, and deployment configuration digest. This lets operators trace a failure to a deployment without sending the configuration to Grafana.
 
 - **Who can see it:** Grafana Cloud, and the networks in between.
 - **What they see:** From the gateway and engines: periodic aggregate counters and histograms (latencies, token and issued-credit totals, stream outcomes, queue and memory levels) labelled only from fixed sets, plus redacted incident logs. (An interval containing only a single request necessarily reflects that one request.) From the account service and billing worker: request and job counts, Stripe call counts, aggregate debited credits, and aggregate purchase/refund/dispute amounts by currency, but never an account or Stripe identifier.

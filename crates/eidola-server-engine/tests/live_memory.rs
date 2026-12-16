@@ -30,7 +30,7 @@ mod counting;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use counting::{CURRENT, PEAK};
 use eidola_common::architecture::Architecture;
@@ -509,5 +509,16 @@ fn the_engine_record_is_reserved() {
             "{prompt_len}: {peak}"
         );
         drop((guard, events));
+        // The engine thread drops the request's record, and the permit in it,
+        // after sending the finish: wait for it, so the next measurement
+        // neither finds the slot taken nor counts the record's release.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while admission.in_flight() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the finished request's record outlived it"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

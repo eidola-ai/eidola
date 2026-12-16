@@ -49,7 +49,7 @@
     },
     "eidola-mobile-android-apk": {
       "platform": "android/universal",
-      "sha256": "sha256:d186a69ba81cb8eb96017768840bdcc6f284fa51bb5a343e4f5e526691ef2f68",
+      "sha256": "sha256:253a6af8f2aa5b625c967eefae9bbcbe191672bcf90e4c60c43426c031459d0c",
       "type": "file"
     },
     "eidola-mobile-bundle": {

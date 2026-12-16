@@ -378,8 +378,8 @@ pub(crate) async fn issue_refund_async(
     act: &ActSpend,
     refund_credits: u128,
 ) -> Result<RefundInfo, ServerError> {
-    // Signed off the async workers, as a paid verification: never refused
-    // (`verification::ProofVerifier::paid`).
+    // Signed off the async workers, as a paid verification: never refused,
+    // and ahead of any unpaid one waiting (`verification::ProofVerifier::paid`).
     let key = {
         let cache = state.credential_key_cache.read().await;
         credentials::spent_key(&cache, act, SystemTime::now())?
@@ -446,6 +446,55 @@ fn request_deadline_error() -> ServerError {
         status: 504,
         error_type: "timeout".to_string(),
         message: "the request reached its deadline and was ended".to_string(),
+    }
+}
+
+/// The answer to a request ended because the gateway is shutting down.
+fn request_shutdown_error() -> ServerError {
+    ServerError::ServiceUnavailable(
+        "the gateway is shutting down and ended the request".to_string(),
+    )
+}
+
+/// When a paid request is ended if it has not ended by itself: at its
+/// deadline, or sooner, when the gateway shutting down ends every request it
+/// still serves (`credentials::LiveSpends::drain`). Either way it is settled
+/// as the request it was at that moment: ended early on what was generated,
+/// or, before its engine answered, as [`open_upstream`] settles a request its
+/// deadline ends.
+#[derive(Clone)]
+pub(crate) struct RequestLimit {
+    deadline: tokio::time::Instant,
+    live: std::sync::Arc<credentials::LiveSpends>,
+}
+
+impl RequestLimit {
+    /// The limit of a request served by `state`, `duration` from now.
+    fn from_now(state: &AppState, duration: Duration) -> Self {
+        Self {
+            deadline: tokio::time::Instant::now() + duration,
+            live: state.live_spends.clone(),
+        }
+    }
+
+    /// Why the request is to end, if it is already.
+    fn passed(&self) -> Option<EarlyEnding> {
+        if tokio::time::Instant::now() >= self.deadline {
+            Some(EarlyEnding::Deadline)
+        } else if self.live.is_ending() {
+            Some(EarlyEnding::Shutdown)
+        } else {
+            None
+        }
+    }
+
+    /// Resolves when the request is to end, saying why.
+    async fn reached(&self) -> EarlyEnding {
+        tokio::select! {
+            biased;
+            () = tokio::time::sleep_until(self.deadline) => EarlyEnding::Deadline,
+            () = self.live.ending() => EarlyEnding::Shutdown,
+        }
     }
 }
 
@@ -786,7 +835,7 @@ fn check_hold_equals_worst_case(
     tag = "Unlinked",
     request_body = ChatCompletionRequest,
     responses(
-        (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `ChatCompletionChunk` events, then an `EidolaStreamMetadata` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, or it reached the gateway's deadline) carries the metadata event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = ChatCompletionChunk),
+        (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `ChatCompletionChunk` events, then an `EidolaStreamMetadata` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the metadata event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = ChatCompletionChunk),
         (status = 400, description = "Invalid request; a request that does not set `stream` to true (every chat answer is a stream), a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a completion ceiling past the model's `max_output_tokens`, a `cached_prefix` without a `cache_key` or with no cached token, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
         (status = 401, description = "Authentication failed", body = ErrorResponse),
         (status = 402, description = "A hold below the worst-case cost (charged the request fee, or the whole hold where it is smaller)", body = ErrorResponse),
@@ -795,7 +844,7 @@ fn check_hold_equals_worst_case(
         (status = 410, description = "The model reference names a retired model (`model_retired`); charged the request fee", body = ErrorResponse),
         (status = 502, description = "Inference engine error; charged the request fee when the engine produced nothing", body = ErrorResponse),
         (status = 408, description = "The request body did not arrive within the gateway's read deadline; nothing spent", body = ErrorResponse),
-        (status = 503, description = "No engine is available for the model, charged the request fee; or, before anything is spent, the gateway is at capacity reading request bodies or verifying credentials (with `Retry-After`)", body = ErrorResponse, headers(("Retry-After" = u32, description = "Seconds to wait before trying again, sent when the gateway refused for load")))
+        (status = 503, description = "No engine is available for the model, charged the request fee; or, before anything is spent, the gateway is at capacity reading request bodies or verifying credentials (with `Retry-After`) or is shutting down; or the gateway, shutting down, ended the request before its engine answered: charged the request fee for a declared cached prefix, the whole hold otherwise", body = ErrorResponse, headers(("Retry-After" = u32, description = "Seconds to wait before trying again, sent when the gateway refused for load")))
     )
 )]
 pub async fn chat_completions(
@@ -915,17 +964,18 @@ async fn chat_completions_phases(
 /// Every input enters this process's live set first, so there is no instant
 /// at which a provisional refund is stored and recovery could take it for one
 /// a crash left behind; each leaves when the last holder of its input lets
-/// go, after its final refund's write has been attempted.
-async fn record_inputs(
+/// go, after its final refund's write has been attempted. A process shutting
+/// down lets none enter, and so records nothing.
+pub(crate) async fn record_inputs(
     state: AppState,
     acts: Vec<ActSpend>,
     shares: Vec<u128>,
     provisionals: Vec<SignedRefund>,
 ) -> Result<PaidInputs, ServerError> {
-    let lives: Vec<_> = acts
+    let lives = acts
         .iter()
-        .map(|act| std::sync::Arc::new(state.live_spends.serve(act)))
-        .collect();
+        .map(|act| state.live_spends.serve(act).map(std::sync::Arc::new))
+        .collect::<Result<Vec<_>, _>>()?;
     let recording: Vec<(&ActSpend, &SignedRefund)> = acts.iter().zip(&provisionals).collect();
     let recorded = credentials::record_spends(&state, &recording, RefundStage::Provisional).await?;
     let Some(recorded) = recorded else {
@@ -990,12 +1040,12 @@ pub(crate) async fn run_paid_request_within(
     duration: Duration,
 ) -> Result<axum::response::Response, ServerError> {
     let answer = tokio::spawn(async move {
-        let deadline = tokio::time::Instant::now() + duration;
+        let limit = RequestLimit::from_now(&state, duration);
         let inputs = recording.await?;
 
         // --- POINT OF NO RETURN: every nullifier is recorded ---
         // From here on, we MUST issue a refund for every input on any error,
-        // and the request ends by `deadline` whatever the engine does.
+        // and the request ends by `limit` whatever the engine does.
         let request = validated.request();
 
         // Phase 3: Validate the request (model, hold). On failure, every
@@ -1007,15 +1057,7 @@ pub(crate) async fn run_paid_request_within(
             };
 
         // Phase 4: Handle the request.
-        handle_streaming_request(
-            state.clone(),
-            &validated,
-            inputs,
-            &resolved,
-            price,
-            deadline,
-        )
-        .await
+        handle_streaming_request(state.clone(), &validated, inputs, &resolved, price, limit).await
     })
     .await;
     answer.map_err(|_| ServerError::Internal("the request's task failed".to_string()))?
@@ -1047,28 +1089,36 @@ async fn refuse_paid(
 /// and the router gives up on its headers far inside the deadline, so one not
 /// opened by then is past what the router bounds: the engine may have begun,
 /// and the whole hold is charged. Either way the error is the request's
-/// answer, its refunds in it.
+/// answer, its refunds in it. A request the gateway's shutdown ends
+/// ([`RequestLimit`]) is settled the same way, and one ended before it was
+/// sent to any engine is refused for the request fee.
 async fn open_upstream(
     state: &AppState,
     validated: &ValidatedRequest,
     inputs: &PaidInputs,
-    deadline: tokio::time::Instant,
+    limit: &RequestLimit,
 ) -> Opened {
-    match tokio::time::timeout_at(deadline, dispatch_stream(state, validated)).await {
-        Ok(Ok(rx)) => Opened::Stream(rx),
-        // Nothing was generated: the engine refused it or never took it.
-        Ok(Err(e)) => Opened::Answered(refuse_paid(state, inputs, &e).await),
-        Err(_) if validated.request().cached_prefix.is_some() => {
-            Opened::Answered(refuse_paid(state, inputs, &request_deadline_error()).await)
-        }
-        Err(_) => {
-            let refunds = settle_inputs(state, inputs, inputs.hold()).await;
-            Opened::Answered(error_response_with_refunds(
-                &request_deadline_error(),
-                refunds,
-            ))
-        }
+    let error = |ended| match ended {
+        EarlyEnding::Shutdown => request_shutdown_error(),
+        _ => request_deadline_error(),
+    };
+    if let Some(ended) = limit.passed() {
+        return Opened::Answered(refuse_paid(state, inputs, &error(ended)).await);
     }
+    let ended = tokio::select! {
+        opened = dispatch_stream(state, validated) => match opened {
+            Ok(rx) => return Opened::Stream(rx),
+            // Nothing was generated: the engine refused it or never took it.
+            Err(e) => return Opened::Answered(refuse_paid(state, inputs, &e).await),
+        },
+        ended = limit.reached() => ended,
+    };
+    let error = error(ended);
+    if validated.request().cached_prefix.is_some() {
+        return Opened::Answered(refuse_paid(state, inputs, &error).await);
+    }
+    let refunds = settle_inputs(state, inputs, inputs.hold()).await;
+    Opened::Answered(error_response_with_refunds(&error, refunds))
 }
 
 /// What opening a paid request's engine stream came to.
@@ -1269,7 +1319,7 @@ async fn handle_streaming_request(
     inputs: PaidInputs,
     resolved: &ResolvedModel,
     price: RequestPrice,
-    deadline: tokio::time::Instant,
+    limit: RequestLimit,
 ) -> Result<axum::response::Response, ServerError> {
     let model = &resolved.model;
     let charge_credits = inputs.hold();
@@ -1281,7 +1331,7 @@ async fn handle_streaming_request(
     // arrival: everything before this point is our own verification work,
     // which the HTTP-level histogram already covers.
     let dispatched_at = Instant::now();
-    let upstream_rx = match open_upstream(&state, validated, &inputs, deadline).await {
+    let upstream_rx = match open_upstream(&state, validated, &inputs, &limit).await {
         Opened::Stream(rx) => rx,
         Opened::Answered(answer) => return Ok(answer),
     };
@@ -1299,10 +1349,10 @@ async fn handle_streaming_request(
 
     tokio::spawn(async move {
         // Every terminal metadata write is abandoned by then.
-        let delivery_until = deadline + DEADLINE_DELIVERY_GRACE;
+        let delivery_until = limit.deadline + DEADLINE_DELIVERY_GRACE;
         let mut timing = StreamTiming::new(model_id.clone(), dispatched_at);
         let (ending, final_usage) =
-            forward_stream(upstream_rx, &tx, deadline, &echo, &mut timing).await;
+            forward_stream(upstream_rx, &tx, &limit, &echo, &mut timing).await;
         match ending {
             StreamEnding::Done(meta, at) => {
                 let is_tee = meta.tee_type.is_some();
@@ -1344,6 +1394,9 @@ async fn handle_streaming_request(
                 // to the pricing contract.
                 let cost = settled_cost(final_usage.as_ref(), &price, charge_credits);
                 let refunds = settle_inputs(&state, &spent, cost).await;
+                // Settled: the spends leave the live set before the refunds
+                // are handed over, which may take as long as the client.
+                drop(spent);
 
                 send_metadata_event(
                     &tx,
@@ -1363,15 +1416,19 @@ async fn handle_streaming_request(
                 timing.finish(reason.label(), None, Instant::now());
                 let cost = early_cost(final_usage.as_ref(), &price, charge_credits);
                 let refunds = settle_inputs(&state, &spent, cost).await;
+                drop(spent);
                 if reason != EarlyEnding::ClientGone {
-                    // A client cut off at the deadline or for not reading is
-                    // offered its refund in band for the grace alone.
-                    let until =
-                        if matches!(reason, EarlyEnding::Deadline | EarlyEnding::ClientStalled) {
-                            tokio::time::Instant::now() + DEADLINE_DELIVERY_GRACE
-                        } else {
-                            delivery_until
-                        };
+                    // A client cut off at the deadline, by the shutdown or
+                    // for not reading is offered its refund in band for the
+                    // grace alone.
+                    let until = if matches!(
+                        reason,
+                        EarlyEnding::Deadline | EarlyEnding::Shutdown | EarlyEnding::ClientStalled
+                    ) {
+                        tokio::time::Instant::now() + DEADLINE_DELIVERY_GRACE
+                    } else {
+                        delivery_until
+                    };
                     let privacy = build_privacy_metadata(&auth_context, true, provider);
                     let verification = build_verification_metadata(None);
                     // No `[DONE]`: the answer did not finish, and the
@@ -1438,6 +1495,8 @@ pub(crate) enum EarlyEnding {
     ClientStalled,
     /// The request reached its deadline ([`MAX_REQUEST_DURATION`]).
     Deadline,
+    /// The gateway, shutting down, ended it ([`RequestLimit`]).
+    Shutdown,
     /// The engine failed partway.
     UpstreamError,
     /// The engine's channel closed without a `Done`.
@@ -1451,6 +1510,7 @@ impl EarlyEnding {
             EarlyEnding::ClientGone => "client_disconnect",
             EarlyEnding::ClientStalled => "client_stalled",
             EarlyEnding::Deadline => "deadline",
+            EarlyEnding::Shutdown => "shutdown",
             EarlyEnding::UpstreamError => "upstream_error",
             EarlyEnding::ChannelClosed => "channel_closed",
         }
@@ -1485,7 +1545,7 @@ enum StreamEnding {
 async fn forward_stream(
     mut upstream_rx: mpsc::Receiver<Result<BackendStreamEvent, ServerError>>,
     tx: &padding::EventSender,
-    deadline: tokio::time::Instant,
+    limit: &RequestLimit,
     echo: &str,
     timing: &mut StreamTiming,
 ) -> (StreamEnding, Option<Usage>) {
@@ -1494,7 +1554,7 @@ async fn forward_stream(
         let next = tokio::select! {
             biased;
             () = tx.closed() => Err(EarlyEnding::ClientGone),
-            () = tokio::time::sleep_until(deadline) => Err(EarlyEnding::Deadline),
+            ended = limit.reached() => Err(ended),
             () = tx.stalled(CLIENT_STALL_LIMIT) => Err(EarlyEnding::ClientStalled),
             event = upstream_rx.recv() => Ok(event),
         };
@@ -1529,7 +1589,7 @@ async fn forward_stream(
                     // the request past its deadline no more than an engine
                     // does, and one that has stopped reading holds it no
                     // longer than the stall limit.
-                    () = tokio::time::sleep_until(deadline) => Err(EarlyEnding::Deadline),
+                    ended = limit.reached() => Err(ended),
                     () = tx.stalled(CLIENT_STALL_LIMIT) => Err(EarlyEnding::ClientStalled),
                 };
                 if let Err(early) = sent {
@@ -1930,6 +1990,16 @@ pub(crate) mod tests {
     /// A request's inputs as a test builds them, without recording anything.
     pub(crate) fn paid_inputs(acts: Vec<super::ActSpend>, shares: Vec<u128>) -> super::PaidInputs {
         super::PaidInputs { acts, shares }
+    }
+
+    impl super::RequestLimit {
+        /// A limit at `deadline` alone, on a live set of its own.
+        pub(crate) fn at(deadline: tokio::time::Instant) -> Self {
+            Self {
+                deadline,
+                live: Default::default(),
+            }
+        }
     }
 
     use super::*;
@@ -3109,7 +3179,8 @@ pub(crate) mod tests {
             up_tx.send(Ok(delta("b", Some((30, 9))))).await.unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
             let mut timing = timing();
-            let forward = forward_stream(up_rx, &tx, deadline, "m", &mut timing);
+            let limit = RequestLimit::at(deadline);
+            let forward = forward_stream(up_rx, &tx, &limit, "m", &mut timing);
             tokio::pin!(forward);
             // Both chunks are taken, then the engine goes quiet (a prefill, a
             // slow step) and the client leaves.
@@ -3145,7 +3216,8 @@ pub(crate) mod tests {
             let deadline = tokio::time::Instant::now() + MAX_REQUEST_DURATION;
             let started = tokio::time::Instant::now();
             let mut timing = timing();
-            let (ending, usage) = forward_stream(up_rx, &tx, deadline, "m", &mut timing).await;
+            let limit = RequestLimit::at(deadline);
+            let (ending, usage) = forward_stream(up_rx, &tx, &limit, "m", &mut timing).await;
             assert!(matches!(
                 ending,
                 StreamEnding::Early(EarlyEnding::ClientStalled)
@@ -3196,7 +3268,8 @@ pub(crate) mod tests {
             let deadline = tokio::time::Instant::now() + MAX_REQUEST_DURATION;
             let started = tokio::time::Instant::now();
             let mut timing = timing();
-            let (ending, _) = forward_stream(up_rx, &tx, deadline, "m", &mut timing).await;
+            let limit = RequestLimit::at(deadline);
+            let (ending, _) = forward_stream(up_rx, &tx, &limit, "m", &mut timing).await;
             assert!(
                 matches!(ending, StreamEnding::Done(..)),
                 "not cut as stalled"
@@ -3226,7 +3299,8 @@ pub(crate) mod tests {
                 up_tx.send(Ok(delta("a", Some((30, 3))))).await.unwrap();
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(300);
                 let mut timing = timing();
-                let forward = forward_stream(up_rx, &tx, deadline, "m", &mut timing);
+                let limit = RequestLimit::at(deadline);
+                let forward = forward_stream(up_rx, &tx, &limit, "m", &mut timing);
                 tokio::pin!(forward);
                 // The first chunk is taken and forwarded.
                 let early = tokio::select! {
@@ -3278,9 +3352,10 @@ pub(crate) mod tests {
             up_tx.send(Ok(delta("a", Some((30, 4))))).await.unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
             let mut timing = timing();
+            let limit = RequestLimit::at(deadline);
             let (ending, usage) = tokio::time::timeout(
                 Duration::from_secs(5),
-                forward_stream(up_rx, &tx, deadline, "m", &mut timing),
+                forward_stream(up_rx, &tx, &limit, "m", &mut timing),
             )
             .await
             .expect("the deadline ends it");
@@ -3389,7 +3464,8 @@ pub(crate) mod tests {
                 drop(up_tx);
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
                 let mut timing = timing();
-                let (ending, usage) = forward_stream(up_rx, &tx, deadline, "m", &mut timing).await;
+                let limit = RequestLimit::at(deadline);
+                let (ending, usage) = forward_stream(up_rx, &tx, &limit, "m", &mut timing).await;
                 assert!(matches!(
                     ending,
                     StreamEnding::Early(EarlyEnding::ChannelClosed)
@@ -3447,7 +3523,8 @@ pub(crate) mod tests {
                 .unwrap();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
             let mut timing = timing();
-            let (ending, usage) = forward_stream(up_rx, &tx, deadline, "m", &mut timing).await;
+            let limit = RequestLimit::at(deadline);
+            let (ending, usage) = forward_stream(up_rx, &tx, &limit, "m", &mut timing).await;
             assert!(matches!(ending, StreamEnding::Done(..)));
             assert_eq!(usage.map(|u| u.completion_tokens), Some(5));
             drop(tx);
@@ -3779,7 +3856,7 @@ pub(crate) mod tests {
             let acts: Vec<ActSpend> = inputs
                 .iter()
                 .map(|(act, _)| ActSpend {
-                    live: Some(std::sync::Arc::new(state.live_spends.serve(act))),
+                    live: Some(std::sync::Arc::new(state.live_spends.serve(act).unwrap())),
                     ..act.clone()
                 })
                 .collect();
