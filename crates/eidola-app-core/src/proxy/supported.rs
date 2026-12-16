@@ -536,7 +536,9 @@ fn check_sampling(temperature: Option<&Value>, top_p: Option<&Value>) -> Result<
 }
 
 /// Refuse what the selected model's architecture does not do: a conversation
-/// without a user's query ([`Architecture::needs_a_user_query`]), a `system`
+/// without a user's query ([`Architecture::needs_a_user_query`]), a replayed
+/// tool call outside its format's shape ([`Architecture::object_tool_calls`]),
+/// a `system`
 /// message after the first ([`Architecture::takes_later_system_messages`]), a
 /// `stop` ([`Architecture::takes_stop_sequences`]) or a continuation of the
 /// final message ([`Architecture::continues_messages`]), the node's own rules.
@@ -568,6 +570,22 @@ pub(crate) fn check_model(
             "this model answers a user's query: send a user message that is not a tool \
              response",
         ));
+    }
+    if let Some(empty_arguments) = architecture.object_tool_calls() {
+        for (i, message) in messages.iter().enumerate() {
+            if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                continue;
+            }
+            let calls = message.get("tool_calls").and_then(Value::as_array);
+            for (c, call) in calls.into_iter().flatten().enumerate() {
+                protocol::check_object_tool_call(call, empty_arguments).map_err(|e| {
+                    Unsupported::not_honored(
+                        format!("messages[{i}].tool_calls[{c}]"),
+                        e.to_string(),
+                    )
+                })?;
+            }
+        }
     }
     if !architecture.takes_stop_sequences() && !stop_list(stop).is_empty() {
         return Err(Unsupported::not_honored(
@@ -1031,6 +1049,52 @@ mod tests {
     }
 
     #[test]
+    fn a_replayed_tool_call_outside_the_formats_shape_is_refused_where_it_has_one() {
+        let replay = |call: Value| {
+            [
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "content": null, "tool_calls": [call]}),
+                json!({"role": "tool", "tool_call_id": "c", "content": "r"}),
+            ]
+        };
+        let named = |arguments: Value| json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}});
+        for call in [
+            named(json!("[]")),
+            named(json!("1")),
+            named(json!("{")),
+            named(Value::Null),
+            json!({"id": "c", "type": "function", "function": {"arguments": "{}"}}),
+            json!({"id": "c", "type": "function", "function": "f"}),
+        ] {
+            for architecture in [Architecture::Qwen35Dense2B, Architecture::Qwen38Dense27B] {
+                let refused =
+                    check_model(&replay(call.clone()), None, None, Some(architecture)).unwrap_err();
+                assert_eq!(refused.param, "messages[1].tool_calls[0]", "{call}");
+            }
+            check_model(
+                &replay(call.clone()),
+                None,
+                None,
+                Some(Architecture::Qwen4Moe35BA3B),
+            )
+            .unwrap();
+        }
+        for call in [
+            named(json!("{\"a\": 1}")),
+            named(json!({"a": 1})),
+            json!({"name": "f"}),
+        ] {
+            for architecture in [Architecture::Qwen35Dense2B, Architecture::Qwen38Dense27B] {
+                check_model(&replay(call.clone()), None, None, Some(architecture)).unwrap();
+            }
+        }
+        // An empty string is no arguments to Qwen3.8's template, not to Qwen3.5's.
+        let empty = replay(named(json!("")));
+        check_model(&empty, None, None, Some(Architecture::Qwen38Dense27B)).unwrap();
+        check_model(&empty, None, None, Some(Architecture::Qwen35Dense2B)).unwrap_err();
+    }
+
+    #[test]
     fn a_conversation_without_a_users_query_is_refused_where_the_architecture_needs_one() {
         let system_only = [json!({"role": "system", "content": "s"})];
         let tool_answers_only = [
@@ -1046,8 +1110,11 @@ mod tests {
             json!({"role": "user", "content": "<tool_response>42</tool_response>"}),
         ];
         let empty = [json!({"role": "user", "content": null})];
+        // Python's whitespace, which the templates strip, is wider than Rust's.
+        let separated =
+            [json!({"role": "user", "content": "\u{1c}<tool_response>42</tool_response>"})];
         for architecture in [Architecture::Qwen35Dense2B, Architecture::Qwen38Dense27B] {
-            for refused in [&system_only[..], &tool_answers_only[..]] {
+            for refused in [&system_only[..], &tool_answers_only[..], &separated[..]] {
                 let refused = check_model(refused, None, None, Some(architecture)).unwrap_err();
                 assert_eq!(refused.param, "messages", "{architecture}");
             }

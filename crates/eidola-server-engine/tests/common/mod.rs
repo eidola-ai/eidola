@@ -592,3 +592,37 @@ pub fn completion(events: &[String]) -> Value {
         "usage": last["usage"],
     })
 }
+
+/// Replayed tool calls inside and outside the Qwen templates' shape, each in a
+/// conversation that is otherwise one the templates take: a user's question,
+/// the assistant's call, and the tool's answer.
+pub fn tool_call_replays() -> Vec<(Value, Value)> {
+    let named = |arguments: Value| json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}});
+    [
+        named(json!("[]")),
+        named(json!("1")),
+        named(json!("{")),
+        named(json!("{\"a\": 1} x")),
+        named(Value::Null),
+        named(json!("")),
+        named(json!("{\"a\": 1}")),
+        named(json!(" {\"a\": 1}\n")),
+        named(json!("{\"a\": 1, \"a\": 2}")),
+        named(json!({"a": 1})),
+        json!({"id": "c", "type": "function", "function": {"arguments": "{}"}}),
+        json!({"id": "c", "type": "function", "function": "f"}),
+        json!({"id": "c", "type": "function", "function": {"name": 1}}),
+        json!({"name": "f", "arguments": "{}"}),
+        json!("f"),
+    ]
+    .into_iter()
+    .map(|call| {
+        let messages = json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [call.clone()]},
+            {"role": "tool", "tool_call_id": "c", "content": "r"},
+        ]);
+        (call, messages)
+    })
+    .collect()
+}

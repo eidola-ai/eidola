@@ -849,6 +849,9 @@ pub enum ToolChoice {
 pub enum SubsetError {
     /// `messages` is empty.
     EmptyMessages,
+    /// A replayed tool call outside its format's shape
+    /// ([`check_object_tool_call`]).
+    ToolCallShape,
     /// A content part is an image (a node serves a text-only model).
     ImageContent,
     /// `max_completion_tokens` is 0.
@@ -928,6 +931,10 @@ impl core::fmt::Display for SubsetError {
                 "the body holds more than {MAX_REQUEST_JSON_VALUES} JSON values, counting those \
                  its tool calls' string arguments encode"
             ),
+            SubsetError::ToolCallShape => f.write_str(
+                "a replayed tool call must have a string `name` and `arguments` that are a JSON \
+                 object",
+            ),
             SubsetError::Temperature => f.write_str("temperature must be finite and at least 0"),
             SubsetError::TopP => f.write_str("top_p must be greater than 0 and at most 1"),
             SubsetError::ArgumentsTooDeep => write!(
@@ -972,8 +979,60 @@ pub fn check_stop<S: AsRef<str>>(stops: &[S]) -> Result<(), SubsetError> {
 /// `<tool_response>` and `</tool_response>` for a tool's answer
 /// (`Architecture::needs_a_user_query`).
 pub fn is_user_query(text: &str) -> bool {
-    let text = text.trim();
+    let text = text.trim_matches(is_py_whitespace);
     !(text.starts_with("<tool_response>") && text.ends_with("</tool_response>"))
+}
+
+/// Python's `str.isspace` for one character, which the templates' `trim`
+/// (Python's `str.strip`) strips: Unicode's whitespace without U+180E, plus
+/// the separators U+001C to U+001F.
+pub fn is_py_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\u{9}'..='\u{d}'
+            | '\u{1c}'..='\u{20}'
+            | '\u{85}'
+            | '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
+}
+
+/// A replayed tool call held to the Qwen3.5 and Qwen3.8 templates' shape
+/// (`Architecture::object_tool_calls`): an object whose body (its `function`
+/// if it has one, else the call itself) is an object with a string `name`
+/// and `arguments` that are absent, an object, or a string encoding an object.
+/// An empty string reads as no arguments where `empty_arguments` says so.
+pub fn check_object_tool_call(
+    call: &serde_json::Value,
+    empty_arguments: bool,
+) -> Result<(), SubsetError> {
+    use serde_json::Value;
+    let Value::Object(object) = call else {
+        return Err(SubsetError::ToolCallShape);
+    };
+    let Some(body) = object.get("function").unwrap_or(call).as_object() else {
+        return Err(SubsetError::ToolCallShape);
+    };
+    if !body.get("name").is_some_and(Value::is_string) {
+        return Err(SubsetError::ToolCallShape);
+    }
+    match body.get("arguments") {
+        None | Some(Value::Object(_)) => Ok(()),
+        Some(Value::String(text)) if text.is_empty() && empty_arguments => Ok(()),
+        Some(Value::String(text)) if !text.is_empty() => {
+            match serde_json::from_str::<Value>(text) {
+                Ok(Value::Object(_)) => Ok(()),
+                _ => Err(SubsetError::ToolCallShape),
+            }
+        }
+        Some(_) => Err(SubsetError::ToolCallShape),
+    }
 }
 
 /// The node's sampling ranges (`eidola_engine::sampling::SamplingParams::new`),

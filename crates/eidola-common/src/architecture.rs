@@ -202,6 +202,24 @@ impl Architecture {
         }
     }
 
+    /// Whether this architecture's format holds a replayed tool call to a
+    /// string `name` and object `arguments`
+    /// ([`crate::engine_protocol::check_object_tool_call`]), and if so,
+    /// whether it reads empty-string `arguments` as none: the Qwen3.5 template
+    /// does not, Qwen3.8's does. `None` for a format that reads a call its own
+    /// way, which only its node checks. The node's template refuses by this
+    /// rule, and a client refuses before paying for the request.
+    pub const fn object_tool_calls(self) -> Option<bool> {
+        match self {
+            Architecture::Qwen38Dense27B => Some(true),
+            Architecture::Qwen35Dense2B | Architecture::Qwen35Dense08B => Some(false),
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::DeepSeekV41Flash
+            | Architecture::Qwen4Moe35BA3B => None,
+        }
+    }
+
     /// Whether a node serving this architecture answers only a conversation
     /// holding a user's query: a `user` message that is not a tool response
     /// ([`crate::engine_protocol::is_user_query`]). The Qwen3.5 and Qwen3.8

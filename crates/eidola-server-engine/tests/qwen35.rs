@@ -553,3 +553,22 @@ fn boot_verifies_the_qwen35_weights_and_its_template() {
     .unwrap_err();
     assert!(e.to_string().contains("chat template"), "{e}");
 }
+
+/// The shared rule for a replayed tool call's shape is the template's: the node refuses
+/// exactly the calls `check_object_tool_call` refuses, which a client checks before
+/// paying (`Architecture::object_tool_calls`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replayed_tool_call_is_refused_exactly_as_the_shared_rule_refuses_it() {
+    let node = TestNode::start_qwen35(&[]).await;
+    let empty = eidola_common::architecture::Architecture::Qwen35Dense2B
+        .object_tool_calls()
+        .expect("the template holds calls to its shape");
+    for (call, messages) in tool_call_replays() {
+        let shared = eidola_common::engine_protocol::check_object_tool_call(&call, empty);
+        let (status, v) = node.chat_json(&body(messages, 1)).await;
+        assert_eq!(status == 400, shared.is_err(), "{call}: {v}");
+        if shared.is_ok() {
+            assert_eq!(status, 200, "{call}: {v}");
+        }
+    }
+}

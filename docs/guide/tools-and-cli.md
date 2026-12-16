@@ -41,7 +41,7 @@ A request asking for something the proxy will not deliver gets a `400` error nam
 - A token limit that is not a whole number of at least 1.
 - On Eidola's hosted models: `tool_choice` other than `auto` or `none`, images, audio or other non-text content, the `developer` role (put the instruction in the leading `system` message instead), message fields other than the standard ones, and a request too large for the gateway.
 - A `system` message after the first, on a model that takes one only first, such as Qwen3.5 and Qwen3.8.
-- On Qwen3.5 and Qwen3.8, a conversation with no user message other than tool responses.
+- On Qwen3.5 and Qwen3.8, a conversation with no user message other than tool responses, and a replayed tool call without a string `name` or with `arguments` that are not a JSON object.
 - `stop` on a model that takes no stop sequences, such as Qwen4-35B-A3B. Its answers are parsed from token IDs, so a stop sequence cannot cut them.
 - Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, only MiMo continues one.
 

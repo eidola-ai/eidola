@@ -835,8 +835,8 @@ fn a_request_its_route_cannot_honor_is_refused_before_anything_is_spent() {
 }
 
 /// **A conversation Qwen3.5's template refuses is refused before anything is
-/// spent**: a `system` message after the first, named, and a conversation
-/// holding no user's query. The same conversation with its instruction leading
+/// spent**: a `system` message after the first, a conversation holding no
+/// user's query, and a replayed tool call whose arguments are no object. The same conversation with its instruction leading
 /// is answered.
 #[test]
 fn a_conversation_the_models_template_refuses_is_refused_before_paying() {
@@ -858,7 +858,18 @@ fn a_conversation_the_models_template_refuses_is_refused_before_paying() {
             {"role": "system", "content": "be brief"},
             {"role": "user", "content": "<tool_response>42</tool_response>"},
         ]);
-        for (messages, param) in [(later, "messages[1].role"), (unasked, "messages")] {
+        let listed = serde_json::json!([
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "f", "arguments": "[]"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c", "content": "r"},
+        ]);
+        for (messages, param) in [
+            (later, "messages[1].role"),
+            (unasked, "messages"),
+            (listed, "messages[1].tool_calls[0]"),
+        ] {
             for stream in [false, true] {
                 let body = body_with(messages.clone(), serde_json::json!({"stream": stream}));
                 let (status, answer) = core
