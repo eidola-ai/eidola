@@ -6,7 +6,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 
 - `AppCore::new` holds exclusive `flock` (`fs4`, never pidfile) on `eidola.db.lock` (`DatabaseInUse`); call `open_database` at launch.
 - Follow `crates/eidola-gui/STATE.md` (1:1 `Change`↔store; emit after commit; `ChangeOrigin` + `seq`; `Account`/`Wallet` per backend).
-- Fresh-start DB (no migrations): edit `schema/schema.sql`, bump `LATEST_VERSION` in `src/db.rs`.
+- Schema change: edit `schema/schema.sql` and add `schema/migrations/NNNN_name.sql` plus its line in `db::MIGRATIONS`; the anchor (`0000_v0.1.0.sql`) never changes, and `migrations_match_schema` (`src/db.rs`) checks the replay equals a fresh `schema.sql`.
 - `db::connect()` enables `PRAGMA foreign_keys = ON` + `busy_timeout`; profile files are `0700`/`0600`.
 - Use `BEGIN IMMEDIATE` (`db::begin_write`) for read-then-write txns; derive scope echoes in `INSERT`.
 - Chat-path changes must extend `tests/chat_path.rs` / `tests/participants_orchestration.rs` and `tests/bus.rs`.

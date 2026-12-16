@@ -1239,9 +1239,7 @@ CREATE TABLE request (
     action_id         TEXT REFERENCES action(id),
 
     method            TEXT NOT NULL,
-    origin            TEXT,                    -- scheme://host[:port]
     path              TEXT NOT NULL,           -- with its query
-    transport         TEXT,                    -- the route it took
     request_headers   TEXT,
     request_body      BLOB,
 
@@ -1267,6 +1265,11 @@ CREATE TABLE request (
     -- addressed to a configured backend). A request that spent a credential
     -- spent one of this backend's.
     backend_id        TEXT REFERENCES backend(id),
+
+    -- Where it went: `scheme://host[:port]` and the route it took (as
+    -- `connection.transport`). NULL for a refusal nothing was sent for.
+    origin            TEXT,
+    transport         TEXT,
 
     FOREIGN KEY (backend_id, credential_nonce) REFERENCES credential(backend_id, nonce)
 );
