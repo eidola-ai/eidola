@@ -13,7 +13,7 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./crates/eidola-server-gateway/schema:/docker-entrypoint-initdb.d:ro
+      - ./crates/eidola-schema/schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
       # TLS-only: its certificate, key and hba rules, from
       # scripts/dev-postgres-tls.sh (which scripts/dev.sh runs).
       - ./.dev-certs/postgres:/tls:ro

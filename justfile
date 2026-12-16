@@ -405,6 +405,7 @@ test-billing:
         DATABASE_SSL_CERT="$(cat .dev-certs/postgres/ca.pem)"
         export DATABASE_SSL_CERT
     fi
+    cargo test -p eidola-schema -- --ignored --test-threads=1
     cargo test -p eidola-billing -- --ignored --test-threads=1
     cargo test -p eidola-billing-worker -- --ignored --test-threads=1
     cargo test -p eidola-server-accounts -- --ignored --test-threads=1

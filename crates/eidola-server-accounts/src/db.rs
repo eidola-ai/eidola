@@ -1,5 +1,5 @@
 //! Queries over the account tables of the shared schema
-//! (`crates/eidola-server-gateway/schema/schema.sql`). Balance mutations go
+//! (`crates/eidola-schema/schema.sql`). Balance mutations go
 //! through the schema's functions or `eidola_billing::store`; this module adds
 //! none of its own. Of `issuer_key` it reads only public columns.
 

@@ -72,9 +72,7 @@ impl TestDb {
         pool.get()
             .await
             .unwrap()
-            .batch_execute(include_str!(
-                "../../eidola-server-gateway/schema/schema.sql"
-            ))
+            .batch_execute(eidola_schema::SCHEMA)
             .await
             .unwrap();
         Self {
