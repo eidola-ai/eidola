@@ -421,6 +421,37 @@ fn only_loaded_means_a_request_cannot_start_an_engine() {
     });
 }
 
+/// **An effort a local route would refuse is refused before the route opens**,
+/// so it never starts an engine: the request names a model the exposure
+/// setting would not start, and is refused for its effort, not for the model.
+#[test]
+fn an_effort_a_local_route_refuses_is_refused_before_an_engine_starts() {
+    run(|| {
+        let (_mock, core, _dir) = core_for(MockConfig::default());
+        let key = core.runtime().block_on(async {
+            core.set_proxy_backend_exposed("local".to_string(), true)
+                .await
+                .expect("expose local");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
+        });
+        let core = Arc::new(core);
+        let (status, body) = core.runtime().block_on(exchange(
+            &core,
+            &post(
+                "/v1/chat/completions",
+                &key,
+                r#"{"model":"nothing-loaded@local","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"high"}"#,
+            ),
+        ));
+        assert_eq!(status, 400, "{body}");
+        let error: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(error["error"]["param"], "reasoning_effort", "{body}");
+    });
+}
+
 // ---------------------------------------------------------------------------
 // A proxied turn
 // ---------------------------------------------------------------------------

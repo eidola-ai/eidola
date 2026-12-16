@@ -542,6 +542,7 @@ fn check_sampling(temperature: Option<&Value>, top_p: Option<&Value>) -> Result<
 /// Refuse what the selected model's architecture does not do: a conversation
 /// without a user's query ([`Architecture::needs_a_user_query`]), a replayed
 /// tool call outside its format's shape ([`Architecture::object_tool_calls`]),
+/// an ending the format does not answer ([`Architecture::answers_any_ending`]),
 /// `null` user or tool content ([`Architecture::takes_null_user_content`]),
 /// text the format reserves ([`Architecture::reserved_text`]), a `system`
 /// message after the first ([`Architecture::takes_later_system_messages`]), a
@@ -591,6 +592,17 @@ pub(crate) fn check_model(
                 })?;
             }
         }
+    }
+    let last = messages
+        .last()
+        .and_then(|m| m.get("role"))
+        .and_then(Value::as_str);
+    if !architecture.answers_any_ending() && !protocol::ends_answerable(last, messages.len()) {
+        return Err(Unsupported::not_honored(
+            "messages",
+            "this model answers a user's, a tool's or a later system message: end the \
+             conversation with one",
+        ));
     }
     for (i, message) in messages.iter().enumerate() {
         let role = message.get("role").and_then(Value::as_str);
@@ -1213,6 +1225,17 @@ mod tests {
             let refused = check_model(&messages, None, None, deepseek).unwrap_err();
             assert_eq!(refused.param, param, "{messages:?}");
             check_model(&messages, None, None, Some(Architecture::Qwen4Moe35BA3B)).unwrap();
+        }
+        for ending in [
+            vec![json!({"role": "system", "content": "s"})],
+            vec![
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "content": "x"}),
+            ],
+        ] {
+            let refused = check_model(&ending, None, None, deepseek).unwrap_err();
+            assert_eq!(refused.param, "messages", "{ending:?}");
+            check_model(&ending, None, None, Some(Architecture::MimoV26Flash)).unwrap();
         }
         // An assistant's null content, and content left out, are DeepSeek's to read.
         check_model(

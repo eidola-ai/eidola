@@ -236,6 +236,24 @@ impl Architecture {
         }
     }
 
+    /// Whether a node serving this architecture answers a conversation
+    /// whatever its last message. DeepSeek's encoder opens a new turn only
+    /// after a user's, a tool's or a later system message
+    /// ([`crate::engine_protocol::ends_answerable`]). The node's encoder
+    /// refuses by this rule, and a client refuses before paying for the
+    /// request.
+    pub const fn answers_any_ending(self) -> bool {
+        match self {
+            Architecture::DeepSeekV41Flash => false,
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::Qwen38Dense27B
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B
+            | Architecture::Qwen4Moe35BA3B => true,
+        }
+    }
+
     /// Whether this architecture's format takes a `user` or `tool` message
     /// whose `content` is an explicit `null`. DeepSeek's encoder does not (an
     /// absent `content` it reads as empty). The node's encoder refuses by this

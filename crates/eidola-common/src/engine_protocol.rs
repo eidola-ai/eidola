@@ -1005,13 +1005,64 @@ pub fn is_py_whitespace(c: char) -> bool {
 
 /// Whether `text` is one JSON object, read as the renderer reads it: strict
 /// RFC 8259 with numbers of any size, scanned rather than parsed, so nothing
-/// is lost to a number type's range, and every `\u` escape of a surrogate
-/// paired, as the renderer decodes strings.
+/// is lost to a number type's range, though an integer is held to
+/// [`PY_MAX_INT_DIGITS`], as Python's conversion is; and every `\u` escape of
+/// a surrogate paired, as the renderer decodes strings.
 fn is_encoded_object(text: &str) -> bool {
     text.trim_start_matches([' ', '\t', '\n', '\r'])
         .starts_with('{')
         && scan_json(text.as_bytes(), usize::MAX, MAX_ENCODED_JSON_DEPTH, false).is_ok()
         && surrogates_paired(text.as_bytes())
+        && integers_within(text.as_bytes(), PY_MAX_INT_DIGITS)
+}
+
+/// The most digits an integer may have where a renderer converts it as
+/// Python's `int` does (`sys.get_int_max_str_digits`'s default).
+pub const PY_MAX_INT_DIGITS: usize = 4300;
+
+/// Whether every integer in `json` (well-formed, [`scan_json`]) has at most
+/// `max_digits` digits. A number with a fraction or an exponent is a float,
+/// which has no such limit.
+fn integers_within(json: &[u8], max_digits: usize) -> bool {
+    let mut i = 0;
+    let mut in_string = false;
+    while i < json.len() {
+        let b = json[i];
+        if in_string {
+            match b {
+                b'\\' => i += 2,
+                b'"' => {
+                    in_string = false;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while json.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if matches!(json.get(i), Some(b'.' | b'e' | b'E')) {
+            while json.get(i).is_some_and(|b| {
+                b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-')
+            }) {
+                i += 1;
+            }
+        } else if i - start > max_digits {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether every `\u` escape of a UTF-16 surrogate in `json` (well-formed,
@@ -1078,6 +1129,15 @@ pub fn check_object_tool_call(
         Some(Value::String(text)) if !text.is_empty() && is_encoded_object(text) => Ok(()),
         Some(_) => Err(SubsetError::ToolCallShape),
     }
+}
+
+/// Whether a conversation ending in a message of role `last`, `count`
+/// messages long, ends where a format that opens a new turn after only some
+/// messages can answer it (`Architecture::answers_any_ending`): not after an
+/// assistant's message, and not after a system message that is the whole
+/// conversation.
+pub fn ends_answerable(last: Option<&str>, count: usize) -> bool {
+    !(last == Some("assistant") || (count == 1 && last == Some("system")))
 }
 
 /// The node's sampling ranges (`eidola_engine::sampling::SamplingParams::new`),

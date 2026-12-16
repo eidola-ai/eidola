@@ -1724,7 +1724,7 @@ impl Inner {
     /// | `resolve_proxy_target` | the backend is not exposed, was removed or disabled; the profile's read failed; a target that cannot be built |
     /// | `supported::for_eidola` | on an Eidola backend, a request outside the node's subset (messages, roles, content parts, `tool_choice`, `stop`, sampling, continuation) |
     /// | `open_proxy_route` | an engine the exposure setting does not permit starting, auto-start off, a load that failed, an engine unloaded while starting; a catalog that did not answer, did not attest, or does not list the model |
-    /// | `supported::check_model`, `supported::check_effort`, `supported::check_wire` | an effort other than the model's own; a conversation without a user's query, a replayed tool call outside its format's shape, content its format refuses, a later `system` message, a `stop` or a continuation the model's architecture does not do; a body its reader would refuse for its size or JSON shape, its spend counted |
+    /// | `supported::check_model`, `supported::check_effort`, `supported::check_wire` | an effort other than the model's own; a conversation without a user's query, a replayed tool call outside its format's shape, content or an ending its format refuses, a later `system` message, a `stop` or a continuation the model's architecture does not do; a body its reader would refuse for its size or JSON shape, its spend counted |
     /// | `db_conn` | the profile's database cannot be opened |
     /// | the zero-charge refusal | catalog pricing that computes no charge |
     /// | `acquire_spend` | no account, no credential to spend, the wallet read or write failed |
@@ -1756,6 +1756,12 @@ impl Inner {
             super::supported::for_eidola(&mut request.messages, &forwarded).map_err(refused)?;
         }
         let request = &*request;
+        // A route other than Eidola's names no architecture, so an effort it
+        // would refuse is refused before its opening can start an engine.
+        if !matches!(target.kind, backends::BackendKind::Eidola) {
+            super::supported::check_effort(request.reasoning_effort.as_deref(), None)
+                .map_err(refused)?;
+        }
         let route = self.open_proxy_route(&target, epoch, request).await?;
         super::supported::check_model(
             &request.messages,

@@ -708,3 +708,38 @@ fn the_default_effort_is_the_encoders() {
     assert_eq!(named(default), unnamed);
     assert_ne!(named("low"), unnamed);
 }
+
+/// The shared rule for where a conversation may end is the encoder's: the node refuses
+/// exactly the conversations `engine_protocol::ends_answerable` refuses, which a client
+/// checks before paying (`Architecture::answers_any_ending`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_is_refused_for_its_ending_exactly_as_the_shared_rule_says() {
+    use eidola_common::architecture::Architecture;
+    assert!(!Architecture::DeepSeekV41Flash.answers_any_ending());
+    let node = TestNode::start_deepseek(&[]).await;
+    let call = json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": "{}"}});
+    let user = json!({"role": "user", "content": "hi"});
+    let system = json!({"role": "system", "content": "s"});
+    let assistant = json!({"role": "assistant", "content": "x"});
+    let calling = json!({"role": "assistant", "content": null, "tool_calls": [call]});
+    let tool = json!({"role": "tool", "tool_call_id": "c", "content": "r"});
+    for messages in [
+        vec![user.clone()],
+        vec![system.clone()],
+        vec![system.clone(), system.clone()],
+        vec![user.clone(), system.clone()],
+        vec![system.clone(), user.clone()],
+        vec![user.clone(), assistant.clone()],
+        vec![assistant.clone()],
+        vec![system.clone(), assistant.clone()],
+        vec![user.clone(), calling.clone(), tool.clone()],
+        vec![user.clone(), calling.clone()],
+        vec![tool.clone()],
+        vec![user.clone(), assistant.clone(), system.clone()],
+    ] {
+        let last = messages.last().and_then(|m| m["role"].as_str());
+        let shared = eidola_common::engine_protocol::ends_answerable(last, messages.len());
+        let (status, v) = node.chat_json(&body(json!(messages), 1)).await;
+        assert_eq!(status == 400, !shared, "{messages:?}: {v}");
+    }
+}

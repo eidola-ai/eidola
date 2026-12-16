@@ -616,6 +616,11 @@ pub fn tool_call_replays() -> Vec<(Value, Value)> {
         named(json!(r#"{"a": "\ude00\ud83d"}"#)),
         named(json!(r#"{"\ud800": 1}"#)),
         named(json!(r#"{"a": "\\ud800"}"#)),
+        // Integers at and past Python's conversion limit, and a float as long.
+        named(json!(format!("{{\"a\": {}}}", "9".repeat(4300)))),
+        named(json!(format!("{{\"a\": -{}}}", "9".repeat(4301)))),
+        named(json!(format!("{{\"a\": {}.5}}", "9".repeat(4301)))),
+        named(json!(format!("{{\"a\": \"{}\"}}", "9".repeat(4301)))),
         // A number past every float's range, which the renderer keeps exact.
         named(json!(format!("{{\"a\": 1{}}}", "0".repeat(310)))),
         json!({"id": "c", "type": "function", "function": {"arguments": "{}"}}),

@@ -566,9 +566,8 @@ async fn a_replayed_tool_call_is_refused_exactly_as_the_shared_rule_refuses_it()
     for (call, messages) in tool_call_replays() {
         let shared = eidola_common::engine_protocol::check_object_tool_call(&call, empty);
         let (status, v) = node.chat_json(&body(messages, 1)).await;
-        assert_eq!(status == 400, shared.is_err(), "{call}: {v}");
-        if shared.is_ok() {
-            assert_eq!(status, 200, "{call}: {v}");
-        }
+        // A prompt past the test model's length was rendered: its shape was taken.
+        let rendered = status == 200 || v["error"]["type"] == "context_length_exceeded";
+        assert_eq!(rendered, shared.is_ok(), "{call}: {v}");
     }
 }
