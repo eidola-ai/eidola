@@ -306,6 +306,13 @@ impl StreamReader {
         self.buffer.extend_from_slice(bytes);
     }
 
+    /// Bytes held that no event has been taken out of: the start of a block
+    /// whose end has not arrived. A reader that bounds the size of one event
+    /// checks this once it has taken out every complete one.
+    pub fn pending(&self) -> usize {
+        self.buffer.len() - self.start
+    }
+
     /// The next complete event, if one has arrived.
     pub fn next_event(&mut self) -> Result<Option<StreamEvent>, Unreadable> {
         loop {
@@ -603,6 +610,24 @@ mod tests {
         framer.push(&StreamEvent::Done);
         assert!(framer.done());
         assert_eq!(framer.backlog(), queued);
+    }
+
+    #[test]
+    fn pending_is_what_no_event_has_been_taken_out_of() {
+        let mut reader = StreamReader::new();
+        reader.push(b"data: {}\n\n: pad\n\ndata: {\"a\"");
+        assert_eq!(reader.pending(), 27);
+        assert_eq!(
+            reader.next_event(),
+            Ok(Some(StreamEvent::Json("{}".to_string())))
+        );
+        assert_eq!(reader.next_event(), Ok(None));
+        assert_eq!(reader.pending(), b"data: {\"a\"".len());
+        reader.push(b":1}");
+        assert_eq!(reader.pending(), b"data: {\"a\":1}".len());
+        reader.push(b"\n\n");
+        assert!(reader.next_event().unwrap().is_some());
+        assert_eq!(reader.pending(), 0);
     }
 
     #[test]

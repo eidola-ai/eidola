@@ -574,9 +574,10 @@ pub mod metrics {
     /// Engine streams that failed after they opened, by `model` and
     /// `reason`: `silent` (nothing for the idle limit), `read` (the
     /// connection broke), `not_utf8`, `unknown_event`, `unparsed_chunk` (a
-    /// chunk this gateway cannot read), `error_event` (the node's own error
-    /// frame), or `incomplete` (the body ended without `[DONE]`). Each is
-    /// also counted against the engine's health.
+    /// chunk this gateway cannot read), `oversized_event` (an event past
+    /// `engine_router::MAX_STREAM_EVENT_BYTES`), `error_event` (the node's
+    /// own error frame), or `incomplete` (the body ended without `[DONE]`).
+    /// Each is also counted against the engine's health.
     pub static ENGINE_STREAM_FAILURES: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("engine.stream.failures")
