@@ -483,7 +483,7 @@
           "Public"
         ],
         "summary": "List available models.",
-        "description": "One entry per weights hash, with its tags, source, per-file manifest,\nlifecycle and the engine deployments that serve it (`docs/model-identity.md`).",
+        "description": "One entry per weights hash, with its tags, source, per-file manifest,\nlifecycle and the engine deployments that serve it (`docs/model-identity.md`),\nand whether an engine for it is taking traffic as the list is answered\n(`availability`). Every model this build serves and has not retired is\nlisted, available or not, so a reference to it keeps resolving; a request\nfor an unavailable one is refused as unavailable and charged the request\nfee, so a client should not send one. Availability is advisory: it can\nchange between this answer and a request.",
         "operationId": "list_models",
         "responses": {
           "200": {
@@ -1191,6 +1191,26 @@
           }
         }
       },
+      "ListedModel": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Model"
+          },
+          {
+            "type": "object",
+            "required": [
+              "availability"
+            ],
+            "properties": {
+              "availability": {
+                "$ref": "#/components/schemas/ModelAvailability",
+                "description": "Whether an engine serving these weights is taking traffic now. Read\nfrom this gateway process's routing state when the listing is built,\nand advisory: it can change before a request arrives, and a request\nis routed (or refused) by the state it finds then. A listed model is\nstill the model its references resolve to whatever this says."
+              }
+            }
+          }
+        ],
+        "description": "A catalog model as `/v1/models` lists it: what the model is, and whether\nthis gateway can route a request for it at the moment it answered."
+      },
       "Message": {
         "type": "object",
         "description": "A message in the conversation.",
@@ -1358,6 +1378,14 @@
           }
         }
       },
+      "ModelAvailability": {
+        "type": "string",
+        "description": "Whether a listed model can be served now.",
+        "enum": [
+          "available",
+          "unavailable"
+        ]
+      },
       "ModelCapabilities": {
         "type": "object",
         "description": "What a model can do, as the catalog declares it.\n\nOnly axes that actually vary across the models this server sells are\ncarried. An axis every model shares tells a client nothing and is one more\nassertion that has to stay true. `prompt_cache` and `pinned_weights` are\nwhat each model's engine pin fixes.",
@@ -1480,7 +1508,7 @@
           "data": {
             "type": "array",
             "items": {
-              "$ref": "#/components/schemas/Model"
+              "$ref": "#/components/schemas/ListedModel"
             },
             "description": "The list of models."
           }
