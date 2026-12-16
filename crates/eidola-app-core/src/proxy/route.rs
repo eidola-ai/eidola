@@ -461,6 +461,10 @@ pub struct ProxyChatRequest {
     /// them to their rule, and an external backend to its own.
     pub continue_final_message: Option<Value>,
     pub add_generation_prompt: Option<Value>,
+    /// The caller's `reasoning_effort`, when it sent a string. **Never
+    /// forwarded**: one its model renders at anyway is dropped, and any other
+    /// refused ([`super::supported::check_effort`]).
+    pub reasoning_effort: Option<String>,
     /// The caller's `prompt_cache_key` (the OpenAI field), when it sent a
     /// string. **Never forwarded**: it names the caller's lineage
     /// ([`crate::proxy_cache::ProxyLineage`]), whose own random key is what a
@@ -520,6 +524,10 @@ impl ProxyChatRequest {
                 .unwrap_or(false),
             continue_final_message: object.get("continue_final_message").cloned(),
             add_generation_prompt: object.get("add_generation_prompt").cloned(),
+            reasoning_effort: object
+                .get("reasoning_effort")
+                .and_then(Value::as_str)
+                .map(str::to_string),
             prompt_cache_key: object
                 .get("prompt_cache_key")
                 .and_then(Value::as_str)
@@ -1716,7 +1724,7 @@ impl Inner {
     /// | `resolve_proxy_target` | the backend is not exposed, was removed or disabled; the profile's read failed; a target that cannot be built |
     /// | `supported::for_eidola` | on an Eidola backend, a request outside the node's subset (messages, roles, content parts, `tool_choice`, `stop`, sampling, continuation) |
     /// | `open_proxy_route` | an engine the exposure setting does not permit starting, auto-start off, a load that failed, an engine unloaded while starting; a catalog that did not answer, did not attest, or does not list the model |
-    /// | `supported::check_model`, `supported::check_wire` | a conversation without a user's query, a replayed tool call outside its format's shape, content its format refuses, a later `system` message, a `stop` or a continuation the model's architecture does not do; a body its reader would refuse for its size or JSON shape, its spend counted |
+    /// | `supported::check_model`, `supported::check_effort`, `supported::check_wire` | an effort other than the model's own; a conversation without a user's query, a replayed tool call outside its format's shape, content its format refuses, a later `system` message, a `stop` or a continuation the model's architecture does not do; a body its reader would refuse for its size or JSON shape, its spend counted |
     /// | `db_conn` | the profile's database cannot be opened |
     /// | the zero-charge refusal | catalog pricing that computes no charge |
     /// | `acquire_spend` | no account, no credential to spend, the wallet read or write failed |
@@ -1756,6 +1764,8 @@ impl Inner {
             route.architecture,
         )
         .map_err(refused)?;
+        super::supported::check_effort(request.reasoning_effort.as_deref(), route.architecture)
+            .map_err(refused)?;
         let max_completion_tokens =
             Self::proxy_completion_budget(request, route.declared_max_output);
         // A non-streamed completion from a backend that answers chat only as

@@ -220,6 +220,22 @@ impl Architecture {
         }
     }
 
+    /// The `reasoning_effort` a node serving this architecture renders at
+    /// when a request gives none, by name: Qwen4's and DeepSeek's `high`,
+    /// Qwen3.8's `xhigh`. A request naming exactly it asks for what the node
+    /// does anyway, so a client drops it rather than refusing it; the node's
+    /// subset carries no other. `None` for a format without an effort.
+    pub const fn default_reasoning_effort(self) -> Option<&'static str> {
+        match self {
+            Architecture::Qwen4Moe35BA3B | Architecture::DeepSeekV41Flash => Some("high"),
+            Architecture::Qwen38Dense27B => Some("xhigh"),
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B => None,
+        }
+    }
+
     /// Whether this architecture's format takes a `user` or `tool` message
     /// whose `content` is an explicit `null`. DeepSeek's encoder does not (an
     /// absent `content` it reads as empty). The node's encoder refuses by this

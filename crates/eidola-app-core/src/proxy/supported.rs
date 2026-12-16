@@ -123,6 +123,9 @@ fn null_or_empty(v: &Value) -> bool {
         _ => false,
     }
 }
+fn null_or_string(v: &Value) -> bool {
+    v.is_null() || v.is_string()
+}
 fn text_format(v: &Value) -> bool {
     v.is_null() || *v == serde_json::json!({"type": "text"})
 }
@@ -141,7 +144,8 @@ const DROPPED: &[Dropped] = &[
     ("best_of", null_or_one, "1"),
     ("response_format", text_format, r#"{"type": "text"}"#),
     ("seed", null, "null"),
-    ("reasoning_effort", null, "null"),
+    // An effort its model renders at anyway is dropped ([`check_effort`]).
+    ("reasoning_effort", null_or_string, "null"),
     ("reasoning", null, "null"),
     ("verbosity", null, "null"),
     ("logprobs", null_or_false, "false"),
@@ -651,6 +655,30 @@ fn is_user_query(message: &Value) -> bool {
     protocol::is_user_query(&text)
 }
 
+/// Refuse a `reasoning_effort` other than the one the selected model renders
+/// at without it ([`Architecture::default_reasoning_effort`]): that one asks
+/// for nothing and is dropped, as no route forwards an effort. On a route
+/// whose model's architecture is unknown, every effort is refused.
+pub(crate) fn check_effort(
+    reasoning_effort: Option<&str>,
+    architecture: Option<Architecture>,
+) -> Result<(), Unsupported> {
+    let Some(effort) = reasoning_effort else {
+        return Ok(());
+    };
+    match architecture.and_then(Architecture::default_reasoning_effort) {
+        Some(default) if default == effort => Ok(()),
+        Some(default) => Err(Unsupported::not_honored(
+            "reasoning_effort",
+            format!("this model reasons at its own effort, `{default}`: send that, or none"),
+        )),
+        None => Err(Unsupported::not_honored(
+            "reasoning_effort",
+            "this model's route takes no `reasoning_effort`",
+        )),
+    }
+}
+
 /// The most text one spend's Token may take in the `credentials` member, in
 /// bytes: room reserved in a body measured before its spend exists. A Token
 /// at [`eidola_common::spend_credentials::ACT_L`] is a few kilobytes of
@@ -749,7 +777,7 @@ mod tests {
                 "response_format",
             ),
             (json!({"seed": 7}), "seed"),
-            (json!({"reasoning_effort": "low"}), "reasoning_effort"),
+            (json!({"reasoning_effort": 3}), "reasoning_effort"),
             (json!({"logprobs": true}), "logprobs"),
             (json!({"logit_bias": {"1": 2}}), "logit_bias"),
             (json!({"presence_penalty": 0.5}), "presence_penalty"),
@@ -1089,6 +1117,7 @@ mod tests {
         let named = |arguments: Value| json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}});
         for call in [
             named(json!("[]")),
+            named(json!(r#"{"a": "\ud800"}"#)),
             named(json!("1")),
             named(json!("{")),
             named(Value::Null),
@@ -1110,6 +1139,7 @@ mod tests {
         }
         for call in [
             named(json!("{\"a\": 1}")),
+            named(json!(r#"{"a": "\ud83d\ude00"}"#)),
             named(json!({"a": 1})),
             named(json!(format!("{{\"a\": 1{}}}", "0".repeat(310)))),
             json!({"name": "f"}),
@@ -1122,6 +1152,28 @@ mod tests {
         let empty = replay(named(json!("")));
         check_model(&empty, None, None, Some(Architecture::Qwen38Dense27B)).unwrap();
         check_model(&empty, None, None, Some(Architecture::Qwen35Dense2B)).unwrap_err();
+    }
+
+    #[test]
+    fn only_the_effort_a_model_renders_at_anyway_is_taken() {
+        check_effort(None, None).unwrap();
+        check_effort(Some("high"), Some(Architecture::Qwen4Moe35BA3B)).unwrap();
+        check_effort(Some("high"), Some(Architecture::DeepSeekV41Flash)).unwrap();
+        check_effort(Some("xhigh"), Some(Architecture::Qwen38Dense27B)).unwrap();
+        for (effort, architecture) in [
+            ("low", Some(Architecture::Qwen4Moe35BA3B)),
+            ("xhigh", Some(Architecture::Qwen4Moe35BA3B)),
+            ("high", Some(Architecture::Qwen38Dense27B)),
+            ("high", Some(Architecture::Qwen35Dense2B)),
+            ("high", Some(Architecture::MimoV26Flash)),
+            ("high", None),
+        ] {
+            let refused = check_effort(Some(effort), architecture).unwrap_err();
+            assert_eq!(
+                refused.param, "reasoning_effort",
+                "{effort} {architecture:?}"
+            );
+        }
     }
 
     #[test]

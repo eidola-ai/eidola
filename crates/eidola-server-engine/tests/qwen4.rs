@@ -706,3 +706,26 @@ fn a_missing_tokenizer_file_is_refused() {
         );
     }
 }
+
+/// The effort a client drops as asking for nothing is the one the encoder renders at
+/// without it (`Architecture::default_reasoning_effort`).
+#[test]
+fn the_default_effort_is_the_encoders() {
+    use eidola_common::architecture::Architecture;
+    use eidola_engine_chat::json::Json;
+    let named = |effort: &str| {
+        qwen4::EncodeOptions::from_request(None, Some(&Json::Str(effort.into())), None)
+            .unwrap()
+            .effort()
+            .unwrap()
+    };
+    let unnamed = qwen4::EncodeOptions::from_request(None, None, None)
+        .unwrap()
+        .effort()
+        .unwrap();
+    let default = Architecture::Qwen4Moe35BA3B
+        .default_reasoning_effort()
+        .unwrap();
+    assert_eq!(named(default), unnamed);
+    assert_ne!(named("low"), unnamed);
+}

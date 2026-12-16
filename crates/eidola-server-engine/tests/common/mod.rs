@@ -609,6 +609,13 @@ pub fn tool_call_replays() -> Vec<(Value, Value)> {
         named(json!(" {\"a\": 1}\n")),
         named(json!("{\"a\": 1, \"a\": 2}")),
         named(json!({"a": 1})),
+        // Surrogate escapes: paired, alone, reversed, in a key, and escaped away.
+        named(json!(r#"{"a": "😀"}"#)),
+        named(json!(r#"{"a": "\ud800"}"#)),
+        named(json!(r#"{"a": "\udc00"}"#)),
+        named(json!(r#"{"a": "\ude00\ud83d"}"#)),
+        named(json!(r#"{"\ud800": 1}"#)),
+        named(json!(r#"{"a": "\\ud800"}"#)),
         // A number past every float's range, which the renderer keeps exact.
         named(json!(format!("{{\"a\": 1{}}}", "0".repeat(310)))),
         json!({"id": "c", "type": "function", "function": {"arguments": "{}"}}),

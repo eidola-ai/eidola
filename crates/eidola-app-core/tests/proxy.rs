@@ -772,6 +772,12 @@ fn a_request_its_route_cannot_honor_is_refused_before_anything_is_spent() {
                 "messages[0].role",
                 true,
             ),
+            // Qwen4 reasons at `high`; another effort is not carried.
+            (
+                body_with(hi.clone(), serde_json::json!({"reasoning_effort": "low"})),
+                "reasoning_effort",
+                true,
+            ),
             // The served model's architecture takes no stop sequences.
             (
                 body_with(hi.clone(), serde_json::json!({"stop": ["\n"]})),
@@ -913,6 +919,7 @@ fn equivalent_forms_are_normalized_and_answered() {
     run(|| {
         let (mock, core, _dir) = core_for(MockConfig {
             chat: ChatBehavior::OkBlocking,
+            declared_architecture: Some("Qwen38Dense27B"),
             ..Default::default()
         });
         with_account(&core);
@@ -935,6 +942,7 @@ fn equivalent_forms_are_normalized_and_answered() {
                 "max_tokens": 64,
                 "user": "someone",
                 "stop": ["\n\n"],
+                "reasoning_effort": "xhigh",
             }),
         );
         let (status, answer) = core
@@ -954,6 +962,10 @@ fn equivalent_forms_are_normalized_and_answered() {
         assert_eq!(
             sent["max_completion_tokens"], 64,
             "the older cap is in force"
+        );
+        assert!(
+            sent.get("reasoning_effort").is_none(),
+            "the effort the model renders at anyway is dropped"
         );
         assert_eq!(
             sent["stop"],

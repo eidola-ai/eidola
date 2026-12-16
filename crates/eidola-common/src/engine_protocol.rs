@@ -1005,11 +1005,52 @@ pub fn is_py_whitespace(c: char) -> bool {
 
 /// Whether `text` is one JSON object, read as the renderer reads it: strict
 /// RFC 8259 with numbers of any size, scanned rather than parsed, so nothing
-/// is lost to a number type's range.
+/// is lost to a number type's range, and every `\u` escape of a surrogate
+/// paired, as the renderer decodes strings.
 fn is_encoded_object(text: &str) -> bool {
     text.trim_start_matches([' ', '\t', '\n', '\r'])
         .starts_with('{')
         && scan_json(text.as_bytes(), usize::MAX, MAX_ENCODED_JSON_DEPTH, false).is_ok()
+        && surrogates_paired(text.as_bytes())
+}
+
+/// Whether every `\u` escape of a UTF-16 surrogate in `json` (well-formed,
+/// [`scan_json`]) is a high one followed at once by an escaped low one.
+fn surrogates_paired(json: &[u8]) -> bool {
+    let unit = |at: usize| {
+        json.get(at..at + 4)
+            .and_then(|hex| core::str::from_utf8(hex).ok())
+            .and_then(|hex| u16::from_str_radix(hex, 16).ok())
+    };
+    let mut i = 0;
+    while i < json.len() {
+        if json[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        if json.get(i + 1) != Some(&b'u') {
+            i += 2;
+            continue;
+        }
+        let Some(code) = unit(i + 2) else {
+            return false;
+        };
+        i += 6;
+        match code {
+            0xD800..=0xDBFF => {
+                let low = (json.get(i..i + 2) == Some(b"\\u".as_slice()))
+                    .then(|| unit(i + 2))
+                    .flatten();
+                if !matches!(low, Some(0xDC00..=0xDFFF)) {
+                    return false;
+                }
+                i += 6;
+            }
+            0xDC00..=0xDFFF => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// A replayed tool call held to the Qwen3.5 and Qwen3.8 templates' shape

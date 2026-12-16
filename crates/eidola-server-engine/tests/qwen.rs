@@ -704,3 +704,29 @@ fn the_shared_whitespace_is_the_templates() {
         );
     }
 }
+
+/// The effort a client drops as asking for nothing is the one the template renders at
+/// without it (`Architecture::default_reasoning_effort`): the prompt is the same.
+#[test]
+fn the_default_effort_is_the_templates() {
+    use eidola_common::architecture::Architecture;
+    let model = qwen_loaded();
+    let Served::Qwen { template, .. } = model.served() else {
+        panic!("the Qwen dev model")
+    };
+    let input = ChatInput::from_json(
+        &json!([{"role": "user", "content": "hi"}]).to_string(),
+        None,
+    )
+    .unwrap();
+    let render = |effort: Option<&str>| {
+        let mut options = qwen_options();
+        options.reasoning_effort = effort.map(str::to_string);
+        template.render(&input, &options).unwrap()
+    };
+    let default = Architecture::Qwen38Dense27B
+        .default_reasoning_effort()
+        .unwrap();
+    assert_eq!(render(Some(default)), render(None));
+    assert_ne!(render(Some("low")), render(None));
+}

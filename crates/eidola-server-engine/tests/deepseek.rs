@@ -692,3 +692,19 @@ async fn the_shared_message_rules_are_the_encoders() {
         .await;
     assert_eq!(status, 200, "{v}");
 }
+
+/// The effort a client drops as asking for nothing is the one the encoder renders at
+/// without it (`Architecture::default_reasoning_effort`).
+#[test]
+fn the_default_effort_is_the_encoders() {
+    use eidola_common::architecture::Architecture;
+    use eidola_engine_chat::json::Json;
+    let named =
+        |effort: &str| EncodeOptions::from_request(None, Some(&Json::Str(effort.into()))).unwrap();
+    let unnamed = EncodeOptions::from_request(None, None).unwrap();
+    let default = Architecture::DeepSeekV41Flash
+        .default_reasoning_effort()
+        .unwrap();
+    assert_eq!(named(default), unnamed);
+    assert_ne!(named("low"), unnamed);
+}
