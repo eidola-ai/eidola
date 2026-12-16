@@ -100,84 +100,117 @@ const MAX_LEAVING: usize = MAX_CONNECTIONS;
 const MAX_REFUSALS: usize = 8;
 
 /// One admitted connection's standing, shared between its task and the door.
+#[derive(Default)]
 pub(crate) struct Tenancy {
+    /// Under one lock, because a request beginning and the door choosing this
+    /// connection to give way race each other: whichever takes the lock first
+    /// wins, so a connection is never evicted with a request in hand.
+    standing: Mutex<Standing>,
+    /// Raised once the door has asked it to leave; watched by the
+    /// connection's task and by any request body it is still reading.
+    leave: Leave,
+}
+
+#[derive(Default)]
+struct Standing {
     /// The requests this connection has in hand: from hyper handing one to
     /// the service until its response body is dropped, which for a stream is
     /// when the stream ends.
-    requests: std::sync::atomic::AtomicUsize,
+    requests: usize,
     /// When its last request ended, for choosing which idle connection
     /// leaves; `None` until one has. A connection still on its first request
     /// may have sent it already, unread, so it is never taken for a
     /// keep-alive: until its header timeout it counts as busy.
-    quiet_since: Mutex<Option<crate::rt::Instant>>,
-    /// Set once the door has asked it to leave.
-    leaving: std::sync::atomic::AtomicBool,
-    leave: tokio::sync::Notify,
+    quiet_since: Option<crate::rt::Instant>,
+    /// Whether the door has asked it to leave.
+    leaving: bool,
 }
 
-impl Default for Tenancy {
+struct Leave(tokio::sync::watch::Sender<bool>);
+
+impl Default for Leave {
     fn default() -> Self {
-        Self {
-            requests: Default::default(),
-            quiet_since: Mutex::new(None),
-            leaving: Default::default(),
-            leave: Default::default(),
-        }
+        Self(tokio::sync::watch::Sender::new(false))
     }
 }
 
 impl Tenancy {
-    /// Mark a request in hand until the returned guard drops.
-    pub(crate) fn begin(self: &Arc<Self>) -> InHand {
-        self.requests
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        InHand(Arc::clone(self))
+    fn standing(&self) -> std::sync::MutexGuard<'_, Standing> {
+        self.standing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn is_idle(&self) -> bool {
-        self.requests.load(std::sync::atomic::Ordering::SeqCst) == 0
+    /// Mark a request in hand until the returned guard drops.
+    pub(crate) fn begin(self: &Arc<Self>) -> InHand {
+        let mut standing = self.standing();
+        standing.requests += 1;
+        InHand {
+            tenancy: Arc::clone(self),
+            after_leave: standing.leaving,
+        }
     }
 
     fn is_leaving(&self) -> bool {
-        self.leaving.load(std::sync::atomic::Ordering::SeqCst)
+        self.standing().leaving
     }
 
     /// When this connection became an idle keep-alive, or `None` while it
-    /// has a request in hand or has not finished one yet.
+    /// has a request in hand, has not finished one yet, or is leaving.
     fn kept_alive_since(&self) -> Option<crate::rt::Instant> {
-        if !self.is_idle() {
+        let standing = self.standing();
+        if standing.requests > 0 || standing.leaving {
             return None;
         }
-        *self.quiet_since.lock().unwrap_or_else(|e| e.into_inner())
+        standing.quiet_since
     }
 
-    /// Ask the connection to close once it has no request in hand. The
-    /// permit `notify_one` stores reaches a task that has not yet begun
-    /// waiting.
-    fn ask_to_leave(&self) {
-        if !self.leaving.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            self.leave.notify_one();
+    /// Ask an idle keep-alive to leave, if it still is one. `false` when a
+    /// request began since the door looked: that connection stays.
+    fn evict_if_kept_alive(&self) -> bool {
+        {
+            let mut standing = self.standing();
+            if standing.requests > 0 || standing.quiet_since.is_none() || standing.leaving {
+                return false;
+            }
+            standing.leaving = true;
         }
+        self.leave.0.send_replace(true);
+        true
     }
 
-    /// Resolves once the door has asked this connection to leave.
+    /// Ask the connection to close once it has no request in hand.
+    fn ask_to_leave(&self) {
+        self.standing().leaving = true;
+        self.leave.0.send_replace(true);
+    }
+
+    /// Resolves once the door has asked this connection to leave, whether
+    /// before or after this is first polled.
     pub(crate) async fn asked_to_leave(&self) {
-        self.leave.notified().await;
+        // The sender lives as long as `self`, so the wait cannot fail.
+        let _ = self.leave.0.subscribe().wait_for(|leaving| *leaving).await;
     }
 }
 
 /// A request in hand on one connection ([`Tenancy::begin`]).
-pub(crate) struct InHand(Arc<Tenancy>);
+pub(crate) struct InHand {
+    tenancy: Arc<Tenancy>,
+    after_leave: bool,
+}
+
+impl InHand {
+    /// Whether the request began after its connection was asked to leave:
+    /// one that met a keep-alive given to a newcomer, which it may not
+    /// outrun to take the newcomer's place.
+    pub(crate) fn began_after_leave(&self) -> bool {
+        self.after_leave
+    }
+}
 
 impl Drop for InHand {
     fn drop(&mut self) {
-        // Stamped before the count falls, so a connection that reads idle
-        // never carries the time of a request before its last.
-        *self.0.quiet_since.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(crate::rt::Instant::now());
-        self.0
-            .requests
-            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let mut standing = self.tenancy.standing();
+        standing.quiet_since = Some(crate::rt::Instant::now());
+        standing.requests -= 1;
     }
 }
 
@@ -238,21 +271,23 @@ impl Serving {
         if staying < MAX_CONNECTIONS {
             return Admitted::Yes;
         }
-        let quietest = self
-            .tenants
-            .iter()
-            .map(|(_, t)| t)
-            .filter(|t| !t.is_leaving())
-            .filter_map(|t| Some((t, t.kept_alive_since()?)))
-            .min_by_key(|(_, since)| *since)
-            .map(|(t, _)| t);
-        match quietest {
-            Some(idle) if leaving < MAX_LEAVING => {
-                idle.ask_to_leave();
-                Admitted::Yes
+        if leaving < MAX_LEAVING {
+            let mut idle: Vec<_> = self
+                .tenants
+                .iter()
+                .filter_map(|(_, t)| Some((t.kept_alive_since()?, t)))
+                .collect();
+            idle.sort_by_key(|(since, _)| *since);
+            // Quietest first; one that took a request since it was looked at
+            // turns the eviction down and the next is asked.
+            if idle.iter().any(|(_, t)| t.evict_if_kept_alive()) {
+                return Admitted::Yes;
             }
-            _ if self.refusals.len() < MAX_REFUSALS => Admitted::Refused,
-            _ => Admitted::Dropped,
+        }
+        if self.refusals.len() < MAX_REFUSALS {
+            Admitted::Refused
+        } else {
+            Admitted::Dropped
         }
     }
 
@@ -757,12 +792,17 @@ pub struct Drained {
     /// it has one, stays `spending` in the database for the next process's
     /// stranded-hold recovery.
     pub completions_running: usize,
+    /// Whether connections were still open at the deadline and were cut: a
+    /// response still being written, perhaps for a completion that had
+    /// already finished and settled, did not reach its caller whole.
+    pub connections_cut: bool,
 }
 
 impl Drained {
-    /// Whether everything admitted before the close finished.
+    /// Whether everything admitted before the close finished and reached its
+    /// caller.
     pub fn is_complete(&self) -> bool {
-        self.completions_running == 0
+        self.completions_running == 0 && !self.connections_cut
     }
 }
 
@@ -784,34 +824,65 @@ impl AppCore {
     /// completion and its settlement to finish and for the connections still
     /// open to write their last response.
     ///
+    /// The connections waited for are those of the listener this core's
+    /// [`Self::proxy_listener`] runs, the one every host serves the proxy
+    /// through; a listener started with [`serve`] directly is its owner's to
+    /// close.
+    ///
     /// **What is left at the deadline is left, not ended.** A completion still
     /// running has a hold in flight, and the process going away is the same
     /// event as a crash for it: the credential stays `spending`, no turn in
     /// the next process claims it, and that process's stranded-hold recovery
     /// asks the gateway for its refund ([`crate::Inner::recover_stranded_spends`]).
     /// Nothing here settles, releases or recovers a hold itself.
+    ///
+    /// The wait runs on this core's runtime, as its completions do, so a host
+    /// may call this from an executor with no timer of its own.
     pub async fn drain_proxy(&self, within: std::time::Duration) -> Drained {
-        self.proxy_listener.retire();
-        // The count, not only the listener: every connection dispatches
-        // through it, whichever listener (or none) admitted it.
-        self.proxy_work.close();
-        let deadline = crate::rt::Instant::now() + within;
-        loop {
-            let running = self.proxy_work.running();
-            if running == 0 && self.proxy_listener.retired_connections_ended() {
-                return Drained {
-                    completions_running: 0,
-                };
-            }
-            let now = crate::rt::Instant::now();
-            if now >= deadline {
-                self.proxy_listener.cut_retired_connections();
-                return Drained {
-                    completions_running: running,
-                };
-            }
-            crate::rt::sleep(DRAIN_POLL.min(deadline - now)).await;
+        let listener = self.proxy_listener.clone();
+        let work = self.proxy_work.clone();
+        let draining = self
+            .runtime()
+            .spawn(async move { drain(&listener, &work, within).await });
+        match draining.await {
+            Ok(drained) => drained,
+            // Only a panic in the wait itself lands here; report what runs.
+            Err(_) => Drained {
+                completions_running: self.proxy_work.running(),
+                connections_cut: !self.proxy_listener.retired_connections_ended(),
+            },
         }
+    }
+}
+
+async fn drain(
+    listener: &ProxyHandle,
+    work: &super::work::Work,
+    within: std::time::Duration,
+) -> Drained {
+    listener.retire();
+    // The count, not only the listener: every connection dispatches through
+    // it, whichever listener (or none) admitted it.
+    work.close();
+    let deadline = crate::rt::Instant::now() + within;
+    loop {
+        let running = work.running();
+        let ended = listener.retired_connections_ended();
+        if running == 0 && ended {
+            return Drained {
+                completions_running: 0,
+                connections_cut: false,
+            };
+        }
+        let now = crate::rt::Instant::now();
+        if now >= deadline {
+            listener.cut_retired_connections();
+            return Drained {
+                completions_running: running,
+                connections_cut: !ended,
+            };
+        }
+        crate::rt::sleep(DRAIN_POLL.min(deadline - now)).await;
     }
 }
 
@@ -963,6 +1034,32 @@ mod tests {
         let _fresh = seat_many(&mut serving, MAX_CONNECTIONS, false);
         assert_eq!(serving.decide(), Admitted::Refused);
         assert!(serving.tenants.iter().all(|(_, t)| !t.is_leaving()));
+    }
+
+    /// A request beginning and the door choosing its connection to give way
+    /// race; whichever comes first wins, so a request in hand is never
+    /// evicted and one that meets an eviction knows it.
+    #[test]
+    fn an_eviction_and_a_request_beginning_cannot_both_win() {
+        let tenancy = Arc::new(Tenancy::default());
+        drop(tenancy.begin());
+
+        let request = tenancy.begin();
+        assert!(!request.began_after_leave());
+        assert!(
+            !tenancy.evict_if_kept_alive(),
+            "a request in hand turns the eviction down"
+        );
+        drop(request);
+
+        assert!(
+            tenancy.evict_if_kept_alive(),
+            "an idle keep-alive gives way"
+        );
+        assert!(
+            tenancy.begin().began_after_leave(),
+            "and a request arriving after knows its connection was given away"
+        );
     }
 
     #[test]

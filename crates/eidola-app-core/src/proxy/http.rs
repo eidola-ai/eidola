@@ -206,9 +206,18 @@ pub(crate) async fn serve_admitted<I>(
     let service = service_fn(move |request: Request<Incoming>| {
         let core = Arc::clone(&core);
         let shutdown = shutdown.clone();
+        let tenancy = Arc::clone(&tenancy);
         let in_hand = tenancy.begin();
         async move {
-            let response = answer(core, request, shutdown).await;
+            // A request that met its connection already given to a newcomer
+            // is answered as the newcomer would have been at capacity, and
+            // the connection then closes.
+            let response = if in_hand.began_after_leave() && !shutdown.is_latched() {
+                discard_body(request).await;
+                overloaded_response()
+            } else {
+                answer(core, request, shutdown, tenancy).await
+            };
             Ok::<_, Infallible>(response.map(|body| {
                 BoxBody::new(InHandBody {
                     body,
@@ -284,29 +293,48 @@ impl hyper::body::Body for InHandBody {
 /// Answer a connection the listener could not take on: `503` with
 /// `Retry-After` to whatever it asks, then close.
 ///
-/// The request is read (its body discarded, under the same deadlines and cap
-/// as a served one) before the answer goes, because closing over unread bytes
-/// resets the connection and a client then meets a read failure rather than
-/// the answer. Nothing is authenticated or dispatched.
+/// The request is read (its body discarded, under the same cap as a served
+/// one) before the answer goes, because closing over unread bytes resets the
+/// connection and a client then meets a read failure rather than the answer.
+/// The discard has a short deadline of its own ([`REFUSAL_DISCARD`]): a slow
+/// upload must not hold one of the few refusal slots for the whole body
+/// deadline and leave the next newcomers dropped unanswered. For the same
+/// reason the head has that deadline too, and the whole exchange
+/// [`REFUSAL_LIFETIME`]. Nothing is authenticated or dispatched.
 pub(crate) async fn refuse_connection<I>(io: I)
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let service = service_fn(|request: Request<Incoming>| async move {
-        let mut body = Limited::new(request.into_body(), MAX_REQUEST_BYTES);
-        let _ = crate::rt::timeout(body_read_timeout(), async {
-            while let Some(Ok(_)) = body.frame().await {}
-        })
-        .await;
+        discard_body(request).await;
         Ok::<_, Infallible>(overloaded_response())
     });
-    let _ = hyper::server::conn::http1::Builder::new()
+    let refusing = hyper::server::conn::http1::Builder::new()
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(header_read_timeout())
+        .header_read_timeout(REFUSAL_DISCARD.min(header_read_timeout()))
         .keep_alive(false)
-        .serve_connection(hyper_util::rt::TokioIo::new(io), service)
-        .await;
+        .serve_connection(hyper_util::rt::TokioIo::new(io), service);
+    let _ = crate::rt::timeout(REFUSAL_LIFETIME, refusing).await;
 }
+
+/// The longest a refused connection is kept, head, discard and answer
+/// together.
+const REFUSAL_LIFETIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Read and discard a refused request's body, for at most
+/// [`REFUSAL_DISCARD`], so its answer reaches a client still sending rather
+/// than meeting a reset.
+async fn discard_body(request: Request<Incoming>) {
+    let mut body = Limited::new(request.into_body(), MAX_REQUEST_BYTES);
+    let _ = crate::rt::timeout(REFUSAL_DISCARD.min(body_read_timeout()), async {
+        while let Some(Ok(_)) = body.frame().await {}
+    })
+    .await;
+}
+
+/// How long a refused request's body is read and discarded before its `503`
+/// goes regardless.
+const REFUSAL_DISCARD: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a caller turned away for capacity is asked to wait, in seconds.
 const OVERLOAD_RETRY_AFTER_SECS: u64 = 5;
@@ -333,6 +361,7 @@ async fn answer(
     core: Arc<AppCore>,
     request: Request<Incoming>,
     shutdown: Shutdown,
+    tenancy: Arc<super::listener::Tenancy>,
 ) -> Response<ProxyBody> {
     if shutdown.is_latched() {
         return shutting_down_response();
@@ -366,13 +395,15 @@ async fn answer(
     // already decided not to serve.
     let path = request.uri().path().to_string();
     match (request.method(), path.as_str()) {
-        (&Method::GET, "/v1/models") => models_response(&core, None).await,
+        (&Method::GET, "/v1/models") => {
+            until_shutdown(&tenancy, &shutdown, models_response(&core, None)).await
+        }
         (&Method::GET, path) if path.starts_with("/v1/models/") => {
             let id = percent_decode(&path["/v1/models/".len()..]);
-            models_response(&core, Some(id)).await
+            until_shutdown(&tenancy, &shutdown, models_response(&core, Some(id))).await
         }
         (&Method::POST, "/v1/chat/completions") => {
-            completions_response(core, request, caller, shutdown).await
+            completions_response(core, request, caller, shutdown, tenancy).await
         }
         _ => error_response(
             StatusCode::NOT_FOUND,
@@ -435,6 +466,30 @@ fn shutting_down_response() -> Response<ProxyBody> {
         "Eidola is shutting down",
         None,
     )
+}
+
+/// Resolves once the full shutdown has asked this connection to leave. A
+/// connection asked to leave for a newcomer's sake was idle when asked, so
+/// outside a shutdown this never resolves.
+async fn shutdown_asked(tenancy: &super::listener::Tenancy, shutdown: &Shutdown) {
+    tenancy.asked_to_leave().await;
+    if !shutdown.is_latched() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// `answer`, unless the full shutdown asks this connection to leave first:
+/// for work that starts nothing billed, so the drain's time goes to the
+/// completions that did.
+async fn until_shutdown(
+    tenancy: &super::listener::Tenancy,
+    shutdown: &Shutdown,
+    answer: impl std::future::Future<Output = Response<ProxyBody>>,
+) -> Response<ProxyBody> {
+    tokio::select! {
+        response = answer => response,
+        () = shutdown_asked(tenancy, shutdown) => shutting_down_response(),
+    }
 }
 
 /// The bearer token a request presents, if it presents one in that form.
@@ -522,18 +577,27 @@ async fn completions_response(
     request: Request<Incoming>,
     caller: super::ProxyCaller,
     shutdown: Shutdown,
+    tenancy: Arc<super::listener::Tenancy>,
 ) -> Response<ProxyBody> {
+    // **A shutdown does not wait on an upload.** A body still arriving when
+    // the full shutdown asks this connection to leave belongs to a request
+    // that will be refused once it arrives, so it is refused now and the
+    // drain's time goes to the completions already running.
+    let shutting_down = shutdown_asked(&tenancy, &shutdown);
     // **Bounded in both dimensions, because they are different dimensions.**
     // `Limited` bounds the bytes; the deadline bounds the clock. Hyper's own
     // deadline ended with the head, so a caller that declares a body under the
     // cap and sends it arbitrarily slowly held a connection slot with nothing
     // started — every slot, given a key and a loop.
-    let collected = match tokio::time::timeout(
+    let reading = crate::rt::timeout(
         body_read_timeout(),
         Limited::new(request.into_body(), MAX_REQUEST_BYTES).collect(),
-    )
-    .await
-    {
+    );
+    let read = tokio::select! {
+        read = reading => read,
+        () = shutting_down => return shutting_down_response(),
+    };
+    let collected = match read {
         Ok(Ok(collected)) => collected.to_bytes(),
         Ok(Err(error)) => {
             let (status, message) = unread_body_answer(error.as_ref());
@@ -594,7 +658,7 @@ async fn completions_response(
     };
 
     if !parsed.stream {
-        return match core.proxy_chat_admitted(parsed, Some(ticket)).await {
+        return match core.proxy_chat(parsed, ticket).await {
             Ok(answer) => json_response(
                 StatusCode::from_u16(answer.status).unwrap_or(StatusCode::OK),
                 answer.body,
@@ -608,7 +672,7 @@ async fn completions_response(
     // started and the first event decides. `ProxyStreamEvent::Open` is that
     // decision, sent once and only after the upstream's status is known.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(STREAM_QUEUE_EVENTS);
-    let streaming = core.spawn_proxy_chat_stream(parsed, tx, Some(ticket));
+    let streaming = core.spawn_proxy_chat_stream(parsed, tx, ticket);
     match rx.recv().await {
         Some(ProxyStreamEvent::Open) => {
             // The join handle is dropped here on purpose: **the connection

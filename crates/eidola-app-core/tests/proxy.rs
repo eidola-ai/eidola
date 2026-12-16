@@ -29,7 +29,7 @@ use chat_harness::{
 };
 use eidola_app_core::AppCore;
 use eidola_app_core::ipc::Shutdown;
-use eidola_app_core::proxy::{ProxySettingsUpdate, http};
+use eidola_app_core::proxy::{LocalExposure, ProxySettings, ProxySettingsUpdate, http};
 use std::sync::Arc;
 
 /// Run an async test body on a dedicated OS thread — `AppCore` owns its own
@@ -1707,6 +1707,77 @@ fn a_shutdown_drain_lets_a_running_completion_finish() {
             0,
             "and the hold settled before the drain ended"
         );
+    });
+}
+
+/// A body still uploading when the full shutdown begins belongs to a request
+/// the closed count would refuse once it arrived, so the drain does not wait
+/// for it: the request is refused at once and the drain ends with nothing
+/// running, rather than spending its whole grace on a stalled client.
+#[test]
+fn a_shutdown_drain_does_not_wait_on_an_upload() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig::default());
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+        let address = core
+            .proxy_listener
+            .start(
+                &core,
+                &ProxySettings {
+                    enabled: true,
+                    bind_address: "127.0.0.1".into(),
+                    bind_port: 0,
+                    local_exposure: LocalExposure::Loaded,
+                    backends: Vec::new(),
+                    exposed_ids: Vec::new(),
+                    live_key_count: 0,
+                },
+            )
+            .expect("start the listener");
+
+        let (drained, took, answer) = runtime.block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect");
+            let body = format!(r#"{{"model":"{MODEL}","messages":["#);
+            stream
+                .write_all(
+                    format!(
+                        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n\
+                         Authorization: Bearer {key}\r\nContent-Type: application/json\r\n\
+                         Content-Length: 4096\r\n\r\n{body}"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("write the head and part of the body");
+            stream.flush().await.expect("flush");
+            // Long enough for the head to be read and the body to be awaited.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+            let started = std::time::Instant::now();
+            let drained = core.drain_proxy(std::time::Duration::from_secs(8)).await;
+            let took = started.elapsed();
+            let mut raw = Vec::new();
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read_to_end(&mut raw),
+            )
+            .await;
+            (drained, took, String::from_utf8_lossy(&raw).to_string())
+        });
+        assert!(drained.is_complete(), "{drained:?}");
+        assert!(
+            took < std::time::Duration::from_secs(4),
+            "the drain did not wait on the upload: {took:?}"
+        );
+        assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");
+        assert!(answer.contains("shutting down"), "{answer}");
+        assert_eq!(mock.chat_hits(), 0, "nothing went upstream");
     });
 }
 

@@ -116,6 +116,11 @@ impl Work {
         self.0.count.send_modify(|count| count.closed = true);
     }
 
+    /// Whether `ticket` was admitted by this count, and so is counted in it.
+    pub fn issued(&self, ticket: &Ticket) -> bool {
+        Arc::ptr_eq(&self.0, &ticket.0)
+    }
+
     /// How many completions are running now.
     pub fn running(&self) -> usize {
         self.0.count.borrow().running
@@ -164,5 +169,14 @@ mod tests {
         drop(ticket);
         assert_eq!(work.running(), 0);
         assert_eq!(work.admit().err(), Some(Refusal::Closed), "for good");
+    }
+
+    #[test]
+    fn a_ticket_belongs_to_the_count_that_admitted_it() {
+        let ours = Work::default();
+        let theirs = Work::default();
+        let ticket = theirs.admit().expect("admitted");
+        assert!(theirs.issued(&ticket));
+        assert!(!ours.issued(&ticket));
     }
 }

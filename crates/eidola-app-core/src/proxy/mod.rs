@@ -750,21 +750,19 @@ impl AppCore {
 
     /// One non-streaming proxied completion — a **space-free** turn: it pays
     /// and it records, and it writes nothing to the semantic layer.
+    ///
+    /// `ticket` is the turn's place in [`Self::proxy_work`]
+    /// ([`work::Work::admit`]), held for as long as the turn runs, its
+    /// settlement included — on the turn's own task, so a caller that stops
+    /// waiting returns nothing early. No turn starts without one of this
+    /// core's own, so the full shutdown's drain sees every proxied turn there
+    /// is.
     pub async fn proxy_chat(
         &self,
         request: route::ProxyChatRequest,
+        ticket: work::Ticket,
     ) -> Result<route::ProxyChatResponse, AppError> {
-        self.proxy_chat_admitted(request, None).await
-    }
-
-    /// [`Self::proxy_chat`] holding `ticket` for as long as the turn runs,
-    /// its settlement included — on the turn's own task, so a caller that
-    /// stops waiting returns nothing early ([`work`]).
-    pub(crate) async fn proxy_chat_admitted(
-        &self,
-        request: route::ProxyChatRequest,
-        ticket: Option<work::Ticket>,
-    ) -> Result<route::ProxyChatResponse, AppError> {
+        self.counted(&ticket)?;
         let inner = self.inner.clone();
         self.runtime
             .spawn(async move {
@@ -787,21 +785,36 @@ impl AppCore {
         &self,
         request: route::ProxyChatRequest,
         sender: tokio::sync::mpsc::Sender<route::ProxyStreamEvent>,
+        ticket: work::Ticket,
     ) -> Result<(), AppError> {
-        self.spawn_proxy_chat_stream(request, sender, None)
+        self.counted(&ticket)?;
+        self.spawn_proxy_chat_stream(request, sender, ticket)
             .await
             .map_err(join_err)?
     }
 
-    /// Start [`Self::proxy_chat_stream`]'s turn holding `ticket` for as long
-    /// as it runs, as [`Self::proxy_chat_admitted`] does, and hand back its
-    /// task. The task holds the core's internals and never the `AppCore`
-    /// itself, so a turn left running does not keep the core from closing.
+    /// Refuse a ticket another count admitted: its turn would run outside
+    /// this core's cap and past its drain.
+    fn counted(&self, ticket: &work::Ticket) -> Result<(), AppError> {
+        if self.proxy_work.issued(ticket) {
+            Ok(())
+        } else {
+            Err(AppError::Internal {
+                message: "a proxied completion needs a ticket from this core's own count"
+                    .to_string(),
+            })
+        }
+    }
+
+    /// Start [`Self::proxy_chat_stream`]'s turn holding `ticket` as
+    /// [`Self::proxy_chat`] does, and hand back its task. The task holds the
+    /// core's internals and never the `AppCore` itself, so a turn left running
+    /// does not keep the core from closing.
     pub(crate) fn spawn_proxy_chat_stream(
         &self,
         request: route::ProxyChatRequest,
         sender: tokio::sync::mpsc::Sender<route::ProxyStreamEvent>,
-        ticket: Option<work::Ticket>,
+        ticket: work::Ticket,
     ) -> tokio::task::JoinHandle<Result<(), AppError>> {
         let inner = self.inner.clone();
         self.runtime.spawn(async move {

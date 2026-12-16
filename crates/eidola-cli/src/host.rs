@@ -51,15 +51,19 @@ pub fn run(config: PathBuf, data: PathBuf, enable_proxy: bool) -> Result<(), App
                 SHUTDOWN_DRAIN.as_secs()
             );
         }
-        let left = tokio::select! {
-            drained = core.drain_proxy(SHUTDOWN_DRAIN) => drained.completions_running,
-            _ = term.recv() => core.proxy_work.running(),
-            _ = interrupt.recv() => core.proxy_work.running(),
+        let (left, cut) = tokio::select! {
+            drained = core.drain_proxy(SHUTDOWN_DRAIN) => {
+                (drained.completions_running, drained.connections_cut)
+            }
+            _ = term.recv() => (core.proxy_work.running(), true),
+            _ = interrupt.recv() => (core.proxy_work.running(), true),
         };
         if left > 0 {
             eprintln!(
                 "left {left} proxied completion(s) running; their credits are recovered after the next start"
             );
+        } else if cut {
+            eprintln!("closed proxy connections still sending an answer");
         }
         Ok(())
     });
