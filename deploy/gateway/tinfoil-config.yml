@@ -18,7 +18,10 @@
 # at deployment and never committed. Those services are trusted as their
 # operator is, whatever they are configured with, so no value of theirs is
 # measured, and one release can be deployed against another set of them, a
-# staging one, unchanged.
+# staging one, unchanged. So are the two capacity settings, the database pool
+# size and the proof-verification threads: they bound how much work runs at
+# once and change nothing a client holds the gateway to, so an operator can
+# size them to the host without a release.
 # Secrets are organisation-scoped and reach a container by their own names,
 # so each component's carry its prefix: `EIDOLA_ENV_PREFIX` names it, and the
 # gateway reads every variable under it.
@@ -53,11 +56,13 @@ containers:
     secrets:
       - GATEWAY_ACCOUNTS_BASE_URL
       - GATEWAY_CREDENTIAL_MASTER_KEY
+      - GATEWAY_DATABASE_POOL_SIZE
       - GATEWAY_DATABASE_URL
       - GATEWAY_ENGINE_TOKEN
       - GATEWAY_ISSUANCE_AUTHORIZATION_KEYS
       - GATEWAY_OTEL_EXPORTER_OTLP_ENDPOINT
       - GATEWAY_OTEL_EXPORTER_OTLP_HEADERS
+      - GATEWAY_PROOF_VERIFICATION_THREADS
     env:
       - EIDOLA_ENV_PREFIX: "GATEWAY_"
       - GATEWAY_BIND_ADDR: "0.0.0.0:8080"

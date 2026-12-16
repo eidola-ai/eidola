@@ -24,8 +24,11 @@ fn failed(what: &str) -> impl FnOnce(tokio_postgres::Error) -> ServerError + '_ 
     move |e| ServerError::Internal(format!("{what} failed: {}", db_error_summary(&e)))
 }
 
-async fn client(pool: &Pool) -> Result<Object, ServerError> {
-    pool.get()
+/// Check a connection out of `pool` (timed, `eidola_billing::connection::checkout`).
+/// A request that runs several statements in turn checks out once and passes
+/// the connection along.
+pub async fn checkout(pool: &Pool) -> Result<Object, ServerError> {
+    eidola_billing::connection::checkout(pool)
         .await
         .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))
 }
@@ -57,7 +60,7 @@ pub async fn insert_account(
     id: Uuid,
     secret_hash: &str,
 ) -> Result<SystemTime, ServerError> {
-    let row = client(pool)
+    let row = checkout(pool)
         .await?
         .query_one(
             "INSERT INTO account (id, secret_hash) VALUES ($1, $2) RETURNING created_at",
@@ -70,7 +73,7 @@ pub async fn insert_account(
 
 /// Retrieve an account by ID.
 pub async fn get_account_by_id(pool: &Pool, id: Uuid) -> Result<AccountRow, ServerError> {
-    client(pool)
+    checkout(pool)
         .await?
         .query_opt(
             "SELECT id, secret_hash, stripe_customer_id, billing_state, created_at \
@@ -96,7 +99,7 @@ pub async fn set_stripe_customer_id(
     id: Uuid,
     customer_id: &str,
 ) -> Result<String, ServerError> {
-    let rows_updated = client(pool)
+    let rows_updated = checkout(pool)
         .await?
         .execute(
             "UPDATE account SET stripe_customer_id = $1, updated_at = now() \
@@ -145,7 +148,7 @@ pub async fn record_required_document(
     pool: &Pool,
     doc: &RequiredDocumentRow,
 ) -> Result<RecordRequiredOutcome, ServerError> {
-    let client = client(pool).await?;
+    let client = checkout(pool).await?;
     let rows = client
         .execute(
             "INSERT INTO required_document_version (document, version, sha256, url) \
@@ -175,9 +178,10 @@ pub async fn record_required_document(
 
 /// The currently required version of every gated document: the highest
 /// recorded version per document. Empty when the gate is off.
-pub async fn get_required_documents(pool: &Pool) -> Result<Vec<RequiredDocumentRow>, ServerError> {
-    let rows = client(pool)
-        .await?
+pub async fn get_required_documents(
+    client: &Object,
+) -> Result<Vec<RequiredDocumentRow>, ServerError> {
+    let rows = client
         .query(
             "SELECT DISTINCT ON (document) document, version, sha256, url \
              FROM required_document_version ORDER BY document, version DESC",
@@ -205,7 +209,7 @@ pub async fn insert_acceptance(
     version: i64,
     sha256: &str,
 ) -> Result<(), ServerError> {
-    client(pool)
+    checkout(pool)
         .await?
         .execute(
             "INSERT INTO account_acceptance (account_id, document, version, sha256) \
@@ -220,11 +224,10 @@ pub async fn insert_acceptance(
 
 /// The highest version of each document the account has ever accepted.
 pub async fn get_accepted_versions(
-    pool: &Pool,
+    client: &Object,
     account_id: Uuid,
 ) -> Result<Vec<(String, i64)>, ServerError> {
-    let rows = client(pool)
-        .await?
+    let rows = client
         .query(
             "SELECT document, MAX(version) AS version \
              FROM account_acceptance WHERE account_id = $1 GROUP BY document",
@@ -298,12 +301,11 @@ fn map_stored_issuance(r: &tokio_postgres::Row) -> StoredIssuance {
 /// lock-free read, used only to answer a retry early; the decision that
 /// debits is [`record_credential_issuance`]'s, under the account lock.
 pub async fn find_credential_issuance(
-    pool: &Pool,
+    client: &Object,
     account_id: Uuid,
     idempotency_key: &[u8],
 ) -> Result<Option<StoredIssuance>, ServerError> {
-    Ok(client(pool)
-        .await?
+    Ok(client
         .query_opt(
             "SELECT request_digest, issuer_key_id, credits, issuance_id \
              FROM credential_issuance WHERE account_id = $1 AND idempotency_key = $2",
@@ -320,13 +322,12 @@ pub async fn find_credential_issuance(
 /// database clock, so a refusal is ordered against every attempt under the
 /// idempotency key still in flight.
 pub async fn resolve_issuance_key(
-    pool: &Pool,
+    client: &Object,
     account_id: Uuid,
     idempotency_key: &[u8],
     issuer_key_id: &str,
 ) -> Result<IssuanceKeyState, ServerError> {
-    let row = client(pool)
-        .await?
+    let row = client
         .query_one(
             "SELECT outcome, request_digest, issuer_key_id, credits, issuance_id \
              FROM resolve_issuance_key($1, $2, $3)",
@@ -352,15 +353,14 @@ pub async fn resolve_issuance_key(
 /// idempotency key: one transaction, serialized per account by the
 /// account row lock (see the schema's `record_credential_issuance`).
 pub async fn record_credential_issuance(
-    pool: &Pool,
+    client: &Object,
     account_id: Uuid,
     idempotency_key: &[u8],
     request_digest: &[u8],
     issuer_key_id: &str,
     credits: i64,
 ) -> Result<IssuanceRecord, ServerError> {
-    let row = client(pool)
-        .await?
+    let row = client
         .query_one(
             "SELECT outcome, request_digest, issuer_key_id, credits, issuance_id \
              FROM record_credential_issuance($1, $2, $3, $4, $5)",
@@ -395,11 +395,10 @@ pub async fn record_credential_issuance(
 /// The domain separator of the issuer key `issuer_key_id` (`ACT-v1:` and the
 /// four parts of its parameters), if the key is held.
 pub async fn issuer_key_domain_separator(
-    pool: &Pool,
+    client: &Object,
     issuer_key_id: &str,
 ) -> Result<Option<String>, ServerError> {
-    Ok(client(pool)
-        .await?
+    Ok(client
         .query_opt(
             "SELECT domain_separator FROM issuer_key WHERE id = $1",
             &[&issuer_key_id],
@@ -416,7 +415,7 @@ pub async fn prune_expired_issuances(
     retain_past_accept: std::time::Duration,
 ) -> Result<i64, ServerError> {
     let retain_secs = retain_past_accept.as_secs_f64();
-    Ok(client(pool)
+    Ok(checkout(pool)
         .await?
         .query_one(
             "SELECT prune_expired_issuances(make_interval(secs => $1)) AS pruned",
@@ -431,7 +430,7 @@ pub async fn prune_expired_issuances(
 
 /// Current balance, including the shared billing ledger's outstanding debt.
 pub async fn get_available_balance(pool: &Pool, account_id: Uuid) -> Result<i64, ServerError> {
-    Ok(client(pool)
+    Ok(checkout(pool)
         .await?
         .query_one("SELECT available_balance($1) as balance", &[&account_id])
         .await
@@ -452,7 +451,7 @@ pub async fn get_balance_pools(
     account_id: Uuid,
 ) -> Result<(i64, Vec<BalancePoolRow>), ServerError> {
     let total = get_available_balance(pool, account_id).await?;
-    let rows = client(pool)
+    let rows = checkout(pool)
         .await?
         .query(
             "SELECT cl.expires_at, SUM(cl.delta)::bigint AS pool_amount, p.kind AS source_reason \
@@ -488,7 +487,7 @@ pub struct LedgerEntryRow {
 
 /// Whether a reconciled payment has ever funded this account.
 pub async fn has_stripe_ledger_history(pool: &Pool, account_id: Uuid) -> Result<bool, ServerError> {
-    Ok(client(pool)
+    Ok(checkout(pool)
         .await?
         .query_one(
             "SELECT EXISTS (SELECT 1 FROM billing_purchase WHERE account_id = $1)",
@@ -504,7 +503,7 @@ pub async fn get_ledger_entries(
     pool: &Pool,
     account_id: Uuid,
 ) -> Result<Vec<LedgerEntryRow>, ServerError> {
-    let rows = client(pool)
+    let rows = checkout(pool)
         .await?
         .query(
             "SELECT id, delta, reason, expires_at, created_at, credential_key_id, credential_credits \
@@ -537,7 +536,7 @@ pub fn spawn_keepalive(pool: Pool, interval: std::time::Duration) {
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            match pool.get().await {
+            match checkout(&pool).await {
                 Ok(client) => {
                     if let Err(e) = client.execute("SELECT 1", &[]).await {
                         tracing::warn!("db keepalive query failed: {}", db_error_summary(&e));

@@ -24,6 +24,9 @@ struct Config {
     database_url: String,
     database_password: Option<String>,
     database_ssl_cert: Option<String>,
+    /// How many database connections this process may hold
+    /// (`DATABASE_POOL_SIZE`).
+    database_pool_size: std::num::NonZeroUsize,
     credential_master_key: [u8; 32],
     /// The account service's origin, published at `GET /v1/accounts`
     /// (`ACCOUNTS_BASE_URL`).
@@ -59,6 +62,8 @@ impl Config {
         let database_password = env.var("DATABASE_PASSWORD").filter(|s| !s.is_empty());
 
         let database_ssl_cert = env.var("DATABASE_SSL_CERT").filter(|s| !s.is_empty());
+
+        let database_pool_size = env.database_pool_size()?;
 
         let accounts_base_url = env
             .var("ACCOUNTS_BASE_URL")
@@ -121,6 +126,7 @@ impl Config {
             database_url,
             database_password,
             database_ssl_cert,
+            database_pool_size,
             credential_master_key,
             accounts_base_url,
             issuance_keys,
@@ -172,6 +178,7 @@ pub async fn run(
         &config.database_url,
         config.database_password.as_deref(),
         config.database_ssl_cert.as_deref(),
+        config.database_pool_size,
     )
     .map_err(|e| {
         error!(target: "eidola_server_gateway", "Database pool error: {}", e);

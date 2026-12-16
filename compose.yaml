@@ -34,6 +34,7 @@ services:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.
       DATABASE_SSL_CERT: ${DATABASE_SSL_CERT:-}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-}
       CREDENTIAL_MASTER_KEY: ${CREDENTIAL_MASTER_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
       # Where clients find the account service: the host's port below, since
       # the client, not the gateway, calls it.
@@ -184,6 +185,7 @@ services:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.
       DATABASE_SSL_CERT: ${DATABASE_SSL_CERT:-}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-}
       STRIPE_API_KEY: ${STRIPE_API_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       # Development only, not a secret: the gateway's default
@@ -218,6 +220,7 @@ services:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.
       DATABASE_SSL_CERT: ${DATABASE_SSL_CERT:-}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-}
       STRIPE_API_KEY: ${STRIPE_API_KEY:-}
     profiles: ["billing"]
     depends_on:

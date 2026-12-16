@@ -1042,6 +1042,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap(),
         [0u8; 32],
@@ -1649,7 +1650,13 @@ fn catalog_model() -> Model {
 async fn placement_reads_the_schemas_table() {
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    let pool = crate::db::create_pool(&url, None, crate::db::test_ssl_cert().as_deref()).unwrap();
+    let pool = crate::db::create_pool(
+        &url,
+        None,
+        crate::db::test_ssl_cert().as_deref(),
+        eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+    )
+    .unwrap();
     let model = format!("placement-test-{}", uuid::Uuid::new_v4());
     let client = pool.get().await.unwrap();
     for (url, enabled) in [("https://b.test", true), ("https://a.test", false)] {
@@ -2164,6 +2171,7 @@ fn paying_state(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap(),
         [0u8; 32],

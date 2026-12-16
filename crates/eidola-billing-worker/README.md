@@ -6,7 +6,7 @@ The [terms of service](../../www/pages/terms.md) govern eligibility. This playbo
 
 ## Setup and authority
 
-Build with `cargo build -p eidola-billing-worker`. The binary is `eidola-billing-worker`. Supply `DATABASE_URL`, optional `DATABASE_PASSWORD` and `DATABASE_SSL_CERT`, and `STRIPE_API_KEY` through the environment or the workload's secret facility. Database TLS uses the same verification rules as the gateway and the account service. Never put secrets in arguments, support notes, screenshots, or output files.
+Build with `cargo build -p eidola-billing-worker`. The binary is `eidola-billing-worker`. Supply `DATABASE_URL`, optional `DATABASE_PASSWORD`, `DATABASE_SSL_CERT` and `DATABASE_POOL_SIZE` (1 to 128, default 8), and `STRIPE_API_KEY` through the environment or the workload's secret facility. Database TLS uses the same verification rules as the gateway and the account service. Never put secrets in arguments, support notes, screenshots, or output files.
 
 Every variable is read under the prefix `EIDOLA_ENV_PREFIX` names (read bare; it must match `^[A-Z][A-Z0-9_]*_$`), with no fallback to the bare name, as the servers read theirs. Deployments use it because secrets on the container platform are organisation-scoped and arrive under their own names, so each role needs its own: the account service runs with `ACCOUNTS_` (`ACCOUNTS_DATABASE_URL`, `ACCOUNTS_STRIPE_API_KEY`, `ACCOUNTS_STRIPE_WEBHOOK_SECRET`, `ACCOUNTS_ISSUANCE_AUTHORIZATION_KEY`) and the worker with `BILLING_WORKER_` (`BILLING_WORKER_DATABASE_URL`, `BILLING_WORKER_STRIPE_API_KEY`). Leave it unset for the support commands on an operator's machine, which then read the names as written.
 

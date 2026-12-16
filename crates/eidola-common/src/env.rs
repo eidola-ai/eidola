@@ -16,9 +16,22 @@
 //! against are the names the node reads.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 
 /// The variable that names the prefix. It is the one variable read bare.
 pub const PREFIX_VAR: &str = "EIDOLA_ENV_PREFIX";
+
+/// How many connections a server process's database pool may hold at once
+/// (the gateway's, the account service's, the billing worker's).
+pub const DATABASE_POOL_SIZE_VAR: &str = "DATABASE_POOL_SIZE";
+
+/// The pool size when [`DATABASE_POOL_SIZE_VAR`] is unset or empty.
+pub const DEFAULT_DATABASE_POOL_SIZE: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+
+/// The largest pool size accepted. Every replica of every service shares one
+/// database's connection limit, so a pool this large is a fleet-wide budget
+/// decision; anything above it is taken for a typo and refused.
+pub const MAX_DATABASE_POOL_SIZE: usize = 128;
 
 /// A process's environment prefix, validated.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,6 +103,38 @@ impl Env {
     pub fn var(&self, name: &str) -> Option<String> {
         self.lookup(name, |name| std::env::var(name).ok())
     }
+
+    /// The database pool size ([`DATABASE_POOL_SIZE_VAR`]) from the process
+    /// environment.
+    pub fn database_pool_size(&self) -> Result<NonZeroUsize, String> {
+        self.database_pool_size_with(|name| std::env::var(name).ok())
+    }
+
+    /// The database pool size ([`DATABASE_POOL_SIZE_VAR`]) through `lookup`:
+    /// [`DEFAULT_DATABASE_POOL_SIZE`] when unset or empty, else a whole number
+    /// from 1 to [`MAX_DATABASE_POOL_SIZE`]. A refusal never quotes the value,
+    /// which may be a credential set under the wrong name.
+    pub fn database_pool_size_with(
+        &self,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<NonZeroUsize, String> {
+        let Some(raw) = self
+            .lookup(DATABASE_POOL_SIZE_VAR, lookup)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(DEFAULT_DATABASE_POOL_SIZE);
+        };
+        raw.parse::<NonZeroUsize>()
+            .ok()
+            .filter(|size| size.get() <= MAX_DATABASE_POOL_SIZE)
+            .ok_or_else(|| {
+                format!(
+                    "{} must be a whole number of connections from 1 to \
+                     {MAX_DATABASE_POOL_SIZE}",
+                    self.name(DATABASE_POOL_SIZE_VAR)
+                )
+            })
+    }
 }
 
 fn is_valid_prefix(prefix: &str) -> bool {
@@ -154,6 +199,52 @@ mod tests {
     fn the_prefix_variable_itself_is_read_bare() {
         let lookup = vars(&[("GATEWAY_EIDOLA_ENV_PREFIX", "GATEWAY_")]);
         assert_eq!(Env::from_lookup(lookup).unwrap().prefix(), "");
+    }
+
+    #[test]
+    fn the_database_pool_size_defaults_and_is_bounded() {
+        let env = Env::with_prefix("GATEWAY_").unwrap();
+        let size = |pairs| env.database_pool_size_with(vars(pairs));
+        assert_eq!(size(&[]), Ok(DEFAULT_DATABASE_POOL_SIZE));
+        assert_eq!(
+            size(&[("GATEWAY_DATABASE_POOL_SIZE", "")]),
+            Ok(DEFAULT_DATABASE_POOL_SIZE)
+        );
+        // Read under the prefix only.
+        assert_eq!(
+            size(&[("DATABASE_POOL_SIZE", "3")]),
+            Ok(DEFAULT_DATABASE_POOL_SIZE)
+        );
+        assert_eq!(
+            size(&[("GATEWAY_DATABASE_POOL_SIZE", "1")]).map(NonZeroUsize::get),
+            Ok(1)
+        );
+        assert_eq!(
+            size(&[("GATEWAY_DATABASE_POOL_SIZE", "128")]).map(NonZeroUsize::get),
+            Ok(MAX_DATABASE_POOL_SIZE)
+        );
+        for invalid in [
+            "0",
+            "129",
+            "-1",
+            "8.0",
+            " 8",
+            "eight",
+            "99999999999999999999999",
+            "postgres://gateway:hunter2@db.example.com/eidola",
+        ] {
+            let lookup =
+                |name: &str| (name == "GATEWAY_DATABASE_POOL_SIZE").then(|| invalid.to_string());
+            let error = env.database_pool_size_with(lookup).expect_err(invalid);
+            assert!(
+                error.contains("GATEWAY_DATABASE_POOL_SIZE"),
+                "the error names the variable: {error}"
+            );
+            assert!(
+                !error.contains(invalid),
+                "the error quotes the value: {error}"
+            );
+        }
     }
 
     #[test]
