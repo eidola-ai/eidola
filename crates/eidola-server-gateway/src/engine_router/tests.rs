@@ -97,6 +97,7 @@ fn fast_config() -> RouterConfig {
         request_attempts: 3,
         stream_headers_limit: Duration::from_secs(10),
         stream_idle_limit: Duration::from_secs(2),
+        stream_event_limit: MAX_STREAM_EVENT_BYTES,
     }
 }
 
@@ -159,6 +160,9 @@ enum Mode {
     StallErrorBody,
     /// Answer 400 with a padded body that is not the node's error shape.
     GarbledError,
+    /// Stream the role chunk's frame, then one event that never ends, a
+    /// frame of it every tick, the connection left open.
+    EndlessEvent,
 }
 
 /// The completion tokens a counting mode's engine reports before it fails.
@@ -182,7 +186,8 @@ struct EngineState {
     chats: Mutex<Vec<Received>>,
     health_checks: AtomicUsize,
     release: tokio::sync::Notify,
-    /// Held streams whose connection went away before they were released.
+    /// Held streams whose connection went away before they were released,
+    /// and endless ones whose connection went away.
     abandoned: AtomicUsize,
     /// The info answer's `instance_id` member; absent while `None`.
     instance: Mutex<Option<serde_json::Value>>,
@@ -456,6 +461,9 @@ async fn chat(
             })
         }),
     );
+    if mode == Mode::EndlessEvent {
+        return endless_event(role, state);
+    }
     let rest: Vec<Written> = match mode {
         Mode::StreamError | Mode::CountThenError => vec![Written::Event(StreamEvent::Error(
             serde_json::json!({"error": {"message": "the engine stopped", "type": "engine_unavailable", "code": null}})
@@ -588,6 +596,44 @@ fn shaped_stream(
             Some((
                 Ok::<_, std::convert::Infallible>(bytes::Bytes::from(out)),
                 (rx, framer, interval, closed, started),
+            ))
+        },
+    );
+    (
+        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+        axum::body::Body::from_stream(body),
+    )
+        .into_response()
+}
+
+/// The role chunk's frame, then `data: ` and a JSON string that never
+/// closes, a frame of it every tick at the node's cadence: one event that
+/// never ends, on a stream that never goes quiet. Counted in `abandoned`
+/// once its connection goes.
+fn endless_event(role: Written, state: Arc<EngineState>) -> Response {
+    struct Abandon(Arc<EngineState>);
+    impl Drop for Abandon {
+        fn drop(&mut self) {
+            self.0.abandoned.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let Written::Event(role) = role else {
+        unreachable!()
+    };
+    let cadence = eidola_common::engine_protocol::STREAM_CADENCE;
+    let mut framer = Framer::new(cadence);
+    framer.push(&role);
+    let mut first = framer.frame();
+    first.extend_from_slice(b"data: \"");
+    let interval = tokio::time::interval(cadence.tick());
+    let body = futures_util::stream::unfold(
+        (Some(first), interval, Abandon(state)),
+        move |(first, mut interval, abandon)| async move {
+            interval.tick().await;
+            let frame = first.unwrap_or_else(|| vec![b'x'; cadence.frame_bytes()]);
+            Some((
+                Ok::<_, std::convert::Infallible>(bytes::Bytes::from(frame)),
+                (None, interval, abandon),
             ))
         },
     );
@@ -1008,7 +1054,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
         .unwrap();
     assert_eq!(verification_count::of(&proof), 1);
 
-    let live = Arc::new(state.live_spends.serve(&act));
+    let live = Arc::new(state.live_spends.serve(&act).unwrap());
     let recording = async move {
         Ok(crate::handlers::tests::paid_inputs(
             vec![crate::auth::ActSpend {
@@ -1842,6 +1888,88 @@ async fn a_silent_engine_is_given_up_on_within_its_bounds() {
     );
 }
 
+/// **One event that never ends is given up on at the event bound**, not at
+/// the request's deadline: its frames keep arriving on their tick, so the
+/// idle bound never fires. The stream ends as an error of that engine,
+/// counted against it, which the handler settles on what was generated
+/// (`early_cost`), and the engine's connection is closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_event_that_never_ends_is_given_up_on_at_its_bound() {
+    let a = engine(Identity::of(MODEL_A)).await;
+    let config = RouterConfig {
+        stream_event_limit: 256 << 10,
+        ..fast_config()
+    };
+    let router = router_with(&[&a], models(), config);
+    router
+        .apply_placement(&[a.row(MODEL_A, DEPLOYMENT_A)])
+        .await;
+    router.probe_due().await;
+    a.set_mode(Mode::EndlessEvent);
+    for run in 1..=2 {
+        let events = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut rx = router
+                .send_stream(&request(MODEL_A, None, true))
+                .await
+                .unwrap();
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            events
+        })
+        .await
+        .expect("the endless event is given up on long before this");
+        assert!(
+            matches!(events.first(), Some(Ok(BackendStreamEvent::Chunk(..)))),
+            "the role chunk came through"
+        );
+        assert!(
+            matches!(events.last(), Some(Err(ServerError::Parse(_)))),
+            "ends as an error of the engine"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Ok(BackendStreamEvent::Done(..))))
+        );
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while a.state.abandoned.load(Ordering::SeqCst) < run {
+            assert!(
+                std::time::Instant::now() < until,
+                "the engine's connection was never closed"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert!(
+        !upstream(&router, MODEL_A, &a.base_url).routable(),
+        "counted as failures"
+    );
+}
+
+/// **The event bound is past every event a catalogued model's node can
+/// write**: its output ceiling, at the most host bytes its architecture's
+/// node holds a token of output, the closed call's chunk among them.
+#[test]
+fn the_event_bound_covers_every_catalogued_models_largest_event() {
+    for row in crate::models::MODEL_CATALOG {
+        let ceiling = row.max_output_tokens.unwrap_or(row.context_length);
+        let per_token = row
+            .architecture
+            .devices()
+            .iter()
+            .map(|d| d.output_bytes_per_token)
+            .max()
+            .unwrap();
+        assert!(
+            ceiling * per_token <= MAX_STREAM_EVENT_BYTES as u64,
+            "{}: {ceiling} tokens of {per_token} bytes",
+            row.sha256
+        );
+    }
+}
+
 /// **An error answer whose body does not come whole is a broken response.**
 /// A body that stalls is given up on within the idle bound, not at the
 /// request's deadline, and one that is not the node's error shape is read as
@@ -2061,7 +2189,7 @@ async fn paid_handler_on(
     crate::handlers::check_presented_spends(state, std::slice::from_ref(&act))
         .await
         .unwrap();
-    let live = Arc::new(state.live_spends.serve(&act));
+    let live = Arc::new(state.live_spends.serve(&act).unwrap());
     let recording = async move {
         Ok(crate::handlers::tests::paid_inputs(
             vec![crate::auth::ActSpend {
@@ -3066,4 +3194,117 @@ async fn local_cpu_wiring_attests_and_checks_the_catalog_weights() {
             .await
             .is_err()
     );
+}
+
+/// **A shutdown ends the paid requests it still serves and settles each as
+/// its deadline would have.** Once the drain ends what is left
+/// (`LiveSpends::drain`), a stream whose engine holds its answer open, its
+/// client still reading, ends early: charged what the same stream ended at
+/// its deadline is charged, its refund handed over in band, and no `[DONE]`.
+/// A request that declares a cached prefix, still waiting for its engine's
+/// admission, is refused for the request fee, and so is one the shutdown
+/// ended before it was sent to any engine. Each leaves the live set once
+/// settled, so the drain returns with nothing unsettled.
+#[test]
+fn a_shutdown_ends_and_settles_the_requests_it_serves() {
+    // Signing a refund needs more stack than a test thread has.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(a_shutdown_ends_and_settles())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn a_shutdown_ends_and_settles() {
+    let fee = eidola_common::pricing::REQUEST_FEE_CREDITS as u128;
+    // Answered under a drain that ends what it serves `end_after` from its
+    // start, which is before the request runs: the answer, and how many
+    // spends the drain left unsettled.
+    let drained = async |router: &EngineRouter,
+                         validated: ValidatedRequest,
+                         hold: u128,
+                         end_after: Duration| {
+        let (handler, c, state, _, _) =
+            paid_handler_for(router, validated, hold, MAX_REQUEST_DURATION).await;
+        let drain = tokio::spawn({
+            let live = state.live_spends.clone();
+            async move {
+                let now = tokio::time::Instant::now();
+                live.drain(now + end_after, now + Duration::from_secs(5))
+                    .await
+            }
+        });
+        while end_after.is_zero() && !state.live_spends.is_ending() {
+            tokio::task::yield_now().await;
+        }
+        let (status, finished, token, body) = answered(handler, &c).await;
+        let credits = anonymous_credits::p384::scalar_to_credit::<
+            { eidola_common::spend_credentials::ACT_L },
+        >(&token.credits())
+        .unwrap();
+        let unsettled = drain.await.unwrap();
+        assert_eq!(state.live_spends.count(), 0);
+        (status, finished, credits, body, unsettled)
+    };
+    let routed = async |mode: Mode| {
+        let e = engine(Identity::of(MODEL_A)).await;
+        let router = router_for(&[&e], models());
+        router
+            .apply_placement(&[e.row(MODEL_A, DEPLOYMENT_A)])
+            .await;
+        router.probe_due().await;
+        e.set_mode(mode);
+        (e, router)
+    };
+    let plain = || request(MODEL_A, None, true);
+    let plain_hold =
+        crate::handlers::tests::worst_case_cost(plain().request(), &catalog_model()).unwrap();
+
+    // A stream its engine holds open.
+    let (a, router) = routed(Mode::Hold).await;
+    let (status, finished, at_deadline, _) =
+        paid_request_for(&router, plain(), plain_hold, Duration::from_millis(500)).await;
+    assert_eq!(status, 200);
+    assert!(!finished);
+    assert!(at_deadline < CREDITS, "charged for what it held");
+    let (status, finished, credits, body, unsettled) =
+        drained(&router, plain(), plain_hold, Duration::from_millis(500)).await;
+    assert_eq!(status, 200);
+    assert!(!finished, "an ended stream is no finished answer");
+    assert_eq!(body["object"], "eidola.chat.completion.metadata");
+    assert_eq!(credits, at_deadline, "charged as at its deadline");
+    assert_eq!(unsettled, 0);
+    a.state.release.notify_waiters();
+
+    // A declared prefix its engine has not admitted.
+    let (b, router) = routed(Mode::Stall).await;
+    let declared = declared_request(&key_text(3));
+    let hold =
+        crate::handlers::tests::worst_case_cost(declared.request(), &catalog_model()).unwrap();
+    let (status, finished, credits, body, unsettled) =
+        drained(&router, declared, hold, Duration::from_millis(500)).await;
+    assert_eq!(status, 503);
+    assert!(!finished);
+    assert_eq!(body["error"]["type"], "service_unavailable");
+    assert_eq!(credits, CREDITS - fee, "charged the fee alone");
+    assert_eq!(unsettled, 0);
+    b.state.release.notify_waiters();
+
+    // Ended before it was sent.
+    let (c, router) = routed(Mode::Serve).await;
+    let (status, finished, credits, body, unsettled) =
+        drained(&router, plain(), plain_hold, Duration::ZERO).await;
+    assert_eq!(status, 503);
+    assert!(!finished);
+    assert_eq!(body["error"]["type"], "service_unavailable");
+    assert_eq!(credits, CREDITS - fee, "charged the fee alone");
+    assert_eq!(unsettled, 0);
+    assert!(c.chats().is_empty(), "no engine was asked");
 }

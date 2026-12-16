@@ -10,7 +10,7 @@
       "name": "",
       "identifier": "UNLICENSED"
     },
-    "version": "0.1.0"
+    "version": "0.0.0"
   },
   "servers": [
     {
@@ -359,7 +359,17 @@
             }
           },
           "503": {
-            "description": "Credential issuance not configured, or the named issuer key is not the current issuing key yet; try again",
+            "description": "Credential issuance not configured, the named issuer key is not the current issuing key yet, or the service is at capacity checking issuance requests (with `Retry-After`); nothing was debited, try again",
+            "headers": {
+              "Retry-After": {
+                "schema": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                },
+                "description": "Seconds to wait before trying again, sent when the service refused for load"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {

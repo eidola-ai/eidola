@@ -531,9 +531,10 @@ pub mod metrics {
     /// Engine streams that failed after they opened, by `model` and
     /// `reason`: `silent` (nothing for the idle limit), `read` (the
     /// connection broke), `not_utf8`, `unknown_event`, `unparsed_chunk` (a
-    /// chunk this gateway cannot read), `error_event` (the node's own error
-    /// frame), or `incomplete` (the body ended without `[DONE]`). Each is
-    /// also counted against the engine's health.
+    /// chunk this gateway cannot read), `oversized_event` (an event past
+    /// `engine_router::MAX_STREAM_EVENT_BYTES`), `error_event` (the node's
+    /// own error frame), or `incomplete` (the body ended without `[DONE]`).
+    /// Each is also counted against the engine's health.
     pub static ENGINE_STREAM_FAILURES: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("engine.stream.failures")
@@ -545,8 +546,9 @@ pub mod metrics {
     /// (an authorization not made under an accepted key for the request
     /// presented), `key_retired` (the named key no longer accepts
     /// spends, or is not held), `key_pending` (the named key's issue window
-    /// has not opened), `unconfigured` (no authorization keys), `invalid` (a
-    /// malformed request), or `failed` (anything else).
+    /// has not opened), `unconfigured` (no authorization keys), `overloaded`
+    /// (refused for load before it was signed), `invalid` (a malformed
+    /// request), or `failed` (anything else).
     pub static CREDENTIAL_ISSUANCE: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()
             .u64_counter("credentials.issuance")

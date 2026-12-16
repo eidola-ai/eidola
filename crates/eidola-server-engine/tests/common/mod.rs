@@ -396,10 +396,19 @@ impl TestNode {
     }
 
     pub async fn serve(node: eidola_server_engine::Node) -> TestNode {
+        Self::serve_with_write_stall(node, eidola_server_engine::http::WRITE_STALL_DEADLINE).await
+    }
+
+    /// [`TestNode::serve`], failing connections whose writes stall for `write_stall`.
+    pub async fn serve_with_write_stall(
+        node: eidola_server_engine::Node,
+        write_stall: Duration,
+    ) -> TestNode {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let router = node.router;
         let weights = node.weights_hash;
+        let listener = eidola_server_engine::http::Listener::new(listener, write_stall);
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });

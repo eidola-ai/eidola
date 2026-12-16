@@ -125,9 +125,20 @@ pub fn embed_blocks(markdown: &str, embeds: &EmbedMap) -> Vec<EmbedBlock> {
     if embeds.is_empty() || !markdown.contains("{{") {
         return Vec::new();
     }
-    let tree = crate::parser::parse(markdown);
+    embed_blocks_in_tree(markdown, &crate::parser::parse(markdown), embeds)
+}
+
+/// [`embed_blocks`] over `tree`, the parse of `markdown`.
+pub fn embed_blocks_in_tree(
+    markdown: &str,
+    tree: &[crate::syntax::SyntaxNode],
+    embeds: &EmbedMap,
+) -> Vec<EmbedBlock> {
+    if embeds.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    for node in &tree {
+    for node in tree {
         if !matches!(node.kind, crate::syntax::NodeKind::Paragraph) {
             continue;
         }

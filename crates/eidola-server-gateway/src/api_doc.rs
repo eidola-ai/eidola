@@ -16,7 +16,10 @@ use crate::types::{ChatCompletionChunk, ChunkChoice, ChunkDelta};
     info(
         title = "Eidola API",
         description = "Privacy-transparent AI proxy API with inline verification metadata",
-        version = "0.1.0",
+        // The API is not versioned with releases: 0.0.0 is a placeholder. A
+        // release version here would change this server's image with every
+        // client release (scripts/check-server-crate-versions.py).
+        version = "0.0.0",
         license(identifier = "UNLICENSED"),
     ),
     servers(

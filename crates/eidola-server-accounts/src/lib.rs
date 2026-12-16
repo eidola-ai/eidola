@@ -63,6 +63,8 @@ pub struct AppStateInner {
     /// The database's state as this process last found it, shared by the
     /// health check and the webhook route.
     pub database: Arc<DatabaseHealth>,
+    /// Where issuance proofs are checked, off the async workers.
+    pub proof_checks: credentials::ProofChecks,
 }
 
 impl AppState {
@@ -85,6 +87,7 @@ impl AppState {
                 issuance_key,
                 webhooks,
                 database,
+                proof_checks: credentials::ProofChecks::default(),
             }),
         })
     }

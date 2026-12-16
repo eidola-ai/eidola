@@ -1627,10 +1627,9 @@ impl Inner {
             // `usage` at all: a billed route settles from the refund the server
             // hands back, and a zero-spend route settles nothing. So the honest
             // rule here is the pass-through one: ask exactly when the caller
-            // asked, on every route kind. (A billed route gets a usage chunk
-            // regardless, because the Eidola server forces `include_usage`
-            // upstream for its own refunds — asking or not asking changes
-            // nothing there.)
+            // asked, on every route kind. (The Eidola server sends its usage
+            // chunk regardless, for its own settlement; the relay passes it on
+            // only to a caller that asked, [`Relay::Billed`].)
             stream && request.include_usage,
             // **No prefix-cache key, ever.** A proxied request has no lineage
             // — no space, no participant — for an app-minted key to be scoped
@@ -2590,9 +2589,16 @@ impl Inner {
             let mut read_error: Option<AppError> = None;
             // The refund the upstream closed the stream with, if it sent one.
             let mut inline_refund: Option<Value> = None;
-            // The prompt tokens the stream's usage reported, read only for a
-            // keyed request, whose answered prompt may be an anchor.
+            // The prompt tokens the stream's usage reported: a keyed request's
+            // answered prompt may be an anchor. Read before the caller's filter,
+            // which may keep the usage chunk from the caller.
             let mut prompt_tokens: Option<i64> = None;
+            // How this route's events are read and filtered ([`Relay`]), and
+            // what the stream said of its own end: `[DONE]`, and a finish
+            // reason on any choice.
+            let relay = Relay::of(&route);
+            let mut done = false;
+            let mut names_finish = false;
             // **The caller has gone, and what that ends depends on what is owed.**
             // A spending route's refund arrives at the *end* of the stream, so the
             // upstream is drained to reach it — delivery is what a vanished caller
@@ -2602,11 +2608,10 @@ impl Inner {
             // than because the upstream had. The Record says which.
             let mut read_ended_early = false;
             let settling = spend.is_some();
-            // A direct engine's stream is read strictly, as the gateway reads
-            // a node's (`whole_answer::node_event`): whole only once it says
-            // `[DONE]`.
-            let mut engine_done = false;
-            let mut engine_failed = false;
+            // An event this route's reader could not read (a direct engine's
+            // `event: error`, or a block a node does not write): the stream
+            // failed there, and nothing after it is forwarded.
+            let mut unreadable_event = false;
             loop {
                 // **The caller is watched while nothing arrives**, or a silent
                 // upstream would hold this read — and the connection and engine
@@ -2639,6 +2644,10 @@ impl Inner {
                 };
                 let bytes = match chunk {
                     Ok(bytes) => bytes,
+                    // The answer ended at `[DONE]`; what failed was the read of
+                    // what follows it (the last frame's padding), and the
+                    // caller has its whole answer.
+                    Err(_) if done => break,
                     Err(e) => {
                         read_error = Some(if route.engine.is_some() && e.is_timeout() {
                             // A node's request ran out its whole-exchange
@@ -2664,7 +2673,7 @@ impl Inner {
                         oversized = true;
                         break;
                     }
-                    let mut event: Vec<u8> = buf.drain(..pos).collect();
+                    let event: Vec<u8> = buf.drain(..pos).collect();
                     let terminator: Vec<u8> = buf.drain(..boundary_len).collect();
                     // Recorded event by event, so the server's stream padding is
                     // counted rather than kept (`RecordedBody::push_event`). It is
@@ -2672,40 +2681,35 @@ impl Inner {
                     // is no network observer for it to hide anything from, and
                     // every server-sent-events reader already ignores it.
                     raw.push_event(&event, &terminator);
-                    if route.engine.is_some() {
-                        use crate::whole_answer::NodeEvent;
-                        match crate::whole_answer::node_event(
-                            &event,
-                            &terminator,
-                            &route.backend_id,
-                        ) {
-                            Ok(None) => {}
-                            Ok(Some(NodeEvent::Done)) => engine_done = true,
-                            Ok(Some(NodeEvent::Json(chunk))) => {
-                                match engine_chunk(chunk, request.include_usage) {
-                                    Some(chunk) => event = format!("data: {chunk}").into_bytes(),
-                                    None => continue,
-                                }
-                            }
-                            Err(e) => {
-                                read_error = Some(e);
-                                engine_failed = true;
-                                break;
-                            }
+                    // **Read for this app first, filtered for the caller
+                    // second**: the refund and the usage are taken from every
+                    // event, including the ones the caller is not sent.
+                    let relayed = match relay.event(
+                        &event,
+                        &terminator,
+                        request.include_usage,
+                        &route.canonical,
+                        &route.backend_id,
+                    ) {
+                        Ok(relayed) => relayed,
+                        Err(e) => {
+                            read_error = Some(e);
+                            unreadable_event = true;
+                            break;
                         }
+                    };
+                    done |= relayed.done;
+                    names_finish |= relayed.names_finish;
+                    if relayed.refund.is_some() {
+                        inline_refund = relayed.refund;
                     }
-                    if route.cache.is_some()
-                        && let Some(tokens) = usage_prompt_tokens(&event)
-                    {
-                        prompt_tokens = Some(tokens);
+                    if relayed.prompt_tokens.is_some() {
+                        prompt_tokens = relayed.prompt_tokens;
                     }
-                    let (mut out, refund) = forward_sse_event(&event, &route.canonical);
-                    if refund.is_some() {
-                        inline_refund = refund;
-                    }
+                    // Still read when there is nobody to send it to, because
+                    // the refund is in here somewhere.
+                    let Some(mut out) = relayed.out else { continue };
                     if downstream_gone {
-                        // Still parsed, because the refund is in here somewhere;
-                        // no longer sent, because there is nobody to send it to.
                         continue;
                     }
                     out.extend_from_slice(&terminator);
@@ -2738,7 +2742,7 @@ impl Inner {
                 // the same read, which the drain would otherwise have taken whole —
                 // is refused before it (`oversized`). The residual overshoot is a
                 // single transport chunk, the transport's own bound rather than ours.
-                if engine_failed {
+                if unreadable_event {
                     break;
                 }
                 if oversized || crate::peer_read::event_past_ceiling(None, buf.len()) {
@@ -2756,41 +2760,58 @@ impl Inner {
                     break;
                 }
             }
-            // A node's stream that ended before `[DONE]` is a failed one.
-            if route.engine.is_some() && read_error.is_none() && !read_ended_early && !engine_done {
-                read_error = Some(crate::whole_answer::stream_ended_unfinished());
-            }
-            // Whatever is left is a partial event; forward it so a downstream
-            // parser sees exactly the bytes the upstream sent — through the same
-            // door, because this send can fail for the same reason and its failure
-            // is the same fact: an unterminated tail nobody received is not a
-            // complete delivery, and discarding the result sealed the row as one.
-            if !buf.is_empty() && !engine_failed {
+            // Whatever is left is a partial event. Its refund is still the
+            // credential's successor, so it is taken; the bytes reach the caller
+            // only below, where the stream turns out to be whole.
+            let mut tail = None;
+            if !buf.is_empty() && !unreadable_event {
                 raw.push_event(&buf, &[]);
                 let (out, refund) = forward_sse_event(&buf, &route.canonical);
                 if refund.is_some() {
                     inline_refund = refund;
                 }
-                deliver(&sender, ProxyStreamEvent::Chunk(out), &mut downstream_gone).await;
+                tail = Some(out);
             }
-
-            // **A direct engine's stream that failed after the head went out
-            // ends with the failure said**, as OpenAI's streams fail: an error
-            // event classified as the same failure before the head would be
-            // (`error_answer`), so a tool never takes an answer cut short — by
-            // the engine's `event: error`, a bound, an unreadable block or an
-            // end before `[DONE]` — for a whole one.
-            if route.engine.is_some()
-                && !downstream_gone
-                && let Some(error) = &read_error
-            {
-                let event = crate::proxy::http::error_answer(error).as_event();
-                deliver(
-                    &sender,
-                    ProxyStreamEvent::Chunk(event),
-                    &mut downstream_gone,
-                )
-                .await;
+            // The read reached the upstream's own end only if nothing stopped it
+            // — neither the caller's departure nor a failure.
+            let read_to_end = !read_ended_early && read_error.is_none();
+            // **A stream that ended without saying it was over is a failed one**
+            // ([`Relay::finished`]): the Eidola server closes a stream it cut
+            // short with its metadata event and no `[DONE]`, and a clean end of
+            // the body after partial content is otherwise indistinguishable
+            // from an answer.
+            if read_to_end && !relay.finished(done, names_finish) {
+                read_error = Some(crate::whole_answer::stream_ended_unfinished());
+            }
+            match &read_error {
+                // **A stream that failed after the head went out ends with the
+                // failure said**, as OpenAI's streams fail: an error event
+                // classified as the same failure before the head would be
+                // (`error_answer`), so a tool never takes an answer cut short —
+                // by the upstream, a transport failure, a bound or an unreadable
+                // event — for a whole one. No `[DONE]` follows it, and the
+                // unterminated tail is not sent ahead of it, where it would run
+                // into the error event's own line.
+                Some(error) => {
+                    let event = crate::proxy::http::error_answer(error).as_event();
+                    deliver(
+                        &sender,
+                        ProxyStreamEvent::Chunk(event),
+                        &mut downstream_gone,
+                    )
+                    .await;
+                }
+                // A whole stream's unterminated tail is forwarded so a downstream
+                // parser sees the bytes the upstream sent — except the Eidola
+                // server's, whose events the caller is sent only once they are
+                // whole events ([`Relay::Billed`]).
+                None => {
+                    if let Some(out) = tail
+                        && relay != Relay::Billed
+                    {
+                        deliver(&sender, ProxyStreamEvent::Chunk(out), &mut downstream_gone).await;
+                    }
+                }
             }
             // **The in-band token first, recovery only for its absence.** The
             // server closes an Eidola stream with a metadata event carrying the
@@ -2799,12 +2820,11 @@ impl Inner {
             // [`forward_sse_event`].
             self.settle_proxy_refund(&db_conn, &mut spend, &route, inline_refund.as_ref())
                 .await;
-            // The read reached the upstream's own end only if nothing stopped it
-            // — neither the caller's departure nor a failure.
-            let read_to_end = !read_ended_early && read_error.is_none();
-            // A stream read to its end is an answer whatever the caller saw of
-            // it: the engine computed and holds the prompt either way.
-            if read_to_end {
+            // **Only a whole answer is bookkept as one**: a stream that said it
+            // finished is an answer whatever the caller saw of it (the engine
+            // computed and holds the prompt either way), and one that did not
+            // leaves its lineage where it was.
+            if read_error.is_none() && !read_ended_early {
                 note_proxy_answer(&route, &request, &body, prompt_tokens);
             }
             self.record_proxy_request(
@@ -2947,12 +2967,167 @@ fn note_proxy_answer(
     );
 }
 
-/// The prompt tokens an SSE event's `usage` reports, if it carries one.
-fn usage_prompt_tokens(event: &[u8]) -> Option<i64> {
-    let text = std::str::from_utf8(event).ok()?;
-    let data = crate::sse_event_data(text)?;
-    let value: Value = serde_json::from_str(data.trim_start()).ok()?;
-    value.get("usage")?.get("prompt_tokens")?.as_i64()
+/// How a streaming route's events are read, and what of them its caller is
+/// sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Relay {
+    /// A direct engine: read strictly, as the gateway reads a node
+    /// ([`crate::whole_answer::node_event`]), and whole only once it says
+    /// `[DONE]`. Its chunks reach the caller as the gateway forwards them
+    /// ([`engine_chunk`]).
+    Engine,
+    /// The Eidola gateway, the route that bills. **Its stream carries two
+    /// things that are this app's, not the caller's**: the terminal metadata
+    /// event (`eidola.chat.completion.metadata`, Eidola's own object with no
+    /// `choices`, carrying the refunds), which the caller is never sent, and
+    /// the usage chunk the server sends whether or not it was asked, which
+    /// the caller is sent only when it asked (`stream_options.include_usage`).
+    Billed,
+    /// Any other backend: its events pass through, the model named as the
+    /// caller named it.
+    Plain,
+}
+
+/// One upstream event as the relay read it.
+#[derive(Debug, Default)]
+struct RelayedEvent {
+    /// The event as the caller is sent it, without its terminator; `None`
+    /// for an event the caller is not sent.
+    out: Option<Vec<u8>>,
+    /// The `refunds` it carried, which never travel downstream.
+    refund: Option<Value>,
+    /// The prompt tokens its `usage` reported.
+    prompt_tokens: Option<i64>,
+    /// It was `[DONE]`.
+    done: bool,
+    /// A choice in it named a finish reason.
+    names_finish: bool,
+}
+
+impl Relay {
+    fn of(route: &ProxyRoute) -> Self {
+        if route.engine.is_some() {
+            Relay::Engine
+        } else if route.pricing.is_some() {
+            Relay::Billed
+        } else {
+            Relay::Plain
+        }
+    }
+
+    /// Whether a stream that ended on its own said it was over: `[DONE]` from
+    /// a node, as the gateway requires of one, and from any other backend
+    /// `[DONE]` or a finish reason — the rule the app's own turns hold every
+    /// such stream to ([`crate::whole_answer::Strictness::Lenient`]).
+    fn finished(self, done: bool, names_finish: bool) -> bool {
+        match self {
+            Relay::Engine => done,
+            Relay::Billed | Relay::Plain => done || names_finish,
+        }
+    }
+
+    /// Read one complete event (`terminator` is the boundary that ended
+    /// it): what it tells this app, taken before anything is filtered, and
+    /// what of it the caller is sent. An error is an event a node does not
+    /// write, which fails the stream.
+    fn event(
+        self,
+        event: &[u8],
+        terminator: &[u8],
+        include_usage: bool,
+        canonical: &str,
+        backend_id: &str,
+    ) -> Result<RelayedEvent, AppError> {
+        use crate::whole_answer::NodeEvent;
+        let parsed = match self {
+            Relay::Engine => crate::whole_answer::node_event(event, terminator, backend_id)?,
+            Relay::Billed | Relay::Plain => lenient_event(event),
+        };
+        let json = match parsed {
+            // Padding, comments and anything that is not JSON go through as
+            // they came.
+            None => {
+                return Ok(RelayedEvent {
+                    out: Some(event.to_vec()),
+                    ..RelayedEvent::default()
+                });
+            }
+            Some(NodeEvent::Done) => {
+                return Ok(RelayedEvent {
+                    out: Some(event.to_vec()),
+                    done: true,
+                    ..RelayedEvent::default()
+                });
+            }
+            Some(NodeEvent::Json(json)) => json,
+        };
+        let prompt_tokens = json
+            .get("usage")
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(Value::as_i64);
+        let names_finish = json
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| {
+                choices
+                    .iter()
+                    .any(|c| c.get("finish_reason").is_some_and(|r| !r.is_null()))
+            });
+        let (out, refund) = match self {
+            Relay::Engine => match engine_chunk(json, include_usage) {
+                Some(chunk) => {
+                    let (out, refund) =
+                        forward_sse_event(format!("data: {chunk}").as_bytes(), canonical);
+                    (Some(out), refund)
+                }
+                None => (None, None),
+            },
+            Relay::Billed => {
+                let (out, refund) = forward_sse_event(event, canonical);
+                (
+                    gateway_event_for_caller(&json, include_usage).then_some(out),
+                    refund,
+                )
+            }
+            Relay::Plain => {
+                let (out, refund) = forward_sse_event(event, canonical);
+                (Some(out), refund)
+            }
+        };
+        Ok(RelayedEvent {
+            out,
+            refund,
+            prompt_tokens,
+            done: false,
+            names_finish,
+        })
+    }
+}
+
+/// An event of any stream but a node's: `[DONE]`, its JSON data, or `None`
+/// for one that carries neither (padding, a comment, data that is not JSON).
+fn lenient_event(event: &[u8]) -> Option<crate::whole_answer::NodeEvent> {
+    use crate::whole_answer::NodeEvent;
+    let data = crate::sse_event_data(std::str::from_utf8(event).ok()?)?;
+    let data = data.trim_start();
+    if data == "[DONE]" {
+        return Some(NodeEvent::Done);
+    }
+    serde_json::from_str(data).ok().map(NodeEvent::Json)
+}
+
+/// Whether the caller is sent one event of the Eidola server's stream
+/// ([`Relay::Billed`]): never its metadata event, and its usage chunk (empty
+/// `choices`) only when the caller asked for usage.
+fn gateway_event_for_caller(json: &Value, include_usage: bool) -> bool {
+    if json.get("object").and_then(Value::as_str) == Some(crate::whole_answer::METADATA_OBJECT) {
+        return false;
+    }
+    let usage_only = json
+        .get("choices")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    include_usage || !usage_only
 }
 
 /// A request body's `tools`, `messages` and completion ceiling, as the pricing
@@ -3348,7 +3523,8 @@ fn malformed_stream_answer(backend_id: &str, status: u16) -> AppError {
 ///
 /// **And the token is taken, not merely dropped.** The Eidola server closes a
 /// stream with a metadata event (`object == "eidola.chat.completion.metadata"`)
-/// carrying the refund, immediately before `[DONE]` — and it sends that event
+/// carrying the refund, immediately before `[DONE]` (and with no `[DONE]` after
+/// it when it cut the stream short) — and it sends that event
 /// *even when its own best-effort persistence of the token failed*, which is
 /// exactly the case where the recovery endpoint can never answer. Discarding
 /// the token and asking recovery for it would then strand the credential in
@@ -3748,6 +3924,71 @@ mod tests {
         assert!(!text.contains("material"), "{text}");
         assert!(text.contains(r#""model":"m@acme""#), "{text}");
         assert_eq!(refund.expect("the refunds")[0]["refund"], "material");
+    }
+
+    /// One event through `relay`, terminated as an SSE event is.
+    fn relayed(relay: Relay, event: &str, include_usage: bool) -> RelayedEvent {
+        relay
+            .event(event.as_bytes(), b"\n\n", include_usage, "m@acme", "acme")
+            .expect("a readable event")
+    }
+
+    #[test]
+    fn a_billed_stream_keeps_its_own_events_from_the_caller_after_reading_them() {
+        // The metadata event: its refund is taken, and the caller is sent
+        // nothing of it.
+        let metadata = relayed(
+            Relay::Billed,
+            r#"data: {"object":"eidola.chat.completion.metadata","id":"x","privacy":{},"refunds":[{"refund":"r","issuer_key_id":"ab"}]}"#,
+            true,
+        );
+        assert!(metadata.out.is_none());
+        assert_eq!(metadata.refund.expect("the refunds")[0]["refund"], "r");
+
+        // The usage chunk: its counts are read either way, and it reaches only
+        // a caller that asked.
+        let usage = r#"data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":2}}"#;
+        let unasked = relayed(Relay::Billed, usage, false);
+        assert!(unasked.out.is_none());
+        assert_eq!(unasked.prompt_tokens, Some(7));
+        let asked = relayed(Relay::Billed, usage, true);
+        assert!(asked.out.is_some());
+        assert_eq!(asked.prompt_tokens, Some(7));
+        // Another backend's events are its own and pass through.
+        assert!(relayed(Relay::Plain, usage, false).out.is_some());
+
+        // The stream's own word on its end.
+        let done = relayed(Relay::Billed, "data: [DONE]", false);
+        assert!(done.done && done.out.as_deref() == Some(&b"data: [DONE]"[..]));
+        let finish = relayed(
+            Relay::Billed,
+            r#"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+            false,
+        );
+        assert!(finish.names_finish && !finish.done && finish.out.is_some());
+        let delta = relayed(
+            Relay::Billed,
+            r#"data: {"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
+            false,
+        );
+        assert!(!delta.names_finish && delta.out.is_some());
+        // Padding reaches the caller as it came.
+        assert_eq!(
+            relayed(Relay::Billed, ": pad", false).out.as_deref(),
+            Some(&b": pad"[..])
+        );
+    }
+
+    #[test]
+    fn a_stream_is_finished_only_by_what_its_route_reads_as_an_end() {
+        for relay in [Relay::Billed, Relay::Plain] {
+            assert!(relay.finished(true, false));
+            assert!(relay.finished(false, true));
+            assert!(!relay.finished(false, false), "{relay:?}");
+        }
+        // A node's finish reason is the engine's; the stream may still fail.
+        assert!(Relay::Engine.finished(true, false));
+        assert!(!Relay::Engine.finished(false, true));
     }
 
     #[test]

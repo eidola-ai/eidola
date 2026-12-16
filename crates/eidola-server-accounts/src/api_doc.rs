@@ -10,7 +10,10 @@ use utoipa::{Modify, OpenApi};
     info(
         title = "Eidola Account API",
         description = "Accounts, purchases, balances and issuance authorizations",
-        version = "0.1.0",
+        // The API is not versioned with releases: 0.0.0 is a placeholder. A
+        // release version here would change this server's image with every
+        // client release (scripts/check-server-crate-versions.py).
+        version = "0.0.0",
         license(identifier = "UNLICENSED"),
     ),
     servers(

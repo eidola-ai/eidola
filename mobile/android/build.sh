@@ -38,6 +38,10 @@ fi
 test -f "$BUNDLE/index.html" || { echo "$BUNDLE has no index.html" >&2; exit 1; }
 # The digest tool refuses a file the shell would not serve; it prints the digest the shell will show.
 DIGEST="$(python3 "$HERE/../tools/bundle_digest.py" "$BUNDLE")"
+# The release version, from the workspace's Cargo.toml; the manifest's own values are placeholders.
+VERSION_NAME="$(python3 "$HERE/../../scripts/workspace-version.py")"
+VERSION_CODE="$(python3 "$HERE/../../scripts/workspace-version.py" --android-version-code)"
+VERSION=(--version-name "$VERSION_NAME" --version-code "$VERSION_CODE" --replace-version)
 
 W="$OUT/stage"
 rm -rf "$W" && mkdir -p "$W/dex"
@@ -52,7 +56,7 @@ for f in $(cd "$HERE/res" && find . -type f | LC_ALL=C sort); do
   "$BT/aapt2" compile -o "$W/res" "$HERE/res/$f"
 done
 "$BT/aapt2" link -o "$W/base.apk" --manifest "$HERE/AndroidManifest.xml" -I "$ANDROID_JAR" \
-  --min-sdk-version "$MIN_SDK" --target-sdk-version 36 --no-compress "${DEBUG_MODE[@]}" \
+  --min-sdk-version "$MIN_SDK" --target-sdk-version 36 --no-compress "${VERSION[@]}" "${DEBUG_MODE[@]}" \
   $(find "$W/res" -name '*.flat' | LC_ALL=C sort)
 
 # 2. Kotlin to classes, against android.jar only (no JDK classes).
@@ -86,7 +90,7 @@ if $AAB; then
   #  path, which is the checkout's location (the binary table the APK carries has no such field).
   "$BT/aapt2" link --proto-format --exclude-sources -o "$W/base-proto.apk" \
     --manifest "$HERE/AndroidManifest.xml" -I "$ANDROID_JAR" --min-sdk-version "$MIN_SDK" \
-    --target-sdk-version 36 --no-compress \
+    --target-sdk-version 36 --no-compress "${VERSION[@]}" \
     $(find "$W/res" -name '*.flat' | LC_ALL=C sort)
   python3 "$HERE/tools/aab_module.py" "$W/base.zip" "$W/base-proto.apk" "$W/dex/classes.dex" "$BUNDLE"
   rm -f "$W/deflated.aab"

@@ -3133,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-app-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anonymous-credits",
  "base64 0.23.1",
@@ -3203,7 +3203,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-apple"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "plist",
  "serde",
@@ -3215,7 +3215,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-attestation"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3275,7 +3275,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "eidola-app-core",
@@ -3382,7 +3382,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eidola-app-core",
  "eidola-common",
@@ -3411,7 +3411,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-gui-common"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eidola-app-core",
  "eidola-i18n",
@@ -3432,7 +3432,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-i18n"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fluent-bundle",
  "fluent-syntax",
@@ -3441,7 +3441,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-input-mirror"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3467,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-mobile"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.23.1",
  "eidola-app-core",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-notepad"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs 7.0.0",
  "eidola-app-core",
@@ -3643,17 +3643,22 @@ dependencies = [
 name = "eidola-telemetry"
 version = "0.0.0"
 dependencies = [
+ "hex",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "reqwest",
  "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
  "tracing-subscriber",
 ]
 
 [[package]]
 name = "eidola-theme"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eidola-app-core",
  "gpui-component",
@@ -3681,7 +3686,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-tor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arti-client",
  "eidola-tls",
@@ -3701,7 +3706,7 @@ dependencies = [
 
 [[package]]
 name = "eidola-www"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "merman",
  "pulldown-cmark 0.13.6",
@@ -4582,7 +4587,7 @@ checksum = "0b32dfe1fdfc0bbde1f22a5da25355514b5e450c33a6af6770884c8750aedfbc"
 
 [[package]]
 name = "generate-openapi"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "eidola-server-accounts",
  "eidola-server-gateway",
@@ -4996,7 +5001,7 @@ dependencies = [
 
 [[package]]
 name = "gpui-markdown-editor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "gpui-component",
  "gpui-kit-assets",
@@ -7139,7 +7144,7 @@ dependencies = [
 
 [[package]]
 name = "measure-enclave"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -7480,7 +7485,7 @@ dependencies = [
 
 [[package]]
 name = "mobile-licences"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
 ]
@@ -10077,7 +10082,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "release-tool"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "argon2",
@@ -12032,7 +12037,7 @@ dependencies = [
 
 [[package]]
 name = "tinfoil-shim-mock"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "axum",

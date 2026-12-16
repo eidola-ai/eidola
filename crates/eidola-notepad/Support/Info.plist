@@ -24,10 +24,15 @@
 	<string>Eidola Notepad</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
+	<!--
+		Both versions are filled in when the bundle is assembled, from the
+		workspace version in Cargo.toml (scripts/workspace-version.py); 0.0.0
+		is a placeholder and never a release.
+	-->
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.0.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>0.0.0</string>
 	<!--
 		The document types are what make the app a target for Markdown and
 		plain-text files: Finder's Open With, a file dropped on the Dock icon,

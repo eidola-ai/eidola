@@ -17,7 +17,10 @@
 //! exporters and providers, and holds the one rule by which any server
 //! exports a trace ([`trace`]).
 
+mod deployment;
+
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 use opentelemetry::KeyValue;
@@ -74,6 +77,7 @@ pub struct OtlpConfig {
     /// the variable.
     headers: HashMap<String, String>,
     service_name: String,
+    deployment: Option<[KeyValue; 3]>,
     timeouts: Timeouts,
 }
 
@@ -88,11 +92,23 @@ pub struct Timeouts {
 impl OtlpConfig {
     /// The configuration `lookup` describes, or `None` when it names no
     /// endpoint. `lookup` answers for one variable name, already prefixed;
-    /// `default_service_name` stands when `OTEL_SERVICE_NAME` is unset or
-    /// empty.
+    /// `default_service_name` is the binary's fixed container name. It also
+    /// supplies the service name when `OTEL_SERVICE_NAME` is unset or empty.
     pub fn read(
         lookup: impl Fn(&str) -> Option<String>,
         default_service_name: &str,
+    ) -> Option<Self> {
+        Self::read_from(
+            lookup,
+            default_service_name,
+            Path::new("/tinfoil/config.json"),
+        )
+    }
+
+    fn read_from(
+        lookup: impl Fn(&str) -> Option<String>,
+        default_service_name: &str,
+        config_path: &Path,
     ) -> Option<Self> {
         let endpoint =
             lookup(opentelemetry_otlp::OTEL_EXPORTER_OTLP_ENDPOINT).filter(|s| !s.is_empty())?;
@@ -117,6 +133,7 @@ impl OtlpConfig {
             endpoint,
             headers,
             service_name,
+            deployment: deployment::attributes(config_path, default_service_name),
             timeouts,
         })
     }
@@ -137,9 +154,10 @@ impl OtlpConfig {
         }
     }
 
-    /// The resource every provider carries: the service name, the SDK's own
-    /// attributes, and `attributes` (such as `service.instance.id`, for a
-    /// service that runs as several processes).
+    /// Every provider carries the service name, the SDK's own attributes,
+    /// and caller-supplied attributes such as `service.instance.id`. When the
+    /// measured Tinfoil config identifies this container, also carry the image
+    /// pin (`service.version`), repository reference and deployment digest.
     ///
     /// Built empty, not from `Resource::builder()`, whose detectors read
     /// `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`; the SDK's own
@@ -151,6 +169,7 @@ impl OtlpConfig {
             ))
             .with_service_name(self.service_name.clone())
             .with_attributes(attributes)
+            .with_attributes(self.deployment.iter().flatten().cloned())
             .build()
     }
 

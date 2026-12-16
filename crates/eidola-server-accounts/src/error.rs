@@ -49,6 +49,10 @@ pub enum ServerError {
     TermsAcceptanceRequired { message: String },
     /// Service unavailable (503).
     ServiceUnavailable(String),
+    /// At capacity for this work, and refused before doing any (503, with
+    /// [`RETRY_AFTER_SECS`] in `Retry-After`). Load, not an incident: not
+    /// logged.
+    Overloaded(String),
     /// A network error talking to the payment provider (502).
     Network(String),
     /// The payment provider's answer could not be read (502).
@@ -87,7 +91,7 @@ impl ServerError {
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict { .. } => StatusCode::CONFLICT,
             Self::TermsAcceptanceRequired { .. } => StatusCode::PRECONDITION_REQUIRED,
-            Self::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ServiceUnavailable(_) | Self::Overloaded(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Network(_) | Self::Parse(_) => StatusCode::BAD_GATEWAY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -106,6 +110,7 @@ impl ServerError {
                 ErrorResponse::new(message, "terms_acceptance_required")
             }
             Self::ServiceUnavailable(message) => ErrorResponse::new(message, "service_unavailable"),
+            Self::Overloaded(message) => ErrorResponse::new(message, "overloaded"),
             Self::Network(message) | Self::Parse(message) => {
                 ErrorResponse::new(message, "upstream_error")
             }
@@ -128,6 +133,7 @@ impl std::fmt::Display for ServerError {
                 write!(f, "terms acceptance required: {message}")
             }
             Self::ServiceUnavailable(message) => write!(f, "service unavailable: {message}"),
+            Self::Overloaded(message) => write!(f, "overloaded: {message}"),
             Self::Network(message) => write!(f, "network error: {message}"),
             Self::Parse(message) => write!(f, "parse error: {message}"),
             Self::Internal(message) => write!(f, "internal error: {message}"),
@@ -137,13 +143,26 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
-/// A 5xx is logged, as the incident it should be; a refusal is not. A log line
-/// per refusal would be a timestamped record of each account's requests, and
+/// How long an [`ServerError::Overloaded`] refusal asks its client to wait
+/// before trying again, in seconds: fixed, so it says nothing about the load.
+pub const RETRY_AFTER_SECS: u32 = 1;
+
+/// A 5xx is logged, as the incident it should be; a refusal, including one
+/// for load ([`ServerError::Overloaded`]), is not. A log line per refusal
+/// would be a timestamped record of each account's requests, and
 /// `http.server.request.duration` already counts responses by route and
 /// status.
 impl axum::response::IntoResponse for ServerError {
     fn into_response(self) -> axum::response::Response {
         let status = self.status_code();
+        if let Self::Overloaded(_) = self {
+            return (
+                status,
+                [(axum::http::header::RETRY_AFTER, RETRY_AFTER_SECS)],
+                axum::Json(self.to_error_response()),
+            )
+                .into_response();
+        }
         if status.is_server_error() {
             tracing::error!(status = status.as_u16(), "{self}");
         }

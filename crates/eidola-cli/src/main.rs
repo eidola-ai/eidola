@@ -2751,8 +2751,8 @@ fn choose_detected<'a>(
 /// is the app's answer, not this `eidola`'s, and that is said every time.
 ///
 /// **Matching versions are not a matching build.** A version names a release;
-/// two binaries built from different commits report the same one, and today
-/// every source build reports `0.1.0`. Their expected claims and their
+/// two binaries built from different commits report the same one, as every
+/// commit between two version bumps does. Their expected claims and their
 /// embedded trust roots can differ regardless, which is exactly what the
 /// verdict is computed from — so suppressing the note when the numbers agree
 /// would present the app's answer as one this build had reached, on the
@@ -5251,6 +5251,38 @@ mod tests {
         }
     }
 
+    /// Give everyone read access to each file later created in `dir`: the
+    /// ACL `chmod +a "everyone allow read,file_inherit"` sets, set through
+    /// `<sys/acl.h>` because the Nix build's sandbox runs no `chmod` that
+    /// can (its own is GNU's, without `+a`, and `/bin/chmod` is denied).
+    #[cfg(target_os = "macos")]
+    fn grant_everyone_inherited_read(dir: &std::path::Path) -> std::io::Result<()> {
+        use std::ffi::{CString, c_char, c_int, c_void};
+        use std::os::unix::ffi::OsStrExt;
+
+        unsafe extern "C" {
+            fn acl_from_text(text: *const c_char) -> *mut c_void;
+            fn acl_set_file(path: *const c_char, kind: c_int, acl: *mut c_void) -> c_int;
+            fn acl_free(obj: *mut c_void) -> c_int;
+        }
+        const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+        // `everyone` is the group with this well-known UUID and gid 12.
+        let text = c"!#acl 1\ngroup:ABCDEFAB-CDEF-ABCD-EFAB-CDEF0000000C:everyone:12:allow,file_inherit:read\n";
+        let path = CString::new(dir.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
+        // SAFETY: both strings are NUL-terminated and outlive the calls; the
+        // list `acl_from_text` returns is freed once, after it is set.
+        unsafe {
+            let acl = acl_from_text(text.as_ptr());
+            if acl.is_null() {
+                return Err(std::io::Error::last_os_error());
+            }
+            let set = acl_set_file(path.as_ptr(), ACL_TYPE_EXTENDED, acl);
+            let error = std::io::Error::last_os_error();
+            acl_free(acl);
+            if set == 0 { Ok(()) } else { Err(error) }
+        }
+    }
+
     /// An export into a folder that gives new files an access control list
     /// (here one letting everyone read them) is refused, and writes nothing:
     /// the file's owner-only mode would not be who could read the secret.
@@ -5289,12 +5321,7 @@ mod tests {
         .expect("linked");
         let shared = dir.path().join("shared");
         std::fs::create_dir(&shared).expect("the folder");
-        let granted = std::process::Command::new("chmod")
-            .args(["+a", "everyone allow read,file_inherit"])
-            .arg(&shared)
-            .status()
-            .expect("chmod runs");
-        assert!(granted.success(), "the folder's ACL is set");
+        grant_everyone_inherited_read(&shared).expect("the folder's ACL is set");
         let file = shared.join("kept.toml");
 
         match run_cli(
