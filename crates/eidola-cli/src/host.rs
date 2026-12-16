@@ -64,6 +64,7 @@ pub fn run(config: PathBuf, data: PathBuf, enable_proxy: bool) -> Result<(), App
         Ok(())
     });
     proxy.retire();
+    proxy.cut_retired_connections();
     core.shutdown_engines();
     result
 }

@@ -294,7 +294,7 @@ where
 {
     let service = service_fn(|request: Request<Incoming>| async move {
         let mut body = Limited::new(request.into_body(), MAX_REQUEST_BYTES);
-        let _ = tokio::time::timeout(body_read_timeout(), async {
+        let _ = crate::rt::timeout(body_read_timeout(), async {
             while let Some(Ok(_)) = body.frame().await {}
         })
         .await;
@@ -742,37 +742,39 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
         // machine — and `insufficient_quota` says that in the field a client
         // reads. The balance figures, the credential's state and the
         // provisioning queue's timing are this profile's private finances.
+        //
+        // `UncachedRetryUnfunded` answers as a plain shortfall too: its own
+        // code would tell a caller that rules out pending work that the engine
+        // refused a cached prefix.
         AppError::NoAccount
         | AppError::InsufficientBalance { .. }
         | AppError::Credential { .. }
-        | AppError::IssuerKeyRefused { .. } => (
+        | AppError::IssuerKeyRefused { .. }
+        | AppError::UncachedRetryUnfunded => (
             StatusCode::PAYMENT_REQUIRED,
             "insufficient_quota",
             Some("insufficient_quota"),
             Disclosure::Fixed("This proxy cannot fund the request."),
         ),
-        // **Funding that is on its way, not funding that is gone**: credits
-        // tied up in requests still settling, or a conversion not yet
-        // answered (`ProvisioningTimeout`), or the undeclared resend of a
-        // refused declaration, which the wallet could not pay without
-        // converting — and never does (`UncachedRetryUnfunded`). A caller
-        // told "cannot fund" for these stops asking a proxy that will pay
-        // shortly, so the code says which; the sentence names neither case,
-        // and no figure or timing.
+        // **Funding that may come, not funding that is gone**: credits tied
+        // up in requests still settling, or a conversion not yet answered.
+        // A caller told "cannot fund" stops asking a proxy that a later
+        // attempt may get paid by, so the code says which; the sentence
+        // promises nothing is on its way and carries no figure or timing.
         //
         // **Still a `402`, and with no `Retry-After`.** OpenAI clients retry a
         // `5xx` on their own within seconds, and a retry is an ordinary
-        // request that may convert account credit: after a refused
-        // declaration, that would put a conversion a fixed delay behind an
-        // engine eviction anyone able to empty the cache could time. When to
-        // ask again stays the caller's decision.
-        AppError::ProvisioningTimeout { .. } | AppError::UncachedRetryUnfunded => (
+        // request that may convert account credit: after a refused cached
+        // prefix declaration, that would put a conversion a fixed delay
+        // behind an engine eviction anyone able to empty the cache could
+        // time. When to ask again stays the caller's decision.
+        AppError::ProvisioningTimeout { .. } => (
             StatusCode::PAYMENT_REQUIRED,
             "insufficient_quota",
             Some("funding_pending"),
             Disclosure::Fixed(
-                "This proxy cannot fund the request yet; its credits are still being \
-                 settled or provisioned. Try again later.",
+                "This proxy could not fund the request this time; a later attempt may be \
+                 funded.",
             ),
         ),
         // **A precondition the reader can lift, not a server failure.** The
@@ -1191,14 +1193,11 @@ mod tests {
             assert_eq!(answer.code, Some("insufficient_quota"), "{error:?}");
             assert!(!answer.message.contains("12345") && !answer.message.contains("67890"));
         }
-        let pending = [
-            AppError::ProvisioningTimeout {
-                message: "timed out waiting for an in-flight credential refund to free \
+        let pending = [AppError::ProvisioningTimeout {
+            message: "timed out waiting for an in-flight credential refund to free \
                           67890 credits for this turn"
-                    .into(),
-            },
-            AppError::UncachedRetryUnfunded,
-        ];
+                .into(),
+        }];
         for error in pending {
             let answer = error_answer(&error);
             assert_eq!(answer.status, StatusCode::PAYMENT_REQUIRED, "{error:?}");

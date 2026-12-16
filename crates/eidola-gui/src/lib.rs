@@ -247,26 +247,43 @@ pub fn run_with(opts: LaunchOptions) {
         // runs first. The proxy is the second thing in this process a peer can
         // reach, and it can start billed work exactly as the control socket
         // can, so "everything after this is teardown" has to be true of both.
+        //
+        // Shared with the windowless signal path, which closes both before it
+        // waits for the proxy to drain; closing again here is a no-op.
         let proxy_door = stores.proxy.read(cx).handle();
+        let proxy_cut = proxy_door.clone();
         #[cfg(unix)]
-        let close_door = {
+        let close_door: std::rc::Rc<dyn Fn()> = {
             let socket = ipc::bind(&stores);
-            move || {
+            std::rc::Rc::new(move || {
                 if let Some(socket) = &socket {
                     socket.close();
                 }
                 proxy_door.retire();
-            }
+            })
         };
         #[cfg(not(unix))]
-        let close_door = move || proxy_door.retire();
+        let close_door: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || proxy_door.retire());
 
         // The *full* shutdown drains the engines — and on macOS this hook
         // is the only thing that delivers it. ⌘Q no longer reaches it (it
         // retires the app instead, keeping the engines up, which is the
         // point); the status menu's Quit and a windowless SIGTERM do. See
         // `lifecycle::install_shutdown`.
-        lifecycle::install_shutdown(&stores, bus_bridge, close_door, cx);
+        lifecycle::install_shutdown(
+            &stores,
+            bus_bridge,
+            {
+                // The quit cuts what the doors' graceful close left open:
+                // by now any drain has ended or been given up.
+                let close_door = close_door.clone();
+                move || {
+                    close_door();
+                    proxy_cut.cut_retired_connections();
+                }
+            },
+            cx,
+        );
 
         // Order matters: `cx.set_menus` snapshots the keymap when it builds
         // NSMenuItems and attaches each item's `keyEquivalent` from
@@ -315,7 +332,7 @@ pub fn run_with(opts: LaunchOptions) {
         // delivers as a signal.
         if opts.windowless {
             #[cfg(unix)]
-            lifecycle::install_signal_quit(&stores, cx).detach();
+            lifecycle::install_signal_quit(&stores, move || close_door(), cx).detach();
             return;
         }
 

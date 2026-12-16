@@ -69,15 +69,17 @@ const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis
 ///
 /// A *connection* here is usually a client that is idle rather than a request
 /// in flight: HTTP keep-alive means an editor extension, a terminal agent and a
-/// notebook kernel each hold one open between asks. So the number bounds
-/// sockets, and only sockets — what runs is bounded by
-/// [`super::work::MAX_ACTIVE_COMPLETIONS`], counted where the work runs.
+/// notebook kernel each hold one open between asks. What runs is bounded
+/// separately, by [`super::work::MAX_ACTIVE_COMPLETIONS`], counted where the
+/// work runs. What this number still bounds is the bodies being read: each
+/// request body is buffered whole before it is parsed, so the cap times
+/// `MAX_REQUEST_BYTES` is the most upload this process holds at once.
 ///
 /// **An idle connection never keeps a new one out.** At the cap the door asks
 /// the connection that has been quiet longest to leave and serves the
 /// newcomer; only when every connection has a request in hand is a newcomer
 /// turned away, and then with an answer ([`MAX_REFUSALS`]).
-pub const MAX_CONNECTIONS: usize = 64;
+pub const MAX_CONNECTIONS: usize = 32;
 
 /// How many connections may be on their way out at once, past
 /// [`MAX_CONNECTIONS`].
@@ -103,8 +105,11 @@ pub(crate) struct Tenancy {
     /// the service until its response body is dropped, which for a stream is
     /// when the stream ends.
     requests: std::sync::atomic::AtomicUsize,
-    /// When it last had none, for choosing which idle connection leaves.
-    quiet_since: Mutex<std::time::Instant>,
+    /// When its last request ended, for choosing which idle connection
+    /// leaves; `None` until one has. A connection still on its first request
+    /// may have sent it already, unread, so it is never taken for a
+    /// keep-alive: until its header timeout it counts as busy.
+    quiet_since: Mutex<Option<crate::rt::Instant>>,
     /// Set once the door has asked it to leave.
     leaving: std::sync::atomic::AtomicBool,
     leave: tokio::sync::Notify,
@@ -114,7 +119,7 @@ impl Default for Tenancy {
     fn default() -> Self {
         Self {
             requests: Default::default(),
-            quiet_since: Mutex::new(std::time::Instant::now()),
+            quiet_since: Mutex::new(None),
             leaving: Default::default(),
             leave: Default::default(),
         }
@@ -137,7 +142,12 @@ impl Tenancy {
         self.leaving.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn quiet_since(&self) -> std::time::Instant {
+    /// When this connection became an idle keep-alive, or `None` while it
+    /// has a request in hand or has not finished one yet.
+    fn kept_alive_since(&self) -> Option<crate::rt::Instant> {
+        if !self.is_idle() {
+            return None;
+        }
         *self.quiet_since.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -163,7 +173,8 @@ impl Drop for InHand {
     fn drop(&mut self) {
         // Stamped before the count falls, so a connection that reads idle
         // never carries the time of a request before its last.
-        *self.0.quiet_since.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+        *self.0.quiet_since.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(crate::rt::Instant::now());
         self.0
             .requests
             .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
@@ -231,8 +242,10 @@ impl Serving {
             .tenants
             .iter()
             .map(|(_, t)| t)
-            .filter(|t| !t.is_leaving() && t.is_idle())
-            .min_by_key(|t| t.quiet_since());
+            .filter(|t| !t.is_leaving())
+            .filter_map(|t| Some((t, t.kept_alive_since()?)))
+            .min_by_key(|(_, since)| *since)
+            .map(|(t, _)| t);
         match quietest {
             Some(idle) if leaving < MAX_LEAVING => {
                 idle.ask_to_leave();
@@ -665,7 +678,11 @@ impl ProxyHandle {
     }
 
     /// End whatever the retired listener's connections are still writing.
-    fn cut_retired_connections(&self) {
+    ///
+    /// The last step of a full shutdown, once any drain is over or given up:
+    /// a slow reader must not keep a connection's task, and the core it
+    /// holds, alive through the teardown that follows.
+    pub fn cut_retired_connections(&self) {
         let door = self.door.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(retiring) = &door.retiring {
             retiring.close();
@@ -778,7 +795,7 @@ impl AppCore {
         // The count, not only the listener: every connection dispatches
         // through it, whichever listener (or none) admitted it.
         self.proxy_work.close();
-        let deadline = tokio::time::Instant::now() + within;
+        let deadline = crate::rt::Instant::now() + within;
         loop {
             let running = self.proxy_work.running();
             if running == 0 && self.proxy_listener.retired_connections_ended() {
@@ -786,14 +803,14 @@ impl AppCore {
                     completions_running: 0,
                 };
             }
-            let now = tokio::time::Instant::now();
+            let now = crate::rt::Instant::now();
             if now >= deadline {
                 self.proxy_listener.cut_retired_connections();
                 return Drained {
                     completions_running: running,
                 };
             }
-            tokio::time::sleep(DRAIN_POLL.min(deadline - now)).await;
+            crate::rt::sleep(DRAIN_POLL.min(deadline - now)).await;
         }
     }
 }
@@ -930,6 +947,22 @@ mod tests {
             vec![1],
             "exactly one connection gives way, and it is the quietest idle one"
         );
+    }
+
+    /// A connection that has not finished a request yet may be holding one
+    /// it sent and the server has not read; closing it would lose that
+    /// request without an answer, so it is not taken for an idle keep-alive.
+    #[test]
+    fn a_connection_on_its_first_request_is_not_taken_for_a_keep_alive() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _guard = runtime.enter();
+
+        let mut serving = Serving::default();
+        let _fresh = seat_many(&mut serving, MAX_CONNECTIONS, false);
+        assert_eq!(serving.decide(), Admitted::Refused);
+        assert!(serving.tenants.iter().all(|(_, t)| !t.is_leaving()));
     }
 
     #[test]

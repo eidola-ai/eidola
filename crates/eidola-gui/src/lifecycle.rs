@@ -317,8 +317,10 @@ const ENGINE_TEARDOWN_GRACE: std::time::Duration = std::time::Duration::from_mil
 ///
 /// **The proxy drains before the quit.** The quit hook runs inside gpui's
 /// 200ms budget, far too short for a completion to finish, so a service
-/// manager's stop first closes the proxy and waits a bounded time for the
-/// completions it admitted to finish and settle
+/// manager's stop first closes both doors (`close_door`, the control socket
+/// and the proxy, as the quit hook does: nothing new starts while the process
+/// waits) and then waits a bounded time for the completions the proxy already
+/// admitted to finish and settle
 /// ([`eidola_app_core::AppCore::drain_proxy`]), as the headless `eidola
 /// serve` does. A second signal stops waiting. Only this path drains: a quit
 /// a person chooses is not held up, and a completion it interrupts keeps its
@@ -329,11 +331,17 @@ const ENGINE_TEARDOWN_GRACE: std::time::Duration = std::time::Duration::from_mil
 /// the process on the default disposition — which still stops, just less
 /// politely.
 #[cfg(unix)]
-pub fn install_signal_quit(stores: &Stores, cx: &mut App) -> gpui::Task<()> {
+pub fn install_signal_quit(
+    stores: &Stores,
+    close_door: impl Fn() + 'static,
+    cx: &mut App,
+) -> gpui::Task<()> {
     let core = stores.app_core();
     cx.spawn(async move |cx: &mut gpui::AsyncApp| {
         let Some(core) = core else { return };
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let (signalled_tx, signalled) = tokio::sync::oneshot::channel::<()>();
+        let (closed_tx, closed) = tokio::sync::oneshot::channel::<()>();
+        let (drained_tx, drained) = tokio::sync::oneshot::channel::<()>();
         let draining = std::sync::Arc::clone(&core);
         core.runtime().handle().spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
@@ -347,16 +355,25 @@ pub fn install_signal_quit(stores: &Stores, cx: &mut App) -> gpui::Task<()> {
                 _ = term.recv() => {}
                 _ = int.recv() => {}
             }
+            let _ = signalled_tx.send(());
+            // The doors are gpui's to close; drain once they are.
+            if closed.await.is_err() {
+                return;
+            }
             tokio::select! {
                 _ = draining.drain_proxy(eidola_app_core::proxy::listener::SHUTDOWN_DRAIN) => {}
                 _ = term.recv() => {}
                 _ = int.recv() => {}
             }
-            let _ = tx.send(());
+            let _ = drained_tx.send(());
         });
-        if rx.await.is_ok() {
-            cx.update(|cx| cx.quit());
+        if signalled.await.is_err() {
+            return;
         }
+        cx.update(|_| close_door());
+        let _ = closed_tx.send(());
+        let _ = drained.await;
+        cx.update(|cx| cx.quit());
     })
 }
 
