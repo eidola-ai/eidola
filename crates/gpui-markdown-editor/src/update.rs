@@ -59,7 +59,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::analysis::{
-    self, count_line_markers, is_in_ranges, is_soft_break, line_depth_ending_at, pair_at_end,
+    self, RangeIndex, count_line_markers, is_soft_break, line_depth_ending_at, pair_at_end,
     pair_at_start,
 };
 use crate::event::EditorEvent;
@@ -444,8 +444,10 @@ fn inject_unordered_marker_space(state: EditorState, cache: &mut ParseCache) -> 
         let cursor_head = state.selection.head();
         let cursor_anchor = state.selection.anchor();
         let tree = cache.tree(&state.markdown);
-        let fences = analysis::fenced_code_blocks_in_tree(tree, bytes);
-        let math_blocks = analysis::display_math_blocks_in_tree(tree, bytes);
+        let verbatim = analysis::verbatim_interior_index(
+            &analysis::fenced_code_blocks_in_tree(tree, bytes),
+            &analysis::display_math_blocks_in_tree(tree, bytes),
+        );
         let mut out = Vec::new();
         let mut p = 0usize;
         while p <= bytes.len() {
@@ -462,9 +464,7 @@ fn inject_unordered_marker_space(state: EditorState, cache: &mut ParseCache) -> 
             if !in_li {
                 let prefix_len = analysis::chain_continuation_prefix_bytes(&chain);
                 let content_start = line_start + prefix_len;
-                if content_start < bytes.len()
-                    && !analysis::is_in_verbatim_region_blocks(&fences, &math_blocks, content_start)
-                {
+                if content_start < bytes.len() && !verbatim.contains(content_start) {
                     let c = bytes[content_start];
                     if matches!(c, b'-' | b'+') {
                         let next = content_start + 1;
@@ -1007,10 +1007,16 @@ fn promote_soft_breaks(
     //     lazy continuations). Promoting `\n` to `\n\n` between two
     //     items would split the list.
     let tree = cache.tree(&state.markdown);
-    let code_ranges = analysis::fenced_code_ranges_in_tree(tree, bytes);
-    let math_ranges = analysis::display_math_block_ranges_in_tree(tree, bytes);
-    let list_ranges = analysis::list_content_ranges_in_tree(tree, bytes);
-    let table_ranges = table::table_ranges_in_tree(tree);
+    let code_ranges = RangeIndex::new(analysis::fenced_code_ranges_in_tree(tree, bytes));
+    let math_ranges = RangeIndex::new(analysis::display_math_block_ranges_in_tree(tree, bytes));
+    let list_ranges = RangeIndex::new(analysis::list_content_ranges_in_tree(tree, bytes));
+    // A table's internal row separators: any `\n` in its range but the
+    // final byte.
+    let table_internal = RangeIndex::new(
+        table::table_ranges_in_tree(tree)
+            .into_iter()
+            .map(|r| r.start..r.end.saturating_sub(1)),
+    );
     // Table-breakage protection (see `TableGuard`): when the
     // selection was engaged with a parser-confirmed table one event
     // ago (or the entity's guard is active), the caret's enclosing
@@ -1034,9 +1040,9 @@ fn promote_soft_breaks(
     // exactly once.
     let mut inserts: Vec<(usize, String)> = Vec::new();
     for p in 0..bytes.len() {
-        let in_code = is_in_ranges(p, &code_ranges);
-        let in_math = is_in_ranges(p, &math_ranges);
-        let in_list = is_in_ranges(p, &list_ranges);
+        let in_code = code_ranges.contains(p);
+        let in_math = math_ranges.contains(p);
+        let in_list = list_ranges.contains(p);
         // A table's internal row separators are structural single
         // `\n`s — GFM's own shape. Promoting one to `\n\n` splits the
         // table in half (the bug that forced the readonly path to
@@ -1044,7 +1050,7 @@ fn promote_soft_breaks(
         // The table's *final* `\n` (its boundary with the next block)
         // is not internal and still promotes, mirroring the list
         // trailing-newline rule. Applies at any nesting depth.
-        if bytes[p] == b'\n' && table::newline_is_table_internal(&table_ranges, p) {
+        if bytes[p] == b'\n' && table_internal.contains(p) {
             continue;
         }
         // Table-breakage protection: internal newlines of the guarded
@@ -1067,8 +1073,7 @@ fn promote_soft_breaks(
         // cycle traps the buffer at a fixed point well above zero.
         let next_starts_verbatim = bytes[p] == b'\n'
             && p + 1 < bytes.len()
-            && (code_ranges.iter().any(|r| r.start == p + 1)
-                || math_ranges.iter().any(|r| r.start == p + 1));
+            && (code_ranges.starts_at(p + 1) || math_ranges.starts_at(p + 1));
         if next_starts_verbatim && !in_code && !in_math {
             continue;
         }
@@ -1283,8 +1288,11 @@ fn promote_soft_breaks(
 fn normalize_blockquote_prefixes(state: EditorState, cache: &mut ParseCache) -> EditorState {
     let bytes = state.markdown.as_bytes();
     let tree = cache.tree(&state.markdown);
-    let code_ranges = analysis::fenced_code_ranges_in_tree(tree, bytes);
-    let math_ranges = analysis::display_math_block_ranges_in_tree(tree, bytes);
+    let verbatim = RangeIndex::new(
+        analysis::fenced_code_ranges_in_tree(tree, bytes)
+            .into_iter()
+            .chain(analysis::display_math_block_ranges_in_tree(tree, bytes)),
+    );
     let (cursor_head, cursor_anchor) = match state.selection {
         Selection::Cursor(p) => (p, p),
         Selection::Range { anchor, head } => (head, anchor),
@@ -1305,11 +1313,7 @@ fn normalize_blockquote_prefixes(state: EditorState, cache: &mut ParseCache) -> 
                 q += 1;
                 indent += 1;
             }
-            if q < line_end
-                && bytes[q] == b'>'
-                && !is_in_ranges(q, &code_ranges)
-                && !is_in_ranges(q, &math_ranges)
-            {
+            if q < line_end && bytes[q] == b'>' && !verbatim.contains(q) {
                 let after_gt = q + 1;
                 let needs_space =
                     after_gt < line_end && bytes[after_gt] != b' ' && bytes[after_gt] != b'\n';
@@ -1366,15 +1370,12 @@ fn avoid_forbidden_positions(
     prev_anchor: usize,
     prev_head: usize,
 ) -> EditorState {
-    let markdown = state.markdown.clone();
-    let embeds = state.embeds.clone();
+    let rules = analysis::CursorRules::new(&state.markdown, &state.embeds);
     let new_sel = match state.selection {
-        Selection::Cursor(p) => {
-            Selection::Cursor(snap_off_forbidden(&markdown, &embeds, p, prev_head))
-        }
+        Selection::Cursor(p) => Selection::Cursor(snap_off_forbidden(&rules, p, prev_head)),
         Selection::Range { anchor, head } => {
-            let a = snap_off_forbidden(&markdown, &embeds, anchor, prev_anchor);
-            let h = snap_off_forbidden(&markdown, &embeds, head, prev_head);
+            let a = snap_off_forbidden(&rules, anchor, prev_anchor);
+            let h = snap_off_forbidden(&rules, head, prev_head);
             if a == h {
                 Selection::Cursor(h)
             } else {
@@ -1388,19 +1389,14 @@ fn avoid_forbidden_positions(
     }
 }
 
-fn snap_off_forbidden(
-    markdown: &str,
-    embeds: &crate::embed::EmbedMap,
-    pos: usize,
-    prev: usize,
-) -> usize {
-    if !analysis::is_forbidden_position_with(markdown, embeds, pos) {
+fn snap_off_forbidden(rules: &analysis::CursorRules, pos: usize, prev: usize) -> usize {
+    if !rules.is_forbidden(pos) {
         return pos;
     }
     if pos < prev {
-        analysis::prev_allowed_position_with(markdown, embeds, pos)
+        rules.prev_allowed(pos)
     } else {
-        analysis::next_allowed_position_with(markdown, embeds, pos)
+        rules.next_allowed(pos)
     }
 }
 
@@ -3082,15 +3078,16 @@ fn move_vertical(text: &str, pos: usize, direction: i32) -> usize {
 /// via the standard direction rule.
 fn snap_within_line(text: &str, target: usize, line_start: usize, line_end: usize) -> usize {
     let target = snap_to_char_boundary(text, target);
+    let rules = analysis::CursorRules::new(text, &crate::embed::EmbedMap::default());
     for p in target..=line_end {
-        if !analysis::is_forbidden_position(text, p) {
+        if !rules.is_forbidden(p) {
             return p;
         }
     }
     let mut p = target;
     while p > line_start {
         p -= 1;
-        if !analysis::is_forbidden_position(text, p) {
+        if !rules.is_forbidden(p) {
             return p;
         }
     }
@@ -3136,6 +3133,46 @@ mod tests {
             markdown: s.into(),
             selection: Selection::Cursor(cursor),
             ..Default::default()
+        }
+    }
+
+    /// A keystroke canonicalizes the whole document, so its cost grows
+    /// with the document, but no faster: sixteen times the blocks may take
+    /// at most three times sixteen the time (room for a noisy machine; a
+    /// cost growing with the square of the document takes 256).
+    #[test]
+    fn a_keystroke_costs_time_linear_in_the_document() {
+        type Shape = fn(usize) -> String;
+        let shapes: [(&str, Shape); 6] = [
+            ("fenced code", |n| "```\ncode\n```\n\n".repeat(n)),
+            ("block math", |n| "$$\nx\n$$\n\n".repeat(n)),
+            ("a list", |n| "1. item\n".repeat(n)),
+            ("a quoted list", |n| "> - a\n".repeat(n)),
+            ("blank quote lines", |n| {
+                format!("> a\n{}> b\n", "> \n".repeat(4 * n))
+            }),
+            ("footnotes", |n| {
+                (0..n).map(|i| format!("[^{i}]\n\n[^{i}]: n\n\n")).collect()
+            }),
+        ];
+        for (name, shape) in shapes {
+            let cost = |n: usize| {
+                let src = shape(n);
+                let state = st(&src, src.len() / 2);
+                (0..5)
+                    .map(|_| {
+                        let start = std::time::Instant::now();
+                        update(state.clone(), EditorEvent::InsertText("x".into()));
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let (small, large) = (cost(250), cost(4000));
+            assert!(
+                large < small * 48,
+                "{name}: {small:?} for 250 blocks, {large:?} for 4000"
+            );
         }
     }
 
