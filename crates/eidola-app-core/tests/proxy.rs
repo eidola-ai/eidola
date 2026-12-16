@@ -1494,6 +1494,284 @@ fn a_latched_shutdown_answers_nothing_more() {
 }
 
 // ---------------------------------------------------------------------------
+// Admission and shutdown: the work is counted, not the socket
+// ---------------------------------------------------------------------------
+
+/// A streamed completion over a connection of its own, read as far as its
+/// first delta — the turn is running, upstream, with its hold in flight.
+struct OpenStream {
+    reader: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    _writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    serving: tokio::task::JoinHandle<()>,
+    seen: Vec<u8>,
+}
+
+fn streamed_post(key: &str) -> String {
+    post(
+        "/v1/chat/completions",
+        key,
+        &format!(
+            r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hold on"}}],"stream":true}}"#
+        ),
+    )
+}
+
+async fn open_stream(core: &Arc<AppCore>, key: &str) -> OpenStream {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client, server) = tokio::io::duplex(1024 * 1024);
+    let serving = tokio::spawn(http::serve_connection(
+        Arc::clone(core),
+        server,
+        Shutdown::default(),
+    ));
+    let (mut reader, mut writer) = tokio::io::split(client);
+    writer
+        .write_all(streamed_post(key).as_bytes())
+        .await
+        .expect("write the request");
+    writer.flush().await.expect("flush");
+    let mut seen = Vec::new();
+    let delta = chat_harness::STREAM_CONTENT.as_bytes();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        let mut buf = [0u8; 4096];
+        while !seen.windows(delta.len()).any(|w| w == delta) {
+            let n = reader.read(&mut buf).await.expect("read");
+            assert!(n > 0, "the stream ended before its first delta: {seen:?}");
+            seen.extend_from_slice(&buf[..n]);
+        }
+    })
+    .await
+    .expect("the first delta arrives");
+    OpenStream {
+        reader,
+        _writer: writer,
+        serving,
+        seen,
+    }
+}
+
+/// One exchange, its whole answer as text — head included, for a test that
+/// reads a header.
+async fn exchange_text(core: &Arc<AppCore>, request: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client, server) = tokio::io::duplex(1024 * 1024);
+    let serving = tokio::spawn(http::serve_connection(
+        Arc::clone(core),
+        server,
+        Shutdown::default(),
+    ));
+    let (mut reader, mut writer) = tokio::io::split(client);
+    writer.write_all(request.as_bytes()).await.expect("write");
+    writer.flush().await.expect("flush");
+    let mut raw = Vec::new();
+    reader.read_to_end(&mut raw).await.expect("read");
+    let _ = serving.await;
+    String::from_utf8_lossy(&raw).to_string()
+}
+
+fn spending(core: &AppCore) -> usize {
+    core.runtime()
+        .block_on(core.wallet_spending_credentials("eidola"))
+        .expect("wallet")
+        .len()
+}
+
+async fn until(what: &str, done: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !done() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}
+
+/// REGRESSION: **a caller that hangs up still holds its slot**, because its
+/// turn is still running and paying. Counting sockets let a client open a
+/// stream, hang up and open another for as long as its wallet lasted. Past
+/// the cap the proxy answers `503` with `Retry-After` and sends nothing
+/// upstream; the slot comes back when the turn and its settlement end.
+#[test]
+fn a_completion_past_the_cap_is_told_to_come_back() {
+    run(|| {
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: hold.clone(),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        core.proxy_work.set_limit_for_test(1);
+        let runtime = core.runtime();
+
+        let refused = runtime.block_on(async {
+            let first = open_stream(&core, &key).await;
+            // The caller goes away; its turn does not.
+            first.serving.abort();
+            let _ = first.serving.await;
+            drop(first.reader);
+            assert_eq!(core.proxy_work.running(), 1);
+            // Bounded: an admitted request would wait at the held upstream.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                exchange_text(&core, &streamed_post(&key)),
+            )
+            .await
+            .expect("refused at once rather than admitted")
+        });
+        let head = refused.to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 503"), "{refused}");
+        assert!(head.contains("retry-after: 5"), "{refused}");
+        assert!(refused.contains("proxy_overloaded"), "{refused}");
+        assert_eq!(
+            mock.chat_hits(),
+            1,
+            "the refused request never went upstream"
+        );
+
+        hold.release();
+        runtime.block_on(until("the abandoned turn ends", || {
+            core.proxy_work.running() == 0
+        }));
+        assert_eq!(spending(&core), 0, "the abandoned turn settled its hold");
+        let (status, body) = runtime.block_on(exchange(&core, &streamed_post(&key)));
+        assert_eq!(status, 200, "and its slot is free again: {body}");
+        assert!(body.contains("[DONE]"), "{body}");
+    });
+}
+
+/// The full shutdown stops admitting, and waits for what it admitted: the
+/// running completion reaches its caller whole and settles before the drain
+/// returns.
+#[test]
+fn a_shutdown_drain_lets_a_running_completion_finish() {
+    run(|| {
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: hold.clone(),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+
+        let (drained, answer) = runtime.block_on(async {
+            use tokio::io::AsyncReadExt;
+            let mut first = open_stream(&core, &key).await;
+            let draining = tokio::spawn({
+                let core = Arc::clone(&core);
+                async move { core.drain_proxy(std::time::Duration::from_secs(30)).await }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(
+                !draining.is_finished(),
+                "the drain waits for the running completion"
+            );
+
+            // Bounded: an admitted request would wait at the held upstream.
+            let (status, body) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                exchange(&core, &streamed_post(&key)),
+            )
+            .await
+            .expect("refused at once rather than admitted");
+            assert_eq!(status, 503, "nothing new is admitted: {body}");
+            assert!(body.contains("shutting down"), "{body}");
+            assert_eq!(mock.chat_hits(), 1, "and nothing new went upstream");
+
+            hold.release();
+            first
+                .reader
+                .read_to_end(&mut first.seen)
+                .await
+                .expect("read the rest");
+            let drained = tokio::time::timeout(std::time::Duration::from_secs(20), draining)
+                .await
+                .expect("the drain ends once the completion has")
+                .expect("drain");
+            (drained, String::from_utf8_lossy(&first.seen).to_string())
+        });
+        assert!(drained.is_complete(), "{drained:?}");
+        assert!(
+            answer.contains("[DONE]"),
+            "the caller got its answer: {answer}"
+        );
+        assert_eq!(
+            spending(&core),
+            0,
+            "and the hold settled before the drain ended"
+        );
+    });
+}
+
+/// A completion that outlasts the drain is left, not ended: its hold stays
+/// `spending`, and the next process — with no turn claiming it — recovers it
+/// through the ordinary stranded-hold recovery.
+#[test]
+fn a_completion_the_drain_left_is_recovered_after_a_restart() {
+    run(|| {
+        let hold = chat_harness::StreamHold::default();
+        let config = MockConfig {
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: hold.clone(),
+            ..Default::default()
+        };
+        // The upstream runs on a runtime of its own so it outlives the core.
+        let mock_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("mock runtime");
+        let mock = mock_rt.block_on(chat_harness::start(config.clone()));
+        let (_unused, core, dir) = core_for(config);
+        core.runtime()
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
+            .expect("point at the lasting upstream");
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+
+        let drained = core.runtime().block_on(async {
+            let first = open_stream(&core, &key).await;
+            let drained = core
+                .drain_proxy(std::time::Duration::from_millis(300))
+                .await;
+            // The process ends, and its connections with it.
+            first.serving.abort();
+            let _ = first.serving.await;
+            drained
+        });
+        assert_eq!(drained.completions_running, 1, "{drained:?}");
+        assert_eq!(spending(&core), 1, "the hold is in flight");
+
+        // The process goes away with the turn still running.
+        let core = Arc::try_unwrap(core)
+            .ok()
+            .expect("nothing left running holds the core itself");
+        drop(core);
+
+        let core = chat_harness::reopen_core(&dir, &mock.base_url);
+        assert_eq!(spending(&core), 1, "the next process finds the hold");
+        let recovered = core
+            .runtime()
+            .block_on(core.recover_spending_credentials("eidola"))
+            .expect("recovery");
+        assert_eq!(
+            recovered.len(),
+            1,
+            "and no turn claims it, so it is recovered"
+        );
+        assert_eq!(spending(&core), 0);
+        hold.release();
+    });
+}
+
+// ---------------------------------------------------------------------------
 // The settings the pane writes
 // ---------------------------------------------------------------------------
 

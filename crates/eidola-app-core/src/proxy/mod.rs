@@ -77,6 +77,7 @@
 pub mod http;
 pub mod listener;
 pub mod route;
+pub mod work;
 
 /// Profile administration over the same-user Unix socket only. Never route
 /// these operations from the proxy's bearer-authenticated HTTP listener.
@@ -753,9 +754,23 @@ impl AppCore {
         &self,
         request: route::ProxyChatRequest,
     ) -> Result<route::ProxyChatResponse, AppError> {
+        self.proxy_chat_admitted(request, None).await
+    }
+
+    /// [`Self::proxy_chat`] holding `ticket` for as long as the turn runs,
+    /// its settlement included — on the turn's own task, so a caller that
+    /// stops waiting returns nothing early ([`work`]).
+    pub(crate) async fn proxy_chat_admitted(
+        &self,
+        request: route::ProxyChatRequest,
+        ticket: Option<work::Ticket>,
+    ) -> Result<route::ProxyChatResponse, AppError> {
         let inner = self.inner.clone();
         self.runtime
-            .spawn(async move { Box::pin(inner.proxy_chat(request)).await })
+            .spawn(async move {
+                let _ticket = ticket;
+                Box::pin(inner.proxy_chat(request)).await
+            })
             .await
             .map_err(join_err)?
     }
@@ -773,11 +788,26 @@ impl AppCore {
         request: route::ProxyChatRequest,
         sender: tokio::sync::mpsc::Sender<route::ProxyStreamEvent>,
     ) -> Result<(), AppError> {
-        let inner = self.inner.clone();
-        self.runtime
-            .spawn(async move { Box::pin(inner.proxy_chat_stream(request, sender)).await })
+        self.spawn_proxy_chat_stream(request, sender, None)
             .await
             .map_err(join_err)?
+    }
+
+    /// Start [`Self::proxy_chat_stream`]'s turn holding `ticket` for as long
+    /// as it runs, as [`Self::proxy_chat_admitted`] does, and hand back its
+    /// task. The task holds the core's internals and never the `AppCore`
+    /// itself, so a turn left running does not keep the core from closing.
+    pub(crate) fn spawn_proxy_chat_stream(
+        &self,
+        request: route::ProxyChatRequest,
+        sender: tokio::sync::mpsc::Sender<route::ProxyStreamEvent>,
+        ticket: Option<work::Ticket>,
+    ) -> tokio::task::JoinHandle<Result<(), AppError>> {
+        let inner = self.inner.clone();
+        self.runtime.spawn(async move {
+            let _ticket = ticket;
+            Box::pin(inner.proxy_chat_stream(request, sender)).await
+        })
     }
 }
 

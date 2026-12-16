@@ -12860,6 +12860,10 @@ pub struct AppCore {
     runtime: rt::Runtime,
     #[cfg(feature = "desktop")]
     pub proxy_listener: proxy::listener::ProxyHandle,
+    /// The proxied completions running on this core, whichever listener
+    /// admitted them ([`proxy::work`]).
+    #[cfg(feature = "desktop")]
+    pub proxy_work: proxy::work::Work,
     inner: Arc<Inner>,
     /// The invalidation bus, shared with `Inner` so callers can subscribe
     /// while `Inner` emits on the tokio runtime.
@@ -13803,6 +13807,8 @@ impl AppCore {
             runtime,
             #[cfg(feature = "desktop")]
             proxy_listener: Default::default(),
+            #[cfg(feature = "desktop")]
+            proxy_work: Default::default(),
             bus: bus.clone(),
             inner: Arc::new_cyclic(|self_ref| Inner {
                 self_ref: self_ref.clone(),

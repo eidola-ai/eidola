@@ -39,7 +39,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited, StreamBody, combinators::BoxBody};
 use hyper::body::{Frame, Incoming};
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
+use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use serde_json::{Value, json};
@@ -149,13 +149,12 @@ pub fn set_body_read_timeout_for_test(millis: u64) {
 
 /// How many upstream events may sit waiting for the downstream socket.
 ///
-/// **The queue has to be bounded, or the connection cap bounds nothing that
+/// **The queue has to be bounded, or the completion cap bounds nothing that
 /// matters.** The pump reads the upstream as fast as it arrives; with an
 /// unbounded channel a client that authenticates and then stops reading has
-/// the whole answer accumulate in this process — per connection, times
-/// [`MAX_CONNECTIONS`](../../../eidola_gui/proxy/constant.MAX_CONNECTIONS.html)
-/// — and against an external backend with no declared output ceiling there is
-/// nothing else to stop it.
+/// the whole answer accumulate in this process — per completion, times
+/// [`super::work::MAX_ACTIVE_COMPLETIONS`] — and against an external backend
+/// with no declared output ceiling there is nothing else to stop it.
 ///
 /// Eight, on the control socket's argument for the same shape: the queue
 /// exists to decouple the pump from the socket, not to warehouse an answer. A
@@ -181,21 +180,54 @@ pub async fn serve_connection<I>(core: Arc<AppCore>, io: I, shutdown: Shutdown)
 where
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    serve_admitted(core, io, shutdown, Arc::default()).await;
+}
+
+/// [`serve_connection`] for a connection the listener admitted: it reports
+/// which requests it has in hand to `tenancy`, and closes once asked to
+/// leave and idle — at once if it has nothing in hand, otherwise after the
+/// response it is writing (hyper's graceful shutdown, which on HTTP/1.1 turns
+/// keep-alive off).
+///
+/// A request is in hand from the moment hyper passes it to the service until
+/// its response body is dropped, which for a stream is when the stream ends.
+/// The stretch while a request head is still arriving is not counted, so a
+/// connection asked to leave in that stretch closes without answering it; the
+/// client meets the same closed keep-alive connection it must already handle.
+pub(crate) async fn serve_admitted<I>(
+    core: Arc<AppCore>,
+    io: I,
+    shutdown: Shutdown,
+    tenancy: Arc<super::listener::Tenancy>,
+) where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let leave = Arc::clone(&tenancy);
     let service = service_fn(move |request: Request<Incoming>| {
         let core = Arc::clone(&core);
         let shutdown = shutdown.clone();
-        async move { Ok::<_, Infallible>(answer(core, request, shutdown).await) }
+        let in_hand = tenancy.begin();
+        async move {
+            let response = answer(core, request, shutdown).await;
+            Ok::<_, Infallible>(response.map(|body| {
+                BoxBody::new(InHandBody {
+                    body,
+                    _in_hand: in_hand,
+                })
+            }))
+        }
     });
     // HTTP/1.1 only. HTTP/2 without TLS needs prior knowledge, which no
     // OpenAI-compatible client sends, so supporting it would be surface with
     // no caller.
-    let _ = hyper::server::conn::http1::Builder::new()
+    let connection = hyper::server::conn::http1::Builder::new()
         // **A socket that says nothing must not hold a slot for ever.**
         // Admission happens before authentication — it has to, since the key
         // is in a header nobody has sent yet — so a peer that opens a
         // connection and writes nothing occupies one of the listener's slots
-        // with no credential and no request. Fill the cap that way and every
-        // legitimate client is refused, by someone who never had to hold a key.
+        // with no credential and no request. The door asks an idle connection
+        // to leave when a newcomer needs its slot, but a socket nobody uses
+        // is still one this process holds for whoever opened it.
         //
         // hyper *has* a 30-second default here and it is **inert without a
         // timer**: `Time::Empty` turns the default into `None` and logs
@@ -211,8 +243,89 @@ where
         // stretch where nothing is being asked for.
         .timer(hyper_util::rt::TokioTimer::new())
         .header_read_timeout(header_read_timeout())
+        .serve_connection(hyper_util::rt::TokioIo::new(io), service);
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = connection.as_mut() => return,
+        () = leave.asked_to_leave() => {}
+    }
+    connection.as_mut().graceful_shutdown();
+    let _ = connection.await;
+}
+
+/// A response body that keeps its request counted as in hand until hyper
+/// drops it. Size and end are passed through untouched, so a complete answer
+/// keeps its `Content-Length`.
+struct InHandBody {
+    body: ProxyBody,
+    _in_hand: super::listener::InHand,
+}
+
+impl hyper::body::Body for InHandBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        std::pin::Pin::new(&mut self.body).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.body.size_hint()
+    }
+}
+
+/// Answer a connection the listener could not take on: `503` with
+/// `Retry-After` to whatever it asks, then close.
+///
+/// The request is read (its body discarded, under the same deadlines and cap
+/// as a served one) before the answer goes, because closing over unread bytes
+/// resets the connection and a client then meets a read failure rather than
+/// the answer. Nothing is authenticated or dispatched.
+pub(crate) async fn refuse_connection<I>(io: I)
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(|request: Request<Incoming>| async move {
+        let mut body = Limited::new(request.into_body(), MAX_REQUEST_BYTES);
+        let _ = tokio::time::timeout(body_read_timeout(), async {
+            while let Some(Ok(_)) = body.frame().await {}
+        })
+        .await;
+        Ok::<_, Infallible>(overloaded_response())
+    });
+    let _ = hyper::server::conn::http1::Builder::new()
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(header_read_timeout())
+        .keep_alive(false)
         .serve_connection(hyper_util::rt::TokioIo::new(io), service)
         .await;
+}
+
+/// How long a caller turned away for capacity is asked to wait, in seconds.
+const OVERLOAD_RETRY_AFTER_SECS: u64 = 5;
+
+/// The proxy is at capacity: every connection has a request in hand, or
+/// [`super::work::MAX_ACTIVE_COMPLETIONS`] completions are running. Nothing
+/// was started, so a retry is a fresh request.
+fn overloaded_response() -> Response<ProxyBody> {
+    let mut response = error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server_error",
+        "This proxy is at capacity; try again shortly.",
+        Some("proxy_overloaded"),
+    );
+    response.headers_mut().insert(
+        RETRY_AFTER,
+        hyper::header::HeaderValue::from(OVERLOAD_RETRY_AFTER_SECS),
+    );
+    response
 }
 
 /// Answer one request.
@@ -469,9 +582,19 @@ async fn completions_response(
     if shutdown.is_latched() {
         return shutting_down_response();
     }
+    // **Admission is counted on the work, not the socket**, and the ticket
+    // travels into the task that runs the turn on the core's runtime: a caller
+    // that hangs up stops its delivery, never the turn, so only the turn's own
+    // end can return the slot (`super::work`). Taken here, with nothing
+    // awaited before either dispatch, for the latch's reason.
+    let ticket = match core.proxy_work.admit() {
+        Ok(ticket) => ticket,
+        Err(super::work::Refusal::AtCapacity) => return overloaded_response(),
+        Err(super::work::Refusal::Closed) => return shutting_down_response(),
+    };
 
     if !parsed.stream {
-        return match core.proxy_chat(parsed).await {
+        return match core.proxy_chat_admitted(parsed, Some(ticket)).await {
             Ok(answer) => json_response(
                 StatusCode::from_u16(answer.status).unwrap_or(StatusCode::OK),
                 answer.body,
@@ -485,7 +608,7 @@ async fn completions_response(
     // started and the first event decides. `ProxyStreamEvent::Open` is that
     // decision, sent once and only after the upstream's status is known.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(STREAM_QUEUE_EVENTS);
-    let streaming = tokio::spawn(async move { core.proxy_chat_stream(parsed, tx).await });
+    let streaming = core.spawn_proxy_chat_stream(parsed, tx, Some(ticket));
     match rx.recv().await {
         Some(ProxyStreamEvent::Open) => {
             // The join handle is dropped here on purpose: **the connection
@@ -622,15 +745,35 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
         AppError::NoAccount
         | AppError::InsufficientBalance { .. }
         | AppError::Credential { .. }
-        | AppError::IssuerKeyRefused { .. }
-        | AppError::ProvisioningTimeout { .. }
-        // The undeclared resend of a refused declaration, which the wallet
-        // could not pay without converting — and never does.
-        | AppError::UncachedRetryUnfunded => (
+        | AppError::IssuerKeyRefused { .. } => (
             StatusCode::PAYMENT_REQUIRED,
             "insufficient_quota",
             Some("insufficient_quota"),
             Disclosure::Fixed("This proxy cannot fund the request."),
+        ),
+        // **Funding that is on its way, not funding that is gone**: credits
+        // tied up in requests still settling, or a conversion not yet
+        // answered (`ProvisioningTimeout`), or the undeclared resend of a
+        // refused declaration, which the wallet could not pay without
+        // converting — and never does (`UncachedRetryUnfunded`). A caller
+        // told "cannot fund" for these stops asking a proxy that will pay
+        // shortly, so the code says which; the sentence names neither case,
+        // and no figure or timing.
+        //
+        // **Still a `402`, and with no `Retry-After`.** OpenAI clients retry a
+        // `5xx` on their own within seconds, and a retry is an ordinary
+        // request that may convert account credit: after a refused
+        // declaration, that would put a conversion a fixed delay behind an
+        // engine eviction anyone able to empty the cache could time. When to
+        // ask again stays the caller's decision.
+        AppError::ProvisioningTimeout { .. } | AppError::UncachedRetryUnfunded => (
+            StatusCode::PAYMENT_REQUIRED,
+            "insufficient_quota",
+            Some("funding_pending"),
+            Disclosure::Fixed(
+                "This proxy cannot fund the request yet; its credits are still being \
+                 settled or provisioned. Try again later.",
+            ),
         ),
         // **A precondition the reader can lift, not a server failure.** The
         // server answers `428` while the current terms are unaccepted and
@@ -696,14 +839,14 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
         ),
         // The transport could not carry the request to the backend: a
         // failure of the way there, never the request's.
-        AppError::Tor { .. }
-        | AppError::Socks { .. }
-        | AppError::TransportTargetRefused { .. } => (
-            StatusCode::BAD_GATEWAY,
-            "server_error",
-            Some("transport_failed"),
-            Disclosure::Fixed("This proxy could not reach the backend over its transport."),
-        ),
+        AppError::Tor { .. } | AppError::Socks { .. } | AppError::TransportTargetRefused { .. } => {
+            (
+                StatusCode::BAD_GATEWAY,
+                "server_error",
+                Some("transport_failed"),
+                Disclosure::Fixed("This proxy could not reach the backend over its transport."),
+            )
+        }
         // (`AppError::NoTransport` is the wasm32 build's, which has no
         // proxy.)
         AppError::TransportUnsupported { .. } => (
@@ -1025,6 +1168,61 @@ mod tests {
             }),
             StatusCode::PRECONDITION_REQUIRED,
             "the status the server chose is the one that travels"
+        );
+    }
+
+    /// REGRESSION: funding that is on its way answered exactly as funding
+    /// that is gone, so a tool told "cannot fund" stopped asking a proxy that
+    /// would pay a moment later. The code tells them apart; the status stays a
+    /// `402` with no `Retry-After`, so no client retries on its own clock, and
+    /// neither sentence carries a figure.
+    #[test]
+    fn funding_on_its_way_is_told_apart_from_funding_gone() {
+        let gone = [
+            AppError::NoAccount,
+            AppError::InsufficientBalance {
+                available: 12_345,
+                required: 67_890,
+            },
+        ];
+        for error in gone {
+            let answer = error_answer(&error);
+            assert_eq!(answer.status, StatusCode::PAYMENT_REQUIRED, "{error:?}");
+            assert_eq!(answer.code, Some("insufficient_quota"), "{error:?}");
+            assert!(!answer.message.contains("12345") && !answer.message.contains("67890"));
+        }
+        let pending = [
+            AppError::ProvisioningTimeout {
+                message: "timed out waiting for an in-flight credential refund to free \
+                          67890 credits for this turn"
+                    .into(),
+            },
+            AppError::UncachedRetryUnfunded,
+        ];
+        for error in pending {
+            let answer = error_answer(&error);
+            assert_eq!(answer.status, StatusCode::PAYMENT_REQUIRED, "{error:?}");
+            assert_eq!(answer.code, Some("funding_pending"), "{error:?}");
+            assert!(!answer.message.contains("67890"), "{}", answer.message);
+            assert!(
+                app_error_response(&error)
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn an_overloaded_proxy_says_when_to_come_back() {
+        let response = overloaded_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
         );
     }
 

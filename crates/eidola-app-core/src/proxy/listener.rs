@@ -43,7 +43,8 @@
 //! closes the door, from the same hook that closes the control socket and
 //! drains the engines, and for the same reason: everything after it is
 //! teardown, and a caller still being served can start a billed turn while it
-//! runs.
+//! runs. A service manager's stop also drains: it waits a bounded time for the
+//! completions already admitted to finish and settle ([`AppCore::drain_proxy`]).
 
 use std::io;
 use std::net::SocketAddr;
@@ -64,18 +65,110 @@ const MAX_CONSECUTIVE_ACCEPT_FAILURES: u32 = 16;
 /// How long the accept loop waits after a failure before trying again.
 const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// How many connections this proxy serves at once.
+/// How many connections this proxy keeps open at once.
 ///
-/// Higher than the control socket's eight, because HTTP keep-alive means a
-/// *connection* here is a client that may be idle rather than a request in
-/// flight: an editor extension, a terminal agent and a notebook kernel each
-/// hold one open between asks. Still a stated number rather than "as many as
-/// the peer opens", because what one of those connections can start is billed.
+/// A *connection* here is usually a client that is idle rather than a request
+/// in flight: HTTP keep-alive means an editor extension, a terminal agent and a
+/// notebook kernel each hold one open between asks. So the number bounds
+/// sockets, and only sockets — what runs is bounded by
+/// [`super::work::MAX_ACTIVE_COMPLETIONS`], counted where the work runs.
 ///
-/// A peer past the cap is dropped rather than told why: a `503` would need a
-/// response written on a connection the process has just decided not to serve,
-/// and every correct client reconnects.
-const MAX_CONNECTIONS: usize = 32;
+/// **An idle connection never keeps a new one out.** At the cap the door asks
+/// the connection that has been quiet longest to leave and serves the
+/// newcomer; only when every connection has a request in hand is a newcomer
+/// turned away, and then with an answer ([`MAX_REFUSALS`]).
+pub const MAX_CONNECTIONS: usize = 64;
+
+/// How many connections may be on their way out at once, past
+/// [`MAX_CONNECTIONS`].
+///
+/// A connection asked to leave closes at once if it is idle, and otherwise
+/// after the response it is writing. Counted, so that a stream of newcomers
+/// evicting connections that turn out to be mid-request cannot grow the
+/// socket count without bound.
+const MAX_LEAVING: usize = MAX_CONNECTIONS;
+
+/// How many turned-away connections may be told why at once.
+///
+/// Telling a newcomer "at capacity" takes a response written on a connection
+/// of its own (`503` with `Retry-After`), so those are counted too; past this
+/// many, a newcomer is dropped without an answer, as every correct client
+/// reconnects. Reached only when every one of [`MAX_CONNECTIONS`] has a
+/// request in hand and this many more are already being refused.
+const MAX_REFUSALS: usize = 8;
+
+/// One admitted connection's standing, shared between its task and the door.
+pub(crate) struct Tenancy {
+    /// The requests this connection has in hand: from hyper handing one to
+    /// the service until its response body is dropped, which for a stream is
+    /// when the stream ends.
+    requests: std::sync::atomic::AtomicUsize,
+    /// When it last had none, for choosing which idle connection leaves.
+    quiet_since: Mutex<std::time::Instant>,
+    /// Set once the door has asked it to leave.
+    leaving: std::sync::atomic::AtomicBool,
+    leave: tokio::sync::Notify,
+}
+
+impl Default for Tenancy {
+    fn default() -> Self {
+        Self {
+            requests: Default::default(),
+            quiet_since: Mutex::new(std::time::Instant::now()),
+            leaving: Default::default(),
+            leave: Default::default(),
+        }
+    }
+}
+
+impl Tenancy {
+    /// Mark a request in hand until the returned guard drops.
+    pub(crate) fn begin(self: &Arc<Self>) -> InHand {
+        self.requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        InHand(Arc::clone(self))
+    }
+
+    fn is_idle(&self) -> bool {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst) == 0
+    }
+
+    fn is_leaving(&self) -> bool {
+        self.leaving.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn quiet_since(&self) -> std::time::Instant {
+        *self.quiet_since.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Ask the connection to close once it has no request in hand. The
+    /// permit `notify_one` stores reaches a task that has not yet begun
+    /// waiting.
+    fn ask_to_leave(&self) {
+        if !self.leaving.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.leave.notify_one();
+        }
+    }
+
+    /// Resolves once the door has asked this connection to leave.
+    pub(crate) async fn asked_to_leave(&self) {
+        self.leave.notified().await;
+    }
+}
+
+/// A request in hand on one connection ([`Tenancy::begin`]).
+pub(crate) struct InHand(Arc<Tenancy>);
+
+impl Drop for InHand {
+    fn drop(&mut self) {
+        // Stamped before the count falls, so a connection that reads idle
+        // never carries the time of a request before its last.
+        *self.0.quiet_since.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+        self.0
+            .requests
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// The connections being served, and whether the door has closed.
 ///
@@ -94,24 +187,75 @@ const MAX_CONNECTIONS: usize = 32;
 struct Serving {
     closed: bool,
     connections: tokio::task::JoinSet<()>,
+    /// Every connection in `connections`, in admission order.
+    tenants: Vec<(tokio::task::Id, Arc<Tenancy>)>,
+    /// Connections being told the proxy is at capacity.
+    refusals: tokio::task::JoinSet<()>,
     /// Cloned into every connection this set admits, so the shut below reaches
     /// the ones already inside.
     shutdown: Shutdown,
 }
 
 impl Serving {
-    fn admit(&mut self, serve: impl std::future::Future<Output = ()> + Send + 'static) -> Admitted {
+    /// Forget the connections that have ended. **Before any count**: a stale
+    /// tally would turn callers away on behalf of connections that hung up
+    /// long ago. Never blocks.
+    fn reap(&mut self) {
+        while let Some(ended) = self.connections.try_join_next_with_id() {
+            let id = match ended {
+                Ok((id, ())) => id,
+                Err(e) => e.id(),
+            };
+            self.tenants.retain(|(tenant, _)| *tenant != id);
+        }
+        while self.refusals.try_join_next().is_some() {}
+    }
+
+    /// Decide what the door does with one more connection.
+    ///
+    /// At the cap the quietest idle connection is asked to leave and the
+    /// newcomer is served in its place: an idle keep-alive is a client that
+    /// reconnects when it next has something to ask, while a newcomer has
+    /// something to ask now.
+    fn decide(&mut self) -> Admitted {
         if self.closed {
             return Admitted::DoorShut;
         }
-        // Reaped **before** the count: a stale tally would turn callers away on
-        // behalf of connections that hung up long ago. Never blocks the loop.
-        while self.connections.try_join_next().is_some() {}
-        if self.connections.len() >= MAX_CONNECTIONS {
-            return Admitted::AtCapacity;
+        self.reap();
+        let staying = self.tenants.iter().filter(|(_, t)| !t.is_leaving()).count();
+        let leaving = self.tenants.len() - staying;
+        if staying < MAX_CONNECTIONS {
+            return Admitted::Yes;
         }
-        self.connections.spawn(serve);
-        Admitted::Yes
+        let quietest = self
+            .tenants
+            .iter()
+            .map(|(_, t)| t)
+            .filter(|t| !t.is_leaving() && t.is_idle())
+            .min_by_key(|t| t.quiet_since());
+        match quietest {
+            Some(idle) if leaving < MAX_LEAVING => {
+                idle.ask_to_leave();
+                Admitted::Yes
+            }
+            _ if self.refusals.len() < MAX_REFUSALS => Admitted::Refused,
+            _ => Admitted::Dropped,
+        }
+    }
+
+    /// Serve a connection [`Self::decide`] admitted.
+    fn seat<F>(&mut self, serve: impl FnOnce(Arc<Tenancy>) -> F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let tenancy = Arc::new(Tenancy::default());
+        let id = self.connections.spawn(serve(Arc::clone(&tenancy))).id();
+        self.tenants.push((id, tenancy));
+    }
+
+    /// Answer a connection [`Self::decide`] refused.
+    fn refuse(&mut self, answer: impl std::future::Future<Output = ()> + Send + 'static) {
+        self.refusals.spawn(answer);
     }
 
     /// Shut the door, and end everyone already through it.
@@ -122,9 +266,32 @@ impl Serving {
     /// **before** the abort, so nothing can read it as still open in the window
     /// between the two.
     fn shut(&mut self) {
+        self.shut_door();
+        self.connections.abort_all();
+    }
+
+    /// Shut the door and ask everyone already through it to leave once the
+    /// response they are writing is written — the full shutdown's close,
+    /// which lets a completion already running reach its caller while the
+    /// process drains. The latch still stops any further dispatch, so a
+    /// request that has not yet started its work is answered "shutting down".
+    fn shut_gracefully(&mut self) {
+        self.shut_door();
+        for (_, tenancy) in &self.tenants {
+            tenancy.ask_to_leave();
+        }
+    }
+
+    fn shut_door(&mut self) {
         self.closed = true;
         self.shutdown.latch();
-        self.connections.abort_all();
+        self.refusals.abort_all();
+    }
+
+    /// Whether every connection has ended.
+    fn is_empty(&mut self) -> bool {
+        self.reap();
+        self.connections.is_empty()
     }
 }
 
@@ -134,8 +301,11 @@ enum Admitted {
     Yes,
     /// The listener closed while this connection was in hand.
     DoorShut,
-    /// [`MAX_CONNECTIONS`] are already being served.
-    AtCapacity,
+    /// Every one of [`MAX_CONNECTIONS`] has a request in hand: answer this one
+    /// `503` and close it.
+    Refused,
+    /// As `Refused`, with [`MAX_REFUSALS`] already being answered.
+    Dropped,
 }
 
 type Connections = Arc<Mutex<Serving>>;
@@ -199,10 +369,23 @@ impl ProxyServer {
     /// still settles its credential.
     pub fn close(&self) {
         self.accepting.abort();
-        self.connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .shut();
+        self.serving().shut();
+    }
+
+    /// Stop accepting, and let the connections already open finish the
+    /// response each is writing before they close ([`Serving::shut_gracefully`]).
+    fn close_gracefully(&self) {
+        self.accepting.abort();
+        self.serving().shut_gracefully();
+    }
+
+    /// Whether every connection this listener admitted has ended.
+    fn connections_ended(&self) -> bool {
+        self.serving().is_empty()
+    }
+
+    fn serving(&self) -> std::sync::MutexGuard<'_, Serving> {
+        self.connections.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -289,27 +472,29 @@ async fn accept_loop(
         // stream of SSE chunks a person is watching arrive.
         let _ = stream.set_nodelay(true);
 
-        let core = Arc::clone(&core);
-        let shutdown = shutdown.clone();
-        let admitted = connections
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .admit(async move {
-                crate::proxy::http::serve_connection(core, stream, shutdown).await;
-            });
-        match admitted {
-            Admitted::Yes => {}
+        let mut serving = connections.lock().unwrap_or_else(|e| e.into_inner());
+        match serving.decide() {
+            Admitted::Yes => {
+                let core = Arc::clone(&core);
+                let shutdown = shutdown.clone();
+                serving.seat(move |tenancy| {
+                    crate::proxy::http::serve_admitted(core, stream, shutdown, tenancy)
+                });
+            }
             Admitted::DoorShut => {
                 // The listener closed with this connection in hand — dropping
-                // the future drops the stream, so the peer sees the same
-                // hang-up every other caller just got. Returning rather than
-                // looping: the door is shut and the abort we are racing is on
-                // its way regardless.
+                // the stream gives the peer the same hang-up every other
+                // caller just got. Returning rather than looping: the door is
+                // shut and the abort we are racing is on its way regardless.
                 return;
             }
-            Admitted::AtCapacity => {
+            Admitted::Refused => {
+                serving.refuse(crate::proxy::http::refuse_connection(stream));
+            }
+            Admitted::Dropped => {
                 eprintln!(
-                    "eidola-gui: refused a proxy connection — already serving {MAX_CONNECTIONS}"
+                    "eidola-gui: dropped a proxy connection — every one of {MAX_CONNECTIONS} has a \
+                     request in hand and {MAX_REFUSALS} more are being refused"
                 );
             }
         }
@@ -343,6 +528,9 @@ struct Door {
     /// Set once by [`ProxyHandle::retire`] and never cleared.
     retired: bool,
     server: Option<ProxyServer>,
+    /// The listener [`ProxyHandle::retire`] closed, kept so the drain can
+    /// wait for its connections to finish what they are writing.
+    retiring: Option<ProxyServer>,
 }
 
 #[derive(Clone, Default)]
@@ -453,11 +641,34 @@ impl ProxyHandle {
     /// control socket's close, because "everything after this is teardown" has
     /// to be true of both — and `stop` alone cannot say it, since a reconcile
     /// landing a moment later would honestly read the settings and bind again.
+    ///
+    /// The connections already open are asked to leave rather than cut off:
+    /// each finishes the response it is writing, so a completion that is
+    /// running reaches its caller if it ends while the process drains
+    /// ([`AppCore::drain_proxy`]), and none can dispatch anything new.
     pub fn retire(&self) {
         let mut door = self.door.lock().unwrap_or_else(|e| e.into_inner());
         door.retired = true;
         if let Some(running) = door.server.take() {
-            running.close();
+            running.close_gracefully();
+            door.retiring = Some(running);
+        }
+    }
+
+    /// Whether the connections of the listener [`Self::retire`] closed have
+    /// all ended.
+    fn retired_connections_ended(&self) -> bool {
+        let door = self.door.lock().unwrap_or_else(|e| e.into_inner());
+        door.retiring
+            .as_ref()
+            .is_none_or(ProxyServer::connections_ended)
+    }
+
+    /// End whatever the retired listener's connections are still writing.
+    fn cut_retired_connections(&self) {
+        let door = self.door.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(retiring) = &door.retiring {
+            retiring.close();
         }
     }
 
@@ -522,6 +733,71 @@ impl ProxyHandle {
     }
 }
 
+/// What [`AppCore::drain_proxy`] left behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Drained {
+    /// Proxied completions still running at the deadline. Each one's hold, if
+    /// it has one, stays `spending` in the database for the next process's
+    /// stranded-hold recovery.
+    pub completions_running: usize,
+}
+
+impl Drained {
+    /// Whether everything admitted before the close finished.
+    pub fn is_complete(&self) -> bool {
+        self.completions_running == 0
+    }
+}
+
+/// How often the drain looks again at what is still running.
+const DRAIN_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// How long a full shutdown waits for proxied completions to finish.
+///
+/// Short of both service managers' grace before they kill: systemd's
+/// `TimeoutStopSec=20` in the unit `eidola service install` writes, and a
+/// container runtime's customary ten seconds. A completion that outlasts it
+/// loses its delivery; its hold is recovered by the next process, the same as
+/// after a crash.
+pub const SHUTDOWN_DRAIN: std::time::Duration = std::time::Duration::from_secs(8);
+
+impl AppCore {
+    /// The full shutdown's proxy step: close the door for good
+    /// ([`ProxyHandle::retire`]), then wait up to `within` for every proxied
+    /// completion and its settlement to finish and for the connections still
+    /// open to write their last response.
+    ///
+    /// **What is left at the deadline is left, not ended.** A completion still
+    /// running has a hold in flight, and the process going away is the same
+    /// event as a crash for it: the credential stays `spending`, no turn in
+    /// the next process claims it, and that process's stranded-hold recovery
+    /// asks the gateway for its refund ([`crate::Inner::recover_stranded_spends`]).
+    /// Nothing here settles, releases or recovers a hold itself.
+    pub async fn drain_proxy(&self, within: std::time::Duration) -> Drained {
+        self.proxy_listener.retire();
+        // The count, not only the listener: every connection dispatches
+        // through it, whichever listener (or none) admitted it.
+        self.proxy_work.close();
+        let deadline = tokio::time::Instant::now() + within;
+        loop {
+            let running = self.proxy_work.running();
+            if running == 0 && self.proxy_listener.retired_connections_ended() {
+                return Drained {
+                    completions_running: 0,
+                };
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                self.proxy_listener.cut_retired_connections();
+                return Drained {
+                    completions_running: running,
+                };
+            }
+            tokio::time::sleep(DRAIN_POLL.min(deadline - now)).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -541,14 +817,15 @@ mod tests {
 
         let mut serving = Serving::default();
         assert_eq!(
-            serving.admit(std::future::pending()),
+            serving.decide(),
             Admitted::Yes,
             "an open door takes the connection"
         );
+        serving.seat(|_| std::future::pending());
 
         serving.shut();
         assert_eq!(
-            serving.admit(std::future::pending()),
+            serving.decide(),
             Admitted::DoorShut,
             "a connection accepted a moment before the close was served past it"
         );
@@ -576,6 +853,25 @@ mod tests {
         );
     }
 
+    /// Seat `n` connections, each with a request in hand when `busy`.
+    fn seat_many(serving: &mut Serving, n: usize, busy: bool) -> Vec<InHand> {
+        let mut held = Vec::new();
+        for i in 0..n {
+            assert_eq!(
+                serving.decide(),
+                Admitted::Yes,
+                "connection {i} is within the cap"
+            );
+            serving.seat(|tenancy| {
+                if busy {
+                    held.push(tenancy.begin());
+                }
+                std::future::pending()
+            });
+        }
+        held
+    }
+
     #[test]
     fn a_client_that_opens_connections_without_end_is_bounded() {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -583,18 +879,81 @@ mod tests {
             .expect("runtime");
         let _guard = runtime.enter();
 
+        // Every connection has a request in hand, so none can give way.
         let mut serving = Serving::default();
-        for i in 0..MAX_CONNECTIONS {
+        let _held = seat_many(&mut serving, MAX_CONNECTIONS, true);
+        for i in 0..MAX_REFUSALS {
             assert_eq!(
-                serving.admit(std::future::pending()),
-                Admitted::Yes,
-                "connection {i} is within the cap"
+                serving.decide(),
+                Admitted::Refused,
+                "newcomer {i} is told the proxy is at capacity"
             );
+            serving.refuse(std::future::pending());
         }
         assert_eq!(
-            serving.admit(std::future::pending()),
-            Admitted::AtCapacity,
-            "what one of these can start is billed, so the aggregate is a stated number"
+            serving.decide(),
+            Admitted::Dropped,
+            "and telling them is bounded too"
+        );
+        assert!(
+            serving.tenants.iter().all(|(_, t)| !t.is_leaving()),
+            "a connection with a request in hand is never asked to leave"
+        );
+    }
+
+    /// REGRESSION: idle keep-alive connections filled the cap and every
+    /// newcomer was dropped, though none of them was asking for anything.
+    #[test]
+    fn an_idle_keep_alive_gives_way_to_a_newcomer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _guard = runtime.enter();
+
+        let mut serving = Serving::default();
+        // One busy connection, then idle ones whose requests ended one after
+        // another: the first of those is the quietest.
+        let _busy = seat_many(&mut serving, 1, true);
+        let idle = seat_many(&mut serving, MAX_CONNECTIONS - 1, true);
+        drop(idle);
+
+        assert_eq!(serving.decide(), Admitted::Yes, "the newcomer is served");
+        let leaving: Vec<usize> = serving
+            .tenants
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, t))| t.is_leaving())
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            leaving,
+            vec![1],
+            "exactly one connection gives way, and it is the quietest idle one"
+        );
+    }
+
+    #[test]
+    fn a_graceful_shut_asks_every_connection_to_leave() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let _guard = runtime.enter();
+
+        let mut serving = Serving::default();
+        let held = serving.shutdown.clone();
+        let _busy = seat_many(&mut serving, 2, true);
+        let _ = seat_many(&mut serving, 2, false);
+        serving.shut_gracefully();
+        assert!(
+            held.is_latched(),
+            "nothing admitted dispatches anything more"
+        );
+        assert!(serving.tenants.iter().all(|(_, t)| t.is_leaving()));
+        assert_eq!(serving.decide(), Admitted::DoorShut);
+        assert_eq!(
+            serving.connections.len(),
+            4,
+            "nothing is cut off: each finishes what it is writing"
         );
     }
 

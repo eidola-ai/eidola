@@ -315,6 +315,15 @@ const ENGINE_TEARDOWN_GRACE: std::time::Duration = std::time::Duration::from_mil
 /// can host `tokio::signal`) and handed to gpui through the same `oneshot`
 /// bridge every other core → gpui hop uses.
 ///
+/// **The proxy drains before the quit.** The quit hook runs inside gpui's
+/// 200ms budget, far too short for a completion to finish, so a service
+/// manager's stop first closes the proxy and waits a bounded time for the
+/// completions it admitted to finish and settle
+/// ([`eidola_app_core::AppCore::drain_proxy`]), as the headless `eidola
+/// serve` does. A second signal stops waiting. Only this path drains: a quit
+/// a person chooses is not held up, and a completion it interrupts keeps its
+/// hold for the next start's recovery.
+///
 /// Returns the gpui task; the caller detaches it (app-lifetime, like the bus
 /// bridge). A missing core, or a platform that refuses the handler, leaves
 /// the process on the default disposition — which still stops, just less
@@ -325,6 +334,7 @@ pub fn install_signal_quit(stores: &Stores, cx: &mut App) -> gpui::Task<()> {
     cx.spawn(async move |cx: &mut gpui::AsyncApp| {
         let Some(core) = core else { return };
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let draining = std::sync::Arc::clone(&core);
         core.runtime().handle().spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
             let (Ok(mut term), Ok(mut int)) = (
@@ -334,6 +344,11 @@ pub fn install_signal_quit(stores: &Stores, cx: &mut App) -> gpui::Task<()> {
                 return;
             };
             tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            tokio::select! {
+                _ = draining.drain_proxy(eidola_app_core::proxy::listener::SHUTDOWN_DRAIN) => {}
                 _ = term.recv() => {}
                 _ = int.recv() => {}
             }

@@ -175,6 +175,10 @@ pub enum ChatBehavior {
     /// with `RefundMode::Fail` is therefore the honest model of the one case
     /// where the in-band token is the *only* copy.
     StreamingWithMetadataRefund,
+    /// [`ChatBehavior::StreamingWithMetadataRefund`] that stops after its
+    /// first delta until the test releases [`MockConfig::stream_hold`]: a
+    /// completion that is running, for as long as a test needs one.
+    StreamingHeld,
     /// [`ChatBehavior::StreamingWithMetadataRefund`] with **every JSON payload
     /// split across several `data:` fields** — one per line of its
     /// pretty-printed form — and each chunk naming the model in the upstream's
@@ -767,6 +771,8 @@ pub struct MockConfig {
     /// meets a refused connection for its completion, the one failure that
     /// provably sends nothing.
     pub close_switch: CloseSwitch,
+    /// Where a [`ChatBehavior::StreamingHeld`] answer waits.
+    pub stream_hold: StreamHold,
     /// List [`FLAT_MODEL`], the flat-priced entry, in the catalog. Opt-in so
     /// the listings every other test pins are unchanged.
     pub list_flat_model: bool,
@@ -1155,6 +1161,7 @@ impl Default for MockConfig {
             untagged_sha256: PublishedSha::default(),
             fail_next_chat: FailNextChat::default(),
             close_switch: CloseSwitch::default(),
+            stream_hold: StreamHold::default(),
             list_flat_model: false,
             router_reasons: false,
             chat_delay_ms: 0,
@@ -1188,6 +1195,44 @@ fn refund_key_id(issuer: &Issuer, config: &MockConfig) -> String {
         .refund_key_id
         .clone()
         .unwrap_or_else(|| issuer.key_id_hex.clone())
+}
+
+/// See [`MockConfig::stream_hold`]. Every held answer waits until
+/// [`StreamHold::release`], which lets all of them, and any later one, go.
+#[derive(Clone)]
+pub struct StreamHold(Arc<StreamHoldState>);
+
+struct StreamHoldState {
+    waiting: std::sync::atomic::AtomicUsize,
+    gate: tokio::sync::Semaphore,
+}
+
+impl Default for StreamHold {
+    fn default() -> Self {
+        Self(Arc::new(StreamHoldState {
+            waiting: Default::default(),
+            gate: tokio::sync::Semaphore::new(0),
+        }))
+    }
+}
+
+impl StreamHold {
+    /// How many held answers have sent their first delta and are waiting.
+    pub fn waiting(&self) -> usize {
+        self.0.waiting.load(Ordering::SeqCst)
+    }
+
+    /// Let every held answer finish, and every later one pass.
+    pub fn release(&self) {
+        self.0.gate.close();
+    }
+
+    async fn hold(&self) {
+        self.0.waiting.fetch_add(1, Ordering::SeqCst);
+        // Closed is the release: `acquire` on a closed semaphore returns at once.
+        let _ = self.0.gate.acquire().await;
+        self.0.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// See [`MockConfig::close_switch`].
@@ -3223,6 +3268,10 @@ async fn handle_chat(
             let refund = completed_refunds();
             write_sse_stream_with_metadata(stream, &[STREAM_CONTENT], refund).await
         }
+        ChatBehavior::StreamingHeld => {
+            let refund = completed_refunds();
+            write_sse_stream_held(stream, &config.stream_hold, refund).await
+        }
         ChatBehavior::StreamingPadded | ChatBehavior::StreamingPaddedPastReadCeiling => {
             let refund = completed_refunds();
             let idle_frames = if matches!(config.chat, ChatBehavior::StreamingPaddedPastReadCeiling)
@@ -4249,6 +4298,49 @@ async fn write_sse_stream_with_metadata(
     stream.write_all(b"0\r\n\r\n").await?;
     stream.flush().await?;
     Ok(())
+}
+
+/// [`ChatBehavior::StreamingHeld`]: the head and one delta, then the rest of
+/// [`write_sse_stream_with_metadata`]'s answer once `hold` is released.
+async fn write_sse_stream_held(
+    stream: &mut TcpStream,
+    hold: &StreamHold,
+    refund: Option<serde_json::Value>,
+) -> std::io::Result<()> {
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream\r\n\
+                Transfer-Encoding: chunked\r\n\
+                Connection: close\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    let send_event = |payload: String| -> Vec<u8> {
+        let event = format!("data: {payload}\n\n");
+        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
+        out.extend_from_slice(event.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out
+    };
+    let content = serde_json::json!({ "choices": [{ "delta": { "content": STREAM_CONTENT } }] });
+    stream.write_all(&send_event(content.to_string())).await?;
+    stream.flush().await?;
+
+    hold.hold().await;
+
+    let usage = serde_json::json!({
+        "choices": [{ "delta": {}, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
+    });
+    stream.write_all(&send_event(usage.to_string())).await?;
+    let mut metadata = serde_json::json!({
+        "object": "eidola.chat.completion.metadata",
+        "id": "chatcmpl-mock",
+    });
+    if let Some(refund) = refund {
+        metadata["refunds"] = refund;
+    }
+    stream.write_all(&send_event(metadata.to_string())).await?;
+    stream.write_all(&send_event("[DONE]".to_string())).await?;
+    stream.write_all(b"0\r\n\r\n").await?;
+    stream.flush().await
 }
 
 /// [`ChatBehavior::StreamingCutShortWithRefund`]: deltas, the metadata event
