@@ -753,10 +753,12 @@ impl AppCore {
     ///
     /// `ticket` is the turn's place in [`Self::proxy_work`]
     /// ([`work::Work::admit`]), held for as long as the turn runs, its
-    /// settlement included — on the turn's own task, so a caller that stops
-    /// waiting returns nothing early. No turn starts without one of this
-    /// core's own, so the full shutdown's drain sees every proxied turn there
-    /// is.
+    /// settlement included — on the turn's own task, so only the turn's own
+    /// end returns it. A caller that stops waiting ends a turn that owes
+    /// nothing (no hold to settle) at once, its upstream request dropped; a
+    /// turn that bills reads on to its refunds, its silence bounded. No turn
+    /// starts without one of this core's own, so the full shutdown's drain
+    /// sees every proxied turn there is.
     pub async fn proxy_chat(
         &self,
         request: route::ProxyChatRequest,
@@ -764,10 +766,13 @@ impl AppCore {
     ) -> Result<route::ProxyChatResponse, AppError> {
         self.counted(&ticket)?;
         let inner = self.inner.clone();
+        // Held by this await, so it closes when the caller stops waiting:
+        // what the turn watches to drop a request nothing is owed for.
+        let (caller, _waiting) = tokio::sync::mpsc::channel(1);
         self.runtime
             .spawn(async move {
                 let _ticket = ticket;
-                Box::pin(inner.proxy_chat(request)).await
+                Box::pin(inner.proxy_chat(request, caller)).await
             })
             .await
             .map_err(join_err)?
@@ -776,11 +781,13 @@ impl AppCore {
     /// One streaming proxied completion. Events reach `sender`; the returned
     /// `Result` is the terminal outcome.
     ///
-    /// **The turn outlives the caller that asked for it.** It runs on this
-    /// core's own runtime, so a dropped await detaches rather than cancels:
-    /// the tokens are spent the moment the request goes upstream, so
-    /// discarding the answer would bill for nothing. What a vanished caller
-    /// loses is delivery, never the work.
+    /// **A turn that bills outlives the caller that asked for it.** It runs on
+    /// this core's own runtime, so a dropped await detaches rather than
+    /// cancels: the tokens are spent the moment the request goes upstream, and
+    /// the hold settles from refunds at the end of the answer, so the answer
+    /// is read to its end (silence bounded) for nobody. What a vanished caller
+    /// loses there is delivery, never the accounting. A turn that owes nothing
+    /// ends with its caller, its upstream request dropped.
     pub async fn proxy_chat_stream(
         &self,
         request: route::ProxyChatRequest,
@@ -791,6 +798,12 @@ impl AppCore {
         self.spawn_proxy_chat_stream(request, sender, ticket)
             .await
             .map_err(join_err)?
+    }
+
+    /// The proxied completions running on this core: where a turn is
+    /// admitted ([`work::Work::admit`]) and counted.
+    pub fn proxy_work(&self) -> &work::Work {
+        &self.proxy_work
     }
 
     /// Refuse a ticket another count admitted: its turn would run outside

@@ -60,6 +60,7 @@ fn run_with_short_deadlines<F: FnOnce() + Send + 'static>(f: F) {
     http::set_header_read_timeout_for_test(0);
     http::set_body_read_timeout_for_test(0);
     eidola_app_core::proxy::route::set_model_list_timeout_for_test(0);
+    eidola_app_core::proxy::route::set_gateway_stream_idle_for_test(0);
     outcome.unwrap();
 }
 
@@ -1605,7 +1606,7 @@ fn a_completion_past_the_cap_is_told_to_come_back() {
         with_account(&core);
         let key = armed(&core);
         let core = Arc::new(core);
-        core.proxy_work.set_limit_for_test(1);
+        core.proxy_work().set_limit_for_test(1);
         let runtime = core.runtime();
 
         let refused = runtime.block_on(async {
@@ -1614,7 +1615,7 @@ fn a_completion_past_the_cap_is_told_to_come_back() {
             first.serving.abort();
             let _ = first.serving.await;
             drop(first.reader);
-            assert_eq!(core.proxy_work.running(), 1);
+            assert_eq!(core.proxy_work().running(), 1);
             // Bounded: an admitted request would wait at the held upstream.
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
@@ -1635,7 +1636,7 @@ fn a_completion_past_the_cap_is_told_to_come_back() {
 
         hold.release();
         runtime.block_on(until("the abandoned turn ends", || {
-            core.proxy_work.running() == 0
+            core.proxy_work().running() == 0
         }));
         assert_eq!(spending(&core), 0, "the abandoned turn settled its hold");
         let (status, body) = runtime.block_on(exchange(&core, &streamed_post(&key)));
@@ -1838,6 +1839,455 @@ fn a_completion_the_drain_left_is_recovered_after_a_restart() {
             "and no turn claims it, so it is recovered"
         );
         assert_eq!(spending(&core), 0);
+        hold.release();
+    });
+}
+
+// ---------------------------------------------------------------------------
+// A caller that leaves an upstream that has stopped
+// ---------------------------------------------------------------------------
+
+/// `request` sent over a connection of its own: the task serving it, and the
+/// caller's end, for a test to abandon as a caller that goes away.
+async fn asking(
+    core: &Arc<AppCore>,
+    request: &str,
+) -> (tokio::task::JoinHandle<()>, tokio::io::DuplexStream) {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut client, server) = tokio::io::duplex(1024 * 1024);
+    let serving = tokio::spawn(http::serve_connection(
+        Arc::clone(core),
+        server,
+        Shutdown::default(),
+    ));
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("write the request");
+    client.flush().await.expect("flush");
+    (serving, client)
+}
+
+/// The caller goes: its connection's task ends and its end is dropped.
+async fn leave(serving: tokio::task::JoinHandle<()>, client: tokio::io::DuplexStream) {
+    serving.abort();
+    let _ = serving.await;
+    drop(client);
+}
+
+/// The Record's rows for chat completions whose error says the caller left.
+fn left_rows(core: &AppCore) -> usize {
+    core.runtime()
+        .block_on(core.list_requests(50, 0))
+        .expect("record")
+        .iter()
+        .filter(|r| r.path == "/v1/chat/completions")
+        .filter(|r| {
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.contains("caller went away"))
+        })
+        .count()
+}
+
+/// REGRESSION: **a turn that owes nothing ends with its caller.** A backend
+/// that accepts a request and never answers held the turn, and with it a
+/// completion slot, for as long as it stayed silent, caller or none: enough of
+/// them and the proxy answered every tool `503` until it restarted. With no
+/// hold to settle there is nothing at the end worth waiting for, so the
+/// caller's departure drops the upstream request and returns the slot at once,
+/// on either transport, and the Record says why the exchange ended.
+#[test]
+fn a_caller_that_leaves_a_silent_backend_frees_its_slot() {
+    run(|| {
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::Silent,
+            stream_hold: hold.clone(),
+            ..Default::default()
+        });
+        let key = external_key(&core, &mock);
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+
+        for (n, stream) in [false, true].into_iter().enumerate() {
+            let request = post(
+                "/v1/chat/completions",
+                &key,
+                &format!(
+                    r#"{{"model":"m@acme","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                ),
+            );
+            runtime.block_on(async {
+                let (serving, client) = asking(&core, &request).await;
+                until("the backend has the request", || hold.waiting() == 1).await;
+                assert_eq!(core.proxy_work().running(), 1);
+                leave(serving, client).await;
+                until("the slot comes back with the caller", || {
+                    core.proxy_work().running() == 0
+                })
+                .await;
+                until("the upstream request is dropped", || {
+                    hold.abandoned() == n + 1
+                })
+                .await;
+            });
+            assert_eq!(left_rows(&core), n + 1, "stream: {stream}");
+        }
+        hold.release();
+    });
+}
+
+/// A direct engine bills nothing, so a caller that leaves its blocking answer
+/// ends the turn there, though the node keeps writing its padding: the slot
+/// is not held to the node's whole-exchange bound for nobody.
+#[test]
+fn a_caller_that_leaves_a_direct_engine_frees_its_slot() {
+    use chat_harness::engine::{self as fake_engine, NodeConfig, NodeReply};
+    run(|| {
+        let (node, core, _dir) = fake_engine::core_with_engine(
+            NodeConfig {
+                script: vec![NodeReply::PadForever],
+                ..NodeConfig::default()
+            },
+            fake_engine::engine_catalog(None, None),
+        );
+        let key = core.runtime().block_on(async {
+            core.set_proxy_backend_exposed(fake_engine::ENGINE_ID.to_string(), true)
+                .await
+                .expect("expose");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
+        });
+        let core = Arc::new(core);
+        let model = fake_engine::engine_model();
+        let request = post(
+            "/v1/chat/completions",
+            &key,
+            &format!(r#"{{"model":"{model}","messages":[{{"role":"user","content":"hi"}}]}}"#),
+        );
+        core.runtime().block_on(async {
+            let (serving, client) = asking(&core, &request).await;
+            until("the node has the request", || node.chats().len() == 1).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(core.proxy_work().running(), 1, "the node is padding");
+            leave(serving, client).await;
+            until("the slot comes back with the caller", || {
+                core.proxy_work().running() == 0
+            })
+            .await;
+        });
+        assert_eq!(left_rows(&core), 1);
+    });
+}
+
+/// A turn that bills reads on after its caller has gone, because its refunds
+/// arrive at the end of the answer, and **that wait is bounded**: a gateway
+/// writes a frame on every tick, so one silent past the idle bound has
+/// stopped. The read fails there, the hold settles through recovery as for
+/// any cut stream, and only then does the slot come back.
+#[test]
+fn a_billed_turn_left_on_a_silent_gateway_settles_and_frees_its_slot() {
+    run_with_short_deadlines(|| {
+        eidola_app_core::proxy::route::set_gateway_stream_idle_for_test(500);
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: hold.clone(),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        for (n, stream) in [false, true].into_iter().enumerate() {
+            let request = post(
+                "/v1/chat/completions",
+                &key,
+                &format!(
+                    r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                ),
+            );
+            core.runtime().block_on(async {
+                let (serving, client) = asking(&core, &request).await;
+                until("the gateway is holding its stream", || {
+                    hold.waiting() == n + 1
+                })
+                .await;
+                leave(serving, client).await;
+                assert_eq!(
+                    core.proxy_work().running(),
+                    1,
+                    "a billed turn waits for its settlement"
+                );
+                until("the silent gateway is given up on and settled", || {
+                    core.proxy_work().running() == 0
+                })
+                .await;
+            });
+            assert!(mock.refund_hits() > n as u64, "settled through recovery");
+            assert_eq!(
+                spending(&core),
+                0,
+                "the hold settled before the slot came back (stream: {stream})"
+            );
+        }
+        hold.release();
+    });
+}
+
+/// **Silence after `[DONE]` is the end of a whole answer, not a failure.** A
+/// gateway whose answer, refunds and `[DONE]` have all arrived and whose body
+/// then never ends gives its caller that answer whole, with no error after the
+/// `[DONE]`, on either transport, and the hold settles from its in-band
+/// refunds.
+#[test]
+fn a_gateway_answer_whose_body_never_ends_is_whole() {
+    run_with_short_deadlines(|| {
+        eidola_app_core::proxy::route::set_gateway_stream_idle_for_test(300);
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::StreamingDoneThenHeld,
+            stream_hold: hold.clone(),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+
+        let streamed = runtime.block_on(exchange_text(&core, &streamed_post(&key)));
+        let (_, after) = streamed
+            .split_once("data: [DONE]")
+            .unwrap_or_else(|| panic!("the stream says it is done: {streamed}"));
+        assert!(
+            !after.contains("error"),
+            "nothing follows a whole answer: {after}"
+        );
+
+        let (status, body) = runtime.block_on(exchange(
+            &core,
+            &post(
+                "/v1/chat/completions",
+                &key,
+                &format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#),
+            ),
+        ));
+        assert_eq!(status, 200, "{body}");
+
+        assert_eq!(mock.refund_hits(), 0, "both settled in band");
+        assert_eq!(spending(&core), 0);
+        hold.release();
+    });
+}
+
+/// **A whole body the gateway stops writing partway is given up on too**: an
+/// error document, or an answer that is not the stream asked for, is written
+/// at once, so a billed turn that reads one for nobody is held to the
+/// gateway's idle bound like its stream, and settles through recovery.
+#[test]
+fn a_billed_body_that_stops_partway_settles_and_frees_its_slot() {
+    for (status, stream) in [(500, false), (500, true), (200, true)] {
+        run_with_short_deadlines(move || {
+            eidola_app_core::proxy::route::set_gateway_stream_idle_for_test(300);
+            let hold = chat_harness::StreamHold::default();
+            let (mock, core, _dir) = core_for(MockConfig {
+                chat: ChatBehavior::BodyHeld(status),
+                stream_hold: hold.clone(),
+                ..Default::default()
+            });
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let request = post(
+                "/v1/chat/completions",
+                &key,
+                &format!(
+                    r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                ),
+            );
+            core.runtime().block_on(async {
+                let (serving, client) = asking(&core, &request).await;
+                until("the gateway is holding its body", || hold.waiting() == 1).await;
+                leave(serving, client).await;
+                until("the stopped body is given up on and settled", || {
+                    core.proxy_work().running() == 0
+                })
+                .await;
+            });
+            assert!(
+                mock.refund_hits() >= 1,
+                "settled through recovery ({status}, stream: {stream})"
+            );
+            assert_eq!(spending(&core), 0, "({status}, stream: {stream})");
+            hold.release();
+        });
+    }
+}
+
+/// **A refund in hand when the gateway went silent is settled on.** The
+/// metadata event's JSON arrived whole, short only of the blank line that
+/// ends it, and the stream then stopped: the answer is refused as incomplete,
+/// on either transport, but the hold settles from the refund rather than from
+/// a recovery with nothing to give.
+#[test]
+fn a_refund_whole_before_the_gateway_went_silent_is_settled_on() {
+    run_with_short_deadlines(|| {
+        eidola_app_core::proxy::route::set_gateway_stream_idle_for_test(300);
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::StreamingRefundThenHeld,
+            stream_hold: hold.clone(),
+            refund: RefundMode::NotStored,
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        for stream in [false, true] {
+            let request = post(
+                "/v1/chat/completions",
+                &key,
+                &format!(
+                    r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                ),
+            );
+            let answer = core.runtime().block_on(exchange_text(&core, &request));
+            assert!(
+                answer.contains("stopped sending"),
+                "refused as incomplete (stream: {stream}): {answer}"
+            );
+            assert_eq!(spending(&core), 0, "settled in band (stream: {stream})");
+        }
+        assert_eq!(mock.refund_hits(), 0, "recovery is for an absent token");
+        hold.release();
+    });
+}
+
+/// A billed error body cut after its refunds settles from them, on either
+/// transport: the read fails, but the credential's successor arrived whole.
+#[test]
+fn a_billed_error_body_cut_after_its_refund_settles_in_band() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::Non2xxWithRefundCutShort(503),
+            refund: RefundMode::NotStored,
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        for stream in [false, true] {
+            let (status, body) = core.runtime().block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &format!(
+                        r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+                    ),
+                ),
+            ));
+            assert!(status >= 500, "stream: {stream}: {status} {body}");
+            assert_eq!(spending(&core), 0, "settled in band (stream: {stream})");
+        }
+        assert_eq!(mock.refund_hits(), 0, "recovery is for an absent token");
+    });
+}
+
+/// **Opening a route owes nothing**, and a local engine loading on demand can
+/// take minutes to open one: a caller that goes meanwhile ends the turn and
+/// returns its slot, rather than leaving it held until the load's own
+/// deadline.
+#[test]
+fn a_caller_that_leaves_a_loading_engine_frees_its_slot() {
+    run(move || {
+        let (_mock, core, dir) = core_for(MockConfig::default());
+        core.runtime()
+            .block_on(core.test_add_local_model("m"))
+            .expect("add the model");
+        let engine = dir.path().join("sleeping-llama-server");
+        std::fs::write(&engine, b"#!/bin/sh\nexec sleep 600\n").expect("write engine");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod");
+        }
+        core.set_llama_server_path(Some(engine.to_string_lossy().into_owned()))
+            .expect("engine path");
+        let key = core.runtime().block_on(async {
+            core.update_proxy_settings(ProxySettingsUpdate {
+                local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
+                ..Default::default()
+            })
+            .await
+            .expect("open the permission");
+            core.set_proxy_backend_exposed("local".to_string(), true)
+                .await
+                .expect("expose");
+            core.create_proxy_key("a tool".to_string())
+                .await
+                .expect("mint")
+                .key
+        });
+        let core = Arc::new(core);
+        let request = post(
+            "/v1/chat/completions",
+            &key,
+            r#"{"model":"m@local","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        core.runtime().block_on(async {
+            let (serving, client) = asking(&core, &request).await;
+            until("the engine is loading", || {
+                core.test_engine_spawn_count() == 1
+            })
+            .await;
+            assert_eq!(core.proxy_work().running(), 1);
+            leave(serving, client).await;
+            until("the slot comes back with the caller", || {
+                core.proxy_work().running() == 0
+            })
+            .await;
+        });
+    });
+}
+
+/// The settlement's own wait is bounded too: a recovery that never answers
+/// leaves the hold `spending` for a later recovery, as a failed one does,
+/// rather than holding the slot for as long as the gateway stalls.
+#[test]
+fn a_billed_turn_whose_recovery_stalls_still_frees_its_slot() {
+    run_with_short_deadlines(|| {
+        eidola_app_core::proxy::route::set_gateway_stream_idle_for_test(500);
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::StreamingHeld,
+            stream_hold: hold.clone(),
+            refund: RefundMode::StallAfter(0),
+            ..Default::default()
+        });
+        with_account(&core);
+        core.set_spend_recovery_timeout_for_test(std::time::Duration::from_millis(500));
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let request = post(
+            "/v1/chat/completions",
+            &key,
+            &format!(r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]}}"#),
+        );
+        core.runtime().block_on(async {
+            let (serving, client) = asking(&core, &request).await;
+            until("the gateway is holding its stream", || hold.waiting() == 1).await;
+            leave(serving, client).await;
+            until("the stalled recovery is given up on", || {
+                core.proxy_work().running() == 0
+            })
+            .await;
+        });
+        assert!(mock.refund_hits() >= 1, "recovery was asked");
+        assert_eq!(spending(&core), 1, "the hold is left for a later recovery");
         hold.release();
     });
 }
@@ -3354,6 +3804,8 @@ fn the_proxys_deadline_seams_are_compiled_only_for_tests() {
             "proxy/http.rs::set_body_read_timeout_for_test",
             "proxy/route.rs::MODEL_LIST_TIMEOUT_MS",
             "proxy/route.rs::set_model_list_timeout_for_test",
+            "proxy/route.rs::GATEWAY_STREAM_IDLE_TIMEOUT_MS",
+            "proxy/route.rs::set_gateway_stream_idle_for_test",
         ],
         "the seam set is closed: a new one joins this list deliberately, gated"
     );

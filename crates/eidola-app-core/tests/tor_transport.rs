@@ -865,7 +865,7 @@ fn a_proxied_turn_goes_over_tor() {
             let dials = t.dials_during(|| {
                 t.block_on(
                     t.core
-                        .proxy_chat(request, t.core.proxy_work.admit().expect("admitted")),
+                        .proxy_chat(request, t.core.proxy_work().admit().expect("admitted")),
                 )
                 .expect("a proxied turn");
             });
@@ -1645,7 +1645,7 @@ fn proxied(
     }))
     .expect("a request");
     core.runtime()
-        .block_on(core.proxy_chat(request, core.proxy_work.admit().expect("admitted")))
+        .block_on(core.proxy_chat(request, core.proxy_work().admit().expect("admitted")))
 }
 
 /// Expose backend `id` to the proxy.

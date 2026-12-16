@@ -99,6 +99,113 @@ pub fn set_model_list_timeout_for_test(millis: u64) {
     MODEL_LIST_TIMEOUT_MS.store(millis, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// How long a streamed answer waits for its caller to make room for the next
+/// event before taking the caller as gone ([`deliver`]). The gateway gives this
+/// app the same allowance before it ends a stream nobody reads
+/// (`eidola-server-gateway`'s `CLIENT_STALL_LIMIT`), so a turn stalled this
+/// long behind its caller has already lost the rest of a billed answer.
+const CALLER_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The longest the Eidola gateway's stream may say nothing at all before the
+/// read gives up on it, whether or not anyone is still waiting for the answer.
+///
+/// The gateway writes a frame on every tick from the moment it answers
+/// (`eidola-server-gateway`'s `padding::TICK`, fifty milliseconds), whatever
+/// its engine is doing, so silence is a gateway or a path that has stopped,
+/// never a slow model. The bound a direct engine's padded stream is held to
+/// ([`crate::direct_engine::STREAM_IDLE_LIMIT`]), for the same reason. A read
+/// it ends is a read that failed: the hold settles from whatever refunds
+/// arrived, and through recovery for their absence, as for any cut stream.
+const GATEWAY_STREAM_IDLE: std::time::Duration = crate::direct_engine::STREAM_IDLE_LIMIT;
+
+/// The deadline on a request to the Eidola gateway, connection to last byte.
+///
+/// Past the gateway's own deadline on a paid request (thirty minutes, as
+/// [`crate::direct_engine::REQUEST_LIMIT`]) and the seconds it then takes to
+/// hand over the refunds of a request it ended, so a gateway that is serving
+/// always ends its own request first, refunds in band. What this bounds is a
+/// gateway that has stopped before its head: the head of a request that
+/// declares a cached prefix legitimately waits for the engine's admission as
+/// long as the gateway's deadline allows, so no shorter bound fits it.
+const GATEWAY_REQUEST_LIMIT: std::time::Duration =
+    crate::direct_engine::REQUEST_LIMIT.saturating_add(std::time::Duration::from_secs(60));
+
+/// [`GATEWAY_STREAM_IDLE`] unless a test has shortened it, in milliseconds,
+/// as [`MODEL_LIST_TIMEOUT_MS`] is.
+#[cfg(feature = "test-support")]
+static GATEWAY_STREAM_IDLE_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn gateway_stream_idle() -> std::time::Duration {
+    #[cfg(feature = "test-support")]
+    {
+        let ms = GATEWAY_STREAM_IDLE_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed);
+        if ms > 0 {
+            return std::time::Duration::from_millis(ms);
+        }
+    }
+    GATEWAY_STREAM_IDLE
+}
+
+/// Test-only: shorten the gateway stream's idle bound. `0` restores it.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn set_gateway_stream_idle_for_test(millis: u64) {
+    GATEWAY_STREAM_IDLE_TIMEOUT_MS.store(millis, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// How many route openings may run on after their callers went (see
+/// `proxy_preflight`), each holding the request it was opening for: as many
+/// as there are completion slots, so what a caller can leave behind is
+/// bounded as what it can hold is.
+static LEFT_OPENINGS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(super::work::MAX_ACTIVE_COMPLETIONS);
+
+/// `work`, unless the caller goes first, which is `None`.
+///
+/// `caller` is the channel the caller is answered on, watched only for its
+/// close; `None` when there is no caller to lose, or when the work is owed
+/// regardless (a hold still to settle, whose refunds arrive at the end).
+/// **What a caller's departure ends is the work nothing is owed for**: an
+/// upstream that has stopped answering, a body being read for nobody. Biased
+/// so work already done is always taken over noticing the departure.
+async fn unless_caller_leaves<T, F: std::future::Future>(
+    caller: Option<&tokio::sync::mpsc::Sender<T>>,
+    work: F,
+) -> Option<F::Output> {
+    let Some(caller) = caller else {
+        return Some(work.await);
+    };
+    tokio::select! {
+        biased;
+        done = work => Some(done),
+        () = caller.closed() => None,
+    }
+}
+
+/// The failure a turn whose caller went away before its answer ends with:
+/// what its Record row says, since nobody is left to be told. It says the
+/// read stopped and what it had is not kept, so the row's empty body is never
+/// taken for an empty answer.
+fn caller_left() -> AppError {
+    AppError::Network {
+        message: "the caller went away before the answer was read; the read stopped there, \
+                  and what had arrived of it is not kept"
+            .to_string(),
+    }
+}
+
+/// [`caller_left`], as a body read that stopped there.
+fn read_for_nobody() -> crate::peer_read::ReadFailure {
+    crate::peer_read::ReadFailure {
+        error: caller_left(),
+        partial: crate::peer_read::BoundedBody {
+            bytes: Vec::new(),
+            over_ceiling: false,
+        },
+    }
+}
+
 /// One blocking upstream answer, read under [`MAX_RESPONSE_BYTES`].
 type CappedBody = crate::peer_read::BoundedBody;
 
@@ -134,10 +241,14 @@ impl RecordedBody {
 /// [`MAX_RESPONSE_BYTES`] rather than the retention cap: what the Record keeps
 /// and what this app may hold to answer one caller are different numbers, and
 /// only the second bounds the process.
+///
+/// With `silence`, a body that says nothing for that long fails
+/// ([`crate::peer_read::read_bounded_within`]).
 async fn read_capped_body(
     response: crate::transport::Response,
+    silence: Option<std::time::Duration>,
 ) -> Result<CappedBody, crate::peer_read::ReadFailure> {
-    crate::peer_read::read_bounded(response, MAX_RESPONSE_BYTES).await
+    crate::peer_read::read_bounded_within(response, MAX_RESPONSE_BYTES, silence).await
 }
 
 /// How a proxied stream ended, as the Record has to state it.
@@ -186,17 +297,17 @@ impl StreamDelivery {
         match self {
             StreamDelivery::Complete => None,
             StreamDelivery::CallerGoneReadOn => Some(
-                "\n\n[eidola: the caller disconnected before the end. The upstream response above \
-                 was read in full and is not what was delivered.]\n",
+                "\n\n[eidola: the caller disconnected or stopped reading before the end. The \
+                 upstream response above was read in full and is not what was delivered.]\n",
             ),
             // No cause is claimed for the read's end: a departure ends it on
             // a route with nothing to settle, and a transport failure or an
             // oversized event can end it while a drain was running — each
             // with the same consequence, which is all this note states.
             StreamDelivery::CallerGoneReadEnded => Some(
-                "\n\n[eidola: the caller disconnected, and the upstream read did not run to its \
-                 end. The response above stops where this app stopped reading, not where the \
-                 upstream stopped sending.]\n",
+                "\n\n[eidola: the caller disconnected or stopped reading, and the upstream read \
+                 did not run to its end. The response above stops where this app stopped \
+                 reading, not where the upstream stopped sending.]\n",
             ),
         }
     }
@@ -666,6 +777,42 @@ struct AttestationSink {
 }
 
 impl ProxyRoute {
+    /// How long this route's open stream may say nothing at all: a direct
+    /// engine's idle bound, the gateway's ([`GATEWAY_STREAM_IDLE`]), and
+    /// `None` for a backend whose stream carries no padding, which may be
+    /// silent while it works and is waited on while its caller waits.
+    fn silence_bound(&self) -> Option<std::time::Duration> {
+        match (&self.engine, &self.pricing) {
+            (Some(engine), _) => Some(engine.liveness.idle),
+            (None, Some(_)) => Some(gateway_stream_idle()),
+            (None, None) => None,
+        }
+    }
+
+    /// How long a whole body this route reads (an error document, or an
+    /// answer that is not the stream asked for) may say nothing: the
+    /// gateway's idle bound, since it writes such a body at once and a billed
+    /// turn reads it whether or not its caller waits; `None` elsewhere, where
+    /// the caller's departure ends the read and an engine's whole exchange is
+    /// bounded already.
+    fn body_silence_bound(&self) -> Option<std::time::Duration> {
+        match (&self.engine, &self.pricing) {
+            (None, Some(_)) => Some(gateway_stream_idle()),
+            _ => None,
+        }
+    }
+
+    /// How a blocking answer is read: [`WholeAnswer::Padded`] for the
+    /// gateway's assembled stream, so a stopped gateway ends the read.
+    fn whole(&self, whole: WholeAnswer) -> WholeAnswer {
+        match whole {
+            WholeAnswer::Assembled if self.pricing.is_some() => {
+                WholeAnswer::Padded(gateway_stream_idle())
+            }
+            other => other,
+        }
+    }
+
     /// Adopt the `connection` row of the connection that carried a response
     /// (`connection`, as the response names it), or of any handshake since
     /// the last flush — whichever way this route records. A `turn_client`
@@ -1735,13 +1882,58 @@ impl Inner {
     /// added here later is recorded without anyone adding a line for it, and
     /// none of the rows above is written per site. Past this point the request
     /// has a route and a hold, and the transport's own arms record it.
-    async fn proxy_preflight(
+    async fn proxy_preflight<T>(
         &self,
         request: &ProxyChatRequest,
         stream: bool,
+        caller: &tokio::sync::mpsc::Sender<T>,
     ) -> Result<ProxyPreflight, AppError> {
-        let (target, epoch) = self.resolve_proxy_target(&request.model).await?;
-        let route = self.open_proxy_route(&target, epoch, request).await?;
+        // **Opening the route owes nothing**, and can wait minutes (a local
+        // engine loading on demand), so a caller who goes meanwhile ends the
+        // turn and returns its slot. The opening runs on a task of its own,
+        // left to finish when its caller goes: a load part way through
+        // evicting another engine must still wait for it to exit before it
+        // starts. Left openings are bounded apart from the slots
+        // ([`LEFT_OPENINGS`]); past that bound the turn waits its opening out
+        // and keeps its slot until it ends.
+        let Some(inner) = self.self_ref.upgrade() else {
+            return Err(AppError::Network {
+                message: "the core is shutting down".into(),
+            });
+        };
+        let asked = request.clone();
+        let mut opening = crate::rt::spawn(async move {
+            let (target, epoch) = inner.resolve_proxy_target(&asked.model).await?;
+            let route = inner.open_proxy_route(&target, epoch, &asked).await?;
+            Ok::<_, AppError>((target, route))
+        });
+        let opened = unless_caller_leaves(Some(caller), &mut opening).await;
+        let (target, route) = match opened {
+            Some(Ok(opened)) => opened?,
+            Some(Err(join)) => {
+                return Err(AppError::Network {
+                    message: format!("opening the route failed: {join}"),
+                });
+            }
+            None => {
+                match LEFT_OPENINGS.try_acquire() {
+                    Ok(left) => {
+                        crate::rt::spawn(async move {
+                            let _ = opening.await;
+                            drop(left);
+                        });
+                    }
+                    // No room to leave it: the turn waits it out, slot and
+                    // all, rather than cut a load short.
+                    Err(_) => {
+                        let _ = opening.await;
+                    }
+                }
+                return Err(AppError::Network {
+                    message: "the caller went away while the route was opening".to_string(),
+                });
+            }
+        };
         let max_completion_tokens =
             Self::proxy_completion_budget(request, route.declared_max_output);
         // A non-streamed completion from a backend that answers chat only as
@@ -1901,16 +2093,17 @@ impl Inner {
 
     /// [`Self::proxy_preflight`], with every refusal written into the Record
     /// on its way out.
-    async fn preflighted(
+    async fn preflighted<T>(
         &self,
         request: &ProxyChatRequest,
         stream: bool,
+        caller: &tokio::sync::mpsc::Sender<T>,
     ) -> Result<ProxyPreflight, AppError> {
         let arrived_at = now_ms();
         // Boxed: the preflight's state (an engine load, a catalog fetch, a
         // credential acquisition) is a large future, and nested inline in each
         // transport's it took a debug build's worker thread past its stack.
-        let result = Box::pin(self.proxy_preflight(request, stream)).await;
+        let result = Box::pin(self.proxy_preflight(request, stream, caller)).await;
         if let Err(error) = &result {
             self.record_proxy_refusal(request, stream, error, arrived_at)
                 .await;
@@ -1978,6 +2171,7 @@ impl Inner {
     pub(crate) async fn proxy_chat(
         &self,
         request: ProxyChatRequest,
+        caller: tokio::sync::mpsc::Sender<()>,
     ) -> Result<ProxyChatResponse, AppError> {
         let ProxyPreflight {
             mut route,
@@ -1987,7 +2181,7 @@ impl Inner {
             auth_value,
             whole,
             mut declared,
-        } = self.preflighted(&request, false).await?;
+        } = self.preflighted(&request, false, &caller).await?;
         // **At most two attempts**: a request whose declared cached prefix the
         // engine refused is sent once more undeclared ([`Self::resend_proxy_undeclared`]).
         loop {
@@ -2045,7 +2239,11 @@ impl Inner {
                 cache.clock.at_send();
             }
 
-            let response = match proxy_send(&route, outbound).await {
+            // **Nothing owed, nothing waited on for nobody**: with no hold to
+            // settle, a caller who goes before the head drops the request.
+            let watching = spend.is_none().then_some(&caller);
+            let sent = unless_caller_leaves(watching, proxy_send(&route, outbound)).await;
+            let response = match sent.unwrap_or_else(|| Err((false, caller_left()))) {
                 Ok(response) => response,
                 Err((never_left, error)) => {
                     // A request that never left releases its hold at no cost.
@@ -2093,10 +2291,18 @@ impl Inner {
             // for their absence), the Record keeps what arrived with the failure
             // as its error, and the caller is answered the failure, as for every
             // upstream failure on this route.
-            let (answer, recorded) = match whole
-                .read(response, MAX_RESPONSE_BYTES, &route.backend_id)
-                .await
-            {
+            let reading = route
+                .whole(whole)
+                .read(response, MAX_RESPONSE_BYTES, &route.backend_id);
+            let read = unless_caller_leaves(spend.is_none().then_some(&caller), reading).await;
+            let read = read.unwrap_or_else(|| {
+                Err(Box::new(crate::whole_answer::AnswerFailure {
+                    error: caller_left(),
+                    record: Vec::new(),
+                    refund: None,
+                }))
+            });
+            let (answer, recorded) = match read {
                 Ok(crate::whole_answer::Answer { body, record }) => (body, record),
                 Err(failure) => {
                     let error = failure.error;
@@ -2294,7 +2500,7 @@ impl Inner {
             auth_value,
             whole: _,
             mut declared,
-        } = self.preflighted(&request, true).await?;
+        } = self.preflighted(&request, true, &sender).await?;
         // At most two attempts, as the blocking transport's.
         loop {
             let nonce = spend.as_ref().map(|s| s.first_nonce().to_string());
@@ -2347,7 +2553,11 @@ impl Inner {
                 cache.clock.at_send();
             }
 
-            let response = match proxy_send(&route, outbound).await {
+            // As the blocking transport's: a caller who goes before the head
+            // drops a request nothing is owed for.
+            let watching = spend.is_none().then_some(&sender);
+            let sent = unless_caller_leaves(watching, proxy_send(&route, outbound)).await;
+            let response = match sent.unwrap_or_else(|| Err((false, caller_left()))) {
                 Ok(response) => response,
                 Err((never_left, error)) => {
                     // A request that never left releases its hold at no cost.
@@ -2400,11 +2610,17 @@ impl Inner {
                 // happened, and the Record row carried no error at all. The blocking
                 // transport's arm, for the same reason: settle, record the failure,
                 // return it.
-                let answer = match read_capped_body(response).await {
+                let read = unless_caller_leaves(
+                    spend.is_none().then_some(&sender),
+                    read_capped_body(response, route.body_silence_bound()),
+                )
+                .await;
+                let answer = match read.unwrap_or_else(|| Err(read_for_nobody())) {
                     Ok(answer) => answer,
                     Err(failure) => {
                         let error = failure.error;
-                        self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
+                        let refund = crate::peer_read::refund_in(&failure.partial);
+                        self.settle_proxy_refund(&db_conn, &mut spend, &route, refund.as_ref())
                             .await;
                         self.record_proxy_request(
                             &route,
@@ -2520,11 +2736,17 @@ impl Inner {
                 // happened, and the Record row carried no error at all. The blocking
                 // transport's arm, for the same reason: settle, record the failure,
                 // return it.
-                let answer = match read_capped_body(response).await {
+                let read = unless_caller_leaves(
+                    spend.is_none().then_some(&sender),
+                    read_capped_body(response, route.body_silence_bound()),
+                )
+                .await;
+                let answer = match read.unwrap_or_else(|| Err(read_for_nobody())) {
                     Ok(answer) => answer,
                     Err(failure) => {
                         let error = failure.error;
-                        self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
+                        let refund = crate::peer_read::refund_in(&failure.partial);
+                        self.settle_proxy_refund(&db_conn, &mut spend, &route, refund.as_ref())
                             .await;
                         self.record_proxy_request(
                             &route,
@@ -2578,7 +2800,17 @@ impl Inner {
             // otherwise leave the ending classified as a complete delivery to a
             // caller who was not there.
             let mut downstream_gone = false;
-            deliver(&sender, ProxyStreamEvent::Open, &mut downstream_gone).await;
+            deliver(
+                &sender,
+                ProxyStreamEvent::Open,
+                &mut downstream_gone,
+                &mut None,
+            )
+            .await;
+            // One place in the queue held back from the answer's events, for
+            // telling a caller cut off for not reading that its stream was
+            // cut ([`deliver`]).
+            let mut spare = spare_place(&sender);
 
             let mut byte_stream = response.bytes_stream();
             let mut buf: Vec<u8> = Vec::new();
@@ -2619,15 +2851,23 @@ impl Inner {
                 // See [`next_chunk`] for why a spending route waits anyway. A
                 // node writes a frame on every tick, so one silent past its idle
                 // bound has stopped.
+                // The gateway pads on the same clock, so its silence is
+                // bounded too ([`GATEWAY_STREAM_IDLE`]), caller or none.
                 let next = next_chunk(&mut byte_stream, &sender, settling);
-                let next = match &route.engine {
-                    Some(engine) => match crate::rt::timeout(engine.liveness.idle, next).await {
+                let next = match route.silence_bound() {
+                    Some(idle) => match crate::rt::timeout(idle, next).await {
                         Ok(next) => next,
+                        // The answer ended at `[DONE]`; only the end of its
+                        // body is late, and the caller has its whole answer.
+                        Err(_) if done => break,
                         Err(_) => {
-                            read_error = Some(crate::direct_engine::refused(
-                                &route.backend_id,
-                                crate::direct_engine::EngineRefusal::Unresponsive,
-                            ));
+                            read_error = Some(match route.engine {
+                                Some(_) => crate::direct_engine::refused(
+                                    &route.backend_id,
+                                    crate::direct_engine::EngineRefusal::Unresponsive,
+                                ),
+                                None => crate::whole_answer::stream_went_silent(&route.backend_id),
+                            });
                             break;
                         }
                     },
@@ -2725,13 +2965,26 @@ impl Inner {
                     // caller that goes away drops hyper's body, which drops the
                     // receiver, which fails this send immediately — forwarding
                     // ends here and now. A caller that stalls without going away
-                    // holds the pump, which is deliberate backpressure and delays
-                    // the settlement rather than losing it: the hold stays
-                    // `spending` with a live request behind it, which is exactly
-                    // what `LiveSpend` keeps recovery out of. And a caller that
-                    // went away on a route with a hold to settle leaves the drain
-                    // below running to the refund, on a body the cap bounds.
-                    deliver(&sender, ProxyStreamEvent::Chunk(out), &mut downstream_gone).await;
+                    // holds the pump, as deliberate backpressure, for at most
+                    // [`CALLER_STALL_LIMIT`], and is then taken as gone
+                    // ([`deliver`]); meanwhile the hold stays `spending` with a
+                    // live request behind it, which is exactly what `LiveSpend`
+                    // keeps recovery out of. And a caller that went away on a
+                    // route with a hold to settle leaves the drain below running
+                    // to the refund, on a body the cap bounds.
+                    deliver(
+                        &sender,
+                        ProxyStreamEvent::Chunk(out),
+                        &mut downstream_gone,
+                        &mut spare,
+                    )
+                    .await;
+                    // Once `[DONE]` is queued the answer is whole, so nothing
+                    // after it (a padding comment in its frame) may be followed
+                    // by word that the stream was cut.
+                    if done {
+                        spare = None;
+                    }
                 }
                 // **What is left over is an event still being accumulated**, and
                 // it is the one buffer on this path with no ceiling of its own: the
@@ -2798,6 +3051,7 @@ impl Inner {
                         &sender,
                         ProxyStreamEvent::Chunk(event),
                         &mut downstream_gone,
+                        &mut spare,
                     )
                     .await;
                 }
@@ -2809,7 +3063,13 @@ impl Inner {
                     if let Some(out) = tail
                         && relay != Relay::Billed
                     {
-                        deliver(&sender, ProxyStreamEvent::Chunk(out), &mut downstream_gone).await;
+                        deliver(
+                            &sender,
+                            ProxyStreamEvent::Chunk(out),
+                            &mut downstream_gone,
+                            &mut spare,
+                        )
+                        .await;
                     }
                 }
             }
@@ -3243,8 +3503,12 @@ fn build_upstream_request(
     // A direct engine's request is prepared by its route alone, its
     // whole-exchange bound included. The headers it sets are replaced below
     // by the allowlist, which carries the same two (`UpstreamHeaders`).
+    // The gateway's is bounded as a whole ([`GATEWAY_REQUEST_LIMIT`]); a
+    // plain backend's is waited on as long as its caller waits, and dropped
+    // with it when nothing is owed.
     let builder = match &route.engine {
         Some(engine) => engine.prepare(builder),
+        None if route.pricing.is_some() => builder.timeout(GATEWAY_REQUEST_LIMIT),
         None => builder,
     };
     let (builder, keyed_length) = match (&route.cache, &route.turn_client) {
@@ -3371,16 +3635,63 @@ fn proxy_keyed_body(
 /// forwarded event and the unterminated tail all go through here for that
 /// reason — the tail was the one that did not, and it is exactly the send most
 /// likely to meet a caller who has already gone.
+///
+/// **A caller that stops reading is a caller that has gone**, once a send has
+/// waited [`CALLER_STALL_LIMIT`] for room: a tool that holds its connection
+/// open and reads nothing would otherwise hold the turn in this send, and a
+/// billed turn short of the refunds at its end. Past the limit nothing more is
+/// forwarded; a billed turn reads on to its refunds and settles, and one with
+/// nothing to settle ends its read, as for any departure. The `spare` place
+/// in the queue then carries an error event behind what was already queued,
+/// so a caller that reads again finds its stream failed, never a clean end
+/// short of its answer.
 async fn deliver(
     sender: &tokio::sync::mpsc::Sender<ProxyStreamEvent>,
     event: ProxyStreamEvent,
     downstream_gone: &mut bool,
+    spare: &mut Option<tokio::sync::mpsc::OwnedPermit<ProxyStreamEvent>>,
+) {
+    deliver_within(sender, event, downstream_gone, spare, CALLER_STALL_LIMIT).await;
+}
+
+/// The place [`deliver`] holds back for telling a stalled caller its stream
+/// was cut — **only from a queue with room for the answer besides**: a
+/// caller's one-place queue, held back, would leave no room for any event,
+/// and every send would wait out the stall limit though the caller reads.
+fn spare_place(
+    sender: &tokio::sync::mpsc::Sender<ProxyStreamEvent>,
+) -> Option<tokio::sync::mpsc::OwnedPermit<ProxyStreamEvent>> {
+    if sender.max_capacity() < 2 {
+        return None;
+    }
+    sender.clone().try_reserve_owned().ok()
+}
+
+/// [`deliver`], with the stall limit given.
+async fn deliver_within(
+    sender: &tokio::sync::mpsc::Sender<ProxyStreamEvent>,
+    event: ProxyStreamEvent,
+    downstream_gone: &mut bool,
+    spare: &mut Option<tokio::sync::mpsc::OwnedPermit<ProxyStreamEvent>>,
+    stall_limit: std::time::Duration,
 ) {
     if *downstream_gone {
         return;
     }
-    if sender.send(event).await.is_err() {
-        *downstream_gone = true;
+    match crate::rt::timeout(stall_limit, sender.send(event)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => *downstream_gone = true,
+        Err(_) => {
+            *downstream_gone = true;
+            if let Some(spare) = spare.take() {
+                let cut = AppError::Network {
+                    message: "the stream was cut: the caller stopped reading it".to_string(),
+                };
+                spare.send(ProxyStreamEvent::Chunk(
+                    crate::proxy::http::error_answer(&cut).as_event(),
+                ));
+            }
+        }
     }
 }
 
@@ -4100,7 +4411,7 @@ mod tests {
             .send()
             .await
             .expect("send");
-        let answer = read_capped_body(response).await.expect("read");
+        let answer = read_capped_body(response, None).await.expect("read");
         assert!(
             answer.bytes.len() <= MAX_RESPONSE_BYTES,
             "the read is bounded while it runs, not after: {} bytes",
@@ -4154,7 +4465,7 @@ mod tests {
             .send()
             .await
             .expect("send");
-        let answer = read_capped_body(response).await.expect("read");
+        let answer = read_capped_body(response, None).await.expect("read");
         assert_eq!(answer.text(), r#"{"ok":true}"#);
         assert!(!answer.over_ceiling);
         assert_eq!(recorded_answer(&answer), br#"{"ok":true}"#.to_vec());
@@ -4174,6 +4485,7 @@ mod tests {
             &sender,
             ProxyStreamEvent::Chunk(b"data: hi\n\n".to_vec()),
             &mut downstream_gone,
+            &mut None,
         )
         .await;
         assert!(!downstream_gone, "a caller that is there receives it");
@@ -4183,6 +4495,7 @@ mod tests {
             &sender,
             ProxyStreamEvent::Chunk(b"data: tail".to_vec()),
             &mut downstream_gone,
+            &mut None,
         )
         .await;
         assert!(
@@ -4193,6 +4506,77 @@ mod tests {
             stream_delivery(downstream_gone, false),
             StreamDelivery::CallerGoneReadOn,
             "and the Record says so rather than calling it complete"
+        );
+    }
+
+    /// A one-place queue keeps its place for the answer: holding it back
+    /// would make every send wait out the stall limit for a caller that is
+    /// reading.
+    #[tokio::test]
+    async fn a_one_place_queue_holds_nothing_back() {
+        let (one, _read) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(1);
+        assert!(spare_place(&one).is_none());
+        assert_eq!(one.capacity(), 1, "the place is the answer's");
+        let (two, _read) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(2);
+        assert!(spare_place(&two).is_some());
+    }
+
+    /// **A caller that stops reading is taken as gone** once a send has
+    /// waited out the stall limit, so the turn moves on to its settlement
+    /// rather than waiting on a tool that holds its connection open; and a
+    /// caller that reads again finds the stream failed after what it was
+    /// sent, not a clean end short of its answer.
+    #[tokio::test]
+    async fn a_caller_that_stops_reading_is_not_waited_on() {
+        let (sender, mut unread) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(2);
+        let mut spare = spare_place(&sender);
+        assert!(spare.is_some());
+        let mut downstream_gone = false;
+        let limit = std::time::Duration::from_millis(50);
+
+        deliver_within(
+            &sender,
+            ProxyStreamEvent::Chunk(b"data: one\n\n".to_vec()),
+            &mut downstream_gone,
+            &mut spare,
+            limit,
+        )
+        .await;
+        assert!(!downstream_gone, "there was room for the first");
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            deliver_within(
+                &sender,
+                ProxyStreamEvent::Chunk(b"data: two\n\n".to_vec()),
+                &mut downstream_gone,
+                &mut spare,
+                limit,
+            ),
+        )
+        .await
+        .expect("the send gives up at the stall limit");
+        assert!(
+            downstream_gone,
+            "a caller reading nothing is not delivered to"
+        );
+        assert_eq!(
+            stream_delivery(downstream_gone, false),
+            StreamDelivery::CallerGoneReadOn,
+        );
+
+        drop(sender);
+        let mut read = Vec::new();
+        while let Some(event) = unread.recv().await {
+            if let ProxyStreamEvent::Chunk(bytes) = event {
+                read.push(String::from_utf8(bytes).expect("utf-8"));
+            }
+        }
+        assert_eq!(read.len(), 2, "{read:?}");
+        assert_eq!(read[0], "data: one\n\n");
+        assert!(
+            read[1].contains("\"error\"") && read[1].contains("stopped reading"),
+            "the stream ends failed: {read:?}"
         );
     }
 

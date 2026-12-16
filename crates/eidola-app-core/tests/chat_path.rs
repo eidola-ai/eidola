@@ -1201,6 +1201,40 @@ fn an_older_keys_residual_is_drained_into_a_newer_keys_fill() {
     });
 }
 
+/// **A settlement's recovery is bounded.** The answer carries no refunds and
+/// the recovery endpoint never answers: the turn still ends, its answer
+/// delivered, and the hold is left `spending` for a later recovery, as a
+/// recovery that failed leaves it, rather than the turn waiting on the stall
+/// for as long as the gateway cares to.
+#[test]
+fn a_recovery_that_never_answers_ends_the_turn_and_leaves_the_hold() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkBlockingNoInlineRefund,
+            refund: RefundMode::StallAfter(0),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.set_spend_recovery_timeout_for_test(std::time::Duration::from_millis(300));
+        core.runtime()
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    core.chat("hello".into(), MODEL.into(), None),
+                )
+                .await
+                .expect("the turn ends though its recovery never answers")
+            })
+            .expect("the answer arrives");
+        assert_eq!(mock.refund_hits(), 1, "recovery was asked once");
+        assert_eq!(
+            spending_credentials(&core).len(),
+            1,
+            "the hold is left for a later recovery"
+        );
+    });
+}
+
 /// **Each input is recovered on its own, and stays pending until its own
 /// refund is final.** The answer carries no refunds, so each input is
 /// recovered by its own nullifier: the gateway calls the first input's
@@ -10753,6 +10787,28 @@ fn a_pre_stream_failure_settles_from_the_refund_its_error_body_carried() {
             rows[0].error, None,
             "a non-2xx needs no error column — its status says what happened"
         );
+    });
+}
+
+/// **A refund that arrived whole settles the hold though its body was cut
+/// after it.** The error document and its refunds came in full; only the
+/// padding promised after it never did. The read fails, and the hold settles
+/// from the refunds that arrived rather than from a recovery that, with the
+/// gateway's own copy lost, has nothing to give.
+#[test]
+fn an_error_body_cut_after_its_refund_still_settles_in_band() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::Non2xxWithRefundCutShort(503),
+            refund: RefundMode::NotStored,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.runtime()
+            .block_on(core.chat("hello".into(), MODEL.into(), None))
+            .expect_err("a body that was cut is a failed read");
+        assert_settled(&core);
+        assert_eq!(mock.refund_hits(), 0, "recovery is for an absent token");
     });
 }
 

@@ -44,7 +44,7 @@ pub fn run(config: PathBuf, data: PathBuf, enable_proxy: bool) -> Result<(), App
         // time to finish and settle, with the engines still up to serve it.
         // A second signal stops waiting. Whatever is left keeps its hold for
         // the next start's stranded-hold recovery.
-        let running = core.proxy_work.running();
+        let running = core.proxy_work().running();
         if running > 0 {
             eprintln!(
                 "finishing {running} proxied completion(s), for up to {}s; signal again to stop now",
@@ -55,8 +55,8 @@ pub fn run(config: PathBuf, data: PathBuf, enable_proxy: bool) -> Result<(), App
             drained = core.drain_proxy(SHUTDOWN_DRAIN) => {
                 (drained.completions_running, drained.connections_cut)
             }
-            _ = term.recv() => (core.proxy_work.running(), true),
-            _ = interrupt.recv() => (core.proxy_work.running(), true),
+            _ = term.recv() => (core.proxy_work().running(), true),
+            _ = interrupt.recv() => (core.proxy_work().running(), true),
         };
         if left > 0 {
             eprintln!(
