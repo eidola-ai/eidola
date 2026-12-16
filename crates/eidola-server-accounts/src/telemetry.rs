@@ -194,7 +194,8 @@ pub mod metrics {
     /// `issued`, `replayed` (a stored issuance authorized again),
     /// `mismatch` (an idempotency key reused for another request),
     /// `insufficient`, `terms_required`, `key_retired`, `key_pending`,
-    /// `closed`, `unconfigured` (no authorization key), `invalid` (a malformed
+    /// `closed`, `unconfigured` (no authorization key), `overloaded` (refused
+    /// for load before its proof was checked), `invalid` (a malformed
     /// request) or `failed` (anything else).
     static CREDENTIAL_ISSUANCE: LazyLock<Counter<u64>> = LazyLock::new(|| {
         meter()

@@ -374,8 +374,8 @@ pub(crate) async fn issue_refund_async(
     act: &ActSpend,
     refund_credits: u128,
 ) -> Result<RefundInfo, ServerError> {
-    // Signed off the async workers, as a paid verification: never refused
-    // (`verification::ProofVerifier::paid`).
+    // Signed off the async workers, as a paid verification: never refused,
+    // and ahead of any unpaid one waiting (`verification::ProofVerifier::paid`).
     let key = {
         let cache = state.credential_key_cache.read().await;
         credentials::spent_key(&cache, act, SystemTime::now())?
