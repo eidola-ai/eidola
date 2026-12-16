@@ -3642,11 +3642,16 @@ dependencies = [
 name = "eidola-telemetry"
 version = "0.0.0"
 dependencies = [
+ "hex",
  "opentelemetry",
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "reqwest",
  "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tempfile",
  "tracing-subscriber",
 ]
 
