@@ -361,7 +361,7 @@ pub mod metrics {
         "db.get_issuer_key",
         "db.get_refund_token",
         "db.get_valid_issuer_keys",
-        "db.prune_expired_nullifiers",
+        "db.prune_nullifier_batch",
         "db.record_nullifiers",
         "db.replace_refund_token",
         "db.store_refund_token",

@@ -514,6 +514,13 @@ COMMENT ON COLUMN engine_placement.base_url IS
 -- with no margin for spends accepted just before it; it is dropped.
 DROP FUNCTION IF EXISTS prune_expired_nullifiers();
 
+-- Kept for gateways that still call it, whose pruning deletes a retired key's
+-- whole cohort in this one statement. Current gateways prune in bounded
+-- batches by a query of their own (db::PRUNE_NULLIFIER_BATCH in
+-- eidola-server-gateway), on the same deadline;
+-- migrations/deferred/drop_prune_expired_nullifiers_interval.sql drops this
+-- once no running gateway calls it.
+
 CREATE OR REPLACE FUNCTION prune_expired_nullifiers(p_retain_past_accept INTERVAL)
 RETURNS BIGINT
 LANGUAGE plpgsql
