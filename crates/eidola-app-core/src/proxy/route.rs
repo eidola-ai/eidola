@@ -895,7 +895,10 @@ impl Inner {
             let Some(models) = scanned else {
                 continue;
             };
-            out.extend(models);
+            // A model its backend lists with nothing serving it now is one
+            // every request for would be refused: not offered, for the
+            // same reason a stopped engine's model is not.
+            out.extend(models.into_iter().filter(ModelInfo::offered_for_new_work));
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out.dedup_by(|a, b| a.id == b.id);
@@ -1232,12 +1235,11 @@ impl Inner {
                 }
                 // Matched as the gateway resolves the reference: a digest
                 // by hash, a tag by the row it names.
-                let entry =
-                    crate::find_catalog_entry(&models.data, &target.model).ok_or_else(|| {
-                        AppError::ModelUnavailable {
-                            model: target.canonical.clone(),
-                        }
-                    })?;
+                let entry = crate::catalog_entry_for_new_work(
+                    &models.data,
+                    &target.model,
+                    &target.canonical,
+                )?;
                 Ok(ProxyRoute {
                     client,
                     base_url: eidola.base_url.clone(),
@@ -1380,11 +1382,8 @@ impl Inner {
         if connection_id.is_some() {
             self.bus.emit(Change::Record);
         }
-        let entry = crate::find_catalog_entry(&models.data, &target.model).ok_or_else(|| {
-            AppError::ModelUnavailable {
-                model: target.canonical.clone(),
-            }
-        })?;
+        let entry =
+            crate::catalog_entry_for_new_work(&models.data, &target.model, &target.canonical)?;
         // Bound to the weights the catalog names now, as a turn's key is: a
         // followed tag that moves is another model to its key.
         let weights = entry

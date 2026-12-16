@@ -1803,6 +1803,33 @@ pub struct ModelInfo {
     /// describe the base price.
     #[serde(default)]
     pub prompt_tiers: Vec<ModelPriceTier>,
+    /// Whether the backend said it can serve this model when the list was
+    /// read. A picker offers an unavailable model for no new selection, and
+    /// still names it wherever it is already selected; a turn reads the
+    /// backend's listing again before it spends.
+    #[serde(default)]
+    pub availability: ModelAvailability,
+}
+
+/// Whether a backend's listing says it can serve a model now. Advisory: the
+/// listing is a moment's answer, and the server decides each request as it
+/// finds it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelAvailability {
+    /// Listed as served now, or listed with nothing said about it.
+    #[default]
+    Available,
+    /// Listed, and said to have nothing serving it now: new work for it is
+    /// refused before anything is spent ([`AppError::ModelNotServing`]).
+    Unavailable,
+}
+
+impl ModelInfo {
+    /// Whether a picker may offer this model for a new selection.
+    pub fn offered_for_new_work(&self) -> bool {
+        self.availability == ModelAvailability::Available
+    }
 }
 
 /// A model's public real-prompt-token tier, in credits per token for display.
@@ -6243,6 +6270,7 @@ impl Inner {
                         completion_credits_per_token: tier.per_completion_token.credits_per_unit(),
                     })
                     .collect(),
+                availability: m.availability(),
                 id: m.id,
             })
             .collect())
@@ -9383,16 +9411,13 @@ impl Inner {
 
                 // The catalog is allowed to shrink, and removing a row does not
                 // un-pick the participant, router or recorded model that names
-                // it. A stale selection is refused **by name**, here — ahead of
-                // the credential and ahead of any completion request — because
+                // it. A stale selection, or one the gateway lists with nothing
+                // serving it now, is refused **by name**, here — ahead of the
+                // credential and ahead of any completion request — because
                 // the only thing worse than this failure is quietly answering
-                // with a different model. See [`AppError::ModelUnavailable`].
-                let model_entry =
-                    find_catalog_entry(&models.data, &wire_model).ok_or_else(|| {
-                        AppError::ModelUnavailable {
-                            model: model.to_string(),
-                        }
-                    })?;
+                // with a different model. See [`AppError::ModelUnavailable`]
+                // and [`AppError::ModelNotServing`].
+                let model_entry = catalog_entry_for_new_work(&models.data, &wire_model, model)?;
                 // **Every request of the turn names the weights the turn
                 // resolved to.** A followed tag is pinned here to the hash the
                 // catalog gives it now, so a tool round or continuation later
@@ -17969,6 +17994,11 @@ pub(crate) struct ModelListEntry {
     #[serde(default)]
     capabilities: Option<ModelCapabilitiesInfo>,
     pricing: ModelPricingInfo,
+    /// Kept raw, as `prompt_cache` is: [`Self::availability`] reads it, and
+    /// a value of a shape this build does not know means nothing rather than
+    /// an unreadable catalog.
+    #[serde(default)]
+    availability: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -18027,6 +18057,49 @@ impl ModelListEntry {
         self.output_budget_class
             .as_deref()
             .and_then(OutputBudgetClass::from_wire)
+    }
+
+    /// What the listing says of serving this model now. Only an explicit
+    /// `"unavailable"` is unavailable: a listing that says nothing (another
+    /// server, an earlier gateway, a direct engine's synthesized row) or
+    /// says something this build does not know leaves the decision to the
+    /// server, which routes or refuses the request as it finds it.
+    fn availability(&self) -> ModelAvailability {
+        match self
+            .availability
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+        {
+            Some("unavailable") => ModelAvailability::Unavailable,
+            _ => ModelAvailability::Available,
+        }
+    }
+}
+
+/// The catalog row `reference` names, for **new work**: a turn, a chore or a
+/// proxied completion about to acquire a spend. A row the catalog no longer
+/// lists is [`AppError::ModelUnavailable`]; a row it lists as unavailable
+/// now is [`AppError::ModelNotServing`]. Both are refused here, before any
+/// credential, and neither is ever answered by another model. `model` is
+/// the selection as the caller names it in the error.
+///
+/// The listing's availability is advisory: a model listed available can
+/// still be refused by the gateway when the request arrives, which is
+/// settled as any refusal is.
+pub(crate) fn catalog_entry_for_new_work<'a>(
+    models: &'a [ModelListEntry],
+    reference: &str,
+    model: &str,
+) -> Result<&'a ModelListEntry, AppError> {
+    let entry =
+        find_catalog_entry(models, reference).ok_or_else(|| AppError::ModelUnavailable {
+            model: model.to_string(),
+        })?;
+    match entry.availability() {
+        ModelAvailability::Available => Ok(entry),
+        ModelAvailability::Unavailable => Err(AppError::ModelNotServing {
+            model: model.to_string(),
+        }),
     }
 }
 

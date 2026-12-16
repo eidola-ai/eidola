@@ -1215,6 +1215,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
                 prompt_credits_per_token: 0.53,
                 completion_credits_per_token: 1.5,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "kimi-k2-6".into(),
@@ -1228,6 +1229,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
                 prompt_credits_per_token: 3.0,
                 completion_credits_per_token: 9.0,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "qwen3-coder-watt".into(),
@@ -1241,6 +1243,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
                 prompt_credits_per_token: 1.05,
                 completion_credits_per_token: 5.25,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
         ];
         s.prices = vec![
@@ -4101,6 +4104,7 @@ fn each_gateways_models_are_grouped_under_its_name(cx: &mut TestAppContext) {
         prompt_credits_per_token: 0.53,
         completion_credits_per_token: 1.5,
         request_credits: None,
+        availability: eidola_app_core::ModelAvailability::Available,
     };
     let catalogs = vec![
         BackendCatalog {
@@ -6121,6 +6125,7 @@ fn the_model_picker_offers_a_pin_and_shows_the_weights(cx: &mut TestAppContext) 
                 prompt_credits_per_token: 0.53,
                 completion_credits_per_token: 1.5,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "gemma4-31b".into(),
@@ -6134,6 +6139,7 @@ fn the_model_picker_offers_a_pin_and_shows_the_weights(cx: &mut TestAppContext) 
                 prompt_credits_per_token: 0.53,
                 completion_credits_per_token: 1.5,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
         ];
     });
@@ -6403,6 +6409,7 @@ fn model_picker_options_name_their_backend(cx: &mut TestAppContext) {
             prompt_credits_per_token: 0.53,
             completion_credits_per_token: 1.5,
             request_credits: None,
+            availability: eidola_app_core::ModelAvailability::Available,
         }];
         s.templates = probe_templates();
         s.participants = Some(probe_participants());
@@ -13460,6 +13467,7 @@ fn engine_model(id: &str) -> ModelInfo {
         prompt_credits_per_token: 0.0,
         completion_credits_per_token: 0.0,
         request_credits: None,
+        availability: eidola_app_core::ModelAvailability::Available,
     }
 }
 

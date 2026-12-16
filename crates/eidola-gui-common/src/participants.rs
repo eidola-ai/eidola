@@ -163,7 +163,11 @@ pub fn model_groups(stores: &Stores, cx: &gpui::App) -> Vec<(String, Vec<(String
         {
             let eidola = catalog.backend.kind == eidola_app_core::BackendKind::Eidola;
             let mut options = Vec::new();
-            for m in models {
+            // A model its backend listed with nothing serving it is not
+            // offered for a new choice. A field that already holds it still
+            // names it (`model_display` reads the selection, not the list),
+            // and a turn reads the backend's list again before it spends.
+            for m in models.iter().filter(|m| m.offered_for_new_work()) {
                 options.push((m.id.clone(), m.id.clone()));
                 // Beside following an Eidola tag, the choice to **pin** these
                 // exact weights: stored qualified (`tag@sha256:<hex>@eidola`),
@@ -193,7 +197,9 @@ pub fn model_groups(stores: &Stores, cx: &gpui::App) -> Vec<(String, Vec<(String
                     ));
                 }
             }
-            groups.push((header, options));
+            if !options.is_empty() {
+                groups.push((header, options));
+            }
         }
     }
     groups

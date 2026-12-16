@@ -1097,6 +1097,12 @@ fn app_hint(e: &AppError) {
         AppError::LocalModelNotDownloaded { .. } => {
             eprintln!("{}", not_downloaded_hint());
         }
+        AppError::ModelNotServing { .. } => {
+            eprintln!(
+                "hint: nothing was sent or charged; try again later, or pick another model with \
+                 `--model`"
+            );
+        }
         AppError::BackendHeld { backend, .. } => {
             eprintln!(
                 "hint: keep the account's secret with `eidola account export --backend \
@@ -2179,6 +2185,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         if !m.tags.is_empty() {
                             println!("    tags: {}", m.tags.join(", "));
                         }
+                    }
+                    if !m.offered_for_new_work() {
+                        println!("    unavailable right now: nothing is serving it");
                     }
                 }
                 Ok(())

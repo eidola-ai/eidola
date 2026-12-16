@@ -2114,6 +2114,7 @@ mod driver {
             prompt_credits_per_token: 0.0,
             completion_credits_per_token: 0.0,
             request_credits: None,
+            availability: eidola_app_core::ModelAvailability::Available,
         }]
     }
 
@@ -2414,6 +2415,7 @@ mod driver {
                 prompt_credits_per_token: 0.53,
                 completion_credits_per_token: 1.5,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "kimi-k2-6".into(),
@@ -2427,6 +2429,7 @@ mod driver {
                 prompt_credits_per_token: 3.0,
                 completion_credits_per_token: 9.0,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "qwen3-coder-watt".into(),
@@ -2440,6 +2443,7 @@ mod driver {
                 prompt_credits_per_token: 1.05,
                 completion_credits_per_token: 5.25,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             // Enough further models that the picker dropdown overflows its
             // max-height and scrolls independently of the roster body — the QA
@@ -2456,6 +2460,7 @@ mod driver {
                 prompt_credits_per_token: 0.8,
                 completion_credits_per_token: 2.4,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "deepseek-v3".into(),
@@ -2469,6 +2474,7 @@ mod driver {
                 prompt_credits_per_token: 1.2,
                 completion_credits_per_token: 3.0,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "mistral-large-3".into(),
@@ -2482,6 +2488,7 @@ mod driver {
                 prompt_credits_per_token: 1.5,
                 completion_credits_per_token: 4.5,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "gpt-oss-120b".into(),
@@ -2495,6 +2502,7 @@ mod driver {
                 prompt_credits_per_token: 1.1,
                 completion_credits_per_token: 3.3,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "phi5-moe".into(),
@@ -2508,6 +2516,7 @@ mod driver {
                 prompt_credits_per_token: 0.4,
                 completion_credits_per_token: 1.2,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "command-r-plus-2".into(),
@@ -2521,6 +2530,7 @@ mod driver {
                 prompt_credits_per_token: 1.3,
                 completion_credits_per_token: 3.9,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "yi-large-2".into(),
@@ -2534,6 +2544,7 @@ mod driver {
                 prompt_credits_per_token: 0.9,
                 completion_credits_per_token: 2.7,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
             ModelInfo {
                 id: "glm-5-air".into(),
@@ -2547,6 +2558,7 @@ mod driver {
                 prompt_credits_per_token: 0.6,
                 completion_credits_per_token: 1.8,
                 request_credits: None,
+                availability: eidola_app_core::ModelAvailability::Available,
             },
         ]
     }

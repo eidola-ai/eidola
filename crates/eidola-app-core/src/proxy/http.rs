@@ -587,6 +587,14 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
             Some("model_not_found"),
             Disclosure::Detail,
         ),
+        // Listed, with nothing serving it now: worth asking again later,
+        // and nothing was spent finding out.
+        AppError::ModelNotServing { .. } => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            Some("model_not_available"),
+            Disclosure::Detail,
+        ),
         AppError::Config { .. } | AppError::ProxyRefused { .. } => (
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -969,6 +977,7 @@ mod tests {
             prompt_credits_per_token: 0.0,
             completion_credits_per_token: 0.0,
             request_credits: None,
+            availability: crate::ModelAvailability::Available,
         });
         assert_eq!(entry["id"], "gemma@local");
         assert_eq!(entry["object"], "model");
@@ -981,6 +990,10 @@ mod tests {
         assert_eq!(
             status(AppError::ModelUnavailable { model: "m".into() }),
             StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(AppError::ModelNotServing { model: "m".into() }),
+            StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
             status(AppError::Config {
