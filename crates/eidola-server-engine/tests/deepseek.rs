@@ -514,7 +514,7 @@ async fn images_are_refused() {
     assert_eq!(status, 400, "{v}");
     let spelled = user(&format!("look: {}", deepseek::IMAGE_PLACEHOLDER), 2);
     let (status, v) = node.chat_json(&spelled).await;
-    assert_invalid(status, &v, "unsupported content");
+    assert_invalid(status, &v, "image placeholder");
 }
 
 /// A wrong or missing weights hash is refused on the header alone.

@@ -520,6 +520,13 @@ pub struct ProxyChatRequest {
     /// them to their rule, and an external backend to its own.
     pub continue_final_message: Option<Value>,
     pub add_generation_prompt: Option<Value>,
+    /// `enable_thinking` and `reasoning_effort`, as sent. **Never forwarded**:
+    /// a node renders every request at its model's own thinking setting, so
+    /// on a route whose model names its prompt format a value that renders
+    /// that setting is dropped and any other refused before anything is spent
+    /// ([`Self::check_prompt_rules`]).
+    pub enable_thinking: Option<Value>,
+    pub reasoning_effort: Option<Value>,
     /// The caller's `prompt_cache_key` (the OpenAI field), when it sent a
     /// string. **Never forwarded**: it names the caller's lineage
     /// ([`crate::proxy_cache::ProxyLineage`]), whose own random key is what a
@@ -587,6 +594,8 @@ impl ProxyChatRequest {
                 .unwrap_or(false),
             continue_final_message: object.get("continue_final_message").cloned(),
             add_generation_prompt: object.get("add_generation_prompt").cloned(),
+            enable_thinking: object.get("enable_thinking").cloned(),
+            reasoning_effort: object.get("reasoning_effort").cloned(),
             prompt_cache_key: object
                 .get("prompt_cache_key")
                 .and_then(Value::as_str)
@@ -618,6 +627,51 @@ impl ProxyChatRequest {
     fn tool_schemas(&self) -> &[Value] {
         self.tools.as_deref().unwrap_or(&[])
     }
+
+    /// Whether `format`'s renderer renders this request as it is sent, by the
+    /// rules its node refuses by ([`eidola_common::prompt_rules`]): a request
+    /// they refuse would be paid for and then refused.
+    fn check_prompt_rules(
+        &self,
+        format: eidola_common::prompt_rules::PromptFormat,
+    ) -> Result<(), eidola_common::prompt_rules::Refusal> {
+        use eidola_common::engine_protocol::ContinueField;
+        use eidola_common::prompt_rules::{self, Conversation, Thinking};
+        // The tools a node shows its model: those sent, unless
+        // `tool_choice` is `"none"`.
+        let shown = !self.tool_schemas().is_empty()
+            && self.tool_choice.as_ref().and_then(Value::as_str) != Some("none");
+        let tools = shown.then(|| Value::Array(self.tool_schemas().to_vec()));
+        let stop = match &self.stop {
+            Some(Value::String(_)) => true,
+            Some(Value::Array(stops)) => !stops.is_empty(),
+            _ => false,
+        };
+        let continuation = match &self.continue_final_message {
+            Some(Value::Bool(true)) => Some(ContinueField::Content),
+            Some(Value::String(field)) if field == "content" => Some(ContinueField::Content),
+            Some(Value::String(field)) if field == "reasoning_content" => {
+                Some(ContinueField::ReasoningContent)
+            }
+            _ => None,
+        };
+        prompt_rules::check(
+            format,
+            &Conversation {
+                messages: &self.messages,
+                tools: tools.as_ref(),
+                stop,
+                continuation,
+            },
+        )?;
+        prompt_rules::check_thinking(
+            format,
+            Thinking {
+                enable_thinking: self.enable_thinking.as_ref(),
+                reasoning_effort: self.reasoning_effort.as_ref(),
+            },
+        )
+    }
 }
 
 /// An opened, **recording** route: everything one HTTP call needs, plus the
@@ -641,6 +695,10 @@ struct ProxyRoute {
     /// The largest completion the backend declares this model may be asked
     /// for; `None` when nothing was declared, which is never read as a zero.
     declared_max_output: Option<u64>,
+    /// The architecture an Eidola route's catalog row names, whose prompt
+    /// rules ([`eidola_common::prompt_rules`]) a request is held to before it
+    /// pays; `None` on a route that judges requests by its own rules.
+    architecture: Option<eidola_common::architecture::Architecture>,
     /// Held for the life of the call so the engine is not evicted underneath
     /// it.
     #[allow(dead_code)]
@@ -1052,6 +1110,7 @@ impl Inner {
                     // The engine's own key, never the reader's tool's.
                     external_auth: Some(engine_auth),
                     declared_max_output: None,
+                    architecture: None,
                     engine_lease: Some(lease),
                     turn_client: None,
                     keyed_eidola: None,
@@ -1082,6 +1141,7 @@ impl Inner {
                     pricing: None,
                     external_auth: backend.api_key.as_ref().map(|k| format!("Bearer {k}")),
                     declared_max_output: None,
+                    architecture: None,
                     engine_lease: None,
                     turn_client: None,
                     keyed_eidola: None,
@@ -1168,11 +1228,9 @@ impl Inner {
                 Ok(ProxyRoute {
                     client,
                     base_url: eidola.base_url.clone(),
-                    // A node is named by its weights, and bills nothing.
-                    wire_model: match &engine_route {
-                        Some(route) => route.sha256.clone(),
-                        None => target.model.clone(),
-                    },
+                    // Pinned to the row this request is judged and priced
+                    // by ([`pinned_wire_model`]).
+                    wire_model: pinned_wire_model(&target.model, entry, engine_route.as_deref()),
                     canonical: target.canonical.clone(),
                     backend_id: backend.id.clone(),
                     padding: crate::Padding::of_route(true, engine_route.is_some()),
@@ -1181,6 +1239,7 @@ impl Inner {
                         .then(|| ChargePricing::from_catalog(&entry.pricing, entry.context_length)),
                     external_auth: engine_route.as_ref().map(|route| route.bearer()),
                     declared_max_output: entry.max_output_tokens,
+                    architecture: entry.architecture(),
                     engine_lease: None,
                     turn_client: None,
                     keyed_eidola: None,
@@ -1267,18 +1326,7 @@ impl Inner {
         // moved it between this read and the completion would send the key
         // bound to these weights, and a declaration of what they cached, to
         // others.
-        let wire_model = match (
-            &engine_route,
-            weights,
-            eidola_common::model_reference::ModelReference::parse(&target.model),
-        ) {
-            // A node is named by its weights, bare.
-            (Some(route), _, _) => route.sha256.clone(),
-            (None, Some(sha256), Ok(reference)) => {
-                eidola_common::model_reference::pinned(reference.tag(), sha256)
-            }
-            _ => target.model.clone(),
-        };
+        let wire_model = pinned_wire_model(&target.model, entry, engine_route.as_deref());
         let cache = entry.declared_prompt_cache().map(|policy| RouteCache {
             lineage,
             scope: CacheScope {
@@ -1316,6 +1364,7 @@ impl Inner {
                 .then(|| ChargePricing::from_catalog(&entry.pricing, entry.context_length)),
             external_auth: engine_route.as_ref().map(|route| route.bearer()),
             declared_max_output: entry.max_output_tokens,
+            architecture: entry.architecture(),
             engine_lease: None,
             turn_client: Some(client),
             keyed_eidola: Some(KeyedEidola { eidola }),
@@ -1488,6 +1537,7 @@ impl Inner {
     /// | --- | --- |
     /// | `resolve_proxy_target` | the backend is not exposed, was removed or disabled; the profile's read failed; a target that cannot be built |
     /// | `open_proxy_route` | an engine the exposure setting does not permit starting, auto-start off, a load that failed, an engine unloaded while starting; a catalog that did not answer, did not attest, or does not list the model |
+    /// | `check_prompt_rules` | on a route whose catalog row names its architecture, a request its model's renderer refuses or a thinking setting other than the model's own (`UnsupportedRequest`) |
     /// | `db_conn` | the profile's database cannot be opened |
     /// | the zero-charge refusal | catalog pricing that computes no charge |
     /// | `acquire_spend` | no account, no credential to spend, the wallet read or write failed |
@@ -1549,6 +1599,13 @@ impl Inner {
                 });
             }
         };
+        // **Judged before anything is spent**, by the rules the route's node
+        // refuses by.
+        if let Some(architecture) = route.architecture {
+            request
+                .check_prompt_rules(architecture.prompt_format())
+                .map_err(|refusal| AppError::UnsupportedRequest { refusal })?;
+        }
         let max_completion_tokens =
             Self::proxy_completion_budget(request, route.declared_max_output);
         // A non-streamed completion from a backend that answers chat only as
@@ -2867,6 +2924,35 @@ fn gateway_event_for_caller(json: &Value, include_usage: bool) -> bool {
         .and_then(Value::as_array)
         .is_some_and(Vec::is_empty);
     include_usage || !usage_only
+}
+
+/// The model an Eidola route's request names: a node by its weights, bare;
+/// a gateway by the reference pinned to the weights the catalog row it read
+/// names (`tag@sha256:<hex>`), when the row publishes them. The row is what
+/// the request is judged and priced by, and an unpinned tag is resolved again
+/// at the gateway: a release moving it between the read and the completion
+/// would have the request answered by other weights than the ones it was
+/// judged for.
+fn pinned_wire_model(
+    model: &str,
+    entry: &crate::ModelListEntry,
+    engine: Option<&crate::direct_engine::EngineRoute>,
+) -> String {
+    let weights = entry
+        .sha256
+        .as_deref()
+        .filter(|hex| eidola_common::model_reference::is_digest_hex(hex));
+    match (
+        engine,
+        weights,
+        eidola_common::model_reference::ModelReference::parse(model),
+    ) {
+        (Some(route), _, _) => route.sha256.clone(),
+        (None, Some(sha256), Ok(reference)) => {
+            eidola_common::model_reference::pinned(reference.tag(), sha256)
+        }
+        _ => model.to_string(),
+    }
 }
 
 /// A request body's `tools`, `messages` and completion ceiling, as the pricing

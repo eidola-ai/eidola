@@ -20,6 +20,7 @@ use std::sync::Arc;
 use eidola_common::engine_protocol::ContinueField;
 use eidola_common::engine_protocol::DeclaredPrefixRefusal;
 use eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
+use eidola_common::prompt_rules::{self, Conversation};
 use eidola_engine::engine::{CacheScope, FinishReason as EngineFinish, Request, RequestId};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::SaltDeriver;
@@ -66,9 +67,39 @@ pub struct Prepared {
     pub declared: bool,
 }
 
-/// Renders, tokenizes and builds the engine request. CPU work: run it off the async
-/// runtime.
+/// Refuses a request its model's prompt format does not render, by the shared prompt
+/// rules, then renders, tokenizes and builds the engine request. CPU work: run it off the
+/// async runtime.
 pub fn prepare(
+    model: &LoadedModel,
+    salts: &SaltDeriver,
+    max_model_len: u32,
+    id: RequestId,
+    req: ValidRequest,
+) -> Result<Prepared, ApiError> {
+    check_format(model, &req)?;
+    prepare_checked(model, salts, max_model_len, id, req)
+}
+
+/// The shared prompt rules (`eidola_common::prompt_rules::check`) over `req` for the
+/// model's format: the node's one answer to a conversation its format does not render,
+/// the answer a client reads before it pays. Its renderer never refuses what this accepts
+/// (`tests/prompt_rules.rs` holds the two to one verdict both ways).
+pub fn check_format(model: &LoadedModel, req: &ValidRequest) -> Result<(), ApiError> {
+    let conversation = Conversation {
+        messages: req.messages.as_array().unwrap_or_default(),
+        tools: req.tools.as_ref(),
+        stop: !req.stop.is_empty(),
+        continuation: req.continuation,
+    };
+    prompt_rules::check(model.prompt_format(), &conversation)
+        .map_err(|refusal| ApiError::invalid(refusal.to_string()))
+}
+
+/// [`prepare`] after [`check_format`] has accepted `req`: renders, tokenizes and builds
+/// the engine request. Public for the property tests that hold the renderer to the rules.
+#[doc(hidden)]
+pub fn prepare_checked(
     model: &LoadedModel,
     salts: &SaltDeriver,
     max_model_len: u32,
@@ -111,7 +142,7 @@ pub fn prepare(
     // chunks prompt spans runs serially (`eidola_engine::span`).
     let (tokens, generated_spans, output) = match model.served() {
         Served::Qwen4 { tokenizer, .. } => {
-            let (prompt, output) = render_qwen4(messages, tools, parse_tools, continuation, &stop)?;
+            let (prompt, output) = render_qwen4(messages, tools, parse_tools)?;
             match tokenizer
                 .encode_prompt_spans(&prompt, limit)
                 .map_err(invalid)?
@@ -125,11 +156,9 @@ pub fn prepare(
                 Served::Mimo { template, .. } => {
                     render_mimo(template, messages, tools, parse_tools, continuation)?
                 }
-                Served::DeepSeek { .. } => {
-                    render_deepseek(messages, tools, parse_tools, continuation)?
-                }
+                Served::DeepSeek { .. } => render_deepseek(messages, tools, parse_tools)?,
                 Served::Qwen { template, .. } => {
-                    render_qwen(template, messages, tools, parse_tools, continuation)?
+                    render_qwen(template, messages, tools, parse_tools)?
                 }
                 Served::Qwen4 { .. } => unreachable!("matched above"),
             };
@@ -221,22 +250,15 @@ pub fn deepseek_options() -> EncodeOptions {
 
 /// DeepSeek-V4.1: the compiled-in encoder over the request (the request's tools on its
 /// system message, history tool-call arguments as sent), opening a new assistant turn.
-/// The format has no continuation (its answers are never continuable), so one is
-/// refused, and a request whose last message the format does not answer (an assistant
-/// message, or a system message that is the only one) is refused rather than encoded
-/// without a generation header. The header must be the encoder's own text: request data
-/// ending the prompt with the same characters is encoded as text, so it is no header.
+/// The shared rules refuse a continuation (its answers are never continuable) and a
+/// request whose last message the format does not answer, so the prompt ends with the
+/// encoder's own generation header; one that does not is a failure here, never sent to
+/// the engine.
 fn render_deepseek(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
-    continuation: Option<ContinueField>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
-    if continuation.is_some() {
-        return Err(ApiError::invalid(
-            "this model's format cannot continue a message: its answers are never continuable",
-        ));
-    }
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let schemas = match (&tools, parse_tools) {
         (Some(tools), true) => Some(deepseek::tool_schemas(tools).map_err(invalid)?),
@@ -261,9 +283,8 @@ fn render_deepseek(
             .last()
             .is_none_or(|data| data.end <= text.len() - header.len());
     if !opens_a_turn {
-        return Err(ApiError::invalid(
-            "this model answers a user, tool or mid-conversation system message: the last \
-             message must be one",
+        return Err(ApiError::Internal(
+            "the prompt does not open an assistant turn",
         ));
     }
     Ok((
@@ -299,19 +320,13 @@ pub fn qwen_options() -> qwen::RenderOptions {
 /// A Qwen model: its template over the request (string tool-call arguments decoded by
 /// the template's own rule), opening a new assistant turn, and its output parsed in the
 /// template's format. The template trims the field a continuation would continue, so none
-/// of its answers is continuable and a continuation is refused, as for DeepSeek-V4.1.
+/// of its answers is continuable, and the shared rules refuse a continuation.
 fn render_qwen(
     template: &qwen::ChatTemplate,
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
-    continuation: Option<ContinueField>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
-    if continuation.is_some() {
-        return Err(ApiError::invalid(
-            "this model's format cannot continue a message: its answers are never continuable",
-        ));
-    }
     let schemas = if parse_tools {
         tools.as_ref().map(ToolSchemas::from_tools)
     } else {
@@ -341,26 +356,14 @@ pub fn qwen4_options() -> qwen4::EncodeOptions {
 
 /// Qwen4: the compiled-in encoder over the request (its tools on the first system turn),
 /// opening a new assistant turn, and its output parsed from the ids. The encoder strips a
-/// past answer's outer whitespace, so none of its answers is continuable and a
-/// continuation is refused, as for Qwen3.8 and DeepSeek-V4.1. Stop sequences are refused:
-/// the parser reads ids, and a stop sequence matched in text can end inside one.
+/// past answer's outer whitespace, so none of its answers is continuable, and its parser
+/// reads ids, where a stop sequence matched in text can end inside one: the shared rules
+/// refuse both a continuation and a stop sequence.
 fn render_qwen4(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
-    continuation: Option<ContinueField>,
-    stop: &[String],
 ) -> Result<(qwen4::Qwen4Prompt, Decoding), ApiError> {
-    if continuation.is_some() {
-        return Err(ApiError::invalid(
-            "this model's format cannot continue a message: its answers are never continuable",
-        ));
-    }
-    if !stop.is_empty() {
-        return Err(ApiError::invalid(
-            "this model takes no stop sequences: its output is parsed from token ids",
-        ));
-    }
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let tools_schemas = if parse_tools {
         Some(qwen4::tool_schemas(tools.as_ref()).map_err(invalid)?)

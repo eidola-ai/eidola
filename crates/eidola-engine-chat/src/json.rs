@@ -880,6 +880,60 @@ pub fn write_string(out: &mut String, s: &str, ensure_ascii: bool) {
     out.push('"');
 }
 
+/// The shared prompt rules (`eidola_common::prompt_rules`) read the request as this
+/// tree holds it, the tree the node renders from.
+impl eidola_common::prompt_rules::JsonView for Json {
+    fn kind(&self) -> eidola_common::prompt_rules::JsonKind {
+        use eidola_common::prompt_rules::JsonKind;
+        match self {
+            Json::Null => JsonKind::Null,
+            Json::Bool(b) => JsonKind::Bool(*b),
+            Json::Int(_) | Json::Float(_) => JsonKind::Number,
+            Json::Str(_) => JsonKind::String,
+            Json::Array(_) => JsonKind::Array,
+            Json::Object(_) => JsonKind::Object,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        Json::as_str(self)
+    }
+
+    fn as_array(&self) -> Option<&[Json]> {
+        Json::as_array(self)
+    }
+
+    fn get(&self, key: &str) -> Option<&Json> {
+        Json::get(self, key)
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Int(i) => i.to_i128().and_then(|v| u64::try_from(v).ok()),
+            _ => None,
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        match self {
+            Json::Int(i) => i.digits == "0",
+            Json::Float(f) => *f == 0.0,
+            _ => false,
+        }
+    }
+
+    fn is_empty_object(&self) -> bool {
+        matches!(self, Json::Object(members) if members.is_empty())
+    }
+}
+
+// The shared rules read an encoded string as this parser does
+// (`eidola_common::prompt_rules::decode`), so they share its limits.
+const _: () = assert!(
+    PY_MAX_STR_DIGITS == eidola_common::prompt_rules::PY_MAX_INT_DIGITS
+        && MAX_DEPTH == eidola_common::engine_protocol::MAX_ENCODED_JSON_DEPTH
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

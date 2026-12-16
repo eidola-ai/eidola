@@ -17850,6 +17850,12 @@ pub(crate) struct ModelListEntry {
     /// an unreadable catalog.
     #[serde(default)]
     availability: Option<serde_json::Value>,
+    /// The architecture the row's weights are, as the catalog spells it
+    /// (`eidola_common::architecture::Architecture::name`): the prompt format
+    /// the proxy judges a request by before it pays.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    #[serde(default)]
+    architecture: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -17902,6 +17908,12 @@ impl ModelListEntry {
         prefix_cache::PromptCachePolicy::from_catalog(
             self.capabilities.as_ref()?.prompt_cache.as_ref(),
         )
+    }
+
+    /// The row's architecture, when it names one this build knows.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    fn architecture(&self) -> Option<eidola_common::architecture::Architecture> {
+        eidola_common::architecture::Architecture::from_name(self.architecture.as_deref()?)
     }
 
     fn declared_budget_class(&self) -> Option<OutputBudgetClass> {

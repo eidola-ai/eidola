@@ -746,7 +746,7 @@ async fn completions_response(
 /// passed through so a client's retry logic sees what really happened.
 pub(crate) fn app_error_response(error: &AppError) -> Response<ProxyBody> {
     let answer = error_answer(error);
-    error_response(answer.status, answer.kind, &answer.message, answer.code)
+    json_response(answer.status, answer.body())
 }
 
 /// What a caller is told of a failure: its status, the OpenAI error `type`
@@ -758,20 +758,29 @@ pub(crate) struct ErrorAnswer {
     pub(crate) kind: &'static str,
     pub(crate) code: Option<&'static str>,
     pub(crate) message: String,
+    /// The request member the failure is about, where it is one.
+    pub(crate) param: Option<String>,
 }
 
 impl ErrorAnswer {
+    /// The OpenAI error document: `{"error": {...}}`, with `param` where the
+    /// failure names a member of the request.
+    fn body(&self) -> Value {
+        let mut error = json!({
+            "message": self.message,
+            "type": self.kind,
+            "code": self.code,
+        });
+        if let Some(param) = &self.param {
+            error["param"] = json!(param);
+        }
+        json!({ "error": error })
+    }
+
     /// The answer as a server-sent event, for a stream whose head was already
     /// sent: `data: {"error": {...}}`, the shape OpenAI's streams fail in.
     pub(crate) fn as_event(&self) -> Vec<u8> {
-        let body = json!({
-            "error": {
-                "message": self.message,
-                "type": self.kind,
-                "code": self.code,
-            }
-        });
-        format!("data: {body}\n\n").into_bytes()
+        format!("data: {}\n\n", self.body()).into_bytes()
     }
 }
 
@@ -798,6 +807,15 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             None,
+            Disclosure::Detail,
+        ),
+        // **The request's own problem, named.** Refused before anything was
+        // issued, spent or sent, so a caller that drops or changes the member
+        // can send it again.
+        AppError::UnsupportedRequest { .. } => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("unsupported_value"),
             Disclosure::Detail,
         ),
         // **The request, not the funding.** Its worst case is more than the
@@ -976,11 +994,16 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
             public.to_string()
         }
     };
+    let param = match error {
+        AppError::UnsupportedRequest { refusal } => Some(refusal.param.clone()),
+        _ => None,
+    };
     ErrorAnswer {
         status,
         kind,
         code,
         message,
+        param,
     }
 }
 

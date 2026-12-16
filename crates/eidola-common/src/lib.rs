@@ -7,7 +7,9 @@
 //! outer chat-request construction ([`chat_completion_request_body`]), the
 //! wire contract shared by clients, the gateway and the inference nodes
 //! ([`engine_protocol`]: the prefix-cache key's shape and the weights
-//! header, and the cadence a node's stream is framed at), the traffic shape
+//! header, and the cadence a node's stream is framed at), which
+//! conversations each prompt format renders ([`prompt_rules`]: a node refuses
+//! by them before rendering, a client before paying), the traffic shape
 //! of a streamed response, its writer and its reader ([`stream_shape`]), the
 //! refund recovery key's wire form ([`refund_key`]), the public
 //! calendar issuer key windows are checked against ([`issuer_calendar`]), the
@@ -146,6 +148,7 @@ pub mod model_reference;
 pub mod platform_config;
 pub mod platform_release;
 pub mod pricing;
+pub mod prompt_rules;
 pub mod refund_key;
 #[cfg(feature = "spend-credentials")]
 pub mod spend_credentials;

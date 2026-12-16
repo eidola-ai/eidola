@@ -431,6 +431,9 @@ impl DelegationFailure {
             // Unreachable from a driven turn (no turn writes proxy settings).
             #[cfg(feature = "desktop")]
             AppError::ProxyRefused { .. } => Self::Configuration,
+            // Unreachable from a driven turn (only a proxied request raises it).
+            #[cfg(feature = "desktop")]
+            AppError::UnsupportedRequest { .. } => Self::Configuration,
             // No client could be built, so no model was reached.
             #[cfg(target_family = "wasm")]
             AppError::NoTransport => Self::Upstream,

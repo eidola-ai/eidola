@@ -910,6 +910,9 @@ pub struct MockConfig {
     /// in a wider one a long prompt holds more. `false` — the default — keeps
     /// the one-credit-a-token row every other test pins.
     pub mimo_priced: bool,
+    /// The `architecture` `GET /v1/models` publishes for [`MODEL`], as the
+    /// catalog spells it. `None` — the default — publishes none.
+    pub declared_architecture: Option<&'static str>,
 }
 
 /// A one-shot refusal of the next declared request (see
@@ -1215,6 +1218,7 @@ impl Default for MockConfig {
             refuse_next_declared: RefuseNextDeclared::default(),
             context_length: None,
             mimo_priced: false,
+            declared_architecture: None,
         }
     }
 }
@@ -5419,6 +5423,9 @@ fn models_body(config: &MockConfig) -> String {
     }
     if let Some(ceiling) = config.declared_max_output {
         primary["max_output_tokens"] = serde_json::json!(ceiling);
+    }
+    if let Some(architecture) = config.declared_architecture {
+        primary["architecture"] = serde_json::json!(architecture);
     }
     if config.mimo_priced {
         primary["max_output_tokens"] = serde_json::json!(MIMO_MAX_OUTPUT_TOKENS);

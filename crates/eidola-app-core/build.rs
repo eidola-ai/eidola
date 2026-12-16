@@ -418,10 +418,11 @@ fn engine_pins(workspace_root: &Path, rows: &[eidola_common::model_catalog::Row]
         };
         writeln!(
             out,
-            "    EngineModel {{ sha256: {:?}, context_length: {}, max_output_tokens: {:?}, \
-             output_budget_class: {:?}, tool_calling: {}, reasoning: {}, input_modalities: &{:?}, \
-             output_modalities: &{:?}, prompt_cache: {} }},",
+            "    EngineModel {{ sha256: {:?}, architecture: {:?}, context_length: {}, \
+             max_output_tokens: {:?}, output_budget_class: {:?}, tool_calling: {}, reasoning: {}, \
+             input_modalities: &{:?}, output_modalities: &{:?}, prompt_cache: {} }},",
             row.sha256,
+            row.architecture.name(),
             row.context_length,
             row.max_output_tokens,
             row.output_budget_class,
