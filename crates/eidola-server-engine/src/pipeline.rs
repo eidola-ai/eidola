@@ -107,11 +107,16 @@ pub fn prepare(
     // request's data is encoded as the text it is.
     let limit = max_model_len as usize;
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
+    if !stop.is_empty() && !model.architecture().takes_stop_sequences() {
+        return Err(ApiError::invalid(
+            "this model takes no stop sequences: its output is parsed from token ids",
+        ));
+    }
     // Qwen4's prompts report the spans earlier turns generated, which an engine that
     // chunks prompt spans runs serially (`eidola_engine::span`).
     let (tokens, generated_spans, output) = match model.served() {
         Served::Qwen4 { tokenizer, .. } => {
-            let (prompt, output) = render_qwen4(messages, tools, parse_tools, continuation, &stop)?;
+            let (prompt, output) = render_qwen4(messages, tools, parse_tools, continuation)?;
             match tokenizer
                 .encode_prompt_spans(&prompt, limit)
                 .map_err(invalid)?
@@ -342,23 +347,17 @@ pub fn qwen4_options() -> qwen4::EncodeOptions {
 /// Qwen4: the compiled-in encoder over the request (its tools on the first system turn),
 /// opening a new assistant turn, and its output parsed from the ids. The encoder strips a
 /// past answer's outer whitespace, so none of its answers is continuable and a
-/// continuation is refused, as for Qwen3.8 and DeepSeek-V4.1. Stop sequences are refused:
-/// the parser reads ids, and a stop sequence matched in text can end inside one.
+/// continuation is refused, as for Qwen3.8 and DeepSeek-V4.1. Its architecture takes no
+/// stop sequences (`Architecture::takes_stop_sequences`, checked in [`prepare`]).
 fn render_qwen4(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
     continuation: Option<ContinueField>,
-    stop: &[String],
 ) -> Result<(qwen4::Qwen4Prompt, Decoding), ApiError> {
     if continuation.is_some() {
         return Err(ApiError::invalid(
             "this model's format cannot continue a message: its answers are never continuable",
-        ));
-    }
-    if !stop.is_empty() {
-        return Err(ApiError::invalid(
-            "this model takes no stop sequences: its output is parsed from token ids",
         ));
     }
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());

@@ -150,6 +150,23 @@ impl Architecture {
             .max()
             .unwrap_or(0)
     }
+
+    /// Whether a node serving this architecture accepts a request's `stop`
+    /// sequences. A format whose output is parsed from token ids (Qwen4's)
+    /// takes none: a stop sequence matched in text can end inside a control
+    /// token. The node refuses a non-empty `stop` by this rule, and a client
+    /// refuses it before paying for the request.
+    pub const fn takes_stop_sequences(self) -> bool {
+        match self {
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::DeepSeekV41Flash
+            | Architecture::Qwen38Dense27B
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B => true,
+            Architecture::Qwen4Moe35BA3B => false,
+        }
+    }
 }
 
 impl core::fmt::Display for Architecture {

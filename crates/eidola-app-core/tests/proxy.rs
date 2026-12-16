@@ -667,6 +667,237 @@ fn a_hold_past_one_denomination_is_refused_as_the_requests_problem() {
     });
 }
 
+/// A completion body for [`MODEL`] with `messages` and the members of
+/// `extra` beside it.
+fn body_with(messages: serde_json::Value, extra: serde_json::Value) -> String {
+    let mut body = serde_json::json!({ "model": MODEL, "messages": messages });
+    body.as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    body.to_string()
+}
+
+/// **A request asking for what its route will not deliver is refused by name,
+/// before anything is issued, spent or sent.** Each is answered `400` naming
+/// the member in `param`, blocking and streaming alike; the account is asked
+/// for no credential, the wallet holds none, no completion reached the
+/// upstream, and nothing else of the request was sent. A refusal decided
+/// once the route is known is in the Record, as every refusal before sending
+/// is; one read off the body alone is answered before there is a route.
+#[test]
+fn a_request_its_route_cannot_honor_is_refused_before_anything_is_spent() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            declared_architecture: Some("Qwen4Moe35BA3B"),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let hi = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let tools =
+            serde_json::json!([{"type": "function", "function": {"name": "f", "parameters": {}}}]);
+        // Past the gateway's body limit, within what the proxy reads.
+        let oversized = "x".repeat(eidola_common::engine_protocol::GATEWAY_MAX_REQUEST_BODY_BYTES);
+        let cases: Vec<(String, &str, bool)> = vec![
+            (
+                body_with(hi.clone(), serde_json::json!({"n": 2})),
+                "n",
+                false,
+            ),
+            (
+                body_with(
+                    hi.clone(),
+                    serde_json::json!({"response_format": {"type": "json_object"}}),
+                ),
+                "response_format",
+                false,
+            ),
+            (
+                body_with(
+                    hi.clone(),
+                    serde_json::json!({"response_format": {"type": "json_schema",
+                        "json_schema": {"name": "s", "schema": {"type": "object"}}}}),
+                ),
+                "response_format",
+                false,
+            ),
+            (
+                body_with(
+                    hi.clone(),
+                    serde_json::json!({"max_completion_tokens": "64"}),
+                ),
+                "max_completion_tokens",
+                false,
+            ),
+            (
+                body_with(hi.clone(), serde_json::json!({"max_tokens": -1})),
+                "max_tokens",
+                false,
+            ),
+            (
+                body_with(
+                    hi.clone(),
+                    serde_json::json!({"tools": tools, "tool_choice": "required"}),
+                ),
+                "tool_choice",
+                true,
+            ),
+            (
+                body_with(
+                    hi.clone(),
+                    serde_json::json!({"tools": tools,
+                        "tool_choice": {"type": "function", "function": {"name": "f"}}}),
+                ),
+                "tool_choice",
+                true,
+            ),
+            (
+                body_with(
+                    serde_json::json!([{"role": "user", "content": [
+                        {"type": "text", "text": "what is this?"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+                    ]}]),
+                    serde_json::json!({}),
+                ),
+                "messages[0].content[1]",
+                true,
+            ),
+            (
+                body_with(
+                    serde_json::json!([{"role": "developer", "content": "be brief"}, {"role": "user", "content": "hi"}]),
+                    serde_json::json!({}),
+                ),
+                "messages[0].role",
+                true,
+            ),
+            // The served model's architecture takes no stop sequences.
+            (
+                body_with(hi.clone(), serde_json::json!({"stop": ["\n"]})),
+                "stop",
+                true,
+            ),
+            (
+                body_with(
+                    serde_json::json!([{"role": "user", "content": oversized}]),
+                    serde_json::json!({}),
+                ),
+                "messages",
+                true,
+            ),
+        ];
+        let mut recorded = 0;
+        for (body, param, after_resolution) in &cases {
+            for stream in [false, true] {
+                let mut sent: serde_json::Value = serde_json::from_str(body).unwrap();
+                sent["stream"] = serde_json::json!(stream);
+                let (status, answer) = core.runtime().block_on(exchange(
+                    &core,
+                    &post("/v1/chat/completions", &key, &sent.to_string()),
+                ));
+                let shown = &answer[..answer.len().min(400)];
+                assert_eq!(status, 400, "{param} (stream: {stream}): {shown}");
+                let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+                assert_eq!(error["error"]["param"], *param, "{shown}");
+                assert_eq!(error["error"]["type"], "invalid_request_error", "{shown}");
+                if *after_resolution {
+                    recorded += 1;
+                }
+            }
+        }
+        assert_eq!(mock.issuance_requests(), 0, "no credential was issued");
+        assert_eq!(mock.chat_hits(), 0, "no completion reached the upstream");
+        let wallet = core
+            .runtime()
+            .block_on(core.wallet_lifecycle("eidola"))
+            .expect("wallet");
+        assert!(
+            wallet.is_empty(),
+            "no credential was held or spent: {wallet:?}"
+        );
+        let rows = completion_rows(&core);
+        assert_eq!(rows.len(), recorded, "one row per refusal with a route");
+        for row in &rows {
+            assert_eq!(row.response_status, None, "nothing was sent: {row:?}");
+            assert_eq!(row.credential_nonce, None, "nothing was spent: {row:?}");
+        }
+    });
+}
+
+/// **Forms that say nothing are removed, and the request is answered.** An
+/// SDK replaying an assistant message sends `"refusal": null` and
+/// `"annotations": []`, and a tool written for another provider marks parts
+/// with `cache_control`; none changes an answer, so none is a refusal and none
+/// travels to the gateway, whose request type would refuse each. `n: 1`, a
+/// text `response_format` and a `null` newer cap beside an older one ask for
+/// what the route does anyway. What the gateway receives is a request its own
+/// type accepts, and the spend that pays for it fits the room the size check
+/// reserved for it.
+#[test]
+fn equivalent_forms_are_normalized_and_answered() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let body = body_with(
+            serde_json::json!([
+                {"role": "system", "content": [{"type": "text", "text": "be brief",
+                    "cache_control": {"type": "ephemeral"}}]},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello", "refusal": null, "annotations": [],
+                    "audio": null},
+                {"role": "user", "content": "again"},
+            ]),
+            serde_json::json!({
+                "n": 1,
+                "response_format": {"type": "text"},
+                "parallel_tool_calls": true,
+                "max_completion_tokens": null,
+                "max_tokens": 64,
+                "user": "someone",
+                "stop": ["\n\n"],
+            }),
+        );
+        let (status, answer) = core
+            .runtime()
+            .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+        assert_eq!(status, 200, "{answer}");
+        let sent = &mock.chat_bodies()[0];
+        assert_eq!(
+            sent["messages"],
+            serde_json::json!([
+                {"role": "system", "content": [{"type": "text", "text": "be brief"}]},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "again"},
+            ]),
+        );
+        assert_eq!(
+            sent["max_completion_tokens"], 64,
+            "the older cap is in force"
+        );
+        assert_eq!(
+            sent["stop"],
+            serde_json::json!(["\n\n"]),
+            "a model that takes stops gets them"
+        );
+        eidola_server_gateway::types::test_chat_completion_request_is_accepted(sent.clone())
+            .expect("the gateway's own request type accepts what was sent");
+        for token in mock.chat_inputs().concat() {
+            assert!(
+                token.len() <= eidola_app_core::proxy::supported::SPEND_TOKEN_TEXT_ALLOWANCE,
+                "a Token's text ({} bytes) fits the room reserved for it",
+                token.len()
+            );
+        }
+    });
+}
+
 #[test]
 fn a_proxied_completion_pays_records_and_creates_no_conversation() {
     run(|| {
@@ -1135,7 +1366,7 @@ fn no_downstream_header_reaches_the_upstream() {
                 &key,
                 &format!(
                     r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hello"}}],
-                        "temperature":0.5,"logit_bias":{{"1":2}},"x-vendor":"anything"}}"#
+                        "temperature":0.5,"user":"someone","x-vendor":"anything"}}"#
                 ),
             ),
         ));
@@ -1161,7 +1392,7 @@ fn no_downstream_header_reaches_the_upstream() {
         let bodies = mock.chat_bodies();
         let sent = bodies.first().expect("one body").as_object().expect("obj");
         assert!(sent.contains_key("temperature"), "{sent:?}");
-        assert!(!sent.contains_key("logit_bias"), "{sent:?}");
+        assert!(!sent.contains_key("user"), "{sent:?}");
         assert!(!sent.contains_key("x-vendor"), "{sent:?}");
     });
 }

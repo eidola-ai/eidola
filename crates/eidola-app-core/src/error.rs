@@ -89,6 +89,16 @@ pub enum AppError {
     #[error("config error: {refusal}")]
     ProxyRefused { refusal: crate::proxy::ProxyRefusal },
 
+    /// A proxied request asked for what its route will not deliver, or is
+    /// malformed or too large for it, and was refused before anything was
+    /// issued, spent or sent ([`crate::proxy::supported`]). Carries the member
+    /// refused, which the proxy answers as the error's `param`.
+    #[cfg(feature = "desktop")]
+    #[error("{refusal}")]
+    UnsupportedRequest {
+        refusal: crate::proxy::supported::Unsupported,
+    },
+
     /// An HTTP request failed at the transport layer.
     #[error("network error: {message}")]
     Network { message: String },

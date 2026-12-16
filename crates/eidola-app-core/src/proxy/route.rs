@@ -433,9 +433,11 @@ impl UpstreamHeaders {
 /// **allowlist**.
 ///
 /// Every field here is one the Eidola server's own request type accepts. A key
-/// the downstream sent that is not on this list is dropped — never forwarded,
-/// and never a refusal either: a client that adds a field Eidola has no
-/// opinion on should keep working.
+/// the downstream sent that is not on this list is never forwarded. One that
+/// asks for nothing (metadata, a default, a field Eidola has no opinion on) is
+/// dropped, so a client that adds one keeps working; one that asks for
+/// behavior no route delivers is refused by name before anything is spent
+/// ([`super::supported`]).
 #[derive(Clone, Debug, Default)]
 pub struct ProxyChatRequest {
     pub model: String,
@@ -471,9 +473,10 @@ pub struct ProxyChatRequest {
 }
 
 impl ProxyChatRequest {
-    /// Read a downstream body. Refuses only what makes the request
-    /// unanswerable: a missing or non-string `model`, and a missing or
-    /// non-array `messages`.
+    /// Read a downstream body. Refuses what makes the request unanswerable —
+    /// a missing or non-string `model`, a missing or non-array `messages` —
+    /// and what it asks for that no route delivers
+    /// ([`super::supported::check_body`]).
     pub fn from_json(body: &Value) -> Result<Self, AppError> {
         let object = body.as_object().ok_or_else(|| AppError::Config {
             message: "the request body must be a JSON object".into(),
@@ -492,24 +495,15 @@ impl ProxyChatRequest {
                 message: "`messages` is required and must be an array".into(),
             })?
             .clone();
+        let refused = |refusal| AppError::UnsupportedRequest { refusal };
+        super::supported::check_body(object).map_err(refused)?;
         Ok(ProxyChatRequest {
             model,
             messages,
-            // `max_tokens` is the older spelling half the ecosystem still sends.
-            // Reading it is not a second construction — it lands in the one
-            // field the outer shape carries.
-            //
-            // **Each spelling is converted before the fallback is taken**, so a
-            // field that is present but not a number — `null` above all, which
-            // SDKs emit for "unset" — reads as absent. Falling back on the *raw*
-            // value instead let `"max_completion_tokens": null` win the `or`,
-            // turn into `None`, and discard the caller's own `max_tokens` cap for
-            // the 4096 default: more output produced, and billed, than asked for.
-            max_completion_tokens: object
-                .get("max_completion_tokens")
-                .and_then(Value::as_u64)
-                .or_else(|| object.get("max_tokens").and_then(Value::as_u64))
-                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            // `max_tokens` is the older spelling half the ecosystem still sends,
+            // in force when the newer is absent or `null` (which SDKs emit for
+            // "unset"); it lands in the one field the outer shape carries.
+            max_completion_tokens: super::supported::token_cap(object).map_err(refused)?,
             temperature: object.get("temperature").cloned(),
             top_p: object.get("top_p").cloned(),
             stop: object.get("stop").cloned(),
@@ -594,6 +588,10 @@ struct ProxyRoute {
     /// The largest completion the backend declares this model may be asked
     /// for; `None` when nothing was declared, which is never read as a zero.
     declared_max_output: Option<u64>,
+    /// The architecture the model's catalog row names, where this build knows
+    /// it: what a model-specific request rule is read from
+    /// ([`super::supported::check_model`]). `None` off an Eidola route.
+    architecture: Option<eidola_common::architecture::Architecture>,
     /// Held for the life of the call so the engine is not evicted underneath
     /// it.
     #[allow(dead_code)]
@@ -1066,6 +1064,7 @@ impl Inner {
                     connection_id: None,
                     attestations: None,
                     declared_max_output: None,
+                    architecture: None,
                     engine_lease: Some(lease),
                     turn_client: None,
                     keyed_eidola: None,
@@ -1101,6 +1100,7 @@ impl Inner {
                     connection_id: None,
                     attestations: None,
                     declared_max_output: None,
+                    architecture: None,
                     engine_lease: None,
                     turn_client: None,
                     keyed_eidola: None,
@@ -1262,6 +1262,7 @@ impl Inner {
                         transport: eidola.transport.record_name(),
                     }),
                     declared_max_output: entry.max_output_tokens,
+                    architecture: entry.architecture(),
                     engine_lease: None,
                     turn_client: None,
                     keyed_eidola: None,
@@ -1448,6 +1449,7 @@ impl Inner {
             connection_id,
             attestations: None,
             declared_max_output: entry.max_output_tokens,
+            architecture: entry.architecture(),
             engine_lease: None,
             turn_client: Some(client),
             keyed_eidola: Some(KeyedEidola {
@@ -1725,7 +1727,9 @@ impl Inner {
     /// | Exit | What refuses |
     /// | --- | --- |
     /// | `resolve_proxy_target` | the backend is not exposed, was removed or disabled; the profile's read failed; a target that cannot be built |
+    /// | `supported::for_eidola` | on an Eidola backend, a request outside the node's subset (messages, roles, content parts, `tool_choice`, `stop`, sampling, continuation) |
     /// | `open_proxy_route` | an engine the exposure setting does not permit starting, auto-start off, a load that failed, an engine unloaded while starting; a catalog that did not answer, did not attest, or does not list the model |
+    /// | `supported::check_model`, `supported::check_wire` | a `stop` the model's architecture takes none of; a body its reader would refuse for its size or JSON shape, its spend counted |
     /// | `db_conn` | the profile's database cannot be opened |
     /// | the zero-charge refusal | catalog pricing that computes no charge |
     /// | `acquire_spend` | no account, no credential to spend, the wallet read or write failed |
@@ -1740,8 +1744,40 @@ impl Inner {
         request: &ProxyChatRequest,
         stream: bool,
     ) -> Result<ProxyPreflight, AppError> {
+        let refused = |refusal| AppError::UnsupportedRequest { refusal };
         let (target, epoch) = self.resolve_proxy_target(&request.model).await?;
+        // **Judged before the route opens**: an Eidola route's subset needs
+        // nothing the opening reads, and its members that say nothing are
+        // removed before the request is keyed, priced or sent.
+        let normalized;
+        let request = match target.kind {
+            backends::BackendKind::Eidola => {
+                let forwarded = super::supported::Forwarded {
+                    tool_choice: request.tool_choice.as_ref(),
+                    stop: request.stop.as_ref(),
+                    temperature: request.temperature.as_ref(),
+                    top_p: request.top_p.as_ref(),
+                    continue_final_message: request.continue_final_message.as_ref(),
+                    add_generation_prompt: request.add_generation_prompt.as_ref(),
+                };
+                match super::supported::for_eidola(&request.messages, &forwarded)
+                    .map_err(refused)?
+                {
+                    Some(messages) => {
+                        normalized = ProxyChatRequest {
+                            messages,
+                            ..request.clone()
+                        };
+                        &normalized
+                    }
+                    None => request,
+                }
+            }
+            backends::BackendKind::Local | backends::BackendKind::OpenAi => request,
+        };
         let route = self.open_proxy_route(&target, epoch, request).await?;
+        super::supported::check_model(request.stop.as_ref(), route.architecture)
+            .map_err(refused)?;
         let max_completion_tokens =
             Self::proxy_completion_budget(request, route.declared_max_output);
         // A non-streamed completion from a backend that answers chat only as
@@ -1776,13 +1812,23 @@ impl Inner {
             );
         }
 
+        let declared = route
+            .pricing
+            .and_then(|pricing| self.proxy_declaration(&route, pricing, &body));
+        if let Some(prefix) = declared {
+            prefix.insert_into(&mut body);
+        }
+        // The body as it will be sent, less the spend it is measured with
+        // room for: refused here rather than by its reader once paid for.
+        if let Some(limit) = route.padding.limit() {
+            super::supported::check_wire(&body, limit, route.pricing.is_some()).map_err(refused)?;
+        }
+
         let db_conn = self.db_conn().await?;
         let mut spend = None;
-        let mut declared = None;
         let auth_value = match route.pricing {
             None => route.external_auth.clone(),
             Some(pricing) => {
-                declared = self.proxy_declaration(&route, pricing, &body);
                 spend = Some(
                     self.fund_proxy_request(
                         &route.backend_id,
@@ -3734,7 +3780,8 @@ mod tests {
             "max_tokens": 128,
             "add_generation_prompt": false,
             "continue_final_message": "reasoning_content",
-            "logit_bias": {"1": 2},
+            "logit_bias": {},
+            "user": "metadata that asks for nothing",
             "x-vendor-extension": "whatever a future SDK sends"
         });
         let request = ProxyChatRequest::from_json(&body).expect("read");
@@ -4461,6 +4508,7 @@ mod tests {
                 transport: "clearnet",
             }),
             declared_max_output: None,
+            architecture: None,
             engine_lease: None,
             turn_client: None,
             keyed_eidola: None,

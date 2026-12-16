@@ -31,6 +31,19 @@ Coding agents and similar tools resend a long, growing conversation on every req
 
 Requests under one key can be linked to each other by the server that answers them, just as one conversation's turns can ([Privacy guarantees](../privacy-guarantees.md)).
 
+### What a request may ask for
+
+The proxy forwards the chat request fields Eidola supports: the messages, the model, `max_completion_tokens` (or `max_tokens`), `temperature`, `top_p`, `stop`, `tools`, `tool_choice`, streaming and its usage option, and continuing a final assistant message. It drops metadata that does not change an answer, such as `user`, `metadata` or `store`, and a field set to its default, such as `n: 1`.
+
+A request asking for something the proxy will not deliver gets a `400` error naming the field in `param`. The proxy refuses these requests before it spends credits or sends the request to a model:
+
+- Several choices (`n` above 1), JSON or schema output (`response_format`), a `seed`, log probabilities, penalties, logit biases, a reasoning effort, or the legacy `functions`. The proxy does not forward these to any model, so answering without them would answer a different request.
+- A token limit that is not a whole number of at least 1.
+- On Eidola's hosted models: `tool_choice` other than `auto` or `none`, images, audio or other non-text content, the `developer` role (send a `system` message instead), message fields other than the standard ones, and a request too large for the gateway.
+- `stop` on a model that takes no stop sequences, such as Qwen4-35B-A3B. Its answers are parsed from token IDs, so a stop sequence cannot cut them.
+
+Message fields that are empty or `null`, such as the `"refusal": null` an SDK adds when it replays an answer, and `cache_control` hints are removed before a request is priced and sent.
+
 ### Keep the proxy on loopback (`127.0.0.1`)
 
 By default, the proxy listens only on `127.0.0.1` — meaning only programs running on the **same computer** can reach it.

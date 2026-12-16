@@ -77,6 +77,7 @@
 pub mod http;
 pub mod listener;
 pub mod route;
+pub mod supported;
 
 /// Profile administration over the same-user Unix socket only. Never route
 /// these operations from the proxy's bearer-authenticated HTTP listener.

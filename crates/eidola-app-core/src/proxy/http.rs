@@ -50,13 +50,16 @@ use crate::AppCore;
 use crate::error::AppError;
 use crate::ipc::Shutdown;
 
-/// The largest request body the proxy will read.
+/// The largest request body the proxy will read: the most an Eidola inference
+/// node reads, the largest of the limits a route of this proxy is held to
+/// (a gateway reads less, which each request is measured against before it is
+/// paid for: `supported::check_wire`).
 ///
 /// A conversation a tool replays can be genuinely large, so this is generous —
 /// but it is a number rather than "whatever the peer sends", because the body
 /// is buffered whole before it can be parsed and a local caller with a bug
 /// should not be able to ask this process for unbounded memory.
-const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = eidola_common::engine_protocol::MAX_REQUEST_BODY_BYTES;
 
 /// How long a connection may stay silent before its request head arrives.
 ///
@@ -547,7 +550,7 @@ async fn completions_response(
 /// passed through so a client's retry logic sees what really happened.
 pub(crate) fn app_error_response(error: &AppError) -> Response<ProxyBody> {
     let answer = error_answer(error);
-    error_response(answer.status, answer.kind, &answer.message, answer.code)
+    json_response(answer.status, answer.body())
 }
 
 /// What a caller is told of a failure: its status, the OpenAI error `type`
@@ -559,20 +562,29 @@ pub(crate) struct ErrorAnswer {
     pub(crate) kind: &'static str,
     pub(crate) code: Option<&'static str>,
     pub(crate) message: String,
+    /// The request member the failure is about, where it is one.
+    pub(crate) param: Option<String>,
 }
 
 impl ErrorAnswer {
+    /// The OpenAI error document: `{"error": {...}}`, with `param` where the
+    /// failure names a member of the request.
+    fn body(&self) -> Value {
+        let mut error = json!({
+            "message": self.message,
+            "type": self.kind,
+            "code": self.code,
+        });
+        if let Some(param) = &self.param {
+            error["param"] = json!(param);
+        }
+        json!({ "error": error })
+    }
+
     /// The answer as a server-sent event, for a stream whose head was already
     /// sent: `data: {"error": {...}}`, the shape OpenAI's streams fail in.
     pub(crate) fn as_event(&self) -> Vec<u8> {
-        let body = json!({
-            "error": {
-                "message": self.message,
-                "type": self.kind,
-                "code": self.code,
-            }
-        });
-        format!("data: {body}\n\n").into_bytes()
+        format!("data: {}\n\n", self.body()).into_bytes()
     }
 }
 
@@ -591,6 +603,15 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             None,
+            Disclosure::Detail,
+        ),
+        // **The request's own problem, named.** Refused before anything was
+        // issued, spent or sent, so a caller that drops or changes the member
+        // can send it again.
+        AppError::UnsupportedRequest { refusal } => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some(refusal.kind.code()),
             Disclosure::Detail,
         ),
         // **The request, not the funding.** Its worst case is more than the
@@ -747,11 +768,16 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
             public.to_string()
         }
     };
+    let param = match error {
+        AppError::UnsupportedRequest { refusal } => Some(refusal.param.clone()),
+        _ => None,
+    };
     ErrorAnswer {
         status,
         kind,
         code,
         message,
+        param,
     }
 }
 
