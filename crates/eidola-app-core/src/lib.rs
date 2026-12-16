@@ -1804,9 +1804,9 @@ pub struct ModelInfo {
     #[serde(default)]
     pub prompt_tiers: Vec<ModelPriceTier>,
     /// Whether the backend said it can serve this model when the list was
-    /// read. A picker offers an unavailable model for no new selection, and
-    /// still names it wherever it is already selected; a turn reads the
-    /// backend's listing again before it spends.
+    /// read. A picker says so beside the model; a turn reads the backend's
+    /// listing again before it spends, and refuses the model there if it is
+    /// still unavailable.
     #[serde(default)]
     pub availability: ModelAvailability,
 }
@@ -1826,8 +1826,8 @@ pub enum ModelAvailability {
 }
 
 impl ModelInfo {
-    /// Whether a picker may offer this model for a new selection.
-    pub fn offered_for_new_work(&self) -> bool {
+    /// Whether the backend listed this model as served.
+    pub fn listed_available(&self) -> bool {
         self.availability == ModelAvailability::Available
     }
 }

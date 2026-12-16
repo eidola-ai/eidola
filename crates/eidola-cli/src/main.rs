@@ -2186,7 +2186,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                             println!("    tags: {}", m.tags.join(", "));
                         }
                     }
-                    if !m.offered_for_new_work() {
+                    if !m.listed_available() {
                         println!("    unavailable right now: nothing is serving it");
                     }
                 }

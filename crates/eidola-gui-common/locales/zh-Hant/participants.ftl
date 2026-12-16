@@ -14,3 +14,4 @@ participants-model-updated = 模型已更新：{ $tag } 現在指向更新的權
 participants-model-updated-local = 模型已更新：{ $tag } 與此代理上次回答時使用的檔案不同。
 participants-model-dismiss-update = 忽略
 participants-model-dismiss-update-for = 忽略 { $name } 的模型更新
+participants-model-unavailable = { $model }（目前無法使用）

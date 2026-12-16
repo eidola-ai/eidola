@@ -163,12 +163,20 @@ pub fn model_groups(stores: &Stores, cx: &gpui::App) -> Vec<(String, Vec<(String
         {
             let eidola = catalog.backend.kind == eidola_app_core::BackendKind::Eidola;
             let mut options = Vec::new();
-            // A model its backend listed with nothing serving it is not
-            // offered for a new choice. A field that already holds it still
-            // names it (`model_display` reads the selection, not the list),
-            // and a turn reads the backend's list again before it spends.
-            for m in models.iter().filter(|m| m.offered_for_new_work()) {
-                options.push((m.id.clone(), m.id.clone()));
+            for m in models {
+                // A model its backend listed with nothing serving it says so.
+                // It stays choosable: this list is read at launch and when
+                // the backend's route moves, so the model may be served again
+                // by now, and a turn reads the backend's list again before it
+                // spends and refuses it there if it is still not.
+                let label = |text: String| {
+                    if m.listed_available() {
+                        text
+                    } else {
+                        crate::i18n::msg::participants_model_unavailable(cx, text).to_string()
+                    }
+                };
+                options.push((m.id.clone(), label(m.id.clone())));
                 // Beside following an Eidola tag, the choice to **pin** these
                 // exact weights: stored qualified (`tag@sha256:<hex>@eidola`),
                 // shown with the hash it holds to.
@@ -188,18 +196,18 @@ pub fn model_groups(stores: &Stores, cx: &gpui::App) -> Vec<(String, Vec<(String
                     );
                     options.push((
                         pin,
-                        crate::i18n::msg::participants_model_pinned(
-                            cx,
-                            tag.clone(),
-                            short_hash(sha256),
-                        )
-                        .to_string(),
+                        label(
+                            crate::i18n::msg::participants_model_pinned(
+                                cx,
+                                tag.clone(),
+                                short_hash(sha256),
+                            )
+                            .to_string(),
+                        ),
                     ));
                 }
             }
-            if !options.is_empty() {
-                groups.push((header, options));
-            }
+            groups.push((header, options));
         }
     }
     groups

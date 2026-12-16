@@ -18500,16 +18500,17 @@ async fn a_stale_model_selection_says_which_model_and_substitutes_none(
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 }
 
-/// **A model with nothing serving it is not offered for a new choice, and a
-/// turn refused for it says so by name.**
+/// **A model with nothing serving it is marked so in the pickers, and a turn
+/// refused for it says so by name.**
 ///
 /// The gateway still lists it (references to it keep resolving), marked
-/// unavailable: the participant and router pickers leave it out, while a
-/// field that already holds it still names it. The refusal app-core makes at
+/// unavailable: the participant and router pickers say so beside it and
+/// keep it choosable, since their list is read at launch and the model may
+/// be served again by the time it is picked. The refusal app-core makes at
 /// turn time (`AppError::ModelNotServing`) names the model and says nothing
 /// answered in its place and nothing was charged, in the reader's locale.
 #[gpui::test]
-async fn a_model_with_nothing_serving_it_is_not_offered_and_its_refusal_says_so(
+async fn a_model_with_nothing_serving_it_is_marked_and_its_refusal_says_so(
     cx: &mut gpui::TestAppContext,
 ) {
     let model = |id: &str, availability| eidola_app_core::ModelInfo {
@@ -18532,15 +18533,22 @@ async fn a_model_with_nothing_serving_it_is_not_offered_and_its_refusal_says_so(
             model("down", eidola_app_core::ModelAvailability::Unavailable),
         ];
     });
-    let offered: Vec<String> = cx.update(|cx| {
+    let offered: Vec<(String, String)> = cx.update(|cx| {
         eidola_gui::participants::model_groups(&stores, cx)
             .into_iter()
-            .flat_map(|(_, options)| options.into_iter().map(|(id, _)| id))
+            .flat_map(|(_, options)| options)
             .collect()
     });
-    assert_eq!(offered, vec!["served".to_string()]);
-    let (shown, _) = cx.update(|cx| eidola_gui::participants::model_display(&stores, "down", cx));
-    assert_eq!(shown.as_ref(), "down", "a field holding it still names it");
+    assert_eq!(
+        offered,
+        vec![
+            ("served".to_string(), "served".to_string()),
+            (
+                "down".to_string(),
+                "down (unavailable right now)".to_string()
+            ),
+        ]
+    );
 
     let stores = stub_stores_with_agents(cx, "s");
     let (window, view) = open_space(cx, &stores, Some("s".into()));

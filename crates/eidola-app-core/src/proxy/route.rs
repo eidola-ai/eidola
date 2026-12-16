@@ -898,7 +898,7 @@ impl Inner {
             // A model its backend lists with nothing serving it now is one
             // every request for would be refused: not offered, for the
             // same reason a stopped engine's model is not.
-            out.extend(models.into_iter().filter(ModelInfo::offered_for_new_work));
+            out.extend(models.into_iter().filter(ModelInfo::listed_available));
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out.dedup_by(|a, b| a.id == b.id);
