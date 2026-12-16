@@ -1,5 +1,5 @@
 -- Phase: contract
--- Requires: every running account service records issuances and reads balances by its own queries (db::record_credential_issuance, db::get_available_balance), so none calls record_credential_issuance, debit_account or available_balance; one that still does fails every issuance and balance read once this is applied
+-- Requires: every running account service records issuances and reads balances by its own queries (eidola_billing::issuance::record_credential_issuance, db::get_available_balance), so none calls record_credential_issuance, debit_account or available_balance; one that still does fails every issuance and balance read once this is applied
 -- Apply: psql -X "$DATABASE_URL" -v ON_ERROR_STOP=1 -f <this file>, after the last account service that calls these functions is retired
 --
 -- Drops the issuance debit and balance functions. Promote it with the same
