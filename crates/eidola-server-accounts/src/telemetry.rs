@@ -28,6 +28,7 @@ use eidola_common::env::Env;
 use eidola_telemetry::trace::ClientDirectedSampler;
 use opentelemetry::trace::TracerProvider as _;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -96,11 +97,7 @@ pub fn init(env: &Env) -> Option<OtelGuard> {
     let (trace_layer, log_layer) = match &otel {
         Some(guard) => (
             Some(otel_trace_layer(guard.tracer_provider.tracer(SERVICE_NAME))),
-            Some(
-                opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
-                    &guard.logger_provider,
-                ),
-            ),
+            Some(otel_log_layer(&guard.logger_provider)),
         ),
         None => (None, None),
     };
@@ -121,17 +118,30 @@ pub fn init(env: &Env) -> Option<OtelGuard> {
 /// logger stamps that context's trace and span ids onto every log record it
 /// exports, sampled or not: each request's log lines would share a trace id.
 /// Nothing here consumes the ambient context (no propagator, no OTel-API
-/// spans), so activation stays off, as on the gateway. The tests build their
-/// stack through this function.
-fn otel_trace_layer<S>(
-    tracer: opentelemetry_sdk::trace::SdkTracer,
-) -> tracing_opentelemetry::OpenTelemetryLayer<S, opentelemetry_sdk::trace::SdkTracer>
+/// spans), so activation stays off, as on the gateway. Events stay out of the
+/// layer too (`eidola_telemetry::trace::spans_only`), so a requested trace
+/// carries no log line. The tests build their stack through this function.
+fn otel_trace_layer<S>(tracer: opentelemetry_sdk::trace::SdkTracer) -> impl Layer<S>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
     tracing_opentelemetry::layer()
         .with_tracer(tracer)
         .with_context_activation(false)
+        .with_filter(eidola_telemetry::trace::spans_only())
+}
+
+/// The OTLP log bridge exactly as production runs it: dependencies' events
+/// only at `warn` and above (`eidola_telemetry::otlp_log_targets`), so a raised
+/// `RUST_LOG` never exports `tokio-postgres`'s bound parameters.
+fn otel_log_layer<S>(
+    provider: &opentelemetry_sdk::logs::SdkLoggerProvider,
+) -> impl Layer<S> + use<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(provider)
+        .with_filter(eidola_telemetry::otlp_log_targets())
 }
 
 /// The prefixed `RUST_LOG`, defaulting to `error`, with billing's own crates
@@ -332,9 +342,11 @@ mod tests {
         opentelemetry_sdk::logs::SdkLoggerProvider,
     );
 
-    /// A tracing stack built like production's (the same filter, trace layer
-    /// and log bridge), exporting through `spans` and `logs`.
+    /// A tracing stack built like production's (the same filter over
+    /// `rust_log`, trace layer and log bridge), exporting through `spans` and
+    /// `logs`.
     fn stack(
+        rust_log: &str,
         spans: &InMemorySpanExporter,
         logs: &InMemoryLogExporter,
     ) -> (impl tracing::Subscriber + Send + Sync, Providers) {
@@ -346,21 +358,19 @@ mod tests {
             .with_simple_exporter(logs.clone())
             .build();
         let subscriber = tracing_subscriber::registry()
-            .with(log_filter(""))
+            .with(log_filter(rust_log))
             .with(otel_trace_layer(tracer_provider.tracer(SERVICE_NAME)))
-            .with(
-                opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
-                    &logger_provider,
-                ),
-            );
+            .with(otel_log_layer(&logger_provider));
         (subscriber, (tracer_provider, logger_provider))
     }
 
-    /// The router as served, over a pool that never connects: `/health/live`
-    /// touches no database.
+    /// The router as served, over a pool that cannot connect: `/health/live`
+    /// touches no database, and every query fails.
     fn app() -> axum::Router {
         let pool = deadpool_postgres::Config {
-            host: Some("localhost".into()),
+            // Nothing listens on port 1, so a query fails at once.
+            host: Some("127.0.0.1".into()),
+            port: Some(1),
             dbname: Some("unused".into()),
             ..Default::default()
         }
@@ -391,7 +401,7 @@ mod tests {
     async fn only_a_requested_trace_is_exported() {
         let spans = InMemorySpanExporter::default();
         let logs = InMemoryLogExporter::default();
-        let (subscriber, _providers) = stack(&spans, &logs);
+        let (subscriber, _providers) = stack("", &spans, &logs);
         let _default = tracing::subscriber::set_default(subscriber);
 
         live(None).await;
@@ -420,15 +430,79 @@ mod tests {
             attribute("http.response.status_code").as_deref(),
             Some("200")
         );
+        assert_eq!(span.status, opentelemetry::trace::Status::Unset);
+    }
+
+    /// A requested request that fails with a 5xx marks its span failed, so a
+    /// search for errored traces finds it, and logs nothing to do so.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_requested_server_error_marks_its_span_failed() {
+        use base64::Engine as _;
+
+        let spans = InMemorySpanExporter::default();
+        let logs = InMemoryLogExporter::default();
+        let (subscriber, _providers) = stack("", &spans, &logs);
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        let credentials = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:not-a-secret", uuid::Uuid::new_v4()));
+        let response = app()
+            .oneshot(
+                Request::get("/v1/account")
+                    .header("authorization", format!("Basic {credentials}"))
+                    .header("traceparent", format!("00-{TRACE_ID}-00f067aa0ba902b7-01"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(response.status().is_server_error());
+
+        let exported = spans.get_finished_spans().unwrap();
+        assert_eq!(exported.len(), 1, "{exported:?}");
+        assert!(matches!(
+            exported[0].status,
+            opentelemetry::trace::Status::Error { .. }
+        ));
+        assert!(exported[0].events.is_empty(), "{:?}", exported[0].events);
+    }
+
+    /// However far `RUST_LOG` is raised, a dependency's events below `warn`
+    /// reach stderr only: `tokio-postgres` logs bound parameters at `debug`.
+    #[test]
+    fn a_raised_rust_log_exports_no_dependency_debug_output() {
+        let spans = InMemorySpanExporter::default();
+        let logs = InMemoryLogExporter::default();
+        let (subscriber, _providers) = stack("trace", &spans, &logs);
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "tokio_postgres::query", "executing statement with parameters");
+            tracing::warn!(target: "tokio_postgres::connection", "a dependency's warning");
+            tracing::info!("this crate's own line");
+        });
+
+        let logs = logs.get_emitted_logs().expect("reading emitted logs");
+        let targets: Vec<_> = logs
+            .iter()
+            .map(|log| log.record.target().map(|t| t.to_string()))
+            .collect();
+        assert_eq!(logs.len(), 2, "{targets:?}");
+        assert!(
+            !targets
+                .iter()
+                .any(|t| t.as_deref() == Some("tokio_postgres::query")),
+            "{targets:?}"
+        );
     }
 
     /// Exported log records carry no trace context, for ordinary requests and
-    /// requested traces alike: context activation stays off.
+    /// requested traces alike: context activation stays off. Nor does a
+    /// requested trace carry the log line as a span event.
     #[test]
     fn exported_logs_carry_no_trace_context() {
         let spans = InMemorySpanExporter::default();
         let logs = InMemoryLogExporter::default();
-        let (subscriber, _providers) = stack(&spans, &logs);
+        let (subscriber, _providers) = stack("", &spans, &logs);
 
         tracing::subscriber::with_default(subscriber, || {
             {
@@ -451,6 +525,10 @@ mod tests {
                 tracing::error!("log inside a requested trace");
             }
         });
+
+        let exported = spans.get_finished_spans().unwrap();
+        assert_eq!(exported.len(), 1, "{exported:?}");
+        assert!(exported[0].events.is_empty(), "{:?}", exported[0].events);
 
         let logs = logs.get_emitted_logs().expect("reading emitted logs");
         assert_eq!(logs.len(), 2, "both log events must reach the exporter");

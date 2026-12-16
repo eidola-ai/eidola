@@ -38,6 +38,7 @@ pub async fn observe(matched_path: Option<MatchedPath>, request: Request, next: 
         http.request.method = %method,
         http.route = %path,
         http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
     );
 
     // Must happen before the handler runs: the first child span started under
@@ -55,7 +56,13 @@ pub async fn observe(matched_path: Option<MatchedPath>, request: Request, next: 
         let latency = start.elapsed();
         let status = response.status().as_u16();
 
-        tracing::Span::current().record("http.response.status_code", status);
+        let span = tracing::Span::current();
+        span.record("http.response.status_code", status);
+        // A server error fails the span (OpenTelemetry's HTTP conventions),
+        // without the ERROR event that would otherwise be the way to say so.
+        if response.status().is_server_error() {
+            span.record("otel.status_code", "error");
+        }
 
         // `http.route` is the matched path template or the fixed
         // `unmatched` bucket, never the raw URI, so it cannot carry
@@ -110,6 +117,46 @@ mod tests {
     #[test]
     fn an_unsampled_traceparent_yields_no_parent() {
         assert!(requested_trace_parent(&headers("00")).is_none());
+    }
+
+    /// A request answered with a server error ends its span failed; any
+    /// other status leaves it unset, and neither writes a log record.
+    #[test]
+    fn a_server_error_fails_the_request_span() {
+        use axum::http::StatusCode;
+        use tower::ServiceExt;
+
+        let captured = crate::telemetry::capture::capture(|| {
+            let app = axum::Router::new()
+                .route(
+                    "/fail",
+                    axum::routing::get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+                )
+                .route(
+                    "/refuse",
+                    axum::routing::get(|| async { StatusCode::BAD_REQUEST }),
+                )
+                .layer(axum::middleware::from_fn(observe));
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    for path in ["/fail", "/refuse"] {
+                        let request = axum::http::Request::get(path)
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                        app.clone().oneshot(request).await.unwrap();
+                    }
+                });
+        });
+        assert_eq!(
+            captured.spans,
+            vec![
+                ("http.request".to_string(), "error"),
+                ("http.request".to_string(), "ok"),
+            ]
+        );
+        assert_eq!(captured.logs, 0);
     }
 
     #[test]

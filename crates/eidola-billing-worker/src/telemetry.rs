@@ -16,6 +16,7 @@
 
 use eidola_common::env::Env;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -67,10 +68,13 @@ pub fn init(env: &Env) -> Option<OtelGuard> {
             }
         });
 
+    // Dependencies' events reach the bridge only at `warn` and above, so a
+    // raised `RUST_LOG` never exports `tokio-postgres`'s bound parameters.
     let log_layer = otel.as_ref().map(|guard| {
         opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
             &guard.logger_provider,
         )
+        .with_filter(eidola_telemetry::otlp_log_targets())
     });
     tracing_subscriber::registry()
         .with(log_filter(&env.var("RUST_LOG").unwrap_or_default()))

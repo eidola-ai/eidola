@@ -229,6 +229,7 @@ async fn measure(request: Request, next: Next) -> Response {
         http.request.method = method,
         http.route = %route,
         http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
     );
     // Before the handler runs: the first child span started under this one
     // causes it to be built, fixing its sampled flag.
@@ -242,7 +243,13 @@ async fn measure(request: Request, next: Next) -> Response {
         let started = std::time::Instant::now();
         let response = next.run(request).await;
         let status = response.status().as_u16();
-        tracing::Span::current().record("http.response.status_code", status);
+        let span = tracing::Span::current();
+        span.record("http.response.status_code", status);
+        // A server error fails the span (OpenTelemetry's HTTP conventions),
+        // without the ERROR event that would otherwise be the way to say so.
+        if response.status().is_server_error() {
+            span.record("otel.status_code", "error");
+        }
         telemetry::metrics::http_request(method, route, status, started.elapsed());
         response
     }

@@ -13,6 +13,19 @@ use opentelemetry::trace::{
 };
 use opentelemetry_sdk::trace::{SamplingDecision, SamplingResult, ShouldSample};
 
+/// The per-layer filter for an OpenTelemetry trace layer: spans pass, events
+/// do not.
+///
+/// `tracing-opentelemetry` copies every event inside a span onto that span as
+/// a span event, fields and all, with or without context activation. In a
+/// requested trace that would export the request's log lines under its trace
+/// id, along with any dependency's debug output `RUST_LOG` enables, such as
+/// `tokio-postgres`'s bound parameters. A span reports failure through its
+/// `otel.status_code` field instead.
+pub fn spans_only() -> tracing_subscriber::filter::FilterFn<fn(&tracing::Metadata<'_>) -> bool> {
+    tracing_subscriber::filter::FilterFn::new(|metadata| metadata.is_span())
+}
+
 /// Sampler that records every span in process and exports only those whose
 /// trace was explicitly requested.
 ///
