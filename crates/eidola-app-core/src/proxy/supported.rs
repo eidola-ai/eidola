@@ -290,32 +290,29 @@ pub(crate) fn token_cap(object: &Map<String, Value>) -> Result<Option<u32>, Unsu
 const CACHE_HINT: &str = "cache_control";
 
 /// Hold `messages` and the forwarded members to the request subset every
-/// Eidola route accepts. Returns the messages with their members that say
-/// nothing removed, when there were any, so the request is priced, keyed and
-/// sent without them.
+/// Eidola route accepts, then remove the members that say nothing from the
+/// messages in place, so the request is priced, keyed and sent without them.
+/// Every check runs before anything is removed: a refused request is left as
+/// it arrived.
 ///
 /// The `developer` role is refused rather than renamed: the node's chat
 /// templates place a system message differently (Qwen3.5's and Qwen3.8's
 /// accept one only first, Qwen4's and DeepSeek's anywhere), so no one renaming
 /// means what the caller's `developer` message meant on every model.
 pub(crate) fn for_eidola(
-    messages: &[Value],
+    messages: &mut [Value],
     forwarded: &Forwarded<'_>,
-) -> Result<Option<Vec<Value>>, Unsupported> {
+) -> Result<(), Unsupported> {
     if messages.is_empty() {
         return Err(Unsupported::invalid(
             "messages",
             SubsetError::EmptyMessages.to_string(),
         ));
     }
-    let mut normalized: Option<Vec<Value>> = None;
+    let mut strip = false;
     for (i, message) in messages.iter().enumerate() {
-        let at = format!("messages[{i}]");
-        if let Some(kept) = eidola_message(message, &at)? {
-            normalized.get_or_insert_with(|| messages.to_vec())[i] = kept;
-        }
+        strip |= eidola_message(message, &format!("messages[{i}]"))?;
     }
-    let messages = normalized.as_deref().unwrap_or(messages);
 
     if let Some(choice) = forwarded.tool_choice.filter(|v| !v.is_null()) {
         protocol::check_tool_choice(Some(choice))
@@ -337,7 +334,10 @@ pub(crate) fn for_eidola(
         };
         Unsupported::not_honored(param, e.to_string())
     })?;
-    Ok(normalized)
+    if strip {
+        messages.iter_mut().for_each(strip_message);
+    }
+    Ok(())
 }
 
 /// The forwarded members [`for_eidola`] reads, as the caller sent them.
@@ -351,9 +351,9 @@ pub(crate) struct Forwarded<'a> {
 }
 
 /// One message held to an Eidola route's shape: the members of the gateway's
-/// `Message`. `Some` carries it without the members that say nothing, when it
-/// had any.
-fn eidola_message(message: &Value, at: &str) -> Result<Option<Value>, Unsupported> {
+/// `Message` ([`protocol::MESSAGE_MEMBERS`]). `true` when it carries members
+/// that say nothing, for [`strip_message`] to remove.
+fn eidola_message(message: &Value, at: &str) -> Result<bool, Unsupported> {
     let Some(object) = message.as_object() else {
         return Err(Unsupported::invalid(
             at,
@@ -376,7 +376,7 @@ fn eidola_message(message: &Value, at: &str) -> Result<Option<Value>, Unsupporte
             ));
         }
     }
-    let mut kept: Option<Map<String, Value>> = None;
+    let mut strip = false;
     for (key, value) in object {
         let path = format!("{at}.{key}");
         let typed = |ok: bool, what: &str| {
@@ -391,19 +391,12 @@ fn eidola_message(message: &Value, at: &str) -> Result<Option<Value>, Unsupporte
         };
         match key.as_str() {
             "role" => {}
-            "content" => {
-                if let Some(content) = eidola_content(value, &path)? {
-                    kept.get_or_insert_with(|| object.clone())
-                        .insert(key.clone(), content);
-                }
-            }
+            "content" => strip |= eidola_content(value, &path)?,
             "name" | "tool_call_id" | "reasoning_content" => typed(value.is_string(), "a string")?,
             "tool_calls" => typed(value.is_array(), "a list")?,
             // A member both readers take, left to them to read.
             _ if protocol::MESSAGE_MEMBERS.contains(&key.as_str()) => {}
-            _ if key == CACHE_HINT || says_nothing(value) => {
-                kept.get_or_insert_with(|| object.clone()).remove(key);
-            }
+            _ if key == CACHE_HINT || says_nothing(value) => strip = true,
             _ => {
                 return Err(match quotable(key) {
                     Some(key) => Unsupported::not_honored(
@@ -418,7 +411,22 @@ fn eidola_message(message: &Value, at: &str) -> Result<Option<Value>, Unsupporte
             }
         }
     }
-    Ok(kept.map(Value::Object))
+    Ok(strip)
+}
+
+/// A message [`eidola_message`] accepted, without the members that say
+/// nothing: what it keeps is what both readers take, and in its content's
+/// parts, their `type` and `text`.
+fn strip_message(message: &mut Value) {
+    let Some(object) = message.as_object_mut() else {
+        return;
+    };
+    object.retain(|key, _| protocol::MESSAGE_MEMBERS.contains(&key.as_str()));
+    if let Some(Value::Array(parts)) = object.get_mut("content") {
+        for part in parts.iter_mut().filter_map(Value::as_object_mut) {
+            part.retain(|key, _| key == "type" || key == "text");
+        }
+    }
 }
 
 /// The longest member name a refusal names; a longer one is refused by the
@@ -438,11 +446,11 @@ fn says_nothing(value: &Value) -> bool {
 }
 
 /// A message's `content` held to the node's: `null`, a string, or a list of
-/// parts each exactly `{type: "text", text}`. `Some` carries it without the
-/// part members that say nothing.
-fn eidola_content(content: &Value, at: &str) -> Result<Option<Value>, Unsupported> {
+/// parts each exactly `{type: "text", text}`. `true` when a part carries
+/// members that say nothing, for [`strip_message`] to remove.
+fn eidola_content(content: &Value, at: &str) -> Result<bool, Unsupported> {
     let parts = match content {
-        Value::Null | Value::String(_) => return Ok(None),
+        Value::Null | Value::String(_) => return Ok(false),
         Value::Array(parts) => parts,
         _ => {
             return Err(Unsupported::invalid(
@@ -451,7 +459,7 @@ fn eidola_content(content: &Value, at: &str) -> Result<Option<Value>, Unsupporte
             ));
         }
     };
-    let mut kept: Option<Vec<Value>> = None;
+    let mut strip = false;
     for (j, part) in parts.iter().enumerate() {
         let path = format!("{at}[{j}]");
         let Some(object) = part.as_object() else {
@@ -475,12 +483,7 @@ fn eidola_content(content: &Value, at: &str) -> Result<Option<Value>, Unsupporte
         for (key, value) in object {
             match key.as_str() {
                 "type" | "text" => {}
-                _ if key == CACHE_HINT || says_nothing(value) => {
-                    kept.get_or_insert_with(|| parts.clone())[j]
-                        .as_object_mut()
-                        .expect("an object, read above")
-                        .remove(key);
-                }
+                _ if key == CACHE_HINT || says_nothing(value) => strip = true,
                 _ => {
                     return Err(Unsupported::not_honored(
                         quotable(key).map_or_else(|| path.clone(), |key| format!("{path}.{key}")),
@@ -490,7 +493,7 @@ fn eidola_content(content: &Value, at: &str) -> Result<Option<Value>, Unsupporte
             }
         }
     }
-    Ok(kept.map(Value::Array))
+    Ok(strip)
 }
 
 /// A message as the continuation rule reads a final one.
@@ -532,7 +535,8 @@ fn check_sampling(temperature: Option<&Value>, top_p: Option<&Value>) -> Result<
     })
 }
 
-/// Refuse what the selected model's architecture does not do: a `system`
+/// Refuse what the selected model's architecture does not do: a conversation
+/// without a user's query ([`Architecture::needs_a_user_query`]), a `system`
 /// message after the first ([`Architecture::takes_later_system_messages`]), a
 /// `stop` ([`Architecture::takes_stop_sequences`]) or a continuation of the
 /// final message ([`Architecture::continues_messages`]), the node's own rules.
@@ -558,6 +562,13 @@ pub(crate) fn check_model(
              leading system message",
         ));
     }
+    if architecture.needs_a_user_query() && !messages.iter().any(is_user_query) {
+        return Err(Unsupported::not_honored(
+            "messages",
+            "this model answers a user's query: send a user message that is not a tool \
+             response",
+        ));
+    }
     if !architecture.takes_stop_sequences() && !stop_list(stop).is_empty() {
         return Err(Unsupported::not_honored(
             "stop",
@@ -573,6 +584,24 @@ pub(crate) fn check_model(
         ));
     }
     Ok(())
+}
+
+/// Whether `message` is a user's query ([`protocol::is_user_query`]), its
+/// content read as the templates read it: a string, or its text parts joined.
+fn is_user_query(message: &Value) -> bool {
+    if message.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let text: std::borrow::Cow<'_, str> = match message.get("content") {
+        Some(Value::String(text)) => text.into(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<String>()
+            .into(),
+        _ => "".into(),
+    };
+    protocol::is_user_query(&text)
 }
 
 /// The most text one spend's Token may take in the `credentials` member, in
@@ -786,8 +815,12 @@ mod tests {
         }
     }
 
+    /// [`for_eidola`] over `messages`: the messages it normalized, or `None`
+    /// when it left them as they were.
     fn eidola(messages: Value, extra: Value) -> Result<Option<Vec<Value>>, Unsupported> {
-        for_eidola(messages.as_array().unwrap(), &forwarded(&extra))
+        let mut normalized = messages.as_array().unwrap().clone();
+        for_eidola(&mut normalized, &forwarded(&extra))?;
+        Ok((Value::Array(normalized.clone()) != messages).then_some(normalized))
     }
 
     #[test]
@@ -941,19 +974,20 @@ mod tests {
 
     #[test]
     fn a_stop_or_continuation_is_refused_only_where_the_architecture_has_none() {
+        let hi = [json!({"role": "user", "content": "hi"})];
         let qwen4 = Some(Architecture::Qwen4Moe35BA3B);
         let stop = json!(["\n"]);
-        let refused = check_model(&[], Some(&stop), None, qwen4).unwrap_err();
+        let refused = check_model(&hi, Some(&stop), None, qwen4).unwrap_err();
         assert_eq!(refused.param, "stop");
-        check_model(&[], Some(&json!([])), None, qwen4).unwrap();
-        check_model(&[], None, None, qwen4).unwrap();
-        check_model(&[], Some(&stop), None, Some(Architecture::Qwen35Dense2B)).unwrap();
-        check_model(&[], Some(&stop), None, None).unwrap();
+        check_model(&hi, Some(&json!([])), None, qwen4).unwrap();
+        check_model(&hi, None, None, qwen4).unwrap();
+        check_model(&hi, Some(&stop), None, Some(Architecture::Qwen35Dense2B)).unwrap();
+        check_model(&hi, Some(&stop), None, None).unwrap();
 
         for continues in [json!(true), json!("content"), json!("reasoning_content")] {
             for architecture in [Architecture::Qwen4Moe35BA3B, Architecture::Qwen38Dense27B] {
                 let refused =
-                    check_model(&[], None, Some(&continues), Some(architecture)).unwrap_err();
+                    check_model(&hi, None, Some(&continues), Some(architecture)).unwrap_err();
                 assert_eq!(refused.param, "continue_final_message", "{architecture}");
             }
             check_model(
@@ -963,10 +997,10 @@ mod tests {
                 Some(Architecture::MimoV26Flash),
             )
             .unwrap();
-            check_model(&[], None, Some(&continues), None).unwrap();
+            check_model(&hi, None, Some(&continues), None).unwrap();
         }
-        check_model(&[], None, Some(&json!(false)), qwen4).unwrap();
-        check_model(&[], None, Some(&Value::Null), qwen4).unwrap();
+        check_model(&hi, None, Some(&json!(false)), qwen4).unwrap();
+        check_model(&hi, None, Some(&Value::Null), qwen4).unwrap();
     }
 
     #[test]
@@ -994,6 +1028,36 @@ mod tests {
             check_model(&later, None, None, Some(architecture)).unwrap();
         }
         check_model(&later, None, None, None).unwrap();
+    }
+
+    #[test]
+    fn a_conversation_without_a_users_query_is_refused_where_the_architecture_needs_one() {
+        let system_only = [json!({"role": "system", "content": "s"})];
+        let tool_answers_only = [
+            json!({"role": "system", "content": "s"}),
+            json!({"role": "user", "content": " <tool_response>42</tool_response>\n"}),
+            json!({"role": "user", "content": [
+                {"type": "text", "text": "<tool_response>4"},
+                {"type": "text", "text": "2</tool_response>"},
+            ]}),
+        ];
+        let asked = [
+            json!({"role": "user", "content": [{"type": "text", "text": "what is 6 x 7?"}]}),
+            json!({"role": "user", "content": "<tool_response>42</tool_response>"}),
+        ];
+        let empty = [json!({"role": "user", "content": null})];
+        for architecture in [Architecture::Qwen35Dense2B, Architecture::Qwen38Dense27B] {
+            for refused in [&system_only[..], &tool_answers_only[..]] {
+                let refused = check_model(refused, None, None, Some(architecture)).unwrap_err();
+                assert_eq!(refused.param, "messages", "{architecture}");
+            }
+            check_model(&asked, None, None, Some(architecture)).unwrap();
+            check_model(&empty, None, None, Some(architecture)).unwrap();
+        }
+        for architecture in [Architecture::Qwen4Moe35BA3B, Architecture::MimoV26Flash] {
+            check_model(&system_only, None, None, Some(architecture)).unwrap();
+        }
+        check_model(&system_only, None, None, None).unwrap();
     }
 
     #[test]

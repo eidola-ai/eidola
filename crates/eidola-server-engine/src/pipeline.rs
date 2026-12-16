@@ -123,6 +123,12 @@ pub fn prepare(
              leading system message",
         ));
     }
+    if model.architecture().needs_a_user_query() && !has_user_query(&messages) {
+        return Err(ApiError::invalid(
+            "this model answers a user's query: send a user message that is not a tool \
+             response",
+        ));
+    }
     // Qwen4's prompts report the spans earlier turns generated, which an engine that
     // chunks prompt spans runs serially (`eidola_engine::span`).
     let (tokens, generated_spans, output) = match model.served() {
@@ -237,6 +243,45 @@ fn has_later_system(messages: &Json) -> bool {
             key == "role" && matches!(value, Json::Str(role) if role == "system")
         }),
         _ => false,
+    })
+}
+
+/// Whether a `user` message is a query rather than a tool response
+/// (`Architecture::needs_a_user_query`), its content read as the templates
+/// read it: a string, or its text parts joined.
+fn has_user_query(messages: &Json) -> bool {
+    fn member<'a>(members: &'a [(String, Json)], name: &str) -> Option<&'a Json> {
+        members
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    }
+    let Json::Array(messages) = messages else {
+        return false;
+    };
+    messages.iter().any(|message| {
+        let Json::Object(members) = message else {
+            return false;
+        };
+        if !matches!(member(members, "role"), Some(Json::Str(role)) if role == "user") {
+            return false;
+        }
+        let text: std::borrow::Cow<'_, str> = match member(members, "content") {
+            Some(Json::Str(text)) => text.into(),
+            Some(Json::Array(parts)) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    Json::Object(part) => match member(part, "text") {
+                        Some(Json::Str(text)) => Some(text.as_str()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<String>()
+                .into(),
+            _ => "".into(),
+        };
+        eidola_common::engine_protocol::is_user_query(&text)
     })
 }
 

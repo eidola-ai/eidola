@@ -201,6 +201,23 @@ impl Architecture {
             | Architecture::Qwen35Dense08B => false,
         }
     }
+
+    /// Whether a node serving this architecture answers only a conversation
+    /// holding a user's query: a `user` message that is not a tool response
+    /// ([`crate::engine_protocol::is_user_query`]). The Qwen3.5 and Qwen3.8
+    /// templates refuse a conversation without one. The node refuses by this
+    /// rule, and a client refuses before paying for the request.
+    pub const fn needs_a_user_query(self) -> bool {
+        match self {
+            Architecture::Qwen38Dense27B
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B => true,
+            Architecture::MimoV26Flash
+            | Architecture::MimoV26Pro
+            | Architecture::DeepSeekV41Flash
+            | Architecture::Qwen4Moe35BA3B => false,
+        }
+    }
 }
 
 impl core::fmt::Display for Architecture {

@@ -966,6 +966,16 @@ pub fn check_stop<S: AsRef<str>>(stops: &[S]) -> Result<(), SubsetError> {
     Ok(())
 }
 
+/// Whether a `user` message whose content reads as `text` (a string, or its
+/// text parts joined) is a query rather than a tool response: the Qwen3.5 and
+/// Qwen3.8 templates take a user message whose trimmed text is wrapped in
+/// `<tool_response>` and `</tool_response>` for a tool's answer
+/// (`Architecture::needs_a_user_query`).
+pub fn is_user_query(text: &str) -> bool {
+    let text = text.trim();
+    !(text.starts_with("<tool_response>") && text.ends_with("</tool_response>"))
+}
+
 /// The node's sampling ranges (`eidola_engine::sampling::SamplingParams::new`),
 /// over the values as an `f32` reads them (a number past its range is
 /// infinite): a temperature finite and at least 0, a `top_p` greater than 0

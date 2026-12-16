@@ -834,11 +834,12 @@ fn a_request_its_route_cannot_honor_is_refused_before_anything_is_spent() {
     });
 }
 
-/// **A `system` message after the first is refused before anything is spent
-/// where the model takes one only first** (Qwen3.5's template), naming the
-/// message; the same conversation with its instruction leading is answered.
+/// **A conversation Qwen3.5's template refuses is refused before anything is
+/// spent**: a `system` message after the first, named, and a conversation
+/// holding no user's query. The same conversation with its instruction leading
+/// is answered.
 #[test]
-fn a_later_system_message_is_refused_where_the_model_takes_one_only_first() {
+fn a_conversation_the_models_template_refuses_is_refused_before_paying() {
     run(|| {
         let (mock, core, _dir) = core_for(MockConfig {
             chat: ChatBehavior::OkBlocking,
@@ -853,14 +854,20 @@ fn a_later_system_message_is_refused_where_the_model_takes_one_only_first() {
             {"role": "system", "content": "be brief"},
             {"role": "user", "content": "again"},
         ]);
-        for stream in [false, true] {
-            let body = body_with(later.clone(), serde_json::json!({"stream": stream}));
-            let (status, answer) = core
-                .runtime()
-                .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
-            assert_eq!(status, 400, "{answer}");
-            let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
-            assert_eq!(error["error"]["param"], "messages[1].role", "{answer}");
+        let unasked = serde_json::json!([
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "<tool_response>42</tool_response>"},
+        ]);
+        for (messages, param) in [(later, "messages[1].role"), (unasked, "messages")] {
+            for stream in [false, true] {
+                let body = body_with(messages.clone(), serde_json::json!({"stream": stream}));
+                let (status, answer) = core
+                    .runtime()
+                    .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                assert_eq!(status, 400, "{answer}");
+                let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+                assert_eq!(error["error"]["param"], param, "{answer}");
+            }
         }
         assert_eq!(mock.issuance_requests(), 0, "no credential was issued");
         assert_eq!(mock.chat_hits(), 0, "no completion reached the upstream");

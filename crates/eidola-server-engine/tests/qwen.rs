@@ -599,6 +599,16 @@ async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     );
     let (status, v) = node.chat_json(&later).await;
     assert_invalid(status, &v, "system message only first");
+    for messages in [
+        json!([{"role": "system", "content": "be brief"}]),
+        json!([
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "<tool_response>42</tool_response>"},
+        ]),
+    ] {
+        let (status, v) = node.chat_json(&body(messages, 2)).await;
+        assert_invalid(status, &v, "answers a user's query");
+    }
 }
 
 /// What the Qwen3.8 CPU executor cannot run is refused at boot, never panicking on the
