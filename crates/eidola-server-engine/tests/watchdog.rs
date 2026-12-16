@@ -14,7 +14,7 @@ use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine::spec::ModelSpec;
-use eidola_server_engine::auth::GatewayToken;
+use eidola_server_engine::auth::CallerTokens;
 use eidola_server_engine::http::{self, AppState};
 use eidola_server_engine::worker::{self, Admission, EngineHandle, Output, Watchdog};
 
@@ -143,7 +143,7 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
         device: None,
         max_model_len: 1024,
         model,
-        token: GatewayToken::new(common::TOKEN.into(), "GATEWAY_TOKEN").unwrap(),
+        token: CallerTokens::new(common::TOKEN.into(), "GATEWAY_TOKEN").unwrap(),
         salts: SaltDeriver::new(),
         engine: handle.clone(),
         admission: admission.clone(),

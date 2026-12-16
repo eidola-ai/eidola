@@ -17,7 +17,7 @@ use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
 use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine::spec::ModelSpec;
-use eidola_server_engine::auth::GatewayToken;
+use eidola_server_engine::auth::CallerTokens;
 use eidola_server_engine::http::{self, AppState};
 use eidola_server_engine::worker::{self, Admission};
 use serde_json::{Value, json};
@@ -75,7 +75,7 @@ async fn node(max_seqs: u32, slots: usize, write_stall: Duration) -> common::Tes
         device: None,
         max_model_len: 1024,
         model,
-        token: GatewayToken::new(common::TOKEN.into(), "GATEWAY_TOKEN").unwrap(),
+        token: CallerTokens::new(common::TOKEN.into(), "GATEWAY_TOKEN").unwrap(),
         salts: SaltDeriver::new(),
         engine: engine.clone(),
         admission: admission.clone(),

@@ -833,7 +833,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
         device,
         max_model_len: sizing.max_model_len,
         model,
-        token: config.gateway_token,
+        token: config.caller_tokens,
         salts: SaltDeriver::new(),
         engine: engine.clone(),
         admission: admission.clone(),

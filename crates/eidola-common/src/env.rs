@@ -20,6 +20,16 @@ use std::fmt;
 /// The variable that names the prefix. It is the one variable read bare.
 pub const PREFIX_VAR: &str = "EIDOLA_ENV_PREFIX";
 
+/// The entries of a variable holding a list (a plural name, such as
+/// `ISSUANCE_AUTHORIZATION_KEYS`): comma-separated, whitespace around each
+/// entry trimmed, empty entries skipped.
+pub fn list_entries(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+}
+
 /// A process's environment prefix, validated.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Env {

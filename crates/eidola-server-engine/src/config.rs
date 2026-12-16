@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use eidola_common::engine_deployment::ExecutorSettings;
 use eidola_common::env::Env;
 
-use crate::auth::GatewayToken;
+use crate::auth::CallerTokens;
 
 /// Environment variable names, and the measured-configuration types: the grammar lives in
 /// `eidola_common::engine_deployment`, which the gateway's build also runs every pinned
@@ -95,7 +95,7 @@ pub struct Config {
     /// Lowercase hex.
     pub expected_weights_sha256: String,
     pub weights_storage: WeightsStorage,
-    pub gateway_token: GatewayToken,
+    pub caller_tokens: CallerTokens,
     pub executor: ExecutorConfig,
     pub bind_addr: SocketAddr,
     pub sizing: Sizing,
@@ -144,7 +144,7 @@ impl Config {
         let token = lookup(&token_var)
             .filter(|v| !v.is_empty())
             .ok_or_else(|| ConfigError(format!("{token_var} is not set")))?;
-        let gateway_token = GatewayToken::new(token, &token_var).map_err(ConfigError)?;
+        let caller_tokens = CallerTokens::new(token, &token_var).map_err(ConfigError)?;
         let executor = match measured.executor {
             ExecutorSettings::Cpu { kv_blocks } => ExecutorConfig::Cpu { kv_blocks },
             #[cfg(feature = "cuda")]
@@ -178,7 +178,7 @@ impl Config {
             weights_dir: PathBuf::from(measured.weights_dir),
             expected_weights_sha256: measured.weights_sha256,
             weights_storage: measured.weights_storage,
-            gateway_token,
+            caller_tokens,
             executor,
             bind_addr: measured.bind_addr,
             sizing: measured.sizing,

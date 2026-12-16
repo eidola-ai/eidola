@@ -41,7 +41,7 @@ impl EngineToken {
     pub fn new(mut token: String) -> Result<Self, &'static str> {
         if !eidola_common::engine_deployment::is_gateway_token(&token) {
             token.zeroize();
-            return Err("the engine token must be 16 to 1024 visible ASCII characters");
+            return Err("the engine token must be 16 to 1024 visible ASCII characters, no comma");
         }
         Ok(Self(Zeroizing::new(token)))
     }

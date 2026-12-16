@@ -7,7 +7,7 @@ engines-add-url-hint = Obligatoire : l'adresse à laquelle ton nœud répond.
 engines-add-token = Jeton
 engines-add-token-hint = Le jeton avec lequel ton nœud a été démarré. Tu peux le laisser pour plus tard et le définir dans les réglages du moteur. Il n'est plus jamais affiché.
 engines-add-note = Tout le reste (les mesures auxquelles il est comparé, les certificats matériels) suit cette version de l'app jusqu'à ce que tu le changes dans les réglages du moteur.
-engines-token-refused-shape = Ce n'est pas un jeton avec lequel un nœud Eidola démarre : il compte de 16 à 1024 caractères ASCII visibles. Rien n'a été enregistré.
+engines-token-refused-shape = Ce n'est pas un jeton avec lequel un nœud Eidola démarre : il compte de 16 à 1024 caractères ASCII visibles, sans virgule. Rien n'a été enregistré.
 engines-attention-no-token = Aucun jeton
 engines-named = { $name } (ton moteur)
 

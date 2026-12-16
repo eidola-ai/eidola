@@ -315,13 +315,10 @@ impl std::fmt::Debug for AuthorizationKey {
 pub struct AuthorizationKeys(Vec<AuthorizationKey>);
 
 impl AuthorizationKeys {
-    /// Parse a comma-separated list of keys, each 64 hex digits. Whitespace
-    /// around an entry is ignored; an empty list is refused.
+    /// Parse a list of keys ([`crate::env::list_entries`]), each 64 hex
+    /// digits; an empty list is refused.
     pub fn parse(text: &str) -> Result<Self, InvalidKey> {
-        let keys = text
-            .split(',')
-            .map(str::trim)
-            .filter(|entry| !entry.is_empty())
+        let keys = crate::env::list_entries(text)
             .map(AuthorizationKey::from_hex)
             .collect::<Result<Vec<_>, _>>()?;
         if keys.is_empty() {

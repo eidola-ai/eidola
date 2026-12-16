@@ -46,7 +46,7 @@ pub enum EngineControl {
 pub enum EngineWriteError {
     Refused(AppError),
     /// The token is not one an engine boots with (16 to 1024 visible ASCII
-    /// characters).
+    /// characters, no comma).
     TokenShape,
 }
 
