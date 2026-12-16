@@ -25,9 +25,9 @@
 //!   `cache_control` hints are removed first, as forms equivalent to their
 //!   absence.
 //! - [`check_model`] and [`check_wire`], once the route is open, against its
-//!   catalog row and the bytes its reader accepts: a model whose architecture
-//!   takes no stop sequences, and a body past the reader's size or JSON-shape
-//!   limits, with room left for the spend this request would carry.
+//!   catalog row and the bytes its reader accepts: a `stop` or a continuation
+//!   the model's architecture does not do, and a body past the reader's size or
+//!   JSON-shape limits, with room left for the spend this request would carry.
 
 use std::borrow::Cow;
 
@@ -193,14 +193,15 @@ pub(crate) fn check_body(object: &Map<String, Value>) -> Result<(), Unsupported>
             ));
         }
     }
-    // One call at a time is the default, and what a model offered no tools
-    // does anyway; with tools, the routes may answer with several calls.
-    if object.get("parallel_tool_calls") == Some(&Value::Bool(false))
-        && object
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty())
-    {
+    // Asking for one call at a time asks for nothing where no call can be made
+    // (no tools, or `tool_choice: "none"`); where one can, a route may answer
+    // with several.
+    let may_call_tools = object
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+        && object.get("tool_choice").and_then(Value::as_str) != Some("none");
+    if object.get("parallel_tool_calls") == Some(&Value::Bool(false)) && may_call_tools {
         return Err(Unsupported::not_honored(
             "parallel_tool_calls",
             "this proxy cannot honor `parallel_tool_calls: false`: a model may answer with \
@@ -526,17 +527,30 @@ fn check_sampling(temperature: Option<&Value>, top_p: Option<&Value>) -> Result<
     Ok(())
 }
 
-/// Refuse a `stop` the selected model's architecture does not take
-/// ([`Architecture::takes_stop_sequences`]). An architecture this build does
-/// not know is left to the route to judge.
+/// Refuse what the selected model's architecture does not do: a `stop`
+/// ([`Architecture::takes_stop_sequences`]) or a continuation of the final
+/// message ([`Architecture::continues_messages`]), the node's own rules. An
+/// architecture this build does not know is left to the route to judge.
 pub(crate) fn check_model(
     stop: Option<&Value>,
+    continue_final_message: Option<&Value>,
     architecture: Option<Architecture>,
 ) -> Result<(), Unsupported> {
-    if architecture.is_some_and(|a| !a.takes_stop_sequences()) && !stop_list(stop).is_empty() {
+    let Some(architecture) = architecture else {
+        return Ok(());
+    };
+    if !architecture.takes_stop_sequences() && !stop_list(stop).is_empty() {
         return Err(Unsupported::not_honored(
             "stop",
             "this model takes no stop sequences: its output is parsed from token ids",
+        ));
+    }
+    let continues =
+        continue_final_message.is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
+    if !architecture.continues_messages() && continues {
+        return Err(Unsupported::not_honored(
+            "continue_final_message",
+            "this model's format cannot continue a message: its answers are never continuable",
         ));
     }
     Ok(())
@@ -655,6 +669,7 @@ mod tests {
             json!({"response_format": {"type": "text"}}),
             json!({"parallel_tool_calls": true, "tools": [{"type": "function"}]}),
             json!({"parallel_tool_calls": false}),
+            json!({"parallel_tool_calls": false, "tools": [{"type": "function"}], "tool_choice": "none"}),
             json!({"logprobs": false, "top_logprobs": 0, "logit_bias": {}}),
             json!({"presence_penalty": 0, "frequency_penalty": 0.0}),
             json!({"modalities": ["text"], "functions": [], "function_call": "none"}),
@@ -869,14 +884,26 @@ mod tests {
     }
 
     #[test]
-    fn a_stop_is_refused_only_where_the_architecture_takes_none() {
+    fn a_stop_or_continuation_is_refused_only_where_the_architecture_has_none() {
+        let qwen4 = Some(Architecture::Qwen4Moe35BA3B);
         let stop = json!(["\n"]);
-        let refused = check_model(Some(&stop), Some(Architecture::Qwen4Moe35BA3B)).unwrap_err();
+        let refused = check_model(Some(&stop), None, qwen4).unwrap_err();
         assert_eq!(refused.param, "stop");
-        check_model(Some(&json!([])), Some(Architecture::Qwen4Moe35BA3B)).unwrap();
-        check_model(None, Some(Architecture::Qwen4Moe35BA3B)).unwrap();
-        check_model(Some(&stop), Some(Architecture::Qwen35Dense2B)).unwrap();
-        check_model(Some(&stop), None).unwrap();
+        check_model(Some(&json!([])), None, qwen4).unwrap();
+        check_model(None, None, qwen4).unwrap();
+        check_model(Some(&stop), None, Some(Architecture::Qwen35Dense2B)).unwrap();
+        check_model(Some(&stop), None, None).unwrap();
+
+        for continues in [json!(true), json!("content"), json!("reasoning_content")] {
+            for architecture in [Architecture::Qwen4Moe35BA3B, Architecture::Qwen38Dense27B] {
+                let refused = check_model(None, Some(&continues), Some(architecture)).unwrap_err();
+                assert_eq!(refused.param, "continue_final_message", "{architecture}");
+            }
+            check_model(None, Some(&continues), Some(Architecture::MimoV26Flash)).unwrap();
+            check_model(None, Some(&continues), None).unwrap();
+        }
+        check_model(None, Some(&json!(false)), qwen4).unwrap();
+        check_model(None, Some(&Value::Null), qwen4).unwrap();
     }
 
     #[test]

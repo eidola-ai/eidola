@@ -41,6 +41,7 @@ A request asking for something the proxy will not deliver gets a `400` error nam
 - A token limit that is not a whole number of at least 1.
 - On Eidola's hosted models: `tool_choice` other than `auto` or `none`, images, audio or other non-text content, the `developer` role (send a `system` message instead), message fields other than the standard ones, and a request too large for the gateway.
 - `stop` on a model that takes no stop sequences, such as Qwen4-35B-A3B. Its answers are parsed from token IDs, so a stop sequence cannot cut them.
+- Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, only MiMo continues one.
 
 Message fields that are empty or `null`, such as the `"refusal": null` an SDK adds when it replays an answer, and `cache_control` hints are removed before a request is priced and sent.
 

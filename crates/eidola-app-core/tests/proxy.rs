@@ -778,6 +778,15 @@ fn a_request_its_route_cannot_honor_is_refused_before_anything_is_spent() {
                 "stop",
                 true,
             ),
+            // Nor does it continue a final message.
+            (
+                body_with(
+                    serde_json::json!([{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hel"}]),
+                    serde_json::json!({"continue_final_message": true, "add_generation_prompt": false}),
+                ),
+                "continue_final_message",
+                true,
+            ),
             (
                 body_with(
                     serde_json::json!([{"role": "user", "content": oversized}]),

@@ -167,6 +167,23 @@ impl Architecture {
             Architecture::Qwen4Moe35BA3B => false,
         }
     }
+
+    /// Whether a node serving this architecture continues a final assistant
+    /// message (`continue_final_message`). Only MiMo's template ends a prompt
+    /// inside the message exactly as it was generated; the others trim or strip
+    /// the field a continuation would extend, so none of their answers is
+    /// continuable. The node refuses a continuation by this rule, and a client
+    /// refuses it before paying for the request.
+    pub const fn continues_messages(self) -> bool {
+        match self {
+            Architecture::MimoV26Flash | Architecture::MimoV26Pro => true,
+            Architecture::DeepSeekV41Flash
+            | Architecture::Qwen38Dense27B
+            | Architecture::Qwen35Dense2B
+            | Architecture::Qwen35Dense08B
+            | Architecture::Qwen4Moe35BA3B => false,
+        }
+    }
 }
 
 impl core::fmt::Display for Architecture {

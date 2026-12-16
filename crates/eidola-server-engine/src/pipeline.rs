@@ -112,11 +112,16 @@ pub fn prepare(
             "this model takes no stop sequences: its output is parsed from token ids",
         ));
     }
+    if continuation.is_some() && !model.architecture().continues_messages() {
+        return Err(ApiError::invalid(
+            "this model's format cannot continue a message: its answers are never continuable",
+        ));
+    }
     // Qwen4's prompts report the spans earlier turns generated, which an engine that
     // chunks prompt spans runs serially (`eidola_engine::span`).
     let (tokens, generated_spans, output) = match model.served() {
         Served::Qwen4 { tokenizer, .. } => {
-            let (prompt, output) = render_qwen4(messages, tools, parse_tools, continuation)?;
+            let (prompt, output) = render_qwen4(messages, tools, parse_tools)?;
             match tokenizer
                 .encode_prompt_spans(&prompt, limit)
                 .map_err(invalid)?
@@ -130,11 +135,9 @@ pub fn prepare(
                 Served::Mimo { template, .. } => {
                     render_mimo(template, messages, tools, parse_tools, continuation)?
                 }
-                Served::DeepSeek { .. } => {
-                    render_deepseek(messages, tools, parse_tools, continuation)?
-                }
+                Served::DeepSeek { .. } => render_deepseek(messages, tools, parse_tools)?,
                 Served::Qwen { template, .. } => {
-                    render_qwen(template, messages, tools, parse_tools, continuation)?
+                    render_qwen(template, messages, tools, parse_tools)?
                 }
                 Served::Qwen4 { .. } => unreachable!("matched above"),
             };
@@ -226,8 +229,8 @@ pub fn deepseek_options() -> EncodeOptions {
 
 /// DeepSeek-V4.1: the compiled-in encoder over the request (the request's tools on its
 /// system message, history tool-call arguments as sent), opening a new assistant turn.
-/// The format has no continuation (its answers are never continuable), so one is
-/// refused, and a request whose last message the format does not answer (an assistant
+/// The format has no continuation (its answers are never continuable; refused in
+/// [`prepare`] by `Architecture::continues_messages`), and a request whose last message the format does not answer (an assistant
 /// message, or a system message that is the only one) is refused rather than encoded
 /// without a generation header. The header must be the encoder's own text: request data
 /// ending the prompt with the same characters is encoded as text, so it is no header.
@@ -235,13 +238,7 @@ fn render_deepseek(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
-    continuation: Option<ContinueField>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
-    if continuation.is_some() {
-        return Err(ApiError::invalid(
-            "this model's format cannot continue a message: its answers are never continuable",
-        ));
-    }
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let schemas = match (&tools, parse_tools) {
         (Some(tools), true) => Some(deepseek::tool_schemas(tools).map_err(invalid)?),
@@ -304,19 +301,14 @@ pub fn qwen_options() -> qwen::RenderOptions {
 /// A Qwen model: its template over the request (string tool-call arguments decoded by
 /// the template's own rule), opening a new assistant turn, and its output parsed in the
 /// template's format. The template trims the field a continuation would continue, so none
-/// of its answers is continuable and a continuation is refused, as for DeepSeek-V4.1.
+/// of its answers is continuable (`Architecture::continues_messages`, checked in
+/// [`prepare`]).
 fn render_qwen(
     template: &qwen::ChatTemplate,
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
-    continuation: Option<ContinueField>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
-    if continuation.is_some() {
-        return Err(ApiError::invalid(
-            "this model's format cannot continue a message: its answers are never continuable",
-        ));
-    }
     let schemas = if parse_tools {
         tools.as_ref().map(ToolSchemas::from_tools)
     } else {
@@ -346,20 +338,15 @@ pub fn qwen4_options() -> qwen4::EncodeOptions {
 
 /// Qwen4: the compiled-in encoder over the request (its tools on the first system turn),
 /// opening a new assistant turn, and its output parsed from the ids. The encoder strips a
-/// past answer's outer whitespace, so none of its answers is continuable and a
-/// continuation is refused, as for Qwen3.8 and DeepSeek-V4.1. Its architecture takes no
-/// stop sequences (`Architecture::takes_stop_sequences`, checked in [`prepare`]).
+/// past answer's outer whitespace, so none of its answers is continuable; its
+/// architecture neither continues a message nor takes stop sequences
+/// (`Architecture::continues_messages`, `Architecture::takes_stop_sequences`, checked in
+/// [`prepare`]).
 fn render_qwen4(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
-    continuation: Option<ContinueField>,
 ) -> Result<(qwen4::Qwen4Prompt, Decoding), ApiError> {
-    if continuation.is_some() {
-        return Err(ApiError::invalid(
-            "this model's format cannot continue a message: its answers are never continuable",
-        ));
-    }
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let tools_schemas = if parse_tools {
         Some(qwen4::tool_schemas(tools.as_ref()).map_err(invalid)?)
