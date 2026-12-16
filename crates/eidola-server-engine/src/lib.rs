@@ -130,6 +130,7 @@ async fn serve_until(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), BootError> {
     let (draining_tx, draining_rx) = oneshot::channel::<()>();
+    let listener = http::Listener::new(listener, http::WRITE_STALL_DEADLINE);
     let server = axum::serve(listener, router).with_graceful_shutdown(async move {
         shutdown.await;
         let _ = draining_tx.send(());
