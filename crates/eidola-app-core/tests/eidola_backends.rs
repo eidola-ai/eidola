@@ -1172,6 +1172,11 @@ fn a_stalled_gateway_delays_no_other_gateways_provisioning() {
         core.runtime()
             .block_on(core.chat("hello".into(), MODEL.into(), None))
             .expect("spent at the seeded gateway");
+        // A provisioner that made the other gateway wait for the stalled one
+        // would wait out these; the other gateway's top-up is given half, so
+        // a loaded machine has room and a shared wait still fails.
+        let stall = std::time::Duration::from_secs(120);
+        core.test_set_issuance_timeouts(stall, stall);
         mock_a.issuance_knobs().stall(true);
         core.test_set_provision_interval(
             std::time::Duration::from_millis(200),
@@ -1193,7 +1198,7 @@ fn a_stalled_gateway_delays_no_other_gateways_provisioning() {
         let started = std::time::Instant::now();
         while mock_b.issuance_debits() == debits {
             assert!(
-                started.elapsed() < std::time::Duration::from_secs(10),
+                started.elapsed() < stall / 2,
                 "the other gateway was never provisioned beside a stalled one"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
