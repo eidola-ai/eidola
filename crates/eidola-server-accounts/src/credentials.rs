@@ -13,6 +13,10 @@
 //! is authorized afresh from it under the key this server holds then, so a
 //! rotated authorization key strands no issuance already paid for.
 
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
+
 use anonymous_credits::p384::{IssuanceRequest, Params, PrivateKey, Scalar, credit_to_scalar};
 use axum::Json;
 use axum::extract::State;
@@ -21,6 +25,7 @@ use eidola_common::issuance_authorization::{
 };
 use eidola_common::spend_credentials::ACT_L;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -167,6 +172,85 @@ fn gateway_would_sign(request: &IssuanceRequest, credits: Scalar, domain_separat
         .is_ok()
 }
 
+/// How many issuance proofs may wait for a thread, per thread.
+pub const QUEUED_PER_THREAD: usize = 4;
+
+/// The longest a proof check waits for a thread before it is refused.
+pub const CHECK_WAIT: Duration = Duration::from_secs(2);
+
+/// Where issuance proofs are checked ([`gateway_would_sign`]), and how many
+/// at once.
+///
+/// A check is P-384 work done before anything is debited, for any
+/// authenticated account whatever its balance. So it runs on a blocking
+/// thread, not on the async workers that serve every other request, at most
+/// `threads` at once and behind a bounded queue. Past the queue, or past
+/// [`CHECK_WAIT`] waiting, a request is refused for load
+/// ([`ServerError::Overloaded`]) before anything is debited, and its client
+/// keeps the issuance pending and asks again.
+#[derive(Clone)]
+pub struct ProofChecks {
+    /// One permit per check running.
+    running: Arc<Semaphore>,
+    /// One permit per check admitted, running or waiting.
+    admitted: Arc<Semaphore>,
+    wait: Duration,
+}
+
+impl Default for ProofChecks {
+    /// Half this machine's parallelism, and at least one: the async workers
+    /// keep the rest whatever proofs arrive.
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        Self::new(NonZeroUsize::new(cores / 2).unwrap_or(NonZeroUsize::MIN))
+    }
+}
+
+impl ProofChecks {
+    /// Check on at most `threads` threads at once.
+    pub fn new(threads: NonZeroUsize) -> Self {
+        Self::with_wait(threads, CHECK_WAIT)
+    }
+
+    /// [`ProofChecks::new`], waiting `wait` for a thread rather than
+    /// [`CHECK_WAIT`].
+    pub fn with_wait(threads: NonZeroUsize, wait: Duration) -> Self {
+        let threads = threads.get();
+        Self {
+            running: Arc::new(Semaphore::new(threads)),
+            admitted: Arc::new(Semaphore::new(threads * (1 + QUEUED_PER_THREAD))),
+            wait,
+        }
+    }
+
+    /// Run `check` on a blocking thread once one is free: refused when the
+    /// queue is full, or when no thread frees within the wait. Admission is
+    /// held until `check` returns, even if the caller has gone.
+    pub async fn check<T: Send + 'static>(
+        &self,
+        check: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, ServerError> {
+        let Ok(admitted) = self.admitted.clone().try_acquire_owned() else {
+            return Err(overloaded());
+        };
+        let running =
+            match tokio::time::timeout(self.wait, self.running.clone().acquire_owned()).await {
+                Ok(Ok(running)) => running,
+                _ => return Err(overloaded()),
+            };
+        tokio::task::spawn_blocking(move || {
+            let _permits = (admitted, running);
+            check()
+        })
+        .await
+        .map_err(|_| ServerError::Internal("an issuance proof check did not complete".into()))
+    }
+}
+
+fn overloaded() -> ServerError {
+    ServerError::Overloaded("too many issuance requests are being checked; try again".into())
+}
+
 /// `POST /v1/account/credentials` — debit for and authorize an issuance.
 ///
 /// Idempotent per `(account, idempotency_key)`: the first request debits and
@@ -189,7 +273,7 @@ fn gateway_would_sign(request: &IssuanceRequest, credits: Scalar, domain_separat
         (status = 402, description = "Insufficient credit balance", body = ErrorResponse),
         (status = 409, description = "The idempotency key was used for a different request, the named issuer key has stopped issuing, or the account is closing or closed; no new debit can occur under this key", body = ErrorResponse),
         (status = 428, description = "Terms acceptance required", body = ErrorResponse),
-        (status = 503, description = "Credential issuance not configured, or the named issuer key is not the current issuing key yet; try again", body = ErrorResponse),
+        (status = 503, description = "Credential issuance not configured, the named issuer key is not the current issuing key yet, or the service is at capacity checking issuance requests (with `Retry-After`); nothing was debited, try again", body = ErrorResponse, headers(("Retry-After" = u32, description = "Seconds to wait before trying again, sent when the service refused for load"))),
     )
 )]
 pub async fn issue_credentials(
@@ -302,7 +386,16 @@ async fn issue(
     let domain_separator = db::issuer_key_domain_separator(&state.db_pool, &request.issuer_key_id)
         .await?
         .ok_or_else(|| ServerError::Internal("an issuing key has no row".into()))?;
-    if !gateway_would_sign(&issuance_request, credit_scalar, &domain_separator) {
+    let would_sign = state
+        .proof_checks
+        .check(move || gateway_would_sign(&issuance_request, credit_scalar, &domain_separator))
+        .await
+        .inspect_err(|e| {
+            if matches!(e, ServerError::Overloaded(_)) {
+                *outcome = "overloaded";
+            }
+        })?;
+    if !would_sign {
         *outcome = "invalid";
         return Err(ServerError::BadRequest {
             message: "the issuance request's proof does not verify".to_string(),
@@ -409,5 +502,104 @@ mod tests {
         assert_eq!(decode_idempotency_key(&key[2..]), None);
         assert_eq!(decode_idempotency_key(&format!("{key}00")), None);
         assert_eq!(decode_idempotency_key(&"zz".repeat(32)), None);
+    }
+
+    /// **Proof checks are bounded and refuse promptly past their bound.**
+    /// With the one thread busy and its queue full, the next check is
+    /// refused at once; those queued past the wait are refused when it ends;
+    /// and every permit comes back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn proof_checks_are_bounded_and_refused_promptly() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let wait = Duration::from_millis(300);
+        let checks = ProofChecks::with_wait(NonZeroUsize::MIN, wait);
+        let (started, on_start) = mpsc::channel();
+        let (release, on_release) = mpsc::channel::<()>();
+        let running = tokio::spawn({
+            let checks = checks.clone();
+            async move {
+                checks
+                    .check(move || {
+                        started.send(()).unwrap();
+                        on_release.recv().unwrap();
+                    })
+                    .await
+            }
+        });
+        tokio::task::spawn_blocking(move || on_start.recv().unwrap())
+            .await
+            .unwrap();
+
+        let queued: Vec<_> = (0..QUEUED_PER_THREAD)
+            .map(|i| {
+                let checks = checks.clone();
+                tokio::spawn(async move { checks.check(move || i).await })
+            })
+            .collect();
+        let until = Instant::now() + Duration::from_secs(10);
+        while checks.admitted.available_permits() > 0 {
+            assert!(Instant::now() < until, "the queue never filled");
+            tokio::task::yield_now().await;
+        }
+
+        let at = Instant::now();
+        assert!(matches!(
+            checks.check(|| ()).await,
+            Err(ServerError::Overloaded(_))
+        ));
+        assert!(at.elapsed() < wait / 2, "{:?}", at.elapsed());
+        for queued in queued {
+            assert!(matches!(
+                queued.await.unwrap(),
+                Err(ServerError::Overloaded(_))
+            ));
+        }
+
+        release.send(()).unwrap();
+        running.await.unwrap().unwrap();
+        assert_eq!(checks.running.available_permits(), 1);
+        assert_eq!(checks.admitted.available_permits(), 1 + QUEUED_PER_THREAD);
+        assert_eq!(checks.check(|| 7).await.unwrap(), 7);
+    }
+
+    /// A refusal for load is a `503` that says when to ask again, which the
+    /// client keeps pending.
+    #[test]
+    fn a_refusal_for_load_says_when_to_ask_again() {
+        use axum::response::IntoResponse;
+        let response = overloaded().into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            response.headers()[axum::http::header::RETRY_AFTER],
+            crate::error::RETRY_AFTER_SECS.to_string().as_str()
+        );
+    }
+
+    /// The check runs whole: a request whose proof verifies is one the
+    /// gateway would sign, under the key's domain separator, and one under
+    /// another key's parameters is not.
+    #[tokio::test]
+    async fn a_proof_is_checked_off_the_async_workers() {
+        use anonymous_credits::p384::PreIssuance;
+        let domain_separator = "ACT-v1:eidola:test:dev:1";
+        let params = Params::new("eidola", "test", "dev", "1");
+        let other = Params::new("eidola", "test", "dev", "2");
+        let request = PreIssuance::random(rand_core::OsRng).request(&params, rand_core::OsRng);
+        let foreign = PreIssuance::random(rand_core::OsRng).request(&other, rand_core::OsRng);
+        let credits = credit_to_scalar::<ACT_L>(100).unwrap();
+        let checks = ProofChecks::default();
+        for (request, expected) in [(request, true), (foreign, false)] {
+            let separator = domain_separator.to_string();
+            let would_sign = checks
+                .check(move || gateway_would_sign(&request, credits, &separator))
+                .await
+                .unwrap();
+            assert_eq!(would_sign, expected);
+        }
     }
 }

@@ -1616,7 +1616,7 @@ pub async fn list_keys(
         (status = 401, description = "The authorization is not made under an accepted key for this request", body = crate::types::ErrorResponse),
         (status = 409, description = "The named issuer key no longer accepts spends", body = crate::types::ErrorResponse),
         (status = 408, description = "The request body did not arrive within the gateway's read deadline", body = crate::types::ErrorResponse),
-        (status = 503, description = "Issuance is not configured, the named issuer key does not issue yet, or the gateway is at capacity reading request bodies (with `Retry-After`); try again", body = crate::types::ErrorResponse, headers(("Retry-After" = u32, description = "Seconds to wait before trying again, sent when the gateway refused for load"))),
+        (status = 503, description = "Issuance is not configured, the named issuer key does not issue yet, or the gateway is at capacity reading request bodies or signing (with `Retry-After`); try again", body = crate::types::ErrorResponse, headers(("Retry-After" = u32, description = "Seconds to wait before trying again, sent when the gateway refused for load"))),
     )
 )]
 pub async fn issue_credentials(
@@ -1693,47 +1693,38 @@ async fn issue(
     let key_hash = authorization.issuer_key_id();
     hold_issuing_key(state, &key_hash, outcome).await?;
 
-    let issuance_response = {
-        let now = SystemTime::now();
-        let cache = state.credential_key_cache.read().await;
-        let key = usable_key(&cache, &key_hash, KeyUse::Spend, now).map_err(|_| {
-            *outcome = "key_retired";
-            key_no_longer_accepts_spends()
-        })?;
-        // Only a key whose issue window has opened: the account service checks
-        // that on the database clock before it debits, and the gateway holds
-        // the next epoch's key, listed a whole epoch early, which signing under
-        // would give a credential spendable for that much longer. Past the
-        // window is allowed, so a retry that crosses into the next epoch still
-        // completes what was paid for.
-        if now + db::MAX_CLOCK_SKEW < key.issue_from {
-            *outcome = "key_pending";
-            return Err(ServerError::ServiceUnavailable(
-                "the named issuer key does not issue yet".to_string(),
-            ));
-        }
-        // Never a key that shares its epoch with another: see
-        // `sole_key_for_epoch`.
-        if sole_key_for_epoch(&cache, key.epoch)? != Some(key_hash) {
-            return Err(ServerError::Internal(
-                "the named issuer key is not its epoch's only key".to_string(),
-            ));
-        }
-        key.secret_key
-            .issue::<ACT_L>(
+    // Signed off the async workers and outside the cache's lock, admitted
+    // like any unpaid verification (`verification::ProofVerifier::unpaid`):
+    // an authorization can be relayed again at no cost, and a refusal for
+    // load leaves the issuance pending for its client to ask again.
+    let key = issuing_key(state, &key_hash, outcome).await?;
+    let issuance_response = state
+        .proof_verifier
+        .unpaid(move || {
+            key.secret_key.issue::<ACT_L>(
                 &key.params,
                 &issuance_request,
                 credit_scalar,
                 key.request_context_scalar,
                 OsRng,
             )
-            .map_err(|_| {
-                *outcome = "invalid";
-                ServerError::BadRequest {
-                    message: "issuance failed".to_string(),
-                }
-            })?
-    };
+        })
+        .await
+        .inspect_err(|e| {
+            if matches!(e, ServerError::Overloaded(_)) {
+                *outcome = "overloaded";
+            }
+        })?
+        .map_err(|_| {
+            *outcome = "invalid";
+            ServerError::BadRequest {
+                message: "issuance failed".to_string(),
+            }
+        })?;
+    // Checked again once signed, as it leaves: a key that stopped accepting
+    // spends, or came to share its epoch, while this waited or was signed
+    // issues nothing.
+    issuing_key(state, &key_hash, outcome).await?;
     let response_cbor = issuance_response
         .to_cbor()
         .map_err(|e| ServerError::Internal(format!("failed to encode issuance response: {}", e)))?;
@@ -1744,6 +1735,44 @@ async fn issue(
         issuer_key_id: hex::encode(key_hash),
         credits,
     }))
+}
+
+/// The cached key `key_hash` names, if it may sign an issuance now: it still
+/// accepts spends, its issue window has opened, and it is its epoch's only
+/// key. Shared out of the cache, so the cache's lock is not held while it
+/// signs.
+async fn issuing_key(
+    state: &AppState,
+    key_hash: &[u8; 32],
+    outcome: &mut &'static str,
+) -> Result<Arc<DecryptedIssuerKey>, ServerError> {
+    let now = SystemTime::now();
+    let cache = state.credential_key_cache.read().await;
+    let key = usable_key(&cache, key_hash, KeyUse::Spend, now).map_err(|_| {
+        *outcome = "key_retired";
+        key_no_longer_accepts_spends()
+    })?;
+    // Only a key whose issue window has opened: the account service checks
+    // that on the database clock before it debits, and the gateway holds the
+    // next epoch's key, listed a whole epoch early, which signing under would
+    // give a credential spendable for that much longer. Past the window is
+    // allowed, so a retry that crosses into the next epoch still completes
+    // what was paid for.
+    if now + db::MAX_CLOCK_SKEW < key.issue_from {
+        *outcome = "key_pending";
+        return Err(ServerError::ServiceUnavailable(
+            "the named issuer key does not issue yet".to_string(),
+        ));
+    }
+    // Never a key that shares its epoch with another: see
+    // `sole_key_for_epoch`.
+    if sole_key_for_epoch(&cache, key.epoch)? != Some(*key_hash) {
+        *outcome = "failed";
+        return Err(ServerError::Internal(
+            "the named issuer key is not its epoch's only key".to_string(),
+        ));
+    }
+    Ok(key.clone())
 }
 
 fn key_no_longer_accepts_spends() -> ServerError {
@@ -4902,6 +4931,100 @@ pub(crate) mod tests {
             .await;
             assert!(matches!(result, Err(ServerError::Internal(_))));
             assert_eq!(outcome, "failed");
+        });
+    }
+
+    /// Hold `state`'s one verifier thread until the returned sender is sent
+    /// to (or dropped).
+    async fn occupy_the_verifier(state: &AppState) -> std::sync::mpsc::Sender<()> {
+        let (started, on_start) = std::sync::mpsc::channel();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        let verifier = state.proof_verifier.clone();
+        tokio::spawn(async move {
+            verifier
+                .paid(move || {
+                    started.send(()).unwrap();
+                    let _ = on_release.recv();
+                })
+                .await
+        });
+        tokio::task::spawn_blocking(move || on_start.recv().unwrap())
+            .await
+            .unwrap();
+        release
+    }
+
+    /// **Signing an issuance is admitted like any unpaid verification.**
+    /// With the verifier's one thread busy and no thread freeing within the
+    /// wait, an authorized issuance is refused for load (`503` with
+    /// `Retry-After`, which its client keeps pending), not signed on an
+    /// async worker.
+    #[test]
+    fn an_issuance_is_refused_for_load_when_the_verifier_is_busy() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
+            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let state = issuing_state(keys, Some(&authorization_key)).with_proof_verifier(
+                crate::verification::ProofVerifier::with_wait(
+                    std::num::NonZeroUsize::MIN,
+                    Duration::from_millis(100),
+                ),
+            );
+            let release = occupy_the_verifier(&state).await;
+
+            let (result, outcome) = relayed(
+                &state,
+                relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor)),
+            )
+            .await;
+            assert!(matches!(result, Err(ServerError::Overloaded(_))));
+            assert_eq!(outcome, "overloaded");
+
+            release.send(()).unwrap();
+        });
+    }
+
+    /// **An issuance waiting to be signed holds no lock, and its key is
+    /// checked again once signed.** While it waits for the verifier, the key
+    /// cache can be written; and a key that stops accepting spends meanwhile
+    /// issues nothing (`409`), though it accepted them when the issuance
+    /// arrived.
+    #[test]
+    fn a_key_that_lapses_while_an_issuance_waits_issues_nothing() {
+        run_on_large_stack(|| async {
+            let authorization_key = AuthorizationKey::from_bytes([7; 32]);
+            let mut keys = Cache::new();
+            let lapses_in = Duration::from_millis(500);
+            let key_hash = add_key(&mut keys, SystemTime::now() + lapses_in);
+            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let state = issuing_state(keys, Some(&authorization_key)).with_proof_verifier(
+                crate::verification::ProofVerifier::with_wait(
+                    std::num::NonZeroUsize::MIN,
+                    Duration::from_secs(30),
+                ),
+            );
+            let release = occupy_the_verifier(&state).await;
+
+            let issuing = tokio::spawn({
+                let state = state.clone();
+                let request = relay(&cbor, authorize(&authorization_key, key_hash, 100, &cbor));
+                async move { relayed(&state, request).await }
+            });
+            // Past every check before signing, and waiting for a thread.
+            state.proof_verifier.until_waiting(0, 1).await;
+            let written =
+                tokio::time::timeout(Duration::from_secs(5), state.credential_key_cache.write())
+                    .await
+                    .expect("the key cache is not locked while an issuance waits");
+            drop(written);
+
+            tokio::time::sleep(lapses_in).await;
+            release.send(()).unwrap();
+            let (result, outcome) = issuing.await.unwrap();
+            assert!(matches!(result, Err(ServerError::Conflict { .. })));
+            assert_eq!(outcome, "key_retired");
         });
     }
 

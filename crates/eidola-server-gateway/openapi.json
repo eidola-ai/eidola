@@ -332,7 +332,7 @@
             }
           },
           "503": {
-            "description": "Issuance is not configured, the named issuer key does not issue yet, or the gateway is at capacity reading request bodies (with `Retry-After`); try again",
+            "description": "Issuance is not configured, the named issuer key does not issue yet, or the gateway is at capacity reading request bodies or signing (with `Retry-After`); try again",
             "headers": {
               "Retry-After": {
                 "schema": {
