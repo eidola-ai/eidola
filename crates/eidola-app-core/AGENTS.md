@@ -63,6 +63,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 - IPC: typed verbs only (no raw-DB, trust-bundle, or engine-token verbs); reject id `0`/dups.
 - Proxy: space-free turn (bills + forensic rows only); header/body allowlists; no redirects.
 - Proxy strips `refunds`, settles in-band refunds across all four arms before recovery, keeps `ProxyLineage` in RAM.
+- Proxy admission counts work, not sockets: a `proxy::work::Ticket` rides the turn's own task until it settles; full shutdown drains via `AppCore::drain_proxy`.
 
 ## Accounts, wallet, and provisioning
 

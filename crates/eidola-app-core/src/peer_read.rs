@@ -136,6 +136,18 @@ pub(crate) fn oversized_event(backend_id: &str) -> AppError {
     }
 }
 
+/// The refunds a body that stopped partway had already carried whole: its
+/// JSON document, complete before the read failed (what follows it in a
+/// padded body is whitespace), so a credential's successor that arrived is
+/// settled on rather than left to a recovery that may not have it.
+pub(crate) fn refund_in(partial: &BoundedBody) -> Option<serde_json::Value> {
+    if partial.over_ceiling {
+        return None;
+    }
+    let body = serde_json::from_slice::<serde_json::Value>(&partial.bytes).ok()?;
+    crate::inline_refund(&body).cloned()
+}
+
 /// One answer read from a peer, bounded.
 #[derive(Debug, Default)]
 pub(crate) struct BoundedBody {
@@ -187,11 +199,37 @@ pub(crate) async fn read_bounded(
     response: crate::transport::Response,
     ceiling: usize,
 ) -> Result<BoundedBody, ReadFailure> {
+    read_bounded_within(response, ceiling, None).await
+}
+
+/// [`read_bounded`], and with `silence` a body that sends nothing for that
+/// long fails, keeping the prefix it had: for a peer that sends what it has at
+/// once, so a pause that long is a peer that has stopped.
+pub(crate) async fn read_bounded_within(
+    response: crate::transport::Response,
+    ceiling: usize,
+    silence: Option<std::time::Duration>,
+) -> Result<BoundedBody, ReadFailure> {
     use futures_util::StreamExt;
 
     let mut stream = response.bytes_stream();
     let mut body = BoundedBody::default();
-    while let Some(chunk) = stream.next().await {
+    loop {
+        let next = match silence {
+            Some(silence) => match crate::rt::timeout(silence, stream.next()).await {
+                Ok(next) => next,
+                Err(_) => {
+                    return Err(ReadFailure {
+                        error: AppError::Network {
+                            message: "the response stopped arriving partway".to_string(),
+                        },
+                        partial: body,
+                    });
+                }
+            },
+            None => stream.next().await,
+        };
+        let Some(chunk) = next else { break };
         let chunk = match chunk {
             Ok(chunk) => chunk,
             Err(e) => {

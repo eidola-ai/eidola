@@ -57,6 +57,10 @@ RestartSec=5
 # The process owns loaded inference engines; SIGTERM is translated into an
 # ordinary quit so they are torn down rather than orphaned.
 KillSignal=SIGTERM
+# The stop signal reaches the owner alone: it keeps its engines serving the
+# completions it drains before it ends them itself. Whatever is left when the
+# owner exits, or at the timeout, is killed with the whole group.
+KillMode=mixed
 TimeoutStopSec=20
 
 [Install]
@@ -498,6 +502,9 @@ mod tests {
         // SIGTERM is what the windowless mode translates into a quit; a
         // KillMode that skipped it would orphan the engines.
         assert!(unit.contains("KillSignal=SIGTERM"));
+        // And only the owner gets it: a signalled engine would end the
+        // local completions the owner is draining.
+        assert!(unit.contains("KillMode=mixed"));
     }
 
     #[test]

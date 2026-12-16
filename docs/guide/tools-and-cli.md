@@ -155,3 +155,5 @@ eidola service install
 eidola service start
 eidola service stop
 ```
+
+`eidola service install` writes the unit file once, and updates don't rewrite it. After an update, run `eidola service install` again with the options you first installed it with (`--headless`, or `--exec` and its path) to pick up the current unit. For example, the current unit lets local-model completions in progress finish when the service stops.

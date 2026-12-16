@@ -863,8 +863,11 @@ fn a_proxied_turn_goes_over_tor() {
             .expect("a request");
         let groups = t.groups_during(|| {
             let dials = t.dials_during(|| {
-                t.block_on(t.core.proxy_chat(request))
-                    .expect("a proxied turn");
+                t.block_on(
+                    t.core
+                        .proxy_chat(request, t.core.proxy_work().admit().expect("admitted")),
+                )
+                .expect("a proxied turn");
             });
             assert!(!dials.is_empty(), "it dialed through Tor");
         });
@@ -1641,7 +1644,8 @@ fn proxied(
         "messages": [{"role": "user", "content": "How do tides work?"}],
     }))
     .expect("a request");
-    core.runtime().block_on(core.proxy_chat(request))
+    core.runtime()
+        .block_on(core.proxy_chat(request, core.proxy_work().admit().expect("admitted")))
 }
 
 /// Expose backend `id` to the proxy.

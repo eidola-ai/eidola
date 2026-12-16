@@ -44,6 +44,12 @@ pub(crate) enum WholeAnswer {
     /// is, read **strictly** ([`Strictness::Node`]), silence bounded by its
     /// route's idle bound.
     Node(std::time::Duration),
+    /// [`Self::Assembled`], with silence bounded ([`Strictness::Padded`]):
+    /// the gateway writes a frame on every tick from the moment it answers,
+    /// so a reader that must not wait on a stopped gateway for ever can hold
+    /// it to an idle bound. Only the proxy reads one.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    Padded(std::time::Duration),
 }
 
 /// How a stream's events are read ([`read_events`]).
@@ -60,6 +66,9 @@ pub(crate) enum Strictness {
     /// silence past the route's idle bound (`EngineLiveness::idle`), or an end
     /// before `[DONE]` is a failed stream, never a whole one.
     Node(std::time::Duration),
+    /// [`Self::Lenient`], and silence past the bound is a failed read: a
+    /// padded stream that has stopped.
+    Padded(std::time::Duration),
 }
 
 /// A whole answer: its body as a blocking backend writes it, and what the
@@ -110,6 +119,7 @@ impl WholeAnswer {
     pub(crate) fn strictness(self) -> Strictness {
         match self {
             WholeAnswer::Node(idle) => Strictness::Node(idle),
+            WholeAnswer::Padded(idle) => Strictness::Padded(idle),
             WholeAnswer::Body | WholeAnswer::Assembled => Strictness::Lenient,
         }
     }
@@ -128,13 +138,19 @@ impl WholeAnswer {
         backend_id: &str,
     ) -> Result<Answer, Box<AnswerFailure>> {
         let status = response.status();
+        // A padded backend writes a whole body at once, so its silence is
+        // bounded as its stream's is.
+        let silence = match self {
+            WholeAnswer::Padded(idle) => Some(idle),
+            _ => None,
+        };
         if self == WholeAnswer::Body || !status.is_success() {
-            return read_body(response, ceiling).await;
+            return read_body(response, ceiling, silence).await;
         }
         if !crate::is_event_stream(response.headers()) {
             // Asked for a stream, answered something else: refused, after its
             // refunds are read, since the credential is spent either way.
-            let answer = read_body(response, ceiling).await?;
+            let answer = read_body(response, ceiling, silence).await?;
             let refund = (!answer.body.over_ceiling)
                 .then(|| serde_json::from_slice::<Value>(&answer.body.bytes).ok())
                 .flatten()
@@ -189,12 +205,20 @@ impl WholeAnswer {
     }
 }
 
+/// The failure a padded stream that stopped sending becomes.
+pub(crate) fn stream_went_silent(backend_id: &str) -> AppError {
+    AppError::Network {
+        message: format!("`{backend_id}` stopped sending its stream"),
+    }
+}
+
 /// A body read whole, bounded as it arrives.
 async fn read_body(
     response: crate::transport::Response,
     ceiling: usize,
+    silence: Option<std::time::Duration>,
 ) -> Result<Answer, Box<AnswerFailure>> {
-    match peer_read::read_bounded(response, ceiling).await {
+    match peer_read::read_bounded_within(response, ceiling, silence).await {
         Ok(body) => {
             let record = recorded::recorded_answer(&body);
             Ok(Answer { body, record })
@@ -202,7 +226,7 @@ async fn read_body(
         Err(failure) => Err(Box::new(AnswerFailure {
             error: failure.error,
             record: recorded::recorded_cut_answer(&failure.partial),
-            refund: None,
+            refund: peer_read::refund_in(&failure.partial),
         })),
     }
 }
@@ -278,10 +302,14 @@ pub(crate) async fn read_events(
     let mut finished = false;
     let mut refund: Option<Value> = None;
     let idle = match strictness {
-        Strictness::Node(idle) => Some(idle),
+        Strictness::Node(idle) | Strictness::Padded(idle) => Some(idle),
         Strictness::Lenient => None,
     };
-    let strict = idle.is_some();
+    let strict = matches!(strictness, Strictness::Node(_));
+    // Silence ends a read without cutting what had arrived: an event whose
+    // JSON is whole, short only of its blank line, is still read for its
+    // refund below.
+    let mut went_silent = false;
 
     loop {
         // A node writes a frame on every tick whatever its engine is doing,
@@ -291,10 +319,15 @@ pub(crate) async fn read_events(
             match crate::rt::timeout(idle, byte_stream.next()).await {
                 Ok(chunk) => chunk,
                 Err(_) => {
-                    read_error = Some(crate::direct_engine::refused(
-                        backend_id,
-                        crate::direct_engine::EngineRefusal::Unresponsive,
-                    ));
+                    read_error = Some(if strict {
+                        crate::direct_engine::refused(
+                            backend_id,
+                            crate::direct_engine::EngineRefusal::Unresponsive,
+                        )
+                    } else {
+                        stream_went_silent(backend_id)
+                    });
+                    went_silent = true;
                     break;
                 }
             }
@@ -441,7 +474,7 @@ pub(crate) async fn read_events(
     // nothing in it becomes part of the answer; a refund in it is still the
     // credential's successor, and wallet material settles wherever the server
     // put it.
-    if read_error.is_none()
+    if (read_error.is_none() || went_silent)
         && !finished
         && let Ok(tail) = std::str::from_utf8(&buf)
         && let Some(payload) = crate::sse_event_data(tail)

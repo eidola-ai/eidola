@@ -2839,6 +2839,12 @@ struct Inner {
     /// build contains no path that widens what counts as our own catalog.
     #[cfg(feature = "test-support")]
     trust_declared_capabilities: std::sync::atomic::AtomicBool,
+    /// Test-only: the deadline on a settlement's refund recovery, in
+    /// milliseconds, when a test has shortened it ([`SPEND_RECOVERY_REQUEST_TIMEOUT`]
+    /// otherwise). Per core, so a shortened deadline never meets another
+    /// test's settlement.
+    #[cfg(feature = "test-support")]
+    spend_recovery_timeout_ms: std::sync::atomic::AtomicU64,
     /// The clock the prefix-cache rotation rule reads ([`CacheClock`]).
     cache_clock: CacheClock,
     /// The attested clients kept for a lineage's later requests while its
@@ -10339,6 +10345,21 @@ impl Inner {
         }))
     }
 
+    /// The deadline on each refund recovery a settlement asks:
+    /// [`SPEND_RECOVERY_REQUEST_TIMEOUT`], unless a test shortened it.
+    fn spend_recovery_timeout(&self) -> std::time::Duration {
+        #[cfg(feature = "test-support")]
+        {
+            let ms = self
+                .spend_recovery_timeout_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if ms > 0 {
+                return std::time::Duration::from_millis(ms);
+            }
+        }
+        SPEND_RECOVERY_REQUEST_TIMEOUT
+    }
+
     /// Acquire the credential spend for one request: the ACT provisioning
     /// queue's acquire → spend-proof → flip-to-`spending` step, with the
     /// inputs as they will be presented in the request body
@@ -10470,6 +10491,7 @@ impl Inner {
             backend: backend.to_string(),
             params,
             inputs,
+            recovery_timeout: self.spend_recovery_timeout(),
         })
     }
 
@@ -12885,6 +12907,12 @@ pub struct AppCore {
     runtime: rt::Runtime,
     #[cfg(feature = "desktop")]
     pub proxy_listener: proxy::listener::ProxyHandle,
+    /// The proxied completions running on this core, whichever listener
+    /// admitted them ([`proxy::work`]). Not public, so the count a ticket is
+    /// checked against ([`AppCore::proxy_work`]) is the one this core was
+    /// built with, for its whole life.
+    #[cfg(feature = "desktop")]
+    pub(crate) proxy_work: proxy::work::Work,
     inner: Arc<Inner>,
     /// The invalidation bus, shared with `Inner` so callers can subscribe
     /// while `Inner` emits on the tokio runtime.
@@ -13536,6 +13564,18 @@ impl AppCore {
             .store(trusted, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// **Test-only seam:** shorten the deadline on this core's settlement
+    /// recoveries ([`SPEND_RECOVERY_REQUEST_TIMEOUT`]). Per core, so it
+    /// reaches no other test's.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub fn set_spend_recovery_timeout_for_test(&self, timeout: std::time::Duration) {
+        self.inner.spend_recovery_timeout_ms.store(
+            u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     /// **Test-only seam.** Every lineage that holds a prefix-cache key, as
     /// `(space, participant, generation, created_at, last_used_at)` — the row's
     /// lifecycle without the secret, which no seam hands out.
@@ -13828,6 +13868,8 @@ impl AppCore {
             runtime,
             #[cfg(feature = "desktop")]
             proxy_listener: Default::default(),
+            #[cfg(feature = "desktop")]
+            proxy_work: Default::default(),
             bus: bus.clone(),
             inner: Arc::new_cyclic(|self_ref| Inner {
                 self_ref: self_ref.clone(),
@@ -13948,6 +13990,8 @@ impl AppCore {
                 socks_list_url: Mutex::new(None),
                 #[cfg(feature = "test-support")]
                 trust_declared_capabilities: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "test-support")]
+                spend_recovery_timeout_ms: std::sync::atomic::AtomicU64::new(0),
                 cache_clock: cache_clock.clone(),
                 client_pool: client_pool::ClientPool::new(
                     bus.clone(),
@@ -18643,6 +18687,9 @@ pub(crate) struct SpendPrep {
     backend: String,
     params: Params,
     inputs: Vec<SpendInput>,
+    /// The deadline on each refund recovery its settlement asks
+    /// ([`SPEND_RECOVERY_REQUEST_TIMEOUT`]).
+    recovery_timeout: std::time::Duration,
 }
 
 /// One input of a request: the credential it spends, the materials that
@@ -18762,7 +18809,21 @@ impl SpendPrep {
                 Some(_) => Err(AppError::Credential {
                     message: "the response's refunds do not answer each input".into(),
                 }),
-                None => recover_refund(client, base_url, &input.presented, None).await,
+                // **Bounded as a stranded hold's recovery is**: a recovery
+                // that does not answer leaves this input `spending` for a later
+                // one, exactly as a recovery that failed does, rather than
+                // holding the request (and what waits on it) for as long as
+                // the server cares to stall.
+                None => rt::timeout(
+                    self.recovery_timeout + client.connection_allowance(),
+                    recover_refund(client, base_url, &input.presented, None),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(AppError::Network {
+                        message: "the refund recovery did not answer in time".into(),
+                    })
+                }),
             };
             let applied = match refund_obj {
                 Ok(refund_obj) => {

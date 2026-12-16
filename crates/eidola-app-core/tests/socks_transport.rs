@@ -1503,7 +1503,8 @@ fn proxied(
         "messages": [{"role": "user", "content": "How do tides work?"}],
     }))
     .expect("a request");
-    core.runtime().block_on(core.proxy_chat(request))
+    core.runtime()
+        .block_on(core.proxy_chat(request, core.proxy_work().admit().expect("admitted")))
 }
 
 /// Expose backend `id` to the proxy.
