@@ -82,6 +82,18 @@ const ORIGIN_INFO: &str = "inference";
 /// byte and 1 credit per completion-token of the 4096-cap hold.
 pub const MODEL: &str = "gemma4-31b";
 
+/// How [`ChatBehavior::StreamingMetadataThen`] ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamEnd {
+    /// `[DONE]`, then a clean end of the body: the answer finished.
+    Done,
+    /// A clean end of the body and no `[DONE]`: the gateway cut it short.
+    Eof,
+    /// The connection dropped inside the chunked body: a transport failure
+    /// after the refund arrived.
+    Abort,
+}
+
 /// How the mock should respond to `POST /v1/chat/completions`. Selected per
 /// test; each maps to a row in the `tests/bus.rs` exit-point table.
 #[derive(Clone, Copy, Debug)]
@@ -246,6 +258,14 @@ pub enum ChatBehavior {
     /// [`MockConfig::settled_charge`]), and no `[DONE]`. The answer did not
     /// finish; its refund is in band.
     StreamingCutShortWithRefund,
+    /// **The Eidola server's stream, each way it can end after its metadata
+    /// event**: a content delta (no finish reason), the usage chunk, the
+    /// metadata event carrying the refund the gateway settled on
+    /// ([`MockConfig::settled_charge`]) whatever [`RefundMode`] says, and then
+    /// [`StreamEnd`]. One shape for every ending, so the endings differ in
+    /// nothing else — the usage chunk included, which is what a reader that
+    /// bookkeeps an interrupted answer as a whole one would anchor on.
+    StreamingMetadataThen(StreamEnd),
     /// The first chat request answers ordinarily; every later one is
     /// [`ChatBehavior::StreamingEndsWithoutDone`]. Whichever transport asked.
     ///
@@ -3269,6 +3289,9 @@ async fn handle_chat(
             let refund = completed_refunds();
             write_sse_cut_short(stream, &[STREAM_CONTENT], refund).await
         }
+        ChatBehavior::StreamingMetadataThen(end) => {
+            write_sse_metadata_then(stream, completed_refunds(), end).await
+        }
         ChatBehavior::OkThenStreamEndsWithoutDone if hit == 1 => {
             if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
                 return write_sse_stream(stream, true, &[STREAM_CONTENT]).await;
@@ -4260,6 +4283,53 @@ async fn write_sse_cut_short(
     }
     stream.write_all(&send_event(metadata.to_string())).await?;
     stream.write_all(b"0\r\n\r\n").await?;
+    stream.flush().await
+}
+
+/// [`ChatBehavior::StreamingMetadataThen`].
+async fn write_sse_metadata_then(
+    stream: &mut TcpStream,
+    refund: Option<serde_json::Value>,
+    end: StreamEnd,
+) -> std::io::Result<()> {
+    let head = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream\r\n\
+                Transfer-Encoding: chunked\r\n\
+                Connection: close\r\n\r\n";
+    stream.write_all(head.as_bytes()).await?;
+    let send_event = |payload: String| -> Vec<u8> {
+        let event = format!("data: {payload}\n\n");
+        let mut out = format!("{:x}\r\n", event.len()).into_bytes();
+        out.extend_from_slice(event.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out
+    };
+    let content = serde_json::json!({ "choices": [{ "delta": { "content": STREAM_CONTENT } }] });
+    stream.write_all(&send_event(content.to_string())).await?;
+    let usage = serde_json::json!({
+        "choices": [],
+        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
+    });
+    stream.write_all(&send_event(usage.to_string())).await?;
+    let mut metadata = serde_json::json!({
+        "object": "eidola.chat.completion.metadata",
+        "id": "chatcmpl-mock",
+        "privacy": { "authorization": { "method": "anonymous_credential" } },
+        "verification": {},
+    });
+    if let Some(refund) = refund {
+        metadata["refunds"] = refund;
+    }
+    stream.write_all(&send_event(metadata.to_string())).await?;
+    match end {
+        StreamEnd::Done => {
+            stream.write_all(&send_event("[DONE]".to_string())).await?;
+            stream.write_all(b"0\r\n\r\n").await?;
+        }
+        StreamEnd::Eof => stream.write_all(b"0\r\n\r\n").await?,
+        // Half of a chunk, and the connection closes under it.
+        StreamEnd::Abort => stream.write_all(b"40\r\ndata: {\"cho").await?,
+    }
     stream.flush().await
 }
 

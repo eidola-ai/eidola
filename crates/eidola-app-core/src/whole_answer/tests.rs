@@ -85,14 +85,14 @@ fn as_the_gateway_forwards(stream: &[String]) -> Vec<String> {
 }
 
 /// The node's blocking answer as the gateway answered a blocking request
-/// with it: its usage through the gateway's usage type, the Eidola object,
-/// and the metadata members.
+/// with it — its usage through the gateway's usage type, and the metadata
+/// members — named as the OpenAI object a blocking client reads.
 fn as_the_gateway_answered(blocking: &Value) -> Value {
     let mut v = blocking.clone();
     if let Some(usage) = v.get_mut("usage").and_then(Value::as_object_mut) {
         usage.retain(|k, _| ["prompt_tokens", "completion_tokens", "total_tokens"].contains(&&**k));
     }
-    v["object"] = "eidola.chat.completion".into();
+    v["object"] = "chat.completion".into();
     for (k, member) in metadata_members().as_object().unwrap() {
         v[k] = member.clone();
     }

@@ -25,7 +25,7 @@ mod chat_harness;
 
 use chat_harness::{
     ChatBehavior, FLAT_MODEL, FLAT_PRICE, MODEL, MockConfig, RefundMode, STREAM_WIRE_MODEL,
-    core_for, with_account,
+    StreamEnd, core_for, with_account,
 };
 use eidola_app_core::AppCore;
 use eidola_app_core::ipc::Shutdown;
@@ -714,8 +714,10 @@ fn a_proxied_completion_pays_records_and_creates_no_conversation() {
         assert_eq!(mock.blocking_asks(), 0, "no blocking ask reached it");
         assert_eq!(mock.chat_bodies()[0]["stream"], true);
         assert_eq!(mock.refund_hits(), 0, "settled from the refund in band");
-        // The model is named as the caller named it.
+        // The model is named as the caller named it, and the answer is the
+        // object an OpenAI client reads.
         assert_eq!(answer["model"], MODEL);
+        assert_eq!(answer["object"], "chat.completion", "{body}");
 
         // **It paid.** The harness mints real credentials, so a completed
         // remote call has taken a hold and settled it.
@@ -859,6 +861,261 @@ fn a_non_streamed_answer_cut_short_fails_and_settles_in_band() {
     });
 }
 
+/// One way a billed stream ends, and what the proxy must make of it.
+#[derive(Clone, Copy, Debug)]
+struct BilledEnding {
+    chat: ChatBehavior,
+    refund: RefundMode,
+    /// The stream said it was over.
+    whole: bool,
+    /// Its refund arrived in band; otherwise only recovery can settle it.
+    in_band: bool,
+    /// What the failure the caller and the Record are told says.
+    failure: Option<&'static str>,
+}
+
+/// Every ending of a billed stream: finished, cut short at the gateway (its
+/// metadata event and a clean end, no `[DONE]`), a transport failure after the
+/// refund arrived — those three under `NotStored`, where the in-band token is
+/// the only copy — and a transport failure before it, which only recovery
+/// settles.
+const BILLED_ENDINGS: [BilledEnding; 4] = [
+    BilledEnding {
+        chat: ChatBehavior::StreamingMetadataThen(StreamEnd::Done),
+        refund: RefundMode::NotStored,
+        whole: true,
+        in_band: true,
+        failure: None,
+    },
+    BilledEnding {
+        chat: ChatBehavior::StreamingMetadataThen(StreamEnd::Eof),
+        refund: RefundMode::NotStored,
+        whole: false,
+        in_band: true,
+        failure: Some("ended without finishing"),
+    },
+    BilledEnding {
+        chat: ChatBehavior::StreamingMetadataThen(StreamEnd::Abort),
+        refund: RefundMode::NotStored,
+        whole: false,
+        in_band: true,
+        failure: Some("stream read failed"),
+    },
+    BilledEnding {
+        chat: ChatBehavior::StreamingMidAbort,
+        refund: RefundMode::Succeed,
+        whole: false,
+        in_band: false,
+        failure: Some("stream read failed"),
+    },
+];
+
+/// The `data:` payloads of a streamed answer, in order.
+fn data_payloads(body: &str) -> Vec<String> {
+    body.lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .map(|d| d.trim().to_string())
+        .collect()
+}
+
+/// **A billed stream is whole only once it says so**, with and without a
+/// cache key — the streaming twin of
+/// [`a_non_streamed_answer_cut_short_fails_and_settles_in_band`]. The caller
+/// is sent the answer and nothing of this app's (no metadata event, no refund,
+/// no usage it did not ask for); a stream that ended without `[DONE]` ends
+/// with an error event and never a `[DONE]` this app wrote, and its Record row
+/// carries the failure; each input settles exactly once, from the in-band
+/// refund wherever one arrived; and only a whole answer advances a keyed
+/// lineage, so the next request declares a cached prefix only after one.
+#[test]
+fn a_billed_stream_is_whole_only_once_it_says_so() {
+    for ending in BILLED_ENDINGS {
+        for keyed in [false, true] {
+            run(move || billed_stream_ending(ending, keyed));
+        }
+    }
+}
+
+fn billed_stream_ending(ending: BilledEnding, keyed: bool) {
+    const CHARGED: u128 = 23;
+    let case = format!("{ending:?}, keyed: {keyed}");
+    let (mock, core, _dir) = core_for(MockConfig {
+        refund: ending.refund,
+        settled_charge: Some(CHARGED),
+        ..caching_config(ending.chat)
+    });
+    with_account(&core);
+    let key = armed(&core);
+    let core = Arc::new(core);
+    let runtime = core.runtime();
+    let mut extra = serde_json::json!({"stream": true});
+    if keyed {
+        extra["prompt_cache_key"] = serde_json::json!("s");
+    }
+    let mut messages = vec![serde_json::json!({"role": "user", "content": long_prompt("one")})];
+
+    let (status, body) = runtime.block_on(exchange(
+        &core,
+        &post(
+            "/v1/chat/completions",
+            &key,
+            &completion_body(&messages.clone().into(), extra.clone()),
+        ),
+    ));
+    assert_eq!(status, 200, "{case}: the head went out first: {body}");
+    if matches!(ending.chat, ChatBehavior::StreamingMetadataThen(_)) {
+        assert!(
+            body.contains(chat_harness::STREAM_CONTENT),
+            "{case}: {body}"
+        );
+    }
+    for private in [
+        "eidola.chat.completion.metadata",
+        "refund",
+        "\"usage\"",
+        "privacy",
+    ] {
+        assert!(
+            !body.contains(private),
+            "{case}: {private} reached the caller: {body}"
+        );
+    }
+    let payloads = data_payloads(&body);
+    let last = payloads.last().expect("an event");
+    match ending.failure {
+        None => {
+            assert_eq!(last, "[DONE]", "{case}: {body}");
+            assert!(!body.contains("\"error\""), "{case}: {body}");
+        }
+        Some(failure) => {
+            assert!(
+                !body.contains("[DONE]"),
+                "{case}: never synthesized: {body}"
+            );
+            let error: serde_json::Value = serde_json::from_str(last).expect("an error event");
+            assert!(
+                error["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(failure)),
+                "{case}: the stream ends with its failure said: {body}"
+            );
+        }
+    }
+
+    // Exactly one settlement for the one input.
+    let wallet = runtime
+        .block_on(core.wallet_lifecycle("eidola"))
+        .expect("wallet");
+    assert!(
+        !wallet.iter().any(|c| c.state == "spending"),
+        "{case}: nothing is stranded: {wallet:?}"
+    );
+    let spent: Vec<_> = wallet.iter().filter(|c| c.state == "spent").collect();
+    assert_eq!(
+        spent.len(),
+        1,
+        "{case}: one input, settled once: {wallet:?}"
+    );
+    if ending.in_band {
+        assert_eq!(
+            mock.refund_hits(),
+            0,
+            "{case}: settled from the refund in band"
+        );
+        let successor = wallet
+            .iter()
+            .find(|c| c.state == "active")
+            .expect("its successor");
+        assert_eq!(
+            successor.credits,
+            spent[0].credits - i64::try_from(CHARGED).unwrap(),
+            "{case}: charged what the gateway settled on"
+        );
+    } else {
+        assert_eq!(mock.refund_hits(), 1, "{case}: recovered once");
+    }
+
+    let rows = completion_rows(&core);
+    assert_eq!(rows.len(), 1, "{case}: {rows:#?}");
+    match ending.failure {
+        None => assert_eq!(rows[0].error, None, "{case}"),
+        Some(failure) => assert!(
+            rows[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains(failure)),
+            "{case}: the Record says the answer is not whole: {:?}",
+            rows[0].error
+        ),
+    }
+
+    if keyed {
+        messages.push(
+            serde_json::json!({"role": "assistant", "content": chat_harness::STREAM_CONTENT}),
+        );
+        messages.push(serde_json::json!({"role": "user", "content": "and why twice?"}));
+        runtime.block_on(exchange(
+            &core,
+            &post(
+                "/v1/chat/completions",
+                &key,
+                &completion_body(&messages.into(), extra),
+            ),
+        ));
+        let bodies = mock.chat_bodies();
+        assert_eq!(
+            bodies[1].get("cached_prefix").is_some(),
+            ending.whole,
+            "{case}: only a whole answer leaves an anchor to declare"
+        );
+    }
+}
+
+/// **A billed stream's usage chunk reaches a caller that asked for it**, and
+/// only that caller: the Eidola server sends it whether or not anyone asked.
+#[test]
+fn a_billed_streams_usage_reaches_only_a_caller_that_asked() {
+    for asked in [false, true] {
+        run(move || {
+            let (_mock, core, _dir) = core_for(MockConfig {
+                chat: ChatBehavior::StreamingMetadataThen(StreamEnd::Done),
+                ..Default::default()
+            });
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let (status, body) = core.runtime().block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &format!(
+                        r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true,"stream_options":{{"include_usage":{asked}}}}}"#
+                    ),
+                ),
+            ));
+            assert_eq!(status, 200, "{body}");
+            let usage: Vec<serde_json::Value> = data_payloads(&body)
+                .iter()
+                .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+                .filter(|c| c.get("usage").is_some())
+                .collect();
+            if asked {
+                assert_eq!(usage.len(), 1, "{body}");
+                assert_eq!(usage[0]["choices"], serde_json::json!([]), "{body}");
+                assert!(usage[0]["usage"]["prompt_tokens"].is_i64(), "{body}");
+            } else {
+                assert!(usage.is_empty(), "{body}");
+            }
+            assert!(!body.contains("eidola.chat.completion.metadata"), "{body}");
+            assert_eq!(
+                data_payloads(&body).last().map(String::as_str),
+                Some("[DONE]")
+            );
+        });
+    }
+}
+
 #[test]
 fn no_downstream_header_reaches_the_upstream() {
     run(|| {
@@ -986,13 +1243,14 @@ fn a_streaming_refund_that_arrives_in_band_is_the_one_that_settles() {
         ));
         assert_eq!(status, 200, "{body}");
 
-        // The metadata event still reaches the tool — it is Eidola's own
-        // metadata and a standard client ignores it — but stripped of the one
-        // thing that may not travel.
+        // The metadata event is this app's: Eidola's own object, without the
+        // `choices` a strict chunk parser requires, carrying what may not
+        // travel.
         assert!(
-            body.contains("eidola.chat.completion.metadata"),
-            "the event itself is forwarded: {body}"
+            !body.contains("eidola.chat.completion.metadata"),
+            "the event itself is not forwarded: {body}"
         );
+        assert!(body.contains("[DONE]"), "{body}");
         assert!(
             !body.contains("\"refund\""),
             "no credential material travels downstream: {body}"
@@ -3964,13 +4222,15 @@ fn a_stream_framed_with_bare_carriage_returns_is_split_into_its_events() {
         let core = Arc::new(core);
         let runtime = core.runtime();
 
+        // Usage is asked for, so the usage chunk is one of the events read
+        // and rewritten.
         let (status, body) = runtime.block_on(exchange(
             &core,
             &post(
                 "/v1/chat/completions",
                 &key,
                 &format!(
-                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                    r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true,"stream_options":{{"include_usage":true}}}}"#
                 ),
             ),
         ));
@@ -4047,7 +4307,7 @@ fn a_stream_read_one_byte_at_a_time_is_forwarded_in_linear_time() {
             "/v1/chat/completions",
             &key,
             &format!(
-                r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+                r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":true,"stream_options":{{"include_usage":true}}}}"#
             ),
         );
         let (status, body) = runtime
