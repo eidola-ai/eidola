@@ -178,15 +178,15 @@ mod tests {
         let (title, message) = dialog_text(
             crate::i18n::SOURCE_LOCALE,
             &AppError::Database {
-                message: "your local Eidola database is from an incompatible build \
-                          (schema v1; this build expects v6). \u{2026} delete your dev \
-                          database and restart"
+                message: "your local Eidola database is from a newer build of Eidola \
+                          (schema v9; this build reads up to v6). Update Eidola to \
+                          open it."
                     .into(),
             },
         );
         assert_eq!(title, "Eidola can\u{2019}t start");
         assert!(
-            message.contains("incompatible build") && message.contains("delete your dev database"),
+            message.contains("newer build") && message.contains("Update Eidola"),
             "the schema refusal must reach the reader whole: {message:?}"
         );
     }

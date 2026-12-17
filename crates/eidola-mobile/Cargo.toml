@@ -72,6 +72,8 @@ eidola-i18n = { path = "../eidola-i18n", default-features = false, features = ["
 # development seeding (`tests/ui_lifecycle.rs`) are tested natively;
 # dev-dependency features never reach a bundle build.
 eidola-mobile = { path = ".", features = ["self-test", "dev"] }
+# A profile as an earlier release wrote it (`tests/bridge.rs`).
+eidola-app-core = { path = "../eidola-app-core", default-features = false, features = ["test-support"] }
 # The interface's store and entity lifecycle under gpui's test app
 # (`tests/ui_lifecycle.rs`).
 gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }

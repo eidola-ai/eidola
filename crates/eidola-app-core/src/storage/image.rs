@@ -159,6 +159,10 @@ struct StreamState {
     durable_seq: u64,
     /// Why the stream stopped, once it has.
     failed: Option<String>,
+    /// A migration's writes are to be held ([`ProfileImage::hold_migration`]).
+    hold_migration: bool,
+    /// Nothing more reaches the host until [`ProfileImage::release`].
+    held: bool,
     stats: StreamStats,
 }
 
@@ -304,6 +308,37 @@ impl ProfileImage {
         self.inner.stream.flush().await
     }
 
+    /// Hold back the writes of a migration, should opening the database run
+    /// one: from its first write on, nothing reaches the host until
+    /// [`Self::release`]. For a caller that may yet be replaced by the build
+    /// before it, which cannot read the migrated database. The app ending
+    /// first leaves the host's files as they were before the migration.
+    /// A flush waits for the release.
+    pub fn hold_migration(&self) {
+        self.inner.stream.lock().hold_migration = true;
+    }
+
+    /// Whether a migration ran and its writes are held back.
+    pub fn held(&self) -> bool {
+        self.inner.stream.lock().held
+    }
+
+    /// Let held writes reach the host, in order. Nothing to do when none are.
+    pub fn release(&self) {
+        let mut state = self.inner.stream.lock();
+        state.hold_migration = false;
+        state.held = false;
+        drop(state);
+        self.inner.stream.wake.notify_one();
+    }
+
+    /// The database is about to be migrated: its writes from here on are
+    /// held, if [`Self::hold_migration`] asked for it.
+    pub(crate) fn migration_begins(&self) {
+        let mut state = self.inner.stream.lock();
+        state.held = state.hold_migration;
+    }
+
     /// Counters of the stream, for measurement.
     pub fn stream_stats(&self) -> StreamStats {
         self.inner.stream.lock().stats
@@ -378,12 +413,20 @@ impl Drop for Stopped {
 }
 
 /// Drain the stream into the host, in order, until the image is closed and
-/// everything queued is applied. Holds the profile's lock until then.
+/// everything queued is applied (or held back, and so dropped with the
+/// image). Holds the profile's lock until then.
 async fn run_stream(guard: Stopped, host: Arc<dyn HostStorage>, lock: crate::db::DbLock) {
     let stream = &guard.0;
     let mut dirty = BTreeSet::new();
     loop {
-        let batch: Vec<(u64, Op)> = stream.lock().queue.drain(..).collect();
+        let batch: Vec<(u64, Op)> = {
+            let mut state = stream.lock();
+            if state.held {
+                Vec::new()
+            } else {
+                state.queue.drain(..).collect()
+            }
+        };
         if batch.is_empty() {
             // Only this task holds the stream: the image and every file
             // turso opened are gone, and nothing more can be queued.

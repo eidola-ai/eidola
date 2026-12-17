@@ -193,8 +193,8 @@ fn an_approved_update_is_staged_on_the_shell_and_confirmed_by_its_boot() {
         let pending = release(&server, &files, &files).await;
         let digest = pending.bundle_digest().to_string();
         // Verified and waiting for the user: the shell has been asked
-        // nothing about bundles beyond the boot's confirm.
-        assert_eq!(bundle_calls(&shell), ["confirm"]);
+        // nothing about bundles beyond the boot's own calls.
+        assert_eq!(bundle_calls(&shell), ["state", "confirm"]);
 
         let activated = pending
             .approve(&fetcher(), &ShellBundles::new(client.clone()))
@@ -211,7 +211,8 @@ fn an_approved_update_is_staged_on_the_shell_and_confirmed_by_its_boot() {
     // activated, and nothing between.
     let wasm_writes = 2;
     let mut expected = vec![
-        "confirm".to_string(),
+        "state".to_string(),
+        "confirm".into(),
         "state".into(),
         format!("begin {TAG}"),
     ];

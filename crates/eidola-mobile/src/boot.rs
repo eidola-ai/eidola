@@ -11,6 +11,13 @@
 //!    and is synced.
 //! 5. `bundle.confirm`.
 //!
+//! **A bundle on trial holds its migration.** The bundle before it, which the
+//! shell falls back to, cannot read a database this one has migrated. So when
+//! the serving bundle is unconfirmed and opening the database migrates it, the
+//! writes stay in memory ([`ProfileImage::hold_migration`]), step 4 waits, and
+//! [`confirm`] writes them once the shell has confirmed the bundle. A trial
+//! that ends before then leaves the profile as the earlier bundle left it.
+//!
 //! **Boot health is judged here, and only here**: a bundle is healthy once it
 //! runs, speaks to its shell, and has the profile open and durable — the
 //! whole path from a tap on the icon to a core that can serve the user. The
@@ -30,7 +37,7 @@ use std::sync::Arc;
 
 use eidola_app_core::AppCore;
 use eidola_app_core::error::AppError;
-use eidola_app_core::storage::HostProfile;
+use eidola_app_core::storage::{HostProfile, ProfileImage};
 use eidola_app_core::transport::HostNetwork;
 use rustls::pki_types::CertificateDer;
 
@@ -68,6 +75,16 @@ pub enum BootError {
     Confirm(ShellError),
 }
 
+impl BootError {
+    /// Whether this failure of [`confirm`] means nothing more can be kept in
+    /// `profile`: its held migration stays held, or could not be written. Any
+    /// other leaves a session that works; the shell judges the bundle at the
+    /// next launch.
+    pub fn ends_session(&self, profile: &ProfileImage) -> bool {
+        !matches!(self, Self::Confirm(_)) || profile.held()
+    }
+}
+
 /// A booted app.
 pub struct Booted<T> {
     pub core: AppCore,
@@ -77,12 +94,14 @@ pub struct Booted<T> {
     pub bundle: BundleState,
 }
 
-/// A prepared app: the shell checked, the profile open and durable, the
-/// bundle not yet confirmed.
+/// A prepared app: the shell checked, the profile open, and durable unless a
+/// migration is held; the bundle not yet confirmed.
 pub struct Prepared<T> {
     pub core: AppCore,
     pub hello: Hello,
     pub client: ShellClient<T>,
+    /// The profile `core` runs on, for [`confirm`].
+    pub profile: ProfileImage,
 }
 
 /// Boot on `client`'s shell, and confirm the bundle once healthy.
@@ -91,7 +110,7 @@ pub async fn boot<T: Transport>(
     options: BootOptions,
 ) -> Result<Booted<T>, BootError> {
     let prepared = prepare(client, options).await?;
-    let bundle = confirm(&prepared.client).await?;
+    let bundle = confirm(&prepared.client, &prepared.profile).await?;
     Ok(Booted {
         core: prepared.core,
         hello: prepared.hello,
@@ -109,39 +128,66 @@ pub async fn prepare<T: Transport>(
 ) -> Result<Prepared<T>, BootError> {
     let hello = client.hello().await?;
     hello.check()?;
-    let core = open(&client, options).await?;
+    let on_trial = !client.bundle_state().await?.serving.confirmed;
+    let (core, profile) = open(&client, options, on_trial).await?;
     core.open_database().await?;
-    core.flush_storage().await?;
+    settle(&profile).await?;
     Ok(Prepared {
         core,
         hello,
         client,
+        profile,
     })
 }
 
-/// Step 5: tell the shell this bundle is healthy (`bundle.confirm`).
-pub async fn confirm<T: Transport>(client: &ShellClient<T>) -> Result<BundleState, BootError> {
-    client.bundle_confirm().await.map_err(BootError::Confirm)
+/// Wait until everything written to `profile` is durable, unless a migration
+/// holds it all back until [`confirm`].
+pub async fn settle(profile: &ProfileImage) -> Result<(), AppError> {
+    if profile.held() {
+        return Ok(());
+    }
+    profile.flush().await
+}
+
+/// Step 5: tell the shell this bundle is healthy (`bundle.confirm`), then
+/// write the migration it held, if any. One the shell did not confirm stays
+/// held ([`ProfileImage::held`]): nothing made in this session will be kept.
+pub async fn confirm<T: Transport>(
+    client: &ShellClient<T>,
+    profile: &ProfileImage,
+) -> Result<BundleState, BootError> {
+    let state = client.bundle_confirm().await.map_err(BootError::Confirm)?;
+    if profile.held() {
+        profile.release();
+        profile.flush().await?;
+    }
+    Ok(state)
 }
 
 /// Load the profile from the shell's files and open a core on it, its
-/// network the shell's pipe.
+/// network the shell's pipe. `on_trial` holds a migration's writes.
 pub async fn open<T: Transport>(
     client: &ShellClient<T>,
     options: BootOptions,
-) -> Result<AppCore, AppError> {
+    on_trial: bool,
+) -> Result<(AppCore, ProfileImage), AppError> {
     let files = Arc::new(ShellFiles::new(client.clone()));
     let name = options.profile.unwrap_or_else(|| PathBuf::from(PROFILE));
     let profile = HostProfile::load(name, files).await?;
+    let image = profile.image().clone();
+    if on_trial {
+        image.hold_migration();
+    }
     let mut dialer = ShellDialer::new(client.clone());
     if let Some(max) = options.receive_max {
         dialer = dialer.receive_max(max);
     }
-    AppCore::on_host(
+    let core = AppCore::on_host(
         profile,
         Some(HostNetwork {
             dialer: Arc::new(dialer),
             extra_tls_roots: options.extra_tls_roots,
         }),
-    )
+    )?;
+    Ok((core, image))
 }

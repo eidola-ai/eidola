@@ -20,11 +20,9 @@ pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 const ANCHOR_VERSION: i64 = 32;
 
 /// The numbered migrations in `schema/migrations`, in order: the one at index
-/// `i` takes a database from version `ANCHOR_VERSION + i` to the next. Each
-/// runs with foreign keys off (a rebuilt table is dropped while others still
-/// reference it), in its own transaction with its version stamp.
-/// `migrations_match_schema` checks that the anchor with all of them applied
-/// is a fresh `schema.sql`.
+/// `i` takes a database from version `ANCHOR_VERSION + i` to the next
+/// ([`migrate`]). `migrations_match_schema` checks that the anchor with all of
+/// them applied is a fresh `schema.sql`. `schema/README.md` says how to add one.
 const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0001_record_every_request.sql"),
     include_str!("../schema/migrations/0002_proxy_key_strict_fields.sql"),
@@ -384,10 +382,123 @@ fn owner_only_database_files(data_dir: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+/// How long the copy made before a migration is kept ([`back_up`]).
+const BACKUP_KEPT: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// The end of a backup's name, `eidola.db.v<version>.backup`. Beginning as the
+/// database's own name does, it is made its owner's alone with the rest.
+const BACKUP_SUFFIX: &str = ".backup";
+
+/// A backup still being written.
+const BACKUP_PARTIAL: &str = "eidola.db.backup.partial";
+
+/// The backups in `data_dir`.
+fn backups(data_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(data_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("eidola.db.v") && name.ends_with(BACKUP_SUFFIX) {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+/// Overwrite and delete every prefix-cache key, in one transaction: a row left
+/// holding the overwritten key would be sent as one.
+async fn forget_every_cache_key(conn: &Connection) -> Result<(), AppError> {
+    begin_write(conn).await?;
+    let forgotten = async {
+        scrub_cache_keys_where(conn, "1", ()).await?;
+        conn.execute("DELETE FROM prefix_cache_key", ())
+            .await
+            .map_err(AppError::db)?;
+        conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+        Ok(())
+    }
+    .await;
+    if forgotten.is_err() {
+        let _ = conn.execute("ROLLBACK", ()).await;
+    }
+    forgotten
+}
+
+/// Copy the database, at schema `version`, to
+/// `data_dir/eidola.db.v<version>.backup` before a migration: one
+/// self-contained file that the build which wrote it opens as `eidola.db`.
+/// It replaces any earlier backup once it is whole. A copy that cannot be
+/// made fails the open with nothing upgraded, since the database holds the
+/// wallet. Every prefix-cache key is forgotten first: a key is overwritten
+/// when it is retired ([`scrub_cache_keys_where`]), which would not reach the
+/// copy.
+async fn back_up(conn: &Connection, data_dir: &Path, version: i64) -> Result<(), AppError> {
+    let failed = |e: String| AppError::Database {
+        message: format!(
+            "Eidola could not back up your profile before upgrading it, so it did not \
+             upgrade it: {e}. Nothing was lost. Check that the disk has free space, then \
+             open Eidola again."
+        ),
+    };
+    let io = |e: std::io::Error| failed(e.to_string());
+    let partial = data_dir.join(BACKUP_PARTIAL);
+    let discard = || {
+        for name in [BACKUP_PARTIAL.to_string(), format!("{BACKUP_PARTIAL}-wal")] {
+            match std::fs::remove_file(data_dir.join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    discard().map_err(io)?;
+    forget_every_cache_key(conn)
+        .await
+        .map_err(|e| failed(e.to_string()))?;
+    truncate_log_after_forgetting_keys(conn).await;
+    let target = partial.to_string_lossy().replace('\'', "''");
+    if let Err(e) = conn.execute(&format!("VACUUM INTO '{target}'"), ()).await {
+        let _ = discard();
+        return Err(failed(e.to_string()));
+    }
+    owner_only_database_files(data_dir)?;
+    let earlier = backups(data_dir).map_err(io)?;
+    let backup = data_dir.join(format!("eidola.db.v{version}{BACKUP_SUFFIX}"));
+    std::fs::File::open(&partial)
+        .and_then(|file| file.sync_all())
+        .and_then(|()| std::fs::rename(&partial, &backup))
+        .map_err(io)?;
+    discard().map_err(io)?;
+    for old in earlier.into_iter().filter(|old| *old != backup) {
+        std::fs::remove_file(old).map_err(io)?;
+    }
+    #[cfg(unix)]
+    std::fs::File::open(data_dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(io)?;
+    Ok(())
+}
+
+/// Delete each backup older than [`BACKUP_KEPT`]. Called once the database has
+/// opened. One that cannot be read or deleted is left for the next open.
+fn delete_old_backups(data_dir: &Path, now: std::time::SystemTime) {
+    for backup in backups(data_dir).unwrap_or_default() {
+        let age = std::fs::metadata(&backup)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|made| now.duration_since(made).ok());
+        if age.is_some_and(|age| age > BACKUP_KEPT) {
+            let _ = std::fs::remove_file(&backup);
+        }
+    }
+}
+
 /// Opens (or creates) the local database at `data_dir/eidola.db` and runs any
-/// pending migrations. The data directory and the database's files are made
-/// their owner's alone first ([`owner_only_data_dir`]), and the files once
-/// more after the first write has made the log.
+/// pending migrations, after copying the database aside ([`back_up`]). The
+/// data directory and the database's files are made their owner's alone first
+/// ([`owner_only_data_dir`]), and the files once more after the first write
+/// has made the log.
 pub async fn open(data_dir: &Path) -> Result<Database, AppError> {
     let path = data_dir.join("eidola.db");
     owner_only_data_dir(data_dir)?;
@@ -401,15 +512,21 @@ pub async fn open(data_dir: &Path) -> Result<Database, AppError> {
         })?;
 
     let conn = connect(&db).await?;
-    initialize(&conn, false).await?;
+    if let Some(version) = version_to_migrate(&conn).await? {
+        back_up(&conn, data_dir, version).await?;
+    }
+    initialize(&conn).await?;
     owner_only_database_files(data_dir)?;
+    delete_old_backups(data_dir, std::time::SystemTime::now());
 
     Ok(db)
 }
 
 /// [`open`] for a profile held in memory and streamed to its host
 /// ([`crate::storage`]): the same database, schema check and seeds, with
-/// every read and write served from `image`.
+/// every read and write served from `image`. A migration makes no backup (the
+/// image holds every file of the profile in memory); one made on trial is
+/// held back instead ([`crate::storage::ProfileImage::hold_migration`]).
 pub async fn open_on_image(image: &crate::storage::ProfileImage) -> Result<Database, AppError> {
     let db = Builder::new_local(IMAGE_DB_NAME)
         .with_io_impl(image.turso_io())
@@ -420,7 +537,10 @@ pub async fn open_on_image(image: &crate::storage::ProfileImage) -> Result<Datab
         })?;
 
     let conn = connect(&db).await?;
-    initialize(&conn, true).await?;
+    if version_to_migrate(&conn).await?.is_some() {
+        image.migration_begins();
+    }
+    initialize(&conn).await?;
 
     Ok(db)
 }
@@ -489,56 +609,31 @@ pub async fn connect(db: &Database) -> Result<Connection, AppError> {
 }
 
 /// Initialize the database. A fresh (`user_version == 0`) database gets
-/// `schema.sql` applied directly and stamped at [`LATEST_VERSION`]; one from
-/// [`ANCHOR_VERSION`] on is brought up to it by [`migrate`]. Any other version
-/// is refused: older is a pre-release build's, newer a later build's, and
-/// neither is a schema this build can read. Then the idempotent defaults are
-/// seeded, on every open.
-///
-/// With `atomic_schema`, the schema and its version stamp commit as one
-/// transaction, so a process killed during a first open leaves an empty
-/// database rather than a half-made schema the next open refuses. A profile
-/// on a host asks for it: a phone may end the app during its first launch.
-async fn initialize(conn: &Connection, atomic_schema: bool) -> Result<(), AppError> {
+/// `schema.sql` applied directly and stamped at [`LATEST_VERSION`], in one
+/// transaction: a process killed during a first open leaves an empty database,
+/// never a half-made schema the next open refuses. One from [`ANCHOR_VERSION`]
+/// on is brought up to it by [`migrate`]. Any other version is refused,
+/// untouched: neither an older build's nor a later one's is a schema this
+/// build can read. Then the idempotent defaults are seeded, on every open.
+async fn initialize(conn: &Connection) -> Result<(), AppError> {
     let version = get_user_version(conn).await?;
 
     if version == 0 {
-        if atomic_schema {
-            begin_write(conn).await?;
-        }
-        let made = async {
-            conn.execute_batch(SCHEMA)
-                .await
-                .map_err(|e| AppError::Database {
-                    message: format!("schema init failed: {e}"),
-                })?;
-            set_user_version(conn, LATEST_VERSION).await
-        }
-        .await;
-        if atomic_schema {
-            match made {
-                Ok(()) => {
-                    conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-                }
-                Err(e) => {
-                    let _ = conn.execute("ROLLBACK", ()).await;
-                    return Err(e);
-                }
-            }
-        } else {
-            made?;
-        }
+        apply_schema(conn, &[SCHEMA], LATEST_VERSION)
+            .await
+            .map_err(|e| AppError::Database {
+                message: format!("schema init failed: {e}"),
+            })?;
     } else if (ANCHOR_VERSION..LATEST_VERSION).contains(&version) {
         migrate(conn, version).await?;
     } else if version < ANCHOR_VERSION {
         return Err(AppError::Database {
             message: format!(
-                "your local Eidola database is from an incompatible build \
-                 (schema v{version}, from before v0.1.0; this build migrates from \
-                 v{ANCHOR_VERSION}). There is no migration from a pre-release build — \
-                 delete your dev database and restart: \
-                 ~/Library/Application Support/eidola/eidola.db \
-                 (or the eidola.db in your data directory)."
+                "this profile was made by a version of Eidola from before v0.1.0 \
+                 (schema v{version}), and this one cannot upgrade it. Nothing in it \
+                 was changed. To start a new profile, move eidola.db and the files \
+                 named after it out of the data directory \
+                 (on macOS, ~/Library/Application Support/eidola)."
             ),
         });
     } else if version > LATEST_VERSION {
@@ -559,43 +654,73 @@ async fn initialize(conn: &Connection, atomic_schema: bool) -> Result<(), AppErr
     Ok(())
 }
 
-/// Bring a database at `version` up to [`LATEST_VERSION`], one migration at
-/// a time. Each commits with its version stamp, so one that fails leaves the
-/// database at the last version it reached, and the next open resumes there.
-/// Foreign keys are off while they run, as SQLite's procedure for rebuilding
-/// a table asks, and back on after.
-async fn migrate(conn: &Connection, mut version: i64) -> Result<(), AppError> {
+/// The version of a database that [`initialize`] will migrate, or `None` when
+/// it will not.
+async fn version_to_migrate(conn: &Connection) -> Result<Option<i64>, AppError> {
+    let version = get_user_version(conn).await?;
+    Ok((ANCHOR_VERSION..LATEST_VERSION)
+        .contains(&version)
+        .then_some(version))
+}
+
+/// Bring a database at `version` up to [`LATEST_VERSION`].
+async fn migrate(conn: &Connection, version: i64) -> Result<(), AppError> {
+    run_migrations(
+        conn,
+        version,
+        &MIGRATIONS[(version - ANCHOR_VERSION) as usize..],
+    )
+    .await
+}
+
+/// Apply `migrations`, the first of which takes the database on from
+/// `version`, in one transaction with the version they reach. A database is
+/// therefore only ever at a version some build was made at, and one that
+/// fails leaves it as that build wrote it. Foreign keys are off while they
+/// run, as SQLite's procedure for rebuilding a table asks (a rebuilt table is
+/// dropped while others still reference it), and back on after.
+async fn run_migrations(
+    conn: &Connection,
+    version: i64,
+    migrations: &[&str],
+) -> Result<(), AppError> {
+    let reached = version + migrations.len() as i64;
     conn.execute("PRAGMA foreign_keys = OFF", ())
         .await
         .map_err(AppError::db)?;
-    let migrated = async {
-        while version < LATEST_VERSION {
-            let next = version + 1;
-            let sql = MIGRATIONS[(version - ANCHOR_VERSION) as usize];
-            begin_write(conn).await?;
-            let applied = async {
-                conn.execute_batch(sql)
-                    .await
-                    .map_err(|e| AppError::Database {
-                        message: format!("migrating to schema v{next} failed: {e}"),
-                    })?;
-                set_user_version(conn, next).await
-            }
-            .await;
-            if let Err(e) = applied {
-                let _ = conn.execute("ROLLBACK", ()).await;
-                return Err(e);
-            }
-            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            version = next;
-        }
-        Ok(())
-    }
-    .await;
+    let migrated = apply_schema(conn, migrations, reached).await;
     conn.execute("PRAGMA foreign_keys = ON", ())
         .await
         .map_err(AppError::db)?;
-    migrated
+    migrated.map_err(|e| AppError::Database {
+        message: format!(
+            "upgrading your profile from schema v{version} to v{reached} failed, and it was \
+             left as it was: {e}"
+        ),
+    })
+}
+
+/// Run `batches` and stamp `version` in one transaction.
+async fn apply_schema(
+    conn: &Connection,
+    batches: &[&str],
+    version: i64,
+) -> Result<(), turso::Error> {
+    conn.execute("BEGIN IMMEDIATE", ()).await?;
+    let applied = async {
+        for sql in batches {
+            conn.execute_batch(sql).await?;
+        }
+        conn.execute(&format!("PRAGMA user_version = {version}"), ())
+            .await?;
+        conn.execute("COMMIT", ()).await?;
+        Ok(())
+    }
+    .await;
+    if applied.is_err() {
+        let _ = conn.execute("ROLLBACK", ()).await;
+    }
+    applied
 }
 
 /// Seed the shared human "User" participant and the "Default" space template
@@ -782,6 +907,7 @@ async fn get_user_version(conn: &Connection) -> Result<i64, AppError> {
     row.get::<i64>(0).map_err(AppError::db)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 async fn set_user_version(conn: &Connection, version: i64) -> Result<(), AppError> {
     conn.execute(&format!("PRAGMA user_version = {version}"), ())
         .await
@@ -11508,6 +11634,13 @@ pub async fn touch_proxy_key(conn: &Connection, id: &str, now: i64) -> Result<()
 // Tests
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod fixture;
+
+#[cfg(test)]
+mod migration_tests;
+
 #[cfg(test)]
 mod tests {
 
@@ -11655,7 +11788,7 @@ mod tests {
         // Mirror production: initialize (and seed) under FK enforcement, so a
         // seed-order bug would surface here too.
         let conn = connect(&db).await.unwrap();
-        initialize(&conn, false).await.unwrap();
+        initialize(&conn).await.unwrap();
         db
     }
 
@@ -11713,7 +11846,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let database = open(dir.path()).await.expect("open");
         let conn = fk_conn(&database).await;
-        initialize(&conn, false).await.unwrap();
+        initialize(&conn).await.unwrap();
         instantiate_template(
             &conn,
             crate::config::DEFAULT_TEMPLATE_ID,
@@ -12106,338 +12239,6 @@ mod tests {
         assert_eq!(left[0].0, "b");
     }
 
-    /// The anchor — v0.1.0's schema, stamped as v0.1.0 stamped it — brought
-    /// up to date by [`migrate`], with no seeds.
-    async fn open_memory_migrated() -> Database {
-        let db = Builder::new_local(":memory:").build().await.unwrap();
-        let conn = db.connect().unwrap();
-        conn.execute_batch(ANCHOR).await.unwrap();
-        set_user_version(&conn, ANCHOR_VERSION).await.unwrap();
-        migrate(&conn, ANCHOR_VERSION).await.unwrap();
-        db
-    }
-
-    /// `schema/migrations/0000_v0.1.0.sql`: `schema.sql` exactly as v0.1.0
-    /// released it.
-    const ANCHOR: &str = include_str!("../schema/migrations/0000_v0.1.0.sql");
-
-    /// SHA-256 of the anchor's bytes: those of
-    /// `crates/eidola-app-core/schema/schema.sql` at the v0.1.0 tag. A change
-    /// to the schema is a migration, never an edit to the anchor, which would
-    /// make the replay agree with `schema.sql` while no installed database
-    /// changes.
-    const ANCHOR_SHA256: &str = "b90fcfe3e2213768b535bc3ee8cf121a1ebf511182d40ea8d538fa427b653d5b";
-
-    #[test]
-    fn the_anchor_is_v0_1_0s_schema() {
-        use sha2::Digest;
-        assert_eq!(hex::encode(sha2::Sha256::digest(ANCHOR)), ANCHOR_SHA256);
-    }
-
-    /// Every file in `schema/migrations` after the anchor is numbered in
-    /// order and is the migration [`MIGRATIONS`] applies at that place, so
-    /// none is written and left out.
-    #[test]
-    fn every_migration_file_is_applied_in_order() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("schema/migrations");
-        let mut names: Vec<String> = std::fs::read_dir(&dir)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        names.sort();
-        assert_eq!(names.first().map(String::as_str), Some("0000_v0.1.0.sql"));
-        assert_eq!(names.len(), MIGRATIONS.len() + 1, "files: {names:?}");
-        for (i, name) in names.iter().enumerate().skip(1) {
-            assert!(
-                name.starts_with(&format!("{i:04}_")) && name.ends_with(".sql"),
-                "migration {i} is named {name}"
-            );
-            let sql = std::fs::read_to_string(dir.join(name)).unwrap();
-            assert_eq!(
-                sql,
-                MIGRATIONS[i - 1],
-                "{name} is not MIGRATIONS[{}]",
-                i - 1
-            );
-        }
-    }
-
-    /// **A v0.1.0 Record is carried into the current schema.** Requests keep
-    /// the destination their connection named; a connection that passed no
-    /// attestation is gone and no request names it; an attested one stays,
-    /// with every request it carried. The seeds and foreign keys of an
-    /// ordinary open hold afterwards.
-    #[tokio::test]
-    async fn a_v0_1_0_record_is_carried_into_the_current_schema() {
-        let db = Builder::new_local(":memory:").build().await.unwrap();
-        let conn = db.connect().unwrap();
-        conn.execute_batch(ANCHOR).await.unwrap();
-        set_user_version(&conn, ANCHOR_VERSION).await.unwrap();
-        conn.execute_batch(
-            "INSERT INTO provider (id, name, kind, created_at) VALUES ('p', 'Eidola', 'inference', 1);
-             INSERT INTO attestation (hash, doc, created_at) VALUES ('h', x'00', 1);
-             INSERT INTO connection (id, provider_id, base_url, transport, attestation_hash, opened_at, closed_at, created_at)
-                 VALUES ('attested', 'p', 'https://gateway.example', 'tor', 'h', 1, 2, 1),
-                        ('plain', 'p', 'https://accounts.example', 'clearnet', NULL, 1, NULL, 1);
-             INSERT INTO request (id, connection_id, method, path, request_at, created_at) VALUES
-                 ('r-attested', 'attested', 'POST', '/v1/chat/completions', 1, 1),
-                 ('r-plain', 'plain', 'GET', '/v1/models', 1, 1),
-                 ('r-none', NULL, 'POST', '/v1/chat/completions', 1, 1);",
-        )
-        .await
-        .unwrap();
-
-        let conn = connect(&db).await.unwrap();
-        initialize(&conn, false).await.unwrap();
-        assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION);
-
-        let mut rows = conn
-            .query(
-                "SELECT id, connection_id, origin, transport FROM request ORDER BY id",
-                (),
-            )
-            .await
-            .unwrap();
-        let mut requests = Vec::new();
-        while let Some(row) = rows.next().await.unwrap() {
-            requests.push((
-                row.get::<String>(0).unwrap(),
-                row.get::<Option<String>>(1).unwrap(),
-                row.get::<Option<String>>(2).unwrap(),
-                row.get::<Option<String>>(3).unwrap(),
-            ));
-        }
-        let some = |s: &str| Some(s.to_string());
-        assert_eq!(
-            requests,
-            vec![
-                (
-                    "r-attested".into(),
-                    some("attested"),
-                    some("https://gateway.example"),
-                    some("tor")
-                ),
-                ("r-none".into(), None, None, None),
-                (
-                    "r-plain".into(),
-                    None,
-                    some("https://accounts.example"),
-                    some("clearnet")
-                ),
-            ]
-        );
-
-        let mut rows = conn
-            .query(
-                "SELECT id, base_url, transport, attestation_hash FROM connection",
-                (),
-            )
-            .await
-            .unwrap();
-        let row = rows.next().await.unwrap().expect("the attested connection");
-        assert_eq!(row.get::<String>(0).unwrap(), "attested");
-        assert_eq!(row.get::<String>(1).unwrap(), "https://gateway.example");
-        assert_eq!(row.get::<String>(3).unwrap(), "h");
-        assert!(
-            rows.next().await.unwrap().is_none(),
-            "the plain one is gone"
-        );
-
-        // Foreign keys are on again: a request naming no connection that
-        // exists is refused.
-        let dangling = conn
-            .execute(
-                "INSERT INTO request (id, connection_id, method, path, request_at, created_at) \
-                 VALUES ('r-dangling', 'plain', 'GET', '/', 1, 1)",
-                (),
-            )
-            .await;
-        assert!(
-            dangling.is_err(),
-            "foreign keys are enforced after a migration"
-        );
-
-        // Reopening is an ordinary open of a current database.
-        initialize(&conn, false).await.unwrap();
-    }
-
-    /// **A profile as v0.1.1 left it opens, and keeps its wallet and its
-    /// proxy keys.** v0.1.1's schema is v0.1.0's, the anchor. Every key it
-    /// held, live or revoked, comes through with its settings, and drops a
-    /// request's unknown members until its reader says otherwise.
-    #[tokio::test]
-    async fn a_v0_1_1_profile_keeps_its_wallet_and_proxy_keys() {
-        let db = Builder::new_local(":memory:").build().await.unwrap();
-        let conn = db.connect().unwrap();
-        conn.execute_batch(ANCHOR).await.unwrap();
-        set_user_version(&conn, ANCHOR_VERSION).await.unwrap();
-        conn.execute_batch(
-            "INSERT INTO backend (id, kind, display_name, base_url, role, created_at, updated_at)
-                 VALUES ('eidola', 'eidola', 'Eidola', 'https://gateway.example', 'gateway', 1, 1);
-             INSERT INTO issuer_key (backend_id, id, params_hash, public_key_data, params_data,
-                                     spend_until, accept_until, created_at)
-                 VALUES ('eidola', 'k1', 'h', x'01', x'02', 10, 20, 1);
-             INSERT INTO pre_credential (id, backend_id, type, issuer_key_id, data, credits,
-                                         idempotency_key, issuance_request, account_id, created_at)
-                 VALUES ('pc', 'eidola', 'issuance', 'k1', x'03', 500, zeroblob(32), x'04', 'a', 1);
-             INSERT INTO credential (nonce, backend_id, pre_credential_id, issuer_key_id, data,
-                                     credits, created_at)
-                 VALUES ('n1', 'eidola', 'pc', 'k1', x'05', 500, 2);
-             INSERT INTO proxy_key (id, label, prefix, key_hash, created_at, last_used_at,
-                                    revoked_at, auto_prompt_cache)
-                 VALUES ('live', 'editor', 'eid_a', 'h-live', 1, 5, NULL, 1),
-                        ('gone', 'old', 'eid_b', 'h-gone', 2, NULL, 9, 0);",
-        )
-        .await
-        .unwrap();
-
-        let conn = connect(&db).await.unwrap();
-        initialize(&conn, false).await.unwrap();
-        assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION);
-
-        let mut rows = conn
-            .query("SELECT nonce, credits, data FROM credential", ())
-            .await
-            .unwrap();
-        let row = rows.next().await.unwrap().expect("the credential");
-        assert_eq!(row.get::<String>(0).unwrap(), "n1");
-        assert_eq!(row.get::<i64>(1).unwrap(), 500);
-        assert_eq!(row.get::<Vec<u8>>(2).unwrap(), vec![5]);
-        assert!(rows.next().await.unwrap().is_none());
-
-        let keys = list_proxy_keys(&conn).await.unwrap();
-        let summary: Vec<_> = keys
-            .iter()
-            .map(|k| {
-                (
-                    k.id.as_str(),
-                    k.label.as_str(),
-                    k.last_used_at,
-                    k.revoked_at,
-                    k.auto_prompt_cache,
-                    k.strict_fields,
-                )
-            })
-            .collect();
-        assert_eq!(
-            summary,
-            vec![
-                ("gone", "old", None, Some(9), false, false),
-                ("live", "editor", Some(5), None, true, false),
-            ]
-        );
-        let live = find_live_proxy_key(&conn, "h-live").await.unwrap().unwrap();
-        assert!(!live.strict_fields && live.auto_prompt_cache);
-        assert!(
-            set_proxy_key_strict_fields(&conn, "live", true)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !set_proxy_key_strict_fields(&conn, "gone", true)
-                .await
-                .unwrap()
-        );
-        let live = find_live_proxy_key(&conn, "h-live").await.unwrap().unwrap();
-        assert!(live.strict_fields);
-
-        // Reopening is an ordinary open of a current database.
-        initialize(&conn, false).await.unwrap();
-    }
-
-    /// **A v0.1.1 profile's agents come through at their models' own
-    /// reasoning, and can then be set.** Its wallet comes through beside them.
-    #[tokio::test]
-    async fn a_v0_1_1_profiles_agents_keep_their_models_reasoning() {
-        let db = Builder::new_local(":memory:").build().await.unwrap();
-        let conn = db.connect().unwrap();
-        conn.execute_batch(ANCHOR).await.unwrap();
-        set_user_version(&conn, ANCHOR_VERSION).await.unwrap();
-        conn.execute_batch(
-            "INSERT INTO backend (id, kind, display_name, base_url, role, created_at, updated_at)
-                 VALUES ('eidola', 'eidola', 'Eidola', 'https://gateway.example', 'gateway', 1, 1);
-             INSERT INTO issuer_key (backend_id, id, params_hash, public_key_data, params_data,
-                                     spend_until, accept_until, created_at)
-                 VALUES ('eidola', 'k1', 'h', x'01', x'02', 10, 20, 1);
-             INSERT INTO pre_credential (id, backend_id, type, issuer_key_id, data, credits,
-                                         idempotency_key, issuance_request, account_id, created_at)
-                 VALUES ('pc', 'eidola', 'issuance', 'k1', x'03', 500, zeroblob(32), x'04', 'a', 1);
-             INSERT INTO credential (nonce, backend_id, pre_credential_id, issuer_key_id, data,
-                                     credits, created_at)
-                 VALUES ('n1', 'eidola', 'pc', 'k1', x'05', 500, 2);
-             INSERT INTO participant (id, scope, kind, label, model_ref, system_prompt,
-                                      notify_policy, created_at)
-                 VALUES ('ada', 'global', 'agent', 'Ada', 'qwen@eidola', 'Be brief.', 'human', 3);",
-        )
-        .await
-        .unwrap();
-
-        let conn = connect(&db).await.unwrap();
-        initialize(&conn, false).await.unwrap();
-        assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION);
-
-        let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
-        assert_eq!(
-            (
-                ada.label.as_str(),
-                ada.model_ref.as_deref(),
-                ada.system_prompt.as_deref(),
-                ada.notify_policy.as_str(),
-                ada.reasoning_effort,
-            ),
-            ("Ada", Some("qwen@eidola"), Some("Be brief."), "human", None)
-        );
-
-        let set = |effort| PersonaWrite {
-            reasoning_effort: Some(effort),
-            ..PersonaWrite::default()
-        };
-        assert!(
-            set(Some(ReasoningEffort::High))
-                .apply(&conn, "ada", 4)
-                .await
-                .unwrap()
-        );
-        let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
-        assert_eq!(ada.reasoning_effort, Some(ReasoningEffort::High));
-        assert!(set(None).apply(&conn, "ada", 5).await.unwrap());
-        let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
-        assert_eq!(ada.reasoning_effort, None);
-        // Only OpenAI's levels are stored.
-        assert!(
-            conn.execute(
-                "UPDATE participant SET reasoning_effort = 'max' WHERE id = 'ada'",
-                ()
-            )
-            .await
-            .is_err()
-        );
-
-        let mut rows = conn
-            .query("SELECT nonce, credits FROM credential", ())
-            .await
-            .unwrap();
-        let row = rows.next().await.unwrap().expect("the credential");
-        assert_eq!(row.get::<String>(0).unwrap(), "n1");
-        assert_eq!(row.get::<i64>(1).unwrap(), 500);
-        assert!(rows.next().await.unwrap().is_none());
-
-        initialize(&conn, false).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_database_from_a_newer_build_is_refused() {
-        let db = Builder::new_local(":memory:").build().await.unwrap();
-        let conn = db.connect().unwrap();
-        set_user_version(&conn, LATEST_VERSION + 1).await.unwrap();
-        let msg = initialize(&conn, false)
-            .await
-            .expect_err("a newer schema is refused")
-            .to_string();
-        assert!(msg.contains("newer build"), "{msg}");
-        assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION + 1);
-    }
-
     async fn list_objects(conn: &Connection) -> Vec<(String, String)> {
         let mut stmt = conn
             .prepare(
@@ -12454,74 +12255,6 @@ mod tests {
             objects.push((row.get::<String>(0).unwrap(), row.get::<String>(1).unwrap()));
         }
         objects
-    }
-
-    async fn table_columns(
-        conn: &Connection,
-        table: &str,
-    ) -> Vec<(String, String, bool, Option<String>, bool)> {
-        let mut stmt = conn
-            .prepare(&format!("PRAGMA table_info('{table}')"))
-            .await
-            .unwrap();
-        let mut rows = stmt.query(()).await.unwrap();
-        let mut cols = Vec::new();
-        while let Some(row) = rows.next().await.unwrap() {
-            cols.push((
-                row.get::<String>(1).unwrap(),
-                row.get::<String>(2).unwrap(),
-                row.get::<i64>(3).unwrap() != 0,
-                row.get::<Option<String>>(4).unwrap(),
-                row.get::<i64>(5).unwrap() != 0,
-            ));
-        }
-        cols
-    }
-
-    async fn foreign_keys(conn: &Connection, table: &str) -> Vec<(String, String, String)> {
-        let mut stmt = conn
-            .prepare(&format!("PRAGMA foreign_key_list('{table}')"))
-            .await
-            .unwrap();
-        let mut rows = stmt.query(()).await.unwrap();
-        let mut keys = Vec::new();
-        while let Some(row) = rows.next().await.unwrap() {
-            keys.push((
-                row.get::<String>(2).unwrap(),
-                row.get::<String>(3).unwrap(),
-                row.get::<Option<String>>(4).unwrap().unwrap_or_default(),
-            ));
-        }
-        keys.sort();
-        keys
-    }
-
-    async fn index_columns(conn: &Connection, index: &str) -> Vec<String> {
-        let mut stmt = conn
-            .prepare(&format!("PRAGMA index_info('{index}')"))
-            .await
-            .unwrap();
-        let mut rows = stmt.query(()).await.unwrap();
-        let mut cols = Vec::new();
-        while let Some(row) = rows.next().await.unwrap() {
-            cols.push(row.get::<String>(2).unwrap());
-        }
-        cols.sort();
-        cols
-    }
-
-    async fn view_sql(conn: &Connection, name: &str) -> String {
-        let mut stmt = conn
-            .prepare("SELECT sql FROM sqlite_master WHERE type='view' AND name=?1")
-            .await
-            .unwrap();
-        let mut rows = stmt.query([name]).await.unwrap();
-        rows.next()
-            .await
-            .unwrap()
-            .unwrap()
-            .get::<String>(0)
-            .unwrap()
     }
 
     /// Enforcement smoke test — the whole scope-owned design leans on turso
@@ -12791,7 +12524,7 @@ mod tests {
     async fn initialize_is_idempotent() {
         let db = open_memory_fresh().await;
         let conn = db.connect().unwrap();
-        initialize(&conn, false).await.unwrap();
+        initialize(&conn).await.unwrap();
         assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION);
     }
 
@@ -15314,7 +15047,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_first_seed_leaves_no_half_created_template() {
         // Schema only — `open_memory_migrated` does not seed.
-        let db = open_memory_migrated().await;
+        let db = super::migration_tests::open_memory_migrated().await;
         let conn = fk_conn(&db).await;
 
         insert_participant(
@@ -16154,76 +15887,6 @@ mod tests {
         let tmpl = get_space_template(&conn, "t-ok").await.unwrap().unwrap();
         assert_eq!(tmpl.title, "Renamed");
         assert_eq!(tmpl.cascade_limit, 7);
-    }
-
-    #[tokio::test]
-    async fn stale_user_version_is_refused() {
-        let db = Builder::new_local(":memory:").build().await.unwrap();
-        let conn = db.connect().unwrap();
-        // Simulate a database from an older, incompatible schema version.
-        set_user_version(&conn, 1).await.unwrap();
-        let err = initialize(&conn, false)
-            .await
-            .expect_err("stale version refused");
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("incompatible") && msg.contains("delete"),
-            "stale-db error must be honest about deleting the dev database: {msg}"
-        );
-    }
-
-    #[tokio::test]
-    async fn migrations_match_schema() {
-        let fresh_db = open_memory_fresh().await;
-        let migrated_db = open_memory_migrated().await;
-        let fresh = fresh_db.connect().unwrap();
-        let migrated = migrated_db.connect().unwrap();
-
-        // The foreign keys compared below are really read.
-        assert!(!foreign_keys(&fresh, "request").await.is_empty());
-
-        let fresh_objects = list_objects(&fresh).await;
-        let migrated_objects = list_objects(&migrated).await;
-        assert_eq!(
-            fresh_objects, migrated_objects,
-            "schema objects differ:\n  fresh:    {fresh_objects:?}\n  migrated: {migrated_objects:?}",
-        );
-
-        for (obj_type, name) in &fresh_objects {
-            match obj_type.as_str() {
-                "table" => {
-                    let fresh_cols = table_columns(&fresh, name).await;
-                    let migrated_cols = table_columns(&migrated, name).await;
-                    assert_eq!(
-                        fresh_cols, migrated_cols,
-                        "column mismatch in table '{name}':\n  fresh:    {fresh_cols:?}\n  migrated: {migrated_cols:?}",
-                    );
-                    let fresh_keys = foreign_keys(&fresh, name).await;
-                    let migrated_keys = foreign_keys(&migrated, name).await;
-                    assert_eq!(
-                        fresh_keys, migrated_keys,
-                        "foreign key mismatch in table '{name}':\n  fresh:    {fresh_keys:?}\n  migrated: {migrated_keys:?}",
-                    );
-                }
-                "index" => {
-                    let fresh_cols = index_columns(&fresh, name).await;
-                    let migrated_cols = index_columns(&migrated, name).await;
-                    assert_eq!(
-                        fresh_cols, migrated_cols,
-                        "index column mismatch for '{name}':\n  fresh:    {fresh_cols:?}\n  migrated: {migrated_cols:?}",
-                    );
-                }
-                "view" => {
-                    let fresh_sql = view_sql(&fresh, name).await;
-                    let migrated_sql = view_sql(&migrated, name).await;
-                    assert_eq!(
-                        fresh_sql, migrated_sql,
-                        "view SQL mismatch for '{name}':\n--- schema.sql ---\n{fresh_sql}\n--- migrations ---\n{migrated_sql}",
-                    );
-                }
-                _ => {}
-            }
-        }
     }
 
     /// **The removal's decision belongs to its write** (Codex review, PR #279).

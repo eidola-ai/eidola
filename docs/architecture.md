@@ -91,7 +91,7 @@ Every trust decision happens locally on your device, against a **trust root** co
 
 Eidola keeps everything personal on your machine, never in a cloud profile:
 
-- **Conversations and account state** live in a local database in your device's application storage. Your device is the only place your account identity and your conversations ever meet.
+- **Conversations and account state** live in a local database in your device's application storage. Your device is the only place your account identity and your conversations ever meet. When a new version of the desktop app changes the database's format, it first saves a copy beside the original, so that a failed upgrade loses nothing. The first launch more than a week later deletes the copy.
 - **Your anonymous wallet** holds your credit tokens locally. The client generates each token's secrets, requests blind signatures from the gateway, and spends tokens on inference without revealing which account funded them ([Anonymous credits](anonymous-credits.md)).
 - **Stream assembly.** The gateway serves every chat answer as a stream. Even when you ask for one complete answer (from the CLI or a non-streaming local tool), your client reads the stream and assembles it locally — so if a connection drops halfway through, you still keep the text you paid for and settle cleanly on what was generated.
 - **Self-update verification.** Checking whether an update is legitimate runs entirely inside the client, checking signatures and transparency-log proofs locally against its compiled-in trust root ([Releases](releases.md)).

@@ -267,6 +267,121 @@ fn boot_confirms_only_once_the_profile_is_open_and_durable() {
     drop(booted);
 }
 
+/// A shell holding a v0.1.0 profile, serving an activated update on its
+/// trial.
+fn shell_on_trial() -> FakeShell {
+    let dir = tempfile::tempdir().unwrap();
+    block_on(eidola_app_core::db::fixture::write_v0_1_0_profile(
+        dir.path(),
+    ));
+    let shell = FakeShell::default();
+    {
+        let mut state = shell.state.lock().unwrap();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            state
+                .files
+                .insert(name, std::fs::read(entry.path()).unwrap());
+        }
+        let update = fake_shell::StoredBundle {
+            sealed: true,
+            files: [("index.html".to_string(), Vec::new())].into(),
+            digest: Some("01".into()),
+        };
+        let bundles = &mut state.bundles;
+        bundles.versions.insert("update".into(), update);
+        bundles.active = "update".into();
+        bundles.confirmed = false;
+        bundles.load_document();
+        assert!(!bundles.serving_confirmed);
+    }
+    shell
+}
+
+fn files_of(shell: &FakeShell) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let files = &shell.state.lock().unwrap().files;
+    files.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// **An update that fails its trial leaves the profile to the bundle before
+/// it.** The update migrates the database, but until its shell confirms it,
+/// the shell's files are those the earlier bundle wrote, byte for byte.
+#[test]
+fn a_bundle_on_trial_writes_its_migration_only_once_confirmed() {
+    let shell = shell_on_trial();
+    let before = files_of(&shell);
+    let options = || BootOptions {
+        profile: Some(lock_dir(&shell)),
+        ..BootOptions::default()
+    };
+
+    // Booted, but ended before its first frame confirmed it.
+    let prepared = park_on(boot::prepare(ShellClient::new(shell.clone()), options())).unwrap();
+    assert!(prepared.profile.held());
+    park_on(boot::settle(&prepared.profile)).unwrap();
+    let core = &prepared.core;
+    core.runtime()
+        .block_on(core.create_space(Some("on trial".into())))
+        .unwrap();
+    assert_eq!(files_of(&shell), before);
+    assert_eq!(shell.state.lock().unwrap().confirms, 0);
+    drop(prepared);
+    assert_eq!(files_of(&shell), before);
+
+    // Booted and confirmed: the migration is written, after the confirm.
+    let booted = boot_on(&shell).unwrap();
+    assert!(booted.bundle.confirmed);
+    let log = shell.log();
+    let confirmed = log.iter().position(|l| l == "<- bundle.confirm").unwrap();
+    let wrote = log.iter().position(|l| l.starts_with("-> files.write"));
+    assert!(wrote.unwrap() > confirmed, "{log:#?}");
+    assert_ne!(files_of(&shell), before);
+    drop(booted);
+
+    // And it is the profile the next launch opens, with nothing to hold.
+    let next = shell.relaunch();
+    let prepared = park_on(boot::prepare(ShellClient::new(next), options())).unwrap();
+    assert!(!prepared.profile.held());
+    let core = &prepared.core;
+    let spaces = core.runtime().block_on(core.list_spaces(false)).unwrap();
+    assert!(
+        spaces.iter().any(|s| s.title.as_deref() == Some("Home")),
+        "{spaces:?}"
+    );
+}
+
+/// **A held migration that cannot be written ends the session**, whether the
+/// shell did not confirm the bundle or its storage failed: nothing done from
+/// there on would be kept. A confirm that fails with nothing held does not.
+#[test]
+fn a_held_migration_that_cannot_be_written_ends_the_session() {
+    let confirm_failing = |shell: &FakeShell, method: &'static str| {
+        let options = BootOptions {
+            profile: Some(lock_dir(shell)),
+            ..BootOptions::default()
+        };
+        let prepared = park_on(boot::prepare(ShellClient::new(shell.clone()), options)).unwrap();
+        shell.state.lock().unwrap().failing = vec![method];
+        let error = park_on(boot::confirm(&prepared.client, &prepared.profile))
+            .expect_err("the confirm fails");
+        let ends = error.ends_session(&prepared.profile);
+        (error, ends)
+    };
+
+    let shell = shell_on_trial();
+    let before = files_of(&shell);
+    let (error, ends) = confirm_failing(&shell, "bundle.confirm");
+    assert!(matches!(error, BootError::Confirm(_)) && ends, "{error:?}");
+    assert_eq!(files_of(&shell), before);
+
+    let (error, ends) = confirm_failing(&shell_on_trial(), "files.write");
+    assert!(matches!(error, BootError::Profile(_)) && ends, "{error:?}");
+
+    let (error, ends) = confirm_failing(&FakeShell::default(), "bundle.confirm");
+    assert!(matches!(error, BootError::Confirm(_)) && !ends, "{error:?}");
+}
+
 #[test]
 fn an_older_shell_is_refused_before_anything_else_is_asked() {
     let v1: Vec<&str> = REQUIRED_METHODS

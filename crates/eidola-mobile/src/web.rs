@@ -284,10 +284,14 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
             crate::dev::seed(&prepared.core, config)
                 .await
                 .map_err(|e| format!("development server: {e}"))?;
+            boot::settle(&prepared.profile)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         #[cfg(not(feature = "dev"))]
         let _ = dev;
         let client = prepared.client;
+        let profile = prepared.profile;
         let host = ui::host::ShellHost::new(client.clone(), prepared.hello, page());
         #[cfg(feature = "dev")]
         let host = match dev.as_ref().and_then(|d| d.update_fixtures.clone()) {
@@ -297,10 +301,12 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
         let host: std::rc::Rc<dyn ui::host::Host> = std::rc::Rc::new(host);
         let confirm: ui::app::Confirm = Box::new(move || {
             Box::pin(async move {
-                boot::confirm(&client)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
+                match boot::confirm(&client, &profile).await {
+                    Ok(_) => log("bundle confirmed after its first frame"),
+                    Err(e) if e.ends_session(&profile) => return Err(e.to_string()),
+                    Err(e) => log(&format!("bundle.confirm failed: {e}")),
+                }
+                Ok(())
             })
         });
         Ok(ui::app::Booted {

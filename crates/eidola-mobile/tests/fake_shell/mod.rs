@@ -61,6 +61,8 @@ pub struct State {
     pub confirms: usize,
     /// How long a file request waits before its reply.
     pub file_delay: Duration,
+    /// File and bundle methods answered with an `io` error.
+    pub failing: Vec<&'static str>,
     /// `files.read` hands back the file with its last byte flipped.
     pub corrupt_reads: bool,
     pub bundles: Bundles,
@@ -276,6 +278,9 @@ impl FakeShell {
     /// Apply a file or bundle request now (in arrival order).
     fn apply_now(&self, method: &str, p: &Value) -> Reply {
         let mut s = self.state.lock().unwrap();
+        if s.failing.contains(&method) {
+            return err("io", "refused by the test");
+        }
         match method {
             "files.read" => {
                 let n = name(p, "name")?;

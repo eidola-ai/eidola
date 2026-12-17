@@ -906,6 +906,151 @@ fn a_first_open_killed_at_any_point_reopens() {
     }
 }
 
+/// A host holding a profile v0.1.0 wrote.
+fn v0_1_0_files() -> Files {
+    let dir = tempfile::tempdir().unwrap();
+    current_thread().block_on(db::fixture::write_v0_1_0_profile(dir.path()));
+    std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            (name, std::fs::read(entry.path()).unwrap())
+        })
+        .collect()
+}
+
+/// The schema version the database is at, and how many credentials and
+/// recorded requests it holds.
+async fn kept(database: &turso::Database) -> [i64; 3] {
+    let conn = database.connect().unwrap();
+    let mut found = [0; 3];
+    for (i, sql) in [
+        "PRAGMA user_version",
+        "SELECT count(*) FROM credential",
+        "SELECT count(*) FROM request",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut rows = conn.query(sql, ()).await.unwrap();
+        found[i] = rows.next().await.unwrap().unwrap().get(0).unwrap();
+    }
+    found
+}
+
+/// **A migration killed at any point reopens with everything in it.** Each
+/// prefix of its host calls, and each write in it cut in half, opens at the
+/// current version with the rows the earlier build wrote.
+#[test]
+fn a_migration_killed_at_any_point_reopens() {
+    let base = v0_1_0_files();
+    let host = MemHost::with_files(base.clone());
+    let dir = tempfile::tempdir().unwrap();
+    let whole = current_thread().block_on(async {
+        let (image, stream, database) = open_image(dir.path(), host.clone()).await.unwrap();
+        let stream = tokio::spawn(stream);
+        image.flush().await.unwrap();
+        let whole = kept(&database).await;
+        drop((image, database));
+        stream.await.unwrap();
+        whole
+    });
+    assert_eq!(whole[1..], [2, 3]);
+    let log = host.log();
+    assert!(!log.is_empty());
+    for k in 0..=log.len() {
+        for torn in [false, true] {
+            let mut files = base.clone();
+            for op in &log[..k] {
+                apply_op(&mut files, op);
+            }
+            if torn {
+                let Some(HostOp::Write {
+                    name,
+                    offset,
+                    bytes,
+                }) = log.get(k)
+                else {
+                    continue;
+                };
+                let half = HostOp::Write {
+                    name: name.clone(),
+                    offset: *offset,
+                    bytes: bytes[..bytes.len() / 2].to_vec(),
+                };
+                apply_op(&mut files, &half);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let found = current_thread().block_on(async {
+                let (_image, _stream, database) =
+                    open_image(dir.path(), MemHost::with_files(files))
+                        .await
+                        .unwrap_or_else(|e| panic!("killed after {k} calls (torn: {torn}): {e}"));
+                kept(&database).await
+            });
+            assert_eq!(found, whole, "killed after {k} calls (torn: {torn})");
+        }
+    }
+}
+
+/// **A held migration reaches the host only once released.** Until then the
+/// host has the files the earlier build wrote, byte for byte, and closing the
+/// profile leaves them so; after it, the migrated database.
+#[test]
+fn a_held_migration_reaches_the_host_only_once_released() {
+    let base = v0_1_0_files();
+    for release in [false, true] {
+        let host = MemHost::with_files(base.clone());
+        let dir = tempfile::tempdir().unwrap();
+        current_thread().block_on(async {
+            let profile = HostProfile::load(dir.path().to_path_buf(), host.clone())
+                .await
+                .unwrap();
+            let (image, stream) = profile.into_parts();
+            let stream = tokio::spawn(stream);
+            image.hold_migration();
+            assert!(!image.held(), "nothing is held before a migration");
+            let database = db::open_on_image(&image).await.unwrap();
+            assert!(image.held());
+            let flush = tokio::time::timeout(Duration::from_millis(50), image.flush()).await;
+            assert!(flush.is_err(), "a flush returned with the writes held");
+            assert!(host.log().is_empty(), "{:?}", host.log());
+            if release {
+                image.release();
+                image.flush().await.unwrap();
+            }
+            drop((image, database));
+            // Closing ends the task, and with it the profile's lock.
+            tokio::time::timeout(Duration::from_secs(10), stream)
+                .await
+                .expect("the stream ended")
+                .unwrap();
+        });
+        let files = host.files.lock().unwrap().clone();
+        assert_eq!(files == base, !release, "released: {release}");
+    }
+}
+
+/// A profile already current is streamed as ever, held or not.
+#[test]
+fn nothing_is_held_without_a_migration() {
+    let host = MemHost::with_files(BTreeMap::new());
+    let dir = tempfile::tempdir().unwrap();
+    current_thread().block_on(async {
+        let profile = HostProfile::load(dir.path().to_path_buf(), host.clone())
+            .await
+            .unwrap();
+        let (image, stream) = profile.into_parts();
+        let _stream = tokio::spawn(stream);
+        image.hold_migration();
+        let _database = db::open_on_image(&image).await.unwrap();
+        assert!(!image.held());
+        image.flush().await.unwrap();
+    });
+    assert!(!host.log().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // One thread, two writers
 // ---------------------------------------------------------------------------

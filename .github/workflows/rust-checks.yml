@@ -104,13 +104,16 @@ jobs:
         # so a merged one is fixed forward, never edited. BASE_SHA was fetched
         # by the scope step; HEAD is the PR's merge commit, so migrations the
         # base gained since the branch point count as present on both sides.
+        # A PR that drops or combines old ones, as the schema READMEs allow,
+        # excludes those files here by name, so the exception is reviewed.
         if: github.event_name == 'pull_request' && github.base_ref != 'main'
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           changed="$(git diff --name-only --no-renames --diff-filter=MDT "$BASE_SHA" HEAD \
-            -- 'crates/eidola-schema/migrations/[0-9]*.sql')"
+            -- 'crates/eidola-schema/migrations/[0-9]*.sql' \
+            'crates/eidola-app-core/schema/migrations/[0-9]*.sql')"
           if [ -n "$changed" ]; then
             echo "::error::Merged migrations changed or removed; add a new migration instead:"
             echo "$changed"
