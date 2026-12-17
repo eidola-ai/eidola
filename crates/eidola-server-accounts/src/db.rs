@@ -7,10 +7,10 @@
 use std::time::SystemTime;
 
 use deadpool_postgres::{Object, Pool};
+use eidola_telemetry::trace::in_span;
 use uuid::Uuid;
 
 use crate::error::ServerError;
-use crate::telemetry::in_span;
 
 /// Log-safe rendering of a `tokio_postgres` error: its `Display` (a fixed
 /// string per error kind) plus the SQLSTATE when one exists. Never its
