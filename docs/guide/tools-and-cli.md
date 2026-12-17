@@ -31,6 +31,18 @@ Coding agents and similar tools resend a long, growing conversation on every req
 
 Requests under one key can be linked to each other by the server that answers them, just as one conversation's turns can ([Privacy guarantees](../privacy-guarantees.md)).
 
+### Requests a hosted model cannot answer
+
+Each of Eidola's hosted models renders a conversation in its own prompt format, and refuses one its format cannot express. The proxy checks a request against the same rules the model's server uses before it spends credits or sends anything, and refuses one the model would refuse with a `400` error naming the field in `param`. For example:
+
+- A `system` message after the first, on Qwen3.5 and Qwen3.8, which take one only first.
+- On Qwen3.5 and Qwen3.8, a conversation with no user message other than tool responses.
+- A replayed tool call whose `name` or `arguments` its model's format cannot read, such as `arguments` that are not a JSON object.
+- On DeepSeek, a conversation ending in an assistant message or made of one system message, a `null` `content` on a user or tool message (leave it out instead), and a message that spells the model's image placeholder.
+- `stop` on a model that takes no stop sequences, such as Qwen4-35B-A3B. Its answers are parsed from token IDs, so a stop sequence cannot cut them.
+- Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, only MiMo continues one.
+- `enable_thinking` or `reasoning_effort` set to anything other than the model's own setting. Each hosted model thinks at one fixed setting; a request naming that setting is answered, and the field is not sent.
+
 ### Keep the proxy on loopback (`127.0.0.1`)
 
 By default, the proxy listens only on `127.0.0.1` — meaning only programs running on the **same computer** can reach it.

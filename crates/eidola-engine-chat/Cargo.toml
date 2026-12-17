@@ -11,6 +11,9 @@ publish.workspace = true
 license = "AGPL-3.0-only"
 
 [dependencies]
+# The request JSON parser (`eidola_common::py_json`, re-exported as `json`), shared with
+# the prompt rules a node applies before it renders (`eidola_common::prompt_rules`).
+eidola-common = { path = "../eidola-common" }
 minijinja = { version = "3.1", default-features = false, features = ["adjacent_loop_items", "builtins", "macros", "loop_controls", "preserve_order"] }
 serde_json = "1"
 sha2 = "0.11"

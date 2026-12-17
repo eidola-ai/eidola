@@ -7,7 +7,11 @@
 //! outer chat-request construction ([`chat_completion_request_body`]), the
 //! wire contract shared by clients, the gateway and the inference nodes
 //! ([`engine_protocol`]: the prefix-cache key's shape and the weights
-//! header, and the cadence a node's stream is framed at), the traffic shape
+//! header, and the cadence a node's stream is framed at), which
+//! conversations each prompt format renders ([`prompt_rules`]: a node refuses
+//! by them before rendering, a client before paying) and the Python-semantics
+//! JSON a node reads a request with and its rules decode by ([`py_json`]),
+//! the traffic shape
 //! of a streamed response, its writer and its reader ([`stream_shape`]), the
 //! refund recovery key's wire form ([`refund_key`]), the public
 //! calendar issuer key windows are checked against ([`issuer_calendar`]), the
@@ -20,9 +24,12 @@
 //! and an engine deployment's config is read under the prefix it declares),
 //! and the embed-marker recognition rule shared between the
 //! markdown editor's embed plugin and app-core's upstream quote expansion
-//! ([`embed`]). It is intentionally lib-only, pure Rust, and float-free so
-//! `eidola-app-core`, `eidola-server-gateway`, `eidola-server-engine`, and
-//! tests can depend on it and compute identical results on any platform.
+//! ([`embed`]). It is intentionally lib-only and pure Rust, and its arithmetic
+//! is float-free, so `eidola-app-core`, `eidola-server-gateway`,
+//! `eidola-server-engine`, and tests can depend on it and compute identical
+//! results on any platform. ([`py_json`] holds a JSON number as Python does, a
+//! correctly rounded `f64` where the text has a fraction or exponent; it
+//! computes nothing with one.)
 //!
 //! # The dependency rule
 //!
@@ -146,6 +153,8 @@ pub mod model_reference;
 pub mod platform_config;
 pub mod platform_release;
 pub mod pricing;
+pub mod prompt_rules;
+pub mod py_json;
 pub mod refund_key;
 #[cfg(feature = "spend-credentials")]
 pub mod spend_credentials;

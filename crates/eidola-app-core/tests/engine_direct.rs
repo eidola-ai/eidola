@@ -261,6 +261,7 @@ fn a_turn_on_the_real_node_is_answered_directly() {
     let catalog = eidola_app_core::direct_engine::EngineCatalog {
         models: vec![eidola_app_core::direct_engine::EngineModel {
             sha256: hash,
+            architecture: "Qwen35Dense2B",
             context_length: 1_024,
             max_output_tokens: Some(16),
             output_budget_class: "standard",

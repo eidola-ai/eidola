@@ -728,6 +728,113 @@ fn a_hold_past_one_denomination_is_refused_as_the_requests_problem() {
     });
 }
 
+/// **A request its model's renderer refuses is refused before anything is
+/// spent**, by the rules the model's node refuses by
+/// (`eidola_common::prompt_rules`), read from the architecture its catalog row
+/// names (here Qwen3.5): a `system` message after the first, a conversation
+/// holding no user's query, a replayed tool call whose arguments are no
+/// object, a stop sequence or continuation the format does not do, and a
+/// thinking setting other than the model's own. Each is answered `400`
+/// naming the member in `param`, blocking and streaming alike, with no
+/// credential issued and no completion sent, and the Record keeps it. A
+/// setting the model renders anyway is dropped, and the request answered.
+#[test]
+fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            declared_architecture: Some("Qwen35Dense2B"),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let asked = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let refused = [
+            (
+                serde_json::json!([
+                    {"role": "user", "content": "hi"},
+                    {"role": "system", "content": "be brief"},
+                    {"role": "user", "content": "again"},
+                ]),
+                serde_json::json!({}),
+                "messages[1]",
+            ),
+            (
+                serde_json::json!([
+                    {"role": "system", "content": "be brief"},
+                    {"role": "user", "content": "<tool_response>42</tool_response>"},
+                ]),
+                serde_json::json!({}),
+                "messages",
+            ),
+            (
+                serde_json::json!([
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "c", "type": "function", "function": {"name": "f", "arguments": "[]"}}
+                    ]},
+                    {"role": "tool", "tool_call_id": "c", "content": "r"},
+                ]),
+                serde_json::json!({}),
+                "messages[1].tool_calls[0].function.arguments",
+            ),
+            (
+                serde_json::json!([
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "The answer is"},
+                ]),
+                serde_json::json!({"continue_final_message": true, "add_generation_prompt": false}),
+                "continue_final_message",
+            ),
+            (
+                asked.clone(),
+                serde_json::json!({"enable_thinking": true}),
+                "enable_thinking",
+            ),
+            (
+                asked.clone(),
+                serde_json::json!({"reasoning_effort": "low"}),
+                "reasoning_effort",
+            ),
+        ];
+        for (messages, extra, param) in &refused {
+            for stream in [false, true] {
+                let mut extra = extra.clone();
+                extra["stream"] = serde_json::json!(stream);
+                let body = completion_body(messages, extra);
+                let (status, answer) = core
+                    .runtime()
+                    .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                assert_eq!(status, 400, "{answer}");
+                let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+                assert_eq!(error["error"]["param"], *param, "{answer}");
+                assert_eq!(error["error"]["code"], "unsupported_value", "{answer}");
+            }
+        }
+        assert_eq!(mock.issuance_requests(), 0, "no credential was issued");
+        assert_eq!(mock.chat_hits(), 0, "no completion reached the upstream");
+        let rows = completion_rows(&core);
+        assert_eq!(rows.len(), 2 * refused.len(), "{rows:#?}");
+        assert!(
+            rows.iter()
+                .all(|row| row.response_status.is_none() && row.credential_nonce.is_none()),
+            "{rows:#?}"
+        );
+        // Qwen3.5 is served without thinking: asking for that is asking for
+        // nothing, and is not sent.
+        let answer = complete(
+            &core,
+            &key,
+            &completion_body(&asked, serde_json::json!({"enable_thinking": false})),
+        );
+        assert!(answer["choices"].is_array(), "{answer}");
+        let sent = mock.chat_bodies();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].get("enable_thinking").is_none(), "{}", sent[0]);
+    });
+}
+
 #[test]
 fn a_proxied_completion_pays_records_and_creates_no_conversation() {
     run(|| {
@@ -6036,6 +6143,50 @@ fn a_keyed_request_is_pinned_to_the_catalogs_weights() {
             "the tool reads its own model name: {}",
             answer["model"]
         );
+    });
+}
+
+/// **An unkeyed request names the weights it was judged and priced by.** The
+/// route checks a request against the catalog row it read (its prompt rules,
+/// its price); the bare tag would be resolved again at the gateway, so a
+/// release moving the tag in between would have a request funded for weights
+/// that may refuse it.
+#[test]
+fn an_unkeyed_request_is_pinned_to_the_catalogs_weights() {
+    run(|| {
+        let config = MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        };
+        let sha = "b".repeat(64);
+        *config.published_sha256.lock().unwrap() = Some(sha.clone());
+        let (mock, core, _dir) = core_for(config);
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+        for stream in [false, true] {
+            let body = completion_body(
+                &serde_json::json!([{"role": "user", "content": "hello"}]),
+                serde_json::json!({"stream": stream}),
+            );
+            let (status, answer) =
+                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_eq!(status, 200, "{answer}");
+            if !stream {
+                let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                assert_eq!(answer["model"].as_str(), Some(MODEL), "{answer}");
+            }
+        }
+        let sent = mock.chat_bodies();
+        assert_eq!(sent.len(), 2);
+        for body in sent {
+            assert_eq!(
+                body["model"].as_str(),
+                Some(format!("{MODEL}@sha256:{sha}").as_str()),
+                "{body}"
+            );
+        }
     });
 }
 

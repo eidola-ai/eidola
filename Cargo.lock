@@ -3332,6 +3332,7 @@ name = "eidola-engine-chat"
 version = "0.0.0"
 dependencies = [
  "aho-corasick",
+ "eidola-common",
  "flate2",
  "minijinja",
  "proptest",
@@ -3610,6 +3611,7 @@ dependencies = [
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry_sdk",
+ "proptest",
  "reqwest",
  "rustix 1.1.6",
  "rustls",

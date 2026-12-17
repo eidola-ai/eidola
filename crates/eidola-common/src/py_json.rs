@@ -23,9 +23,10 @@ use std::fmt::Write as _;
 /// CPython's default `sys.int_info.default_max_str_digits`.
 pub const PY_MAX_STR_DIGITS: usize = 4300;
 
-/// Maximum nesting depth accepted by [`parse`]. Deeper input is rejected
-/// rather than risking the stack.
-pub const MAX_DEPTH: usize = 256;
+/// Maximum nesting depth accepted by [`parse`]: the bound a node holds a request's
+/// encoded JSON to ([`crate::engine_protocol::MAX_ENCODED_JSON_DEPTH`]). Deeper input
+/// is rejected rather than risking the stack.
+pub const MAX_DEPTH: usize = crate::engine_protocol::MAX_ENCODED_JSON_DEPTH;
 
 /// A Python integer, kept as its canonical decimal digits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -311,6 +312,22 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+const NESTING_TOO_DEEP: &str = "nesting too deep";
+const LONE_SURROGATE: &str = "lone surrogate";
+
+impl ParseError {
+    /// Whether the text nests deeper than [`MAX_DEPTH`].
+    pub fn is_too_deep(&self) -> bool {
+        self.message == NESTING_TOO_DEEP
+    }
+
+    /// Whether the text escapes a UTF-16 surrogate without its pair (`"\ud800"`),
+    /// which a Rust string cannot hold.
+    pub fn is_lone_surrogate(&self) -> bool {
+        self.message == LONE_SURROGATE
+    }
+}
+
 /// Parses RFC 8259 JSON with Python value semantics.
 pub fn parse(text: &str) -> Result<Json, ParseError> {
     Parser::new(text, false).parse_document()
@@ -394,7 +411,7 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self, depth: usize) -> Result<Json, ParseError> {
         if depth >= MAX_DEPTH {
-            return self.err("nesting too deep");
+            return self.err(NESTING_TOO_DEEP);
         }
         match self.bytes.get(self.pos) {
             None => self.err("expecting value"),
@@ -542,16 +559,16 @@ impl<'a> Parser<'a> {
                                 // A high surrogate must pair with a low one;
                                 // Rust strings cannot hold a lone surrogate.
                                 if !self.text[self.pos..].starts_with("\\u") {
-                                    return self.err("lone surrogate");
+                                    return self.err(LONE_SURROGATE);
                                 }
                                 self.pos += 2;
                                 let second = self.parse_hex4()?;
                                 if !(0xdc00..0xe000).contains(&second) {
-                                    return self.err("lone surrogate");
+                                    return self.err(LONE_SURROGATE);
                                 }
                                 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
                             } else if (0xdc00..0xe000).contains(&first) {
-                                return self.err("lone surrogate");
+                                return self.err(LONE_SURROGATE);
                             } else {
                                 first
                             };
@@ -685,7 +702,7 @@ pub fn py_float_repr(x: f64) -> String {
 /// on the other side of `x`; the first length with a round-tripping candidate wins.
 /// Only the two decimals bracketing `x` can round-trip, because the set of decimals
 /// that read back as `x` is an interval containing `x`. Differentially tested against
-/// CPython (`tests/fixtures/float_repr_cases.json`).
+/// CPython (`eidola-engine-chat`'s `tests/float_repr.rs`).
 fn shortest_digits(x: f64) -> (String, i32) {
     for n in 1..=17usize {
         let sci = format!("{:.*e}", n - 1, x);
@@ -880,6 +897,53 @@ pub fn write_string(out: &mut String, s: &str, ensure_ascii: bool) {
     out.push('"');
 }
 
+/// The shared prompt rules ([`crate::prompt_rules`]) read the request as this tree
+/// holds it, the tree the node renders from.
+impl crate::prompt_rules::JsonView for Json {
+    fn kind(&self) -> crate::prompt_rules::JsonKind {
+        use crate::prompt_rules::JsonKind;
+        match self {
+            Json::Null => JsonKind::Null,
+            Json::Bool(b) => JsonKind::Bool(*b),
+            Json::Int(_) | Json::Float(_) => JsonKind::Number,
+            Json::Str(_) => JsonKind::String,
+            Json::Array(_) => JsonKind::Array,
+            Json::Object(_) => JsonKind::Object,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        Json::as_str(self)
+    }
+
+    fn as_array(&self) -> Option<&[Json]> {
+        Json::as_array(self)
+    }
+
+    fn get(&self, key: &str) -> Option<&Json> {
+        Json::get(self, key)
+    }
+
+    fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Int(i) => i.to_i128().and_then(|v| u64::try_from(v).ok()),
+            _ => None,
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        match self {
+            Json::Int(i) => i.digits == "0",
+            Json::Float(f) => *f == 0.0,
+            _ => false,
+        }
+    }
+
+    fn is_empty_object(&self) -> bool {
+        matches!(self, Json::Object(members) if members.is_empty())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,38 +969,6 @@ mod tests {
         for (x, expected) in cases {
             assert_eq!(py_float_repr(x), expected, "{x:e}");
         }
-    }
-
-    /// Every value in the CPython-generated fixture (`dev/gen_float_repr_cases.py`:
-    /// exact ties between shortest candidates, powers of two, the fixed/exponent
-    /// switch, subnormals, random bit patterns and decimals) prints exactly as
-    /// `float.__repr__` does.
-    #[test]
-    fn float_repr_matches_cpython() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/float_repr_cases.json"
-        );
-        let cases: Vec<(String, String)> =
-            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-        assert!(cases.len() > 10_000);
-        let mut failures = Vec::new();
-        for (bits, expected) in &cases {
-            let x = f64::from_bits(u64::from_str_radix(bits, 16).unwrap());
-            let got = py_float_repr(x);
-            if &got != expected {
-                failures.push(format!("{bits}: {got} != {expected}"));
-            }
-        }
-        assert!(
-            failures.is_empty(),
-            "{} of {} differ, e.g. {:?}",
-            failures.len(),
-            cases.len(),
-            &failures[..failures.len().min(5)]
-        );
-        // The tie that `{:e}` breaks the other way.
-        assert_eq!(py_float_repr(181703637716804.12), "181703637716804.12");
     }
 
     #[test]
