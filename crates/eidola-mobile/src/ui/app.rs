@@ -47,7 +47,9 @@ use super::stores::{self, Stores};
 use super::theme;
 use super::updates_view::UpdatesView;
 
-/// Confirms the bundle with its shell (`bundle.confirm`).
+/// Confirms the bundle with its shell (`bundle.confirm`). An error means
+/// nothing more can be kept in this session
+/// ([`crate::boot::BootError::ends_session`]); it is shown as a failed start.
 pub type Confirm = Box<dyn FnOnce() -> LocalBoxFuture<'static, Result<(), String>>>;
 
 /// What a successful boot hands the interface.
@@ -541,11 +543,17 @@ impl Render for AppView {
                     let this = cx.entity().downgrade();
                     window.on_next_frame(move |_, cx| {
                         this.update(cx, |this, cx| {
-                            this.confirm_task =
-                                Some(cx.spawn(async move |_, _| match confirm().await {
-                                    Ok(()) => log::info!("bundle confirmed after its first frame"),
-                                    Err(e) => log::error!("bundle.confirm failed: {e}"),
-                                }));
+                            this.confirm_task = Some(cx.spawn(async move |this, cx| {
+                                let Err(reason) = confirm().await else {
+                                    return;
+                                };
+                                log::error!("bundle.confirm failed: {reason}");
+                                this.update(cx, |this, cx| {
+                                    this.state = AppState::Failed(reason.into());
+                                    cx.notify();
+                                })
+                                .ok();
+                            }));
                         })
                         .ok();
                     });

@@ -37,6 +37,12 @@
 //!   keeps serving reads and writes in memory, but every later flush fails,
 //!   so no request can leave on state that will not survive. Reopening loads
 //!   whatever the host holds.
+//! - **A held migration.** A build on trial may be replaced by the one before
+//!   it, which cannot read a database this one migrated. A caller on trial
+//!   asks for [`ProfileImage::hold_migration`] before the database opens: a
+//!   migration's writes, and every write after them, then stay in memory
+//!   until [`ProfileImage::release`], and the host keeps the files as the
+//!   earlier build left them.
 //! - **One writer.** [`HostProfile::load`] takes the profile's lock
 //!   ([`crate::db::DbLock`]) before it reads anything, and the stream holds it
 //!   until its last write is applied, so a profile reopened in the same

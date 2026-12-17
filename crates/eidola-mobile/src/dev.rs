@@ -158,5 +158,5 @@ pub async fn seed(core: &AppCore, config: &DevConfig) -> Result<(), AppError> {
     if let Some(tint) = config.tint {
         core.set_time_of_day_tint(tint)?;
     }
-    core.flush_storage().await
+    Ok(())
 }

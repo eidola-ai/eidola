@@ -130,7 +130,7 @@ pub struct Stores {
 ///
 /// **It opens the database, not just the core.** `AppCore::new` takes the
 /// single-writer lock but fills its database cell lazily, so a schema this build
-/// refuses ("delete your dev database") would sail past this gate and surface
+/// refuses ("Update Eidola to open it") would sail past this gate and surface
 /// much later as a pane full of failed refreshes — the honest error, in the one
 /// place that cannot act on it. `AppCore::open_database` makes construction and
 /// validation one moment; see its docs for why running app-core's startup sweep

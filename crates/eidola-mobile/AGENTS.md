@@ -19,7 +19,7 @@
 - `Hello::check`: requires contract version >= 2 and all `REQUIRED_METHODS` first.
 - `socket.rs`: pull `tcp.receive` (<= 1/socket); buffered `tcp.send` (256 KiB, 1 in flight); drop/abort posts `tcp.close`; strip IPv6 brackets.
 - `boot.rs`: `prepare` runs hello, `HostProfile::load`, `AppCore::on_host`, `open_database`, `flush_storage`.
-- Confirmation: `bundle.confirm` runs only after `prepare` **and** first frame (`window.on_next_frame`); offline confirms, failures revert next launch.
+- Confirmation: `bundle.confirm` runs only after `prepare` **and** first frame (`window.on_next_frame`); offline confirms, failures revert next launch. On trial, a database migration stays in memory until confirmed (`ProfileImage::hold_migration`), so anything run between the two waits with `boot::settle`, never `flush_storage`.
 - Durability barrier: `files.*` writes/WAL syncs posted before a network call must finish before `tcp.connect` (`debug.syncLog`).
 
 ## Self-update trust boundary

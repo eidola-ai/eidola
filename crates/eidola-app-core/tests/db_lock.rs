@@ -235,7 +235,7 @@ fn a_refused_schema_surfaces_at_open_database_not_at_construction() {
     );
     let message = err.to_string();
     assert!(
-        message.contains("incompatible build") && message.contains("delete your dev database"),
+        message.contains("from before v0.1.0") && message.contains("move eidola.db"),
         "the message must be the one that says what to do: {message:?}"
     );
 
