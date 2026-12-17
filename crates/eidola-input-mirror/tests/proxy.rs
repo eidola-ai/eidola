@@ -292,8 +292,13 @@ impl<S: Store> Running<S> {
 
     /// Records the clean shutdown a serving proxy would, and checks the record.
     fn check(&self) -> anyhow::Result<Summary> {
+        self.check_nix(false)
+    }
+
+    /// [`Self::check`], requiring Nix substitution through the proxy if `nix`.
+    fn check_nix(&self, nix: bool) -> anyhow::Result<Summary> {
         self.proxy.stopped();
-        eidola_input_mirror::record::check(&self.record)
+        eidola_input_mirror::record::check(&self.record, nix)
     }
 
     fn events(&self) -> Vec<Event> {
@@ -1038,8 +1043,9 @@ async fn nix_read_write_fills_the_mirror_and_mirror_only_replays_it() {
         404
     );
     rw.proxy.drain().await;
-    let summary = rw.check().unwrap();
+    let summary = rw.check_nix(true).unwrap();
     assert_eq!((summary.absent, summary.misses.len()), (1, 0));
+    assert_eq!(summary.nix_requests, 3);
 
     files.down.store(true, Ordering::SeqCst);
     let mo = start_with(
@@ -1103,6 +1109,30 @@ async fn nix_nars_are_served_by_their_urls_and_missing_ones_are_misses() {
     );
     let error = mo.check().unwrap_err();
     assert!(error.to_string().contains("1 inputs"), "{error}");
+}
+
+#[tokio::test]
+async fn a_nix_job_whose_builds_bypassed_the_proxy_fails_its_check() {
+    let (_files, addr) = file_server().await;
+    let mirror = tempfile::tempdir().unwrap();
+    let rw = start_with(
+        Mode::ReadWrite,
+        DirStore::new(mirror.path()),
+        nix_upstreams(addr),
+    )
+    .await;
+    // Uploads and the cache info are not substitution.
+    assert_eq!(rw.get("/nix/nix-cache-info").await.status(), 200);
+    assert_eq!(
+        rw.get(&format!("/nix/upload/{STORE_HASH}.narinfo"))
+            .await
+            .status(),
+        404
+    );
+    rw.proxy.drain().await;
+    let error = rw.check_nix(true).unwrap_err().to_string();
+    assert!(error.contains("asked the proxy for nothing"), "{error}");
+    assert_eq!(rw.check_nix(false).unwrap().nix_requests, 0);
 }
 
 #[tokio::test]
