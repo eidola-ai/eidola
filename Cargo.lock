@@ -3246,6 +3246,7 @@ dependencies = [
  "axum",
  "deadpool-postgres",
  "eidola-schema",
+ "eidola-telemetry",
  "eidola-tls",
  "hex",
  "hmac 0.13.0",

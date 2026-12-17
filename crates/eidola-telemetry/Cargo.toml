@@ -17,7 +17,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "metrics", "logs"] }
-# `Metadata`, for the per-layer filters (`trace::spans_only`).
+# The per-layer filters (`trace::spans_only`) and `trace::in_span`.
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 serde = { version = "1", features = ["derive"] }

@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
+use eidola_telemetry::trace::in_span;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use tokio_postgres::config::SslMode;
@@ -450,9 +451,12 @@ where
 
 /// Retrieve all issuer keys that are still accepted (accept_until > now()),
 /// plus any future keys (issue_from > now()). Ordered by issue_from ASC.
-#[tracing::instrument(skip_all, name = "db.get_valid_issuer_keys", fields(otel.status_code))]
 pub async fn get_valid_issuer_keys(pool: &Pool) -> Result<Vec<IssuerKeyRow>, ServerError> {
-    crate::telemetry::span_result(
+    in_span(
+        tracing::info_span!(
+            "db.get_valid_issuer_keys",
+            otel.status_code = tracing::field::Empty
+        ),
         async {
             let client = checkout(pool).await?;
 
@@ -473,9 +477,9 @@ pub async fn get_valid_issuer_keys(pool: &Pool) -> Result<Vec<IssuerKeyRow>, Ser
                 })?;
 
             Ok(rows.iter().map(map_issuer_key_row).collect())
-        }
-        .await,
+        },
     )
+    .await
 }
 
 fn map_issuer_key_row(r: &tokio_postgres::Row) -> IssuerKeyRow {
@@ -494,13 +498,16 @@ fn map_issuer_key_row(r: &tokio_postgres::Row) -> IssuerKeyRow {
 /// `accept_until + retain_past_accept > now()`. The caller decides on its
 /// own clock whether the key is usable for what it wants
 /// (`credentials::key_usable`).
-#[tracing::instrument(skip_all, name = "db.get_issuer_key", fields(otel.status_code))]
 pub async fn get_issuer_key_by_hash(
     pool: &Pool,
     key_hash: &[u8],
     retain_past_accept: std::time::Duration,
 ) -> Result<Option<IssuerKeyRow>, ServerError> {
-    crate::telemetry::span_result(
+    in_span(
+        tracing::info_span!(
+            "db.get_issuer_key",
+            otel.status_code = tracing::field::Empty
+        ),
         async {
             let id = hex::encode(key_hash);
             let retain_secs = retain_past_accept.as_secs_f64();
@@ -523,9 +530,9 @@ pub async fn get_issuer_key_by_hash(
                 })?;
 
             Ok(row.as_ref().map(map_issuer_key_row))
-        }
-        .await,
+        },
     )
+    .await
 }
 
 /// One batch of nullifier pruning, in one statement, sent with its parameter
@@ -596,14 +603,17 @@ pub enum PruneBatch {
 /// margin that bounds every use of a key, so a nullifier outlives anything
 /// that could accept a spend of it. Needs only `SELECT` on `issuer_key` and
 /// `SELECT`, `DELETE` on `nullifier`.
-#[tracing::instrument(skip_all, name = "db.prune_nullifier_batch", fields(otel.status_code))]
 pub async fn prune_nullifier_batch(
     pool: &Pool,
     retired_before: SystemTime,
     from_block: u32,
     blocks: std::num::NonZeroU32,
 ) -> Result<PruneBatch, ServerError> {
-    crate::telemetry::span_result(
+    in_span(
+        tracing::info_span!(
+            "db.prune_nullifier_batch",
+            otel.status_code = tracing::field::Empty
+        ),
         async {
             let (from, count) = (i64::from(from_block), i64::from(blocks.get()));
             let client = checkout(pool).await?;
@@ -635,9 +645,9 @@ pub async fn prune_nullifier_batch(
                 pruned: row.get("pruned"),
                 next_block,
             })
-        }
-        .await,
+        },
     )
+    .await
 }
 
 /// One nullifier row to record: the issuer key id, the nullifier value, and
@@ -686,12 +696,15 @@ pub async fn record_nullifier(
 /// What the database sees is what one request is: its rows commit together.
 /// That discloses the request's input count and key set to whoever watches
 /// the database, never an amount (`docs/anonymous-credits.md` → What Postgres may hold).
-#[tracing::instrument(skip_all, name = "db.record_nullifiers", fields(otel.status_code))]
 pub async fn record_nullifiers(
     pool: &Pool,
     rows: &[NullifierRecord<'_>],
 ) -> Result<bool, ServerError> {
-    crate::telemetry::span_result(
+    in_span(
+        tracing::info_span!(
+            "db.record_nullifiers",
+            otel.status_code = tracing::field::Empty
+        ),
         async {
             let mut sorted: Vec<&NullifierRecord<'_>> = rows.iter().collect();
             sorted.sort_by(|a, b| (a.issuer_key_id, a.value).cmp(&(b.issuer_key_id, b.value)));
@@ -730,22 +743,25 @@ pub async fn record_nullifiers(
                 ServerError::Internal(format!("commit failed: {}", db_error_summary(&e)))
             })?;
             Ok(true)
-        }
-        .await,
+        },
     )
+    .await
 }
 
 /// Store a sealed refund token on an existing nullifier row. Only a
 /// [`SealedRefundToken`] is accepted: the CBOR token carries the refund
 /// amount and is never written to Postgres in the clear.
-#[tracing::instrument(skip_all, name = "db.store_refund_token", fields(otel.status_code))]
 pub async fn store_refund_token(
     pool: &Pool,
     issuer_key_id: &str,
     nullifier_value: &[u8],
     refund_token: &SealedRefundToken,
 ) -> Result<(), ServerError> {
-    crate::telemetry::span_result(
+    in_span(
+        tracing::info_span!(
+            "db.store_refund_token",
+            otel.status_code = tracing::field::Empty
+        ),
         async {
             let client = checkout(pool).await?;
 
@@ -764,9 +780,9 @@ pub async fn store_refund_token(
                 })?;
 
             Ok(())
-        }
-        .await,
+        },
     )
+    .await
 }
 
 /// Replace the sealed refund token on a nullifier row with `new`, **only if**
@@ -776,7 +792,6 @@ pub async fn store_refund_token(
 /// the provisional one final) exactly one wins, and the other sees it lost:
 /// under Postgres's row lock the loser re-checks its condition against the
 /// winner's row and matches nothing.
-#[tracing::instrument(skip_all, name = "db.replace_refund_token", fields(otel.status_code))]
 pub async fn replace_refund_token(
     pool: &Pool,
     issuer_key_id: &str,
@@ -784,7 +799,11 @@ pub async fn replace_refund_token(
     expected: &SealedRefundToken,
     new: &SealedRefundToken,
 ) -> Result<bool, ServerError> {
-    crate::telemetry::span_result(
+    in_span(
+        tracing::info_span!(
+            "db.replace_refund_token",
+            otel.status_code = tracing::field::Empty
+        ),
         async {
             let client = checkout(pool).await?;
             let replaced = client
@@ -806,21 +825,24 @@ pub async fn replace_refund_token(
                     ))
                 })?;
             Ok(replaced > 0)
-        }
-        .await,
+        },
     )
+    .await
 }
 
 /// Retrieve the sealed refund token stored for a nullifier. Returns `None` if
 /// the nullifier does not exist or no refund token has been stored yet; the
 /// caller opens what comes back ([`crate::credentials::open_refund_token`]).
-#[tracing::instrument(skip_all, name = "db.get_refund_token", fields(otel.status_code))]
 pub async fn get_refund_token(
     pool: &Pool,
     issuer_key_id: &str,
     nullifier_value: &[u8],
 ) -> Result<Option<SealedRefundToken>, ServerError> {
-    crate::telemetry::span_result(
+    in_span(
+        tracing::info_span!(
+            "db.get_refund_token",
+            otel.status_code = tracing::field::Empty
+        ),
         async {
             let client = checkout(pool).await?;
 
@@ -841,9 +863,9 @@ pub async fn get_refund_token(
             Ok(row
                 .and_then(|r| r.get::<_, Option<Vec<u8>>>("refund_token"))
                 .map(SealedRefundToken::from_stored))
-        }
-        .await,
+        },
     )
+    .await
 }
 
 #[cfg(test)]

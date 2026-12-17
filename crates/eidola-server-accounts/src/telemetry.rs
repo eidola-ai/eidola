@@ -20,15 +20,10 @@
 //! carry each account's request timing for no signal the counters below do
 //! not already give.
 //!
-//! Spans here and in `eidola-billing` are built with `tracing::info_span!`,
-//! which carries only the fields written in it, each from a fixed set.
-//! **Never `#[instrument]`:** it captures every function argument as a span
-//! field by default, which here would put account secrets, account ids and
-//! issuance digests into the attributes of a requested trace. [`in_span`]
-//! runs a fallible call in its span and reports failure there without
-//! logging it. A test holds both crates to this.
+//! `eidola_telemetry::trace` states how to add a span, here and in
+//! `eidola-billing`: never with `#[instrument]`, which would put account
+//! secrets, account ids and issuance digests into a requested trace.
 
-pub use eidola_billing::metrics::in_span;
 use eidola_common::env::Env;
 use eidola_telemetry::trace::ClientDirectedSampler;
 use opentelemetry::trace::TracerProvider as _;
@@ -337,6 +332,7 @@ mod tests {
     use tracing_subscriber::layer::SubscriberExt;
 
     use super::*;
+    use eidola_telemetry::trace::in_span;
 
     const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
 
@@ -560,86 +556,6 @@ mod tests {
                     attribute.key
                 );
             }
-        }
-    }
-
-    /// Uses of the `instrument` attribute in `source`, under any spelling: the
-    /// word anywhere outside a comment, except as the method that puts a
-    /// future in a span, so an import or a bare attribute counts too.
-    fn instrument_attributes(source: &str) -> Vec<&str> {
-        let word = |c: char| c.is_alphanumeric() || c == '_';
-        source
-            .lines()
-            .filter(|line| {
-                let code = line.split("//").next().unwrap_or_default();
-                code.match_indices("instrument").any(|(at, found)| {
-                    let (before, after) = (&code[..at], &code[at + found.len()..]);
-                    !before.ends_with(word) && !before.ends_with('.') && !after.starts_with(word)
-                })
-            })
-            .collect()
-    }
-
-    /// No span in this crate or in `eidola-billing`, whose store and Stripe
-    /// spans run inside this service's requests, captures arguments: both
-    /// build spans with `info_span!` and never with the attribute.
-    #[test]
-    fn no_span_captures_arguments() {
-        fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
-            for entry in std::fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    sources(&path, out);
-                } else if path.extension().is_some_and(|e| e == "rs") {
-                    let text = std::fs::read_to_string(&path).unwrap();
-                    out.push((path.display().to_string(), text));
-                }
-            }
-        }
-
-        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let mut files = Vec::new();
-        sources(&manifest.join("src"), &mut files);
-        sources(&manifest.join("../eidola-billing/src"), &mut files);
-        for span in ["db.get_account_by_id", "db.lock_checkout", "stripe.request"] {
-            assert!(
-                files.iter().any(|(_, text)| text.contains(span)),
-                "the scan reads no source with a `{span}` span"
-            );
-        }
-        for (path, text) in &files {
-            // The tests below spell the attribute out; stop before them.
-            let text = match path.ends_with("eidola-server-accounts/src/telemetry.rs") {
-                true => text.split("\nmod tests {").next().unwrap(),
-                false => text,
-            };
-            let found = instrument_attributes(text);
-            assert!(found.is_empty(), "{path}: {found:?}; use `in_span`");
-        }
-    }
-
-    #[test]
-    fn every_spelling_of_the_instrument_attribute_is_found() {
-        for attribute in [
-            "#[tracing::instrument]",
-            "#[tracing::instrument(skip_all)]",
-            "#[instrument]",
-            "#[instrument(skip(pool))]",
-            "    instrument,",
-            "use tracing::instrument;",
-            "use tracing::{info_span, instrument as traced};",
-            "#[cfg_attr(feature = \"otel\", tracing::instrument)]",
-        ] {
-            assert_eq!(instrument_attributes(attribute), [attribute]);
-        }
-        for other in [
-            "call.instrument(span.clone()).await",
-            "    .instrument(span)",
-            "use tracing::Instrument as _;",
-            "/// Never `#[instrument]`.",
-            "const COUNTER_instruments: usize = 1;",
-        ] {
-            assert!(instrument_attributes(other).is_empty(), "{other}");
         }
     }
 

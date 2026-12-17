@@ -6,12 +6,23 @@
 //! the header, the server's middleware installs the parent it returns on the
 //! request's root span, and [`ClientDirectedSampler`] carries the decision to
 //! every span beneath it. Nothing else marks a trace for export.
+//!
+//! # Adding a span
+//!
+//! Build it with `tracing::info_span!`, which carries only the fields written
+//! in it, and run a fallible call in it with [`in_span`]. **Never
+//! `#[instrument]`:** it captures every function argument as a span field by
+//! default, which on these servers would put account ids, secrets, nullifiers
+//! and spend proofs into a requested trace. Its `err` option reports failure
+//! by logging every failed call. A test here holds the gateway, the account
+//! service and `eidola-billing` to this.
 
 use opentelemetry::KeyValue;
 use opentelemetry::trace::{
     Link, SpanContext, SpanId, SpanKind, TraceContextExt, TraceFlags, TraceId, TraceState,
 };
 use opentelemetry_sdk::trace::{SamplingDecision, SamplingResult, ShouldSample};
+use tracing::Instrument as _;
 
 /// The per-layer filter for an OpenTelemetry trace layer: spans pass, events
 /// do not.
@@ -24,6 +35,27 @@ use opentelemetry_sdk::trace::{SamplingDecision, SamplingResult, ShouldSample};
 /// `otel.status_code` field instead.
 pub fn spans_only() -> tracing_subscriber::filter::FilterFn<fn(&tracing::Metadata<'_>) -> bool> {
     tracing_subscriber::filter::FilterFn::new(|metadata| metadata.is_span())
+}
+
+/// Runs `call` in `span`, and marks `span` failed when `call` returns an error.
+///
+/// The span is built by the caller and must declare `otel.status_code` as
+/// [`tracing::field::Empty`]: `tracing` records only declared fields. The
+/// status is recorded on that span's own handle, never on
+/// [`tracing::Span::current`], which is the enclosing span whenever the
+/// subscriber's filter turns this one off: a failed query would then fail
+/// the request it ran in. Nothing is logged: a line for every failed call
+/// would be a per-request record whenever the failure is one.
+pub async fn in_span<T, E>(
+    span: tracing::Span,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    debug_assert!(span.is_disabled() || span.has_field("otel.status_code"));
+    let result = call.instrument(span.clone()).await;
+    if result.is_err() {
+        span.record("otel.status_code", "error");
+    }
+    result
 }
 
 /// Sampler that records every span in process and exports only those whose
@@ -323,5 +355,84 @@ mod tests {
             &[],
         );
         assert_eq!(result.decision, SamplingDecision::RecordAndSample);
+    }
+
+    /// Uses of the `instrument` attribute in `source`, under any spelling: the
+    /// word anywhere outside a comment, except as the method that puts a
+    /// future in a span, so an import or a bare attribute counts too.
+    fn instrument_attributes(source: &str) -> Vec<&str> {
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        source
+            .lines()
+            .filter(|line| {
+                let code = line.split("//").next().unwrap_or_default();
+                code.match_indices("instrument").any(|(at, found)| {
+                    let (before, after) = (&code[..at], &code[at + found.len()..]);
+                    !before.ends_with(word) && !before.ends_with('.') && !after.starts_with(word)
+                })
+            })
+            .collect()
+    }
+
+    /// No span on the gateway or the account service captures arguments,
+    /// `eidola-billing`'s included, whose store and Stripe spans run inside
+    /// the account service's requests: all three build spans with
+    /// `info_span!` and never with the attribute.
+    #[test]
+    fn no_server_span_captures_arguments() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    out.push((path.display().to_string(), text));
+                }
+            }
+        }
+
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for (name, span) in [
+            ("eidola-server-gateway", "db.record_nullifiers"),
+            ("eidola-server-accounts", "db.get_account_by_id"),
+            ("eidola-billing", "stripe.request"),
+        ] {
+            let mut files = Vec::new();
+            sources(&crates.join(name).join("src"), &mut files);
+            assert!(
+                files.iter().any(|(_, text)| text.contains(span)),
+                "the scan reads no `{name}` source with a `{span}` span"
+            );
+            for (path, text) in &files {
+                let found = instrument_attributes(text);
+                assert!(found.is_empty(), "{path}: {found:?}; use `in_span`");
+            }
+        }
+    }
+
+    #[test]
+    fn every_spelling_of_the_instrument_attribute_is_found() {
+        for attribute in [
+            "#[tracing::instrument]",
+            "#[tracing::instrument(skip_all)]",
+            "#[instrument]",
+            "#[instrument(skip(pool))]",
+            "    instrument,",
+            "use tracing::instrument;",
+            "use tracing::{info_span, instrument as traced};",
+            "#[cfg_attr(feature = \"otel\", tracing::instrument)]",
+        ] {
+            assert_eq!(instrument_attributes(attribute), [attribute]);
+        }
+        for other in [
+            "call.instrument(span.clone()).await",
+            "    .instrument(span)",
+            "use tracing::Instrument as _;",
+            "/// Never `#[instrument]`.",
+            "const COUNTER_instruments: usize = 1;",
+        ] {
+            assert!(instrument_attributes(other).is_empty(), "{other}");
+        }
     }
 }

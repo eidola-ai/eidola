@@ -1053,12 +1053,15 @@ impl EngineRouter {
     /// stream with its usage (`protocol::engine_request_body`). Every attempt is
     /// counted by its outcome (`engine.dispatch.attempts`), and a request no
     /// engine took as `none_available`.
-    #[tracing::instrument(skip_all, name = "engine.chat_stream", fields(otel.status_code))]
     pub async fn send_stream(
         &self,
         request: &ValidatedRequest,
     ) -> Result<mpsc::Receiver<Result<BackendStreamEvent, ServerError>>, ServerError> {
-        crate::telemetry::span_result(self.dispatch(request).await)
+        let span = tracing::info_span!(
+            "engine.chat_stream",
+            otel.status_code = tracing::field::Empty
+        );
+        eidola_telemetry::trace::in_span(span, self.dispatch(request)).await
     }
 
     async fn dispatch(
