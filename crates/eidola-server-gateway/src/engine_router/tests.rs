@@ -1042,6 +1042,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap(),
         [0u8; 32],
@@ -1649,7 +1650,13 @@ fn catalog_model() -> Model {
 async fn placement_reads_the_schemas_table() {
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    let pool = crate::db::create_pool(&url, None, crate::db::test_ssl_cert().as_deref()).unwrap();
+    let pool = crate::db::create_pool(
+        &url,
+        None,
+        crate::db::test_ssl_cert().as_deref(),
+        eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+    )
+    .unwrap();
     let model = format!("placement-test-{}", uuid::Uuid::new_v4());
     let client = pool.get().await.unwrap();
     for (url, enabled) in [("https://b.test", true), ("https://a.test", false)] {
@@ -2164,6 +2171,7 @@ fn paying_state(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap(),
         [0u8; 32],
@@ -3307,4 +3315,104 @@ async fn a_shutdown_ends_and_settles() {
     assert_eq!(credits, CREDITS - fee, "charged the fee alone");
     assert_eq!(unsettled, 0);
     assert!(c.chats().is_empty(), "no engine was asked");
+}
+
+/// What `GET /v1/models` on `state` says of the model `sha256`, with the
+/// response's `Cache-Control`; every other listed model is asserted
+/// unavailable, since no engine serves it here.
+async fn listed_availability(state: &crate::AppState, sha256: &str) -> String {
+    let response = crate::handlers::list_models(State(state.clone()))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CACHE_CONTROL],
+        "no-store",
+        "availability is live state"
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let listing: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut found = None;
+    for model in listing["data"].as_array().unwrap() {
+        let availability = model["availability"].as_str().unwrap().to_string();
+        if model["sha256"] == sha256 {
+            found = Some(availability);
+        } else {
+            assert_eq!(availability, "unavailable", "{}", model["sha256"]);
+        }
+    }
+    found.expect("a model with no engine is still listed")
+}
+
+/// **The listing's availability follows the router's live state**, and the
+/// model stays listed whatever it is: unavailable until an engine for it is
+/// placed and verified; available while any one of its engines takes
+/// traffic (failover); unavailable when none does, and again once one
+/// recovers; unavailable when placement removes its last engine.
+#[tokio::test]
+async fn the_model_listing_follows_placement_and_engine_health() {
+    let sha256: &'static str = crate::models::MODEL_CATALOG
+        .iter()
+        .find(|row| !row.lifecycle.is_retired())
+        .unwrap()
+        .sha256;
+    let identity = || Identity {
+        model: sha256,
+        weights: sha256,
+        ..Identity::of(MODEL_A)
+    };
+    let engines = [engine(identity()).await, engine(identity()).await];
+    let refs: Vec<&Engine> = engines.iter().collect();
+    let router = router_for(
+        &refs,
+        vec![EngineModel::fixture(
+            pinned(sha256, sha256),
+            vec![(DEPLOYMENT_A.into(), pin(MEASUREMENT_A, None))],
+        )],
+    );
+    let state = paying_state(&router, crate::credentials::tests::Cache::new(), None);
+    let rows: Vec<EnginePlacementRow> = engines
+        .iter()
+        .map(|e| e.row(sha256, DEPLOYMENT_A))
+        .collect();
+
+    // No placement, then placed but not yet verified.
+    assert_eq!(listed_availability(&state, sha256).await, "unavailable");
+    router.apply_placement(&rows[..1]).await;
+    assert_eq!(listed_availability(&state, sha256).await, "unavailable");
+
+    // A single deployed engine, verified.
+    router.probe_due().await;
+    assert_eq!(listed_availability(&state, sha256).await, "available");
+
+    // A second engine; the first fails its probe and opens. The model is
+    // still served, by the other.
+    router.apply_placement(&rows).await;
+    router.probe_due().await;
+    engines[0].state.healthy.store(false, Ordering::Relaxed);
+    router.probe_due().await;
+    assert!(!upstream(&router, sha256, &engines[0].base_url).routable());
+    assert_eq!(listed_availability(&state, sha256).await, "available");
+    router.send(&request(sha256, None, true)).await.unwrap();
+
+    // Neither takes traffic: unavailable, and a request is refused.
+    engines[1].state.healthy.store(false, Ordering::Relaxed);
+    router.probe_due().await;
+    assert_eq!(listed_availability(&state, sha256).await, "unavailable");
+    assert!(is_unavailable(
+        &router.send(&request(sha256, None, true)).await
+    ));
+
+    // Recovery: once its backoff has passed, a passing probe lets one back
+    // in (half-open), and the model is available again.
+    engines[1].state.healthy.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    router.probe_due().await;
+    assert_eq!(listed_availability(&state, sha256).await, "available");
+
+    // Placement removes every engine: listed, unavailable.
+    router.apply_placement(&[]).await;
+    assert_eq!(listed_availability(&state, sha256).await, "unavailable");
 }

@@ -62,6 +62,17 @@ space-regenerating = Regenerating…
 # TRANSLATORS: $model is the selection exactly as it was saved, an id rather
 # than a display name. Leave it verbatim; it is what the reader looks for.
 space-error-model-unavailable = { $model } is no longer offered by its backend, and nothing will answer in its place. Nothing was sent and nothing was charged — pick a different model, then try again.
+
+# Shown in the conversation's recovery notice when the model this turn would
+# have used is still offered by its backend, but nothing is serving it at the
+# moment (an Eidola model whose engines are all down or restarting). The turn
+# was refused before anything was sent or charged, and no other model answered.
+# Unlike a model that is no longer offered, this passes: trying again later can
+# work, and so can picking a different model.
+# TRANSLATORS: $model is the selection exactly as it was saved, an id rather
+# than a display name. Leave it verbatim.
+space-error-model-not-serving = { $model } is unavailable right now: nothing is serving it, and nothing will answer in its place. Nothing was sent and nothing was charged — try again in a little while, or pick a different model.
+
 # Shown in the conversation's recovery notice when a request's worst-case cost
 # is more than this app pays for one request, so that request was refused
 # before it was sent or charged. It is not a balance problem — adding credit

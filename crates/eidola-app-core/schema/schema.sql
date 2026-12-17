@@ -489,16 +489,17 @@ CREATE TABLE attestation (
     created_at  INTEGER NOT NULL
 );
 
+-- An attested connection a response arrived on, written by the transport's
+-- recorder the first time a response names it: the attestation its
+-- handshake passed, which every request it carried links to.
 CREATE TABLE connection (
     id                TEXT PRIMARY KEY,        -- UUIDv7
-    provider_id       TEXT NOT NULL REFERENCES provider(id),
-    base_url          TEXT NOT NULL,
+    base_url          TEXT NOT NULL,           -- the origin it was opened to
     transport         TEXT NOT NULL CHECK (transport IN (
                           'tor', 'clearnet', 'ohttp', 'socks5h'
                       )),
     attestation_hash  TEXT REFERENCES attestation(hash),
     opened_at         INTEGER NOT NULL,
-    closed_at         INTEGER,
     created_at        INTEGER NOT NULL
 );
 
@@ -1227,7 +1228,10 @@ CREATE TABLE context_assembly_action (
 );
 
 -- ============================================================
--- Request: raw HTTP request/response pairs
+-- Request: raw HTTP request/response pairs — every request this app
+-- sends, written by the transport (`transport::record`) before it
+-- leaves and finished when its exchange ends; and a proxied completion
+-- refused before anything was sent (no origin, no transport).
 -- ============================================================
 CREATE TABLE request (
     id                TEXT PRIMARY KEY,        -- UUIDv7
@@ -1235,7 +1239,7 @@ CREATE TABLE request (
     action_id         TEXT REFERENCES action(id),
 
     method            TEXT NOT NULL,
-    path              TEXT NOT NULL,
+    path              TEXT NOT NULL,           -- with its query
     request_headers   TEXT,
     request_body      BLOB,
 
@@ -1261,6 +1265,11 @@ CREATE TABLE request (
     -- addressed to a configured backend). A request that spent a credential
     -- spent one of this backend's.
     backend_id        TEXT REFERENCES backend(id),
+
+    -- Where it went: `scheme://host[:port]` and the route it took (as
+    -- `connection.transport`). NULL for a refusal nothing was sent for.
+    origin            TEXT,
+    transport         TEXT,
 
     FOREIGN KEY (backend_id, credential_nonce) REFERENCES credential(backend_id, nonce)
 );

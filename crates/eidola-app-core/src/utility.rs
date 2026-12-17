@@ -9,10 +9,9 @@
 //! runner genuinely free, while an `eidola` reference spends and settles a
 //! credential exactly like a turn's round would.
 //!
-//! What a chore is **not**: no actions, no context assembly, no request rows,
-//! no attestation records. (For an `eidola` chore the per-handshake attestation
-//! still *happens* — it is simply not recorded, since there is no action to
-//! hang the forensic trail from.)
+//! What a chore is **not**: no actions and no context assembly. Its request is
+//! in the Record like every other (`crate::transport::record`), attached to no
+//! action, with the backend and the credential it spent.
 //!
 //! # The two-phase seam
 //!
@@ -244,8 +243,7 @@ impl Inner {
                 Ok(UtilityRoute {
                     client: self
                         .external_client(backend, crate::ExternalPurpose::Completion)
-                        .await?
-                        .client,
+                        .await?,
                     base_url,
                     wire_model: target.model.clone(),
                     pricing: None,
@@ -262,9 +260,7 @@ impl Inner {
                     Some(backend),
                     &backends::network(&conn).await?,
                 )?;
-                // No attestation observer: the handshake is still verified,
-                // but a chore call writes no rows to hang a record from.
-                let client = self.build_client(&eidola, None).await?;
+                let client = self.build_client(&eidola).await?;
                 // A direct engine says which weights it serves, listed from
                 // this build's catalog as its gateway would list them.
                 let (models, engine) = match eidola.role {
@@ -276,20 +272,20 @@ impl Inner {
                         (self.engine_listing(&route), Some(route))
                     }
                 };
-                // A chore's model reference goes stale exactly as a turn's
-                // does, and takes the same refusal (see
-                // [`AppError::ModelUnavailable`]). What each chore then does
+                // A chore's model reference goes stale, or finds nothing
+                // serving it, exactly as a turn's does, and takes the same
+                // refusal (see [`AppError::ModelUnavailable`] and
+                // [`AppError::ModelNotServing`]). What each chore then does
                 // with it is its own doctrine — the router degrades and lets
                 // the post through, unrefined, rather than routing through
                 // some other model.
                 // Matched as the gateway resolves the reference: a digest
                 // by hash, a tag by the row it names.
-                let entry =
-                    crate::find_catalog_entry(&models.data, &target.model).ok_or_else(|| {
-                        AppError::ModelUnavailable {
-                            model: target.canonical.clone(),
-                        }
-                    })?;
+                let entry = crate::catalog_entry_for_new_work(
+                    &models.data,
+                    &target.model,
+                    &target.canonical,
+                )?;
                 let reasoning_room = (entry.declared_budget_class()
                     == Some(crate::OutputBudgetClass::Reasoning))
                 .then(|| {
@@ -415,7 +411,9 @@ impl Inner {
         });
         let mut request = route
             .client
-            .post(format!("{}/v1/chat/completions", route.base_url));
+            .post(format!("{}/v1/chat/completions", route.base_url))
+            .record_backend(&target.backend.id)
+            .record_credential(spend.as_ref().map(|spend| spend.first_nonce().to_string()));
         if whole.streams() {
             body["stream"] = true.into();
             request = request.header("Accept", "text/event-stream");

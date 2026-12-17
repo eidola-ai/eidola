@@ -45,11 +45,7 @@ async fn fixture() -> Fixture {
     ))
     .await
     .unwrap();
-    root.batch_execute(include_str!(
-        "../../eidola-server-gateway/schema/schema.sql"
-    ))
-    .await
-    .unwrap();
+    root.batch_execute(eidola_schema::SCHEMA).await.unwrap();
     let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
     config.options(format!("-c search_path={schema}"));
     let pool = Pool::builder(Manager::new(config, tls))

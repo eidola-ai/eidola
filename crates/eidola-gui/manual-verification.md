@@ -77,7 +77,7 @@ The other AppKit surface no test platform reaches: it is an `NSAlert` presented 
 37. The same line is on stderr either way, so a terminal launch is legible without the dialog.
 38. **No crash report.** The failure this replaced was a `panic_cannot_unwind` inside AppKit's `applicationDidFinishLaunching:` — SIGABRT, exit 134, and macOS's "Eidola quit unexpectedly" report. If you see that report, the construction has moved back inside `Application::run`.
 39. An ordinary launch with nothing else holding the database is unchanged: no dialog, no extra window, the usual first window.
-40. **A refused schema reaches the same dialog.** Hard to stage by hand — turso keeps `user_version` in the WAL, so patching the `.db` header does nothing — so this one is normally taken on trust from `a_refused_schema_surfaces_at_open_database_not_at_construction`. If you do end up with a database from an older build (a `git checkout` across a `LATEST_VERSION` bump), the launch must show "Eidola can't start" quoting the "delete your dev database" message, **not** a window full of failed panes.
+40. **A refused schema reaches the same dialog.** Hard to stage by hand — turso keeps `user_version` in the WAL, so patching the `.db` header does nothing — so this one is normally taken on trust from `a_refused_schema_surfaces_at_open_database_not_at_construction`. If you do end up with a database the build refuses (one from before v0.1.0, or from a newer build), the launch must show "Eidola can't start" quoting the refusal, **not** a window full of failed panes.
 
 ## Settings → Network against the real network
 

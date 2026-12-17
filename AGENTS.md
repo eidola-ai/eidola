@@ -9,6 +9,7 @@ Eidola is a privacy-preserving AI chat system: an OpenAI-compatible gateway and 
 | App core (chat path, sub-spaces, wallet, local DB, local models, proxy, IPC, Tor/SOCKS) | `crates/eidola-app-core/AGENTS.md` |
 | Gateway (endpoints, issuance, TEE pins, routing, **anonymous-credits review checklist**) | `crates/eidola-server-gateway/AGENTS.md` |
 | Account service (accounts, issuance authorizations, webhooks), billing library & worker/support CLI | `crates/eidola-server-accounts/AGENTS.md`, `crates/eidola-billing/AGENTS.md`, `crates/eidola-billing-worker/AGENTS.md` |
+| Server Postgres schema & migrations | `crates/eidola-schema/README.md` |
 | Desktop GUI (`gpui`, state doctrine, a11y, localization) | `crates/eidola-gui/AGENTS.md`, `crates/eidola-gui/STATE.md` |
 | Markdown editor & standalone notepad | `crates/gpui-markdown-editor/AGENTS.md`, `crates/eidola-notepad/AGENTS.md` |
 | CLI (IPC client mode, commands, Linux systemd service) | `crates/eidola-cli/AGENTS.md` |
@@ -39,7 +40,8 @@ Prerequisites: `rustup`, `direnv`, `docker`. Run `just` (`just --list`) for all 
 ## Workspace invariants
 
 - **Shared core & single-writer DB:** Desktop GUI, CLI, and mobile link `eidola-app-core` directly (no FFI). `AppCore::new` holds an exclusive `flock` on the local DB; the GUI or foreground headless host serves IPC + local proxy; ordinary CLI commands never fall back to owning the profile.
-- **Fresh-start local DB (no migrations):** Edit `crates/eidola-app-core/schema/schema.sql` and bump `LATEST_VERSION` in `db.rs`; other versions are refused. Turso defaults `foreign_keys` OFF — `db::connect()` enables it per connection.
+- **Local DB migrations:** `crates/eidola-app-core/schema/schema.sql` is the baseline a new database starts from. Since v0.1.0, every change to it also adds a numbered migration in `schema/migrations/` (never edit the anchor `0000_v0.1.0.sql`), applied on open. Turso defaults `foreign_keys` OFF — `db::connect()` enables it per connection.
+- **Live server schema (`crates/eidola-schema`):** Old and new binaries share the database during rollouts. Change `schema.sql` only together with a migration beside it, and defer contract steps until no running binary needs the old shape (README). Procedures go into binaries; invariants stay in the schema.
 - **Shared contracts (`eidola-common`):** Pricing, outer chat request schema, issuer calendar, engine protocol, traffic shaping, `models/` catalog parsing, spend credentials, and `EIDOLA_ENV_PREFIX` env reading live in `eidola-common` for bit-identical cross-boundary behavior. Only add deps already in every consumer's graph.
 - **Anonymous-credit doctrine:** Every change to credentials, billing, wallet, or charging code MUST satisfy the review checklist in `crates/eidola-server-gateway/AGENTS.md` and keep `docs/anonymous-credits.md` accurate.
 - **Chat-path harness:** Any change to `eidola-app-core`'s chat path MUST extend `tests/chat_path.rs` and the exit-point table in `tests/bus.rs`.

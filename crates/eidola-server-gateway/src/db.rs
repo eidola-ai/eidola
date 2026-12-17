@@ -1,13 +1,14 @@
 //! Database connection pool and query helpers.
 
-use std::time::SystemTime;
-
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use tokio_postgres::config::SslMode;
+use tokio_postgres::types::Type;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::credentials::SealedRefundToken;
@@ -21,11 +22,35 @@ use crate::error::ServerError;
 // trusted through `DATABASE_SSL_CERT`, which is how a local development
 // database and the test database are reached (`scripts/dev-postgres-tls.sh`).
 
-/// Create a connection pool from a PostgreSQL connection string.
+/// Create a connection pool of at most `max_size` connections from a
+/// PostgreSQL connection string.
 pub fn create_pool(
     database_url: &str,
     database_password: Option<&str>,
     database_ssl_cert: Option<&str>,
+    max_size: NonZeroUsize,
+) -> Result<Pool, String> {
+    // `Verified` issues a cheap liveness check before handing a connection
+    // out of the pool. It costs one round trip per checkout, and keeps a
+    // socket the server has dropped (a managed database's resize, failover
+    // or idle timeout) from being handed to a request. Nothing else relies
+    // on it: readiness runs its own query (`handlers::ready`).
+    build_pool(
+        database_url,
+        database_password,
+        database_ssl_cert,
+        max_size,
+        RecyclingMethod::Verified,
+    )
+}
+
+/// [`create_pool`] with the recycling policy named.
+pub(crate) fn build_pool(
+    database_url: &str,
+    database_password: Option<&str>,
+    database_ssl_cert: Option<&str>,
+    max_size: NonZeroUsize,
+    recycling_method: RecyclingMethod,
 ) -> Result<Pool, String> {
     let mut pg_config = parse_database_url(database_url)?;
     let tls = tls_connector(database_ssl_cert)?;
@@ -34,19 +59,48 @@ pub fn create_pool(
         pg_config.password(database_password);
     }
 
-    // `Verified` issues a cheap liveness check before handing a connection
-    // out of the pool. It costs one round trip per checkout, and keeps a
-    // socket the server has dropped (a managed database's resize, failover
-    // or idle timeout) from being handed to a request.
-    let manager_config = ManagerConfig {
-        recycling_method: RecyclingMethod::Verified,
-    };
-    let manager = Manager::from_config(pg_config, tls, manager_config);
-
+    let manager = Manager::from_config(pg_config, tls, ManagerConfig { recycling_method });
     Pool::builder(manager)
-        .max_size(8)
+        .max_size(max_size.get())
         .build()
         .map_err(|e| format!("failed to build connection pool: {}", e))
+}
+
+/// Check a connection out of `pool`, recording how long that took
+/// (`db.pool.checkout.duration`): the wait for a free slot, plus a new
+/// connection's handshake or a pooled one's recycling check.
+pub async fn checkout(pool: &Pool) -> Result<Object, ServerError> {
+    timed(pool.get(), crate::telemetry::metrics::db_pool_checkout)
+        .await
+        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))
+}
+
+/// Await a pool checkout, recording its duration through `record` exactly
+/// once: as `ok` or `error` when it returns, or as `canceled` when it is
+/// dropped first (a deadline, such as readiness's, gave up waiting), so the
+/// waits that fail readiness are counted too.
+async fn timed<T, E>(
+    get: impl std::future::Future<Output = Result<T, E>>,
+    record: fn(Duration, &'static str),
+) -> Result<T, E> {
+    struct Timer {
+        started: Instant,
+        record: fn(Duration, &'static str),
+        outcome: &'static str,
+    }
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            (self.record)(self.started.elapsed(), self.outcome);
+        }
+    }
+    let mut timer = Timer {
+        started: Instant::now(),
+        record,
+        outcome: "canceled",
+    };
+    let result = get.await;
+    timer.outcome = if result.is_ok() { "ok" } else { "error" };
+    result
 }
 
 /// Parse a connection string into a configuration that requires TLS.
@@ -146,8 +200,9 @@ fn db_error_summary(e: &tokio_postgres::Error) -> String {
 }
 
 /// Verify that this server's wall clock and the database's wall clock
-/// agree to within `max_skew`. Returns the measured absolute drift on
-/// success. Errors if the query fails or the drift exceeds `max_skew`.
+/// agree to within `max_skew`. Returns the earlier of the two readings it
+/// compared, an instant both clocks agree has passed. Errors if the query
+/// fails or the drift exceeds `max_skew`.
 ///
 /// The check brackets `SELECT clock_timestamp()` between two
 /// `SystemTime::now()` reads on the server and compares the database
@@ -163,13 +218,12 @@ fn db_error_summary(e: &tokio_postgres::Error) -> String {
 pub async fn check_clock_skew(
     pool: &Pool,
     max_skew: std::time::Duration,
-) -> Result<std::time::Duration, ServerError> {
+) -> Result<SystemTime, ServerError> {
     use crate::telemetry::metrics;
 
-    let client = pool.get().await.map_err(|e| {
+    let client = checkout(pool).await.inspect_err(|_| {
         metrics::DB_CLOCK_SKEW_CHECK_FAILURES
             .add(1, &[opentelemetry::KeyValue::new("reason", "pool")]);
-        ServerError::Internal(format!("db pool error: {e}"))
     })?;
 
     let t1 = SystemTime::now();
@@ -210,7 +264,7 @@ pub async fn check_clock_skew(
     }
 
     tracing::debug!("db clock check: {direction} server by {drift:?}");
-    Ok(drift)
+    Ok(db_time.min(server_mid))
 }
 
 /// Spawn a background task that issues `SELECT 1` against the pool on a
@@ -227,7 +281,7 @@ pub fn spawn_keepalive(pool: Pool, interval: std::time::Duration) {
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            match pool.get().await {
+            match checkout(&pool).await {
                 Ok(client) => {
                     if let Err(e) = client.execute("SELECT 1", &[]).await {
                         tracing::warn!("db keepalive query failed: {e}");
@@ -263,10 +317,7 @@ pub const MAX_ENGINE_PLACEMENT_ROWS: i64 = 256;
 /// does not disturb this one: the table is shared by every gateway version
 /// running against the database, and grows additively.
 pub async fn get_engine_placement(pool: &Pool) -> Result<Vec<EnginePlacementRow>, ServerError> {
-    let client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
+    let client = checkout(pool).await?;
 
     let rows = client
         .query(
@@ -325,10 +376,7 @@ pub async fn insert_issuer_key_checked<F>(
 where
     F: FnOnce(&[IssuerKeyRow]) -> Result<Option<IssuerKeyRow>, ServerError>,
 {
-    let mut client = pool
-        .get()
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
+    let mut client = checkout(pool).await?;
 
     let tx = client
         .build_transaction()
@@ -406,10 +454,7 @@ where
 pub async fn get_valid_issuer_keys(pool: &Pool) -> Result<Vec<IssuerKeyRow>, ServerError> {
     crate::telemetry::span_result(
         async {
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
+            let client = checkout(pool).await?;
 
             let rows = client
                 .query(
@@ -459,10 +504,7 @@ pub async fn get_issuer_key_by_hash(
         async {
             let id = hex::encode(key_hash);
             let retain_secs = retain_past_accept.as_secs_f64();
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
+            let client = checkout(pool).await?;
 
             let row = client
                 .query_opt(
@@ -486,38 +528,113 @@ pub async fn get_issuer_key_by_hash(
     )
 }
 
-/// Delete the nullifiers of every key retired at least `retain_past_accept`
-/// ago (`accept_until + retain_past_accept < now()`). Returns how many were
-/// deleted.
+/// One batch of nullifier pruning, in one statement, sent with its parameter
+/// types so that a batch is one exchange with no separate prepare.
 ///
-/// Called with `credentials::RETENTION_PAST_ACCEPT`, the same margin that
-/// bounds every use of a key, so a nullifier outlives anything that could
-/// accept a spend of it.
-#[tracing::instrument(skip_all, name = "db.prune_expired_nullifiers", fields(otel.status_code))]
-pub async fn prune_expired_nullifiers(
+/// Parameters: `$1` the cutoff (a key is retired when its `accept_until` is
+/// before it), `$2` the first heap block, `$3` how many blocks. The batch
+/// takes a transaction-scoped advisory lock, keyed to the table, without
+/// waiting: while another session holds it, `held` is false and nothing is
+/// deleted, so one gateway prunes at a time and nothing about a gateway is
+/// stored, and the batch skips its other reads too. A pass starting at block
+/// 0 with no retired key's nullifier left ends there: one primary-key probe
+/// per retired key, ordered by the key's columns so that the planner probes
+/// the index rather than scanning the heap for a row. Otherwise the batch
+/// deletes retired keys' rows in its block range: rows of consecutive keys
+/// interleave in the heap, and walking it in physical order touches each page
+/// once per pass and bounds what one batch dirties.
+/// `more` says whether blocks remain past the range.
+pub(crate) const PRUNE_NULLIFIER_BATCH: &str = "\
+WITH lock AS (
+    SELECT pg_try_advisory_xact_lock(
+        hashtext('eidola-nullifier-prune'), 'nullifier'::regclass::oid::INTEGER
+    ) AS held
+), retired AS (
+    SELECT coalesce(array_agg(id), '{}') AS ids FROM issuer_key
+    WHERE accept_until < $1
+), pending AS (
+    SELECT CASE WHEN NOT (SELECT held FROM lock) THEN FALSE
+                WHEN $2::BIGINT > 0 THEN TRUE ELSE EXISTS (
+        SELECT 1 FROM issuer_key k CROSS JOIN LATERAL (
+            SELECT 1 FROM nullifier n WHERE n.issuer_key_id = k.id ORDER BY n.value LIMIT 1
+        ) probe
+        WHERE k.accept_until < $1
+    ) END AS has_work
+), deleted AS (
+    DELETE FROM nullifier
+    WHERE (SELECT held FROM lock) AND (SELECT has_work FROM pending)
+      AND ctid >= format('(%s,0)', $2::BIGINT)::tid
+      AND ctid < format('(%s,0)', $2::BIGINT + $3::BIGINT)::tid
+      AND issuer_key_id = ANY ((SELECT ids FROM retired)::TEXT[])
+    RETURNING 1
+)
+SELECT (SELECT held FROM lock) AS held,
+       (SELECT count(*) FROM deleted) AS pruned,
+       (SELECT has_work FROM pending)
+           AND $2::BIGINT + $3::BIGINT
+               < pg_relation_size('nullifier') / current_setting('block_size')::BIGINT AS more";
+
+/// One batch of pruning, as [`prune_nullifier_batch`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneBatch {
+    /// Another session holds the pruning lock; this one did nothing.
+    Busy,
+    /// `pruned` nullifiers were deleted. The pass continues from `next_block`,
+    /// or is complete when it is `None`.
+    Pruned {
+        pruned: i64,
+        next_block: Option<u32>,
+    },
+}
+
+/// Delete the nullifiers, in heap blocks `[from_block, from_block + blocks)`,
+/// of every key whose `accept_until` is before `retired_before`: one bounded
+/// batch of a pass that starts at block 0.
+///
+/// `credentials::prune_retired_nullifiers` sets the cutoff once per pass, from
+/// a clock-checked reading, `RETENTION_PAST_ACCEPT` before it, the same
+/// margin that bounds every use of a key, so a nullifier outlives anything
+/// that could accept a spend of it. Needs only `SELECT` on `issuer_key` and
+/// `SELECT`, `DELETE` on `nullifier`.
+#[tracing::instrument(skip_all, name = "db.prune_nullifier_batch", fields(otel.status_code))]
+pub async fn prune_nullifier_batch(
     pool: &Pool,
-    retain_past_accept: std::time::Duration,
-) -> Result<i64, ServerError> {
+    retired_before: SystemTime,
+    from_block: u32,
+    blocks: std::num::NonZeroU32,
+) -> Result<PruneBatch, ServerError> {
     crate::telemetry::span_result(
         async {
-            let retain_secs = retain_past_accept.as_secs_f64();
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
+            let (from, count) = (i64::from(from_block), i64::from(blocks.get()));
+            let client = checkout(pool).await?;
             let row = client
-                .query_one(
-                    "SELECT prune_expired_nullifiers(make_interval(secs => $1)) AS pruned",
-                    &[&retain_secs],
+                .query_typed_one(
+                    PRUNE_NULLIFIER_BATCH,
+                    &[
+                        (&retired_before, Type::TIMESTAMPTZ),
+                        (&from, Type::INT8),
+                        (&count, Type::INT8),
+                    ],
                 )
                 .await
                 .map_err(|e| {
                     ServerError::Internal(format!(
-                        "prune_expired_nullifiers failed: {}",
+                        "nullifier pruning failed: {}",
                         db_error_summary(&e)
                     ))
                 })?;
-            Ok(row.get("pruned"))
+            if !row.get::<_, bool>("held") {
+                return Ok(PruneBatch::Busy);
+            }
+            let next_block = if row.get::<_, bool>("more") {
+                u32::try_from(from + count).ok()
+            } else {
+                None
+            };
+            Ok(PruneBatch::Pruned {
+                pruned: row.get("pruned"),
+                next_block,
+            })
         }
         .await,
     )
@@ -582,10 +699,7 @@ pub async fn record_nullifiers(
             let values: Vec<&[u8]> = sorted.iter().map(|r| r.value).collect();
             let tokens: Vec<&[u8]> = sorted.iter().map(|r| r.refund_token.as_bytes()).collect();
 
-            let mut client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
+            let mut client = checkout(pool).await?;
             let tx = client.transaction().await.map_err(|e| {
                 ServerError::Internal(format!(
                     "begin transaction failed: {}",
@@ -633,10 +747,7 @@ pub async fn store_refund_token(
 ) -> Result<(), ServerError> {
     crate::telemetry::span_result(
         async {
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
+            let client = checkout(pool).await?;
 
             client
                 .execute(
@@ -675,10 +786,7 @@ pub async fn replace_refund_token(
 ) -> Result<bool, ServerError> {
     crate::telemetry::span_result(
         async {
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
+            let client = checkout(pool).await?;
             let replaced = client
                 .execute(
                     "UPDATE nullifier SET refund_token = $4 \
@@ -714,10 +822,7 @@ pub async fn get_refund_token(
 ) -> Result<Option<SealedRefundToken>, ServerError> {
     crate::telemetry::span_result(
         async {
-            let client = pool
-                .get()
-                .await
-                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))?;
+            let client = checkout(pool).await?;
 
             let row = client
                 .query_opt(
@@ -744,6 +849,33 @@ pub async fn get_refund_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        static RECORDED: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record(_: Duration, outcome: &'static str) {
+        RECORDED.with(|recorded| recorded.borrow_mut().push(outcome));
+    }
+
+    #[tokio::test]
+    async fn every_checkout_is_recorded_once_even_when_abandoned() {
+        let ready = timed(async { Ok::<_, ()>(()) }, record).await;
+        assert!(ready.is_ok());
+        let failed = timed(async { Err::<(), _>(()) }, record).await;
+        assert!(failed.is_err());
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(10),
+            timed(std::future::pending::<Result<(), ()>>(), record),
+        )
+        .await;
+        assert!(abandoned.is_err());
+        assert_eq!(
+            RECORDED.with(|recorded| recorded.take()),
+            ["ok", "error", "canceled"]
+        );
+    }
 
     fn ssl_mode(url: &str) -> SslMode {
         parse_database_url(url).unwrap().get_ssl_mode()
@@ -775,7 +907,16 @@ mod tests {
                 error.contains("sslmode=disable is refused"),
                 "{url}: {error}"
             );
-            assert!(create_pool(url, None, None).is_err(), "{url}");
+            assert!(
+                create_pool(
+                    url,
+                    None,
+                    None,
+                    eidola_common::env::DEFAULT_DATABASE_POOL_SIZE
+                )
+                .is_err(),
+                "{url}"
+            );
         }
     }
 

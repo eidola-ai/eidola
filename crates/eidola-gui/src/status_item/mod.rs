@@ -386,7 +386,7 @@ fn listing_lines(state: &LocalModelsState) -> Vec<EngineLine> {
 /// task-17 discussion — StatusNotifierItem is fragmented and never
 /// load-bearing there; the long-lived Linux shape is `--windowless` plus the
 /// systemd user unit that wave 2 shipped).
-pub fn install(stores: &Stores, opts: LaunchOptions, cx: &mut App) {
+pub fn install(stores: &Stores, opts: &LaunchOptions, cx: &mut App) {
     #[cfg(target_os = "macos")]
     macos::install(stores, opts, cx);
     #[cfg(not(target_os = "macos"))]

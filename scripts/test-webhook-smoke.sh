@@ -66,7 +66,7 @@ SCHEMA_PRESENT=$(
 )
 if [ -z "$SCHEMA_PRESENT" ]; then
     docker compose exec -T postgres psql -U eidola -d eidola \
-        -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/schema.sql -q
+        -v ON_ERROR_STOP=1 -f - -q < "$(dirname "$0")/../crates/eidola-schema/schema.sql"
 else
     echo "    schema already applied; skipping"
 fi

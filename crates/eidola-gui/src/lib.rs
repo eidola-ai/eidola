@@ -131,12 +131,11 @@ pub fn run_with(opts: LaunchOptions) {
     // frame a panic cannot unwind through, so a refusal the app understands
     // perfectly well (`DatabaseInUse`) ended as SIGABRT and a macOS crash
     // report. See [`crate::startup`].
-    let app_core = match stores::open_app_core() {
-        Ok(core) => core,
-        // The locale is resolved here rather than inside the reporter so the
-        // pure read happens once, on the path that needs it.
-        Err(e) => startup::report_and_exit(startup::locale(), &e),
-    };
+    let dirs = eidola_app_core::config::ProfileDirs::resolve(opts.profile_dir.as_deref())
+        .unwrap_or_else(|e| startup::report_and_exit(startup::locale(None), &e));
+    let app_core = stores::open_app_core(&dirs)
+        .unwrap_or_else(|e| startup::report_and_exit(startup::locale(Some(&dirs.config)), &e));
+    let relaunch_args = opts.relaunch_args(dirs.root);
 
     let application = gpui_platform::application()
         .with_assets(Assets)
@@ -144,7 +143,7 @@ pub fn run_with(opts: LaunchOptions) {
         // `cfg!`: on Linux this is a launch-mode decision (a `--windowless`
         // service must survive a visiting window closing), which no upstream
         // default can make for us.
-        .with_quit_mode(lifecycle::quit_mode(opts));
+        .with_quit_mode(lifecycle::quit_mode(&opts));
 
     // macOS reactivation (Dock icon, Spotlight relaunch of the running app,
     // a second `open -a Eidola`): focus a window, or open the Library when
@@ -158,7 +157,7 @@ pub fn run_with(opts: LaunchOptions) {
 
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
-        install_host_services(cx);
+        install_host_services_with_args(cx, relaunch_args);
         // `chrome.rs` draws this app's client-side decorations; gpui-component's
         // window border would stack a second set under them. On a
         // server-decorated window (every macOS window) that border is a
@@ -247,26 +246,43 @@ pub fn run_with(opts: LaunchOptions) {
         // runs first. The proxy is the second thing in this process a peer can
         // reach, and it can start billed work exactly as the control socket
         // can, so "everything after this is teardown" has to be true of both.
+        //
+        // Shared with the windowless signal path, which closes both before it
+        // waits for the proxy to drain; closing again here is a no-op.
         let proxy_door = stores.proxy.read(cx).handle();
+        let proxy_cut = proxy_door.clone();
         #[cfg(unix)]
-        let close_door = {
+        let close_door: std::rc::Rc<dyn Fn()> = {
             let socket = ipc::bind(&stores);
-            move || {
+            std::rc::Rc::new(move || {
                 if let Some(socket) = &socket {
                     socket.close();
                 }
                 proxy_door.retire();
-            }
+            })
         };
         #[cfg(not(unix))]
-        let close_door = move || proxy_door.retire();
+        let close_door: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || proxy_door.retire());
 
         // The *full* shutdown drains the engines — and on macOS this hook
         // is the only thing that delivers it. ⌘Q no longer reaches it (it
         // retires the app instead, keeping the engines up, which is the
         // point); the status menu's Quit and a windowless SIGTERM do. See
         // `lifecycle::install_shutdown`.
-        lifecycle::install_shutdown(&stores, bus_bridge, close_door, cx);
+        lifecycle::install_shutdown(
+            &stores,
+            bus_bridge,
+            {
+                // The quit cuts what the doors' graceful close left open:
+                // by now any drain has ended or been given up.
+                let close_door = close_door.clone();
+                move || {
+                    close_door();
+                    proxy_cut.cut_retired_connections();
+                }
+            },
+            cx,
+        );
 
         // Order matters: `cx.set_menus` snapshots the keymap when it builds
         // NSMenuItems and attaches each item's `keyEquivalent` from
@@ -304,7 +320,7 @@ pub fn run_with(opts: LaunchOptions) {
         // the status menu dispatches them; before any window opens, because
         // `base_window_options` asks it to assert `Regular`. A windowless
         // macOS launch gets one too — that is exactly the toolbar-app shape.
-        status_item::install(&stores, opts, cx);
+        status_item::install(&stores, &opts, cx);
 
         // Windowless: the process *is* the app — no window at launch, no
         // foreground activation, and (per `lifecycle::quit_mode`) nothing
@@ -315,7 +331,7 @@ pub fn run_with(opts: LaunchOptions) {
         // delivers as a signal.
         if opts.windowless {
             #[cfg(unix)]
-            lifecycle::install_signal_quit(&stores, cx).detach();
+            lifecycle::install_signal_quit(&stores, move || close_door(), cx).detach();
             return;
         }
 
@@ -1234,17 +1250,15 @@ fn open_settings_window(cx: &mut App) {
 
 /// Install desktop navigation for the shared space UI (also used by UI harnesses).
 pub fn install_host_services(cx: &mut App) {
+    install_host_services_with_args(cx, Vec::new());
+}
+
+fn install_host_services_with_args(cx: &mut App, relaunch_args: Vec<String>) {
     cx.set_global(eidola_gui_common::host::HostServices {
         open_space: std::rc::Rc::new(open_space_window),
         raise_space: std::rc::Rc::new(raise_space_window),
         open_record: std::rc::Rc::new(open_record_request),
         open_url: std::rc::Rc::new(|cx, url| cx.open_url(&url)),
-        relaunch_args: std::rc::Rc::new(|| {
-            if lifecycle::LaunchOptions::from_env().windowless {
-                vec!["--windowless".into()]
-            } else {
-                vec![]
-            }
-        }),
+        relaunch_args: std::rc::Rc::new(move || relaunch_args.clone()),
     });
 }

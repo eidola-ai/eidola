@@ -138,7 +138,7 @@ async fn body_text(response: Response) -> Result<String, Error> {
 async fn both_transports_write_the_same_request() {
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let (port, seen) = server(vec![ok("{}")]).await;
-    let native = Client::native(native::plain_client(Some(USER_AGENT), Redirects::Refuse).unwrap());
+    let native = Client::native(native::plain_client(Some(USER_AGENT)).unwrap());
     for client in [native, pipe_client(Redirects::Refuse)] {
         let response = client
             .post(format!("http://127.0.0.1:{port}/v1/account?x=1"))
@@ -233,45 +233,62 @@ async fn a_deferred_body_is_produced_after_the_connection_opens() {
     assert!(read.await.unwrap().is_empty());
 }
 
+/// The clients that follow redirects, on both transports: the facade
+/// follows for each, by the same rules.
+fn following_clients() -> Vec<(&'static str, Client)> {
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+    vec![
+        (
+            "native",
+            Client::native(native::plain_client(Some(USER_AGENT)).unwrap())
+                .following(Redirects::Follow),
+        ),
+        ("pipe", pipe_client(Redirects::Follow)),
+    ]
+}
+
 /// `303` (and a `POST` answered `301`/`302`) is followed with a `GET` and
 /// no body; `307` resends the body.
 #[tokio::test]
 async fn redirects_rewrite_the_method_as_reqwest_does() {
-    let (port, seen) = server(vec![
-        redirect("303 See Other", "/b".into()),
-        ok("b"),
-        redirect("307 Temporary Redirect", "/c".into()),
-        ok("c"),
-    ])
-    .await;
-    let client = pipe_client(Redirects::Follow);
-    let response = client
-        .post(format!("http://127.0.0.1:{port}/a"))
-        .json(&serde_json::json!({ "x": 1 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(body_text(response).await.unwrap(), "b");
-    let response = client
-        .post(format!("http://127.0.0.1:{port}/a"))
-        .json(&serde_json::json!({ "y": 2 }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(body_text(response).await.unwrap(), "c");
+    for (name, client) in following_clients() {
+        let (port, seen) = server(vec![
+            redirect("303 See Other", "/b".into()),
+            ok("b"),
+            redirect("307 Temporary Redirect", "/c".into()),
+            ok("c"),
+        ])
+        .await;
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/a"))
+            .json(&serde_json::json!({ "x": 1 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body_text(response).await.unwrap(), "b", "{name}");
+        let response = client
+            .post(format!("http://127.0.0.1:{port}/a"))
+            .json(&serde_json::json!({ "y": 2 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body_text(response).await.unwrap(), "c", "{name}");
 
-    let seen = seen.lock().unwrap();
-    assert_eq!(
-        (seen[1].method.as_str(), seen[1].path.as_str()),
-        ("GET", "/b")
-    );
-    assert!(seen[1].body.is_empty());
-    assert_eq!(seen[1].header("content-type"), None);
-    assert_eq!(
-        (seen[3].method.as_str(), seen[3].path.as_str()),
-        ("POST", "/c")
-    );
-    assert_eq!(seen[3].body, br#"{"y":2}"#);
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            (seen[1].method.as_str(), seen[1].path.as_str()),
+            ("GET", "/b"),
+            "{name}"
+        );
+        assert!(seen[1].body.is_empty(), "{name}");
+        assert_eq!(seen[1].header("content-type"), None, "{name}");
+        assert_eq!(
+            (seen[3].method.as_str(), seen[3].path.as_str()),
+            ("POST", "/c"),
+            "{name}"
+        );
+        assert_eq!(seen[3].body, br#"{"y":2}"#, "{name}");
+    }
 }
 
 /// A `307` whose body cannot be produced again is handed back, as is every
@@ -299,38 +316,70 @@ async fn a_redirect_that_cannot_be_followed_is_the_answer() {
 /// keeps them.
 #[tokio::test]
 async fn a_cross_origin_hop_drops_the_credentials() {
-    let (elsewhere, elsewhere_seen) = server(vec![ok("there")]).await;
-    let (port, seen) = server(vec![
-        redirect("302 Found", "/same".into()),
-        redirect("302 Found", format!("http://127.0.0.1:{elsewhere}/x")),
-    ])
-    .await;
-    let response = pipe_client(Redirects::Follow)
-        .get(format!("http://127.0.0.1:{port}/a"))
-        .bearer_auth("token")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(body_text(response).await.unwrap(), "there");
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen[1].header("authorization"), Some("Bearer token"));
-    assert_eq!(
-        elsewhere_seen.lock().unwrap()[0].header("authorization"),
-        None
-    );
+    for (name, client) in following_clients() {
+        let (elsewhere, elsewhere_seen) = server(vec![ok("there")]).await;
+        let (port, seen) = server(vec![
+            redirect("302 Found", "/same".into()),
+            redirect("302 Found", format!("http://127.0.0.1:{elsewhere}/x")),
+        ])
+        .await;
+        let response = client
+            .get(format!("http://127.0.0.1:{port}/a"))
+            .bearer_auth("token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(body_text(response).await.unwrap(), "there", "{name}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen[1].header("authorization"),
+            Some("Bearer token"),
+            "{name}"
+        );
+        assert_eq!(
+            elsewhere_seen.lock().unwrap()[0].header("authorization"),
+            None,
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn redirects_stop_after_ten() {
-    let (port, seen) = server(vec![redirect("302 Found", "/again".into())]).await;
-    let err = pipe_client(Redirects::Follow)
-        .get(format!("http://127.0.0.1:{port}/a"))
-        .send()
-        .await
-        .err()
-        .expect("refused");
-    assert!(err.to_string().contains("too many redirects"), "{err}");
-    assert_eq!(seen.lock().unwrap().len(), 11);
+    for (name, client) in following_clients() {
+        let (port, seen) = server(vec![redirect("302 Found", "/again".into())]).await;
+        let err = client
+            .get(format!("http://127.0.0.1:{port}/a"))
+            .send()
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            err.to_string().contains("too many redirects"),
+            "{name}: {err}"
+        );
+        assert!(!err.never_left(), "{name}");
+        assert_eq!(seen.lock().unwrap().len(), 11, "{name}");
+    }
+}
+
+/// An error the Record keeps names no query value: reqwest's own text
+/// carries the URL.
+#[tokio::test]
+async fn an_error_as_recorded_withholds_the_query() {
+    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    for (name, client) in following_clients() {
+        let err = client
+            .get(format!("http://127.0.0.1:{port}/model?token=secret"))
+            .send()
+            .await
+            .err()
+            .expect("refused");
+        let text = err.text_for_record();
+        assert!(!text.contains("secret"), "{name}: {text}");
+    }
 }
 
 /// A request's timeout bounds its body too, not only its head.
@@ -379,7 +428,7 @@ async fn url_credentials_are_sent_as_reqwest_sends_them() {
 
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let (port, seen) = server(vec![ok("{}")]).await;
-    let native = Client::native(native::plain_client(Some(USER_AGENT), Redirects::Refuse).unwrap());
+    let native = Client::native(native::plain_client(Some(USER_AGENT)).unwrap());
     for client in [native, pipe_client(Redirects::Refuse)] {
         let response = client
             .get(format!(
@@ -459,9 +508,13 @@ async fn a_followed_redirect_carries_no_referer() {
     let clients: Vec<(&str, Client)> = vec![
         (
             "native",
-            Client::native(native::plain_client(Some(USER_AGENT), Redirects::Follow).unwrap()),
+            Client::native(native::plain_client(Some(USER_AGENT)).unwrap())
+                .following(Redirects::Follow),
         ),
-        ("update", Client::native(native::update_client().unwrap())),
+        (
+            "update",
+            Client::native(native::update_client().unwrap()).following(Redirects::Follow),
+        ),
         ("pipe", pipe_client(Redirects::Follow)),
     ];
     for (name, client) in clients {
@@ -511,16 +564,7 @@ async fn the_eidola_backend_is_reached_through_a_dialer_on_every_transport() {
     };
     let pins = &pins;
     let build = |transport: Transport, via: Via| async move {
-        attesting_client(
-            &transport,
-            via,
-            pins,
-            "https://127.0.0.1:1",
-            None,
-            None,
-            None,
-        )
-        .await
+        attesting_client(&transport, via, pins, "https://127.0.0.1:1", None, None).await
     };
     for (transport, route) in [
         (Transport::default(), Route::Direct),

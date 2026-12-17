@@ -206,10 +206,14 @@ fn a_blocking_turns_duration_covers_its_generation() {
             .expect("chat should succeed");
         let requests = core
             .runtime()
-            .block_on(core.list_requests(10, 0))
+            .block_on(core.list_requests(20, 0))
             .expect("requests");
-        assert_eq!(requests.len(), 1);
-        let duration = requests[0].duration_ms.expect("a duration");
+        let chats: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .collect();
+        assert_eq!(chats.len(), 1);
+        let duration = chats[0].duration_ms.expect("a duration");
         assert!(
             duration >= answer_ms as i64,
             "recorded {duration} ms for an answer that took {answer_ms} ms to arrive"
@@ -272,11 +276,71 @@ fn blocking_chat_persists_and_emits() {
 
         let requests = core
             .runtime()
-            .block_on(core.list_requests(10, 0))
+            .block_on(core.list_requests(20, 0))
             .expect("requests");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].path, "/v1/chat/completions");
-        assert_eq!(requests[0].response_status, Some(200));
+        // **Every request the turn made is in the Record**, the catalog
+        // fetch and the account service's included, each with its status.
+        let mut paths: Vec<(&str, &str, Option<i64>)> = requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.path.as_str(), r.response_status))
+            .collect();
+        paths.reverse();
+        assert_eq!(
+            paths,
+            vec![
+                ("GET", "/v1/models", Some(200)),
+                ("GET", "/v1/accounts", Some(200)),
+                ("GET", "/v1/account/balances", Some(200)),
+                ("GET", "/v1/keys", Some(200)),
+                ("POST", "/v1/account/credentials", Some(200)),
+                ("POST", "/v1/credentials/issue", Some(200)),
+                ("POST", "/v1/chat/completions", Some(200)),
+            ]
+        );
+        // The account's credential keeps its scheme and loses its value.
+        let authorized = requests
+            .iter()
+            .find(|r| r.path == "/v1/account/credentials")
+            .expect("the issuance authorization's row");
+        let detail = request_detail(&core, &authorized.id);
+        let headers = detail.request_headers.expect("its headers");
+        let secret = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            "00000000-0000-0000-0000-000000000001:mock-secret",
+        );
+        assert!(headers.contains("Basic <redacted>"), "{headers}");
+        assert!(!headers.contains(&secret), "{headers}");
+        assert!(!headers.contains("mock-secret"), "{headers}");
+
+        // Issuance keeps its shape and none of its secrets: the idempotency
+        // key, the authorization, the blinded request and the signed answer.
+        let json = |bytes: Option<Vec<u8>>| -> serde_json::Value {
+            serde_json::from_slice(&bytes.expect("a body")).expect("JSON")
+        };
+        let sent = json(detail.request_body);
+        let answered = json(detail.response_body);
+        for (body, member) in [
+            (&sent, "idempotency_key"),
+            (&sent, "issuance_request"),
+            (&answered, "authorization"),
+        ] {
+            assert_eq!(body[member], "<redacted>", "{member}: {body}");
+        }
+        assert!(answered["credits"].is_i64(), "{answered}");
+        let issued = requests
+            .iter()
+            .find(|r| r.path == "/v1/credentials/issue")
+            .expect("the issuance's row");
+        let detail = request_detail(&core, &issued.id);
+        let sent = json(detail.request_body);
+        let answered = json(detail.response_body);
+        for (body, member) in [
+            (&sent, "issuance_request"),
+            (&sent, "authorization"),
+            (&answered, "issuance_response"),
+        ] {
+            assert_eq!(body[member], "<redacted>", "{member}: {body}");
+        }
 
         // The inline refund recovered a successor credential — no recovery hit.
         assert_eq!(mock.refund_hits(), 0);
@@ -934,9 +998,12 @@ fn a_hold_past_a_residual_and_one_denomination_is_refused_before_anything_is_iss
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
         assert!(
-            !changes.iter().any(|c| matches!(c, Change::Wallet(_)))
-                && !changes.contains(&Change::Record),
-            "no Wallet or Record on a refusal before the spend; got {changes:?}"
+            !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
+            "no Wallet on a refusal before the spend; got {changes:?}"
+        );
+        assert!(
+            completion_rows(&core).is_empty(),
+            "and no completion in the Record"
         );
         let messages = core
             .runtime()
@@ -1198,6 +1265,40 @@ fn an_older_keys_residual_is_drained_into_a_newer_keys_fill() {
         assert_eq!(mock.chat_shares()[0][0], 1_000);
         assert!(spending_credentials(&core).is_empty(), "each input settled");
         assert_eq!(active_balances(&core), vec![0, 500, 1_000_000 - 500]);
+    });
+}
+
+/// **A settlement's recovery is bounded.** The answer carries no refunds and
+/// the recovery endpoint never answers: the turn still ends, its answer
+/// delivered, and the hold is left `spending` for a later recovery, as a
+/// recovery that failed leaves it, rather than the turn waiting on the stall
+/// for as long as the gateway cares to.
+#[test]
+fn a_recovery_that_never_answers_ends_the_turn_and_leaves_the_hold() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkBlockingNoInlineRefund,
+            refund: RefundMode::StallAfter(0),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.set_spend_recovery_timeout_for_test(std::time::Duration::from_millis(300));
+        core.runtime()
+            .block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    core.chat("hello".into(), MODEL.into(), None),
+                )
+                .await
+                .expect("the turn ends though its recovery never answers")
+            })
+            .expect("the answer arrives");
+        assert_eq!(mock.refund_hits(), 1, "recovery was asked once");
+        assert_eq!(
+            spending_credentials(&core).len(),
+            1,
+            "the hold is left for a later recovery"
+        );
     });
 }
 
@@ -2557,9 +2658,16 @@ fn regenerate_replaces_answer_with_a_new_generation() {
         assert_eq!(mock.chat_hits(), 2);
         let requests = core
             .runtime()
-            .block_on(core.list_requests(10, 0))
+            .block_on(core.list_requests(30, 0))
             .expect("requests");
-        assert_eq!(requests.len(), 2, "two inference requests recorded");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.path == "/v1/chat/completions")
+                .count(),
+            2,
+            "two inference requests recorded"
+        );
     });
 }
 
@@ -5078,10 +5186,7 @@ fn no_account_persists_post_then_fails_routing_to_onboarding() {
             "got {changes:?}"
         );
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
-        assert!(
-            !changes.contains(&Change::Record),
-            "no Record before any request; got {changes:?}"
-        );
+        assert!(completion_rows(&core).is_empty(), "no completion was sent");
 
         let spaces = core
             .runtime()
@@ -5119,17 +5224,13 @@ fn insufficient_balance_persists_post_then_fails_routing_to_plans() {
         let space_id = only_space(&core);
 
         let changes = drain(&mut rx);
-        // The post emitted Space + SpaceIndex; the request never spent, so no
-        // Record/Wallet.
+        // The post emitted Space + SpaceIndex; the completion was never sent.
         assert!(
             !space_changes(&changes).is_empty(),
             "post should emit Space(id); got {changes:?}"
         );
         assert!(changes.contains(&Change::SpaceIndex), "got {changes:?}");
-        assert!(
-            !changes.contains(&Change::Record),
-            "no Record on a pre-spend failure; got {changes:?}"
-        );
+        assert!(completion_rows(&core).is_empty(), "no completion was sent");
 
         let spaces = core
             .runtime()
@@ -5169,7 +5270,8 @@ fn network_error_after_send_emits_user_turn_and_keeps_the_post() {
 
         let changes = drain(&mut rx);
         // User turn committed → Space(id) + SpaceIndex (new space) emitted.
-        // Wallet was emitted at spend start. No Record (request row not written).
+        // Wallet was emitted at spend start, and the failed send is in the
+        // Record with its failure.
         assert!(
             changes.contains(&Change::Space(space_id.clone())),
             "got {changes:?}"
@@ -5181,10 +5283,11 @@ fn network_error_after_send_emits_user_turn_and_keeps_the_post() {
             )),
             "got {changes:?}"
         );
-        assert!(
-            !changes.contains(&Change::Record),
-            "no Record before request row; got {changes:?}"
-        );
+        assert!(changes.contains(&Change::Record), "got {changes:?}");
+        let chats = completion_rows(&core);
+        assert_eq!(chats.len(), 1, "the failed send is recorded");
+        assert_eq!(chats[0].response_status, None);
+        assert!(chats[0].error.is_some(), "with its failure");
 
         // The committed user turn is durable and discoverable by the wrapped id.
         let messages = core
@@ -5234,10 +5337,14 @@ fn non_2xx_emits_record_and_space_and_persists_request_row() {
         // Request row persisted with the 500 status.
         let requests = core
             .runtime()
-            .block_on(core.list_requests(10, 0))
+            .block_on(core.list_requests(20, 0))
             .expect("requests");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].response_status, Some(500));
+        let chats: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .collect();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].response_status, Some(500));
     });
 }
 
@@ -5273,10 +5380,14 @@ fn streaming_non_2xx_emits_record_and_space() {
 
         let requests = core
             .runtime()
-            .block_on(core.list_requests(10, 0))
+            .block_on(core.list_requests(20, 0))
             .expect("requests");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].response_status, Some(503));
+        let chats: Vec<_> = requests
+            .iter()
+            .filter(|r| r.path == "/v1/chat/completions")
+            .collect();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].response_status, Some(503));
     });
 }
 
@@ -5769,15 +5880,21 @@ fn streaming_setup_failure_keeps_single_space() {
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].role, "user");
 
-        // post emitted Space+SpaceIndex; the setup failure itself emits nothing
-        // further (no request row, no spend).
+        // post emitted Space+SpaceIndex; the failed models fetch is in the
+        // Record with its status, and nothing was spent or sent after it.
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Space(space_id.clone())));
         assert!(changes.contains(&Change::SpaceIndex));
-        assert!(
-            !changes.contains(&Change::Record),
-            "no request row on a models-fetch failure; got {changes:?}"
-        );
+        assert!(changes.contains(&Change::Record), "got {changes:?}");
+        let listing = core
+            .runtime()
+            .block_on(core.list_requests(20, 0))
+            .expect("requests")
+            .into_iter()
+            .find(|r| r.path == "/v1/models")
+            .expect("the failed models fetch is recorded");
+        assert_eq!(listing.response_status, Some(503));
+        assert!(completion_rows(&core).is_empty(), "no completion was sent");
         assert!(
             !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
             "no spend started before the models fetch; got {changes:?}"
@@ -6028,6 +6145,129 @@ fn a_regeneration_replaying_a_retired_catalog_row_is_refused_by_name() {
         assert_eq!(block_text(&tree[1]), original, "the answer is intact");
         assert_eq!(tree[1].generation_count, 1, "and it gained no generation");
     });
+}
+
+// ===========================================================================
+// A listed model with nothing serving it: the gateway still lists it (its
+// references resolve, old conversations name it), and says it is unavailable.
+// New work for it is refused by name before anything is spent, never answered
+// by another model, and the selection is kept for when it is served again.
+// The listing is advisory: one read as available can still be refused by the
+// gateway, which settles as any refusal does.
+// ===========================================================================
+
+/// The ask a participant makes of a model listed unavailable is refused
+/// before any request or spend, through both doors; once the listing says
+/// it is served again, the same selection answers.
+#[test]
+fn a_turn_whose_model_has_nothing_serving_it_is_refused_before_any_spend() {
+    run(|| {
+        let unavailable = chat_harness::catalog_omissions();
+        let (mock, core, _dir) = setup(MockConfig {
+            catalog_unavailable: unavailable.clone(),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+
+        let first = core
+            .runtime()
+            .block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
+            .expect("the model is served");
+        let sent_before = mock.chat_hits();
+        let spent_before = spent_credentials(&core);
+
+        // Its engines go down; the gateway still lists it.
+        unavailable.lock().expect("unavailable").push(MODEL.into());
+
+        let res = core.runtime().block_on(core.chat(
+            "and the neap tides?".into(),
+            MODEL.into(),
+            Some(first.space_id.clone()),
+        ));
+        match &res {
+            Err(AppError::ModelNotServing { model }) => assert_eq!(model, MODEL),
+            other => panic!("expected a typed refusal naming the model; got {other:?}"),
+        }
+        let (tx, events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        let (res, deltas) = core.runtime().block_on(async {
+            let run = core.chat_stream(
+                "and spring tides?".into(),
+                MODEL.into(),
+                Some(first.space_id.clone()),
+                tx,
+            );
+            tokio::join!(run, collect_deltas(events_rx))
+        });
+        assert!(
+            matches!(&res, Err(AppError::ModelNotServing { model }) if model == MODEL),
+            "{res:?}"
+        );
+        assert_eq!(deltas, (String::new(), String::new()), "nothing streamed");
+        assert_eq!(
+            mock.chat_hits(),
+            sent_before,
+            "no completion request at all — nothing could have been substituted"
+        );
+        assert_eq!(
+            spent_credentials(&core),
+            spent_before,
+            "no credential was spent"
+        );
+
+        // Served again: the kept selection answers, in the same space.
+        unavailable.lock().expect("unavailable").clear();
+        core.runtime()
+            .block_on(core.chat(
+                "and the neap tides, then?".into(),
+                MODEL.into(),
+                Some(first.space_id.clone()),
+            ))
+            .expect("served again");
+        assert_eq!(mock.chat_hits(), sent_before + 1);
+        let messages = core
+            .runtime()
+            .block_on(core.get_space_messages(first.space_id))
+            .expect("messages");
+        assert_eq!(
+            messages.iter().filter(|m| m.role == "assistant").count(),
+            2,
+            "the first answer and the one after recovery; got {messages:#?}"
+        );
+    });
+}
+
+/// A model read as available whose engines are gone by the time the request
+/// arrives is the gateway's to refuse: the turn is sent and settles from the
+/// refund the refusal carries, exactly as any pre-stream refusal does.
+#[test]
+fn a_model_listed_available_but_refused_by_the_gateway_settles_as_any_refusal() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::Non2xxWithRefund(503),
+            refund: RefundMode::NotStored,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+
+        let err = stream_once(&core, "stream me").expect_err("the gateway refused it");
+        assert!(
+            matches!(err, AppError::Server { status: 503, .. }),
+            "the gateway's own refusal, not a local one: {err:?}"
+        );
+        assert_eq!(mock.chat_hits(), 1, "the listing did not stop it");
+        assert_settled(&core);
+        assert_eq!(mock.refund_hits(), 0, "the refusal's own refund settled it");
+    });
+}
+
+/// How many of the backend's credentials have been spent.
+fn spent_credentials(core: &AppCore) -> usize {
+    core.runtime()
+        .block_on(core.wallet_lifecycle("eidola"))
+        .expect("wallet")
+        .iter()
+        .filter(|c| c.state == "spent")
+        .count()
 }
 
 // ===========================================================================
@@ -10510,6 +10750,20 @@ fn request_detail(core: &AppCore, id: &str) -> eidola_app_core::RequestDetail {
         .expect("a recorded row")
 }
 
+/// [`request_detail`] once the row is finished. A response this app stopped
+/// reading finishes its row when it is dropped, from a task of its own, so
+/// the turn can return before that write lands.
+fn finished_detail(core: &AppCore, id: &str) -> eidola_app_core::RequestDetail {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let detail = request_detail(core, id);
+        if detail.response_body.is_some() || std::time::Instant::now() > deadline {
+            return detail;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// REGRESSION: **a streamed turn settles from the refund its metadata event
 /// carried.**
 ///
@@ -10753,6 +11007,28 @@ fn a_pre_stream_failure_settles_from_the_refund_its_error_body_carried() {
             rows[0].error, None,
             "a non-2xx needs no error column — its status says what happened"
         );
+    });
+}
+
+/// **A refund that arrived whole settles the hold though its body was cut
+/// after it.** The error document and its refunds came in full; only the
+/// padding promised after it never did. The read fails, and the hold settles
+/// from the refunds that arrived rather than from a recovery that, with the
+/// gateway's own copy lost, has nothing to give.
+#[test]
+fn an_error_body_cut_after_its_refund_still_settles_in_band() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::Non2xxWithRefundCutShort(503),
+            refund: RefundMode::NotStored,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.runtime()
+            .block_on(core.chat("hello".into(), MODEL.into(), None))
+            .expect_err("a body that was cut is a failed read");
+        assert_settled(&core);
+        assert_eq!(mock.refund_hits(), 0, "recovery is for an absent token");
     });
 }
 
@@ -11147,12 +11423,12 @@ fn a_blocking_answer_past_the_read_ceiling_is_refused_rather_than_parsed() {
             "{:?}",
             rows[0].error
         );
-        let recorded = request_detail(&core, &rows[0].id)
+        let recorded = finished_detail(&core, &rows[0].id)
             .response_body
             .expect("a recorded body");
         let text = String::from_utf8_lossy(&recorded);
         assert!(
-            text.contains("the read stopped at the"),
+            text.contains("this app stopped reading the response here"),
             "the row says where reading stopped: {}",
             &text[text.len().saturating_sub(300)..]
         );
@@ -11556,14 +11832,12 @@ fn a_local_turn_carries_the_key_of_the_engine_it_leased() {
     });
 }
 
-/// **An attested route writes no plain row.** Its destination comes from the
-/// handshake's own `connection` row, and a clearnet row with no attestation
-/// beside it would claim an unverified transport for a route that verifies
-/// every connection. The harness's injected client observes no handshake, so
-/// the Eidola turn here records no connection at all — which is exactly what
-/// distinguishes "not a plain route" from "a plain route".
+/// **A request names its destination, and a connection only where one was
+/// attested.** The row states the origin and route it went to; a
+/// `connection` beside it is the handshake's own, so the harness's injected
+/// client, which observes no handshake, leaves the Eidola turn naming none.
 #[test]
-fn an_attested_turn_writes_no_plain_connection() {
+fn a_request_names_its_destination_and_no_unattested_connection() {
     run(|| {
         let (_mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
@@ -11572,7 +11846,16 @@ fn an_attested_turn_writes_no_plain_connection() {
             .expect("the turn completes");
         let rows = completion_rows(&core);
         let detail = request_detail(&core, &rows[0].id);
-        assert_eq!(detail.transport, None, "{:?}", detail.base_url);
+        assert_eq!(detail.transport.as_deref(), Some("clearnet"));
+        assert!(
+            detail
+                .base_url
+                .as_deref()
+                .is_some_and(|origin| origin.starts_with("http://127.0.0.1:")),
+            "{:?}",
+            detail.base_url
+        );
+        assert_eq!(detail.attestation_hash, None);
     });
 }
 
@@ -13694,6 +13977,41 @@ fn a_retry_refused_at_authentication_is_kept_until_the_secret_is_right() {
             active_credentials(&core),
             vec![(DEFAULT_ALLOCATION_CREDITS, 0)]
         );
+    });
+}
+
+/// REGRESSION: **the account service's answers are in the Record, a refusal
+/// included.** An issuance authorization the account service refused (`400`
+/// here) left no row, though it left the machine with the account's
+/// credential: the Record kept only completions. It is the transport's now,
+/// and every request is in it, with the credential's scheme and never its
+/// value.
+#[test]
+fn a_refused_issuance_authorization_is_in_the_record() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        mock.issuance_knobs().refuse_with(Some(400));
+        core.runtime()
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect_err("refused");
+        let row = core
+            .runtime()
+            .block_on(core.list_requests(20, 0))
+            .expect("requests")
+            .into_iter()
+            .find(|r| r.method == "POST" && r.path == "/v1/account/credentials")
+            .expect("the refused authorization is recorded");
+        assert_eq!(row.response_status, Some(400));
+        let detail = request_detail(&core, &row.id);
+        let body = String::from_utf8(detail.response_body.expect("the refusal's body")).unwrap();
+        assert!(body.contains("issuance refused"), "{body}");
+        let sent: serde_json::Value =
+            serde_json::from_slice(&detail.request_body.expect("what was asked")).unwrap();
+        assert_eq!(sent["idempotency_key"], "<redacted>", "{sent}");
+        let headers = detail.request_headers.expect("its headers");
+        assert!(headers.contains("Basic <redacted>"), "{headers}");
+        assert!(!headers.contains("mock-secret"), "{headers}");
     });
 }
 
@@ -16594,8 +16912,8 @@ fn chores_recovery_and_issuance_attest_connections_of_their_own() {
         let named = chat_request_attestations(&core);
         assert_eq!(
             named.len(),
-            2,
-            "the two turns' requests (a chore records none)"
+            3,
+            "the two turns' requests and the router chore's"
         );
     });
 }
@@ -17877,6 +18195,57 @@ fn only_stripes_hosted_payment_pages_are_handed_back() {
             assert_eq!(checkout.url, allowed);
             let portal = rt.block_on(core.account_portal("eidola")).expect("portal");
             assert_eq!(portal.url, allowed);
+        }
+    });
+}
+
+/// **A payment page's session link is not kept in the Record.** Checkout's
+/// and the billing portal's answers are recorded, each with its link
+/// withheld: the link opens the account's billing while it lasts.
+#[test]
+fn a_payment_pages_link_is_not_kept_in_the_record() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        let link = "https://billing.stripe.com/p/session/test_s3cret";
+        mock.set_payment_url(link);
+        rt.block_on(core.account_checkout("eidola", "price_1".into()))
+            .expect("checkout");
+        rt.block_on(core.account_portal("eidola")).expect("portal");
+        let rows = rt.block_on(core.list_requests(200, 0)).expect("the Record");
+        for (path, member) in [
+            ("/v1/account/checkout", "checkout_url"),
+            ("/v1/account/portal", "portal_url"),
+        ] {
+            let row = rows
+                .iter()
+                .find(|r| r.path == path)
+                .unwrap_or_else(|| panic!("{path} is recorded"));
+            let detail = rt
+                .block_on(core.request_detail(row.id.clone()))
+                .expect("detail")
+                .expect("a recorded row");
+            let body: serde_json::Value =
+                serde_json::from_slice(detail.response_body.as_deref().expect("its answer"))
+                    .expect("JSON");
+            assert_eq!(body[member], "<redacted>", "{path}");
+        }
+        for row in &rows {
+            let detail = rt
+                .block_on(core.request_detail(row.id.clone()))
+                .expect("detail")
+                .expect("a recorded row");
+            for kept in [detail.request_body, detail.response_body]
+                .into_iter()
+                .flatten()
+            {
+                assert!(
+                    !String::from_utf8_lossy(&kept).contains("s3cret"),
+                    "{}",
+                    row.path
+                );
+            }
         }
     });
 }

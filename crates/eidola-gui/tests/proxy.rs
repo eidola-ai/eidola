@@ -191,6 +191,78 @@ fn closing_takes_the_door_away_from_a_client_that_was_already_connected() {
     );
 }
 
+/// Read one response off a kept-alive connection: its head, then the
+/// `Content-Length` bytes it declares.
+fn read_one_response(stream: &mut TcpStream) -> String {
+    let mut raw = Vec::new();
+    let mut byte = [0u8; 1];
+    while !raw.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).expect("read the head");
+        raw.push(byte[0]);
+    }
+    let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+    let length: usize = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse().ok())
+        .expect("a sized answer");
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).expect("read the body");
+    raw.extend_from_slice(&body);
+    String::from_utf8_lossy(&raw).to_string()
+}
+
+/// REGRESSION: **an idle keep-alive connection held a slot a newcomer
+/// needed.** Tools that asked once and kept their connections open filled the
+/// cap, and the next client was dropped without an answer though nobody was
+/// asking for anything. Now the quietest idle connection is asked to leave —
+/// it closes, as a server may close any idle keep-alive — and the newcomer is
+/// served.
+#[test]
+fn idle_keep_alive_connections_do_not_keep_a_newcomer_out() {
+    let (core, _backing) = core();
+    let key = core
+        .runtime()
+        .block_on(core.create_proxy_key("a tool".into()))
+        .expect("mint")
+        .key;
+    let server = serve(&core, &ephemeral()).expect("bind");
+    let address = server.bound_address();
+    let keep_alive = format!(
+        "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {key}\r\n\r\n"
+    );
+
+    let mut idle = Vec::new();
+    for i in 0..proxy::MAX_CONNECTIONS {
+        let mut stream = TcpStream::connect(address).expect("connect");
+        stream.write_all(keep_alive.as_bytes()).expect("write");
+        let answer = read_one_response(&mut stream);
+        assert!(answer.starts_with("HTTP/1.1 200"), "client {i}: {answer}");
+        idle.push(stream);
+    }
+    // Each answer is written before its connection reads as idle again.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let answer = ask(address, &get("/v1/models", Some(&key)));
+    assert!(
+        answer.starts_with("HTTP/1.1 200"),
+        "a newcomer is served though every slot held an idle connection: {answer:?}"
+    );
+
+    let closed = idle
+        .iter()
+        .filter(|stream| {
+            let mut stream: &TcpStream = stream;
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+                .expect("timeout");
+            matches!(stream.read(&mut [0u8; 1]), Ok(0))
+        })
+        .count();
+    assert_eq!(closed, 1, "exactly one idle connection gave way");
+    server.close();
+}
+
 #[test]
 fn a_binding_the_system_refuses_is_reported_rather_than_pretended() {
     let (core, _backing) = core();

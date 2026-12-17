@@ -19,7 +19,7 @@ proxy-binding-save = Enregistrer
 proxy-binding-cancel = Annuler
 
 proxy-backends = Fournisseurs
-proxy-backends-note = Seul ce que vous cochez ici est joignable. Un outil qui nomme autre chose s'entend répondre que le modèle n'existe pas. La demande de la liste des modèles n'est pas inscrite au Registre, et pour un serveur que vous avez ajouté, elle lui demande son catalogue, avec la clé de ce serveur.
+proxy-backends-note = Seul ce que vous cochez ici est joignable. Un outil qui nomme autre chose s'entend répondre que le modèle n'existe pas. La demande de la liste des modèles est aussi inscrite au Registre, et pour un serveur que vous avez ajouté, elle lui demande son catalogue, avec la clé de ce serveur.
 proxy-backend-name = Proposer { $backend } via le proxy
 proxy-backends-empty = Aucun fournisseur n'est encore configuré.
 

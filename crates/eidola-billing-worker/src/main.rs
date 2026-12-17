@@ -186,8 +186,12 @@ async fn run(cli: Cli, env: &Env) -> Result<Value, BillingError> {
         &database_url,
         password.as_deref(),
         cert.as_deref(),
+        env.database_pool_size().map_err(BillingError::Database)?,
     )
     .map_err(BillingError::Database)?;
+    if matches!(cli.command, Command::Work { .. }) {
+        eidola_billing::metrics::register_db_pool(pool.clone());
+    }
     let store = Store::new(pool.clone());
     match &cli.command {
         Command::Inspect(args) => return inspect(&store, args.account).await,

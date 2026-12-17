@@ -1,0 +1,30 @@
+[package]
+name = "eidola-schema"
+# Never the release version: server crates' tests link this crate, and a
+# server crate's bytes must not move with a client-only release
+# (scripts/check-server-crate-versions.py).
+version = "0.0.0"
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+license = "AGPL-3.0-only"
+
+[dependencies]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full"] }
+tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.14.0"
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-pki-types = "1"
+webpki-roots = "1"
+sha2 = "0.11"
+eidola-tls = { path = "../eidola-tls" }
+# The migration linter (README.md, Lint). 2.68.0 is the newest squawk whose
+# rust-version the toolchain meets; later ones need Rust 1.99 or newer.
+# Cargo.lock holds squawk-parser, squawk-lexer and squawk-line-index at the
+# same release, which `cargo update` would otherwise move past it.
+enum-iterator = "2"
+squawk-linter = "=2.68.0"
+squawk-syntax = "=2.68.0"

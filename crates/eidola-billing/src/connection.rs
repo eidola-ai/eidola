@@ -6,19 +6,25 @@
 //! trusted through `DATABASE_SSL_CERT`, which is how a local development
 //! database and the test database are reached (`scripts/dev-postgres-tls.sh`).
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, PoolError, RecyclingMethod};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use tokio_postgres::config::SslMode;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-/// Create a connection pool from a PostgreSQL connection string.
+/// Create a connection pool of at most `max_size` connections from a
+/// PostgreSQL connection string. The store detaches up to eight more from it
+/// to hold session locks (`Store::claim_event` and reconciliation), outside
+/// that bound.
 pub fn create_pool(
     database_url: &str,
     database_password: Option<&str>,
     database_ssl_cert: Option<&str>,
+    max_size: NonZeroUsize,
 ) -> Result<Pool, String> {
     let mut pg_config = parse_database_url(database_url)?;
     let tls = tls_connector(database_ssl_cert)?;
@@ -37,9 +43,44 @@ pub fn create_pool(
     let manager = Manager::from_config(pg_config, tls, manager_config);
 
     Pool::builder(manager)
-        .max_size(8)
+        .max_size(max_size.get())
         .build()
         .map_err(|e| format!("failed to build connection pool: {}", e))
+}
+
+/// Check a connection out of `pool`, recording how long that took
+/// (`db.pool.checkout.duration`): the wait for a free slot, plus a new
+/// connection's handshake or a pooled one's recycling check.
+pub async fn checkout(pool: &Pool) -> Result<Object, PoolError> {
+    timed(pool.get(), crate::metrics::db_pool_checkout).await
+}
+
+/// Await a pool checkout, recording its duration through `record` exactly
+/// once: as `ok` or `error` when it returns, or as `canceled` when it is
+/// dropped first (a deadline, such as readiness's, gave up waiting), so the
+/// waits that fail readiness are counted too.
+async fn timed<T, E>(
+    get: impl std::future::Future<Output = Result<T, E>>,
+    record: fn(Duration, &'static str),
+) -> Result<T, E> {
+    struct Timer {
+        started: Instant,
+        record: fn(Duration, &'static str),
+        outcome: &'static str,
+    }
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            (self.record)(self.started.elapsed(), self.outcome);
+        }
+    }
+    let mut timer = Timer {
+        started: Instant::now(),
+        record,
+        outcome: "canceled",
+    };
+    let result = get.await;
+    timer.outcome = if result.is_ok() { "ok" } else { "error" };
+    result
 }
 
 /// Parse a connection string into a configuration that requires TLS.
@@ -115,6 +156,33 @@ pub fn tls_connector(database_ssl_cert: Option<&str>) -> Result<MakeRustlsConnec
 mod tests {
     use super::*;
 
+    thread_local! {
+        static RECORDED: std::cell::RefCell<Vec<&'static str>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn record(_: Duration, outcome: &'static str) {
+        RECORDED.with(|recorded| recorded.borrow_mut().push(outcome));
+    }
+
+    #[tokio::test]
+    async fn every_checkout_is_recorded_once_even_when_abandoned() {
+        let ready = timed(async { Ok::<_, ()>(()) }, record).await;
+        assert!(ready.is_ok());
+        let failed = timed(async { Err::<(), _>(()) }, record).await;
+        assert!(failed.is_err());
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(10),
+            timed(std::future::pending::<Result<(), ()>>(), record),
+        )
+        .await;
+        assert!(abandoned.is_err());
+        assert_eq!(
+            RECORDED.with(|recorded| recorded.take()),
+            ["ok", "error", "canceled"]
+        );
+    }
+
     fn ssl_mode(url: &str) -> SslMode {
         parse_database_url(url).unwrap().get_ssl_mode()
     }
@@ -145,7 +213,10 @@ mod tests {
                 error.contains("sslmode=disable is refused"),
                 "{url}: {error}"
             );
-            assert!(create_pool(url, None, None).is_err(), "{url}");
+            assert!(
+                create_pool(url, None, None, NonZeroUsize::MIN).is_err(),
+                "{url}"
+            );
         }
     }
 
