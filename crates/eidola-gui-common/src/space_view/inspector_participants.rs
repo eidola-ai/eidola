@@ -893,6 +893,7 @@ impl SpaceView {
             model_ref: add.model_ref.clone().filter(|s| !s.is_empty()),
             system_prompt: (!system_prompt.is_empty()).then_some(system_prompt),
             notify_policy: add.notify_policy.clone(),
+            reasoning_effort: None,
         };
         self.stores
             .participants

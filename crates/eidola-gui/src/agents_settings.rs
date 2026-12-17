@@ -298,6 +298,7 @@ impl AgentsSettingsView {
             model_ref: Some(draft.model_ref.clone().filter(|s| !s.is_empty())),
             system_prompt: Some((!system_prompt.is_empty()).then_some(system_prompt)),
             notify_policy: Some(draft.notify_policy.clone()),
+            reasoning_effort: None,
         };
         self.agents_store
             .update(cx, |s, cx| s.update_agent(draft.participant_id, update, cx));

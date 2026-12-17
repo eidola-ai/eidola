@@ -699,7 +699,7 @@ CREATE TABLE space_template (
 -- column, so an invalid ownership shape is unrepresentable.
 --
 -- The CONFIG COLUMNS LIVE ONLY HERE (kind, label, model_ref,
--- system_prompt, notify_policy) — drift across tables becomes
+-- system_prompt, notify_policy, reasoning_effort) — drift across tables becomes
 -- impossible rather than managed. Reference tables
 -- (space_participant / space_template_participant) may point only
 -- at globals and carry per-membership overrides.
@@ -710,6 +710,11 @@ CREATE TABLE space_template (
 --   notify_policy auto-response policy (wave 2 plan_notifications):
 --                 'explicit' (only when asked) / 'human' (when a
 --                 human posted) / 'all' (always)
+--   reasoning_effort  OpenAI's `reasoning_effort` level the agent's turns
+--                 send on a route whose model names its prompt format;
+--                 NULL = the model's own default. Not overridden per
+--                 membership: a referenced global reasons as its own row
+--                 says, and every level renders on every such model
 --   role          membership role of an OWNED participant
 --                 (referenced globals carry their role on the
 --                 reference row instead)
@@ -736,6 +741,9 @@ CREATE TABLE participant (
     provider_id       TEXT REFERENCES provider(id),
     created_at        INTEGER NOT NULL,
     removed_at        INTEGER,
+    reasoning_effort  TEXT CHECK (reasoning_effort IN (
+                          'none', 'minimal', 'low', 'medium', 'high', 'xhigh'
+                      )),
 
     CHECK ((scope = 'global'   AND owner_space_id IS NULL     AND owner_template_id IS NULL)
         OR (scope = 'space'    AND owner_space_id IS NOT NULL AND owner_template_id IS NULL)

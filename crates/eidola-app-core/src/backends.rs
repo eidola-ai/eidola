@@ -1763,6 +1763,7 @@ impl Inner {
                             completion_credits_per_token: 0.0,
                             request_credits: None,
                             availability: crate::ModelAvailability::Available,
+                            architecture: None,
                         }
                     })
                     .collect())
@@ -1774,7 +1775,7 @@ impl Inner {
 /// A model whose backend publishes no pricing, context or capability
 /// metadata — the honest shape for generic OpenAI-compatible listings, where
 /// `data[].id` is the only field anything agrees on.
-fn plain_model_info(id: String) -> ModelInfo {
+pub(crate) fn plain_model_info(id: String) -> ModelInfo {
     ModelInfo {
         id,
         sha256: None,
@@ -1788,6 +1789,7 @@ fn plain_model_info(id: String) -> ModelInfo {
         completion_credits_per_token: 0.0,
         request_credits: None,
         availability: crate::ModelAvailability::Available,
+        architecture: None,
     }
 }
 

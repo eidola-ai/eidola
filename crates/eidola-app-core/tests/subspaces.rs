@@ -95,6 +95,7 @@ fn shared_agent(core: &AppCore, space_id: &str, label: &str) -> String {
                 model_ref: Some(MODEL.to_string()),
                 system_prompt: None,
                 notify_policy: "human".into(),
+                reasoning_effort: None,
             },
         ))
         .expect("add agent");
@@ -393,6 +394,7 @@ fn a_refused_spawn_writes_nothing_at_all() {
                     model_ref: Some(MODEL.into()),
                     system_prompt: None,
                     notify_policy: "human".into(),
+                    reasoning_effort: None,
                 },
             ))
             .expect("add")
@@ -1708,6 +1710,7 @@ fn an_agent_with_no_model_of_its_own_is_refused_a_seat() {
                     model_ref: None,
                     system_prompt: None,
                     notify_policy: "human".into(),
+                    reasoning_effort: None,
                 },
             ))
             .expect("add")
@@ -1798,6 +1801,7 @@ fn an_agent_with_no_model_of_its_own_is_refused_a_seat() {
                     model_ref: None,
                     system_prompt: None,
                     notify_policy: "human".into(),
+                    reasoning_effort: None,
                 },
             ))
             .expect("add")
@@ -2705,6 +2709,7 @@ fn a_notify_all_owner_is_quiet_among_its_helpers_and_answers_a_human() {
                     model_ref: Some(MODEL.into()),
                     system_prompt: None,
                     notify_policy: "all".into(),
+                    reasoning_effort: None,
                 },
             ))
             .expect("add")
@@ -3627,6 +3632,7 @@ fn a_space_owned_agent_is_offered_no_delegation() {
                     model_ref: Some(MODEL.to_string()),
                     system_prompt: None,
                     notify_policy: "human".into(),
+                    reasoning_effort: None,
                 },
             ))
             .expect("add agent")

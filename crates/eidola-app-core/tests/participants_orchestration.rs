@@ -89,6 +89,7 @@ fn add_agent(
                 model_ref: Some(model.to_string()),
                 system_prompt: prompt.map(str::to_string),
                 notify_policy: policy.to_string(),
+                reasoning_effort: None,
             },
         ))
         .expect("add agent");

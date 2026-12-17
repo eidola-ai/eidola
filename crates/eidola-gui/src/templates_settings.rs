@@ -389,6 +389,7 @@ impl TemplatesSettingsView {
                         Some(system_prompt)
                     },
                     notify_policy: p.notify_policy.clone(),
+                    reasoning_effort: None,
                 }
             })
             .collect();

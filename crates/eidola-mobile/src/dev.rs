@@ -130,6 +130,7 @@ pub async fn seed(core: &AppCore, config: &DevConfig) -> Result<(), AppError> {
             model_ref: Some(qualified_model_id(&config.model, BACKEND_ID)),
             system_prompt: None,
             notify_policy: "human".into(),
+            reasoning_effort: None,
         }]),
     )
     .await?;

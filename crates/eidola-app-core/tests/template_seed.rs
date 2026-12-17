@@ -46,6 +46,7 @@ fn agent(label: &str, model: &str) -> NewTemplateParticipant {
         model_ref: Some(model.into()),
         system_prompt: None,
         notify_policy: "human".into(),
+        reasoning_effort: None,
     }
 }
 

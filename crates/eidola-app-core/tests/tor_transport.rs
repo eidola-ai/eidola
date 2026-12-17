@@ -285,6 +285,7 @@ fn every_request_to_a_tor_backend_goes_over_tor() {
                 model_ref: Some(MODEL.into()),
                 system_prompt: None,
                 notify_policy: "all".into(),
+                reasoning_effort: None,
             },
         ))
         .expect("a second agent");
@@ -437,6 +438,7 @@ fn every_client_has_an_isolation_group_of_its_own() {
                         model_ref: Some(MODEL.into()),
                         system_prompt: None,
                         notify_policy: "human".into(),
+                        reasoning_effort: None,
                     },
                 ))
                 .expect("an agent")

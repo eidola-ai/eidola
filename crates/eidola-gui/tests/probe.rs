@@ -1216,6 +1216,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
                 completion_credits_per_token: 1.5,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "kimi-k2-6".into(),
@@ -1230,6 +1231,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
                 completion_credits_per_token: 9.0,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "qwen3-coder-watt".into(),
@@ -1244,6 +1246,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
                 completion_credits_per_token: 5.25,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
         ];
         s.prices = vec![
@@ -4105,6 +4108,7 @@ fn each_gateways_models_are_grouped_under_its_name(cx: &mut TestAppContext) {
         completion_credits_per_token: 1.5,
         request_credits: None,
         availability: eidola_app_core::ModelAvailability::Available,
+        architecture: None,
     };
     let catalogs = vec![
         BackendCatalog {
@@ -5125,6 +5129,7 @@ fn probe_participants() -> (String, Vec<ParticipantInfo>) {
             override_system_prompt: None,
             override_notify_policy: None,
         }),
+        reasoning_effort: None,
     };
     let agent = ParticipantInfo {
         id: "agent-1".into(),
@@ -5138,6 +5143,7 @@ fn probe_participants() -> (String, Vec<ParticipantInfo>) {
         notify_policy: "human".into(),
         role: "member".into(),
         reference: None,
+        reasoning_effort: None,
     };
     ("demo".into(), vec![you, agent])
 }
@@ -5572,6 +5578,7 @@ fn probe_templates() -> Vec<SpaceTemplateInfo> {
                 model_ref: Some("gemma4-31b".into()),
                 system_prompt: None,
                 notify_policy: "human".into(),
+                reasoning_effort: None,
             }],
             referenced: Vec::new(),
         },
@@ -5591,6 +5598,7 @@ fn probe_templates() -> Vec<SpaceTemplateInfo> {
                 model_ref: None,
                 system_prompt: Some("Keep me honest.".into()),
                 notify_policy: "explicit".into(),
+                reasoning_effort: None,
             }],
         },
     ]
@@ -5661,6 +5669,7 @@ fn probe_agents() -> Vec<eidola_app_core::GlobalAgentInfo> {
             system_prompt: Some("Be concise.".into()),
             notify_policy: "human".into(),
             notebook_space_id: Some("nb-ada".into()),
+            reasoning_effort: None,
         },
         // A shared agent with no notebook is representable (only promotion
         // makes one), and the row must simply not offer the door.
@@ -5671,6 +5680,7 @@ fn probe_agents() -> Vec<eidola_app_core::GlobalAgentInfo> {
             system_prompt: None,
             notify_policy: "explicit".into(),
             notebook_space_id: None,
+            reasoning_effort: None,
         },
     ]
 }
@@ -6126,6 +6136,7 @@ fn the_model_picker_offers_a_pin_and_shows_the_weights(cx: &mut TestAppContext) 
                 completion_credits_per_token: 1.5,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "gemma4-31b".into(),
@@ -6140,6 +6151,7 @@ fn the_model_picker_offers_a_pin_and_shows_the_weights(cx: &mut TestAppContext) 
                 completion_credits_per_token: 1.5,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
         ];
     });
@@ -6410,6 +6422,7 @@ fn model_picker_options_name_their_backend(cx: &mut TestAppContext) {
             completion_credits_per_token: 1.5,
             request_credits: None,
             availability: eidola_app_core::ModelAvailability::Available,
+            architecture: None,
         }];
         s.templates = probe_templates();
         s.participants = Some(probe_participants());
@@ -9405,6 +9418,7 @@ fn a_room_the_reader_only_watches_offers_no_regenerate(cx: &mut TestAppContext) 
         notify_policy: "all".into(),
         role: "member".into(),
         reference: None,
+        reasoning_effort: None,
     }];
     let stores = stub_stores(cx, |s| {
         s.config_state = Some(probe_config_state());
@@ -9488,6 +9502,7 @@ fn a_room_the_reader_belongs_to_keeps_its_verbs(cx: &mut TestAppContext) {
             notify_policy: "explicit".into(),
             role: "owner".into(),
             reference: None,
+            reasoning_effort: None,
         },
         eidola_app_core::ParticipantInfo {
             id: "agent-a".into(),
@@ -9501,6 +9516,7 @@ fn a_room_the_reader_belongs_to_keeps_its_verbs(cx: &mut TestAppContext) {
             notify_policy: "all".into(),
             role: "member".into(),
             reference: None,
+            reasoning_effort: None,
         },
     ];
     let stores = stub_stores(cx, |s| {
@@ -9618,6 +9634,7 @@ fn the_acting_gate_converges_and_its_interim_withholds(cx: &mut TestAppContext) 
                     notify_policy: "all".into(),
                     role: "member".into(),
                     reference: None,
+                    reasoning_effort: None,
                 }],
             );
             cx.notify();
@@ -9831,6 +9848,7 @@ fn a_retained_roster_still_answers_the_acting_gate(cx: &mut TestAppContext) {
         notify_policy: "all".into(),
         role: "member".into(),
         reference: None,
+        reasoning_effort: None,
     }];
 
     // A roster without the reader, and an answered second cell: suppressed.
@@ -9907,6 +9925,7 @@ fn a_retained_roster_still_answers_the_acting_gate(cx: &mut TestAppContext) {
                 notify_policy: "explicit".into(),
                 role: "owner".into(),
                 reference: None,
+                reasoning_effort: None,
             });
             p.seed_for_test("s", with_human);
             p.fail_refresh_for_test("s", "network");
@@ -13471,6 +13490,7 @@ fn engine_model(id: &str) -> ModelInfo {
         completion_credits_per_token: 0.0,
         request_credits: None,
         availability: eidola_app_core::ModelAvailability::Available,
+        architecture: None,
     }
 }
 

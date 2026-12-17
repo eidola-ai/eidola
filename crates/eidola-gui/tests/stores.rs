@@ -1666,6 +1666,7 @@ fn two_writes_on_two_participants_of_one_space_both_land(cx: &mut TestAppContext
                 model_ref: None,
                 system_prompt: None,
                 notify_policy: "explicit".into(),
+                reasoning_effort: None,
             },
         ))
         .expect("a second agent")
