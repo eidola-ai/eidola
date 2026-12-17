@@ -391,15 +391,48 @@
         "tags": [
           "Linked"
         ],
-        "summary": "GET /v1/account/ledger — get credit ledger entries (authenticated).",
+        "summary": "GET /v1/account/ledger — one page of credit ledger entries, oldest first\n(authenticated). Follow `next_cursor` for the rest.",
         "operationId": "get_ledger",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Entries per page, from 1 to 1000; 100 when absent.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 1000,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "The id of the last entry already read, such as the previous page's\n`next_cursor`: the page starts after it. Absent for the first page.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": "Ledger entries",
+            "description": "A page of ledger entries",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/LedgerResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid limit or cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -1079,6 +1112,7 @@
       },
       "LedgerResponse": {
         "type": "object",
+        "description": "One page of the ledger, oldest entries first (by creation time, then id).",
         "required": [
           "data"
         ],
@@ -1088,6 +1122,13 @@
             "items": {
               "$ref": "#/components/schemas/LedgerEntry"
             }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of this page's last entry when another page follows: pass it\nas `cursor`. Absent on the last page. An entry recorded later always\ncomes after every entry already returned, so a reader can resume from\nthe last id it holds."
           }
         }
       },

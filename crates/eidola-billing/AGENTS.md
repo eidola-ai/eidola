@@ -5,7 +5,7 @@ Sole owner of account balance mutations, purchase valuation, refunds, disputes, 
 ## Ownership & concurrency
 
 - **Modules:** `stripe.rs` owns pinned Stripe transport (`StripeClient::send`, `STRIPE_OPERATIONS`, fixed-list errors, once-per-op 401/403 logs); `service.rs` owns authoritative reads and prepare → submit → observe workflows (the account service only enqueues/reads repairs); `store.rs` owns transactions over `crates/eidola-schema/schema.sql` (live; changed only by migration, see its README).
-- **Account row lock:** Every balance mutation shares the account row lock with the account service's `record_credential_issuance` (stored idempotent lookup first, then key/account check). Closure blocks new issuances irreversibly while paid retries recover.
+- **Account row lock:** Every balance mutation shares the account row lock with the issuance debit (`issuance.rs`, called by the account service; stored idempotent lookup first, then key/account check). Closure blocks new issuances irreversibly while paid retries recover.
 - **Advisory locks & snapshots:** `ReconciliationGuard` and `EventGuard` hold session advisory locks on detached connections (commit on same connection; drop closes it) — connect directly to Postgres, never PgBouncer transaction pooling. `apply_observations` commits atomically; never hold SQL transactions across Stripe I/O.
 - **Identity & protocol:** Purchases key on provider source (never event ID) keeping price/currency/expiry. Repairs share `billing.reconcile:<uuid>` with requested/completed generations; `billing_protocol` splits `ingress_version` from `execution_version`.
 
