@@ -65,7 +65,7 @@ fn prompt(messages: &Value) -> (String, Vec<u32>) {
         panic!("the Qwen3.5 dev model")
     };
     let input = ChatInput::from_json(&messages.to_string(), None).unwrap();
-    let prompt = template.render_prompt(&input, &qwen_options()).unwrap();
+    let prompt = template.render_prompt(&input, &qwen_options(None)).unwrap();
     let ids = model.tokenizer().encode_prompt(&prompt).unwrap();
     (prompt.into_text(), ids)
 }
@@ -131,9 +131,18 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
 
 /// What the format's output parser makes of `tokens`, thinking off (the node's default).
 fn expected_output(tokens: &[u32], finish: FinishReason) -> (ChatDelta, &'static str) {
+    expected_output_thinking(tokens, finish, None)
+}
+
+/// [`expected_output`] for a prompt rendered with `enable_thinking`.
+fn expected_output_thinking(
+    tokens: &[u32],
+    finish: FinishReason,
+    enable_thinking: Option<bool>,
+) -> (ChatDelta, &'static str) {
     let model = qwen35_loaded();
     let mut parser = OutputParser::new(
-        OutputConfig::qwen3_5(None, None),
+        OutputConfig::qwen3_5(enable_thinking, None),
         PrefixedCallIds("c".into()),
     );
     let mut all = ChatDelta::default();
@@ -263,7 +272,7 @@ async fn a_plain_chat_is_what_the_engine_computes() {
     assert!(node.stats().drafted > 0, "the node drafts");
 }
 
-/// The node's request carries no thinking switch, so Qwen3.5's template default holds:
+/// A request that sets no thinking setting is rendered at Qwen3.5's template default:
 /// thinking off, the generation prompt closing an empty reasoning; and a length ending is
 /// never continuable (the template trims the field a continuation would continue).
 #[tokio::test(flavor = "multi_thread")]
@@ -282,6 +291,49 @@ async fn every_prompt_answers_without_thinking() {
     let finish = &chunks[chunks.len() - 2]["choices"][0];
     assert_eq!(finish["finish_reason"], "length");
     assert_eq!(finish["continuable"], false);
+}
+
+/// Any reasoning effort but `none` turns Qwen3.5's thinking on, its one level: the node
+/// renders the template with `enable_thinking` true, opening the reasoning, and parses
+/// the output from inside it; `none` is the template's default.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reasoning_effort_turns_thinking_on() {
+    let model = qwen35_loaded();
+    let Served::Qwen { template, .. } = model.served() else {
+        panic!("the Qwen3.5 dev model")
+    };
+    let messages = json!([user(LONG_TEXT)]);
+    let input = ChatInput::from_json(&messages.to_string(), None).unwrap();
+    let options = qwen_options(Some(eidola_common::prompt_rules::Thinks::On(None)));
+    assert_eq!(options.enable_thinking, Some(true));
+    let prompt = template.render_prompt(&input, &options).unwrap();
+    assert!(prompt.text().ends_with("<|im_start|>assistant\n<think>\n"));
+    let ids = model.tokenizer().encode_prompt(&prompt).unwrap();
+    let (tokens, finish) = direct_greedy(ids.clone(), 12);
+    let (expected, reason) = expected_output_thinking(&tokens, finish, Some(true));
+
+    let node = TestNode::start_qwen35(&[]).await;
+    let mut request = body(messages.clone(), 12);
+    request["reasoning_effort"] = json!("low");
+    let (status, v) = node.chat_json(&request).await;
+    assert_eq!(status, 200, "{v}");
+    let message = &v["choices"][0]["message"];
+    assert_eq!(
+        text_of(message, "reasoning_content"),
+        expected.reasoning_content
+    );
+    assert_eq!(text_of(message, "content"), expected.content);
+    assert_eq!(v["choices"][0]["finish_reason"], reason);
+    assert_eq!(usage(&v, "prompt_tokens"), ids.len() as u64);
+
+    request["reasoning_effort"] = json!("none");
+    let (status, v) = node.chat_json(&request).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(usage(&v, "prompt_tokens"), prompt_of_default(&messages));
+}
+
+fn prompt_of_default(messages: &Value) -> u64 {
+    prompt(messages).1.len() as u64
 }
 
 // ---------------------------------------------------------------------------------------
@@ -463,7 +515,7 @@ async fn after_a_long_tool_loop_a_new_user_turns_declaration_is_refused() {
 async fn what_the_format_does_not_have_is_refused() {
     let node = TestNode::start_qwen35(&[]).await;
     for (field, value) in [
-        ("reasoning_effort", json!("low")),
+        ("reasoning_effort", json!("max")),
         ("chat_template_kwargs", json!({"enable_thinking": true})),
     ] {
         let mut b = body(json!([user("hi")]), 2);

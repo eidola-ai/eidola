@@ -3,10 +3,12 @@
 //! The gateway's request type is the node's (`eidola_common::chat_request`),
 //! but a node serves only part of what the type can say: text, `tool_choice`
 //! `auto` or `none`, its stop and sampling bounds, a continuation of a final
-//! message that can be continued, and the conversations its model's prompt
-//! format renders. Both rules are `eidola_common`'s, the functions the node
-//! itself refuses by ([`eidola_common::chat_request::check_subset`],
-//! [`eidola_common::prompt_rules::check`]), so the two sides cannot disagree,
+//! message that can be continued, and the conversations and thinking settings
+//! its model's prompt format renders. Both rules are `eidola_common`'s, the
+//! functions the node itself refuses by
+//! ([`eidola_common::chat_request::check_subset`],
+//! [`eidola_common::prompt_rules::check`], [`eidola_common::prompt_rules::thinking`]),
+//! so the two sides cannot disagree,
 //! and the gateway applies them before it verifies a spend: a request refused
 //! here was never paid for, and cost the gateway no proof verification.
 //!
@@ -18,7 +20,7 @@ use eidola_common::chat_request::{
     ContentPart, ImageUrl, Message, MessageContent, Tool, ToolCall, check_subset,
 };
 use eidola_common::engine_protocol::check_request_json;
-use eidola_common::prompt_rules::{self, Conversation};
+use eidola_common::prompt_rules::{self, Conversation, Thinking};
 use serde_json::Value;
 
 use crate::engine_trust::protocol::ValidatedRequest;
@@ -40,9 +42,9 @@ pub fn check(request: &ValidatedRequest) -> Result<(), ServerError> {
         })
 }
 
-/// Refuse `request` unless a node serving `architecture` renders it
-/// ([`prompt_rules::check`]; [`prompt_rules::check_thinking`] has nothing to
-/// read: the request type takes no thinking setting).
+/// Refuse `request` unless a node serving `architecture` renders it: its
+/// conversation ([`prompt_rules::check`]) and its thinking setting
+/// ([`prompt_rules::thinking`]).
 ///
 /// The rules read the conversation as the node does: a member sent as an
 /// explicit `null` is not one left out, which the parsed request cannot tell
@@ -109,9 +111,21 @@ pub fn check_prompt(
     if let Some(Value::Array(tools)) = tools {
         parsed.tools = Some(tools.into_iter().map(Tool).collect());
     }
-    checked.map_err(|refusal| ServerError::BadRequest {
-        message: refusal.to_string(),
-    })
+    checked
+        .and_then(|()| {
+            prompt_rules::thinking(
+                architecture.prompt_format(),
+                Thinking {
+                    enable_thinking: parsed.enable_thinking,
+                    reasoning_effort: parsed.reasoning_effort,
+                    continuation,
+                },
+            )
+        })
+        .map(|_| ())
+        .map_err(|refusal| ServerError::BadRequest {
+            message: refusal.to_string(),
+        })
 }
 
 /// A message's members as the bytes send them: each name, and whether its
@@ -420,6 +434,30 @@ mod tests {
         let mut stop = request(r#","stop":"x""#, r#""hi""#);
         assert!(check_prompt(&mut stop, Architecture::Qwen4Moe35BA3B).is_err());
         assert!(check_prompt(&mut stop, Architecture::Qwen35Dense2B).is_ok());
+    }
+
+    /// A thinking setting is held to the same rule: one every format renders
+    /// passes, and one whose members disagree is refused, on every model.
+    #[test]
+    fn a_thinking_setting_is_held_to_the_format() {
+        for architecture in Architecture::ALL {
+            let mut low = request(r#","reasoning_effort":"low""#, r#""hi""#);
+            assert!(check_prompt(&mut low, architecture).is_ok());
+            let mut both = request(
+                r#","reasoning_effort":"low","enable_thinking":false"#,
+                r#""hi""#,
+            );
+            let message = match check_prompt(&mut both, architecture) {
+                Err(ServerError::BadRequest { message }) => message,
+                other => panic!("{other:?}"),
+            };
+            assert!(message.contains("disagree"), "{message}");
+        }
+        let mut off = request(
+            r#","reasoning_effort":"none","add_generation_prompt":false,"continue_final_message":"reasoning_content""#,
+            r#""hi"},{"role":"assistant","reasoning_content":"r""#,
+        );
+        assert!(check_prompt(&mut off, Architecture::MimoV26Flash).is_err());
     }
 
     /// What the rules read is the request's own members, lent and given

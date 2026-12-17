@@ -41,7 +41,23 @@ Each of Eidola's hosted models renders a conversation in its own prompt format, 
 - On DeepSeek, a conversation ending in an assistant message or made of one system message, a `null` `content` on a user or tool message (leave it out instead), and a message that spells the model's image placeholder.
 - `stop` on a model that takes no stop sequences, such as Qwen4-35B-A3B. Its answers are parsed from token IDs, so a stop sequence cannot cut them.
 - Continuing a final assistant message (`continue_final_message`) on a model whose answers cannot be continued exactly. Of Eidola's hosted models, only MiMo continues one.
-- `enable_thinking` or `reasoning_effort` set to anything other than the model's own setting. Each hosted model thinks at one fixed setting; a request naming that setting is answered, and the field is not sent.
+- `enable_thinking: false` beside a `reasoning_effort` other than `none`, or `enable_thinking: true` beside `none`, and turning reasoning off while continuing a message's reasoning. One of the two would not apply.
+
+### Reasoning effort
+
+Eidola's hosted models reason before they answer at a level you can set per request with OpenAI's `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high` or `xhigh`), or switch on and off with `enable_thinking` (also read from vLLM's `chat_template_kwargs: {"enable_thinking": …}`). Without either, a model reasons at its own default. Each level runs at the model's nearest level at or above it, so a request never reasons less than it asked for:
+
+| Model | `none` | `minimal` | `low` | `medium` | `high` | `xhigh` | Default |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen3.8 | off | low | low | medium | xhigh | xhigh | xhigh |
+| Qwen4 | off | low | low | high | high | xhigh | high |
+| DeepSeek-V4.1 | off | low | low | high | high | high | high |
+| MiMo-V2.6 | off | on | on | on | on | on | on |
+| Qwen3.5 | off | on | on | on | on | on | off |
+
+MiMo and Qwen3.5 have one level, so every level but `none` turns reasoning on. DeepSeek's levels are its own release's reading of OpenAI's. Any other value of `reasoning_effort` is refused. Reasoning is generated output: it is charged as completion tokens and counts toward `max_completion_tokens`.
+
+On an external OpenAI-compatible backend, the proxy sends `reasoning_effort` as you wrote it, and that backend decides what it means. It refuses `enable_thinking` there, and both fields on an on-device model, because neither can say what the model's template does with them.
 
 ### Keep the proxy on loopback (`127.0.0.1`)
 

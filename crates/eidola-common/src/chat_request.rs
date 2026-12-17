@@ -48,6 +48,8 @@ use serde::de::{self, Deserializer, IgnoredAny};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
 
+pub use crate::prompt_rules::ReasoningEffort;
+
 use crate::engine_protocol::{
     self as protocol, CACHE_KEY_BYTES, CachedPrefix, ContinueField, FinalContent, FinalMessage,
     SubsetError,
@@ -146,6 +148,18 @@ pub struct ChatCompletionRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<CachedPrefixSchema>))]
     pub cached_prefix: Option<CachedPrefixMember>,
+
+    /// How much the model reasons before it answers: OpenAI's levels, each
+    /// rendered at the model's own nearest level at or above it, and `none`
+    /// with no reasoning ([`crate::prompt_rules::thinking`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+
+    /// Whether the model reasons before it answers, at its default level
+    /// when `true` (vLLM's and SGLang's switch). Refused beside a
+    /// `reasoning_effort` that says otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
 }
 
 impl ChatCompletionRequest {

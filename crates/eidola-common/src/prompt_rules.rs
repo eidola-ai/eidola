@@ -31,9 +31,11 @@
 //! JSON (a replayed tool call's `arguments`) is read by the node's own decoder
 //! ([`crate::py_json`]).
 //!
-//! [`check_thinking`] is the same kind of rule for a request's thinking
-//! settings, which a node does not take: a setting is accepted only when its
-//! format renders it exactly as its default, so dropping it changes nothing.
+//! [`thinking`] is the same kind of rule for a request's thinking settings
+//! (`enable_thinking`, `reasoning_effort`): what each renders on a format, or
+//! the refusal of one that would not apply as sent. The node renders with its
+//! answer, and the property tests hold the two to each other as they do
+//! [`check`].
 
 use crate::architecture::Architecture;
 use crate::engine_protocol::ContinueField;
@@ -790,102 +792,220 @@ fn mimo_call<J: JsonView>(call: &J, at: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-/// A request's thinking settings: `enable_thinking`, and `reasoning_effort`
-/// (as given; `None` when absent).
-#[derive(Clone, Copy, Debug)]
-pub struct Thinking<'a, J> {
-    pub enable_thinking: Option<&'a J>,
-    pub reasoning_effort: Option<&'a J>,
+/// OpenAI's `reasoning_effort` levels. What each renders is its model's prompt
+/// format's ([`crate::prompt_rules::thinking`]); a value outside these is
+/// refused as a shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(
+    feature = "chat-request",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "lowercase")
+)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub enum ReasoningEffort {
+    /// No reasoning.
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
 }
 
-const ENABLE_THINKING_SHAPE: &str = "enable_thinking must be true, false or null";
-const THINKING_FIXED_ON: &str = "this model is served thinking: it cannot be switched off";
-const THINKING_FIXED_OFF: &str = "this model is served without thinking: it cannot be switched on";
-const EFFORT_FIXED: &str = "this model is served at its default reasoning effort only";
-const NO_EFFORT: &str = "this model takes no reasoning effort";
+impl ReasoningEffort {
+    /// Every level, lowest first.
+    pub const ALL: [ReasoningEffort; 6] = [
+        ReasoningEffort::None,
+        ReasoningEffort::Minimal,
+        ReasoningEffort::Low,
+        ReasoningEffort::Medium,
+        ReasoningEffort::High,
+        ReasoningEffort::Xhigh,
+    ];
 
-/// Whether `format` renders `thinking` exactly as it renders its default (a
-/// node takes no thinking setting): `Ok` when it does, so the setting can be
-/// dropped, and the refusal otherwise.
-///
-/// - **Qwen3.8** thinks at effort `xhigh`: `enable_thinking` `true`, and
-///   `reasoning_effort` `xhigh`, are its default.
-/// - **Qwen3.5** does not think, and has no effort: `enable_thinking` `false`
-///   is its default.
-/// - **Qwen4** thinks at effort `high`: `enable_thinking` `true` and
-///   `reasoning_effort` `high` are its default.
-/// - **DeepSeek-V4.1** thinks at a budget of 75, which `high`, `medium`,
-///   `xhigh` and `75` name; its `none` turns thinking off unless
-///   `enable_thinking` is `true`.
-/// - **MiMo-V2.6** thinks, and has no effort: `enable_thinking` `true` is its
-///   default.
-pub fn check_thinking<J: JsonView>(
-    format: PromptFormat,
-    thinking: Thinking<'_, J>,
-) -> Result<(), Refusal> {
-    let enable = match thinking.enable_thinking.map(J::kind) {
-        None | Some(JsonKind::Null) => None,
-        Some(JsonKind::Bool(b)) => Some(b),
-        Some(_) => return Err(Refusal::new("enable_thinking", ENABLE_THINKING_SHAPE)),
-    };
-    let effort = thinking
-        .reasoning_effort
-        .filter(|e| e.kind() != JsonKind::Null);
-    let named =
-        |names: &[&str]| effort.is_none_or(|e| e.as_str().is_some_and(|n| names.contains(&n)));
-    let (thinks, effort_ok) = match format {
-        PromptFormat::Qwen38 => (true, named(&["xhigh"])),
-        PromptFormat::Qwen35 => (false, effort.is_none()),
-        PromptFormat::Qwen4 => (true, named(&["high"])),
-        PromptFormat::MimoV26 => (true, effort.is_none()),
-        PromptFormat::DeepSeekV41 => {
-            // The encoder's reading: `none` turns thinking off by default,
-            // and the levels are budgets.
-            let none = effort.and_then(J::as_str) == Some("none");
-            if enable.unwrap_or(!none) {
-                let budget = match effort {
-                    None => Some(75),
-                    Some(e) => match e.as_str() {
-                        Some("none" | "medium" | "xhigh" | "high") => Some(75),
-                        Some("minimal" | "low") => Some(50),
-                        Some("max") => Some(100),
-                        Some(_) => None,
-                        None => e.as_u64().filter(|b| (1..=100).contains(b)),
-                    },
-                };
-                return match budget {
-                    Some(75) => Ok(()),
-                    _ => Err(Refusal::new("reasoning_effort", EFFORT_FIXED)),
-                };
-            }
-            return Err(Refusal::new(
-                if enable == Some(false) {
-                    "enable_thinking"
-                } else {
-                    "reasoning_effort"
-                },
-                THINKING_FIXED_ON,
-            ));
+    /// Its wire spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ReasoningEffort::None => "none",
+            ReasoningEffort::Minimal => "minimal",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+            ReasoningEffort::Xhigh => "xhigh",
         }
+    }
+
+    /// The level spelled `text`, or `None`.
+    pub fn parse(text: &str) -> Option<ReasoningEffort> {
+        ReasoningEffort::ALL
+            .into_iter()
+            .find(|effort| effort.as_str() == text)
+    }
+}
+
+/// A request's thinking settings, as the request type reads them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Thinking {
+    /// `enable_thinking`.
+    pub enable_thinking: Option<bool>,
+    /// `reasoning_effort`.
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// The final message's field a continuation extends, or `None` for a
+    /// new assistant turn.
+    pub continuation: Option<ContinueField>,
+}
+
+impl Thinking {
+    /// Whether the request sets anything.
+    pub fn is_set(&self) -> bool {
+        self.enable_thinking.is_some() || self.reasoning_effort.is_some()
+    }
+}
+
+/// What a format renders for a request's thinking settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Thinks {
+    /// No reasoning: the prompt closes the think block.
+    Off,
+    /// Reasoning at the format's level of this name (its template's or
+    /// encoder's own spelling), or `None` on a format with one level.
+    On(Option<&'static str>),
+}
+
+impl Thinks {
+    /// Whether the model reasons.
+    pub fn thinks(self) -> bool {
+        self != Thinks::Off
+    }
+}
+
+const THINKING_CONFLICT: &str =
+    "enable_thinking and reasoning_effort disagree: send one, or the two agreeing";
+const NO_THINKING_TO_CONTINUE: &str = "a continuation of the reasoning cannot turn reasoning off";
+
+/// The levels a format reasons at, lowest first, and its default: what its
+/// template or encoder renders with no setting.
+const fn levels(format: PromptFormat) -> (&'static [&'static str], Option<&'static str>) {
+    match format {
+        PromptFormat::Qwen38 => (&["low", "medium", "xhigh"], Some("xhigh")),
+        PromptFormat::Qwen4 => (&["low", "high", "xhigh"], Some("high")),
+        PromptFormat::DeepSeekV41 => (&["low", "high"], Some("high")),
+        PromptFormat::Qwen35 | PromptFormat::MimoV26 => (&[], None),
+    }
+}
+
+/// Whether a format reasons when the request sets nothing.
+const fn thinks_by_default(format: PromptFormat) -> bool {
+    !matches!(format, PromptFormat::Qwen35)
+}
+
+/// The level `effort` (above `none`) renders at on `format`. The one table of
+/// what each OpenAI level means on each model (`docs/guide/tools-and-cli.md`
+/// repeats it for callers):
+///
+/// | Format | `minimal` | `low` | `medium` | `high` | `xhigh` |
+/// | --- | --- | --- | --- | --- | --- |
+/// | Qwen3.8 | `low` | `low` | `medium` | `xhigh` | `xhigh` |
+/// | Qwen4 | `low` | `low` | `high` | `high` | `xhigh` |
+/// | DeepSeek-V4.1 | `low` (50) | `low` (50) | `high` (75) | `high` (75) | `high` (75) |
+/// | Qwen3.5, MiMo-V2.6 | on | on | on | on | on |
+///
+/// A level renders at the model's own nearest level at or above it, so a
+/// request never reasons less than it asked; a model with one level reasons
+/// at it for every level. DeepSeek-V4.1's levels are its reference
+/// template's own reading of OpenAI's (its `max`, 100, is no OpenAI level's).
+/// `none` is no reasoning on every format.
+fn level(format: PromptFormat, effort: ReasoningEffort) -> Option<&'static str> {
+    use PromptFormat as F;
+    use ReasoningEffort as E;
+    match (format, effort) {
+        (_, E::None) | (F::Qwen35 | F::MimoV26, _) => None,
+        (F::Qwen38, E::Minimal | E::Low) => Some("low"),
+        (F::Qwen38, E::Medium) => Some("medium"),
+        (F::Qwen38, E::High | E::Xhigh) => Some("xhigh"),
+        (F::Qwen4, E::Minimal | E::Low) => Some("low"),
+        (F::Qwen4, E::Medium | E::High) => Some("high"),
+        (F::Qwen4, E::Xhigh) => Some("xhigh"),
+        (F::DeepSeekV41, E::Minimal | E::Low) => Some("low"),
+        (F::DeepSeekV41, E::Medium | E::High | E::Xhigh) => Some("high"),
+    }
+}
+
+/// What `format` renders for `thinking`: `None` when it sets nothing (the
+/// format's default renders), the setting it renders otherwise, or the
+/// refusal of one that would not apply as sent.
+///
+/// - `enable_thinking` `false`, or `reasoning_effort` `none`: no reasoning,
+///   on every format.
+/// - `enable_thinking` `true`: reasoning at the format's default level.
+/// - Any other level: reasoning at the level [`level`]'s table names.
+///
+/// Refused: `enable_thinking` `false` beside a level other than `none`, or
+/// `true` beside `none` (one of the two would not apply), and turning
+/// reasoning off for a continuation of the reasoning. On a continuation the
+/// setting renders nothing (the prompt ends inside the final message, after
+/// the template's generation header), so it is accepted only where it agrees
+/// with the field continued.
+pub fn thinking(format: PromptFormat, thinking: Thinking) -> Result<Option<Thinks>, Refusal> {
+    let effort_says = thinking
+        .reasoning_effort
+        .map(|e| e != ReasoningEffort::None);
+    if let (Some(enable), Some(effort)) = (thinking.enable_thinking, effort_says)
+        && enable != effort
+    {
+        return Err(Refusal::new("reasoning_effort", THINKING_CONFLICT));
+    }
+    let Some(on) = thinking.enable_thinking.or(effort_says) else {
+        return Ok(None);
     };
-    if enable.is_some_and(|e| e != thinks) {
-        return Err(Refusal::new(
-            "enable_thinking",
-            if thinks {
-                THINKING_FIXED_ON
-            } else {
-                THINKING_FIXED_OFF
-            },
-        ));
-    }
-    if !effort_ok {
-        let reason = match format {
-            PromptFormat::Qwen35 | PromptFormat::MimoV26 => NO_EFFORT,
-            _ => EFFORT_FIXED,
+    if !on && thinking.continuation == Some(ContinueField::ReasoningContent) {
+        let param = if thinking.enable_thinking.is_some() {
+            "enable_thinking"
+        } else {
+            "reasoning_effort"
         };
-        return Err(Refusal::new("reasoning_effort", reason));
+        return Err(Refusal::new(param, NO_THINKING_TO_CONTINUE));
     }
-    Ok(())
+    if !on {
+        return Ok(Some(Thinks::Off));
+    }
+    let level = match thinking.reasoning_effort {
+        Some(effort) => level(format, effort),
+        None => levels(format).1,
+    };
+    Ok(Some(Thinks::On(level)))
+}
+
+/// What `format` renders with no thinking setting.
+pub fn default_thinking(format: PromptFormat) -> Thinks {
+    if thinks_by_default(format) {
+        Thinks::On(levels(format).1)
+    } else {
+        Thinks::Off
+    }
+}
+
+/// The levels a client offers for `format`, lowest first: `none`, then for
+/// each level the format reasons at the effort of its name, else the lowest
+/// that renders it (for a format with one level, `medium`, OpenAI's
+/// default). Each renders a different prompt.
+pub fn offered_efforts(format: PromptFormat) -> Vec<ReasoningEffort> {
+    let mut offered = vec![ReasoningEffort::None];
+    match levels(format).0 {
+        [] => offered.push(ReasoningEffort::Medium),
+        named => {
+            for name in named {
+                let renders = |e: &ReasoningEffort| level(format, *e) == Some(*name);
+                let named = ReasoningEffort::parse(name).filter(renders);
+                if let Some(effort) =
+                    named.or_else(|| ReasoningEffort::ALL.into_iter().find(renders))
+                {
+                    offered.push(effort);
+                }
+            }
+        }
+    }
+    offered
 }
 
 #[cfg(test)]
@@ -1097,33 +1217,97 @@ mod tests {
     }
 
     #[test]
-    fn a_thinking_setting_is_accepted_only_as_its_formats_default() {
-        let t = |format, enable: Value, effort: Value| {
-            check_thinking(
+    fn thinking_settings_render_at_the_nearest_level_at_or_above() {
+        use PromptFormat::*;
+        use ReasoningEffort as E;
+        let t = |format, enable_thinking, reasoning_effort| {
+            thinking(
                 format,
                 Thinking {
-                    enable_thinking: Some(&enable),
-                    reasoning_effort: Some(&effort),
+                    enable_thinking,
+                    reasoning_effort,
+                    continuation: None,
+                },
+            )
+        };
+        let on = |level| Ok(Some(Thinks::On(level)));
+        for format in PromptFormat::ALL {
+            assert_eq!(t(format, None, None), Ok(None), "{format:?}");
+            assert_eq!(t(format, Some(false), None), Ok(Some(Thinks::Off)));
+            assert_eq!(t(format, None, Some(E::None)), Ok(Some(Thinks::Off)));
+            assert_eq!(t(format, Some(false), Some(E::None)), Ok(Some(Thinks::Off)));
+            assert!(t(format, Some(true), Some(E::None)).is_err());
+            assert!(t(format, Some(false), Some(E::Low)).is_err());
+            assert_eq!(
+                t(format, Some(true), None),
+                Ok(Some(Thinks::On(levels(format).1)))
+            );
+        }
+        assert_eq!(t(Qwen38, None, Some(E::Minimal)), on(Some("low")));
+        assert_eq!(t(Qwen38, Some(true), Some(E::Medium)), on(Some("medium")));
+        assert_eq!(t(Qwen38, None, Some(E::High)), on(Some("xhigh")));
+        assert_eq!(t(Qwen4, None, Some(E::Medium)), on(Some("high")));
+        assert_eq!(t(Qwen4, None, Some(E::Xhigh)), on(Some("xhigh")));
+        assert_eq!(t(DeepSeekV41, None, Some(E::Xhigh)), on(Some("high")));
+        assert_eq!(t(DeepSeekV41, None, Some(E::Minimal)), on(Some("low")));
+        assert_eq!(t(Qwen35, None, Some(E::Low)), on(None));
+        assert_eq!(t(MimoV26, None, Some(E::Xhigh)), on(None));
+        assert_eq!(default_thinking(Qwen35), Thinks::Off);
+        assert_eq!(default_thinking(Qwen4), Thinks::On(Some("high")));
+    }
+
+    #[test]
+    fn a_continuation_of_the_reasoning_keeps_it_on() {
+        let t = |enable_thinking, reasoning_effort, continuation| {
+            thinking(
+                PromptFormat::MimoV26,
+                Thinking {
+                    enable_thinking,
+                    reasoning_effort,
+                    continuation,
                 },
             )
             .is_ok()
         };
-        use PromptFormat::*;
-        assert!(t(Qwen38, json!(true), json!("xhigh")));
-        assert!(!t(Qwen38, json!(false), json!(null)));
-        assert!(!t(Qwen38, json!(null), json!("low")));
-        assert!(t(Qwen35, json!(false), json!(null)));
-        assert!(!t(Qwen35, json!(true), json!(null)));
-        assert!(!t(Qwen35, json!(null), json!("xhigh")));
-        assert!(t(Qwen4, json!(true), json!("high")));
-        assert!(!t(Qwen4, json!(null), json!("xhigh")));
-        assert!(t(MimoV26, json!(true), json!(null)));
-        assert!(!t(MimoV26, json!(null), json!("high")));
-        assert!(t(DeepSeekV41, json!(null), json!(75)));
-        assert!(t(DeepSeekV41, json!(true), json!("none")));
-        assert!(!t(DeepSeekV41, json!(null), json!("none")));
-        assert!(!t(DeepSeekV41, json!(null), json!(75.0)));
-        assert!(!t(DeepSeekV41, json!(null), json!("max")));
-        assert!(!t(Qwen4, json!("yes"), json!(null)));
+        let reasoning = Some(ContinueField::ReasoningContent);
+        assert!(!t(Some(false), None, reasoning));
+        assert!(!t(None, Some(ReasoningEffort::None), reasoning));
+        assert!(t(None, Some(ReasoningEffort::Low), reasoning));
+        assert!(t(Some(false), None, Some(ContinueField::Content)));
+    }
+
+    #[test]
+    fn each_offered_effort_renders_its_own_level() {
+        for format in PromptFormat::ALL {
+            let offered = offered_efforts(format);
+            let rendered: Vec<_> = offered
+                .iter()
+                .map(|e| {
+                    thinking(
+                        format,
+                        Thinking {
+                            reasoning_effort: Some(*e),
+                            ..Thinking::default()
+                        },
+                    )
+                    .unwrap()
+                    .unwrap()
+                })
+                .collect();
+            let mut distinct = rendered.clone();
+            distinct.dedup();
+            assert_eq!(distinct, rendered, "{format:?}");
+            assert_eq!(offered.len(), 1 + levels(format).0.len().max(1));
+            assert!(offered.windows(2).all(|w| w[0] < w[1]));
+        }
+        assert_eq!(
+            offered_efforts(PromptFormat::Qwen38),
+            [
+                ReasoningEffort::None,
+                ReasoningEffort::Low,
+                ReasoningEffort::Medium,
+                ReasoningEffort::Xhigh
+            ]
+        );
     }
 }

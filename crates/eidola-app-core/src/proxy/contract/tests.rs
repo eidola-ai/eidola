@@ -320,6 +320,8 @@ fn every_member_of_the_request_is_named_when_refused() {
         "stop",
         "tool_choice",
         "continue_final_message",
+        "reasoning_effort",
+        "enable_thinking",
     ];
     // Never built by this proxy: the key, the payment and the declared prefix
     // are added after the body is held to the contract.
@@ -332,4 +334,73 @@ fn every_member_of_the_request_is_named_when_refused() {
         body[member] = json!({"x": [1]});
         assert_eq!(member_refused(&body), member);
     }
+}
+
+#[test]
+fn the_thinking_switch_is_read_in_either_spelling_and_nothing_else_of_the_template() {
+    let read = |v: Value| thinking_enable(&object(v));
+    assert_eq!(read(json!({})), Ok(None));
+    assert_eq!(read(json!({"enable_thinking": false})), Ok(Some(false)));
+    assert_eq!(
+        read(json!({"chat_template_kwargs": {"enable_thinking": true}})),
+        Ok(Some(true))
+    );
+    assert_eq!(
+        read(
+            json!({"enable_thinking": true, "chat_template_kwargs": {"enable_thinking": true, "x": null}})
+        ),
+        Ok(Some(true))
+    );
+    assert_eq!(
+        read(json!({"chat_template_kwargs": {"enable_thinking": null}})),
+        Ok(None)
+    );
+    let refused =
+        read(json!({"enable_thinking": true, "chat_template_kwargs": {"enable_thinking": false}}))
+            .unwrap_err();
+    assert_eq!(
+        (refused.param.as_str(), refused.kind),
+        ("enable_thinking", RefusalKind::Invalid)
+    );
+    let refused = read(json!({"chat_template_kwargs": {"enable_thinking": "yes"}})).unwrap_err();
+    assert_eq!(refused.param, "chat_template_kwargs.enable_thinking");
+    let refused = read(json!({"chat_template_kwargs": {"reasoning_effort": "low"}})).unwrap_err();
+    assert_eq!(
+        (refused.param.as_str(), refused.kind),
+        (
+            "chat_template_kwargs.reasoning_effort",
+            RefusalKind::Unsupported
+        )
+    );
+    let long = "k".repeat(MAX_QUOTED_NAME_BYTES + 1);
+    let refused = read(json!({"chat_template_kwargs": {long: 1}})).unwrap_err();
+    assert_eq!(refused.param, "chat_template_kwargs");
+    // The members' types are the request's to check.
+    for (key, value) in [
+        ("enable_thinking", json!("true")),
+        ("reasoning_effort", json!(3)),
+        ("chat_template_kwargs", json!([])),
+    ] {
+        let mut body = json!({"model": "m", "messages": []});
+        body[key] = value;
+        let refusal = read_members(&object(body)).unwrap_err();
+        assert_eq!(
+            (refusal.param.as_str(), refusal.kind),
+            (key, RefusalKind::Invalid)
+        );
+    }
+}
+
+#[test]
+fn a_reasoning_effort_outside_openais_levels_is_refused_by_the_type() {
+    let mut body = built(json!([{"role": "user", "content": "q"}]), None);
+    body["reasoning_effort"] = json!("max");
+    let refusal = hold(&mut body, UnknownMembers::Drop).unwrap_err();
+    assert_eq!(
+        (refusal.param.as_str(), refusal.kind),
+        ("reasoning_effort", RefusalKind::Invalid)
+    );
+    body["reasoning_effort"] = json!("xhigh");
+    body["enable_thinking"] = json!(true);
+    hold(&mut body, UnknownMembers::Refuse).unwrap();
 }

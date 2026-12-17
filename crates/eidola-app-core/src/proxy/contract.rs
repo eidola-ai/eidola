@@ -153,9 +153,11 @@ impl UnknownMembers {
 
 /// The top-level members the proxy reads ([`super::route::ProxyChatRequest`]).
 /// `max_tokens` is the older spelling of `max_completion_tokens`;
-/// `enable_thinking` and `reasoning_effort` are judged by the route's model;
-/// `prompt_cache_key` names the caller's prefix-cache lineage;
-/// `parallel_tool_calls` is honored at `true`, the only way a model answers.
+/// `enable_thinking` and `reasoning_effort` are judged by the route
+/// ([`thinking_enable`] reads `chat_template_kwargs.enable_thinking`, vLLM's
+/// spelling, as the first); `prompt_cache_key` names the caller's
+/// prefix-cache lineage; `parallel_tool_calls` is honored at `true`, the only
+/// way a model answers.
 pub(crate) const READ_MEMBERS: &[&str] = &[
     "model",
     "messages",
@@ -172,6 +174,7 @@ pub(crate) const READ_MEMBERS: &[&str] = &[
     "add_generation_prompt",
     "enable_thinking",
     "reasoning_effort",
+    "chat_template_kwargs",
     "prompt_cache_key",
     "parallel_tool_calls",
 ];
@@ -241,7 +244,6 @@ pub(crate) const NOT_HONORED: &[NotHonored] = &[
         r#""none" (send `tool_choice`)"#,
     ),
     ("web_search_options", null, "null"),
-    ("chat_template_kwargs", says_nothing, "an empty object"),
     ("thinking", null, "null"),
     ("guided_json", null, "null"),
     ("guided_regex", null, "null"),
@@ -351,6 +353,10 @@ fn check_types(object: &Map<String, Value>) -> Result<(), RequestRefusal> {
         "a boolean or a string",
     )?;
     typed("prompt_cache_key", Value::is_string, "a string")?;
+    typed("enable_thinking", Value::is_boolean, "a boolean")?;
+    typed("reasoning_effort", Value::is_string, "a string")?;
+    typed("chat_template_kwargs", Value::is_object, "an object")?;
+    thinking_enable(object)?;
     if let Some(usage) = object
         .get("stream_options")
         .and_then(|options| options.get("include_usage"))
@@ -363,6 +369,49 @@ fn check_types(object: &Map<String, Value>) -> Result<(), RequestRefusal> {
         ));
     }
     token_cap(object).map(|_| ())
+}
+
+/// The caller's thinking switch: `enable_thinking`, or vLLM's spelling of it in
+/// `chat_template_kwargs`, the one template argument the proxy reads. A `null`
+/// reads as absent. Refused: the two spellings disagreeing, and any other
+/// template argument that says something, which no route honors.
+pub(crate) fn thinking_enable(object: &Map<String, Value>) -> Result<Option<bool>, RequestRefusal> {
+    const KWARGS: &str = "chat_template_kwargs";
+    let mut kwarg = None;
+    if let Some(Value::Object(kwargs)) = object.get(KWARGS) {
+        for (key, value) in kwargs {
+            match (key.as_str(), value) {
+                ("enable_thinking", Value::Bool(on)) => kwarg = Some(*on),
+                ("enable_thinking", Value::Null) => {}
+                ("enable_thinking", _) => {
+                    return Err(RequestRefusal::invalid(
+                        format!("{KWARGS}.enable_thinking"),
+                        "`chat_template_kwargs.enable_thinking` must be a boolean",
+                    ));
+                }
+                (_, value) if says_nothing(value) => {}
+                _ => {
+                    return Err(RequestRefusal::unsupported(
+                        if key.len() > MAX_QUOTED_NAME_BYTES {
+                            KWARGS.to_string()
+                        } else {
+                            format!("{KWARGS}.{key}")
+                        },
+                        "this proxy reads only `enable_thinking` from `chat_template_kwargs`: \
+                         omit the others",
+                    ));
+                }
+            }
+        }
+    }
+    let top = object.get("enable_thinking").and_then(Value::as_bool);
+    match (top, kwarg) {
+        (Some(a), Some(b)) if a != b => Err(RequestRefusal::invalid(
+            "enable_thinking",
+            "`enable_thinking` and `chat_template_kwargs.enable_thinking` disagree",
+        )),
+        _ => Ok(top.or(kwarg)),
+    }
 }
 
 /// The caller's completion cap: `max_completion_tokens`, or the older
@@ -572,6 +621,8 @@ fn member_refused(body: &Value) -> String {
             "stop" => reads::<Option<StopSequence>>(value),
             "tool_choice" => reads::<Option<ToolChoice>>(value),
             "continue_final_message" => reads::<Option<contract::ContinueFinalMessage>>(value),
+            "reasoning_effort" => reads::<Option<contract::ReasoningEffort>>(value),
+            "enable_thinking" => reads::<Option<bool>>(value),
             _ => true,
         };
         if !ok {

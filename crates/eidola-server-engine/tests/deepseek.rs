@@ -246,7 +246,7 @@ fn the_engram_map_is_derived_from_the_tokenizer() {
 async fn a_plain_chat_is_what_the_engine_computes() {
     let node = TestNode::start_deepseek(&[]).await;
     let messages = json!([{"role": "user", "content": LONG_TEXT}]);
-    let prompt = prompt_tokens(&messages, None, deepseek_options());
+    let prompt = prompt_tokens(&messages, None, deepseek_options(None).unwrap());
     let (tokens, finish) = direct_greedy(prompt.clone(), 12);
     let (expected, reason) = expected_output(&tokens, finish);
 
@@ -264,13 +264,13 @@ async fn a_plain_chat_is_what_the_engine_computes() {
     assert_eq!(v["model"], DEEPSEEK_MODEL_ID);
 }
 
-/// The node's request carries neither a thinking switch nor a reasoning effort, so every
-/// prompt is the format's request default: thinking on, effort `high`. It begins with
+/// A request that sets no thinking setting is rendered at the format's request default:
+/// thinking on, effort `high`. It begins with
 /// the BOS in its text, ends with the thinking-mode generation header, and is a
 /// different prompt from chat mode's.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_prompt_thinks_at_the_default_effort() {
-    let options = deepseek_options();
+    let options = deepseek_options(None).unwrap();
     assert!(options.thinking);
     assert_eq!(options.reasoning_effort, ReasoningEffort::HIGH);
     assert_eq!(
@@ -364,8 +364,8 @@ async fn tools_are_offered_on_the_system_message() {
         {"role": "system", "content": "Be brief."},
         {"role": "user", "content": "Find the answer."},
     ]);
-    let with = prompt_tokens(&messages, Some(&tools()), deepseek_options());
-    let without = prompt_tokens(&messages, None, deepseek_options());
+    let with = prompt_tokens(&messages, Some(&tools()), deepseek_options(None).unwrap());
+    let without = prompt_tokens(&messages, None, deepseek_options(None).unwrap());
     assert!(with.len() > without.len());
 
     let mut b = body(messages.clone(), 2);
@@ -392,7 +392,7 @@ async fn a_tool_round_is_encoded_as_the_format_does() {
             "function": {"name": "lookup", "arguments": "{\"query\": \"answer\", \"limit\": 2}"}}]},
         {"role": "tool", "tool_call_id": "call_1", "content": "42"},
     ]);
-    let expected = prompt_tokens(&messages, Some(&tools()), deepseek_options());
+    let expected = prompt_tokens(&messages, Some(&tools()), deepseek_options(None).unwrap());
     let mut b = body(messages, 4);
     b["tools"] = tools();
     let (status, v) = node.chat_json(&b).await;
@@ -546,15 +546,15 @@ async fn the_weights_hash_is_checked() {
     assert_eq!(status, 404, "{v}");
 }
 
-/// Fields outside the strict subset (a reasoning effort, a thinking switch, a
-/// `developer` message) are refused; so is a continuation, which the format cannot do,
+/// Fields outside the strict subset (an effort no OpenAI level names, the template's
+/// switches, a `developer` message) are refused; so is a continuation, which the format cannot do,
 /// and a request whose last message is the assistant's, which the format does not
 /// answer.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     let node = TestNode::start_deepseek(&[]).await;
     for (field, value) in [
-        ("reasoning_effort", json!("low")),
+        ("reasoning_effort", json!("max")),
         ("chat_template_kwargs", json!({"thinking": false})),
         ("thinking", json!(false)),
     ] {
