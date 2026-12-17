@@ -169,14 +169,13 @@ fn a_signed_download_url_is_fetched_with_its_authorization() {
             ["signed-model.gguf"],
             "nothing but the model is written beside it"
         );
-        // The Record shows the query's names and none of its values.
+        // The Record shows the request as it was sent, query and all.
         let rows = recorded(&core);
         assert!(
             rows.iter()
-                .any(|r| r.path == "/models/signed-model.gguf?token=<redacted>"),
+                .any(|r| r.path == "/models/signed-model.gguf?token=s3cret"),
             "{rows:?}"
         );
-        assert_no_row_holds(&core, "s3cret");
     });
 }
 
@@ -187,27 +186,9 @@ fn recorded(core: &AppCore) -> Vec<eidola_app_core::RequestInfo> {
         .expect("the Record")
 }
 
-/// No row of the Record holds `secret`: path, headers, bodies or error.
-fn assert_no_row_holds(core: &AppCore, secret: &str) {
-    for row in recorded(core) {
-        let detail = core
-            .runtime()
-            .block_on(core.request_detail(row.id.clone()))
-            .expect("detail")
-            .expect("a recorded row");
-        let text = format!("{row:?} {detail:?}");
-        let bodies = [detail.request_body, detail.response_body]
-            .into_iter()
-            .flatten()
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .collect::<String>();
-        assert!(!text.contains(secret) && !bodies.contains(secret), "{text}");
-    }
-}
-
 /// **A redirect's every hop is a row of its own.** A signed link that sends
 /// the download on to a CDN is two requests, to two places: the Record shows
-/// both, the redirect as the redirect it was, and neither link's signature.
+/// both, the redirect as the redirect it was.
 #[test]
 fn a_redirected_download_records_each_hop() {
     run(|| {
@@ -262,14 +243,10 @@ fn a_redirected_download_records_each_hop() {
         assert_eq!(
             hops,
             vec![
-                (
-                    "/models/hop-model.gguf?token=<redacted>".to_string(),
-                    Some(302)
-                ),
-                ("/cdn/hop-model.gguf?sig=<redacted>".to_string(), Some(200)),
+                ("/models/hop-model.gguf?token=s3cret".to_string(), Some(302)),
+                ("/cdn/hop-model.gguf?sig=cdn-s3cret".to_string(), Some(200)),
             ]
         );
-        assert_no_row_holds(&core, "s3cret");
     });
 }
 
@@ -332,14 +309,12 @@ fn a_failed_signed_download_keeps_its_token_out_of_the_error() {
                 .exists(),
             "a failed download leaves no file"
         );
-        // The Record keeps the failure, and not the credential: reqwest's
-        // own text names the URL.
+        // The Record keeps the failure as it happened.
         let rows = recorded(&core);
         assert!(
             rows.iter().any(|r| r.error.is_some()),
             "the failed send is recorded: {rows:?}"
         );
-        assert_no_row_holds(&core, "s3cret");
     });
 }
 

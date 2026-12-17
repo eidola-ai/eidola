@@ -461,41 +461,33 @@ fn account_creation_records_only_what_the_caller_presented() {
     );
 }
 
-/// **An account's secret is not kept in the Record.** Creating an account
-/// is recorded like every request, and its answer carries the account's
-/// secret: the row keeps the member and withholds its value, and no row holds
-/// the secret anywhere.
+/// **An account's creation is in the Record as it happened**, its answer
+/// whole, the account's secret included.
 #[test]
-fn an_accounts_secret_is_not_kept_in_the_record() {
+fn an_accounts_creation_is_kept_in_the_record() {
     let h = Harness::start(&[(TOS, 1)]);
     let presented = h.current_terms();
     h.create_account(presented);
 
     let runtime = h.core.runtime();
-    let rows = runtime
+    let created = runtime
         .block_on(h.core.list_requests(50, 0))
-        .expect("the Record");
-    let created = rows
-        .iter()
+        .expect("the Record")
+        .into_iter()
         .find(|r| r.method == "POST" && r.path == "/v1/account")
         .expect("the creation is recorded");
-    for row in &rows {
-        let detail = runtime
-            .block_on(h.core.request_detail(row.id.clone()))
-            .expect("detail")
-            .expect("a recorded row");
-        let response = String::from_utf8_lossy(detail.response_body.as_deref().unwrap_or_default())
-            .into_owned();
-        assert!(
-            !response.contains("mock-secret"),
-            "{}: {response}",
-            row.path
-        );
-        if row.id == created.id {
-            let body: serde_json::Value = serde_json::from_str(&response).expect("its answer");
-            assert_eq!(body["secret"], "<redacted>", "{response}");
-        }
-    }
+    let detail = runtime
+        .block_on(h.core.request_detail(created.id))
+        .expect("detail")
+        .expect("a recorded row");
+    let body: serde_json::Value =
+        serde_json::from_slice(detail.response_body.as_deref().expect("its answer")).expect("JSON");
+    assert!(
+        body["secret"]
+            .as_str()
+            .is_some_and(|s| s.contains("mock-secret")),
+        "{body}"
+    );
 }
 
 #[test]

@@ -363,25 +363,6 @@ async fn redirects_stop_after_ten() {
     }
 }
 
-/// An error the Record keeps names no query value: reqwest's own text
-/// carries the URL.
-#[tokio::test]
-async fn an_error_as_recorded_withholds_the_query() {
-    let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = closed.local_addr().unwrap().port();
-    drop(closed);
-    for (name, client) in following_clients() {
-        let err = client
-            .get(format!("http://127.0.0.1:{port}/model?token=secret"))
-            .send()
-            .await
-            .err()
-            .expect("refused");
-        let text = err.text_for_record();
-        assert!(!text.contains("secret"), "{name}: {text}");
-    }
-}
-
 /// A request's timeout bounds its body too, not only its head.
 #[tokio::test]
 async fn a_request_timeout_bounds_the_body() {

@@ -297,7 +297,7 @@ fn blocking_chat_persists_and_emits() {
                 ("POST", "/v1/chat/completions", Some(200)),
             ]
         );
-        // The account's credential keeps its scheme and loses its value.
+        // The account's credential is kept as it was sent.
         let authorized = requests
             .iter()
             .find(|r| r.path == "/v1/account/credentials")
@@ -308,24 +308,24 @@ fn blocking_chat_persists_and_emits() {
             &base64::engine::general_purpose::STANDARD,
             "00000000-0000-0000-0000-000000000001:mock-secret",
         );
-        assert!(headers.contains("Basic <redacted>"), "{headers}");
-        assert!(!headers.contains(&secret), "{headers}");
-        assert!(!headers.contains("mock-secret"), "{headers}");
+        assert!(headers.contains(&format!("Basic {secret}")), "{headers}");
 
-        // Issuance keeps its shape and none of its secrets: the idempotency
-        // key, the authorization, the blinded request and the signed answer.
+        // Issuance is kept whole: the idempotency key, the authorization, the
+        // blinded request and the signed answer.
         let json = |bytes: Option<Vec<u8>>| -> serde_json::Value {
             serde_json::from_slice(&bytes.expect("a body")).expect("JSON")
         };
+        let kept = |body: &serde_json::Value, member: &str| {
+            assert!(
+                body[member].as_str().is_some_and(|v| !v.is_empty()),
+                "{member}: {body}"
+            );
+        };
         let sent = json(detail.request_body);
         let answered = json(detail.response_body);
-        for (body, member) in [
-            (&sent, "idempotency_key"),
-            (&sent, "issuance_request"),
-            (&answered, "authorization"),
-        ] {
-            assert_eq!(body[member], "<redacted>", "{member}: {body}");
-        }
+        kept(&sent, "idempotency_key");
+        kept(&sent, "issuance_request");
+        kept(&answered, "authorization");
         assert!(answered["credits"].is_i64(), "{answered}");
         let issued = requests
             .iter()
@@ -334,13 +334,9 @@ fn blocking_chat_persists_and_emits() {
         let detail = request_detail(&core, &issued.id);
         let sent = json(detail.request_body);
         let answered = json(detail.response_body);
-        for (body, member) in [
-            (&sent, "issuance_request"),
-            (&sent, "authorization"),
-            (&answered, "issuance_response"),
-        ] {
-            assert_eq!(body[member], "<redacted>", "{member}: {body}");
-        }
+        kept(&sent, "issuance_request");
+        kept(&sent, "authorization");
+        kept(&answered, "issuance_response");
 
         // The inline refund recovered a successor credential — no recovery hit.
         assert_eq!(mock.refund_hits(), 0);
@@ -11935,9 +11931,6 @@ fn a_turn_does_not_follow_a_redirect() {
 
 use chat_harness::{CACHE_IDLE_TTL_SECS, CACHE_MAX_AGE_SECS, supported_prompt_cache};
 
-/// What the Record keeps in place of a request's key.
-const WITHHELD_CACHE_KEY: &str = "[withheld: this request's prefix-cache key]";
-
 /// A core over a catalog that declares MODEL's engine caches prompt prefixes.
 fn cache_setup(chat: ChatBehavior) -> (MockServer, AppCore, tempfile::TempDir) {
     let (mock, core, dir) = setup(MockConfig {
@@ -12467,10 +12460,9 @@ fn a_lineage_keeps_its_key_across_a_restart() {
     });
 }
 
-/// The Record shows what left the machine — except the key, which it says was
-/// sent and never shows.
+/// The Record shows what left the machine, the key included.
 #[test]
-fn the_record_withholds_the_key() {
+fn the_record_keeps_the_key() {
     run(|| {
         let (mock, core, _dir) = cache_setup(ChatBehavior::OkStreaming);
         let first = turn(&core, "How do tides work?", None, None);
@@ -12492,15 +12484,10 @@ fn the_record_withholds_the_key() {
                 .block_on(core.request_detail(row.id.clone()))
                 .expect("detail")
                 .expect("row");
-            let body = String::from_utf8(detail.request_body.expect("a body")).unwrap();
-            for key in &sent {
-                assert!(
-                    !body.contains(key.as_str()),
-                    "the key is not recorded: {body}"
-                );
-            }
-            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-            assert_eq!(parsed["cache_key"], WITHHELD_CACHE_KEY);
+            let body: serde_json::Value =
+                serde_json::from_slice(&detail.request_body.expect("a body")).unwrap();
+            let kept = body["cache_key"].as_str().expect("the key, as sent");
+            assert!(sent.iter().any(|key| key == kept), "{body}");
         }
     });
 }
@@ -14008,10 +13995,9 @@ fn a_refused_issuance_authorization_is_in_the_record() {
         assert!(body.contains("issuance refused"), "{body}");
         let sent: serde_json::Value =
             serde_json::from_slice(&detail.request_body.expect("what was asked")).unwrap();
-        assert_eq!(sent["idempotency_key"], "<redacted>", "{sent}");
+        assert!(sent["idempotency_key"].is_string(), "{sent}");
         let headers = detail.request_headers.expect("its headers");
-        assert!(headers.contains("Basic <redacted>"), "{headers}");
-        assert!(!headers.contains("mock-secret"), "{headers}");
+        assert!(headers.contains("\"Basic "), "{headers}");
     });
 }
 
@@ -18199,16 +18185,15 @@ fn only_stripes_hosted_payment_pages_are_handed_back() {
     });
 }
 
-/// **A payment page's session link is not kept in the Record.** Checkout's
-/// and the billing portal's answers are recorded, each with its link
-/// withheld: the link opens the account's billing while it lasts.
+/// **A payment page's session link is kept in the Record**, as every answer
+/// is.
 #[test]
-fn a_payment_pages_link_is_not_kept_in_the_record() {
+fn a_payment_pages_link_is_kept_in_the_record() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
         let rt = core.runtime();
-        let link = "https://billing.stripe.com/p/session/test_s3cret";
+        let link = "https://billing.stripe.com/p/session/test_1";
         mock.set_payment_url(link);
         rt.block_on(core.account_checkout("eidola", "price_1".into()))
             .expect("checkout");
@@ -18229,23 +18214,7 @@ fn a_payment_pages_link_is_not_kept_in_the_record() {
             let body: serde_json::Value =
                 serde_json::from_slice(detail.response_body.as_deref().expect("its answer"))
                     .expect("JSON");
-            assert_eq!(body[member], "<redacted>", "{path}");
-        }
-        for row in &rows {
-            let detail = rt
-                .block_on(core.request_detail(row.id.clone()))
-                .expect("detail")
-                .expect("a recorded row");
-            for kept in [detail.request_body, detail.response_body]
-                .into_iter()
-                .flatten()
-            {
-                assert!(
-                    !String::from_utf8_lossy(&kept).contains("s3cret"),
-                    "{}",
-                    row.path
-                );
-            }
+            assert_eq!(body[member], link, "{path}");
         }
     });
 }
