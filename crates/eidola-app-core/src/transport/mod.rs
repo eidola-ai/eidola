@@ -27,6 +27,11 @@
 //! fall back to the browser's `fetch`: without a dialer every builder refuses
 //! with `AppError::NoTransport`.
 //!
+//! **Every request is recorded** ([`record`]): each client carries its
+//! transport's [`Recorder`], which writes the request's `request` row before
+//! it leaves and finishes it when the exchange ends, so a request sent from
+//! anywhere in the crate is in the Record without asking to be.
+//!
 //! Both transports call [`crate::durability::barrier`] before a request leaves
 //! (in [`RequestBuilder::send`] and [`Client::execute`], the only doors out),
 //! and again after a deferred body produces its bytes and before they are
@@ -43,8 +48,10 @@ use http::{Method, StatusCode};
 
 use crate::durability::Durability;
 use crate::error::AppError;
+pub(crate) use record::Recorder;
 
 mod pipe;
+pub(crate) mod record;
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests;
 
@@ -73,6 +80,8 @@ pub(crate) struct Transport {
     host: Option<HostNetwork>,
     /// The barrier every client built here awaits before a request leaves.
     durability: Durability,
+    /// Where every client built here records its exchanges.
+    recorder: Recorder,
     /// TLS roots the native routes to the Eidola backend trust beside the
     /// platform's, so a test can reach an in-process attestation shim
     /// (`AppCore::test_trust_tls_root`). Shared by every clone of the
@@ -336,6 +345,12 @@ impl Transport {
         self.durability = durability;
         self
     }
+
+    /// The same transport, its clients recording to `recorder`.
+    pub(crate) fn with_recorder(mut self, recorder: Recorder) -> Self {
+        self.recorder = recorder;
+        self
+    }
 }
 
 /// Whether a client follows a redirect, or hands it back as the answer.
@@ -370,7 +385,6 @@ pub(crate) async fn attesting_client(
     base_url: &str,
     hardware_root_der: Option<&[u8]>,
     hardware_intermediate_der: Option<&[u8]>,
-    attestation_observer: Option<tinfoil_verifier::AttestationObserver>,
 ) -> Result<(Client, Route), AppError> {
     let config = |tls_roots| tinfoil_verifier::AttestingClientConfig {
         allowed_measurements,
@@ -379,7 +393,7 @@ pub(crate) async fn attesting_client(
         trusted_ask_der: hardware_intermediate_der,
         snp_min_tcb: None,
         snp_observer: None,
-        attestation_observer,
+        attestation_observer: None,
         tls_roots,
     };
     let EidolaRoute {
@@ -402,7 +416,7 @@ pub(crate) async fn attesting_client(
                 public_hosts_only: false,
             })
         })
-        .map(|client| (client.with_durability(transport.durability.clone()), route))
+        .map(|client| (client.on(transport), route))
         .map_err(|e| AppError::Attestation {
             message: format!("attestation client build failed: {e}"),
         })
@@ -432,7 +446,7 @@ pub(crate) fn account_service_client(transport: &Transport, via: Via) -> Result<
         idle: None,
         public_hosts_only: false,
     });
-    Ok(client.with_durability(transport.durability.clone()))
+    Ok(client.on(transport))
 }
 
 /// A plain (non-attesting) HTTPS-capable client, for local engines and
@@ -447,15 +461,15 @@ pub(crate) fn plain_client(
             host, user_agent, redirects, None,
         ))),
         #[cfg(not(target_family = "wasm"))]
-        None => native::plain_client(user_agent, redirects)
-            .map(Client::native)
+        None => native::plain_client(user_agent)
+            .map(|client| Client::native(client).following(redirects))
             .map_err(|e| AppError::LocalModel {
                 message: format!("constructing HTTP client: {e}"),
             }),
         #[cfg(target_family = "wasm")]
         None => Err(AppError::NoTransport),
     };
-    client.map(|client| client.with_durability(transport.durability.clone()))
+    client.map(|client| client.on(transport))
 }
 
 /// The updater's client (`updater::build_http_client`): follows redirects
@@ -495,14 +509,14 @@ pub(crate) fn update_client(transport: &Transport, via: Via) -> Result<Client, A
         ))),
         #[cfg(not(target_family = "wasm"))]
         None => native::update_client()
-            .map(Client::native)
+            .map(|client| Client::native(client).following(Redirects::Follow))
             .map_err(|e| AppError::Update {
                 message: format!("constructing HTTPS client: {e}"),
             }),
         #[cfg(target_family = "wasm")]
         None => Err(AppError::NoTransport),
     };
-    client.map(|client| client.with_durability(transport.durability.clone()))
+    client.map(|client| client.on(transport))
 }
 
 /// The plain client of an external backend reached over Tor or the SOCKS
@@ -590,7 +604,7 @@ fn dialed_plain_client(
         idle: None,
         public_hosts_only,
     });
-    Ok(client.with_durability(transport.durability.clone()))
+    Ok(client.on(transport))
 }
 
 /// A username and an optional password.
@@ -644,26 +658,22 @@ fn roots_with(host: &HostNetwork) -> rustls::RootCertStore {
 
 #[cfg(not(target_family = "wasm"))]
 mod native {
-    use super::{Redirects, UPDATE_CONNECT_TIMEOUT, USER_AGENT};
+    use super::{UPDATE_CONNECT_TIMEOUT, USER_AGENT};
 
+    /// reqwest follows no redirect: the facade does ([`super::send`]), so
+    /// that every hop is recorded.
     pub(super) fn plain_client(
         user_agent: Option<&'static str>,
-        redirects: Redirects,
     ) -> reqwest::Result<reqwest::Client> {
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let tls_config = rustls::ClientConfig::builder()
             .with_root_certificates(root_store())
             .with_no_client_auth();
-        // No `Referer` on a followed redirect, as on the pipe transport: it
-        // would carry the previous URL, query and all, to the next host.
         let mut builder = reqwest::Client::builder()
             .tls_backend_preconfigured(tls_config)
-            .referer(false);
+            .redirect(reqwest::redirect::Policy::none());
         if let Some(agent) = user_agent {
             builder = builder.user_agent(agent);
-        }
-        if redirects == Redirects::Refuse {
-            builder = builder.redirect(reqwest::redirect::Policy::none());
         }
         builder.build()
     }
@@ -677,7 +687,7 @@ mod native {
             .with_no_client_auth();
         reqwest::Client::builder()
             .tls_backend_preconfigured(tls_config)
-            .referer(false)
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
             .connect_timeout(UPDATE_CONNECT_TIMEOUT)
             .build()
@@ -702,6 +712,9 @@ mod native {
 pub struct Client {
     kind: ClientKind,
     durability: Durability,
+    recorder: Recorder,
+    /// Whether [`send`] follows a redirect, each hop a request of its own.
+    redirects: Redirects,
 }
 
 #[derive(Clone)]
@@ -735,14 +748,25 @@ impl Client {
         Self {
             kind: ClientKind::Native(client),
             durability: Durability::default(),
+            recorder: Recorder::default(),
+            redirects: Redirects::Refuse,
         }
     }
 
     fn pipe(client: pipe::PipeClient) -> Self {
         Self {
+            redirects: client.redirects,
             kind: ClientKind::Pipe(Arc::new(client)),
             durability: Durability::default(),
+            recorder: Recorder::default(),
         }
+    }
+
+    /// The same client, following redirects or not.
+    #[cfg(not(target_family = "wasm"))]
+    fn following(mut self, redirects: Redirects) -> Self {
+        self.redirects = redirects;
+        self
     }
 
     /// **Test-only seam.** A plain client over `dialer` that follows
@@ -764,10 +788,21 @@ impl Client {
         ))
     }
 
-    /// The same client, its requests waiting on `durability`'s barrier.
-    pub(crate) fn with_durability(mut self, durability: Durability) -> Self {
-        self.durability = durability;
+    /// The same client, its requests waiting on `transport`'s barrier and
+    /// recorded to its recorder: every client a transport builds.
+    pub(crate) fn on(mut self, transport: &Transport) -> Self {
+        self.durability = transport.durability.clone();
+        self.recorder = transport.recorder.clone();
         self
+    }
+
+    /// The Record's name for the route this client's connections take.
+    fn record_name(&self) -> &'static str {
+        match &self.kind {
+            #[cfg(not(target_family = "wasm"))]
+            ClientKind::Native(_) => Route::Direct.record_name(),
+            ClientKind::Pipe(pipe) => pipe.route.record_name(),
+        }
     }
 
     pub(crate) fn get(&self, url: impl AsRef<str>) -> RequestBuilder {
@@ -803,6 +838,8 @@ impl Client {
         let builder = RequestBuilder {
             kind,
             durability: self.durability.clone(),
+            draft: self.recorder.draft(self.record_name()),
+            redirects: self.redirects,
         };
         match credentials {
             Some((username, password)) => builder.basic_auth(username, password),
@@ -812,20 +849,180 @@ impl Client {
 
     /// Send a built request. A request built by another client is refused.
     pub(crate) async fn execute(&self, request: Request) -> Result<Response, Error> {
-        barrier(&self.durability).await?;
-        match (&self.kind, request.kind) {
+        let carrier = match &self.kind {
             #[cfg(not(target_family = "wasm"))]
-            (ClientKind::Native(client), RequestKind::Native(request)) => client
+            ClientKind::Native(client) => Carrier::Native(client),
+            ClientKind::Pipe(client) => Carrier::Pipe(client),
+        };
+        send(
+            carrier,
+            request.kind,
+            &self.durability,
+            self.redirects,
+            request.draft,
+        )
+        .await
+    }
+}
+
+/// The most redirects a following client takes, as reqwest's default policy.
+const MAX_REDIRECTS: usize = 10;
+
+/// What carries one request: either transport's client.
+enum Carrier<'a> {
+    #[cfg(not(target_family = "wasm"))]
+    Native(&'a reqwest::Client),
+    Pipe(&'a pipe::PipeClient),
+}
+
+impl Carrier<'_> {
+    async fn send(&self, request: RequestKind) -> Result<ResponseKind, Error> {
+        match (self, request) {
+            #[cfg(not(target_family = "wasm"))]
+            (Carrier::Native(client), RequestKind::Native(request)) => client
                 .execute(request)
                 .await
-                .map(Response::from)
+                .map(ResponseKind::Native)
                 .map_err(Error::from),
-            (ClientKind::Pipe(client), RequestKind::Pipe(request)) => {
-                client.execute(request).await.map(Response::pipe)
+            (Carrier::Pipe(client), RequestKind::Pipe(request)) => {
+                client.execute(request).await.map(ResponseKind::Pipe)
             }
             #[cfg(not(target_family = "wasm"))]
             _ => Err(Error::builder("the request was built by another client")),
         }
+    }
+}
+
+/// **The one door out**, on both transports: a request recorded, the
+/// barrier awaited, the request sent, and the exchange handed to the
+/// response to finish.
+///
+/// A client that follows redirects follows them here, by reqwest's rules:
+/// up to [`MAX_REDIRECTS`]; `301`/`302`/`303` drop the body and its headers
+/// and turn anything but `GET`/`HEAD` into `GET`; `307`/`308` resend the
+/// body, and are handed back as the answer when it cannot be resent (a
+/// deferred body is produced once); a hop to another origin drops the
+/// credentials. No `Referer` is added: it would carry the previous URL, query
+/// and all, to the next host. **Every hop is a request of its own**, through
+/// this same door: recorded, behind the barrier, and bounded by its own
+/// timeout.
+async fn send(
+    carrier: Carrier<'_>,
+    mut request: RequestKind,
+    durability: &Durability,
+    redirects: Redirects,
+    mut draft: record::Draft,
+) -> Result<Response, Error> {
+    let mut hops = 0;
+    loop {
+        let follow = (redirects == Redirects::Follow).then(|| Hop {
+            url: request.url().clone(),
+            headers: request.headers().clone(),
+            bodyless: Some(request.without_body()),
+            resend: request.try_clone(),
+            draft: draft.next_hop(),
+        });
+        let exchange = draft
+            .begin(
+                request.method(),
+                request.url(),
+                request.headers(),
+                request.body_bytes(),
+            )
+            .await;
+        let sent = match barrier(durability).await {
+            Ok(()) => carrier.send(request).await,
+            Err(e) => Err(e),
+        };
+        let response = match sent {
+            Ok(kind) => Response::recorded(kind, exchange),
+            Err(e) => {
+                // Only the first hop's request can be one that never left:
+                // once a hop has been answered, the request has been sent.
+                let e = if hops > 0 { e.after_sending() } else { e };
+                exchange.send_failed(&e).await;
+                return Err(e);
+            }
+        };
+        let Some(mut hop) = follow else {
+            return Ok(response);
+        };
+        let Some(next) = hop.next(&response) else {
+            return Ok(response);
+        };
+        response.followed().await;
+        hops += 1;
+        if hops > MAX_REDIRECTS {
+            return Err(Error::request("too many redirects").after_sending());
+        }
+        request = next;
+        draft = hop.draft;
+    }
+}
+
+/// What following a redirect needs of the request that drew it.
+struct Hop {
+    url: url::Url,
+    headers: HeaderMap,
+    /// The request as a `301`/`302`/`303` resends it: no body, and a `GET`
+    /// unless it was a `GET` or `HEAD`.
+    bodyless: Option<RequestKind>,
+    /// The request again, body and all, where its body can be produced again.
+    resend: Option<RequestKind>,
+    /// The next hop's row, recorded as this request's is.
+    draft: record::Draft,
+}
+
+impl Hop {
+    /// The request `response` redirects to, or `None` when it is the answer.
+    fn next(&mut self, response: &Response) -> Option<RequestKind> {
+        if !response.status().is_redirection() {
+            return None;
+        }
+        let next = response
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|location| location.to_str().ok())
+            .and_then(|location| self.url.join(location).ok())
+            .filter(|next| matches!(next.scheme(), "http" | "https"))?;
+        let mut headers = std::mem::take(&mut self.headers);
+        let mut request = match response.status() {
+            StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER => {
+                for name in [
+                    http::header::TRANSFER_ENCODING,
+                    http::header::CONTENT_ENCODING,
+                    http::header::CONTENT_TYPE,
+                    http::header::CONTENT_LENGTH,
+                ] {
+                    headers.remove(name);
+                }
+                self.bodyless.take()?
+            }
+            StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => {
+                self.resend.take()?
+            }
+            _ => return None,
+        };
+        if (next.scheme(), next.host_str(), next.port_or_known_default())
+            != (
+                self.url.scheme(),
+                self.url.host_str(),
+                self.url.port_or_known_default(),
+            )
+        {
+            for name in [
+                http::header::AUTHORIZATION,
+                http::header::COOKIE,
+                http::header::PROXY_AUTHORIZATION,
+                http::header::WWW_AUTHENTICATE,
+            ] {
+                headers.remove(name);
+            }
+            headers.remove("cookie2");
+        }
+        request.set_url(next);
+        *request.headers_mut() = headers;
+        Some(request)
     }
 }
 
@@ -836,6 +1033,8 @@ impl Client {
 pub(crate) struct RequestBuilder {
     kind: BuilderKind,
     durability: Durability,
+    draft: record::Draft,
+    redirects: Redirects,
 }
 
 enum BuilderKind {
@@ -848,6 +1047,20 @@ enum BuilderKind {
 }
 
 impl RequestBuilder {
+    #[cfg(not(target_family = "wasm"))]
+    fn map_native(
+        self,
+        f: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+    ) -> Self {
+        match self.kind {
+            BuilderKind::Native(builder) => RequestBuilder {
+                kind: BuilderKind::Native(f(builder)),
+                ..self
+            },
+            BuilderKind::Pipe { .. } => self,
+        }
+    }
+
     fn map_pipe(
         self,
         f: impl FnOnce(pipe::PipeRequest) -> Result<pipe::PipeRequest, Error>,
@@ -856,13 +1069,36 @@ impl RequestBuilder {
             #[cfg(not(target_family = "wasm"))]
             BuilderKind::Native(_) => self,
             BuilderKind::Pipe { client, request } => RequestBuilder {
-                durability: self.durability,
                 kind: BuilderKind::Pipe {
                     client,
                     request: request.and_then(f),
                 },
+                ..self
             },
         }
+    }
+
+    /// Record this request as one of `backend_id`'s: the configured backend
+    /// it was routed through.
+    pub(crate) fn record_backend(mut self, backend_id: &str) -> Self {
+        self.draft.backend_id = Some(backend_id.to_string());
+        self
+    }
+
+    /// Keep this request out of the Record, for `_reason`: only a request to
+    /// this machine itself that the app repeats on a timer, which a reader
+    /// learns nothing from and whose rows would bury those they came to see.
+    /// Everything that leaves the machine is recorded, with no exception.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn off_record(mut self, _reason: &'static str) -> Self {
+        self.draft.discard();
+        self
+    }
+
+    /// Record this request as the one that spent the credential `nonce`.
+    pub(crate) fn record_credential(mut self, nonce: Option<String>) -> Self {
+        self.draft.credential_nonce = nonce;
+        self
     }
 
     pub(crate) fn header<K, V>(self, name: K, value: V) -> Self
@@ -874,10 +1110,7 @@ impl RequestBuilder {
     {
         match self.kind {
             #[cfg(not(target_family = "wasm"))]
-            BuilderKind::Native(builder) => RequestBuilder {
-                durability: self.durability,
-                kind: BuilderKind::Native(builder.header(name, value)),
-            },
+            BuilderKind::Native(_) => self.map_native(|builder| builder.header(name, value)),
             BuilderKind::Pipe { .. } => self.map_pipe(|mut request| {
                 let name = HeaderName::try_from(name)
                     .map_err(|e| Error::builder(format!("header name: {}", e.into())))?;
@@ -899,10 +1132,9 @@ impl RequestBuilder {
     ) -> Self {
         match self.kind {
             #[cfg(not(target_family = "wasm"))]
-            BuilderKind::Native(builder) => RequestBuilder {
-                durability: self.durability,
-                kind: BuilderKind::Native(builder.basic_auth(username, password)),
-            },
+            BuilderKind::Native(_) => {
+                self.map_native(|builder| builder.basic_auth(username, password))
+            }
             BuilderKind::Pipe { .. } => {
                 use base64::Engine as _;
                 let credentials = match password {
@@ -918,10 +1150,7 @@ impl RequestBuilder {
     pub(crate) fn bearer_auth(self, token: impl std::fmt::Display) -> Self {
         match self.kind {
             #[cfg(not(target_family = "wasm"))]
-            BuilderKind::Native(builder) => RequestBuilder {
-                durability: self.durability,
-                kind: BuilderKind::Native(builder.bearer_auth(token)),
-            },
+            BuilderKind::Native(_) => self.map_native(|builder| builder.bearer_auth(token)),
             BuilderKind::Pipe { .. } => {
                 self.sensitive(header::AUTHORIZATION, format!("Bearer {token}"))
             }
@@ -941,10 +1170,7 @@ impl RequestBuilder {
     pub(crate) fn json<T: serde::Serialize + ?Sized>(self, json: &T) -> Self {
         match self.kind {
             #[cfg(not(target_family = "wasm"))]
-            BuilderKind::Native(builder) => RequestBuilder {
-                durability: self.durability,
-                kind: BuilderKind::Native(builder.json(json)),
-            },
+            BuilderKind::Native(_) => self.map_native(|builder| builder.json(json)),
             BuilderKind::Pipe { .. } => {
                 let serialized = serde_json::to_vec(json);
                 self.map_pipe(|mut request| {
@@ -962,14 +1188,13 @@ impl RequestBuilder {
         }
     }
 
-    pub(crate) fn body(self, body: impl Into<Body>) -> Self {
-        let body = body.into().behind(self.durability.clone());
+    pub(crate) fn body(mut self, body: impl Into<Body>) -> Self {
+        let body = self
+            .draft
+            .capture(body.into().behind(self.durability.clone()));
         match self.kind {
             #[cfg(not(target_family = "wasm"))]
-            BuilderKind::Native(builder) => RequestBuilder {
-                durability: self.durability,
-                kind: BuilderKind::Native(builder.body(body.into_native())),
-            },
+            BuilderKind::Native(_) => self.map_native(|builder| builder.body(body.into_native())),
             BuilderKind::Pipe { .. } => self.map_pipe(|mut request| {
                 request.body = body;
                 Ok(request)
@@ -981,10 +1206,7 @@ impl RequestBuilder {
     pub(crate) fn timeout(self, timeout: Duration) -> Self {
         match self.kind {
             #[cfg(not(target_family = "wasm"))]
-            BuilderKind::Native(builder) => RequestBuilder {
-                durability: self.durability,
-                kind: BuilderKind::Native(builder.timeout(timeout)),
-            },
+            BuilderKind::Native(_) => self.map_native(|builder| builder.timeout(timeout)),
             BuilderKind::Pipe { .. } => self.map_pipe(|mut request| {
                 request.timeout = Some(timeout);
                 Ok(request)
@@ -993,35 +1215,40 @@ impl RequestBuilder {
     }
 
     pub(crate) fn build(self) -> Result<Request, Error> {
-        match self.kind {
+        let kind = match self.kind {
             #[cfg(not(target_family = "wasm"))]
-            BuilderKind::Native(builder) => builder
-                .build()
-                .map(|request| Request {
-                    kind: RequestKind::Native(request),
-                })
-                .map_err(Error::from),
-            BuilderKind::Pipe { request, .. } => request.map(|request| Request {
-                kind: RequestKind::Pipe(request),
-            }),
-        }
+            BuilderKind::Native(builder) => builder.build().map(RequestKind::Native)?,
+            BuilderKind::Pipe { request, .. } => RequestKind::Pipe(request?),
+        };
+        Ok(Request {
+            kind,
+            draft: self.draft,
+        })
     }
 
     pub(crate) async fn send(self) -> Result<Response, Error> {
         match self.kind {
             #[cfg(not(target_family = "wasm"))]
             BuilderKind::Native(builder) => {
-                barrier(&self.durability).await?;
-                builder
-                    .send()
-                    .await
-                    .map(Response::from)
-                    .map_err(Error::from)
+                let (client, request) = builder.build_split();
+                send(
+                    Carrier::Native(&client),
+                    RequestKind::Native(request?),
+                    &self.durability,
+                    self.redirects,
+                    self.draft,
+                )
+                .await
             }
             BuilderKind::Pipe { client, request } => {
-                let request = request?;
-                barrier(&self.durability).await?;
-                client.execute(request).await.map(Response::pipe)
+                send(
+                    Carrier::Pipe(&client),
+                    RequestKind::Pipe(request?),
+                    &self.durability,
+                    self.redirects,
+                    self.draft,
+                )
+                .await
             }
         }
     }
@@ -1030,12 +1257,114 @@ impl RequestBuilder {
 /// A built request, for [`Client::execute`].
 pub(crate) struct Request {
     kind: RequestKind,
+    draft: record::Draft,
+}
+
+#[cfg(feature = "desktop")]
+impl Request {
+    /// The id of the Record row this request will have once sent, if it is
+    /// recorded: for a caller that drops the send before any response, to say
+    /// why on that row ([`crate::db::note_request_error`]).
+    pub(crate) fn record_id(&self) -> Option<String> {
+        self.draft.id().map(str::to_string)
+    }
 }
 
 enum RequestKind {
     #[cfg(not(target_family = "wasm"))]
     Native(reqwest::Request),
     Pipe(pipe::PipeRequest),
+}
+
+impl RequestKind {
+    fn method(&self) -> &Method {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            RequestKind::Native(request) => request.method(),
+            RequestKind::Pipe(request) => &request.method,
+        }
+    }
+
+    fn url(&self) -> &url::Url {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            RequestKind::Native(request) => request.url(),
+            RequestKind::Pipe(request) => &request.url,
+        }
+    }
+
+    fn set_url(&mut self, url: url::Url) {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            RequestKind::Native(request) => *request.url_mut() = url,
+            RequestKind::Pipe(request) => request.url = url,
+        }
+    }
+
+    fn headers(&self) -> &HeaderMap {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            RequestKind::Native(request) => request.headers(),
+            RequestKind::Pipe(request) => &request.headers,
+        }
+    }
+
+    fn headers_mut(&mut self) -> &mut HeaderMap {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            RequestKind::Native(request) => request.headers_mut(),
+            RequestKind::Pipe(request) => &mut request.headers,
+        }
+    }
+
+    /// The body, where it is known up front.
+    fn body_bytes(&self) -> Option<&[u8]> {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            RequestKind::Native(request) => request.body().and_then(reqwest::Body::as_bytes),
+            RequestKind::Pipe(request) => request.body.bytes(),
+        }
+    }
+
+    /// The request again, body and all, unless its body is produced once.
+    fn try_clone(&self) -> Option<Self> {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            RequestKind::Native(request) => request.try_clone().map(RequestKind::Native),
+            RequestKind::Pipe(request) => Some(RequestKind::Pipe(pipe::PipeRequest {
+                method: request.method.clone(),
+                url: request.url.clone(),
+                headers: request.headers.clone(),
+                body: request.body.try_clone()?,
+                timeout: request.timeout,
+            })),
+        }
+    }
+
+    /// The request as a `301`, `302` or `303` sends it on: no body, and a
+    /// `GET` unless it was a `GET` or `HEAD`. Its headers are the hop's to
+    /// set ([`Hop::next`]).
+    fn without_body(&self) -> Self {
+        let method = match self.method() {
+            &Method::GET | &Method::HEAD => self.method().clone(),
+            _ => Method::GET,
+        };
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            RequestKind::Native(request) => {
+                let mut again = reqwest::Request::new(method, request.url().clone());
+                *again.timeout_mut() = request.timeout().copied();
+                RequestKind::Native(again)
+            }
+            RequestKind::Pipe(request) => RequestKind::Pipe(pipe::PipeRequest {
+                method,
+                url: request.url.clone(),
+                headers: HeaderMap::new(),
+                body: Body::empty(),
+                timeout: request.timeout,
+            }),
+        }
+    }
 }
 
 impl std::fmt::Debug for Request {
@@ -1106,6 +1435,14 @@ impl Body {
 
     pub(super) fn empty() -> Self {
         Self::from(Bytes::new())
+    }
+
+    /// Its bytes, when they are known up front.
+    fn bytes(&self) -> Option<&[u8]> {
+        match &self.kind {
+            BodyKind::Bytes(bytes) => Some(bytes),
+            BodyKind::Deferred(_) => None,
+        }
     }
 
     /// Its bytes: a deferred body's produced now.
@@ -1188,9 +1525,11 @@ pub(crate) struct ConnectionInfo {
     pub(crate) transport: &'static str,
 }
 
-/// A response: its head, and a body read as it arrives.
+/// A response: its head, and a body read as it arrives — recorded as it is
+/// read ([`record::Exchange`]).
 pub(crate) struct Response {
     kind: ResponseKind,
+    record: record::Exchange,
 }
 
 enum ResponseKind {
@@ -1204,6 +1543,7 @@ impl From<reqwest::Response> for Response {
     fn from(response: reqwest::Response) -> Self {
         Self {
             kind: ResponseKind::Native(response),
+            record: record::Exchange::none(),
         }
     }
 }
@@ -1218,10 +1558,30 @@ pub(crate) type BodyStream =
     std::pin::Pin<Box<dyn futures_util::Stream<Item = Result<Bytes, Error>>>>;
 
 impl Response {
-    fn pipe(response: pipe::PipeResponse) -> Self {
-        Self {
-            kind: ResponseKind::Pipe(response),
-        }
+    /// A response whose exchange `record` finishes recording.
+    fn recorded(kind: ResponseKind, mut record: record::Exchange) -> Self {
+        let mut response = Self {
+            kind,
+            record: record::Exchange::none(),
+        };
+        record.responded(response.status(), response.headers(), response.connection());
+        response.record = record;
+        response
+    }
+
+    /// A redirect this app followed: its row says so, and its body is not
+    /// read.
+    async fn followed(mut self) {
+        std::mem::replace(&mut self.record, record::Exchange::none())
+            .followed()
+            .await;
+    }
+
+    /// The id of this exchange's `request` row, for a caller that attaches it
+    /// to what it answered (`db::attach_requests`) or states its own verdict
+    /// on it (`db::note_request_error`). `None` where nothing is recorded.
+    pub(crate) fn record_id(&self) -> Option<String> {
+        self.record.id().map(str::to_string)
     }
 
     /// The connection this response arrived on, where the transport names
@@ -1261,7 +1621,7 @@ impl Response {
     }
 
     pub(crate) fn bytes_stream(self) -> BodyStream {
-        match self.kind {
+        let stream: BodyStream = match self.kind {
             #[cfg(not(target_family = "wasm"))]
             ResponseKind::Native(response) => Box::pin(
                 response
@@ -1269,7 +1629,8 @@ impl Response {
                     .map(|chunk| chunk.map_err(Error::from)),
             ),
             ResponseKind::Pipe(response) => response.into_stream(),
-        }
+        };
+        self.record.tee(stream)
     }
 }
 
@@ -1470,6 +1831,21 @@ impl Error {
             ErrorKind::Native(e) => e.is_builder(),
             ErrorKind::Builder(_) => true,
             ErrorKind::Request(_) | ErrorKind::TimedOut => false,
+        }
+    }
+
+    /// The error as the Record keeps it: any URL it names stands as the
+    /// Record shows a request's, its query's values withheld
+    /// ([`record::url_for_record`]).
+    pub(crate) fn text_for_record(&self) -> String {
+        let text = self.to_string();
+        match &self.kind {
+            #[cfg(not(target_family = "wasm"))]
+            ErrorKind::Native(e) => match e.url() {
+                Some(url) => text.replace(url.as_str(), &record::url_for_record(url)),
+                None => text,
+            },
+            _ => text,
         }
     }
 

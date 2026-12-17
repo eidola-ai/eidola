@@ -1305,8 +1305,9 @@ fn a_summary_does_not_show_up_in_the_library_listing() {
 }
 
 /// The durable commit's emission (the `tests/bus.rs` exit-point row): a
-/// committed summary emits `Change::Space` and nothing else — nothing was
-/// posted, so the library listing is untouched.
+/// committed summary emits `Change::Space` and, for the summary's request,
+/// `Change::Record` — nothing was posted, so the library listing is
+/// untouched.
 #[test]
 fn a_committed_summary_emits_space() {
     run(|| {
@@ -1321,11 +1322,16 @@ fn a_committed_summary_emits_space() {
 
         let mut rx = core.subscribe_changes();
         summarize(&core, &fx.space);
+        let changes = drain(&mut rx);
         assert_eq!(
-            drain(&mut rx),
-            vec![Change::Space(fx.space.clone())],
-            "one durable commit, one Space emission — no SpaceIndex, no Record"
+            changes
+                .iter()
+                .filter(|c| **c != Change::Record)
+                .collect::<Vec<_>>(),
+            vec![&Change::Space(fx.space.clone())],
+            "one durable commit, one Space emission — no SpaceIndex"
         );
+        assert!(changes.contains(&Change::Record), "{changes:?}");
 
         // A pass that commits nothing emits nothing.
         let mut rx = core.subscribe_changes();

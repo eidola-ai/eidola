@@ -13,14 +13,24 @@ const SCHEMA: &str = include_str!("../schema/schema.sql");
 /// lifetime of an `AppCore`. See [`DbLock`].
 pub const LOCK_FILE_NAME: &str = "eidola.db.lock";
 
-/// Current schema version. `schema.sql` is the whole baseline — there are no
-/// incremental migrations (the pre-release history was collapsed for the
-/// Participants v1 fresh start; there are no real users). A database whose
-/// `user_version` is neither `0` (fresh) nor this value is from an
-/// incompatible build and [`initialize`] refuses to open it (delete the dev
-/// database; see the error text). Bump this on every fresh-start reset so
-/// stale databases are detected rather than silently limping.
-const LATEST_VERSION: i64 = 32;
+/// The schema version v0.1.0 released, which `schema/migrations/0000_v0.1.0.sql`
+/// holds exactly: the oldest database this build migrates. One older is from a
+/// pre-release build and is refused.
+const ANCHOR_VERSION: i64 = 32;
+
+/// The numbered migrations in `schema/migrations`, in order: the one at index
+/// `i` takes a database from version `ANCHOR_VERSION + i` to the next. Each
+/// runs with foreign keys off (a rebuilt table is dropped while others still
+/// reference it), in its own transaction with its version stamp.
+/// `migrations_match_schema` checks that the anchor with all of them applied
+/// is a fresh `schema.sql`.
+const MIGRATIONS: &[&str] = &[include_str!(
+    "../schema/migrations/0001_record_every_request.sql"
+)];
+
+/// Current schema version: the anchor's with every migration applied, which a
+/// new database made from `schema.sql` is stamped with.
+const LATEST_VERSION: i64 = ANCHOR_VERSION + MIGRATIONS.len() as i64;
 
 /// Well-known id of the shared human "User" participant — the single
 /// participant row joined into every space (agent participants are per-space
@@ -476,12 +486,11 @@ pub async fn connect(db: &Database) -> Result<Connection, AppError> {
 }
 
 /// Initialize the database. A fresh (`user_version == 0`) database gets
-/// `schema.sql` applied directly and stamped at [`LATEST_VERSION`]. There are
-/// no incremental migrations (the Participants v1 fresh start reset the
-/// baseline), so a database already at [`LATEST_VERSION`] just re-seeds its
-/// idempotent defaults; any *other* non-zero version is from an incompatible
-/// pre-release build and is refused with an honest "delete your dev database"
-/// error rather than limping against a schema it doesn't match.
+/// `schema.sql` applied directly and stamped at [`LATEST_VERSION`]; one from
+/// [`ANCHOR_VERSION`] on is brought up to it by [`migrate`]. Any other version
+/// is refused: older is a pre-release build's, newer a later build's, and
+/// neither is a schema this build can read. Then the idempotent defaults are
+/// seeded, on every open.
 ///
 /// With `atomic_schema`, the schema and its version stamp commit as one
 /// transaction, so a process killed during a first open leaves an empty
@@ -516,25 +525,74 @@ async fn initialize(conn: &Connection, atomic_schema: bool) -> Result<(), AppErr
         } else {
             made?;
         }
-    } else if version != LATEST_VERSION {
+    } else if (ANCHOR_VERSION..LATEST_VERSION).contains(&version) {
+        migrate(conn, version).await?;
+    } else if version < ANCHOR_VERSION {
         return Err(AppError::Database {
             message: format!(
                 "your local Eidola database is from an incompatible build \
-                 (schema v{version}; this build expects v{LATEST_VERSION}). \
-                 There are no real users yet, so there is no migration — \
+                 (schema v{version}, from before v0.1.0; this build migrates from \
+                 v{ANCHOR_VERSION}). There is no migration from a pre-release build — \
                  delete your dev database and restart: \
                  ~/Library/Application Support/eidola/eidola.db \
                  (or the eidola.db in your data directory)."
             ),
         });
+    } else if version > LATEST_VERSION {
+        return Err(AppError::Database {
+            message: format!(
+                "your local Eidola database is from a newer build of Eidola \
+                 (schema v{version}; this build reads up to v{LATEST_VERSION}). \
+                 Update Eidola to open it."
+            ),
+        });
     }
 
-    // The idempotent defaults exist on every database — fresh installs and
-    // already-current ones alike. They simply run on every open.
+    // The idempotent defaults exist on every database — fresh, migrated and
+    // already-current alike. They simply run on every open.
     ensure_default_backends(conn).await?;
     ensure_default_participants(conn).await?;
 
     Ok(())
+}
+
+/// Bring a database at `version` up to [`LATEST_VERSION`], one migration at
+/// a time. Each commits with its version stamp, so one that fails leaves the
+/// database at the last version it reached, and the next open resumes there.
+/// Foreign keys are off while they run, as SQLite's procedure for rebuilding
+/// a table asks, and back on after.
+async fn migrate(conn: &Connection, mut version: i64) -> Result<(), AppError> {
+    conn.execute("PRAGMA foreign_keys = OFF", ())
+        .await
+        .map_err(AppError::db)?;
+    let migrated = async {
+        while version < LATEST_VERSION {
+            let next = version + 1;
+            let sql = MIGRATIONS[(version - ANCHOR_VERSION) as usize];
+            begin_write(conn).await?;
+            let applied = async {
+                conn.execute_batch(sql)
+                    .await
+                    .map_err(|e| AppError::Database {
+                        message: format!("migrating to schema v{next} failed: {e}"),
+                    })?;
+                set_user_version(conn, next).await
+            }
+            .await;
+            if let Err(e) = applied {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                return Err(e);
+            }
+            conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
+            version = next;
+        }
+        Ok(())
+    }
+    .await;
+    conn.execute("PRAGMA foreign_keys = ON", ())
+        .await
+        .map_err(AppError::db)?;
+    migrated
 }
 
 /// Seed the shared human "User" participant and the "Default" space template
@@ -558,8 +616,8 @@ async fn initialize(conn: &Connection, atomic_schema: bool) -> Result<(), AppErr
 /// that can touch a template's participants at all, which makes the
 /// re-injection unrepresentable rather than guarded.
 ///
-/// (Nothing here ever needs to backfill an existing database: schema changes
-/// bump [`LATEST_VERSION`] and old databases are refused, not migrated.)
+/// (Backfilling an existing database is a migration's job ([`MIGRATIONS`]),
+/// never a seed's.)
 ///
 /// **Partial-seed safety.** `conn.execute` autocommits, so a process exit
 /// between two seed writes leaves the earlier one committed. Every seed here is
@@ -2278,31 +2336,24 @@ pub async fn upsert_attestation(
 // Layer 1 — Transport: Connection operations
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
-pub async fn insert_connection(
+/// The `connection` row of an attested connection (`transport::record`).
+pub(crate) async fn insert_connection(
     conn: &Connection,
     id: &str,
-    provider_id: &str,
     base_url: &str,
     transport: &str,
     attestation_hash: Option<&str>,
     opened_at: i64,
-    created_at: i64,
 ) -> Result<(), AppError> {
     conn.execute(
-        "INSERT INTO connection (id, provider_id, base_url, transport, attestation_hash, opened_at, closed_at, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+        "INSERT INTO connection (id, base_url, transport, attestation_hash, opened_at, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
         (
             Value::Text(id.to_string()),
-            Value::Text(provider_id.to_string()),
             Value::Text(base_url.to_string()),
             Value::Text(transport.to_string()),
-            match attestation_hash {
-                Some(h) => Value::Text(h.to_string()),
-                None => Value::Null,
-            },
+            opt_str(attestation_hash),
             Value::Integer(opened_at),
-            Value::Integer(created_at),
         ),
     )
     .await
@@ -2316,12 +2367,19 @@ pub async fn insert_connection(
 // Layer 1 — Transport: Request operations
 // ---------------------------------------------------------------------------
 
+/// A `request` row as it is first written: the request, before its exchange
+/// ends ([`finish_request`]).
+#[derive(Default)]
 pub struct Request {
     pub id: String,
     pub connection_id: Option<String>,
     pub action_id: Option<String>,
     pub method: String,
+    /// `scheme://host[:port]`; `None` for a request never sent anywhere.
+    pub origin: Option<String>,
     pub path: String,
+    /// The Record's name for the route it took.
+    pub transport: Option<String>,
     pub request_headers: Option<String>,
     pub request_body: Option<Vec<u8>>,
     pub response_status: Option<i64>,
@@ -2357,46 +2415,38 @@ pub(crate) async fn attach_requests(
 }
 
 pub async fn insert_request(conn: &Connection, entry: &Request) -> Result<(), AppError> {
-    // 17 parameters — beyond turso's tuple IntoParams impls, so a Vec.
+    // Beyond turso's tuple IntoParams impls, so a Vec.
     let params: Vec<Value> = vec![
         Value::Text(entry.id.clone()),
         opt_text(&entry.connection_id),
         opt_text(&entry.action_id),
         Value::Text(entry.method.clone()),
+        opt_text(&entry.origin),
         Value::Text(entry.path.clone()),
+        opt_text(&entry.transport),
         opt_text(&entry.request_headers),
-        match &entry.request_body {
-            Some(b) => Value::Blob(b.clone()),
-            None => Value::Null,
-        },
-        match entry.response_status {
-            Some(s) => Value::Integer(s),
-            None => Value::Null,
-        },
+        opt_blob(&entry.request_body),
+        opt_int(entry.response_status),
         opt_text(&entry.response_headers),
-        match &entry.response_body {
-            Some(b) => Value::Blob(b.clone()),
-            None => Value::Null,
-        },
+        opt_blob(&entry.response_body),
         Value::Integer(entry.request_at),
-        match entry.response_at {
-            Some(t) => Value::Integer(t),
-            None => Value::Null,
-        },
-        match entry.duration_ms {
-            Some(d) => Value::Integer(d),
-            None => Value::Null,
-        },
+        opt_int(entry.response_at),
+        opt_int(entry.duration_ms),
         opt_text(&entry.error),
         opt_text(&entry.credential_nonce),
-        Value::Integer(entry.created_at),
+        Value::Integer(if entry.created_at == 0 {
+            entry.request_at
+        } else {
+            entry.created_at
+        }),
         opt_text(&entry.backend_id),
     ];
     conn.execute(
-        "INSERT INTO request (id, connection_id, action_id, method, path, \
+        "INSERT INTO request (id, connection_id, action_id, method, origin, path, transport, \
          request_headers, request_body, response_status, response_headers, response_body, \
          request_at, response_at, duration_ms, error, credential_nonce, created_at, backend_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, \
+         ?18, ?19)",
         params,
     )
     .await
@@ -2404,6 +2454,83 @@ pub async fn insert_request(conn: &Connection, entry: &Request) -> Result<(), Ap
         message: format!("failed to insert request: {e}"),
     })?;
     Ok(())
+}
+
+/// How a recorded exchange ended ([`finish_request`]).
+pub(crate) struct FinishedRequest {
+    /// A deferred request body, produced after the row was first written.
+    pub(crate) request_body: Option<Vec<u8>>,
+    pub(crate) response_status: Option<i64>,
+    pub(crate) response_headers: Option<String>,
+    pub(crate) response_body: Option<Vec<u8>>,
+    pub(crate) response_at: i64,
+    pub(crate) duration_ms: i64,
+    pub(crate) error: Option<String>,
+    pub(crate) connection_id: Option<String>,
+}
+
+/// Write how a recorded exchange ended. A verdict a caller already stated
+/// ([`note_request_error`]) stays: it is the more specific of the two.
+pub(crate) async fn finish_request(
+    conn: &Connection,
+    id: &str,
+    finished: &FinishedRequest,
+) -> Result<(), AppError> {
+    let params: Vec<Value> = vec![
+        Value::Text(id.to_string()),
+        opt_blob(&finished.request_body),
+        opt_int(finished.response_status),
+        opt_text(&finished.response_headers),
+        opt_blob(&finished.response_body),
+        Value::Integer(finished.response_at),
+        Value::Integer(finished.duration_ms),
+        opt_text(&finished.error),
+        opt_text(&finished.connection_id),
+    ];
+    conn.execute(
+        "UPDATE request SET request_body = COALESCE(?2, request_body), \
+         response_status = ?3, response_headers = ?4, response_body = ?5, \
+         response_at = ?6, duration_ms = ?7, error = COALESCE(error, ?8), \
+         connection_id = COALESCE(?9, connection_id) WHERE id = ?1",
+        params,
+    )
+    .await
+    .map_err(|e| AppError::Database {
+        message: format!("failed to finish request: {e}"),
+    })?;
+    Ok(())
+}
+
+/// State this app's own verdict on a recorded exchange whose status does not
+/// describe it: a body that was not the shape asked for, a read this app
+/// stopped at its ceiling, an answer refused. It replaces the transport's
+/// account of the ending, which it is more specific than.
+pub(crate) async fn note_request_error(
+    conn: &Connection,
+    id: &str,
+    error: &str,
+) -> Result<(), AppError> {
+    conn.execute(
+        "UPDATE request SET error = ?2 WHERE id = ?1",
+        (Value::Text(id.to_string()), Value::Text(error.to_string())),
+    )
+    .await
+    .map_err(AppError::db)?;
+    Ok(())
+}
+
+fn opt_blob(v: &Option<Vec<u8>>) -> Value {
+    match v {
+        Some(b) => Value::Blob(b.clone()),
+        None => Value::Null,
+    }
+}
+
+fn opt_int(v: Option<i64>) -> Value {
+    match v {
+        Some(i) => Value::Integer(i),
+        None => Value::Null,
+    }
 }
 
 fn opt_text(v: &Option<String>) -> Value {
@@ -3703,7 +3830,9 @@ pub async fn continuation_source(
 
 /// The request body the Record keeps for the chat completion that produced
 /// `action_id` — the generation's own request row, the last one when there is
-/// more than one. `None` when there is none.
+/// more than one. `None` when there is none. A completion's path is its
+/// backend's base URL's path, if any, then `/v1/chat/completions`, so it is
+/// matched by that suffix.
 pub async fn generation_request_body(
     conn: &Connection,
     action_id: &str,
@@ -3711,7 +3840,7 @@ pub async fn generation_request_body(
     let mut rows = conn
         .query(
             "SELECT request_body FROM request \
-             WHERE action_id = ?1 AND path = '/v1/chat/completions' \
+             WHERE action_id = ?1 AND path LIKE '%/v1/chat/completions' \
                AND request_body IS NOT NULL \
              ORDER BY request_at DESC, id DESC LIMIT 1",
             [Value::Text(action_id.to_string())],
@@ -10465,8 +10594,8 @@ pub async fn get_attestation(
 }
 
 /// One row of the request listing — the summary line, without the (possibly
-/// large) header/body payloads. Joined against `connection` for transport
-/// metadata and the attestation link.
+/// large) header/body payloads. Joined against `connection` for the
+/// attestation link.
 pub struct RequestListRow {
     pub id: String,
     pub method: String,
@@ -10491,7 +10620,7 @@ pub async fn list_requests(
         .prepare(
             "SELECT r.id, r.method, r.path, r.response_status, r.duration_ms, \
                     r.request_at, r.error, r.attempt_number, r.credential_nonce, \
-                    c.transport, c.base_url, c.attestation_hash \
+                    r.transport, r.origin, c.attestation_hash \
              FROM request r \
              LEFT JOIN connection c ON c.id = r.connection_id \
              ORDER BY r.request_at DESC, r.id DESC \
@@ -10559,7 +10688,7 @@ pub async fn get_request(
                     r.response_status, r.response_headers, r.response_body, \
                     r.request_at, r.response_at, r.duration_ms, r.error, \
                     r.retry_of_id, r.attempt_number, r.credential_nonce, r.action_id, \
-                    c.transport, c.base_url, c.attestation_hash, \
+                    r.transport, r.origin, c.attestation_hash, \
                     a.space_id, s.title, r.backend_id, b.display_name \
              FROM request r \
              LEFT JOIN connection c ON c.id = r.connection_id \
@@ -11893,18 +12022,172 @@ mod tests {
         assert_eq!(left[0].0, "b");
     }
 
+    /// The anchor — v0.1.0's schema, stamped as v0.1.0 stamped it — brought
+    /// up to date by [`migrate`], with no seeds.
     async fn open_memory_migrated() -> Database {
-        // Post fresh-start reset there are no incremental migrations —
-        // `schema.sql` IS the baseline. Applying it directly must yield the
-        // same schema objects `initialize()` produces (initialize also applies
-        // schema.sql, then seeds rows; seeds add no schema objects), keeping
-        // `migrations_match_schema` a meaningful — if now trivially satisfied —
-        // structural check that the schema applies cleanly and consistently.
         let db = Builder::new_local(":memory:").build().await.unwrap();
         let conn = db.connect().unwrap();
-        conn.execute_batch(SCHEMA).await.unwrap();
-        set_user_version(&conn, LATEST_VERSION).await.unwrap();
+        conn.execute_batch(ANCHOR).await.unwrap();
+        set_user_version(&conn, ANCHOR_VERSION).await.unwrap();
+        migrate(&conn, ANCHOR_VERSION).await.unwrap();
         db
+    }
+
+    /// `schema/migrations/0000_v0.1.0.sql`: `schema.sql` exactly as v0.1.0
+    /// released it.
+    const ANCHOR: &str = include_str!("../schema/migrations/0000_v0.1.0.sql");
+
+    /// SHA-256 of the anchor's bytes: those of
+    /// `crates/eidola-app-core/schema/schema.sql` at the v0.1.0 tag. A change
+    /// to the schema is a migration, never an edit to the anchor, which would
+    /// make the replay agree with `schema.sql` while no installed database
+    /// changes.
+    const ANCHOR_SHA256: &str = "b90fcfe3e2213768b535bc3ee8cf121a1ebf511182d40ea8d538fa427b653d5b";
+
+    #[test]
+    fn the_anchor_is_v0_1_0s_schema() {
+        use sha2::Digest;
+        assert_eq!(hex::encode(sha2::Sha256::digest(ANCHOR)), ANCHOR_SHA256);
+    }
+
+    /// Every file in `schema/migrations` after the anchor is numbered in
+    /// order and is the migration [`MIGRATIONS`] applies at that place, so
+    /// none is written and left out.
+    #[test]
+    fn every_migration_file_is_applied_in_order() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("schema/migrations");
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names.first().map(String::as_str), Some("0000_v0.1.0.sql"));
+        assert_eq!(names.len(), MIGRATIONS.len() + 1, "files: {names:?}");
+        for (i, name) in names.iter().enumerate().skip(1) {
+            assert!(
+                name.starts_with(&format!("{i:04}_")) && name.ends_with(".sql"),
+                "migration {i} is named {name}"
+            );
+            let sql = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert_eq!(
+                sql,
+                MIGRATIONS[i - 1],
+                "{name} is not MIGRATIONS[{}]",
+                i - 1
+            );
+        }
+    }
+
+    /// **A v0.1.0 Record is carried into the current schema.** Requests keep
+    /// the destination their connection named; a connection that passed no
+    /// attestation is gone and no request names it; an attested one stays,
+    /// with every request it carried. The seeds and foreign keys of an
+    /// ordinary open hold afterwards.
+    #[tokio::test]
+    async fn a_v0_1_0_record_is_carried_into_the_current_schema() {
+        let db = Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch(ANCHOR).await.unwrap();
+        set_user_version(&conn, ANCHOR_VERSION).await.unwrap();
+        conn.execute_batch(
+            "INSERT INTO provider (id, name, kind, created_at) VALUES ('p', 'Eidola', 'inference', 1);
+             INSERT INTO attestation (hash, doc, created_at) VALUES ('h', x'00', 1);
+             INSERT INTO connection (id, provider_id, base_url, transport, attestation_hash, opened_at, closed_at, created_at)
+                 VALUES ('attested', 'p', 'https://gateway.example', 'tor', 'h', 1, 2, 1),
+                        ('plain', 'p', 'https://accounts.example', 'clearnet', NULL, 1, NULL, 1);
+             INSERT INTO request (id, connection_id, method, path, request_at, created_at) VALUES
+                 ('r-attested', 'attested', 'POST', '/v1/chat/completions', 1, 1),
+                 ('r-plain', 'plain', 'GET', '/v1/models', 1, 1),
+                 ('r-none', NULL, 'POST', '/v1/chat/completions', 1, 1);",
+        )
+        .await
+        .unwrap();
+
+        let conn = connect(&db).await.unwrap();
+        initialize(&conn, false).await.unwrap();
+        assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION);
+
+        let mut rows = conn
+            .query(
+                "SELECT id, connection_id, origin, transport FROM request ORDER BY id",
+                (),
+            )
+            .await
+            .unwrap();
+        let mut requests = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            requests.push((
+                row.get::<String>(0).unwrap(),
+                row.get::<Option<String>>(1).unwrap(),
+                row.get::<Option<String>>(2).unwrap(),
+                row.get::<Option<String>>(3).unwrap(),
+            ));
+        }
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            requests,
+            vec![
+                (
+                    "r-attested".into(),
+                    some("attested"),
+                    some("https://gateway.example"),
+                    some("tor")
+                ),
+                ("r-none".into(), None, None, None),
+                (
+                    "r-plain".into(),
+                    None,
+                    some("https://accounts.example"),
+                    some("clearnet")
+                ),
+            ]
+        );
+
+        let mut rows = conn
+            .query(
+                "SELECT id, base_url, transport, attestation_hash FROM connection",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().expect("the attested connection");
+        assert_eq!(row.get::<String>(0).unwrap(), "attested");
+        assert_eq!(row.get::<String>(1).unwrap(), "https://gateway.example");
+        assert_eq!(row.get::<String>(3).unwrap(), "h");
+        assert!(
+            rows.next().await.unwrap().is_none(),
+            "the plain one is gone"
+        );
+
+        // Foreign keys are on again: a request naming no connection that
+        // exists is refused.
+        let dangling = conn
+            .execute(
+                "INSERT INTO request (id, connection_id, method, path, request_at, created_at) \
+                 VALUES ('r-dangling', 'plain', 'GET', '/', 1, 1)",
+                (),
+            )
+            .await;
+        assert!(
+            dangling.is_err(),
+            "foreign keys are enforced after a migration"
+        );
+
+        // Reopening is an ordinary open of a current database.
+        initialize(&conn, false).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_database_from_a_newer_build_is_refused() {
+        let db = Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        set_user_version(&conn, LATEST_VERSION + 1).await.unwrap();
+        let msg = initialize(&conn, false)
+            .await
+            .expect_err("a newer schema is refused")
+            .to_string();
+        assert!(msg.contains("newer build"), "{msg}");
+        assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION + 1);
     }
 
     async fn list_objects(conn: &Connection) -> Vec<(String, String)> {
@@ -11944,8 +12227,25 @@ mod tests {
                 row.get::<i64>(5).unwrap() != 0,
             ));
         }
-        cols.sort_by(|a, b| a.0.cmp(&b.0));
         cols
+    }
+
+    async fn foreign_keys(conn: &Connection, table: &str) -> Vec<(String, String, String)> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA foreign_key_list('{table}')"))
+            .await
+            .unwrap();
+        let mut rows = stmt.query(()).await.unwrap();
+        let mut keys = Vec::new();
+        while let Some(row) = rows.next().await.unwrap() {
+            keys.push((
+                row.get::<String>(2).unwrap(),
+                row.get::<String>(3).unwrap(),
+                row.get::<Option<String>>(4).unwrap().unwrap_or_default(),
+            ));
+        }
+        keys.sort();
+        keys
     }
 
     async fn index_columns(conn: &Connection, index: &str) -> Vec<String> {
@@ -13590,7 +13890,7 @@ mod tests {
         .unwrap();
 
         // Transport: provider, attestations, connection.
-        let provider = ensure_provider(conn, "eidola", "inference", 1_000)
+        ensure_provider(conn, "eidola", "inference", 1_000)
             .await
             .unwrap();
         upsert_attestation(conn, "att-old", b"{\"v\":1}", None, 1_000)
@@ -13602,11 +13902,9 @@ mod tests {
         insert_connection(
             conn,
             "conn-1",
-            &provider,
             "https://e.example",
             "clearnet",
             Some("att-new"),
-            2_100,
             2_100,
         )
         .await
@@ -13664,6 +13962,8 @@ mod tests {
                 credential_nonce: None,
                 created_at: 1_500,
                 backend_id: None,
+                origin: None,
+                transport: None,
             },
         )
         .await
@@ -13688,6 +13988,8 @@ mod tests {
                 credential_nonce: Some("nonce-1".into()),
                 created_at: 2_200,
                 backend_id: Some("eidola".into()),
+                origin: Some("https://e.example".into()),
+                transport: Some("clearnet".into()),
             },
         )
         .await
@@ -13699,6 +14001,30 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// A completion's row is found whatever path prefix its backend's base
+    /// URL has: the Record keeps the path the request went to.
+    #[tokio::test]
+    async fn a_generations_request_is_found_under_a_path_prefix() {
+        let db = open_memory_fresh().await;
+        let conn = db.connect().unwrap();
+        seed_record_fixture(&conn).await;
+        let body = b"{\"model\":\"gemma4-31b\"}".to_vec();
+        for (path, found) in [
+            ("/v1/chat/completions", true),
+            ("/eidola/v1/chat/completions", true),
+            ("/v1/models", false),
+        ] {
+            conn.execute(
+                "UPDATE request SET path = ?1 WHERE id = 'req-chat'",
+                [Value::Text(path.to_string())],
+            )
+            .await
+            .unwrap();
+            let kept = generation_request_body(&conn, "act-1").await.unwrap();
+            assert_eq!(kept, found.then(|| body.clone()), "{path}");
+        }
     }
 
     #[tokio::test]
@@ -13737,7 +14063,7 @@ mod tests {
 
         let rows = list_requests(&conn, 10, 0).await.unwrap();
         assert_eq!(rows.len(), 2);
-        // Newest first, joined connection metadata present.
+        // Newest first, with its destination and attested connection.
         assert_eq!(rows[0].id, "req-chat");
         assert_eq!(rows[0].method, "POST");
         assert_eq!(rows[0].response_status, Some(200));
@@ -13746,7 +14072,7 @@ mod tests {
         assert_eq!(rows[0].credential_nonce.as_deref(), Some("nonce-1"));
         assert_eq!(rows[0].transport.as_deref(), Some("clearnet"));
         assert_eq!(rows[0].attestation_hash.as_deref(), Some("att-new"));
-        // Connection-less request still lists, with NULL transport.
+        // A request that names no destination still lists.
         assert_eq!(rows[1].id, "req-err");
         assert_eq!(rows[1].error.as_deref(), Some("connection refused"));
         assert!(rows[1].transport.is_none());
@@ -15580,6 +15906,9 @@ mod tests {
         let fresh = fresh_db.connect().unwrap();
         let migrated = migrated_db.connect().unwrap();
 
+        // The foreign keys compared below are really read.
+        assert!(!foreign_keys(&fresh, "request").await.is_empty());
+
         let fresh_objects = list_objects(&fresh).await;
         let migrated_objects = list_objects(&migrated).await;
         assert_eq!(
@@ -15595,6 +15924,12 @@ mod tests {
                     assert_eq!(
                         fresh_cols, migrated_cols,
                         "column mismatch in table '{name}':\n  fresh:    {fresh_cols:?}\n  migrated: {migrated_cols:?}",
+                    );
+                    let fresh_keys = foreign_keys(&fresh, name).await;
+                    let migrated_keys = foreign_keys(&migrated, name).await;
+                    assert_eq!(
+                        fresh_keys, migrated_keys,
+                        "foreign key mismatch in table '{name}':\n  fresh:    {fresh_keys:?}\n  migrated: {migrated_keys:?}",
                     );
                 }
                 "index" => {

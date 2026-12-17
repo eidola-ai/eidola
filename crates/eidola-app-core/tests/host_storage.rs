@@ -561,6 +561,22 @@ impl HostStorage for DatabaseRefusingHost {
     }
 }
 
+/// Answers the account creation, and arms the host's failure as it does:
+/// the request went out on a host that could still write (its Record row
+/// among what it wrote), and the account's own write is the first refused.
+struct CreatedThenFull(Arc<std::sync::atomic::AtomicBool>);
+
+impl wiremock::Respond for CreatedThenFull {
+    fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        wiremock::ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "account_id": "00000000-0000-0000-0000-00000000000d",
+            "secret": "only-copy-of-the-new-secret",
+            "created_at": "2025-01-01T00:00:00Z",
+        }))
+    }
+}
+
 /// **An account is created only once its secret is on the host.** On a
 /// profile its host owns, the account's database write queues it; a host
 /// that then fails the write has kept nothing. The server holds only the
@@ -593,13 +609,7 @@ fn an_account_the_host_failed_to_keep_is_handed_back_as_unsaved() {
                 .await;
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .and(wiremock::matchers::path("/v1/account"))
-                .respond_with(wiremock::ResponseTemplate::new(201).set_body_json(
-                    serde_json::json!({
-                        "account_id": "00000000-0000-0000-0000-00000000000d",
-                        "secret": "only-copy-of-the-new-secret",
-                        "created_at": "2025-01-01T00:00:00Z",
-                    }),
-                ))
+                .respond_with(CreatedThenFull(armed.clone()))
                 .mount(&server)
                 .await;
             wiremock::Mock::given(wiremock::matchers::method("GET"))
@@ -615,7 +625,6 @@ fn an_account_the_host_failed_to_keep_is_handed_back_as_unsaved() {
         rt.block_on(core.set_base_url("eidola", server.uri()))
             .unwrap();
         rt.block_on(core.flush_storage()).unwrap();
-        armed.store(true, std::sync::atomic::Ordering::SeqCst);
 
         match rt.block_on(core.account_create("eidola", Vec::new())) {
             Err(eidola_app_core::error::AppError::AccountNotSaved { account, reason }) => {

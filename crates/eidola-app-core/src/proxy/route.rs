@@ -7,21 +7,18 @@
 //! zero-spend path on an engine-backed reference, and provisions and settles
 //! an ACT on a remote one. Everything about *paying* is the same shape here.
 //!
-//! What differs is evidence, and it differs on purpose in both directions. A
-//! chore writes **no request rows and records no attestations** — its own
-//! module says so — because a chore has no action to hang a forensic trail
-//! from and the harness made it on its own behalf. A proxied request is the
-//! opposite on both counts: a person's tool asked for it, and the Record is
-//! where that person goes to see what left this machine. A proxy that paid
-//! like a turn and recorded like a chore would be the one configuration in
-//! which Eidola spends money and leaves nothing behind.
+//! What differs is what a person's tool is owed. The transport records every
+//! request either makes ([`crate::transport::record`]); a proxied completion
+//! adds the rest of the Record's contract — **one row per completion**, a
+//! refusal before anything was sent included ([`Inner::record_proxy_refusal`]),
+//! and this app's verdict on an exchange it did not accept — because a
+//! person's tool asked for it, and the Record is where that person goes to see
+//! what left this machine.
 //!
 //! So the split is: **resolution is shared verbatim**
 //! ([`crate::Inner::resolve_utility_target`] — pure, no engine start, no
 //! network, so an unresolvable reference degrades before anything is started)
-//! and **opening is this module's own**, adding the attestation observer, the
-//! provider row, the connection row and the request row that the chore runner
-//! deliberately skips.
+//! and **opening is this module's own**.
 //!
 //! ## Two allowlists, one rule
 //!
@@ -52,12 +49,10 @@ use crate::error::AppError;
 use crate::peer_read::MAX_RESPONSE_BYTES;
 use crate::prefix_cache::{CacheScope, KeyIdentity, ResumePoint};
 use crate::proxy_cache::{ProxyCacheStore, ProxyClaim, ProxyLineage};
-use crate::recorded::{RecordedBody, recorded_answer, recorded_cut_answer, recorded_request};
 use crate::whole_answer::WholeAnswer;
 use crate::{
     ChargePricing, EidolaResolved, EventScan, Inner, ModelInfo, backends, client_pool, db,
-    fetch_models, fetch_models_on, flush_attestations, is_event_stream, local_models, now_ms,
-    parse_server_error_message,
+    fetch_models, is_event_stream, local_models, now_ms, parse_server_error_message,
 };
 use eidola_common::engine_protocol::{CACHED_PREFIX_MEMBER, CachedPrefix};
 
@@ -184,13 +179,12 @@ async fn unless_caller_leaves<T, F: std::future::Future>(
 }
 
 /// The failure a turn whose caller went away before its answer ends with:
-/// what its Record row says, since nobody is left to be told. It says the
-/// read stopped and what it had is not kept, so the row's empty body is never
-/// taken for an empty answer.
+/// what its Record row says, since nobody is left to be told. The row keeps
+/// what had arrived by then ([`crate::transport::record`]); this says the
+/// read stopped there, so it is never taken for the whole answer.
 fn caller_left() -> AppError {
     AppError::Network {
-        message: "the caller went away before the answer was read; the read stopped there, \
-                  and what had arrived of it is not kept"
+        message: "the caller went away before the answer was read, and the read stopped there"
             .to_string(),
     }
 }
@@ -208,27 +202,6 @@ fn read_for_nobody() -> crate::peer_read::ReadFailure {
 
 /// One blocking upstream answer, read under [`MAX_RESPONSE_BYTES`].
 type CappedBody = crate::peer_read::BoundedBody;
-
-impl RecordedBody {
-    /// The bytes to record for a proxied stream, with the cap's note when they
-    /// are not all of them and the note for how the stream ended.
-    ///
-    /// **Neither transport has an unqualified seal to reach for**: an ending
-    /// is not optional information about a body — see
-    /// [`RecordedBody::seal_blocking`] for the blocking twin.
-    ///
-    /// `read_to_end` is whether the upstream read ran to the upstream's own
-    /// end — false where the caller's departure, a transport failure or an
-    /// oversized event stopped it — because only then is `received` the
-    /// response's size rather than how far this app got.
-    fn seal_stream(self, delivery: StreamDelivery, read_to_end: bool) -> Vec<u8> {
-        let mut out = self.seal_response(read_to_end);
-        if let Some(note) = delivery.note() {
-            out.extend_from_slice(note.as_bytes());
-        }
-        out
-    }
-}
 
 /// Read a blocking answer, bounded **as the bytes arrive**.
 ///
@@ -251,7 +224,9 @@ async fn read_capped_body(
     crate::peer_read::read_bounded_within(response, MAX_RESPONSE_BYTES, silence).await
 }
 
-/// How a proxied stream ended, as the Record has to state it.
+/// How a proxied stream ended, as the Record has to state it: the transport
+/// records the upstream exchange, and the delivery to the caller is this
+/// app's to state beside it, as the row's verdict.
 ///
 /// **The cap was the first face of "a partial must never claim to be whole";
 /// this is the second.** A stream has three endings and two of them leave the
@@ -292,22 +267,33 @@ fn stream_delivery(downstream_gone: bool, read_ended_early: bool) -> StreamDeliv
     }
 }
 
+/// A proxied stream's verdict: its failure, and how its delivery ended when
+/// that was short of complete.
+fn verdict_of(read_error: Option<&AppError>, delivery: StreamDelivery) -> Option<String> {
+    match (read_error, delivery.note()) {
+        (None, None) => None,
+        (Some(error), None) => Some(error.to_string()),
+        (None, Some(note)) => Some(note.to_string()),
+        (Some(error), Some(note)) => Some(format!("{error}; {note}")),
+    }
+}
+
 impl StreamDelivery {
     fn note(self) -> Option<&'static str> {
         match self {
             StreamDelivery::Complete => None,
             StreamDelivery::CallerGoneReadOn => Some(
-                "\n\n[eidola: the caller disconnected or stopped reading before the end. The \
-                 upstream response above was read in full and is not what was delivered.]\n",
+                "the caller disconnected or stopped reading before the end: the upstream \
+                 response was read in full and is not what was delivered",
             ),
             // No cause is claimed for the read's end: a departure ends it on
             // a route with nothing to settle, and a transport failure or an
             // oversized event can end it while a drain was running — each
             // with the same consequence, which is all this note states.
             StreamDelivery::CallerGoneReadEnded => Some(
-                "\n\n[eidola: the caller disconnected or stopped reading, and the upstream read \
-                 did not run to its end. The response above stops where this app stopped \
-                 reading, not where the upstream stopped sending.]\n",
+                "the caller disconnected or stopped reading, and the upstream read did not \
+                 run to its end: the response stops where this app stopped reading, not where \
+                 the upstream stopped sending",
             ),
         }
     }
@@ -413,16 +399,9 @@ pub struct UpstreamHeaders {
     pub trace: TraceUpstream,
 }
 
-/// The header set actually put on **one attempt's** wire.
-///
-/// **Minted once, so the Record shows what travelled.** `traceparent` is a new
-/// id per attempt, which is right — and it made the description
-/// ([`UpstreamHeaders`]) and the thing itself two different values: the request
-/// builder minted one set and the Record row minted a second, so the recorded
-/// trace id had never been on any wire and could correlate with nothing. The
-/// attempt's headers are therefore materialised into this, and both the request
-/// and the row read that one value; `for_record` lives here rather than on the
-/// description because redacting *a set* is what the Record actually needs.
+/// The header set actually put on **one attempt's** wire, minted once:
+/// `traceparent` is a new id per attempt, and the request carries the one
+/// minted here (the Record shows the built request's headers).
 ///
 /// **Its secret stays secret past materialization.** One value here is a
 /// secret ([`is_secret_header`]): an external backend's key. One predicate
@@ -466,35 +445,6 @@ impl SentHeaders {
     /// The pairs, in the order they are set.
     pub fn pairs(&self) -> &[(&'static str, String)] {
         &self.0
-    }
-
-    /// What the Record shows about this request's headers: every name, and
-    /// every value **except** the secret: the credential, which is replaced
-    /// by its scheme.
-    ///
-    /// The names are the evidence that the allowlist did its job — a reader
-    /// can see for themselves that nothing of their tool's travelled. The
-    /// value of `Authorization` is an API key, which may not land in a durable
-    /// local log.
-    pub fn for_record(&self) -> String {
-        let redacted: Vec<Value> = self
-            .0
-            .iter()
-            .map(|(name, value)| {
-                let shown = if *name == "Authorization" {
-                    value
-                        .split_once(' ')
-                        .map(|(scheme, _)| format!("{scheme} <redacted>"))
-                        .unwrap_or_else(|| "<redacted>".to_string())
-                } else if is_secret_header(name) {
-                    "<redacted>".to_string()
-                } else {
-                    value.clone()
-                };
-                Value::Array(vec![Value::String(name.to_string()), Value::String(shown)])
-            })
-            .collect();
-        Value::Array(redacted).to_string()
     }
 }
 
@@ -688,20 +638,6 @@ struct ProxyRoute {
     pricing: Option<ChargePricing>,
     /// An external backend's own bearer key, when it has one.
     external_auth: Option<String>,
-    /// What the request is carried over, as a route no enclave vouches for
-    /// records it ([`Inner::record_plain_connection`]).
-    transport: crate::BackendTransport,
-    /// The connection row this request will be recorded against — present
-    /// only where an attestation was verified, which is the whole point of
-    /// recording it. **Not final at open**: the completion can ride a *new*
-    /// TLS connection (the server may close the listing one), and that
-    /// handshake's attestation is flushed after the send — see
-    /// [`ProxyRoute::flush_new_attestations`].
-    connection_id: Option<String>,
-    /// The observer's capture buffer, and what a flush needs to turn it into
-    /// rows. `None` for a route that verifies no enclave (engine-backed and
-    /// external backends), where there is never anything to flush.
-    attestations: Option<AttestationSink>,
     /// The largest completion the backend declares this model may be asked
     /// for; `None` when nothing was declared, which is never read as a zero.
     declared_max_output: Option<u64>,
@@ -714,8 +650,7 @@ struct ProxyRoute {
     /// binds to the key its request claims. `None` for every other route,
     /// which builds its own client with an attestation observer.
     turn_client: Option<Arc<client_pool::TurnClient>>,
-    /// What a `turn_client` route needs to record the connections its
-    /// responses name, and to replace its client.
+    /// What a `turn_client` route needs to replace its client.
     keyed_eidola: Option<KeyedEidola>,
     /// The request's prefix-cache lineage and key scope, when it is sent
     /// under a key.
@@ -729,7 +664,6 @@ struct ProxyRoute {
 /// The Eidola backend a `turn_client` route talks to, as it was resolved.
 struct KeyedEidola {
     eidola: EidolaResolved,
-    provider_id: String,
 }
 
 /// A keyed request's prefix-cache scope and everything its claim needs
@@ -766,16 +700,6 @@ struct ProxyPreflight {
     declared: Option<CachedPrefix>,
 }
 
-/// Everything a post-send attestation flush needs.
-struct AttestationSink {
-    log: Arc<Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>>,
-    provider_id: String,
-    base_url: String,
-    /// The Record's name for the transport the route's connections went
-    /// over.
-    transport: &'static str,
-}
-
 impl ProxyRoute {
     /// How long this route's open stream may say nothing at all: a direct
     /// engine's idle bound, the gateway's ([`GATEWAY_STREAM_IDLE`]), and
@@ -810,87 +734,6 @@ impl ProxyRoute {
                 WholeAnswer::Padded(gateway_stream_idle())
             }
             other => other,
-        }
-    }
-
-    /// Adopt the `connection` row of the connection that carried a response
-    /// (`connection`, as the response names it), or of any handshake since
-    /// the last flush — whichever way this route records. A `turn_client`
-    /// route's responses name their connection and the attestation it passed
-    /// ([`client_pool::TurnClient::connection_of`]), which may be one an
-    /// earlier request of the lineage opened; every other attested route
-    /// flushes its observer ([`Self::flush_new_attestations`]). A
-    /// `turn_client` route whose carrier the transport could not name names
-    /// no row. Returns whether the request now names another row, so the
-    /// caller can announce it.
-    async fn record_carrier(
-        &mut self,
-        db_conn: &turso::Connection,
-        connection: Option<crate::transport::ConnectionInfo>,
-    ) -> bool {
-        let (Some(client), Some(keyed)) = (&self.turn_client, &self.keyed_eidola) else {
-            return self.flush_new_attestations(db_conn).await;
-        };
-        // **No row rather than a wrong one.** A send that failed before its
-        // response named a connection, or whose row could not be written
-        // (best-effort like every other Record write here), may have gone
-        // down a connection other than the catalog's — a fresh client's, or
-        // one the server opened anew — so the catalog's row is not evidence
-        // of what carried it.
-        let row = client
-            .connection_of(
-                connection,
-                db_conn,
-                &keyed.provider_id,
-                &self.base_url,
-                now_ms(),
-            )
-            .await
-            .ok()
-            .flatten();
-        if self.connection_id == row {
-            return false;
-        }
-        self.connection_id = row;
-        true
-    }
-
-    /// Persist any attestation captured since the last flush, adopting the
-    /// connection it opened.
-    ///
-    /// **The turn path's `flush_new_attestations`, and it is here for the same
-    /// reason.** A route opens by fetching the catalog, which verifies a
-    /// handshake and writes its connection row — but the completion that
-    /// follows may travel on a *different* TLS connection, because the server
-    /// is free to close the one the listing used. That second handshake's
-    /// attestation would otherwise sit in the observer and never be persisted,
-    /// while the Record named the listing's connection as the one that carried
-    /// the prompt. Both are wrong in the same way: the Record has to identify
-    /// the connection the request actually went down.
-    ///
-    /// Returns whether a row was written, so the caller can announce it.
-    async fn flush_new_attestations(&mut self, db_conn: &turso::Connection) -> bool {
-        let Some(sink) = self.attestations.as_ref() else {
-            return false;
-        };
-        match flush_attestations(
-            &sink.log,
-            db_conn,
-            &sink.provider_id,
-            &sink.base_url,
-            sink.transport,
-            now_ms(),
-        )
-        .await
-        {
-            Ok(Some(connection_id)) => {
-                self.connection_id = Some(connection_id);
-                true
-            }
-            // Nothing new to flush, or the write failed. A failed flush is
-            // best-effort like every other Record write on this path: it costs
-            // the connection row, never the answer the caller paid for.
-            _ => false,
         }
     }
 }
@@ -1115,7 +958,6 @@ impl Inner {
         request: &ProxyChatRequest,
     ) -> Result<ProxyRoute, AppError> {
         let backend = &target.backend;
-        let now = now_ms();
         match target.kind {
             backends::BackendKind::Local => {
                 // The gap this stages is the one the load's doc is about: an
@@ -1209,11 +1051,6 @@ impl Inner {
                     pricing: None,
                     // The engine's own key, never the reader's tool's.
                     external_auth: Some(engine_auth),
-                    transport: crate::BackendTransport::Direct,
-                    // Written once a send is attempted, never at open — see
-                    // `attach_plain_connection`.
-                    connection_id: None,
-                    attestations: None,
                     declared_max_output: None,
                     engine_lease: Some(lease),
                     turn_client: None,
@@ -1232,11 +1069,11 @@ impl Inner {
                 // Not `plain_client`: its builder adds a `User-Agent`, which
                 // would travel outside the enumerated header set the Record
                 // shows the reader (`local_models::proxy_http_client`).
-                let external = self
+                let client = self
                     .external_client(backend, crate::ExternalPurpose::Proxy)
                     .await?;
                 Ok(ProxyRoute {
-                    client: external.client,
+                    client,
                     base_url,
                     wire_model: target.model.clone(),
                     canonical: target.canonical.clone(),
@@ -1244,11 +1081,6 @@ impl Inner {
                     padding: crate::Padding::None,
                     pricing: None,
                     external_auth: backend.api_key.as_ref().map(|k| format!("Bearer {k}")),
-                    transport: external.transport,
-                    // Written once a send is attempted, never at open — see
-                    // `attach_plain_connection`.
-                    connection_id: None,
-                    attestations: None,
                     declared_max_output: None,
                     engine_lease: None,
                     turn_client: None,
@@ -1269,8 +1101,6 @@ impl Inner {
                     Some(backend),
                     &crate::backends::network(&db_conn).await?,
                 )?;
-                let provider_id =
-                    db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
                 let engine = eidola.role == crate::backends::EidolaRole::Engine;
                 // **A request that may be sent under a prefix-cache key goes
                 // out on its lineage's client**, as a turn's does, to a
@@ -1291,26 +1121,12 @@ impl Inner {
                         target,
                         eidola,
                         &db_conn,
-                        provider_id,
                         lineage,
                         cache_epoch,
                     ))
                     .await;
                 }
-                // **The observer is what makes this a recording route.** A
-                // chore's client is built without one, so the handshake is
-                // verified and then forgotten; here it becomes an
-                // `attestation` row and the `connection` row the request is
-                // recorded against.
-                let log: Arc<Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>> =
-                    Arc::new(Mutex::new(Vec::new()));
-                let log_clone = log.clone();
-                let observer: Option<tinfoil_verifier::AttestationObserver> = Some(Arc::new(
-                    move |att: tinfoil_verifier::VerifiedAttestation| {
-                        log_clone.lock().unwrap().push(att);
-                    },
-                ));
-                let client = self.build_client(&eidola, observer).await?;
+                let client = self.build_client(&eidola).await?;
                 // **The same deadline the listing takes.** Opening a route is
                 // its own catalog fetch — pricing has to be read before a hold
                 // can be computed — and it sat outside every bound: an endpoint
@@ -1342,43 +1158,6 @@ impl Inner {
                         });
                     }
                 };
-                let connection_id = flush_attestations(
-                    &log,
-                    &db_conn,
-                    &provider_id,
-                    &eidola.base_url,
-                    eidola.transport.record_name(),
-                    now,
-                )
-                .await?;
-                if connection_id.is_some() {
-                    self.bus.emit(Change::Record);
-                }
-                // The completion's own handshake, as the plain test client can
-                // never produce one: observed after the catalog's was recorded.
-                #[cfg(feature = "test-support")]
-                if let Some(hash) = self
-                    .proxy_planted_handshake
-                    .lock()
-                    .expect("planted handshake lock poisoned")
-                    .take()
-                {
-                    log.lock()
-                        .unwrap()
-                        .push(tinfoil_verifier::VerifiedAttestation {
-                            platform: tinfoil_verifier::Platform::SevSnp,
-                            matched_measurement: tinfoil_verifier::MatchedMeasurement::SevSnp(
-                                tinfoil_verifier::SevSnpLaunchMeasurement {
-                                    measurement: "a".repeat(96),
-                                    host_data: "d".repeat(64),
-                                },
-                            ),
-                            attestation_hash: hash,
-                            attestation_doc: b"report".to_vec(),
-                            pcr_digest: "b".repeat(96),
-                            peer_spki_hash: "c".repeat(64),
-                        });
-                }
                 // Matched as the gateway resolves the reference: a digest
                 // by hash, a tag by the row it names.
                 let entry = crate::catalog_entry_for_new_work(
@@ -1401,14 +1180,6 @@ impl Inner {
                         .is_none()
                         .then(|| ChargePricing::from_catalog(&entry.pricing, entry.context_length)),
                     external_auth: engine_route.as_ref().map(|route| route.bearer()),
-                    transport: eidola.transport.clone(),
-                    connection_id,
-                    attestations: Some(AttestationSink {
-                        log,
-                        provider_id,
-                        base_url: eidola.base_url.clone(),
-                        transport: eidola.transport.record_name(),
-                    }),
                     declared_max_output: entry.max_output_tokens,
                     engine_lease: None,
                     turn_client: None,
@@ -1430,8 +1201,7 @@ impl Inner {
     /// is handed. So a lineage's requests share one isolation group, its
     /// connections and (over Tor or a SOCKS pool) one circuit or proxy, while
     /// they share a key, and no others ride it. The catalog fetch rides it
-    /// too, as a turn's does. Its connections are recorded as the responses
-    /// name them ([`ProxyRoute::record_carrier`]), so no observer is needed.
+    /// too, as a turn's does.
     ///
     /// Whether the request is keyed is known only from the catalog: a model
     /// that declares no prefix cache is sent no key, on a client of its own
@@ -1441,12 +1211,10 @@ impl Inner {
         target: &crate::utility::UtilityTarget,
         eidola: EidolaResolved,
         db_conn: &turso::Connection,
-        provider_id: String,
         lineage: ProxyLineage,
         cache_epoch: u64,
     ) -> Result<ProxyRoute, AppError> {
         let backend = &target.backend;
-        let now = now_ms();
         let pooled = self
             .client_pool
             .checkout(
@@ -1463,23 +1231,17 @@ impl Inner {
         // engine says which weights it serves instead, over the same client.
         let listed = async {
             match eidola.role {
-                crate::backends::EidolaRole::Gateway => {
-                    let (models, carried_by) =
-                        fetch_models_on(client.client(), &eidola.base_url).await?;
-                    Ok::<_, AppError>((models, carried_by, None))
-                }
+                crate::backends::EidolaRole::Gateway => Ok::<_, AppError>((
+                    fetch_models(client.client(), &eidola.base_url).await?,
+                    None,
+                )),
                 crate::backends::EidolaRole::Engine => {
-                    let (route, carried_by) =
-                        self.open_engine_route(&eidola, client.client()).await?;
-                    Ok((
-                        self.engine_listing(&route),
-                        carried_by,
-                        Some(Arc::new(route)),
-                    ))
+                    let (route, _) = self.open_engine_route(&eidola, client.client()).await?;
+                    Ok((self.engine_listing(&route), Some(Arc::new(route))))
                 }
             }
         };
-        let (models, carried_by, engine_route) = match tokio::time::timeout(
+        let (models, engine_route) = match tokio::time::timeout(
             model_list_timeout() + eidola.connection_allowance(),
             listed,
         )
@@ -1492,42 +1254,6 @@ impl Inner {
                 });
             }
         };
-        let connection_id = client
-            .connection_of(carried_by, db_conn, &provider_id, &eidola.base_url, now)
-            .await?;
-        // The catalog's attested connection, as the plain test client can
-        // never produce one: a row the completion's own record must not
-        // inherit unless the completion went down it.
-        #[cfg(feature = "test-support")]
-        let planted = self
-            .proxy_planted_handshake
-            .lock()
-            .expect("planted handshake lock poisoned")
-            .take();
-        #[cfg(feature = "test-support")]
-        let connection_id = match planted {
-            Some(hash) => {
-                db::upsert_attestation(db_conn, &hash, b"report", Some(&"b".repeat(96)), now)
-                    .await?;
-                let row = Uuid::now_v7().to_string();
-                db::insert_connection(
-                    db_conn,
-                    &row,
-                    &provider_id,
-                    &eidola.base_url,
-                    "clearnet",
-                    Some(&hash),
-                    now,
-                    now,
-                )
-                .await?;
-                Some(row)
-            }
-            None => connection_id,
-        };
-        if connection_id.is_some() {
-            self.bus.emit(Change::Record);
-        }
         let entry =
             crate::catalog_entry_for_new_work(&models.data, &target.model, &target.canonical)?;
         // Bound to the weights the catalog names now, as a turn's key is: a
@@ -1589,16 +1315,10 @@ impl Inner {
                 .is_none()
                 .then(|| ChargePricing::from_catalog(&entry.pricing, entry.context_length)),
             external_auth: engine_route.as_ref().map(|route| route.bearer()),
-            transport: eidola.transport.clone(),
-            connection_id,
-            attestations: None,
             declared_max_output: entry.max_output_tokens,
             engine_lease: None,
             turn_client: Some(client),
-            keyed_eidola: Some(KeyedEidola {
-                eidola,
-                provider_id,
-            }),
+            keyed_eidola: Some(KeyedEidola { eidola }),
             cache,
             engine: engine_route,
         })
@@ -1649,72 +1369,6 @@ impl Inner {
         route.client = fresh.client().clone();
         route.turn_client = Some(fresh);
         Ok(())
-    }
-
-    /// Give a plain route its `connection` row — **once a send is about to be
-    /// attempted, and not before.**
-    ///
-    /// A `connection` row is a statement that a transport was used. Written at
-    /// route open, it outran the one failure that sends nothing at all: the
-    /// request build, which refuses on a user-typed key that is not a header
-    /// value or a base URL that does not parse — and the Record then attached
-    /// that refusal to a connection nothing ever opened. So the row is written
-    /// between the build and the send, which is the earliest moment the claim
-    /// is true; a pre-send failure keeps its destination in its own error text
-    /// instead ([`unsent_error`]). An attested route needs none of this — its
-    /// rows come from handshakes, which are evidence of a transport by
-    /// construction — and that includes a keyed Eidola route, which carries no
-    /// observer but names the attested connection each response rode
-    /// ([`ProxyRoute::record_carrier`]), and names none rather than a plain
-    /// one when it has none to name. Best-effort like every other Record
-    /// write here: a failed insert costs the row, never the request.
-    async fn attach_plain_connection(&self, route: &mut ProxyRoute) {
-        if route.attestations.is_some()
-            || route.turn_client.is_some()
-            || route.connection_id.is_some()
-        {
-            return;
-        }
-        match self
-            .record_plain_connection(
-                &route.backend_id,
-                &route.base_url,
-                &route.transport,
-                now_ms(),
-            )
-            .await
-        {
-            Ok(id) => route.connection_id = Some(id),
-            Err(e) => eprintln!("warning: a proxied request's destination was not recorded: {e}"),
-        }
-    }
-
-    /// Record the destination of a route **no enclave vouches for**: a
-    /// `connection` row with the URL this request is about to be sent to, and
-    /// no attestation.
-    ///
-    /// **The Record's question is where the prompt went, and it has to be
-    /// answerable after every mutation.** An attested route answers it through
-    /// the `connection` row its handshake writes; a plain route wrote none, so
-    /// the request row's only path to a URL was its `backend_id` — a foreign
-    /// key to a row the reader can edit, or remove and re-add with a different
-    /// URL under the same name, and an engine's address is a port that changes
-    /// on every start. After any of those, the trail could no longer say where
-    /// an earlier prompt left the machine, which is the question it exists to
-    /// answer. The schema already admits the honest shape — `attestation_hash`
-    /// is nullable and `clearnet` is the transport a plain HTTP connection is —
-    /// so nothing is claimed that did not happen: a row with no attestation is
-    /// a statement that nothing was verified.
-    async fn record_plain_connection(
-        &self,
-        backend_id: &str,
-        base_url: &str,
-        transport: &crate::BackendTransport,
-        now: i64,
-    ) -> Result<String, AppError> {
-        let conn = self.db_conn().await?;
-        let provider_id = db::ensure_provider(&conn, backend_id, "inference", now).await?;
-        crate::insert_plain_connection(&conn, &provider_id, base_url, transport, now).await
     }
 
     /// The completion ceiling this request asks for.
@@ -1804,56 +1458,20 @@ impl Inner {
         body
     }
 
-    /// Record one proxied exchange. `action_id` is always `None` — there is no
-    /// action, and that is the shape rather than an omission: the Record's
-    /// request row is nullable on `action_id` precisely so an exchange that
-    /// produced nothing persistable still lands.
-    #[allow(clippy::too_many_arguments)]
-    async fn record_proxy_request(
-        &self,
-        route: &ProxyRoute,
-        headers: &SentHeaders,
-        request_body: &Value,
-        response_status: Option<u16>,
-        response_body: Vec<u8>,
-        error: Option<String>,
-        credential_nonce: Option<String>,
-        request_at: i64,
-        response_at: i64,
-    ) {
+    /// State this app's verdict on a proxied exchange the transport recorded
+    /// (`record_id`) where the upstream's status does not describe it: a
+    /// failure, a refusal, or a delivery that stopped short. Best effort, like
+    /// every write to the Record: a request that already happened is not
+    /// undone by failing to write it down, and raising here would turn a
+    /// bookkeeping failure into a lost answer the caller already paid for.
+    async fn note_proxy_exchange(&self, record_id: Option<&str>, verdict: Option<String>) {
+        let (Some(id), Some(verdict)) = (record_id, verdict) else {
+            return;
+        };
         let Ok(conn) = self.db_conn().await else {
             return;
         };
-        let entry = db::Request {
-            id: Uuid::now_v7().to_string(),
-            connection_id: route.connection_id.clone(),
-            action_id: None,
-            method: "POST".to_string(),
-            path: "/v1/chat/completions".to_string(),
-            request_headers: Some(headers.for_record()),
-            // **The retention cap's request-side twin, and the durable half.**
-            // A caller may send `MAX_REQUEST_BYTES` and repeat it, and every
-            // exchange wrote the reconstructed body down in full — a few dozen
-            // calls adding a gigabyte to the profile database and its WAL, with
-            // nothing pruning `request` rows to take it back. The prompt still
-            // travels upstream whole; what is bounded is what is *kept*, and a
-            // row that keeps less says so in the payload itself.
-            request_body: Some(recorded_request(request_body)),
-            response_status: response_status.map(i64::from),
-            response_headers: None,
-            response_body: Some(response_body),
-            request_at,
-            response_at: Some(response_at),
-            duration_ms: Some(response_at - request_at),
-            error,
-            credential_nonce,
-            created_at: now_ms(),
-            backend_id: Some(route.backend_id.clone()),
-        };
-        // Best effort, and deliberately so: a request that already happened is
-        // not undone by failing to write it down, and raising here would turn
-        // a bookkeeping failure into a lost answer the caller already paid for.
-        if db::insert_request(&conn, &entry).await.is_ok() {
+        if db::note_request_error(&conn, id, &verdict).await.is_ok() {
             self.bus.emit(Change::Record);
         }
     }
@@ -1862,10 +1480,9 @@ impl Inner {
     /// door its refusals leave through.
     ///
     /// A request row per completion is the Record's own contract, and these
-    /// exits were where it broke: each was a `?` between authentication and
-    /// the first `record_proxy_request`, so an authenticated tool asking for a
-    /// model and being refused left nothing behind. They are every exit there
-    /// is before a send — what was refused, and why it wrote no row:
+    /// exits send no completion for the transport to record: each is a `?`
+    /// between authentication and the send, so each is recorded here, as a
+    /// refusal. They are every exit there is before a send:
     ///
     /// | Exit | What refuses |
     /// | --- | --- |
@@ -2103,13 +1720,20 @@ impl Inner {
         // transport's it took a debug build's worker thread past its stack.
         let result = Box::pin(self.proxy_preflight(request, stream, caller)).await;
         if let Err(error) = &result {
-            self.record_proxy_refusal(request, stream, error, arrived_at)
-                .await;
+            self.record_proxy_refusal(
+                request,
+                stream,
+                format!("{error} — refused before anything was sent"),
+                arrived_at,
+            )
+            .await;
         }
         result
     }
 
-    /// The Record row for a completion refused before anything was sent.
+    /// The Record row for a completion refused before anything was sent:
+    /// at its preflight, or when its upstream request could not be built.
+    /// Every request that *was* sent is recorded by the transport.
     ///
     /// **Unattached in every column that would claim something happened.** No
     /// `connection_id` — no transport carried this request (a catalog fetch
@@ -2126,7 +1750,7 @@ impl Inner {
         &self,
         request: &ProxyChatRequest,
         stream: bool,
-        error: &AppError,
+        error: String,
         arrived_at: i64,
     ) {
         let Ok(conn) = self.db_conn().await else {
@@ -2143,22 +1767,17 @@ impl Inner {
         let refused_at = now_ms();
         let entry = db::Request {
             id: Uuid::now_v7().to_string(),
-            connection_id: None,
-            action_id: None,
             method: "POST".to_string(),
             path: "/v1/chat/completions".to_string(),
-            request_headers: None,
-            request_body: Some(recorded_request(&asked)),
-            response_status: None,
-            response_headers: None,
-            response_body: None,
+            request_body: Some(crate::recorded::recorded_request(
+                asked.to_string().as_bytes(),
+            )),
             request_at: arrived_at,
             response_at: Some(refused_at),
             duration_ms: Some(refused_at - arrived_at),
-            error: Some(format!("{error} — refused before anything was sent")),
-            credential_nonce: None,
+            error: Some(error),
             created_at: refused_at,
-            backend_id: None,
+            ..db::Request::default()
         };
         if db::insert_request(&conn, &entry).await.is_ok() {
             self.bus.emit(Change::Record);
@@ -2183,7 +1802,6 @@ impl Inner {
         // **At most two attempts**: a request whose declared cached prefix the
         // engine refused is sent once more undeclared ([`Self::resend_proxy_undeclared`]).
         loop {
-            let nonce = spend.as_ref().map(|s| s.first_nonce().to_string());
             // Materialised **once** for this attempt: the wire and the Record row
             // then carry the same `traceparent`, which is the whole point of the
             // set being a value rather than a recipe.
@@ -2215,24 +1833,16 @@ impl Inner {
                     spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
                     self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
                         .await;
-                    self.record_proxy_request(
-                        &route,
-                        &headers,
-                        &body,
-                        None,
-                        Vec::new(),
-                        Some(unsent_error(&route, &error)),
-                        nonce,
+                    self.record_proxy_refusal(
+                        &request,
+                        false,
+                        unsent_error(&route, &error),
                         request_at,
-                        now_ms(),
                     )
                     .await;
                     return Err(error);
                 }
             };
-            // A send is about to be attempted, so a plain route's destination is
-            // now a connection this request used.
-            self.attach_plain_connection(&mut route).await;
             if let Some(cache) = &route.cache {
                 cache.clock.at_send();
             }
@@ -2240,48 +1850,32 @@ impl Inner {
             // **Nothing owed, nothing waited on for nobody**: with no hold to
             // settle, a caller who goes before the head drops the request.
             let watching = spend.is_none().then_some(&caller);
+            let sent_as = outbound.record_id();
             let sent = unless_caller_leaves(watching, proxy_send(&route, outbound)).await;
-            let response = match sent.unwrap_or_else(|| Err((false, caller_left()))) {
+            let sent = match sent {
+                Some(sent) => sent,
+                None => {
+                    // The transport's row says the request was abandoned;
+                    // this says why.
+                    let error = caller_left();
+                    self.note_proxy_exchange(sent_as.as_deref(), Some(error.to_string()))
+                        .await;
+                    Err((false, error))
+                }
+            };
+            let response = match sent {
                 Ok(response) => response,
                 Err((never_left, error)) => {
                     // A request that never left releases its hold at no cost.
                     if never_left {
                         spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
                     }
-                    // **A send that failed may still have opened a connection.** The
-                    // handshake completes before a byte of the request is written,
-                    // so an attempt that dies before the response head can have
-                    // verified a fresh enclave the catalog fetch never reached —
-                    // and the row below would name the catalog's connection as the
-                    // one this prompt went down. Flushed before the settlement,
-                    // whose own recovery call may handshake again on a connection
-                    // that is not this request's. (A `turn_client` route has no
-                    // response to name its connection by, and records none.)
-                    if route.record_carrier(&db_conn, None).await {
-                        self.bus.emit(Change::Record);
-                    }
                     self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
                         .await;
-                    self.record_proxy_request(
-                        &route,
-                        &headers,
-                        &body,
-                        None,
-                        Vec::new(),
-                        Some(error.to_string()),
-                        nonce,
-                        request_at,
-                        now_ms(),
-                    )
-                    .await;
                     return Err(error);
                 }
             };
-            // The completion may have opened a connection of its own; the Record
-            // must name the one it actually went down.
-            if route.record_carrier(&db_conn, response.connection()).await {
-                self.bus.emit(Change::Record);
-            }
+            let record_id = response.record_id();
             let status = response.status();
             // **An answer that did not arrive whole is the failure it is**: a
             // read that failed, or an assembled stream cut short. The exchange
@@ -2296,32 +1890,20 @@ impl Inner {
             let read = read.unwrap_or_else(|| {
                 Err(Box::new(crate::whole_answer::AnswerFailure {
                     error: caller_left(),
-                    record: Vec::new(),
                     refund: None,
                 }))
             });
-            let (answer, recorded) = match read {
-                Ok(crate::whole_answer::Answer { body, record }) => (body, record),
+            let answer = match read {
+                Ok(crate::whole_answer::Answer { body }) => body,
                 Err(failure) => {
                     let error = failure.error;
                     self.settle_proxy_refund(&db_conn, &mut spend, &route, failure.refund.as_ref())
                         .await;
-                    self.record_proxy_request(
-                        &route,
-                        &headers,
-                        &body,
-                        Some(status.as_u16()),
-                        failure.record,
-                        Some(error.to_string()),
-                        nonce,
-                        request_at,
-                        now_ms(),
-                    )
-                    .await;
+                    self.note_proxy_exchange(record_id.as_deref(), Some(error.to_string()))
+                        .await;
                     return Err(error);
                 }
             };
-            let response_at = now_ms();
             let text = answer.text();
             // **A body that does not parse is not an answer.** Coercing it to JSON
             // `null` and keeping the upstream's `2xx` would hand a downstream tool
@@ -2357,18 +1939,8 @@ impl Inner {
                     parsed.as_ref().and_then(crate::inline_refund),
                 )
                 .await;
-                self.record_proxy_request(
-                    &route,
-                    &headers,
-                    &body,
-                    Some(status.as_u16()),
-                    recorded,
-                    Some(refused),
-                    nonce,
-                    request_at,
-                    response_at,
-                )
-                .await;
+                self.note_proxy_exchange(record_id.as_deref(), Some(refused))
+                    .await;
                 spend = Some(
                     Box::pin(self.resend_proxy_undeclared(&route, &db_conn, &mut body, spend))
                         .await?,
@@ -2416,16 +1988,9 @@ impl Inner {
                 parsed.as_ref().and_then(crate::inline_refund),
             )
             .await;
-            self.record_proxy_request(
-                &route,
-                &headers,
-                &body,
-                Some(status.as_u16()),
-                recorded,
+            self.note_proxy_exchange(
+                record_id.as_deref(),
                 refusal.as_ref().map(ToString::to_string),
-                nonce,
-                request_at,
-                response_at,
             )
             .await;
 
@@ -2501,7 +2066,6 @@ impl Inner {
         } = self.preflighted(&request, true, &sender).await?;
         // At most two attempts, as the blocking transport's.
         loop {
-            let nonce = spend.as_ref().map(|s| s.first_nonce().to_string());
             // Materialised **once** for this attempt: the wire and the Record row
             // then carry the same `traceparent`, which is the whole point of the
             // set being a value rather than a recipe.
@@ -2529,24 +2093,16 @@ impl Inner {
                     spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
                     self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
                         .await;
-                    self.record_proxy_request(
-                        &route,
-                        &headers,
-                        &body,
-                        None,
-                        Vec::new(),
-                        Some(unsent_error(&route, &error)),
-                        nonce,
+                    self.record_proxy_refusal(
+                        &request,
+                        true,
+                        unsent_error(&route, &error),
                         request_at,
-                        now_ms(),
                     )
                     .await;
                     return Err(error);
                 }
             };
-            // A send is about to be attempted, so a plain route's destination is
-            // now a connection this request used.
-            self.attach_plain_connection(&mut route).await;
             if let Some(cache) = &route.cache {
                 cache.clock.at_send();
             }
@@ -2554,48 +2110,32 @@ impl Inner {
             // As the blocking transport's: a caller who goes before the head
             // drops a request nothing is owed for.
             let watching = spend.is_none().then_some(&sender);
+            let sent_as = outbound.record_id();
             let sent = unless_caller_leaves(watching, proxy_send(&route, outbound)).await;
-            let response = match sent.unwrap_or_else(|| Err((false, caller_left()))) {
+            let sent = match sent {
+                Some(sent) => sent,
+                None => {
+                    // The transport's row says the request was abandoned;
+                    // this says why.
+                    let error = caller_left();
+                    self.note_proxy_exchange(sent_as.as_deref(), Some(error.to_string()))
+                        .await;
+                    Err((false, error))
+                }
+            };
+            let response = match sent {
                 Ok(response) => response,
                 Err((never_left, error)) => {
                     // A request that never left releases its hold at no cost.
                     if never_left {
                         spend = Box::pin(self.release_unsent_spend(&db_conn, spend)).await;
                     }
-                    // **A send that failed may still have opened a connection.** The
-                    // handshake completes before a byte of the request is written,
-                    // so an attempt that dies before the response head can have
-                    // verified a fresh enclave the catalog fetch never reached —
-                    // and the row below would name the catalog's connection as the
-                    // one this prompt went down. Flushed before the settlement,
-                    // whose own recovery call may handshake again on a connection
-                    // that is not this request's. (A `turn_client` route has no
-                    // response to name its connection by, and records none.)
-                    if route.record_carrier(&db_conn, None).await {
-                        self.bus.emit(Change::Record);
-                    }
                     self.settle_proxy_refund(&db_conn, &mut spend, &route, None)
                         .await;
-                    self.record_proxy_request(
-                        &route,
-                        &headers,
-                        &body,
-                        None,
-                        Vec::new(),
-                        Some(error.to_string()),
-                        nonce,
-                        request_at,
-                        now_ms(),
-                    )
-                    .await;
                     return Err(error);
                 }
             };
-            // Same as the blocking transport: the prompt may have travelled down a
-            // connection the catalog fetch never opened.
-            if route.record_carrier(&db_conn, response.connection()).await {
-                self.bus.emit(Change::Record);
-            }
+            let record_id = response.record_id();
             let status = response.status();
             if !status.is_success() {
                 // Bounded like every other blocking read on this path: an error
@@ -2620,18 +2160,8 @@ impl Inner {
                         let refund = crate::peer_read::refund_in(&failure.partial);
                         self.settle_proxy_refund(&db_conn, &mut spend, &route, refund.as_ref())
                             .await;
-                        self.record_proxy_request(
-                            &route,
-                            &headers,
-                            &body,
-                            Some(status.as_u16()),
-                            recorded_cut_answer(&failure.partial),
-                            Some(error.to_string()),
-                            nonce,
-                            request_at,
-                            now_ms(),
-                        )
-                        .await;
+                        self.note_proxy_exchange(record_id.as_deref(), Some(error.to_string()))
+                            .await;
                         return Err(error);
                     }
                 };
@@ -2665,18 +2195,8 @@ impl Inner {
                 {
                     self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
                         .await;
-                    self.record_proxy_request(
-                        &route,
-                        &headers,
-                        &body,
-                        Some(status.as_u16()),
-                        recorded_answer(&answer),
-                        Some(refused),
-                        nonce,
-                        request_at,
-                        now_ms(),
-                    )
-                    .await;
+                    self.note_proxy_exchange(record_id.as_deref(), Some(refused))
+                        .await;
                     spend = Some(
                         Box::pin(self.resend_proxy_undeclared(&route, &db_conn, &mut body, spend))
                             .await?,
@@ -2689,16 +2209,9 @@ impl Inner {
                     .then(|| crate::peer_read::answer_past_ceiling(&route.backend_id));
                 self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
                     .await;
-                self.record_proxy_request(
-                    &route,
-                    &headers,
-                    &body,
-                    Some(status.as_u16()),
-                    recorded_answer(&answer),
+                self.note_proxy_exchange(
+                    record_id.as_deref(),
                     refusal.as_ref().map(ToString::to_string),
-                    nonce,
-                    request_at,
-                    now_ms(),
                 )
                 .await;
                 return Err(
@@ -2746,18 +2259,8 @@ impl Inner {
                         let refund = crate::peer_read::refund_in(&failure.partial);
                         self.settle_proxy_refund(&db_conn, &mut spend, &route, refund.as_ref())
                             .await;
-                        self.record_proxy_request(
-                            &route,
-                            &headers,
-                            &body,
-                            Some(status.as_u16()),
-                            recorded_cut_answer(&failure.partial),
-                            Some(error.to_string()),
-                            nonce,
-                            request_at,
-                            now_ms(),
-                        )
-                        .await;
+                        self.note_proxy_exchange(record_id.as_deref(), Some(error.to_string()))
+                            .await;
                         return Err(error);
                     }
                 };
@@ -2777,18 +2280,8 @@ impl Inner {
                 };
                 self.settle_proxy_refund(&db_conn, &mut spend, &route, inline.as_ref())
                     .await;
-                self.record_proxy_request(
-                    &route,
-                    &headers,
-                    &body,
-                    Some(status.as_u16()),
-                    recorded_answer(&answer),
-                    Some(refusal.to_string()),
-                    nonce,
-                    request_at,
-                    now_ms(),
-                )
-                .await;
+                self.note_proxy_exchange(record_id.as_deref(), Some(refusal.to_string()))
+                    .await;
                 return Err(refusal);
             }
 
@@ -2813,9 +2306,6 @@ impl Inner {
             let mut byte_stream = response.bytes_stream();
             let mut buf: Vec<u8> = Vec::new();
             let mut scan = EventScan::default();
-            // What the Record will keep, and how much really arrived — the two are
-            // not the same number, and the row says so when they differ.
-            let mut raw = RecordedBody::default();
             let mut read_error: Option<AppError> = None;
             // The refund the upstream closed the stream with, if it sent one.
             let mut inline_refund: Option<Value> = None;
@@ -2913,12 +2403,10 @@ impl Inner {
                     }
                     let event: Vec<u8> = buf.drain(..pos).collect();
                     let terminator: Vec<u8> = buf.drain(..boundary_len).collect();
-                    // Recorded event by event, so the server's stream padding is
-                    // counted rather than kept (`RecordedBody::push_event`). It is
-                    // still forwarded: the caller is on this machine, where there
-                    // is no network observer for it to hide anything from, and
-                    // every server-sent-events reader already ignores it.
-                    raw.push_event(&event, &terminator);
+                    // The server's stream padding is forwarded: the caller is on
+                    // this machine, where there is no network observer for it to
+                    // hide anything from, and every server-sent-events reader
+                    // already ignores it.
                     // **Read for this app first, filtered for the caller
                     // second**: the refund and the usage are taken from every
                     // event, including the ones the caller is not sent.
@@ -3001,8 +2489,6 @@ impl Inner {
                     // Refused, so not forwarded: the tail below exists to hand a
                     // downstream parser the bytes the upstream really sent, and
                     // these are the bytes this app has just declined to accept.
-                    // They did arrive, so the Record keeps them.
-                    raw.push_event(&buf, &[]);
                     buf.clear();
                     break;
                 }
@@ -3016,7 +2502,6 @@ impl Inner {
             // only below, where the stream turns out to be whole.
             let mut tail = None;
             if !buf.is_empty() && !unreadable_event {
-                raw.push_event(&buf, &[]);
                 let (out, refund) = forward_sse_event(&buf, &route.canonical);
                 if refund.is_some() {
                     inline_refund = refund;
@@ -3085,16 +2570,12 @@ impl Inner {
             if read_error.is_none() && !read_ended_early {
                 note_proxy_answer(&route, &request, &body, prompt_tokens);
             }
-            self.record_proxy_request(
-                &route,
-                &headers,
-                &body,
-                Some(status.as_u16()),
-                raw.seal_stream(stream_delivery(downstream_gone, !read_to_end), read_to_end),
-                read_error.as_ref().map(ToString::to_string),
-                nonce,
-                request_at,
-                now_ms(),
+            self.note_proxy_exchange(
+                record_id.as_deref(),
+                verdict_of(
+                    read_error.as_ref(),
+                    stream_delivery(downstream_gone, !read_to_end),
+                ),
             )
             .await;
             return match read_error {
@@ -3497,7 +2978,9 @@ fn build_upstream_request(
     let sent = crate::body_with_spend(body, spend);
     let builder = route
         .client
-        .post(format!("{}/v1/chat/completions", route.base_url));
+        .post(format!("{}/v1/chat/completions", route.base_url))
+        .record_backend(&route.backend_id)
+        .record_credential(spend.map(|spend| spend.first_nonce().to_string()));
     // A direct engine's request is prepared by its route alone, its
     // whole-exchange bound included. The headers it sets are replaced below
     // by the allowlist, which carries the same two (`UpstreamHeaders`).
@@ -3754,20 +3237,11 @@ fn malformed_json_answer(backend_id: &str, status: u16) -> AppError {
     }
 }
 
-/// The Record's sentence for a request that was never sent.
-///
-/// Nothing was opened, so there is no `connection` row to say where it would
-/// have gone — and the question "where would this prompt have left the
-/// machine" still deserves an answer, so a plain route's refusal carries its
-/// destination in its own words. What reaches the *caller* is the error alone:
-/// the backend's URL is the reader's configuration, not the tool's business.
-/// An attested route says nothing extra — its build cannot fail on a URL the
-/// catalog fetch has already used, and the connection it is recorded against
-/// is one that handshake really opened.
+/// The Record's sentence for a request whose upstream request could not be
+/// built: nothing was sent, so it says where the request would have gone.
+/// What reaches the *caller* is the error alone: the backend's URL is the
+/// reader's configuration, not the tool's business.
 fn unsent_error(route: &ProxyRoute, error: &AppError) -> String {
-    if route.attestations.is_some() {
-        return error.to_string();
-    }
     format!(
         "{error} — nothing was sent; the request would have gone to {}",
         route.base_url
@@ -3905,7 +3379,6 @@ fn forward_sse_event(event: &[u8], canonical: &str) -> (Vec<u8>, Option<Value>) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recorded::RECORD_BODY_MAX_BYTES;
 
     fn headers(auth: Option<&str>, streaming: bool, trace: TraceUpstream) -> UpstreamHeaders {
         UpstreamHeaders {
@@ -3968,15 +3441,6 @@ mod tests {
             first, second,
             "each attempt mints its own id — a retry that reused one would link the two"
         );
-        // **And within one attempt the wire and the Record agree.** The id is
-        // minted per materialization, so a second `to_pairs` for the row's sake
-        // would record a trace that had never travelled and could correlate
-        // with nothing.
-        assert!(
-            attempt.for_record().contains(&first),
-            "the row shows the id this attempt actually sent: {}",
-            attempt.for_record()
-        );
         assert_eq!(
             trace_of(&attempt),
             first,
@@ -3991,10 +3455,16 @@ mod tests {
 
     #[test]
     fn the_record_shows_the_names_and_never_the_credential() {
-        let recorded = headers(Some("Bearer super-secret"), true, TraceUpstream::Off)
-            .materialize()
-            .for_record();
-        assert!(recorded.contains("Authorization"), "{recorded}");
+        let sent = headers(Some("Bearer super-secret"), true, TraceUpstream::Off).materialize();
+        let request = build_upstream_request(
+            &test_route("http://127.0.0.1:9"),
+            &serde_json::json!({}),
+            None,
+            &sent,
+        )
+        .unwrap();
+        let recorded = crate::transport::record::headers_for_record(request.headers());
+        assert!(recorded.contains("authorization"), "{recorded}");
         assert!(recorded.contains("Bearer <redacted>"), "{recorded}");
         assert!(
             !recorded.contains("super-secret"),
@@ -4003,14 +3473,40 @@ mod tests {
         assert!(recorded.contains("text/event-stream"), "{recorded}");
     }
 
+    /// A route to `base_url` holding a client that does no TLS work.
+    fn test_route(base_url: &str) -> ProxyRoute {
+        // Building a client needs the provider `AppCore::new` installs in
+        // production. Idempotent.
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+        ProxyRoute {
+            client: reqwest::Client::builder()
+                .build()
+                .expect("a client with no TLS work to do")
+                .into(),
+            base_url: base_url.to_string(),
+            wire_model: "m".into(),
+            canonical: "m".into(),
+            backend_id: "eidola".into(),
+            padding: crate::Padding::Gateway,
+            pricing: None,
+            external_auth: None,
+            declared_max_output: None,
+            engine_lease: None,
+            turn_client: None,
+            keyed_eidola: None,
+            cache: None,
+            engine: None,
+        }
+    }
+
     #[test]
     fn an_external_key_is_sensitive_and_the_record_never_shows_it() {
         let sent = headers(Some("Bearer sk-secret"), false, TraceUpstream::Off).materialize();
-        let recorded = sent.for_record();
-        assert!(!recorded.contains("sk-secret"), "{recorded}");
         assert!(!format!("{sent:?}").contains("sk-secret"));
-        let route = route_with_pending_attestation("eidola", "http://127.0.0.1:9");
+        let route = test_route("http://127.0.0.1:9");
         let request = build_upstream_request(&route, &serde_json::json!({}), None, &sent).unwrap();
+        let recorded = crate::transport::record::headers_for_record(request.headers());
+        assert!(!recorded.contains("sk-secret"), "{recorded}");
         assert!(!format!("{request:?}").contains("sk-secret"));
         assert!(
             request
@@ -4321,39 +3817,6 @@ mod tests {
         assert_eq!(refunds[0]["issuer_key_id"], "ab");
     }
 
-    /// **The cap bounds what is held, not only what is written.** Sealing
-    /// alone would keep the Record row honest while the process still carried
-    /// the whole answer in memory for the length of the stream — which is the
-    /// half a caller naming its own ceiling against an external backend can
-    /// spend. So the ceiling is enforced as the bytes arrive, and the seal is
-    /// what makes the result honest about it.
-    #[test]
-    fn a_recorded_body_never_holds_more_than_its_cap() {
-        let mut body = RecordedBody::default();
-        let chunk = vec![b'x'; 64 * 1024];
-        for _ in 0..40 {
-            body.push(&chunk);
-            assert!(
-                body.kept.len() <= RECORD_BODY_MAX_BYTES,
-                "retention is bounded as the stream runs, not at the end: {} bytes",
-                body.kept.len()
-            );
-        }
-        let received = body.received;
-        assert_eq!(received, 40 * chunk.len(), "and it counts what really came");
-
-        let sealed = body.seal_stream(StreamDelivery::Complete, true);
-        let text = String::from_utf8_lossy(&sealed);
-        assert!(
-            text.contains(&format!("{received}-byte response")),
-            "a partial says how much it is not: {}",
-            &text[text.len().saturating_sub(200)..]
-        );
-        // The note is the only thing past the cap, and it names itself.
-        assert!(sealed.len() > RECORD_BODY_MAX_BYTES);
-        assert!(sealed.len() < RECORD_BODY_MAX_BYTES + 1024);
-    }
-
     /// A one-shot loopback HTTP server answering with `body`. The reads this
     /// module bounds happen on a `crate::transport::Response`, so the only honest way to
     /// hold the bound is against a real one.
@@ -4416,45 +3879,6 @@ mod tests {
             answer.bytes.len()
         );
         assert!(answer.over_ceiling, "and it knows why it stopped");
-        let row = String::from_utf8_lossy(&recorded_answer(&answer)).to_string();
-        assert!(
-            row.contains("keeps the first"),
-            "the retention cap still speaks"
-        );
-        assert!(
-            row.contains("Nothing past the ceiling was kept"),
-            "and a read this app ended is not an upstream that finished"
-        );
-        // **One boundary on the row.** The crossing chunk is cut at the
-        // ceiling and its remainder dropped unexamined, so the count every
-        // note states is the ceiling itself — never a larger "received" figure
-        // beside a note saying nothing past the ceiling was read.
-        assert!(
-            row.contains(&format!("of the {MAX_RESPONSE_BYTES} bytes this app read")),
-            "the cap's count is the ceiling's: {}",
-            &row[row.len().saturating_sub(600)..]
-        );
-        assert!(
-            !row.contains("never read"),
-            "and no note claims more than it knows"
-        );
-        // **And the row never names a prefix as the size.** The read stopped
-        // at the ceiling, so what it counted is how far it got: the cap's note
-        // states a lower bound, and nothing on the row says the response was
-        // that many bytes — or that everything above is all that was received.
-        assert!(
-            row.contains("at least that large"),
-            "the count is stated as the lower bound it is: {}",
-            &row[row.len().saturating_sub(600)..]
-        );
-        assert!(
-            !row.contains(&format!("{}-byte response", answer.bytes.len())),
-            "a prefix is not reported as the response's size"
-        );
-        assert!(
-            !row.contains("everything this app received"),
-            "and the ceiling's note claims nothing about what the cap kept"
-        );
 
         // An ordinary answer is read whole and claims nothing.
         let addr = serving_once(br#"{"ok":true}"#.to_vec()).await;
@@ -4466,7 +3890,6 @@ mod tests {
         let answer = read_capped_body(response, None).await.expect("read");
         assert_eq!(answer.text(), r#"{"ok":true}"#);
         assert!(!answer.over_ceiling);
-        assert_eq!(recorded_answer(&answer), br#"{"ok":true}"#.to_vec());
     }
 
     /// **Every send downstream updates the ending the Record will state.**
@@ -4653,70 +4076,26 @@ mod tests {
             "nothing to settle, so the read ended with the caller"
         );
 
-        // A complete delivery adds nothing; either partial names itself.
-        let whole = |ending| {
-            let mut body = RecordedBody::default();
-            body.push(
-                b"data: hello
-
-",
-            );
-            String::from_utf8(
-                body.seal_stream(ending, ending != StreamDelivery::CallerGoneReadEnded),
-            )
-            .expect("utf-8")
-        };
-        assert_eq!(
-            whole(StreamDelivery::Complete),
-            "data: hello
-
-"
-        );
+        // A complete delivery adds nothing; either partial names itself, and
+        // beside a failure it is stated after the failure.
+        assert_eq!(verdict_of(None, StreamDelivery::Complete), None);
+        let verdict = |ending| verdict_of(None, ending).expect("a verdict");
         assert!(
-            whole(StreamDelivery::CallerGoneReadEnded).contains("stops where this app stopped"),
+            verdict(StreamDelivery::CallerGoneReadEnded).contains("stops where this app stopped"),
             "a read this app ended is not the upstream's ending"
         );
         assert!(
-            whole(StreamDelivery::CallerGoneReadOn).contains("is not what was delivered"),
+            verdict(StreamDelivery::CallerGoneReadOn).contains("is not what was delivered"),
             "a whole upstream answer nobody received says so"
         );
-
-        // And the two markers compose: an over-cap body that was also cut
-        // short carries both facts.
-        let mut big = RecordedBody::default();
-        big.push(&vec![b'x'; RECORD_BODY_MAX_BYTES + 4096]);
-        let big_received = big.received;
-        let sealed =
-            String::from_utf8_lossy(&big.seal_stream(StreamDelivery::CallerGoneReadEnded, false))
-                .to_string();
-        assert!(sealed.contains("keeps the first"), "the cap still speaks");
+        let failed = AppError::Network {
+            message: "reset".into(),
+        };
+        let both =
+            verdict_of(Some(&failed), StreamDelivery::CallerGoneReadEnded).expect("a verdict");
         assert!(
-            sealed.contains("stops where this app stopped"),
-            "and so does the ending"
-        );
-        assert!(
-            sealed.contains("at least that large")
-                && !sealed.contains(&format!("{big_received}-byte response")),
-            "a read that ended early states its count as a lower bound: {sealed}"
-        );
-
-        // **And the two never contradict each other.** The cap note claims
-        // only what the cap knows — the rest was received — so a row whose
-        // ending says the caller went away is not also told the bytes reached
-        // them. The caller-gone-but-read-on ending is the sharpest case: the
-        // refund's drain is exactly a read past a caller who has gone.
-        let mut drained = RecordedBody::default();
-        drained.push(&vec![b'x'; RECORD_BODY_MAX_BYTES + 4096]);
-        let sealed =
-            String::from_utf8_lossy(&drained.seal_stream(StreamDelivery::CallerGoneReadOn, true))
-                .to_string();
-        assert!(
-            sealed.contains("was received and not retained"),
-            "the cap says what it knows: {sealed}"
-        );
-        assert!(
-            !sealed.contains("delivered and not retained"),
-            "and never that bytes the ending says nobody received were delivered: {sealed}"
+            both.starts_with(&failed.to_string()) && both.contains("stops where this app stopped"),
+            "{both}"
         );
     }
 
@@ -4796,113 +4175,6 @@ mod tests {
         // alone rather than refused, since a compliant SSE server always sets
         // the header and the cases above both name one.
         assert!(is_event_stream(&HeaderMap::new()));
-    }
-
-    /// The route the flush is about: an eidola-shaped one whose observer has
-    /// captured a handshake the listing never wrote a row for.
-    fn route_with_pending_attestation(provider_id: &str, base_url: &str) -> ProxyRoute {
-        // The route holds a client it never uses here; building one needs the
-        // provider `AppCore::new` installs in production. Idempotent.
-        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
-        let log: Arc<Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        log.lock()
-            .unwrap()
-            .push(tinfoil_verifier::VerifiedAttestation {
-                platform: tinfoil_verifier::Platform::SevSnp,
-                matched_measurement: tinfoil_verifier::MatchedMeasurement::SevSnp(
-                    tinfoil_verifier::SevSnpLaunchMeasurement {
-                        measurement: "a".repeat(96),
-                        host_data: "d".repeat(64),
-                    },
-                ),
-                attestation_hash: "second-handshake".into(),
-                attestation_doc: b"report".to_vec(),
-                pcr_digest: "b".repeat(96),
-                peer_spki_hash: "c".repeat(64),
-            });
-        ProxyRoute {
-            client: reqwest::Client::builder()
-                .build()
-                .expect("a client with no TLS work to do")
-                .into(),
-            base_url: base_url.to_string(),
-            wire_model: "m".into(),
-            canonical: "m".into(),
-            backend_id: "eidola".into(),
-            padding: crate::Padding::Gateway,
-            pricing: None,
-            external_auth: None,
-            transport: crate::BackendTransport::Direct,
-            // What the *listing's* handshake wrote.
-            connection_id: Some("listing-connection".into()),
-            attestations: Some(AttestationSink {
-                log,
-                provider_id: provider_id.to_string(),
-                base_url: base_url.to_string(),
-                transport: "clearnet",
-            }),
-            declared_max_output: None,
-            engine_lease: None,
-            turn_client: None,
-            keyed_eidola: None,
-            cache: None,
-            engine: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn a_second_handshake_is_recorded_and_the_request_follows_it() {
-        // **The completion can ride a connection the catalog fetch never
-        // opened** — the server is free to close the listing's. That
-        // handshake's attestation would otherwise sit in the observer
-        // unpersisted while the Record named the listing's connection as the
-        // one that carried the prompt.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = crate::db::open(dir.path()).await.expect("open");
-        let conn = crate::db::connect(&db).await.expect("connect");
-        let provider_id = crate::db::ensure_provider(&conn, "eidola", "inference", 1)
-            .await
-            .expect("provider");
-
-        let mut route = route_with_pending_attestation(&provider_id, "https://example.invalid");
-        assert!(
-            route.flush_new_attestations(&conn).await,
-            "a captured handshake is a row to write"
-        );
-        assert_ne!(
-            route.connection_id.as_deref(),
-            Some("listing-connection"),
-            "the request now names the connection that actually carried it"
-        );
-        let attestations = crate::db::list_attestations(&conn, 10, 0)
-            .await
-            .expect("attestations");
-        assert!(
-            attestations.iter().any(|a| a.hash == "second-handshake"),
-            "the second handshake is in the Record"
-        );
-
-        // Idempotent: nothing captured since means nothing to adopt, and the
-        // connection the request is attached to does not move.
-        let adopted = route.connection_id.clone();
-        assert!(!route.flush_new_attestations(&conn).await);
-        assert_eq!(route.connection_id, adopted);
-    }
-
-    #[tokio::test]
-    async fn a_route_that_verifies_no_enclave_has_nothing_to_flush() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = crate::db::open(dir.path()).await.expect("open");
-        let conn = crate::db::connect(&db).await.expect("connect");
-        let mut route = route_with_pending_attestation("p", "https://example.invalid");
-        route.attestations = None;
-        route.connection_id = None;
-        assert!(
-            !route.flush_new_attestations(&conn).await,
-            "an engine-backed or external route never has a handshake to record"
-        );
-        assert_eq!(route.connection_id, None);
     }
 
     #[test]
