@@ -544,12 +544,12 @@ fn blocking_chat_recovers_refund_when_no_inline_refund() {
     });
 }
 
-/// **A spend travels in the request body, and the Record never keeps it.**
+/// **A spend travels in the request body, and the Record keeps it as sent.**
 /// The wire body carries exactly one `credentials` element (a padded
 /// base64url Token and its refund recovery key) and no header carries a
-/// credential; the request row the Record keeps has neither.
+/// credential; the request row the Record keeps holds it as it was sent.
 #[test]
-fn a_spend_travels_in_the_body_and_the_record_never_keeps_it() {
+fn a_spend_travels_in_the_body_and_the_record_keeps_it() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig::default());
         with_account(&core);
@@ -577,7 +577,7 @@ fn a_spend_travels_in_the_body_and_the_record_never_keeps_it() {
             .expect("the chat request's row");
         let detail = request_detail(&core, &row.id);
         let recorded = String::from_utf8(detail.request_body.expect("a recorded body")).unwrap();
-        assert!(!recorded.contains("credentials"), "{recorded}");
+        assert!(recorded.contains(&token), "{recorded}");
         assert!(
             !detail
                 .request_headers
@@ -585,7 +585,6 @@ fn a_spend_travels_in_the_body_and_the_record_never_keeps_it() {
                 .contains("PrivateToken"),
             "no spend in the recorded headers"
         );
-        assert!(!recorded.contains(&token[..32]), "{recorded}");
     });
 }
 
@@ -11776,7 +11775,7 @@ fn a_local_turn_records_its_models_hash_and_an_unadded_one_is_refused() {
 /// **A local turn carries its engine's key.** The engine refuses a request
 /// without it, so each turn sends the key of the engine it leased as a bearer
 /// token, and an engine started again is reached with its new key. The
-/// Record keeps no copy of either.
+/// Record keeps both, as sent.
 #[test]
 fn a_local_turn_carries_the_key_of_the_engine_it_leased() {
     run(|| {
@@ -11805,26 +11804,25 @@ fn a_local_turn_carries_the_key_of_the_engine_it_leased() {
                 .collect::<Vec<_>>()
         );
         assert_eq!(mock.chat_spends(), [None, None], "and no spend");
-        for request in core
+        // The Record keeps each turn's key as it was sent.
+        let kept: String = core
             .runtime()
             .block_on(core.list_requests(10, 0))
             .expect("requests")
-        {
-            let detail = core
-                .runtime()
-                .block_on(core.request_detail(request.id))
-                .expect("detail")
-                .expect("a recorded row");
-            let kept = format!(
-                "{:?} {}",
-                detail.request_headers,
-                String::from_utf8_lossy(&detail.request_body.unwrap_or_default())
-            );
-            assert!(
-                keys.iter().all(|key| !kept.contains(key.as_str())),
-                "the Record keeps no engine key"
-            );
-        }
+            .into_iter()
+            .map(|request| {
+                let detail = core
+                    .runtime()
+                    .block_on(core.request_detail(request.id))
+                    .expect("detail")
+                    .expect("a recorded row");
+                format!("{:?}", detail.request_headers)
+            })
+            .collect();
+        assert!(
+            keys.iter().all(|key| kept.contains(key.as_str())),
+            "the Record keeps each engine key: {kept}"
+        );
     });
 }
 

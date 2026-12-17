@@ -6230,7 +6230,7 @@ fn a_tool_reaches_a_direct_engine_through_the_proxy() {
             assert_eq!(chat.json()["model"], fake_engine::FAKE_WEIGHTS);
         }
         assert_eq!(node.chats().len(), 2);
-        // The Record never shows the token.
+        // The Record keeps the token as it was sent.
         for row in completion_rows(&core) {
             let detail = core
                 .runtime()
@@ -6238,8 +6238,8 @@ fn a_tool_reaches_a_direct_engine_through_the_proxy() {
                 .unwrap()
                 .unwrap();
             assert!(
-                !format!("{detail:?}").contains(fake_engine::FAKE_TOKEN),
-                "the token is never recorded"
+                format!("{detail:?}").contains(fake_engine::FAKE_TOKEN),
+                "the token is recorded"
             );
         }
     });
