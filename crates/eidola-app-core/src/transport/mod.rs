@@ -1834,21 +1834,6 @@ impl Error {
         }
     }
 
-    /// The error as the Record keeps it: any URL it names stands as the
-    /// Record shows a request's, its query's values withheld
-    /// ([`record::url_for_record`]).
-    pub(crate) fn text_for_record(&self) -> String {
-        let text = self.to_string();
-        match &self.kind {
-            #[cfg(not(target_family = "wasm"))]
-            ErrorKind::Native(e) => match e.url() {
-                Some(url) => text.replace(url.as_str(), &record::url_for_record(url)),
-                None => text,
-            },
-            _ => text,
-        }
-    }
-
     /// The error as text with no request URL in it, its causes appended.
     pub(crate) fn text_without_url(self) -> String {
         match self.kind {

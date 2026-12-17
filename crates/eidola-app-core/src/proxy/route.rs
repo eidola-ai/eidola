@@ -3580,7 +3580,7 @@ mod tests {
     }
 
     #[test]
-    fn the_record_shows_the_names_and_never_the_credential() {
+    fn the_record_shows_the_headers_as_sent() {
         let sent = headers(Some("Bearer super-secret"), true, TraceUpstream::Off).materialize();
         let request = build_upstream_request(
             &test_route("http://127.0.0.1:9"),
@@ -3590,11 +3590,9 @@ mod tests {
         )
         .unwrap();
         let recorded = crate::transport::record::headers_for_record(request.headers());
-        assert!(recorded.contains("authorization"), "{recorded}");
-        assert!(recorded.contains("Bearer <redacted>"), "{recorded}");
         assert!(
-            !recorded.contains("super-secret"),
-            "a spend proof must not land in a durable local log: {recorded}"
+            recorded.contains(r#"["authorization","Bearer super-secret"]"#),
+            "{recorded}"
         );
         assert!(recorded.contains("text/event-stream"), "{recorded}");
     }
@@ -3627,13 +3625,11 @@ mod tests {
     }
 
     #[test]
-    fn an_external_key_is_sensitive_and_the_record_never_shows_it() {
+    fn an_external_key_is_sensitive() {
         let sent = headers(Some("Bearer sk-secret"), false, TraceUpstream::Off).materialize();
         assert!(!format!("{sent:?}").contains("sk-secret"));
         let route = test_route("http://127.0.0.1:9");
         let request = build_upstream_request(&route, &serde_json::json!({}), None, &sent).unwrap();
-        let recorded = crate::transport::record::headers_for_record(request.headers());
-        assert!(!recorded.contains("sk-secret"), "{recorded}");
         assert!(!format!("{request:?}").contains("sk-secret"));
         assert!(
             request

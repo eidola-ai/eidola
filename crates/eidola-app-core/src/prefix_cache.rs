@@ -23,14 +23,16 @@
 //!   mints a new one.
 //! - **Forgotten when it can no longer be sent**
 //!   ([`crate::db::forget_unsendable_cache_keys`]), overwritten before it goes.
+//!   The Record keeps every request as it was sent, so a forgotten key's
+//!   requests still hold it there.
 //!
 //! The key is secret on this side as on the server's: [`CacheKey`] prints
-//! redacted and scrubs its text on drop, and the bytes are scrubbed wherever
-//! this crate copies them. Out of reach: turso's own buffers for the stored
-//! row, and the serialized request body inside the HTTP stack.
+//! redacted and scrubs its text on drop. Out of reach: turso's own buffers for
+//! the stored row and the Record, and the serialized request body inside the
+//! HTTP stack.
 
 use rand_core::{OsRng, RngCore};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use eidola_common::engine_protocol::{CACHE_KEY_BYTES, CACHE_KEY_TEXT_LEN, encode_cache_key};
 
@@ -353,14 +355,6 @@ impl std::fmt::Debug for CacheKey {
     }
 }
 
-/// Scrub a request body's `cache_key` in place: the copy of the key the body
-/// holds once [`eidola_common::chat_completion_request_body`] has written it.
-pub(crate) fn scrub_body_key(body: &mut serde_json::Value) {
-    if let Some(serde_json::Value::String(text)) = body.get_mut("cache_key") {
-        text.zeroize();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -641,22 +635,5 @@ mod tests {
         let printed = format!("{key:?}");
         assert_eq!(printed, "CacheKey(<redacted>)");
         assert!(!printed.contains(key.as_str()));
-    }
-
-    #[test]
-    fn a_bodys_key_is_scrubbed_in_place() {
-        let key = CacheKey::from_bytes(&[7; CACHE_KEY_BYTES]);
-        let mut body = eidola_common::chat_completion_request_body(
-            "m",
-            &[],
-            16,
-            &[],
-            false,
-            false,
-            Some(key.as_str()),
-            None,
-        );
-        scrub_body_key(&mut body);
-        assert!(!body.to_string().contains(key.as_str()));
     }
 }

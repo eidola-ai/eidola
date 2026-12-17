@@ -10,9 +10,8 @@
 //! - **Requests** — every HTTP request/response pair, with the origin and
 //!   route it went to (`request`, joined with `connection` for an attested
 //!   one). Detail: raw headers and bodies, selectable, capped at 64 KiB
-//!   inline (Copy always yields the full payload). Only what would hand a
-//!   reader of this profile a credential is withheld: a credential header's
-//!   value (its scheme stays), a spend proof, a prefix-cache key.
+//!   inline (Copy always yields the full payload). Nothing is withheld:
+//!   credentials, tokens and keys appear as they were sent.
 //! - **Spending** — the `spend_trail` view: credential → request → action →
 //!   space, grouped by credential.
 //!

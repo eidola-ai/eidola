@@ -32,7 +32,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 - `SocksPool::digest` is in `client_identity` and cache trust domains; pool writes forget stale keys.
 - Reject VPN connected-server proxies (`10.64.0.1`, `10.1.0.1`, `socks5.gw.ivpn.net`) in any spelling.
 - On `transport::Error::never_left`, call `release_unsent_spend` instead of recovering (avoids fee).
-- Every client comes from a `Transport`, whose recorder writes each request to the Record (`transport::record`); tag with `record_backend`/`record_credential`, attach via `Response::record_id`. `off_record` is for loopback polling only. A new top-level JSON member carrying a secret, sent or received, goes in `recorded::SECRET_MEMBERS`.
+- Every client comes from a `Transport`, whose recorder writes each request to the Record (`transport::record`); tag with `record_backend`/`record_credential`, attach via `Response::record_id`. `off_record` is for loopback polling only. The Record keeps every exchange as sent and received, secrets included; nothing is redacted.
 
 ## Turns, prefix cache, and direct engines
 
@@ -40,7 +40,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 - Completions refuse redirects; enforce `peer_read` ceilings while reading; fail `over_ceiling`.
 - Pin `wire_model` to `tag@sha256:<hex>` (continuations pin `model_sha256`); never substitute stale models.
 - Eidola turns auto-continue to the declared output ceiling as one generation.
-- Prefix-cache keys: 32 CSPRNG bytes/lineage, claimed via `BEGIN IMMEDIATE` in deferred body, never in Record.
+- Prefix-cache keys: 32 CSPRNG bytes/lineage, claimed via `BEGIN IMMEDIATE` in deferred body.
 - Rotate keys on TTL/max-age/clock anomalies; overwrite before delete (no `secure_delete`).
 - Declare `cached_prefix` only from verified anchors; `409` resends once undeclared (`Funding::HeldOnly`).
 - Direct engines (`role = 'engine'`): verify `releases/trust/engine-enclaves.json` pins + weights every response.

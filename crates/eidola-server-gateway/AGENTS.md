@@ -11,7 +11,7 @@ Every change to credentials, issuance, spends, refunds, recovery, pricing, or bi
 - Does every path after a nullifier is recorded still issue a refund, under the spent token's own key, and overwrite the provisional one, within the request deadline, and still charge at least the request fee?
 - Is the hold still exactly the worst case, on both sides, as the sum of a request's shares?
 - Are a request's inputs still recorded all or none, taken by the client all or none under the spend gate, charged in input order, and refunded each under its own key?
-- Does a credential still travel only in the request body, and never into a log, a Record row or an engine?
+- Does a credential still travel only in the request body, and never into a log or an engine?
 - Is every key use still checked against its deadline, and no nullifier pruned while its key could accept a spend?
 - Is every balance check still serialized with its debit?
 - Does nothing new persist, log or export a charge, a refund amount, a timestamp per spend, or a value derived from a request's content, outside the enclave?

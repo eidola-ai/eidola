@@ -23,16 +23,13 @@
 //! verdict on an exchange the status does not describe
 //! (`db::note_request_error`).
 //!
-//! **Nothing secret is kept.** A header that carries a credential keeps its
-//! scheme and loses its value ([`headers_for_record`]). A query parameter
-//! keeps its name and loses its value, in a request's path
-//! ([`path_for_record`]), a redirect's `Location` and an error's text alike. A
-//! JSON body, sent or received, loses its spend credentials, its prefix-cache
-//! key and the values of its secret members
-//! ([`crate::recorded::SECRET_MEMBERS`]). A
-//! request body's trailing padding and a stream's padding events are counted
-//! and not kept, since they carry nothing a reader could use and would crowd
-//! what does out of the retention cap.
+//! **Everything is kept as it was sent and received**: every header, the
+//! whole path and query, each body and each error's text. The Record lives in
+//! the profile database beside the account's secret, its tokens and its keys,
+//! and is as private as the rest of it. A request body's trailing padding and
+//! a stream's padding events are counted and not kept, since they carry
+//! nothing a reader could use and would crowd what does out of the retention
+//! cap.
 //!
 //! The one way out is explicit and says why
 //! ([`super::RequestBuilder::off_record`]): a request that never leaves this
@@ -339,8 +336,7 @@ impl Exchange {
     /// The send failed.
     pub(super) async fn send_failed(mut self, error: &Error) {
         if let Some(open) = self.open.take() {
-            open.write(Ending::SendFailed(error.text_for_record()))
-                .await;
+            open.write(Ending::SendFailed(error.to_string())).await;
         }
     }
 
@@ -370,7 +366,7 @@ impl Exchange {
                     }
                     Some(Err(e)) => {
                         if let Some(open) = exchange.open.take() {
-                            open.write(Ending::ReadFailed(e.text_for_record())).await;
+                            open.write(Ending::ReadFailed(e.to_string())).await;
                         }
                         Some((Err(e), None))
                     }
@@ -523,81 +519,21 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
     headers.contains_key(http::header::CONTENT_TYPE) && crate::is_event_stream(headers)
 }
 
-/// A request's path as the Record keeps it: with the name of each query
-/// parameter and none of their values. A signed download URL carries its
-/// authorization in the query, and no request this app makes needs a value
-/// there to be understood.
+/// A request's path as the Record keeps it: its path and query, as sent.
 pub(super) fn path_for_record(url: &url::Url) -> String {
-    if url.query().is_none() {
-        return url.path().to_string();
+    match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_string(),
     }
-    let names: Vec<String> = url
-        .query_pairs()
-        .map(|(name, value)| match value.is_empty() {
-            true => name.into_owned(),
-            false => format!("{name}={}", crate::recorded::WITHHELD_VALUE),
-        })
-        .collect();
-    format!("{}?{}", url.path(), names.join("&"))
-}
-
-/// A redirect's `Location` as the Record keeps it: as [`path_for_record`]
-/// keeps a request's, each query parameter's name and none of its values,
-/// and no fragment. The next hop of a signed download carries its own
-/// signature here.
-fn location_for_record(location: &str) -> String {
-    let location = location.split('#').next().unwrap_or(location);
-    let Some((target, query)) = location.split_once('?') else {
-        return location.to_string();
-    };
-    let names: Vec<String> = query
-        .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((name, value)) if !value.is_empty() => {
-                format!("{name}={}", crate::recorded::WITHHELD_VALUE)
-            }
-            _ => pair.to_string(),
-        })
-        .collect();
-    format!("{target}?{}", names.join("&"))
-}
-
-/// A whole URL as the Record keeps it: its origin and
-/// [`path_for_record`].
-#[cfg(not(target_family = "wasm"))]
-pub(super) fn url_for_record(url: &url::Url) -> String {
-    format!(
-        "{}{}",
-        url.origin().ascii_serialization(),
-        path_for_record(url)
-    )
 }
 
 /// What the Record shows of a header map: a JSON array of `[name, value]`
-/// pairs in their order, every name, and every value **except** a secret's —
-/// `Authorization` and `Proxy-Authorization` keep their scheme, and a cookie,
-/// or any value marked sensitive, keeps nothing.
+/// pairs, every one, in their order.
 pub(crate) fn headers_for_record(headers: &HeaderMap) -> String {
     let pairs: Vec<serde_json::Value> = headers
         .iter()
         .map(|(name, value)| {
-            let credential =
-                name == http::header::AUTHORIZATION || name == http::header::PROXY_AUTHORIZATION;
-            let secret = credential
-                || name == http::header::COOKIE
-                || name == http::header::SET_COOKIE
-                || value.is_sensitive();
-            let text = String::from_utf8_lossy(value.as_bytes());
-            let shown = match (secret, credential) {
-                (false, _) if name == http::header::LOCATION => location_for_record(&text),
-                (false, _) => text.into_owned(),
-                (true, true) => text
-                    .split_once(' ')
-                    .map(|(scheme, _)| format!("{scheme} <redacted>"))
-                    .unwrap_or_else(|| "<redacted>".to_string()),
-                (true, false) => "<redacted>".to_string(),
-            };
-            serde_json::json!([name.as_str(), shown])
+            serde_json::json!([name.as_str(), String::from_utf8_lossy(value.as_bytes())])
         })
         .collect();
     serde_json::Value::Array(pairs).to_string()
@@ -608,24 +544,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_credential_keeps_its_scheme_and_loses_its_value() {
+    fn every_header_is_kept_as_sent() {
         let mut headers = HeaderMap::new();
         headers.insert(
             http::header::AUTHORIZATION,
             "Basic dXNlcjpzZWNyZXQ=".parse().unwrap(),
         );
-        headers.insert(
-            http::header::CONTENT_TYPE,
-            "application/json".parse().unwrap(),
-        );
         let mut token: http::HeaderValue = "abc".parse().unwrap();
         token.set_sensitive(true);
         headers.insert("x-engine-token", token);
-        let shown = headers_for_record(&headers);
-        assert!(!shown.contains("dXNlcjpzZWNyZXQ="), "{shown}");
-        assert!(!shown.contains("abc"), "{shown}");
-        assert!(shown.contains("Basic <redacted>"), "{shown}");
-        assert!(shown.contains("application/json"), "{shown}");
+        headers.insert(
+            http::header::LOCATION,
+            "https://cdn.example/m.gguf?sig=abc".parse().unwrap(),
+        );
+        assert_eq!(
+            headers_for_record(&headers),
+            r#"[["authorization","Basic dXNlcjpzZWNyZXQ="],["x-engine-token","abc"],["location","https://cdn.example/m.gguf?sig=abc"]]"#
+        );
     }
 
     #[test]
@@ -640,28 +575,14 @@ mod tests {
     }
 
     #[test]
-    fn a_query_keeps_its_names_and_loses_its_values() {
-        let url = url::Url::parse(
-            "https://cdn.example/models/m.gguf?X-Amz-Signature=abc&X-Amz-Expires=60&download",
-        )
-        .unwrap();
+    fn a_path_keeps_its_query() {
+        let url = url::Url::parse("https://cdn.example/models/m.gguf?X-Amz-Signature=abc&download")
+            .unwrap();
         assert_eq!(
             path_for_record(&url),
-            "/models/m.gguf?X-Amz-Signature=<redacted>&X-Amz-Expires=<redacted>&download"
+            "/models/m.gguf?X-Amz-Signature=abc&download"
         );
         let plain = url::Url::parse("https://e.example/v1/models").unwrap();
         assert_eq!(path_for_record(&plain), "/v1/models");
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            http::header::LOCATION,
-            "https://cdn.example/m.gguf?sig=abc&flag#frag"
-                .parse()
-                .unwrap(),
-        );
-        assert_eq!(
-            headers_for_record(&headers),
-            r#"[["location","https://cdn.example/m.gguf?sig=<redacted>&flag"]]"#
-        );
     }
 }

@@ -1976,10 +1976,9 @@ pub struct RequestInfo {
     pub attestation_hash: Option<String>,
 }
 
-/// The full recorded request/response pair, raw bodies included. This is
-/// the user's own traffic on their own machine, kept as sent with one
-/// exception: a request's prefix-cache key, a secret no surface shows, is
-/// recorded as withheld (`recorded::recorded_request`).
+/// The full recorded request/response pair, raw bodies included: the user's
+/// own traffic on their own machine, kept as it was sent and received
+/// (`transport::record`).
 #[derive(Clone, Debug)]
 pub struct RequestDetail {
     pub id: String,

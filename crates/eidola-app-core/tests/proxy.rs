@@ -5066,8 +5066,8 @@ fn an_engine_routes_destination_is_recorded() {
         assert_eq!(detail.attestation_hash, None);
         let headers = detail.request_headers.unwrap_or_default();
         assert!(
-            headers.contains("Bearer <redacted>") && !headers.contains(&engine_key),
-            "the Record names the engine's key and never keeps it: {headers}"
+            headers.contains(&format!("Bearer {engine_key}")),
+            "the Record keeps the engine's key as it was sent: {headers}"
         );
     });
 }
@@ -5863,18 +5863,17 @@ fn a_request_naming_a_cache_key_is_sent_under_one_of_eidolas_own() {
             assert!(!text.contains(caller), "the caller's value never travels");
             assert!(!text.contains("prompt_cache_key"), "nor its member");
         }
-        // And the Record says a key was sent, never which.
+        // And the Record keeps the key that was sent.
         for row in completion_rows(&core) {
             let detail = core
                 .runtime()
                 .block_on(core.request_detail(row.id.clone()))
                 .expect("detail")
                 .expect("row");
-            let body = String::from_utf8(detail.request_body.expect("body")).unwrap();
-            for k in &keys {
-                assert!(!body.contains(k.as_str()), "{body}");
-            }
-            assert!(body.contains("withheld"), "{body}");
+            let body: serde_json::Value =
+                serde_json::from_slice(&detail.request_body.expect("body")).unwrap();
+            let kept = body["cache_key"].as_str().expect("the key, as sent");
+            assert!(keys.iter().any(|k| k.as_str() == kept), "{body}");
         }
     });
 }
@@ -6722,7 +6721,7 @@ fn a_tool_reaches_a_direct_engine_through_the_proxy() {
             assert_eq!(chat.json()["model"], fake_engine::FAKE_WEIGHTS);
         }
         assert_eq!(node.chats().len(), 2);
-        // The Record never shows the token.
+        // The Record keeps the token as it was sent.
         for row in completion_rows(&core) {
             let detail = core
                 .runtime()
@@ -6730,8 +6729,8 @@ fn a_tool_reaches_a_direct_engine_through_the_proxy() {
                 .unwrap()
                 .unwrap();
             assert!(
-                !format!("{detail:?}").contains(fake_engine::FAKE_TOKEN),
-                "the token is never recorded"
+                format!("{detail:?}").contains(fake_engine::FAKE_TOKEN),
+                "the token is recorded"
             );
         }
     });
