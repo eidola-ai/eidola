@@ -990,6 +990,8 @@ impl SpaceView {
             e.set_embeds(embeds, cx);
             e.insert_embed_marker(ordinal, cx);
         });
+        // Replacing a marker with the same marker leaves the text unmoved.
+        self.publish_draft(draft_id, cx);
         // The quote has left the source post; drop the selection so a second
         // Quote can't silently re-attach the same passage.
         self.post_selection = None;

@@ -28582,10 +28582,12 @@ fn a_posted_draft_leaves_every_window(cx: &mut TestAppContext) {
 
     dispatch_space_action(&one, first, cx, PostOnly);
     assert!(shown(&two, cx).is_empty(), "it is a post now");
-    wait_until(cx, "the post is saved and read back", |cx| {
-        two.read_with(cx, |v, _| {
-            v.post_count_for_test() == 1 && v.draft_parents_for_test().iter().all(Option::is_some)
-        })
+    wait_until(cx, "the post is saved", |_| {
+        let tree = core
+            .runtime()
+            .block_on(core.get_space_tree(space.clone()))
+            .expect("read the space");
+        tree.len() == 1
     });
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(5));

@@ -276,3 +276,34 @@ fn a_space_holding_only_drafts_is_still_discarded_and_takes_them() {
         assert!(drain(&mut rx).is_empty());
     });
 }
+
+/// Words written while their post is on its way to being refused are saved,
+/// whichever of the two goes first.
+#[test]
+fn a_save_that_meets_a_refused_post_is_kept() {
+    with_core(|core, _| {
+        let space = space(&core);
+        for round in 0..20 {
+            let written = draft(&space, "hello", 1);
+            let later = DraftWrite {
+                body: format!("hello {round}"),
+                revision: 2,
+                ..written.clone()
+            };
+            save(&core, &written);
+            core.runtime().block_on(async {
+                let post = core.post_draft(
+                    written.id.clone(),
+                    "hello".into(),
+                    space.clone(),
+                    Some("no-such-post".into()),
+                    Vec::new(),
+                );
+                let (posted, saved) = tokio::join!(post, core.save_draft(later));
+                assert!(posted.is_err());
+                assert!(saved.unwrap());
+            });
+            assert!(bodies(&core, &space).contains(&format!("hello {round}")));
+        }
+    });
+}

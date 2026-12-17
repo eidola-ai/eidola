@@ -110,12 +110,9 @@ impl SharedDraft {
         }
     }
 
-    /// Whether storage holds this draft exactly as it is here. Never true of
-    /// one that is only whitespace: app-core keeps no row for it.
+    /// Whether storage holds this draft exactly as it is here.
     fn is_stored(&self) -> bool {
-        self.saved == self.revision
-            && self.posting.is_none()
-            && !(self.body.trim().is_empty() && self.references.is_empty())
+        self.saved == self.revision && self.posting.is_none()
     }
 
     fn same_content(
@@ -289,7 +286,8 @@ impl DraftsStore {
 
     /// Take a window's draft as it now stands. `id` is `None` until the window
     /// has written something; the answer is the draft's identity and revision,
-    /// or `None` when nothing is written and there is no draft.
+    /// or `None` when nothing is written and there is no draft. Whitespace is
+    /// nothing, as it is to app-core and to the composer.
     pub(crate) fn publish(
         &mut self,
         space_id: &str,
@@ -299,7 +297,7 @@ impl DraftsStore {
         references: &[PendingReference],
         cx: &mut Context<Self>,
     ) -> Option<(String, u64)> {
-        let empty = body.is_empty() && references.is_empty();
+        let empty = body.trim().is_empty() && references.is_empty();
         let known = id.and_then(|id| self.drafts(space_id).iter().position(|d| d.id == id));
         if known.is_none() && empty {
             return None;
@@ -378,7 +376,6 @@ impl DraftsStore {
         saved: bool,
         cx: &mut Context<Self>,
     ) {
-        let revision = self.next_revision();
         let Some(draft) = self.draft_mut(space_id, |d| d.posting == Some(sequence)) else {
             return;
         };
@@ -389,11 +386,6 @@ impl DraftsStore {
                 space.drafts.retain(|d| d.id != id);
                 space.ended.insert(id, None);
             }
-        } else {
-            // app-core applies no save to a draft it is posting, so whatever
-            // was sent meanwhile has to be sent again.
-            draft.revision = revision;
-            self.save_soon(space_id, cx);
         }
         cx.emit(DraftsChanged(space_id.to_string()));
     }
@@ -502,19 +494,19 @@ impl DraftsStore {
             Err(_) => failed = true,
             Ok(saved) => {
                 for (id, revision, outcome) in saved {
-                    let ended = space.ended.get_mut(&id);
-                    match outcome {
-                        Err(_) => failed = true,
-                        // Nothing to delete from a space that is not there.
-                        Ok(_) if ended.is_some() => {
-                            space.ended.insert(id, None);
+                    match (outcome, space.ended.get_mut(&id)) {
+                        (Err(_), _) => failed = true,
+                        // Nothing to delete from a space that is not there. An
+                        // earlier save landing is not the deletion.
+                        (Ok(_), Some(ended)) => {
+                            ended.take_if(|e| e.revision <= revision);
                         }
-                        Ok(true) => {
+                        (Ok(true), None) => {
                             if let Some(draft) = space.drafts.iter_mut().find(|d| d.id == id) {
                                 draft.saved = draft.saved.max(revision);
                             }
                         }
-                        Ok(false) => missing = true,
+                        (Ok(false), None) => missing = true,
                     }
                 }
             }
@@ -534,7 +526,7 @@ impl DraftsStore {
         }
         if failed {
             space.failure = Some(DraftsFailure::Save);
-        } else if space.failure == Some(DraftsFailure::Save) {
+        } else if space.failure == Some(DraftsFailure::Save) && space.unsaved(space_id).is_empty() {
             space.failure = None;
         }
         if space.failure != before {
@@ -689,5 +681,90 @@ fn from_storage(draft: SpaceDraft, revision: u64) -> SharedDraft {
         revision,
         saved: revision,
         posting: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext, Entity, TestAppContext};
+
+    const SPACE: &str = "space";
+
+    fn store(cx: &mut TestAppContext) -> Entity<DraftsStore> {
+        cx.new(|cx| {
+            let mut store = DraftsStore::new(None);
+            store.acquire(SPACE, cx);
+            store
+        })
+    }
+
+    fn write(
+        store: &Entity<DraftsStore>,
+        id: Option<&str>,
+        body: &str,
+        cx: &mut TestAppContext,
+    ) -> Option<(String, u64)> {
+        store.update(cx, |s, cx| s.publish(SPACE, id, None, body, &[], cx))
+    }
+
+    fn lands(
+        store: &Entity<DraftsStore>,
+        (id, revision): &(String, u64),
+        outcome: Result<bool, AppError>,
+        cx: &mut TestAppContext,
+    ) {
+        let saved = Ok(Ok(vec![(id.clone(), *revision, outcome)]));
+        store.update(cx, |s, cx| s.saved(SPACE, saved, cx));
+    }
+
+    fn unsaved(store: &Entity<DraftsStore>, cx: &mut TestAppContext) -> Vec<String> {
+        store.read_with(cx, |s, _| {
+            s.spaces[SPACE]
+                .unsaved(SPACE)
+                .into_iter()
+                .map(|w| w.body)
+                .collect()
+        })
+    }
+
+    /// The text is on its way to storage when it is cleared. Its arrival is not
+    /// the deletion, which has still to be sent.
+    #[gpui::test]
+    fn an_earlier_save_landing_is_not_the_deletion(cx: &mut TestAppContext) {
+        let store = store(cx);
+        let draft = write(&store, None, "hello", cx).expect("a draft");
+        assert_eq!(write(&store, Some(&draft.0), "", cx), None);
+        lands(&store, &draft, Ok(true), cx);
+        assert_eq!(unsaved(&store, cx), [""]);
+        lands(&store, &(draft.0, u64::MAX), Ok(true), cx);
+        assert!(unsaved(&store, cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn an_earlier_save_landing_does_not_hide_a_later_ones_failure(cx: &mut TestAppContext) {
+        let store = store(cx);
+        let older = write(&store, None, "hello", cx).expect("a draft");
+        let newer = write(&store, Some(&older.0), "hello again", cx).expect("a draft");
+        let refused = AppError::Internal {
+            message: "disk full".into(),
+        };
+        lands(&store, &newer, Err(refused), cx);
+        lands(&store, &older, Ok(true), cx);
+        let failure = |cx: &mut TestAppContext| store.read_with(cx, |s, _| s.failure(SPACE));
+        assert_eq!(failure(cx), Some(DraftsFailure::Save));
+        lands(&store, &newer, Ok(true), cx);
+        assert_eq!(failure(cx), None);
+    }
+
+    /// The composer takes a whitespace-only draft for an empty one, and may
+    /// drop it; so must the store, or each would undo the other.
+    #[gpui::test]
+    fn whitespace_is_not_a_draft(cx: &mut TestAppContext) {
+        let store = store(cx);
+        assert_eq!(write(&store, None, " \n", cx), None);
+        let draft = write(&store, None, "a", cx).expect("a draft");
+        assert_eq!(write(&store, Some(&draft.0), " ", cx), None);
+        store.read_with(cx, |s, _| assert!(s.drafts(SPACE).is_empty()));
     }
 }

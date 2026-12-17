@@ -6,9 +6,10 @@
 //!
 //! **Saves may arrive in any order.** A client saves while the person types
 //! and does not hold its post, or its window's close, for a save still on its
-//! way. Each save carries a revision the client only ever raises, and a post
-//! takes its draft first, so a late save never overwrites a newer one and
-//! never brings back a draft that was posted.
+//! way. Each save carries a revision the client only ever raises, so a late one
+//! never overwrites a newer one. Saves, reads and posts of drafts take turns: a
+//! save that meets a post waits to hear how it went, and then either applies or
+//! finds the draft gone.
 
 use std::collections::HashMap;
 
@@ -73,12 +74,12 @@ pub struct DraftReference {
 enum DraftMark {
     /// The newest revision saved.
     Saved(u64),
-    /// Its post is being written, or was: no save applies.
+    /// It became a post: no save applies.
     Posted,
 }
 
 /// The order of this process's draft writes, by draft id. Held across each
-/// save, so a post that has marked its draft knows no save is still running.
+/// save, post and read of drafts, so none sees another half done.
 #[derive(Default)]
 pub(crate) struct DraftMarks(tokio::sync::Mutex<HashMap<String, DraftMark>>);
 
@@ -276,26 +277,19 @@ impl Inner {
         reply_to: Option<&str>,
         references: &[ReferenceSpec],
     ) -> Result<PostResult, AppError> {
-        let before = self
-            .draft_marks
-            .0
-            .lock()
-            .await
-            .insert(draft.to_string(), DraftMark::Posted);
+        let mut marks = self.draft_marks.0.lock().await;
         let posted = self
             .post_from(Some(space_id), prompt, reply_to, references, Some(draft))
-            .await;
-        match &posted {
-            Ok(_) => self.bus.emit(Change::Drafts(space_id.to_string())),
-            Err(_) => {
-                let mut marks = self.draft_marks.0.lock().await;
-                match before {
-                    Some(mark) => marks.insert(draft.to_string(), mark),
-                    None => marks.remove(draft),
-                };
-            }
-        }
-        posted
+            .await?;
+        marks.insert(draft.to_string(), DraftMark::Posted);
+        drop(marks);
+        self.bus.emit(Change::Drafts(space_id.to_string()));
+        Ok(posted)
+    }
+
+    async fn space_drafts(&self, space_id: &str) -> Result<Vec<SpaceDraft>, AppError> {
+        let _turn = self.draft_marks.0.lock().await;
+        list(&self.db_conn().await?, space_id).await
     }
 }
 
@@ -304,7 +298,7 @@ impl AppCore {
     pub async fn space_drafts(&self, space_id: String) -> Result<Vec<SpaceDraft>, AppError> {
         let inner = self.inner.clone();
         self.runtime
-            .spawn(async move { list(&inner.db_conn().await?, &space_id).await })
+            .spawn(async move { inner.space_drafts(&space_id).await })
             .await
             .map_err(join_err)?
     }
