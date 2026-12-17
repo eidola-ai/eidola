@@ -1,0 +1,61 @@
+name: Prepare the publishing tools
+description: Cache the pinned just and the previous release's verifier for manual publishing.
+outputs:
+  release-tool:
+    description: Executable to pass to just release-publish
+    value: ${{ github.workspace }}/target/publish-tools/release-tool
+runs:
+  using: composite
+  steps:
+    # Only main pushes and manual dispatches use this action. Cache just
+    # the executables, never a worktree, Cargo state or release outputs.
+    - name: Restore just
+      id: just
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: crates/devtools/target/debug/just
+        key: publish-just-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'crates/devtools/Cargo.toml', 'crates/devtools/Cargo.lock') }}
+
+    - name: Build just
+      if: steps.just.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo build --locked --quiet --manifest-path crates/devtools/Cargo.toml -p just
+      env:
+        CARGO_PROFILE_DEV_DEBUG: "0"
+
+    - name: Resolve the release tool's source
+      id: source
+      shell: bash
+      run: |
+        # As in release-tool-for, the first release uses its own tool.
+        # Check the previous tag even on a hit. Its commit pins the whole
+        # source tree, including the policy, lockfile and Rust toolchain.
+        if jq -e 'has("previous_release") and .previous_release == null' artifact-manifest.json >/dev/null; then
+          commit=$(git rev-parse HEAD)
+        else
+          version=$(jq -er '.previous_release.version' artifact-manifest.json)
+          commit=$(git rev-parse --verify "refs/tags/v$version^{commit}")
+          [[ "$commit" == "$(jq -er '.previous_release.git_commit' artifact-manifest.json)" ]] || {
+            echo "::error::previous release tag does not match the manifest"; exit 1; }
+        fi
+        echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the release tool
+      id: tool
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/publish-tools/release-tool
+        key: publish-release-tool-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.commit }}
+
+    - name: Build the release tool from its own checkout
+      if: steps.tool.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        COMMIT: ${{ steps.source.outputs.commit }}
+        CARGO_PROFILE_DEV_DEBUG: "0"
+      run: |
+        dir="$RUNNER_TEMP/release-tool-source"
+        git worktree add --detach "$dir" "$COMMIT"
+        (cd "$dir" && cargo build --locked -q -p release-tool)
+        mkdir -p target/publish-tools
+        install -m755 "$dir/target/debug/release-tool" target/publish-tools/release-tool

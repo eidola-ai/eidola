@@ -254,6 +254,16 @@ if [ ! -f "$verify_root/detached/eidola-placement.json" ] ||
   exit 1
 fi
 
-cargo run -q -p release-tool -- apple apply "$unsigned_app" "$verify_root/detached"
+# The detach step already has the tag's release tool. Standalone
+# verification still builds it from the checkout.
+apple_tool() {
+  if [ -n "${EIDOLA_RELEASE_TOOL:-}" ]; then
+    "$EIDOLA_RELEASE_TOOL" apple "$@"
+  else
+    cargo run -q -p release-tool -- apple "$@"
+  fi
+}
+
+apple_tool apply "$unsigned_app" "$verify_root/detached"
 echo "Structurally parsed embedded claims (not independent Apple trust):"
-cargo run -q -p release-tool -- apple inspect "$unsigned_app"
+apple_tool inspect "$unsigned_app"

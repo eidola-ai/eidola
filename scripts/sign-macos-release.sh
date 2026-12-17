@@ -411,7 +411,8 @@ detach_release() {
     --signature-bundle "$out/$(sigbundle_name)" \
     --shipped-artifact "$shipped" \
     --manifest "$manifest"
-  (cd "$REPO_ROOT" && ./scripts/verify-apple.sh "$unsigned" "$out/$(sigbundle_name)")
+  (cd "$REPO_ROOT" && EIDOLA_RELEASE_TOOL="$release_tool" \
+    ./scripts/verify-apple.sh "$unsigned" "$out/$(sigbundle_name)")
   echo "signature bundle: $out/$(sigbundle_name) (sha256:$(sha256_of "$out/$(sigbundle_name)"))"
 }
 
