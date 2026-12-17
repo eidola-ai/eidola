@@ -19,8 +19,8 @@ Use `GET /health/live` to decide whether to restart an instance and `GET /health
 
 | Service | Liveness | Readiness | Existing path |
 |---|---|---|---|
-| Gateway | HTTP responds | PostgreSQL answers a query over a verified connection within two seconds | `/health` keeps its liveness JSON |
-| Accounts | HTTP responds | PostgreSQL accepts this build's billing ingress protocol within two seconds | `/healthz` keeps its empty readiness response |
+| Gateway | HTTP responds | PostgreSQL answers over a verified connection within two seconds, and has had the [schema migration](../crates/eidola-schema/README.md#what-a-database-has-had) this build needs | `/health` keeps its liveness JSON |
+| Accounts | HTTP responds | PostgreSQL accepts this build's billing ingress protocol within two seconds, and has had the schema migration this build needs | `/healthz` keeps its empty readiness response |
 | Engine | The engine watchdog reports a healthy executor | Same as liveness. The listener opens after model verification and loading. A full request queue is temporary. | `/healthz` keeps the storage-mode response the gateway checks |
 
 Give the engine enough time to load its weights before enforcing liveness. Deploy engines with the matching measured shim paths before deploying the gateway that pins them, then roll out clients. The gateway continues to check `/healthz` and `/v1/engine/info` for each engine.

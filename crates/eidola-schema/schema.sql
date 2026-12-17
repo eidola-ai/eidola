@@ -1153,4 +1153,27 @@ BEGIN
 END;
 $$;
 
+-- ============================================================
+-- Migrations applied
+-- ============================================================
+-- A database made from this file has every migration's effect already, so it
+-- records only the newest. Each new migration changes this row.
+CREATE TABLE schema_migration (
+    number     BIGINT PRIMARY KEY CHECK (number > 0),
+    name       TEXT NOT NULL UNIQUE,
+    previous   BIGINT REFERENCES schema_migration(number),
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    applied_by TEXT NOT NULL DEFAULT session_user,
+    CONSTRAINT follows_previous CHECK (previous = number - 1)
+);
+COMMENT ON TABLE schema_migration IS
+    'The numbered migrations this database has had. The lowest row stands for '
+    'itself and every migration before it: a database made from schema.sql '
+    'starts with one row, for the newest migration at the time. A binary is '
+    'ready only once the migration it needs, or a later one, is here.';
+COMMENT ON COLUMN schema_migration.previous IS
+    'The migration before this one, which must be here already; NULL only on '
+    'the lowest row.';
+
+INSERT INTO schema_migration (number, name) VALUES (3, '0003_schema_migration');
 COMMIT;

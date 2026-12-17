@@ -66,12 +66,18 @@ impl TestDb {
 
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
-async fn worker_shutdown_interrupts_a_blocked_startup_protocol_check() {
+async fn worker_shutdown_interrupts_a_blocked_startup_check() {
+    for table in ["billing_protocol", "schema_migration"] {
+        shutdown_interrupts_a_startup_blocked_on(table).await;
+    }
+}
+
+async fn shutdown_interrupts_a_startup_blocked_on(table: &str) {
     let db = TestDb::new().await;
     let mut locker = db.pool.get().await.unwrap();
     let transaction = locker.transaction().await.unwrap();
     transaction
-        .batch_execute("LOCK TABLE billing_protocol IN ACCESS EXCLUSIVE MODE")
+        .batch_execute(&format!("LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
         .await
         .unwrap();
 
@@ -91,7 +97,7 @@ async fn worker_shutdown_interrupts_a_blocked_startup_protocol_check() {
     // Prove startup reached the blocked database read before signaling, rather
     // than merely exercising an already-ready shutdown future.
     tokio::time::timeout(Duration::from_secs(5), async {
-        let relation = format!("{}.billing_protocol", db.schema);
+        let relation = format!("{}.{table}", db.schema);
         loop {
             let blocked: bool = db
                 .admin
@@ -110,7 +116,7 @@ async fn worker_shutdown_interrupts_a_blocked_startup_protocol_check() {
         }
     })
     .await
-    .expect("runtime never reached the blocked protocol check");
+    .expect("runtime never reached the blocked check");
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(2), task)
         .await

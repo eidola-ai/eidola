@@ -37,7 +37,17 @@ pub(crate) const PROTOCOL_UNCONFIGURED: &str = "billing protocol is not configur
 /// The database's billing protocol is not the one this build speaks.
 pub(crate) const PROTOCOL_INCOMPATIBLE: &str = "billing protocol is incompatible";
 
+/// The database has not had a migration this build needs, or this role cannot
+/// read which it has had.
+pub(crate) const SCHEMA_BEHIND: &str = "the database lacks a schema migration this build needs";
+
 impl BillingError {
+    /// Whether this error is the database's schema being older than this build
+    /// needs ([`crate::store::Store::check_schema`]).
+    pub fn schema_behind(&self) -> bool {
+        matches!(self, Self::ServiceUnavailable(message) if message == SCHEMA_BEHIND)
+    }
+
     /// Why the database's billing protocol refused this process, when that is
     /// what this error is: `not_configured` or `incompatible`.
     pub fn protocol_refusal(&self) -> Option<&'static str> {

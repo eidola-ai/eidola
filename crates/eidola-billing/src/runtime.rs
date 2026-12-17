@@ -14,6 +14,7 @@ const HEALTHY: u8 = 0;
 const FAILING: u8 = 1;
 const UNCONFIGURED: u8 = 2;
 const INCOMPATIBLE: u8 = 3;
+const SCHEMA_BEHIND: u8 = 4;
 
 impl Default for DatabaseHealth {
     fn default() -> Self {
@@ -35,6 +36,7 @@ impl DatabaseHealth {
             Err(error) => match error.protocol_refusal() {
                 Some("not_configured") => UNCONFIGURED,
                 Some(_) => INCOMPATIBLE,
+                None if error.schema_behind() => SCHEMA_BEHIND,
                 None if matches!(error, BillingError::Database(_)) => FAILING,
                 None => return false,
             },
@@ -53,6 +55,13 @@ impl DatabaseHealth {
                 role,
                 "billing database names no billing protocol (billing_protocol is empty); \
                  billing {role} work is refused until it does"
+            ),
+            (SCHEMA_BEHIND, _) => tracing::error!(
+                role,
+                "the database has not had schema migration {:04}, which this build needs, or this \
+                 role may not read schema_migration: apply the migrations \
+                 (crates/eidola-schema/README.md), then the grants",
+                crate::store::SCHEMA_MIGRATION
             ),
             _ => tracing::error!(
                 role,
@@ -100,6 +109,7 @@ mod tests {
         let health = DatabaseHealth::new();
         let down = BillingError::Database("08006".into());
         let refused = BillingError::ServiceUnavailable("billing protocol is incompatible".into());
+        let behind = BillingError::ServiceUnavailable(crate::error::SCHEMA_BEHIND.into());
         let busy = BillingError::ServiceUnavailable("billing workers are busy".into());
         assert!(!health.observe("worker", Ok(())));
         assert!(health.observe("worker", Err(&down)));
@@ -107,6 +117,8 @@ mod tests {
         assert!(!health.observe("worker", Err(&busy)));
         assert!(health.observe("worker", Err(&refused)));
         assert!(!health.observe("worker", Err(&refused)));
+        assert!(health.observe("worker", Err(&behind)));
+        assert!(!health.observe("worker", Err(&behind)));
         assert!(health.observe("worker", Ok(())));
         assert!(!health.observe("worker", Ok(())));
     }

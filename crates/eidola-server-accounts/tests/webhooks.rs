@@ -463,6 +463,35 @@ async fn receiver_accepts_rotating_signatures_and_reports_incompatible_ingress()
     receiver
         .check_probe("/health/ready", StatusCode::OK, "ok")
         .await;
+    // A database without the migration this build needs, whether it has had an
+    // earlier one or records none, fails readiness and nothing else.
+    for (lose, restore) in [
+        (
+            "UPDATE schema_migration SET number = 1",
+            "UPDATE schema_migration SET number = 3",
+        ),
+        (
+            "DELETE FROM schema_migration",
+            "INSERT INTO schema_migration (number, name) VALUES (3, 'restored')",
+        ),
+    ] {
+        let client = db.pool.get().await.unwrap();
+        client.batch_execute(lose).await.unwrap();
+        receiver
+            .check_probe("/health/live", StatusCode::OK, "ok")
+            .await;
+        receiver
+            .check_probe(
+                "/health/ready",
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+            )
+            .await;
+        client.batch_execute(restore).await.unwrap();
+        receiver
+            .check_probe("/health/ready", StatusCode::OK, "ok")
+            .await;
+    }
     let body = event("evt_rotation", "v1.refund.created", "re_rotation");
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

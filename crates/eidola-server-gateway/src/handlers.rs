@@ -61,7 +61,8 @@ pub async fn live() -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store")], "ok")
 }
 
-/// The gateway has started and can reach PostgreSQL.
+/// The gateway has started, and can reach PostgreSQL, which has had the
+/// schema migration this build needs.
 /// Engine availability is tracked separately for each model.
 #[utoipa::path(
     get,
@@ -77,11 +78,18 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     // policy checks when it hands out a pooled connection.
     let check = tokio::time::timeout(Duration::from_secs(2), async {
         let client = crate::db::checkout(&state.db_pool).await.ok()?;
-        client.simple_query("SELECT 1").await.ok()
+        crate::db::has_migration(&client, crate::db::SCHEMA_MIGRATION)
+            .await
+            .ok()
     })
-    .await;
+    .await
+    .ok()
+    .flatten();
+    if let Some(current) = check {
+        state.schema_seen(current);
+    }
     let (status, body) = match check {
-        Ok(Some(_)) => (StatusCode::OK, "ok"),
+        Some(true) => (StatusCode::OK, "ok"),
         _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
     };
     (status, [(header::CACHE_CONTROL, "no-store")], body)
@@ -2109,6 +2117,57 @@ pub(crate) mod tests {
         );
         drop(held);
         assert_eq!(check().await, StatusCode::OK);
+    }
+
+    /// Readiness needs the migration this build needs, or a later one, and
+    /// says once in the log when a database lacks it.
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL"]
+    async fn readiness_needs_the_schema_migration() {
+        use crate::db::{SCHEMA_MIGRATION, has_migration};
+
+        let pool = crate::db::create_pool(
+            &std::env::var("DATABASE_URL").unwrap(),
+            None,
+            crate::db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
+        let client = pool.get().await.unwrap();
+        for (number, has) in [
+            (SCHEMA_MIGRATION - 1, true),
+            (SCHEMA_MIGRATION, true),
+            (SCHEMA_MIGRATION + 1000, false),
+        ] {
+            assert_eq!(has_migration(&client, number).await.unwrap(), has);
+        }
+        // A database from before migrations were recorded, then one whose
+        // grants were not applied after it.
+        client
+            .batch_execute("BEGIN; SET LOCAL search_path = pg_catalog")
+            .await
+            .unwrap();
+        assert!(!has_migration(&client, SCHEMA_MIGRATION).await.unwrap());
+        client
+            .batch_execute("ROLLBACK; BEGIN; SET LOCAL ROLE pg_monitor")
+            .await
+            .unwrap();
+        assert!(!has_migration(&client, SCHEMA_MIGRATION).await.unwrap());
+        client.batch_execute("ROLLBACK").await.unwrap();
+        // Any other failure is the database's, not its schema's.
+        client.simple_query("BEGIN").await.unwrap();
+        assert!(client.simple_query("SELECT 1/0").await.is_err());
+        assert!(has_migration(&client, SCHEMA_MIGRATION).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_schema_behind_this_build_is_logged_once() {
+        let state = crate::credentials::tests::unreachable_state(Default::default());
+        assert!(!state.schema_seen(true));
+        assert!(state.schema_seen(false));
+        assert!(!state.schema_seen(false));
+        assert!(state.schema_seen(true));
+        assert!(!state.schema_seen(true));
     }
 
     /// Readiness asks the database a question of its own: a connection the
