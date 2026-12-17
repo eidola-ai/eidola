@@ -24,9 +24,10 @@ const ANCHOR_VERSION: i64 = 32;
 /// reference it), in its own transaction with its version stamp.
 /// `migrations_match_schema` checks that the anchor with all of them applied
 /// is a fresh `schema.sql`.
-const MIGRATIONS: &[&str] = &[include_str!(
-    "../schema/migrations/0001_record_every_request.sql"
-)];
+const MIGRATIONS: &[&str] = &[
+    include_str!("../schema/migrations/0001_record_every_request.sql"),
+    include_str!("../schema/migrations/0002_proxy_key_strict_fields.sql"),
+];
 
 /// Current schema version: the anchor's with every migration applied, which a
 /// new database made from `schema.sql` is stamped with.
@@ -11043,6 +11044,9 @@ pub struct ProxyKeyRow {
     pub last_used_at: Option<i64>,
     pub revoked_at: Option<i64>,
     pub auto_prompt_cache: bool,
+    /// Whether a request's member Eidola's request type does not name is
+    /// refused (`true`) or dropped.
+    pub strict_fields: bool,
 }
 
 /// Read the proxy settings, or `None` when the singleton has never been
@@ -11282,7 +11286,8 @@ pub async fn list_proxy_keys(conn: &Connection) -> Result<Vec<ProxyKeyRow>, AppE
     let mut stmt = conn
         .prepare(
             "SELECT id, label, prefix, created_at, last_used_at, revoked_at, \
-             auto_prompt_cache FROM proxy_key ORDER BY created_at DESC, id DESC",
+             auto_prompt_cache, strict_fields FROM proxy_key \
+             ORDER BY created_at DESC, id DESC",
         )
         .await
         .map_err(AppError::db)?;
@@ -11297,6 +11302,7 @@ pub async fn list_proxy_keys(conn: &Connection) -> Result<Vec<ProxyKeyRow>, AppE
             last_used_at: row.get::<Option<i64>>(4).map_err(AppError::db)?,
             revoked_at: row.get::<Option<i64>>(5).map_err(AppError::db)?,
             auto_prompt_cache: row.get::<i64>(6).map_err(AppError::db)? != 0,
+            strict_fields: row.get::<i64>(7).map_err(AppError::db)? != 0,
         });
     }
     Ok(keys)
@@ -11342,8 +11348,9 @@ pub async fn revoke_proxy_key(conn: &Connection, id: &str, now: i64) -> Result<b
     Ok(affected > 0)
 }
 
-/// The live key with this hash — its id, when it was last used, and whether
-/// it keys requests that name no cache key. The lookup is by digest, so
+/// The live key with this hash — its id, when it was last used, whether it
+/// keys requests that name no cache key, and whether it refuses a member
+/// Eidola's request type does not name. The lookup is by digest, so
 /// nothing here ever holds a presented secret beyond the caller's own frame.
 ///
 /// The `last_used_at` rides along because the caller has to know whether the
@@ -11354,10 +11361,10 @@ pub async fn revoke_proxy_key(conn: &Connection, id: &str, now: i64) -> Result<b
 pub async fn find_live_proxy_key(
     conn: &Connection,
     key_hash: &str,
-) -> Result<Option<(String, Option<i64>, bool)>, AppError> {
+) -> Result<Option<LiveProxyKey>, AppError> {
     let mut stmt = conn
         .prepare(
-            "SELECT id, last_used_at, auto_prompt_cache FROM proxy_key \
+            "SELECT id, last_used_at, auto_prompt_cache, strict_fields FROM proxy_key \
              WHERE key_hash = ?1 AND revoked_at IS NULL",
         )
         .await
@@ -11367,13 +11374,44 @@ pub async fn find_live_proxy_key(
         .await
         .map_err(AppError::db)?;
     match rows.next().await.map_err(AppError::db)? {
-        Some(row) => Ok(Some((
-            row.get::<String>(0).map_err(AppError::db)?,
-            row.get::<Option<i64>>(1).map_err(AppError::db)?,
-            row.get::<i64>(2).map_err(AppError::db)? != 0,
-        ))),
+        Some(row) => Ok(Some(LiveProxyKey {
+            id: row.get::<String>(0).map_err(AppError::db)?,
+            last_used_at: row.get::<Option<i64>>(1).map_err(AppError::db)?,
+            auto_prompt_cache: row.get::<i64>(2).map_err(AppError::db)? != 0,
+            strict_fields: row.get::<i64>(3).map_err(AppError::db)? != 0,
+        })),
         None => Ok(None),
     }
+}
+
+/// What [`find_live_proxy_key`] reads of a live key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveProxyKey {
+    pub id: String,
+    pub last_used_at: Option<i64>,
+    pub auto_prompt_cache: bool,
+    pub strict_fields: bool,
+}
+
+/// Set whether a live key refuses a request's member Eidola's request type
+/// does not name. Answers whether a live row was written (a revoked or
+/// unknown key is not).
+pub async fn set_proxy_key_strict_fields(
+    conn: &Connection,
+    id: &str,
+    strict: bool,
+) -> Result<bool, AppError> {
+    let affected = conn
+        .execute(
+            "UPDATE proxy_key SET strict_fields = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+            (
+                Value::Text(id.to_string()),
+                Value::Integer(i64::from(strict)),
+            ),
+        )
+        .await
+        .map_err(AppError::db)?;
+    Ok(affected > 0)
 }
 
 /// Set whether a live key's requests that name no cache key are keyed
@@ -12172,6 +12210,90 @@ mod tests {
             dangling.is_err(),
             "foreign keys are enforced after a migration"
         );
+
+        // Reopening is an ordinary open of a current database.
+        initialize(&conn, false).await.unwrap();
+    }
+
+    /// **A profile as v0.1.1 left it opens, and keeps its wallet and its
+    /// proxy keys.** v0.1.1's schema is v0.1.0's, the anchor. Every key it
+    /// held, live or revoked, comes through with its settings, and drops a
+    /// request's unknown members until its reader says otherwise.
+    #[tokio::test]
+    async fn a_v0_1_1_profile_keeps_its_wallet_and_proxy_keys() {
+        let db = Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch(ANCHOR).await.unwrap();
+        set_user_version(&conn, ANCHOR_VERSION).await.unwrap();
+        conn.execute_batch(
+            "INSERT INTO backend (id, kind, display_name, base_url, role, created_at, updated_at)
+                 VALUES ('eidola', 'eidola', 'Eidola', 'https://gateway.example', 'gateway', 1, 1);
+             INSERT INTO issuer_key (backend_id, id, params_hash, public_key_data, params_data,
+                                     spend_until, accept_until, created_at)
+                 VALUES ('eidola', 'k1', 'h', x'01', x'02', 10, 20, 1);
+             INSERT INTO pre_credential (id, backend_id, type, issuer_key_id, data, credits,
+                                         idempotency_key, issuance_request, account_id, created_at)
+                 VALUES ('pc', 'eidola', 'issuance', 'k1', x'03', 500, zeroblob(32), x'04', 'a', 1);
+             INSERT INTO credential (nonce, backend_id, pre_credential_id, issuer_key_id, data,
+                                     credits, created_at)
+                 VALUES ('n1', 'eidola', 'pc', 'k1', x'05', 500, 2);
+             INSERT INTO proxy_key (id, label, prefix, key_hash, created_at, last_used_at,
+                                    revoked_at, auto_prompt_cache)
+                 VALUES ('live', 'editor', 'eid_a', 'h-live', 1, 5, NULL, 1),
+                        ('gone', 'old', 'eid_b', 'h-gone', 2, NULL, 9, 0);",
+        )
+        .await
+        .unwrap();
+
+        let conn = connect(&db).await.unwrap();
+        initialize(&conn, false).await.unwrap();
+        assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION);
+
+        let mut rows = conn
+            .query("SELECT nonce, credits, data FROM credential", ())
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().expect("the credential");
+        assert_eq!(row.get::<String>(0).unwrap(), "n1");
+        assert_eq!(row.get::<i64>(1).unwrap(), 500);
+        assert_eq!(row.get::<Vec<u8>>(2).unwrap(), vec![5]);
+        assert!(rows.next().await.unwrap().is_none());
+
+        let keys = list_proxy_keys(&conn).await.unwrap();
+        let summary: Vec<_> = keys
+            .iter()
+            .map(|k| {
+                (
+                    k.id.as_str(),
+                    k.label.as_str(),
+                    k.last_used_at,
+                    k.revoked_at,
+                    k.auto_prompt_cache,
+                    k.strict_fields,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("gone", "old", None, Some(9), false, false),
+                ("live", "editor", Some(5), None, true, false),
+            ]
+        );
+        let live = find_live_proxy_key(&conn, "h-live").await.unwrap().unwrap();
+        assert!(!live.strict_fields && live.auto_prompt_cache);
+        assert!(
+            set_proxy_key_strict_fields(&conn, "live", true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !set_proxy_key_strict_fields(&conn, "gone", true)
+                .await
+                .unwrap()
+        );
+        let live = find_live_proxy_key(&conn, "h-live").await.unwrap().unwrap();
+        assert!(live.strict_fields);
 
         // Reopening is an ordinary open of a current database.
         initialize(&conn, false).await.unwrap();

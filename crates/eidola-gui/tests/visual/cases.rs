@@ -1324,6 +1324,7 @@ fn register_settings(s: &mut Snapshots) {
                     last_used_at: Some(1),
                     revoked_at: None,
                     auto_prompt_cache: false,
+                    strict_fields: false,
                 },
                 ProxyKeyInfo {
                     id: "k-dead".into(),
@@ -1333,6 +1334,7 @@ fn register_settings(s: &mut Snapshots) {
                     last_used_at: None,
                     revoked_at: Some(2),
                     auto_prompt_cache: false,
+                    strict_fields: false,
                 },
             ];
         });
@@ -1372,6 +1374,7 @@ fn register_settings(s: &mut Snapshots) {
                         last_used_at: Some(1),
                         revoked_at: None,
                         auto_prompt_cache: false,
+                        strict_fields: false,
                     },
                     ProxyKeyInfo {
                         id: "k-dead".into(),
@@ -1381,6 +1384,7 @@ fn register_settings(s: &mut Snapshots) {
                         last_used_at: None,
                         revoked_at: Some(2),
                         auto_prompt_cache: false,
+                        strict_fields: false,
                     },
                 ];
             });

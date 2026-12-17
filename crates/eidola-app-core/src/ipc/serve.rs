@@ -734,6 +734,12 @@ async fn answer(
                 Control::RevokeKey { id } => {
                     return ok(core.revoke_proxy_key(id).await.map_err(failed)?);
                 }
+                Control::KeyFields { id, strict } => {
+                    return ok(core
+                        .set_proxy_key_strict_fields(id, strict)
+                        .await
+                        .map_err(failed)?);
+                }
             };
             ok(Status {
                 settings,

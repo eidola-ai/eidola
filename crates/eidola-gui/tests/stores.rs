@@ -3526,6 +3526,59 @@ fn two_presses_of_a_keys_auto_cache_switch_derive_from_each_other(cx: &mut TestA
     assert!(!stored.auto_prompt_cache, "on then off persists as off");
 }
 
+/// **A key's "refuse unknown fields" switch is its own**: off for a new
+/// key, it advances as its write leaves, persists, and leaves the key's
+/// "cache automatically" switch where it was.
+#[gpui::test]
+fn a_keys_strict_fields_switch_persists_apart_from_its_auto_cache(cx: &mut TestAppContext) {
+    let (stores, _backing) = backed_stores(cx);
+    let core = stores.app_core().expect("backed stores carry a core");
+    let id = core
+        .runtime()
+        .block_on(core.create_proxy_key("a tool".to_string()))
+        .expect("mint")
+        .info
+        .id;
+    stores.proxy.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the keys load", |cx| {
+        stores
+            .proxy
+            .read_with(cx, |s, _| s.keys().value().is_some_and(|k| !k.is_empty()))
+    });
+    let flags = |cx: &mut TestAppContext| {
+        stores.proxy.read_with(cx, |s, _| {
+            s.keys()
+                .value()
+                .and_then(|keys| keys.first())
+                .map(|k| (k.strict_fields, k.auto_prompt_cache))
+                .expect("a listed key")
+        })
+    };
+    assert_eq!(flags(cx), (false, false), "flexible by default");
+    let pressed = id.clone();
+    stores
+        .proxy
+        .update(cx, |s, cx| s.set_key_strict_fields(pressed, true, cx));
+    assert_eq!(
+        flags(cx),
+        (true, false),
+        "the row advances as the write leaves"
+    );
+    wait_until(cx, "the write settles", |cx| {
+        stores
+            .proxy
+            .read_with(cx, |s, _| s.any_op_error() || !s.writing())
+    });
+    let stored = core
+        .runtime()
+        .block_on(core.proxy_keys())
+        .expect("keys")
+        .into_iter()
+        .find(|k| k.id == id)
+        .expect("the key");
+    assert!(stored.strict_fields && !stored.auto_prompt_cache);
+}
+
 /// REGRESSION: **a settling write does not revert a sibling's pending edit.**
 ///
 /// An answer is a whole snapshot of the database at the moment *that* write

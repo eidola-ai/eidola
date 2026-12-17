@@ -43,6 +43,8 @@ proxy-key-revoke = Revocar
 proxy-key-revoke-name = Revocar la clave llamada { $label }
 proxy-key-auto-cache = Caché automática
 proxy-key-auto-cache-name = Guardar en caché las solicitudes de { $label } que no indican clave de caché
+proxy-key-strict-fields = Rechazar campos desconocidos
+proxy-key-strict-fields-name = Rechazar las solicitudes de { $label } que envían un campo que Eidola no admite
 
 proxy-key-minted = Cópiala ahora. Eidola solo ha guardado su hash y no puede volver a mostrarla.
 proxy-key-copy = Copiar

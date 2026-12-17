@@ -161,15 +161,20 @@ fn resident_owner_controls_binding_and_key_lifetime() {
     assert!(success(output(&["proxy", "start"])).contains(&format!("listening: 127.0.0.1:{port}")));
     let secret = success(output(&["proxy", "key", "create", "test"]));
     let keys = success(output(&["proxy", "key", "list"]));
-    assert!(keys.contains("\tactive\ttest"));
+    assert!(keys.contains("\tactive\tflexible\ttest"));
     assert!(!keys.contains(secret.trim()));
-    success(output(&[
-        "proxy",
-        "key",
-        "revoke",
-        keys.split('\t').next().unwrap(),
-    ]));
-    assert!(success(output(&["proxy", "key", "list"])).contains("\trevoked\ttest"));
+    let id = keys.split('\t').next().unwrap();
+    assert_eq!(
+        success(output(&["proxy", "key", "fields", id, "strict"])).trim(),
+        "strict"
+    );
+    assert!(success(output(&["proxy", "key", "list"])).contains("\tactive\tstrict\ttest"));
+    success(output(&["proxy", "key", "revoke", id]));
+    assert!(success(output(&["proxy", "key", "list"])).contains("\trevoked\tstrict\ttest"));
+    assert_eq!(
+        success(output(&["proxy", "key", "fields", id, "flexible"])).trim(),
+        "no active key matched"
+    );
     success(output(&["proxy", "stop"]));
     assert!(success(output(&["proxy", "status"])).contains("listening: no"));
     assert!(

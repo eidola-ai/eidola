@@ -43,6 +43,8 @@ proxy-key-revoke = 撤銷
 proxy-key-revoke-name = 撤銷名為 { $label } 的金鑰
 proxy-key-auto-cache = 自動快取
 proxy-key-auto-cache-name = 快取 { $label } 未指明快取金鑰的請求
+proxy-key-strict-fields = 拒絕未知欄位
+proxy-key-strict-fields-name = 拒絕 { $label } 傳送 Eidola 不接受欄位的請求
 
 proxy-key-minted = 現在就複製。Eidola 只保存了它的雜湊，無法再次顯示。
 proxy-key-copy = 複製
