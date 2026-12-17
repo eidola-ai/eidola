@@ -33,6 +33,7 @@ use std::collections::HashMap;
 
 use eidola_app_core::{
     NewParticipant, ParticipantInfo, ParticipantOverride, ParticipantReference, ParticipantUpdate,
+    ReasoningEffort,
 };
 use gpui::{
     AnyElement, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -47,6 +48,7 @@ use gpui_component::{
 use crate::participants::{
     DEFAULT_AGENT_SYSTEM_PROMPT, EditMode, NOTIFY_POLICIES, error_banner, field_label,
     ghost_button, ghost_button_labeled, load_error_panel, mode_chip, model_display, model_field,
+    reasoning_field,
 };
 use crate::probe::Probe as _;
 use crate::space::display_name_for_participant;
@@ -83,6 +85,9 @@ pub(crate) struct ParticipantEdit {
     /// The working model selection (`None` = no model set).
     model_ref: Option<String>,
     notify_policy: String,
+    /// The participant row's own reasoning setting: no membership overrides
+    /// it, so a referenced global's is edited only everywhere.
+    reasoning_effort: Option<ReasoningEffort>,
     mode: EditMode,
     /// Whether "Share this agent…" has been pressed and the editor is showing
     /// its confirmation. It lives **inside the editor** rather than beside it
@@ -113,8 +118,15 @@ impl ParticipantEdit {
         if self.kind == "agent" {
             update.model_ref = Some(self.model_ref.clone().filter(|s| !s.is_empty()));
             update.system_prompt = Some((!system_prompt.is_empty()).then_some(system_prompt));
+            update.reasoning_effort = Some(self.reasoning_effort);
         }
         update
+    }
+
+    /// Whether the editor shows the reasoning setting: it writes the row's
+    /// own config, which an override here does not.
+    fn edits_reasoning(&self) -> bool {
+        self.kind == "agent" && !(self.is_referenced && self.mode == EditMode::OverrideHere)
     }
 }
 
@@ -125,6 +137,7 @@ pub(crate) struct ParticipantAdd {
     system_prompt: Entity<TextareaState>,
     model_ref: Option<String>,
     notify_policy: String,
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// **The sentence a grant has to say** (task 37), for each of the two shapes a
@@ -519,6 +532,7 @@ impl SpaceView {
             system_prompt,
             model_ref: p.model_ref.clone(),
             notify_policy: p.notify_policy.clone(),
+            reasoning_effort: p.reasoning_effort,
             mode: if is_referenced {
                 EditMode::OverrideHere
             } else {
@@ -594,6 +608,28 @@ impl SpaceView {
             edit.notify_policy = notify_policy;
         }
         cx.notify();
+    }
+
+    pub fn inspector_set_edit_reasoning(
+        &mut self,
+        effort: Option<ReasoningEffort>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(edit) = self.inspector_participant_edit.as_mut() {
+            edit.reasoning_effort = effort;
+            cx.notify();
+        }
+    }
+
+    pub fn inspector_set_add_reasoning(
+        &mut self,
+        effort: Option<ReasoningEffort>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(add) = self.inspector_participant_add.as_mut() {
+            add.reasoning_effort = effort;
+            cx.notify();
+        }
     }
 
     pub fn inspector_set_edit_notify(&mut self, policy: &str, cx: &mut Context<Self>) {
@@ -851,6 +887,7 @@ impl SpaceView {
             system_prompt,
             model_ref: Some(self.stores.config.read(cx).default_model()),
             notify_policy: "human".to_string(),
+            reasoning_effort: None,
         });
         cx.notify();
     }
@@ -893,7 +930,7 @@ impl SpaceView {
             model_ref: add.model_ref.clone().filter(|s| !s.is_empty()),
             system_prompt: (!system_prompt.is_empty()).then_some(system_prompt),
             notify_policy: add.notify_policy.clone(),
-            reasoning_effort: None,
+            reasoning_effort: add.reasoning_effort,
         };
         self.stores
             .participants
@@ -1936,6 +1973,23 @@ impl SpaceView {
                     ParticipantPicker::Editor,
                     cx,
                 ))
+                .children(
+                    edit.edits_reasoning()
+                        .then(|| {
+                            reasoning_field(
+                                &self.stores,
+                                edit.model_ref.as_deref(),
+                                edit.reasoning_effort,
+                                "space-inspector-editor",
+                                "space/inspector/participants/editor",
+                                cx,
+                                |effort, this: &mut Self, cx| {
+                                    this.inspector_set_edit_reasoning(effort, cx)
+                                },
+                            )
+                        })
+                        .flatten(),
+                )
                 .child(field_label("System prompt", cx))
                 .child(
                     div()
@@ -2137,6 +2191,15 @@ impl SpaceView {
                 add.model_ref.as_deref(),
                 ParticipantPicker::Add,
                 cx,
+            ))
+            .children(reasoning_field(
+                &self.stores,
+                add.model_ref.as_deref(),
+                add.reasoning_effort,
+                "space-inspector-add",
+                "space/inspector/participants/add",
+                cx,
+                |effort, this: &mut Self, cx| this.inspector_set_add_reasoning(effort, cx),
             ))
             .child(field_label("System prompt", cx))
             .child(

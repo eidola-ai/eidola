@@ -5793,6 +5793,199 @@ fn agents_pane_probes_cover_rows_editor_and_retire(cx: &mut TestAppContext) {
     probe::set_probes_enabled(false);
 }
 
+/// **The inspector offers the Reasoning field where its write reaches the
+/// participant's own row**: for an agent the space owns, and for a shared one
+/// only when editing it everywhere — no membership overrides the setting.
+#[gpui::test]
+fn space_inspector_offers_reasoning_where_it_edits_the_row_itself(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (_, mut participants) = probe_participants();
+    participants[1].model_ref = Some("qwen3.8-27b".into());
+    let shared_model = Some("qwen3.8-27b".to_string());
+    participants.push(ParticipantInfo {
+        id: "agent-g".into(),
+        scope: "global".into(),
+        source: "referenced".into(),
+        kind: "agent".into(),
+        label: "Ada".into(),
+        model_ref: shared_model.clone(),
+        model_notices: Vec::new(),
+        system_prompt: None,
+        notify_policy: "human".into(),
+        role: "member".into(),
+        reference: Some(ParticipantReference {
+            base_label: "Ada".into(),
+            base_model_ref: shared_model,
+            base_system_prompt: None,
+            base_notify_policy: "human".into(),
+            override_label: None,
+            override_model_ref: None,
+            override_system_prompt: None,
+            override_notify_policy: None,
+        }),
+        reasoning_effort: Some(eidola_app_core::ReasoningEffort::Low),
+    });
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.participants = Some(("demo".into(), participants));
+        s.space_settings = Some(("demo".into(), eidola_app_core::SpaceSettings::default()));
+        s.models = vec![ModelInfo {
+            id: "qwen3.8-27b".into(),
+            sha256: None,
+            tags: Vec::new(),
+            context_length: 131_072,
+            max_output_tokens: None,
+            output_budget_class: None,
+            capabilities: ModelCapabilities::default(),
+            prompt_tiers: Vec::new(),
+            prompt_credits_per_token: 1.0,
+            completion_credits_per_token: 1.0,
+            request_credits: None,
+            availability: eidola_app_core::ModelAvailability::Available,
+            architecture: Some("Qwen38Dense27B".into()),
+        }];
+    });
+    let (window, view) = open_participants_inspector_with(cx, stores);
+    let reasoning = "space/inspector/participants/editor/reasoning";
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.inspector_toggle_participant("agent-1", window, cx)
+        });
+    })
+    .unwrap();
+    assert!(
+        fresh_names(cx, window).contains(&reasoning.to_string()),
+        "an owned agent's editor offers it"
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.inspector_toggle_participant("agent-g", window, cx)
+        });
+    })
+    .unwrap();
+    let names = fresh_names(cx, window);
+    assert!(
+        names.iter().all(|n| !n.contains("/reasoning")),
+        "an override here does not reach it: {names:?}"
+    );
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.inspector_set_edit_mode(eidola_gui::participants::EditMode::Everywhere, window, cx)
+        });
+    })
+    .unwrap();
+    assert!(
+        fresh_names(cx, window).contains(&reasoning.to_string()),
+        "editing the shared agent everywhere does"
+    );
+
+    probe::set_probes_enabled(false);
+}
+
+/// **The Reasoning field is offered for a model whose levels are known**, as a
+/// named group of choices — Default, then the model's own levels by name —
+/// and not at all for a model whose levels are not.
+#[gpui::test]
+fn agents_editor_offers_reasoning_only_for_a_model_with_known_levels(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let model = |id: &str, architecture: Option<&str>| ModelInfo {
+        id: id.into(),
+        sha256: None,
+        tags: Vec::new(),
+        context_length: 131_072,
+        max_output_tokens: None,
+        output_budget_class: None,
+        capabilities: ModelCapabilities::default(),
+        prompt_tiers: Vec::new(),
+        prompt_credits_per_token: 1.0,
+        completion_credits_per_token: 1.0,
+        request_credits: None,
+        availability: eidola_app_core::ModelAvailability::Available,
+        architecture: architecture.map(str::to_string),
+    };
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.models = vec![
+            model("gemma4-31b", None),
+            model("qwen3.8-27b", Some("Qwen38Dense27B")),
+        ];
+        s.agents = Some(vec![
+            eidola_app_core::GlobalAgentInfo {
+                id: "agent-ada".into(),
+                label: "Ada".into(),
+                model_ref: Some("gemma4-31b".into()),
+                system_prompt: None,
+                notify_policy: "human".into(),
+                notebook_space_id: None,
+                reasoning_effort: None,
+            },
+            eidola_app_core::GlobalAgentInfo {
+                id: "agent-cy".into(),
+                label: "Cy".into(),
+                model_ref: Some("qwen3.8-27b".into()),
+                system_prompt: None,
+                notify_policy: "human".into(),
+                notebook_space_id: None,
+                reasoning_effort: Some(eidola_app_core::ReasoningEffort::High),
+            },
+        ]);
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AgentsSettingsView::new(stores.clone(), window, cx))
+    });
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.toggle_edit("agent-ada", window, cx));
+    })
+    .unwrap();
+    let names = fresh_names(cx, window);
+    assert!(
+        names.iter().all(|n| !n.contains("/reasoning")),
+        "no levels are known for this model: {names:?}"
+    );
+
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.toggle_edit("agent-cy", window, cx));
+    })
+    .unwrap();
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/agents/editor/reasoning",
+        gpui::Role::Group,
+        "Reasoning",
+    );
+    let chips: Vec<(String, String)> = entries
+        .iter()
+        .filter(|(n, _)| n.starts_with("settings/agents/editor/reasoning/"))
+        .map(|(n, e)| (n.clone(), e.label.to_string()))
+        .collect();
+    let expected: Vec<(String, String)> = [
+        ("default", "Default"),
+        ("none", "Off"),
+        ("low", "Low"),
+        ("medium", "Medium"),
+        ("xhigh", "Extra high"),
+    ]
+    .into_iter()
+    .map(|(k, l)| {
+        (
+            format!("settings/agents/editor/reasoning/{k}"),
+            l.to_string(),
+        )
+    })
+    .collect();
+    let mut sorted = chips.clone();
+    sorted.sort();
+    let mut want = expected.clone();
+    want.sort();
+    assert_eq!(sorted, want, "Default, then Qwen3.8's own levels");
+
+    probe::set_probes_enabled(false);
+}
+
 /// The third state the other two are measured against: a cell that **has not
 /// answered**. `Loadable`'s rule is that it says nothing — so rendering the
 /// "share one from a space" invitation over it tells a cold-opening reader their
