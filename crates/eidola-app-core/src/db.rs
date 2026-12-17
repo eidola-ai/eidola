@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0002_proxy_key_strict_fields.sql"),
     include_str!("../schema/migrations/0003_participant_reasoning_effort.sql"),
     include_str!("../schema/migrations/0004_drafts.sql"),
+    include_str!("../schema/migrations/0005_open_windows.sql"),
 ];
 
 /// Current schema version: the anchor's with every migration applied, which a
@@ -3354,15 +3355,17 @@ pub async fn touch_space_of_participant(
 }
 
 /// Every space that currently looks pristine — the sweep's candidate read.
+/// One a window is about to reopen on is not abandoned, so it is left out.
 ///
 /// Advisory only: each candidate is re-decided inside
 /// [`discard_space_if_pristine`]'s own transaction, so a write landing between
 /// this read and that transaction keeps its space.
 pub async fn pristine_space_ids(conn: &Connection) -> Result<Vec<String>, AppError> {
-    let mut rows = conn
-        .query(PRISTINE_SPACE_IDS_SQL, ())
-        .await
-        .map_err(AppError::db)?;
+    let sql = format!(
+        "{PRISTINE_SPACE_IDS_SQL} \
+         AND NOT EXISTS (SELECT 1 FROM open_window w WHERE w.space_id = s.id)"
+    );
+    let mut rows = conn.query(&sql, ()).await.map_err(AppError::db)?;
     let mut ids = Vec::new();
     while let Some(row) = rows.next().await.map_err(AppError::db)? {
         ids.push(row.get::<String>(0).map_err(AppError::db)?);
@@ -3447,8 +3450,9 @@ pub async fn space_footprint_counts(
 ///    the predicate have authored nothing and own no memory anywhere;
 /// 3. the `space` row.
 ///
-/// Its unsent drafts go first: a draft is not a use of the space (see the
-/// `draft` table), so one never holds the space back.
+/// Its unsent drafts and its place among the windows to reopen go first:
+/// neither is a use of the space (see the `draft` and `open_window` tables),
+/// so neither holds it back here.
 ///
 /// Nothing shared is reachable from there. The full inbound-edge graph of
 /// `space(id)` is `space.parent_space_id`, `participant.owner_space_id`,
@@ -3512,6 +3516,7 @@ async fn discard_space_if_pristine_body(
     for stmt in [
         "DELETE FROM draft_reference WHERE draft_id IN (SELECT id FROM draft WHERE space_id = ?1)",
         "DELETE FROM draft WHERE space_id = ?1",
+        "DELETE FROM open_window WHERE space_id = ?1",
         "DELETE FROM prefix_cache_key WHERE space_id = ?1",
         "DELETE FROM model_update_ack WHERE space_id = ?1",
         "DELETE FROM space_participant WHERE space_id = ?1",

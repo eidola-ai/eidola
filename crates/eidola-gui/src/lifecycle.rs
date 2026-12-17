@@ -212,6 +212,54 @@ pub fn close_all_windows(cx: &mut App) {
     }
 }
 
+/// Start saving everything a person would miss if the process ended here: the
+/// drafts, and the list of windows to reopen.
+pub fn save_all(cx: &mut App) -> eidola_gui_common::host::Saving {
+    let drafts = cx
+        .try_global::<crate::AppGlobal>()
+        .map(|g| g.stores.drafts.clone())
+        .and_then(|drafts| drafts.read(cx).save_all(cx));
+    let windows = crate::open_windows::save_now(cx);
+    Box::pin(async move {
+        let drafts = match drafts {
+            Some(saves) => saves.await,
+            None => Ok(()),
+        };
+        let windows = match windows {
+            Some(save) => save.await,
+            None => Ok(()),
+        };
+        drafts.and(windows)
+    })
+}
+
+/// How long a deliberate quit waits for its saves.
+const QUIT_SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Save, then quit.
+///
+/// The quit hook ([`install_shutdown`]) saves too, and is all a logout gets;
+/// but it shares 200ms with the rest of the teardown. A quit the person asked
+/// for can wait for the disk. It goes ahead either way: an app that will not
+/// quit is the worse failure, and every earlier edit was saved as it was made.
+pub fn save_and_quit(cx: &mut App) {
+    let saving = save_all(cx);
+    let patience = cx.background_executor().timer(QUIT_SAVE_WAIT);
+    // Process-scoped one-shot: what would own it is what is ending.
+    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+        tokio::select! {
+            saved = saving => {
+                if let Err(e) = saved {
+                    eprintln!("eidola-gui: not everything was saved before quitting: {e}");
+                }
+            }
+            _ = patience => {}
+        }
+        cx.update(|cx| cx.quit());
+    })
+    .detach();
+}
+
 /// Best-effort teardown when the app quits — **the whole sequence, in order**.
 ///
 /// One hook rather than several, because the order between its steps is a
@@ -299,6 +347,9 @@ pub fn install_shutdown(
         // `run()` — silently wrong the day somebody moves one. Here the
         // sequence *is* the body:
         //
+        // 0. **The windows are set aside**, before anything here can close
+        //    one: gpui takes them down as soon as the observers return, and a
+        //    window closed by a quit is to be reopened, not forgotten.
         // 1. **The control socket, first.** Everything below is teardown, and
         //    a caller still being served can dispatch `chat.stream` while it
         //    runs — billed remote work started after the process decided to
@@ -307,15 +358,17 @@ pub fn install_shutdown(
         //    out (`crate::ipc::ControlSocket::close`).
         // 2. **The bus bridge**, so no `Change` reaches a store's `refresh`
         //    after gpui has set `quitting`.
-        // 3. **The drafts**, whose last edits may still be waiting for a
-        //    pause in typing.
+        // 3. **The drafts and the list of windows**, whose last changes may
+        //    still be waiting to be saved.
         // 4. **The engines**, signalled from the live registry.
         //
         // Then the returned future yields, because signalling is not reaping
         // and a save that has started has not finished.
+        crate::open_windows::set_aside(cx);
         close_door();
         bridge.quiesce();
-        let saves = drafts.read(cx).save_all();
+        let windows = crate::open_windows::save_now(cx);
+        let saves = drafts.read(cx).save_all(cx);
         let timer = cx.background_executor().timer(ENGINE_TEARDOWN_GRACE);
         let had_core = core.is_some();
         if let Some(core) = core.as_ref() {
@@ -329,6 +382,11 @@ pub fn install_shutdown(
                 && let Err(e) = saves.await
             {
                 eprintln!("eidola-gui: a draft was not saved before quitting: {e}");
+            }
+            if let Some(windows) = windows
+                && let Err(e) = windows.await
+            {
+                eprintln!("eidola-gui: the open windows were not saved: {e}");
             }
         }
     })

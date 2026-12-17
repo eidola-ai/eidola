@@ -418,7 +418,7 @@ pub fn quit_or_retire(cx: &mut App) {
     #[cfg(target_os = "macos")]
     macos::quit_or_retire(cx);
     #[cfg(not(target_os = "macos"))]
-    cx.quit();
+    crate::lifecycle::save_and_quit(cx);
 }
 
 #[cfg(test)]

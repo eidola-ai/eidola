@@ -43,6 +43,8 @@ const SAVE_AT_LEAST: Duration = Duration::from_secs(2);
 /// How many saves may find no such space before that is reported. A new
 /// space's row is written after its window opens, so the first few may.
 const MISSING_SPACE_TRIES: u8 = 10;
+/// How long [`DraftsStore::save_all`] leaves between them.
+const MISSING_SPACE_PAUSE: Duration = Duration::from_millis(50);
 
 /// A quoted passage attached to a draft that is not yet posted — the pre-durable
 /// twin of `eidola_app_core::PostReference`.
@@ -156,6 +158,8 @@ struct SpaceDrafts {
     closing: Option<Task<()>>,
     loading: Option<Task<()>>,
     reload: bool,
+    /// A read of the stored drafts has answered, one way or the other.
+    read: bool,
 }
 
 impl SpaceDrafts {
@@ -216,6 +220,11 @@ impl DraftsStore {
 
     pub fn failure(&self, space_id: &str) -> Option<DraftsFailure> {
         self.spaces.get(space_id).and_then(|s| s.failure)
+    }
+
+    /// Whether the stored drafts are known, as far as they can be.
+    pub(crate) fn is_read(&self, space_id: &str) -> bool {
+        self.app_core.is_none() || self.spaces.get(space_id).is_some_and(|s| s.read)
     }
 
     // -- Views --------------------------------------------------------------
@@ -407,17 +416,34 @@ impl DraftsStore {
     /// Start saving everything unsaved, in every space, and answer with how it
     /// went. The saves are on their way when this returns: a caller that is
     /// quitting waits on the answer for as long as it can afford.
-    pub fn save_all(&self) -> Option<impl Future<Output = Result<(), AppError>> + use<>> {
+    pub fn save_all(
+        &self,
+        cx: &gpui::App,
+    ) -> Option<impl Future<Output = Result<(), AppError>> + use<>> {
         let writes: Vec<_> = self
             .spaces
             .iter()
             .flat_map(|(id, space)| space.unsaved(id))
             .collect();
         let core = self.app_core.clone().filter(|_| !writes.is_empty())?;
-        let saves = bridge::save_drafts(core, writes);
+        let mut saves = bridge::save_drafts(core.clone(), writes.clone());
+        let executor = cx.background_executor().clone();
         Some(async move {
-            for (_, _, saved) in settled(saves.await)? {
-                saved?;
+            let mut missing = writes;
+            for _ in 0..MISSING_SPACE_TRIES {
+                let mut landed = Vec::new();
+                for (id, _, saved) in settled(saves.await)? {
+                    if saved? {
+                        landed.push(id);
+                    }
+                }
+                missing.retain(|w| !landed.contains(&w.id));
+                if missing.is_empty() {
+                    break;
+                }
+                // A new space's own row is still on its way.
+                executor.timer(MISSING_SPACE_PAUSE).await;
+                saves = bridge::save_drafts(core.clone(), missing.clone());
             }
             Ok(())
         })
@@ -586,10 +612,11 @@ impl DraftsStore {
             return;
         };
         space.loading = None;
-        let mut changed = false;
+        // Announced even when it found nothing: a window may be waiting to know.
+        let mut changed = !std::mem::replace(&mut space.read, true);
         match read {
             Err(_) => {
-                changed = space.failure.is_none();
+                changed |= space.failure.is_none();
                 space.failure.get_or_insert(DraftsFailure::Load);
             }
             Ok(read) => {

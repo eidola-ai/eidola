@@ -29,7 +29,82 @@ impl Draft {
     }
 }
 
+/// What a reopened window had active when it went away.
+pub(crate) struct Resuming {
+    /// The shared draft, if it was one with something in it.
+    draft: Option<String>,
+}
+
 impl SpaceView {
+    /// The space's draft being written in this window, for the window to be
+    /// reopened on — or the one it is about to take up again.
+    pub fn active_shared_draft(&self) -> Option<String> {
+        match (&self.active_draft, &self.resuming) {
+            (Some(active), _) => self.draft(active)?.shared.as_ref().map(|s| s.id.clone()),
+            (None, Some(resuming)) => resuming.draft.clone(),
+            (None, None) => None,
+        }
+    }
+
+    pub fn inspector_is_open(&self) -> bool {
+        self.inspector_open
+    }
+
+    /// Take up where a window that went away left off: on the draft it was
+    /// writing, or — in a space with nothing in it yet — in the empty composer
+    /// a new space opens with.
+    pub fn resume(
+        &mut self,
+        active_draft: Option<String>,
+        inspector_open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.resuming = Some(Resuming {
+            draft: active_draft,
+        });
+        if inspector_open {
+            self.set_inspector_open(true, window, cx);
+        }
+    }
+
+    /// Each frame, until there is enough on the page to decide. A reader who
+    /// has started composing by then has decided already.
+    pub(crate) fn resume_composing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.resuming.is_none() {
+            return;
+        }
+        let space = self.space.read(cx);
+        if !space.transcript_visible() || !self.stores.drafts.read(cx).is_read(space.id()) {
+            return;
+        }
+        let Some(resuming) = self.resuming.take() else {
+            return;
+        };
+        if self.active_draft.is_some() {
+            return;
+        }
+        let node = match resuming.draft {
+            Some(id) => self
+                .drafts
+                .iter()
+                .find(|d| d.shared.as_ref().is_some_and(|s| s.id == id)),
+            None if self.posts.is_empty() => self.drafts.iter().find(|d| d.is_blank(cx)),
+            None => None,
+        };
+        let Some((id, focus)) =
+            node.map(|d| (d.id.clone(), d.editor.read(cx).focus_handle.clone()))
+        else {
+            return;
+        };
+        self.activate_draft(id, cx);
+        window.focus(&focus, cx);
+        // A notification made while drawing reaches no observer, and the host
+        // follows which draft is active.
+        let view = cx.entity();
+        cx.defer(move |cx| view.update(cx, |_, cx| cx.notify()));
+    }
+
     pub(crate) fn on_drafts_changed(
         &mut self,
         _: &gpui::Entity<crate::stores::DraftsStore>,

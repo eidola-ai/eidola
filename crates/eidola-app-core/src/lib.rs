@@ -17,6 +17,7 @@ pub mod ipc;
 pub mod local_models;
 pub mod memory;
 pub mod model_catalog;
+pub mod open_windows;
 mod peer_read;
 mod prefix_cache;
 #[cfg(feature = "desktop")]
@@ -2562,6 +2563,8 @@ struct Inner {
     config_write: Mutex<()>,
     /// The order of this process's draft saves and posts (see [`drafts`]).
     draft_marks: drafts::DraftMarks,
+    /// The newest list of open windows saved (see [`open_windows`]).
+    open_windows_saved: open_windows::SavedRevision,
     /// The one lock under which the in-memory copy of the registry is
     /// written ([`accounts::RegistryLock`]): every refresh takes it, and every
     /// account write holds it from its database write through the refresh
@@ -13828,6 +13831,7 @@ impl AppCore {
                     config_path: config_dir.join("config.toml"),
                     config_write: Mutex::new(()),
                     draft_marks: drafts::DraftMarks::default(),
+                    open_windows_saved: open_windows::SavedRevision::default(),
                     registry_write: tokio::sync::Mutex::new(accounts::RegistryLock),
                     account_setups: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                     account_setup_tickets: std::sync::atomic::AtomicU64::new(0),

@@ -198,6 +198,19 @@ pub fn save_drafts(
     })
 }
 
+/// Save the windows to reopen. The save is running when this returns, whatever
+/// becomes of the receiver.
+#[cfg(feature = "desktop")]
+pub fn save_open_windows(
+    core: Arc<AppCore>,
+    windows: Vec<eidola_app_core::open_windows::OpenWindow>,
+    revision: u64,
+) -> oneshot::Receiver<Result<bool, AppError>> {
+    spawn_oneshot(core, move |core| async move {
+        core.save_open_windows(windows, revision).await
+    })
+}
+
 /// Edit a post in place — append a new human generation of its item (the
 /// inline-edit commit). No credential, no model call.
 pub fn edit_post(

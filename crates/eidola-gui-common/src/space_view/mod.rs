@@ -562,6 +562,9 @@ pub struct SpaceView {
     /// behavior. `None` means no composer is open (the resting state of a space
     /// with existing posts; you click a band's "+" to start one).
     pub(crate) active_draft: Option<SharedString>,
+    /// The composing session a reopened window is waiting to take up again,
+    /// once its transcript and drafts have been read.
+    pub(crate) resuming: Option<shared_drafts::Resuming>,
     /// Monotonic counter for minting unique draft ids.
     pub(crate) next_draft_seq: usize,
     /// A node to bring onto the selected path on the next render — where the
@@ -1079,7 +1082,9 @@ impl SpaceView {
                 // in either order: a draft never holds the space back, and one
                 // saved after the space is gone writes nothing.
                 stores.drafts.update(cx, |d, cx| d.release(&id, cx));
-                if !alone {
+                // The app going away is not the person closing the window: a
+                // space it means to show again stays, touched or not.
+                if !alone || crate::host::keeps_space(cx, &id) {
                     return;
                 }
                 let still_writing = busy || crate::stores::space_writes_in_flight(&stores, &id, cx);
@@ -1196,6 +1201,7 @@ impl SpaceView {
             drafts: Vec::new(),
             posting_drafts: HashMap::new(),
             active_draft: None,
+            resuming: None,
             next_draft_seq: 0,
             pending_select: None,
             composer_scroll: ScrollHandle::new(),
@@ -3152,6 +3158,7 @@ impl Render for SpaceView {
         // before this one opened, is already that branch's composer.
         self.sync_shared_drafts(window, cx);
         self.sync_tail_drafts(window, cx);
+        self.resume_composing(window, cx);
         // A quote another window sent this space (task 37): take it and attach
         // it to a draft. **After** `sync_tail_drafts`, so it lands in the
         // branch's real tail composer rather than minting one that the sync

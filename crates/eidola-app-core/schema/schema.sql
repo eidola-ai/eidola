@@ -1177,6 +1177,43 @@ CREATE TABLE draft_reference (
 );
 
 -- ============================================================
+-- Open window: the desktop windows to reopen at the next launch.
+--
+-- Written whole whenever it changes, frontmost first. A window the
+-- person closes leaves the list; one the app quit (or crashed)
+-- underneath stays on it.
+--
+-- A space listed here is kept by the launch sweep of untouched
+-- spaces. It does not otherwise hold its space: closing the last
+-- window on an untouched space deletes the row with it.
+--
+-- The frame is in logical pixels from the top left of `display`
+-- (the platform's lasting identifier for it), and is the frame a
+-- maximized or fullscreen window returns to. `active_draft_id` is a
+-- hint and not a foreign key: the draft may be posted or emptied
+-- without the list being rewritten.
+-- ============================================================
+CREATE TABLE open_window (
+    id               TEXT PRIMARY KEY,        -- UUIDv7
+    position         INTEGER NOT NULL,
+    kind             TEXT NOT NULL
+                     CHECK (kind IN ('space', 'library', 'settings', 'record')),
+    space_id         TEXT REFERENCES space(id),
+    display          TEXT,
+    x                REAL NOT NULL,
+    y                REAL NOT NULL,
+    width            REAL NOT NULL CHECK (width > 0),
+    height           REAL NOT NULL CHECK (height > 0),
+    state            TEXT NOT NULL
+                     CHECK (state IN ('windowed', 'maximized', 'fullscreen')),
+    active_draft_id  TEXT,
+    inspector_open   INTEGER NOT NULL DEFAULT 0 CHECK (inspector_open IN (0, 1)),
+    CHECK ((kind = 'space') = (space_id IS NOT NULL))
+);
+
+CREATE INDEX idx_open_window_space ON open_window (space_id);
+
+-- ============================================================
 -- Memory block: an agent's own notes (task 35).
 --
 -- A block IS an item: its text and its authorship live on the
