@@ -260,13 +260,13 @@ async fn gateway_token_is_required() {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_listed_caller_token_is_accepted() {
     let second = "second-caller-token";
-    let node = TestNode::start(&[(env::GATEWAY_TOKEN, &format!("{TOKEN},{second}"))]).await;
+    let node = TestNode::start(&[(env::GATEWAY_TOKEN, &format!("{TOKEN} {second}"))]).await;
     let info = format!("{}/v1/engine/info", node.base);
     for (token, status) in [
         (TOKEN, 200),
         (second, 200),
         ("removed-caller-token", 401),
-        (&format!("{TOKEN},{second}"), 401),
+        (&format!("{TOKEN} {second}"), 401),
     ] {
         let r = node
             .client
@@ -1739,16 +1739,15 @@ fn boot_refuses_a_token_of_the_wrong_shape() {
     // A list of tokens is refused whole when any of them is malformed, repeated or one
     // too many, and the error names the variable without echoing a token.
     for list in [
-        format!("{TOKEN},short"),
-        format!("{TOKEN} second-caller-token"),
-        format!("{TOKEN},second-caller-token,{TOKEN}"),
-        format!("{TOKEN},caller-token-2-xx,caller-token-3-xx,caller-token-4-xx,caller-token-5-xx"),
+        format!("{TOKEN} short"),
+        format!("{TOKEN} second-caller-token {TOKEN}"),
+        format!("{TOKEN} caller-token-2-xx caller-token-3-xx caller-token-4-xx caller-token-5-xx"),
     ] {
         let mut map = env_map();
         map.insert(env::GATEWAY_TOKEN, list.clone());
         let err = config_from(&map).unwrap_err();
         assert!(err.contains(env::GATEWAY_TOKEN), "{list:?}: {err}");
-        for token in list.split([',', ' ']) {
+        for token in list.split(' ') {
             assert!(!err.contains(token), "{err}");
         }
     }

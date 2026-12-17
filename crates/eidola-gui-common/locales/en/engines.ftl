@@ -15,7 +15,7 @@ engines-add-url-hint = Required: the address your node serves at.
 engines-add-token = Token
 engines-add-token-hint = The token your node was started with. You can leave it for now and set it in the engine's own settings. It is never shown again.
 engines-add-note = Everything else (the measurements it is checked against, the hardware certificates) follows this version of the app until you change it in the engine's own settings.
-engines-token-refused-shape = That isn't a token an Eidola node is started with: one is 16 to 1024 visible ASCII characters, with no comma. Nothing was saved.
+engines-token-refused-shape = That isn't a token an Eidola node is started with: one is 16 to 1024 visible ASCII characters. Nothing was saved.
 # Said on an engine's row when it has no token.
 engines-attention-no-token = No token set
 # How the Network and Proxy panes name an engine beside the gateways and

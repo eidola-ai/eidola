@@ -78,8 +78,12 @@ impl Config {
             .var("ISSUANCE_AUTHORIZATION_KEYS")
             .filter(|s| !s.is_empty())
             .map(|raw| {
-                AuthorizationKeys::parse(&raw)
-                    .map_err(|e| format!("{}: {e}", env.name("ISSUANCE_AUTHORIZATION_KEYS")))
+                AuthorizationKeys::parse(&raw).map_err(|e| {
+                    format!(
+                        "{} must list whitespace-separated keys: {e}",
+                        env.name("ISSUANCE_AUTHORIZATION_KEYS")
+                    )
+                })
             })
             .transpose()?;
 

@@ -153,13 +153,13 @@ pub struct EngineToken(zeroize::Zeroizing<String>);
 
 impl EngineToken {
     /// Wrap a token, refusing one outside the shape an engine boots with
-    /// (`eidola_common::engine_deployment::is_gateway_token`: visible ASCII
-    /// other than a comma, bounded length), without echoing it.
+    /// (`eidola_common::engine_deployment::is_gateway_token`: visible ASCII,
+    /// bounded length), without echoing it.
     pub fn new(token: String) -> Result<Self, AppError> {
         let token = zeroize::Zeroizing::new(token);
         if !eidola_common::engine_deployment::is_gateway_token(token.trim()) {
             return Err(AppError::Config {
-                message: "an engine token is 16 to 1024 visible ASCII characters, no comma".into(),
+                message: "an engine token is 16 to 1024 visible ASCII characters".into(),
             });
         }
         Ok(Self(zeroize::Zeroizing::new(token.trim().to_string())))

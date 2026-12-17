@@ -46,7 +46,7 @@ Every change to credentials, issuance, spends, refunds, recovery, pricing, or bi
 Read all vars (`RUST_LOG`, `OTEL_*`) via `eidola_common::env` under `EIDOLA_ENV_PREFIX` (`GATEWAY_` in `deploy/gateway/tinfoil-config.yml`), no bare fallback; parse intervals via `helpers::parse_refresh_secs` (refuses `0`).
 
 - **Required:** `DATABASE_URL`, `CREDENTIAL_MASTER_KEY` (32-byte hex; keep stable).
-- **Optional:** `DATABASE_PASSWORD`, `DATABASE_SSL_CERT`, `DATABASE_POOL_SIZE` (1–128, default 8), `BIND_ADDR`, `ACCOUNTS_BASE_URL`, `ISSUANCE_AUTHORIZATION_KEYS` (comma-separated 32-byte HMAC keys, hex; secret: any one can authorize issuance), `PRICING_OVERRIDES` (weights-hash JSON; invalid fails boot), `OTEL_EXPORTER_OTLP_*`, `ENGINE_TOKEN`, `ENGINE_PLACEMENT_REFRESH_SECS`, `PROOF_VERIFICATION_THREADS` (default half the cores). The two capacity settings are declared secrets in deployment, which must exist before a deploy (`deploy/README.md`).
+- **Optional:** `DATABASE_PASSWORD`, `DATABASE_SSL_CERT`, `DATABASE_POOL_SIZE` (1–128, default 8), `BIND_ADDR`, `ACCOUNTS_BASE_URL`, `ISSUANCE_AUTHORIZATION_KEYS` (whitespace-separated 32-byte HMAC keys, hex; secret: any one can authorize issuance), `PRICING_OVERRIDES` (weights-hash JSON; invalid fails boot), `OTEL_EXPORTER_OTLP_*`, `ENGINE_TOKEN`, `ENGINE_PLACEMENT_REFRESH_SECS`, `PROOF_VERIFICATION_THREADS` (default half the cores). The two capacity settings are declared secrets in deployment, which must exist before a deploy (`deploy/README.md`).
 - **Commands:** `just update-openapi` (`openapi.json`), `just dev`/`services`/`down` (`compose.yaml`), `cargo test -p eidola-server-gateway`, `just test-integration`.
 
 ## Local CPU stack

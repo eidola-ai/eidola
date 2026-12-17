@@ -6,7 +6,7 @@ engines-add-url-hint = 必填：你的节点提供服务的地址。
 engines-add-token = 令牌
 engines-add-token-hint = 你的节点启动时使用的令牌。可以先留空，稍后在该引擎自己的设置里填写。它不会再次显示。
 engines-add-note = 其余的一切（用来核对它的度量值、硬件证书）都沿用此版本应用的设置，直到你在该引擎自己的设置里更改。
-engines-token-refused-shape = 这不是 Eidola 节点启动时使用的令牌：令牌由 16 到 1024 个可见 ASCII 字符组成，不含逗号。未保存任何内容。
+engines-token-refused-shape = 这不是 Eidola 节点启动时使用的令牌：令牌由 16 到 1024 个可见 ASCII 字符组成。未保存任何内容。
 engines-attention-no-token = 未设置令牌
 engines-named = { $name }（你的引擎）
 

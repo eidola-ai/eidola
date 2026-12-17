@@ -7,7 +7,7 @@ engines-add-url-hint = Obligatoria: la dirección en la que sirve tu nodo.
 engines-add-token = Token
 engines-add-token-hint = El token con el que se inició tu nodo. Puedes dejarlo para más tarde y ponerlo en los ajustes del propio motor. No se vuelve a mostrar nunca.
 engines-add-note = Todo lo demás (las mediciones con las que se comprueba, los certificados de hardware) sigue esta versión de la app hasta que lo cambies en los ajustes del propio motor.
-engines-token-refused-shape = Ese no es un token con el que se inicie un nodo de Eidola: tiene de 16 a 1024 caracteres ASCII visibles, sin comas. No se ha guardado nada.
+engines-token-refused-shape = Ese no es un token con el que se inicie un nodo de Eidola: tiene de 16 a 1024 caracteres ASCII visibles. No se ha guardado nada.
 engines-attention-no-token = Sin token
 engines-named = { $name } (tu motor)
 

@@ -35,14 +35,14 @@ pub mod env {
     /// `verified-readonly` (production: a read-only, kernel-verified mount) or
     /// `dev-writable`.
     pub const WEIGHTS_STORAGE: &str = "WEIGHTS_STORAGE";
-    /// The bearer tokens the node accepts: the gateway's, or a few
-    /// comma-separated (each separately revocable, as when rotating the
+    /// The bearer tokens the node accepts: the gateway's, or a few separated
+    /// by whitespace (each separately revocable, as when rotating the
     /// gateway's or giving another caller its own). The name is singular
-    /// because it is a measured deployment's secret name. Secret, so not part of the
-    /// measured configuration [`super::parse_measured`] reads, and never bound
-    /// to it: the tokens keep anyone but the operator's chosen callers from
-    /// spending the node's GPUs, which is the operator's interest, not a
-    /// client's.
+    /// because it is a measured deployment's secret name. Secret, so not part
+    /// of the measured configuration [`super::parse_measured`] reads, and
+    /// never bound to it: the tokens keep anyone but the operator's chosen
+    /// callers from spending the node's GPUs, which is the operator's
+    /// interest, not a client's.
     pub const GATEWAY_TOKEN: &str = "GATEWAY_TOKEN";
     /// Where the node exports its telemetry over OTLP (`eidola-telemetry`), and
     /// the headers that authenticate it. Secrets, so a measured configuration
@@ -2383,14 +2383,14 @@ pub const GATEWAY_TOKEN_MIN_LEN: usize = 16;
 pub const GATEWAY_TOKEN_MAX_LEN: usize = 1024;
 
 /// The shape of a bearer token the node accepts (each token `GATEWAY_TOKEN`
-/// lists): visible ASCII other than a comma (no space, no control character,
-/// no comma), [`GATEWAY_TOKEN_MIN_LEN`] to [`GATEWAY_TOKEN_MAX_LEN`] bytes, so
-/// it travels in an `Authorization` header unchanged and a node's list of
-/// tokens ([`crate::env::list_entries`]) never splits one. The gateway refuses to hold any
-/// other token and the node refuses to boot with one.
+/// lists): visible ASCII (no space, no control character),
+/// [`GATEWAY_TOKEN_MIN_LEN`] to [`GATEWAY_TOKEN_MAX_LEN`] bytes, so it travels
+/// in an `Authorization` header unchanged and a node's whitespace-separated
+/// list ([`crate::env::secret_list_entries`]) never splits one. The gateway
+/// refuses to hold any other token and the node refuses to boot with one.
 pub fn is_gateway_token(token: &str) -> bool {
     (GATEWAY_TOKEN_MIN_LEN..=GATEWAY_TOKEN_MAX_LEN).contains(&token.len())
-        && token.bytes().all(|b| b.is_ascii_graphic() && b != b',')
+        && token.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// The secrets an engine container takes, under its prefix: the callers'
@@ -4097,7 +4097,6 @@ mod tests {
             "has a space in it".to_string(),
             "line\nbreak-token-xx".to_string(),
             "non-ascii-tøken-xx".to_string(),
-            "has,a-comma-in-it".to_string(),
             "a".repeat(GATEWAY_TOKEN_MAX_LEN + 1),
         ] {
             assert!(!is_gateway_token(&bad), "{bad:?}");

@@ -15175,7 +15175,7 @@ impl AppCore {
     /// Set direct engine `backend`'s bearer token: kept beside its row, never
     /// on it, never shown and never carried over the control socket. Refused
     /// for a token outside the shape an engine boots with (16 to 1024 visible
-    /// ASCII characters, no comma), without echoing it. Emits [`Change::Backends`].
+    /// ASCII characters), without echoing it. Emits [`Change::Backends`].
     pub async fn set_engine_token(&self, backend: &str, token: String) -> Result<(), AppError> {
         let token = backends::EngineToken::new(token)?;
         let inner = self.inner.clone();

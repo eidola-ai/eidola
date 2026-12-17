@@ -6,7 +6,7 @@ engines-add-url-hint = 必填：你的節點提供服務的位址。
 engines-add-token = 權杖
 engines-add-token-hint = 你的節點啟動時使用的權杖。可以先留空，稍後在該引擎自己的設定裡填寫。它不會再次顯示。
 engines-add-note = 其餘的一切（用來核對它的度量值、硬體憑證）都沿用此版本應用的設定，直到你在該引擎自己的設定裡更改。
-engines-token-refused-shape = 這不是 Eidola 節點啟動時使用的權杖：權杖由 16 到 1024 個可見 ASCII 字元組成，不含逗號。未儲存任何內容。
+engines-token-refused-shape = 這不是 Eidola 節點啟動時使用的權杖：權杖由 16 到 1024 個可見 ASCII 字元組成。未儲存任何內容。
 engines-attention-no-token = 未設定權杖
 engines-named = { $name }（你的引擎）
 

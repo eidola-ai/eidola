@@ -315,10 +315,11 @@ impl std::fmt::Debug for AuthorizationKey {
 pub struct AuthorizationKeys(Vec<AuthorizationKey>);
 
 impl AuthorizationKeys {
-    /// Parse a list of keys ([`crate::env::list_entries`]), each 64 hex
-    /// digits; an empty list is refused.
+    /// Parse a whitespace-separated list of keys
+    /// ([`crate::env::secret_list_entries`]), each 64 hex digits; an empty
+    /// list is refused.
     pub fn parse(text: &str) -> Result<Self, InvalidKey> {
-        let keys = crate::env::list_entries(text)
+        let keys = crate::env::secret_list_entries(text)
             .map(AuthorizationKey::from_hex)
             .collect::<Result<Vec<_>, _>>()?;
         if keys.is_empty() {
@@ -416,7 +417,7 @@ mod tests {
                 .iter()
                 .map(|fill| hex_lower(&[*fill; 32]))
                 .collect::<Vec<_>>()
-                .join(","),
+                .join(" "),
         )
         .unwrap()
     }
@@ -529,12 +530,12 @@ mod tests {
 
     #[test]
     fn key_lists_parse_strictly_and_ids_name_keys() {
-        assert_eq!(
-            AuthorizationKeys::parse(&format!(" {} ,", hex_lower(&[3; 32])))
-                .unwrap()
-                .len(),
-            1
-        );
+        let (old, new) = (hex_lower(&[3; 32]), hex_lower(&[4; 32]));
+        let len = |text: &str| AuthorizationKeys::parse(text).map(|keys| keys.len());
+        assert_eq!(len(&format!(" {old} \n")).unwrap(), 1);
+        assert_eq!(len(&format!("{old} {new}")).unwrap(), 2);
+        assert!(len(&format!("{old},{new}")).is_err());
+        assert!(len(&format!("{old}, {new}")).is_err());
         assert!(AuthorizationKeys::parse("").is_err());
         assert!(AuthorizationKeys::parse("abcd").is_err());
         assert!(AuthorizationKey::from_hex(&"0".repeat(63)).is_err());
