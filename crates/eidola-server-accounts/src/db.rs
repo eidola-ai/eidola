@@ -10,6 +10,7 @@ use deadpool_postgres::{Object, Pool};
 use uuid::Uuid;
 
 use crate::error::ServerError;
+use crate::telemetry::in_span;
 
 /// Log-safe rendering of a `tokio_postgres` error: its `Display` (a fixed
 /// string per error kind) plus the SQLSTATE when one exists. Never its
@@ -29,9 +30,15 @@ fn failed(what: &str) -> impl FnOnce(tokio_postgres::Error) -> ServerError + '_ 
 /// A request that runs several statements in turn checks out once and passes
 /// the connection along.
 pub async fn checkout(pool: &Pool) -> Result<Object, ServerError> {
-    eidola_billing::connection::checkout(pool)
-        .await
-        .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))
+    in_span(
+        tracing::info_span!("db.checkout", otel.status_code = tracing::field::Empty),
+        async {
+            eidola_billing::connection::checkout(pool)
+                .await
+                .map_err(|e| ServerError::Internal(format!("db pool error: {e}")))
+        },
+    )
+    .await
 }
 
 // --- Accounts ---
@@ -61,33 +68,51 @@ pub async fn insert_account(
     id: Uuid,
     secret_hash: &str,
 ) -> Result<SystemTime, ServerError> {
-    let row = checkout(pool)
-        .await?
-        .query_one(
-            "INSERT INTO account (id, secret_hash) VALUES ($1, $2) RETURNING created_at",
-            &[&id, &secret_hash],
-        )
-        .await
-        .map_err(failed("insert account"))?;
-    Ok(row.get("created_at"))
+    in_span(
+        tracing::info_span!(
+            "db.insert_account",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            let row = checkout(pool)
+                .await?
+                .query_one(
+                    "INSERT INTO account (id, secret_hash) VALUES ($1, $2) RETURNING created_at",
+                    &[&id, &secret_hash],
+                )
+                .await
+                .map_err(failed("insert account"))?;
+            Ok(row.get("created_at"))
+        },
+    )
+    .await
 }
 
 /// Retrieve an account by ID.
 pub async fn get_account_by_id(pool: &Pool, id: Uuid) -> Result<AccountRow, ServerError> {
-    checkout(pool)
-        .await?
-        .query_opt(
-            "SELECT id, secret_hash, stripe_customer_id, billing_state, created_at \
-             FROM account WHERE id = $1",
-            &[&id],
-        )
-        .await
-        .map_err(failed("query account"))?
-        .as_ref()
-        .map(map_account)
-        .ok_or_else(|| ServerError::NotFound {
-            message: "account not found".to_string(),
-        })
+    in_span(
+        tracing::info_span!(
+            "db.get_account_by_id",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            checkout(pool)
+                .await?
+                .query_opt(
+                    "SELECT id, secret_hash, stripe_customer_id, billing_state, created_at \
+                     FROM account WHERE id = $1",
+                    &[&id],
+                )
+                .await
+                .map_err(failed("query account"))?
+                .as_ref()
+                .map(map_account)
+                .ok_or_else(|| ServerError::NotFound {
+                    message: "account not found".to_string(),
+                })
+        },
+    )
+    .await
 }
 
 /// Set the Stripe customer ID on an account (only if currently NULL).
@@ -100,22 +125,33 @@ pub async fn set_stripe_customer_id(
     id: Uuid,
     customer_id: &str,
 ) -> Result<String, ServerError> {
-    let rows_updated = checkout(pool)
-        .await?
-        .execute(
-            "UPDATE account SET stripe_customer_id = $1, updated_at = now() \
-             WHERE id = $2 AND stripe_customer_id IS NULL",
-            &[&customer_id, &id],
-        )
-        .await
-        .map_err(failed("update stripe customer"))?;
-    if rows_updated == 1 {
-        return Ok(customer_id.to_string());
-    }
-    get_account_by_id(pool, id)
-        .await?
-        .stripe_customer_id
-        .ok_or_else(|| ServerError::Internal("failed to set stripe_customer_id".to_string()))
+    in_span(
+        tracing::info_span!(
+            "db.set_stripe_customer_id",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            let rows_updated = checkout(pool)
+                .await?
+                .execute(
+                    "UPDATE account SET stripe_customer_id = $1, updated_at = now() \
+                     WHERE id = $2 AND stripe_customer_id IS NULL",
+                    &[&customer_id, &id],
+                )
+                .await
+                .map_err(failed("update stripe customer"))?;
+            if rows_updated == 1 {
+                return Ok(customer_id.to_string());
+            }
+            get_account_by_id(pool, id)
+                .await?
+                .stripe_customer_id
+                .ok_or_else(|| {
+                    ServerError::Internal("failed to set stripe_customer_id".to_string())
+                })
+        },
+    )
+    .await
 }
 
 // --- Required documents and acceptance ---
@@ -149,32 +185,38 @@ pub async fn record_required_document(
     pool: &Pool,
     doc: &RequiredDocumentRow,
 ) -> Result<RecordRequiredOutcome, ServerError> {
-    let client = checkout(pool).await?;
-    let rows = client
-        .execute(
-            "INSERT INTO required_document_version (document, version, sha256, url) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (document, version) DO NOTHING",
-            &[&doc.document, &doc.version, &doc.sha256, &doc.url],
-        )
-        .await
-        .map_err(failed("record required_document_version"))?;
-    if rows == 1 {
-        return Ok(RecordRequiredOutcome::Recorded);
-    }
-    let stored_sha256: String = client
-        .query_one(
-            "SELECT sha256 FROM required_document_version WHERE document = $1 AND version = $2",
-            &[&doc.document, &doc.version],
-        )
-        .await
-        .map_err(failed("query required_document_version"))?
-        .get("sha256");
-    if stored_sha256 == doc.sha256 {
-        Ok(RecordRequiredOutcome::AlreadyRecorded)
-    } else {
-        Ok(RecordRequiredOutcome::HashConflict { stored_sha256 })
-    }
+    in_span(
+        tracing::info_span!("db.record_required_document", otel.status_code = tracing::field::Empty),
+        async {
+            let client = checkout(pool).await?;
+            let rows = client
+                .execute(
+                    "INSERT INTO required_document_version (document, version, sha256, url) \
+                     VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT (document, version) DO NOTHING",
+                    &[&doc.document, &doc.version, &doc.sha256, &doc.url],
+                )
+                .await
+                .map_err(failed("record required_document_version"))?;
+            if rows == 1 {
+                return Ok(RecordRequiredOutcome::Recorded);
+            }
+            let stored_sha256: String = client
+                .query_one(
+                    "SELECT sha256 FROM required_document_version WHERE document = $1 AND version = $2",
+                    &[&doc.document, &doc.version],
+                )
+                .await
+                .map_err(failed("query required_document_version"))?
+                .get("sha256");
+            if stored_sha256 == doc.sha256 {
+                Ok(RecordRequiredOutcome::AlreadyRecorded)
+            } else {
+                Ok(RecordRequiredOutcome::HashConflict { stored_sha256 })
+            }
+        },
+    )
+    .await
 }
 
 /// The currently required version of every gated document: the highest
@@ -182,23 +224,32 @@ pub async fn record_required_document(
 pub async fn get_required_documents(
     client: &Object,
 ) -> Result<Vec<RequiredDocumentRow>, ServerError> {
-    let rows = client
-        .query(
-            "SELECT DISTINCT ON (document) document, version, sha256, url \
-             FROM required_document_version ORDER BY document, version DESC",
-            &[],
-        )
-        .await
-        .map_err(failed("query required_document_version"))?;
-    Ok(rows
-        .iter()
-        .map(|r| RequiredDocumentRow {
-            document: r.get("document"),
-            version: r.get("version"),
-            sha256: r.get("sha256"),
-            url: r.get("url"),
-        })
-        .collect())
+    in_span(
+        tracing::info_span!(
+            "db.get_required_documents",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            let rows = client
+                .query(
+                    "SELECT DISTINCT ON (document) document, version, sha256, url \
+                     FROM required_document_version ORDER BY document, version DESC",
+                    &[],
+                )
+                .await
+                .map_err(failed("query required_document_version"))?;
+            Ok(rows
+                .iter()
+                .map(|r| RequiredDocumentRow {
+                    document: r.get("document"),
+                    version: r.get("version"),
+                    sha256: r.get("sha256"),
+                    url: r.get("url"),
+                })
+                .collect())
+        },
+    )
+    .await
 }
 
 /// Record acceptance of a document version. Append-only and idempotent:
@@ -210,17 +261,26 @@ pub async fn insert_acceptance(
     version: i64,
     sha256: &str,
 ) -> Result<(), ServerError> {
-    checkout(pool)
-        .await?
-        .execute(
-            "INSERT INTO account_acceptance (account_id, document, version, sha256) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT DO NOTHING",
-            &[&account_id, &document, &version, &sha256],
-        )
-        .await
-        .map_err(failed("insert acceptance"))?;
-    Ok(())
+    in_span(
+        tracing::info_span!(
+            "db.insert_acceptance",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            checkout(pool)
+                .await?
+                .execute(
+                    "INSERT INTO account_acceptance (account_id, document, version, sha256) \
+                     VALUES ($1, $2, $3, $4) \
+                     ON CONFLICT DO NOTHING",
+                    &[&account_id, &document, &version, &sha256],
+                )
+                .await
+                .map_err(failed("insert acceptance"))?;
+            Ok(())
+        },
+    )
+    .await
 }
 
 /// The highest version of each document the account has ever accepted.
@@ -228,18 +288,27 @@ pub async fn get_accepted_versions(
     client: &Object,
     account_id: Uuid,
 ) -> Result<Vec<(String, i64)>, ServerError> {
-    let rows = client
-        .query(
-            "SELECT document, MAX(version) AS version \
-             FROM account_acceptance WHERE account_id = $1 GROUP BY document",
-            &[&account_id],
-        )
-        .await
-        .map_err(failed("query acceptances"))?;
-    Ok(rows
-        .iter()
-        .map(|r| (r.get("document"), r.get("version")))
-        .collect())
+    in_span(
+        tracing::info_span!(
+            "db.get_accepted_versions",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            let rows = client
+                .query(
+                    "SELECT document, MAX(version) AS version \
+                     FROM account_acceptance WHERE account_id = $1 GROUP BY document",
+                    &[&account_id],
+                )
+                .await
+                .map_err(failed("query acceptances"))?;
+            Ok(rows
+                .iter()
+                .map(|r| (r.get("document"), r.get("version")))
+                .collect())
+        },
+    )
+    .await
 }
 
 // --- Credential issuance ---
@@ -269,16 +338,25 @@ pub async fn find_credential_issuance(
     account_id: Uuid,
     idempotency_key: &[u8],
 ) -> Result<Option<StoredIssuance>, ServerError> {
-    Ok(client
-        .query_opt(
-            "SELECT request_digest, issuer_key_id, credits, issuance_id \
-             FROM credential_issuance WHERE account_id = $1 AND idempotency_key = $2",
-            &[&account_id, &idempotency_key],
-        )
-        .await
-        .map_err(failed("credential issuance lookup"))?
-        .as_ref()
-        .map(StoredIssuance::from_row))
+    in_span(
+        tracing::info_span!(
+            "db.find_credential_issuance",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            Ok(client
+                .query_opt(
+                    "SELECT request_digest, issuer_key_id, credits, issuance_id \
+                     FROM credential_issuance WHERE account_id = $1 AND idempotency_key = $2",
+                    &[&account_id, &idempotency_key],
+                )
+                .await
+                .map_err(failed("credential issuance lookup"))?
+                .as_ref()
+                .map(StoredIssuance::from_row))
+        },
+    )
+    .await
 }
 
 /// Where an issuance stands before anything is decided on its behalf: under
@@ -291,26 +369,35 @@ pub async fn resolve_issuance_key(
     idempotency_key: &[u8],
     issuer_key_id: &str,
 ) -> Result<IssuanceKeyState, ServerError> {
-    let row = client
-        .query_one(
-            "SELECT outcome, request_digest, issuer_key_id, credits, issuance_id \
-             FROM resolve_issuance_key($1, $2, $3)",
-            &[&account_id, &idempotency_key, &issuer_key_id],
-        )
-        .await
-        .map_err(failed("credential issuance key check"))?;
-    let outcome: String = row.get("outcome");
-    Ok(match outcome.as_str() {
-        "stored" => IssuanceKeyState::Stored(StoredIssuance::from_row(&row)),
-        "retired" => IssuanceKeyState::Retired,
-        "pending" => IssuanceKeyState::Pending,
-        "issuing" => IssuanceKeyState::Issuing,
-        other => {
-            return Err(ServerError::Internal(format!(
-                "unexpected issuance key outcome {other:?}"
-            )));
-        }
-    })
+    in_span(
+        tracing::info_span!(
+            "db.resolve_issuance_key",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            let row = client
+                .query_one(
+                    "SELECT outcome, request_digest, issuer_key_id, credits, issuance_id \
+                     FROM resolve_issuance_key($1, $2, $3)",
+                    &[&account_id, &idempotency_key, &issuer_key_id],
+                )
+                .await
+                .map_err(failed("credential issuance key check"))?;
+            let outcome: String = row.get("outcome");
+            Ok(match outcome.as_str() {
+                "stored" => IssuanceKeyState::Stored(StoredIssuance::from_row(&row)),
+                "retired" => IssuanceKeyState::Retired,
+                "pending" => IssuanceKeyState::Pending,
+                "issuing" => IssuanceKeyState::Issuing,
+                other => {
+                    return Err(ServerError::Internal(format!(
+                        "unexpected issuance key outcome {other:?}"
+                    )));
+                }
+            })
+        },
+    )
+    .await
 }
 
 /// Debit an account for a credential issuance and store it, once per
@@ -324,16 +411,25 @@ pub async fn record_credential_issuance(
     issuer_key_id: &str,
     credits: i64,
 ) -> Result<IssuanceRecord, ServerError> {
-    eidola_billing::issuance::record_credential_issuance(
-        client,
-        account_id,
-        idempotency_key,
-        request_digest,
-        issuer_key_id,
-        credits,
+    in_span(
+        tracing::info_span!(
+            "db.record_credential_issuance",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            eidola_billing::issuance::record_credential_issuance(
+                client,
+                account_id,
+                idempotency_key,
+                request_digest,
+                issuer_key_id,
+                credits,
+            )
+            .await
+            .map_err(|e| ServerError::Internal(format!("credential issuance debit failed: {e}")))
+        },
     )
     .await
-    .map_err(|e| ServerError::Internal(format!("credential issuance debit failed: {e}")))
 }
 
 /// The domain separator of the issuer key `issuer_key_id` (`ACT-v1:` and the
@@ -342,14 +438,23 @@ pub async fn issuer_key_domain_separator(
     client: &Object,
     issuer_key_id: &str,
 ) -> Result<Option<String>, ServerError> {
-    Ok(client
-        .query_opt(
-            "SELECT domain_separator FROM issuer_key WHERE id = $1",
-            &[&issuer_key_id],
-        )
-        .await
-        .map_err(failed("issuer key lookup"))?
-        .map(|row| row.get("domain_separator")))
+    in_span(
+        tracing::info_span!(
+            "db.issuer_key_domain_separator",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            Ok(client
+                .query_opt(
+                    "SELECT domain_separator FROM issuer_key WHERE id = $1",
+                    &[&issuer_key_id],
+                )
+                .await
+                .map_err(failed("issuer key lookup"))?
+                .map(|row| row.get("domain_separator")))
+        },
+    )
+    .await
 }
 
 /// Delete the stored issuances of every key retired at least
@@ -358,16 +463,25 @@ pub async fn prune_expired_issuances(
     pool: &Pool,
     retain_past_accept: std::time::Duration,
 ) -> Result<i64, ServerError> {
-    let retain_secs = retain_past_accept.as_secs_f64();
-    Ok(checkout(pool)
-        .await?
-        .query_one(
-            "SELECT prune_expired_issuances(make_interval(secs => $1)) AS pruned",
-            &[&retain_secs],
-        )
-        .await
-        .map_err(failed("prune_expired_issuances"))?
-        .get("pruned"))
+    in_span(
+        tracing::info_span!(
+            "db.prune_expired_issuances",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            let retain_secs = retain_past_accept.as_secs_f64();
+            Ok(checkout(pool)
+                .await?
+                .query_one(
+                    "SELECT prune_expired_issuances(make_interval(secs => $1)) AS pruned",
+                    &[&retain_secs],
+                )
+                .await
+                .map_err(failed("prune_expired_issuances"))?
+                .get("pruned"))
+        },
+    )
+    .await
 }
 
 // --- Balances and ledger ---
@@ -393,12 +507,21 @@ FROM balance, debt";
 
 /// Current balance, including the shared billing ledger's outstanding debt.
 pub async fn get_available_balance(pool: &Pool, account_id: Uuid) -> Result<i64, ServerError> {
-    Ok(checkout(pool)
-        .await?
-        .query_one(AVAILABLE_BALANCE, &[&account_id])
-        .await
-        .map_err(failed("balance query"))?
-        .get("balance"))
+    in_span(
+        tracing::info_span!(
+            "db.get_available_balance",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            Ok(checkout(pool)
+                .await?
+                .query_one(AVAILABLE_BALANCE, &[&account_id])
+                .await
+                .map_err(failed("balance query"))?
+                .get("balance"))
+        },
+    )
+    .await
 }
 
 /// A single balance pool row.
@@ -415,33 +538,42 @@ pub async fn get_balance_pools(
     pool: &Pool,
     account_id: Uuid,
 ) -> Result<(i64, Vec<BalancePoolRow>), ServerError> {
-    let total = get_available_balance(pool, account_id).await?;
-    let rows = checkout(pool)
-        .await?
-        .query(
-            "SELECT cl.expires_at, cl.pool_amount, p.kind AS source_reason \
-             FROM (SELECT purchase_id, expires_at, SUM(delta)::bigint AS pool_amount \
-                   FROM (SELECT purchase_id, expires_at, delta FROM credit_ledger \
-                         WHERE account_id = $1 AND expires_at > now() \
-                         UNION ALL \
-                         SELECT purchase_id, expires_at, delta FROM credit_ledger \
-                         WHERE account_id = $1 AND expires_at IS NULL) live \
-                   GROUP BY purchase_id, expires_at HAVING SUM(delta) != 0) cl \
-             LEFT JOIN billing_purchase p ON p.id = cl.purchase_id \
-             ORDER BY cl.expires_at NULLS LAST, cl.purchase_id",
-            &[&account_id],
-        )
-        .await
-        .map_err(failed("balance pools query"))?;
-    let pools = rows
-        .iter()
-        .map(|row| BalancePoolRow {
-            expires_at: row.get("expires_at"),
-            pool_amount: row.get("pool_amount"),
-            source_reason: row.get("source_reason"),
-        })
-        .collect();
-    Ok((total, pools))
+    in_span(
+        tracing::info_span!(
+            "db.get_balance_pools",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            let total = get_available_balance(pool, account_id).await?;
+            let rows = checkout(pool)
+                .await?
+                .query(
+                    "SELECT cl.expires_at, cl.pool_amount, p.kind AS source_reason \
+                     FROM (SELECT purchase_id, expires_at, SUM(delta)::bigint AS pool_amount \
+                           FROM (SELECT purchase_id, expires_at, delta FROM credit_ledger \
+                                 WHERE account_id = $1 AND expires_at > now() \
+                                 UNION ALL \
+                                 SELECT purchase_id, expires_at, delta FROM credit_ledger \
+                                 WHERE account_id = $1 AND expires_at IS NULL) live \
+                           GROUP BY purchase_id, expires_at HAVING SUM(delta) != 0) cl \
+                     LEFT JOIN billing_purchase p ON p.id = cl.purchase_id \
+                     ORDER BY cl.expires_at NULLS LAST, cl.purchase_id",
+                    &[&account_id],
+                )
+                .await
+                .map_err(failed("balance pools query"))?;
+            let pools = rows
+                .iter()
+                .map(|row| BalancePoolRow {
+                    expires_at: row.get("expires_at"),
+                    pool_amount: row.get("pool_amount"),
+                    source_reason: row.get("source_reason"),
+                })
+                .collect();
+            Ok((total, pools))
+        },
+    )
+    .await
 }
 
 /// A single ledger entry row.
@@ -457,15 +589,24 @@ pub struct LedgerEntryRow {
 
 /// Whether a reconciled payment has ever funded this account.
 pub async fn has_stripe_ledger_history(pool: &Pool, account_id: Uuid) -> Result<bool, ServerError> {
-    Ok(checkout(pool)
-        .await?
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM billing_purchase WHERE account_id = $1)",
-            &[&account_id],
-        )
-        .await
-        .map_err(failed("stripe ledger history query"))?
-        .get(0))
+    in_span(
+        tracing::info_span!(
+            "db.has_stripe_ledger_history",
+            otel.status_code = tracing::field::Empty
+        ),
+        async {
+            Ok(checkout(pool)
+                .await?
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM billing_purchase WHERE account_id = $1)",
+                    &[&account_id],
+                )
+                .await
+                .map_err(failed("stripe ledger history query"))?
+                .get(0))
+        },
+    )
+    .await
 }
 
 /// Up to `limit` of an account's ledger entries in `(created_at, id)` order,
@@ -478,54 +619,60 @@ pub async fn get_ledger_page(
     after: Option<Uuid>,
     limit: i64,
 ) -> Result<Option<Vec<LedgerEntryRow>>, ServerError> {
-    let client = checkout(pool).await?;
-    let rows = match after {
-        None => {
-            client
-                .query(
-                    "SELECT id, delta, reason, expires_at, created_at, credential_key_id, \
-                     credential_credits FROM credit_ledger WHERE account_id = $1 \
-                     ORDER BY created_at, id LIMIT $2",
-                    &[&account_id, &limit],
-                )
-                .await
-        }
-        Some(after) => {
-            let Some(anchor) = client
-                .query_opt(
-                    "SELECT created_at FROM credit_ledger WHERE id = $1 AND account_id = $2",
-                    &[&after, &account_id],
-                )
-                .await
-                .map_err(failed("ledger cursor query"))?
-            else {
-                return Ok(None);
-            };
-            let created_at: SystemTime = anchor.get("created_at");
-            client
-                .query(
-                    "SELECT id, delta, reason, expires_at, created_at, credential_key_id, \
-                     credential_credits FROM credit_ledger WHERE account_id = $1 \
-                     AND (created_at, id) > ($2, $3) ORDER BY created_at, id LIMIT $4",
-                    &[&account_id, &created_at, &after, &limit],
-                )
-                .await
-        }
-    }
-    .map_err(failed("ledger query"))?;
-    Ok(Some(
-        rows.iter()
-            .map(|row| LedgerEntryRow {
-                id: row.get("id"),
-                delta: row.get("delta"),
-                reason: row.get("reason"),
-                expires_at: row.get("expires_at"),
-                created_at: row.get("created_at"),
-                credential_key_id: row.get("credential_key_id"),
-                credential_credits: row.get("credential_credits"),
-            })
-            .collect(),
-    ))
+    in_span(
+        tracing::info_span!("db.get_ledger_page", otel.status_code = tracing::field::Empty),
+        async {
+            let client = checkout(pool).await?;
+            let rows = match after {
+                None => {
+                    client
+                        .query(
+                            "SELECT id, delta, reason, expires_at, created_at, credential_key_id, \
+                             credential_credits FROM credit_ledger WHERE account_id = $1 \
+                             ORDER BY created_at, id LIMIT $2",
+                            &[&account_id, &limit],
+                        )
+                        .await
+                }
+                Some(after) => {
+                    let Some(anchor) = client
+                        .query_opt(
+                            "SELECT created_at FROM credit_ledger WHERE id = $1 AND account_id = $2",
+                            &[&after, &account_id],
+                        )
+                        .await
+                        .map_err(failed("ledger cursor query"))?
+                    else {
+                        return Ok(None);
+                    };
+                    let created_at: SystemTime = anchor.get("created_at");
+                    client
+                        .query(
+                            "SELECT id, delta, reason, expires_at, created_at, credential_key_id, \
+                             credential_credits FROM credit_ledger WHERE account_id = $1 \
+                             AND (created_at, id) > ($2, $3) ORDER BY created_at, id LIMIT $4",
+                            &[&account_id, &created_at, &after, &limit],
+                        )
+                        .await
+                }
+            }
+            .map_err(failed("ledger query"))?;
+            Ok(Some(
+                rows.iter()
+                    .map(|row| LedgerEntryRow {
+                        id: row.get("id"),
+                        delta: row.get("delta"),
+                        reason: row.get("reason"),
+                        expires_at: row.get("expires_at"),
+                        created_at: row.get("created_at"),
+                        credential_key_id: row.get("credential_key_id"),
+                        credential_credits: row.get("credential_credits"),
+                    })
+                    .collect(),
+            ))
+        },
+    )
+    .await
 }
 
 /// Keep the pool warm and a serverless Postgres from suspending in quiet

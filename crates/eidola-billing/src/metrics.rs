@@ -18,12 +18,34 @@ use std::time::Duration;
 
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Gauge, Histogram};
+use tracing::Instrument as _;
 
 use crate::service::{BILLING_EVENT_TYPES, LOCAL_JOB_KINDS};
 use crate::store::{Applied, Backlog};
 
 fn meter() -> opentelemetry::metrics::Meter {
     opentelemetry::global::meter("eidola-billing")
+}
+
+/// Runs `call` in `span`, and marks `span` failed when `call` returns an error.
+///
+/// The span is built by the caller and must declare `otel.status_code` as
+/// [`tracing::field::Empty`]: `tracing` records only declared fields. The
+/// status is recorded on that span's own handle, never on
+/// [`tracing::Span::current`], which is the enclosing span whenever the
+/// subscriber's filter turns this one off: a failed query would then fail
+/// the request it ran in. Nothing is logged. The account service's own spans
+/// use it too.
+pub async fn in_span<T, E>(
+    span: tracing::Span,
+    call: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    debug_assert!(span.is_disabled() || span.has_field("otel.status_code"));
+    let result = call.instrument(span.clone()).await;
+    if result.is_err() {
+        span.record("otel.status_code", "error");
+    }
+    result
 }
 
 /// Second-scale buckets for a Stripe call: its client timeout is 30 s. The
