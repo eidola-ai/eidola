@@ -24,7 +24,6 @@ fn hold(body: &mut Value, mode: UnknownMembers) -> Result<(), RequestRefusal> {
 fn a_member_no_route_honors_is_refused_unless_it_changes_nothing() {
     for (key, neutral, honored) in [
         ("n", json!(1), json!(2)),
-        ("seed", json!(null), json!(7)),
         (
             "response_format",
             json!({"type": "text"}),
@@ -314,6 +313,7 @@ fn every_member_of_the_request_is_named_when_refused() {
         "max_completion_tokens",
         "temperature",
         "top_p",
+        "seed",
         "stream",
         "add_generation_prompt",
         "stream_options",
@@ -403,4 +403,65 @@ fn a_reasoning_effort_outside_openais_levels_is_refused_by_the_type() {
     body["reasoning_effort"] = json!("xhigh");
     body["enable_thinking"] = json!(true);
     hold(&mut body, UnknownMembers::Refuse).unwrap();
+}
+
+/// A seed is read on every route: an integer of any size passes the read (an
+/// external backend judges its own), anything else is refused as invalid. On
+/// an Eidola route the shared type holds it to its range; on a local one,
+/// [`local_seed`] holds it to the 32 bits `llama-server` takes, short of the
+/// value it reads as "random".
+#[test]
+fn a_seed_is_held_to_what_the_route_takes() {
+    for seed in [json!(0), json!(7), json!(-1), json!(u64::MAX), Value::Null] {
+        let body = json!({"model": "m", "messages": [], "seed": seed});
+        assert_eq!(read_members(&object(body)).unwrap(), Vec::<String>::new());
+    }
+    for seed in [json!("7"), json!(7.5), json!(true), json!([7])] {
+        let body = json!({"model": "m", "messages": [], "seed": seed});
+        let refusal = read_members(&object(body)).unwrap_err();
+        assert_eq!(
+            (refusal.param.as_str(), refusal.kind),
+            ("seed", RefusalKind::Invalid)
+        );
+    }
+
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    for (seed, ok) in [
+        (json!(0), true),
+        (json!(i64::MAX), true),
+        (json!(-1), false),
+        (json!(i64::MAX as u64 + 1), false),
+    ] {
+        let mut body = built(messages.clone(), None);
+        body["seed"] = seed.clone();
+        match hold(&mut body, UnknownMembers::Refuse) {
+            Ok(()) => assert!(ok, "{seed}"),
+            Err(refusal) => {
+                assert!(!ok, "{seed}: {refusal}");
+                assert_eq!(
+                    (refusal.param.as_str(), refusal.kind),
+                    ("seed", RefusalKind::Invalid)
+                );
+                assert!(!refusal.message.contains(&seed.to_string()), "{refusal}");
+            }
+        }
+    }
+
+    for (seed, ok) in [
+        (None, true),
+        (Some(json!(0)), true),
+        (Some(json!(LOCAL_MAX_SEED)), true),
+        (Some(json!(LOCAL_MAX_SEED + 1)), false),
+        (Some(json!(-1)), false),
+        (Some(json!(i64::MAX)), false),
+    ] {
+        let verdict = local_seed(seed.as_ref());
+        assert_eq!(verdict.is_ok(), ok, "{seed:?}");
+        if let Err(refusal) = verdict {
+            assert_eq!(
+                (refusal.param.as_str(), refusal.kind),
+                ("seed", RefusalKind::Unsupported)
+            );
+        }
+    }
 }
