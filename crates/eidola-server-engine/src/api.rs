@@ -52,6 +52,9 @@ pub struct ValidRequest {
     pub max_completion_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    /// The client's seed (`chat_request::Seed`), or `None` for a fresh random one. The
+    /// struct's `Debug` prints none of its fields.
+    pub seed: Option<u64>,
     pub stop: Vec<String>,
     pub cache_key: Option<CacheKey>,
     /// The final message's field the prompt continues, or `None` for a new assistant
@@ -114,8 +117,12 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
     let stop = req.stop.take().map(|s| s.into_vec()).unwrap_or_default();
     // The strict tree has said all it can: it is dropped before the second parse, so the
     // two trees are never held at once.
-    let (max_completion_tokens, temperature, top_p) =
-        (req.max_completion_tokens, req.temperature, req.top_p);
+    let (max_completion_tokens, temperature, top_p, seed) = (
+        req.max_completion_tokens,
+        req.temperature,
+        req.top_p,
+        req.seed.map(|s| s.get()),
+    );
     let (enable_thinking, reasoning_effort) = (req.enable_thinking, req.reasoning_effort);
     drop(req);
 
@@ -151,6 +158,7 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
         max_completion_tokens,
         temperature,
         top_p,
+        seed,
         stop,
         cache_key,
         continuation,
@@ -210,7 +218,8 @@ mod tests {
         for extra in [
             format!(r#","credentials":[{{"token":"AAAA","refund_key":"{refund_key}"}}]"#),
             r#","credentials":[]"#.to_string(),
-            r#","seed":1"#.to_string(),
+            r#","seed":-1"#.to_string(),
+            r#","n":1"#.to_string(),
             r#","tools":[{"type":"function","function":{"name":"f"},"x":1}]"#.to_string(),
             r#","tools":[{"type":"function","function":{"name":"f","strict":true}}]"#.to_string(),
             r#","stream_options":{"include_usage":true,"x":1}"#.to_string(),
@@ -224,6 +233,16 @@ mod tests {
             &format!(r#"{{"role":"user","content":"hi"}},{call}"#),
         );
         assert!(parse_request(text.as_bytes(), "m").is_err());
+    }
+
+    /// A seed reaches the pipeline as the integer sent; none asks for a random one.
+    #[test]
+    fn a_seed_reaches_the_request() {
+        let req = parse_request(body(r#","seed":9223372036854775807"#).as_bytes(), "m").unwrap();
+        assert_eq!(req.seed, Some(i64::MAX as u64));
+        assert_eq!(parse_request(body("").as_bytes(), "m").unwrap().seed, None);
+        let null = parse_request(body(r#","seed":null"#).as_bytes(), "m").unwrap();
+        assert_eq!(null.seed, None);
     }
 
     /// The shared sampling rule, which the gateway refuses by before any

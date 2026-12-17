@@ -214,3 +214,13 @@ fn shared_draw_acceptance_is_the_interval_overlap() {
         assert!(shared > greedy, "shared {shared:.3}, argmax {greedy:.3}");
     }
 }
+
+/// A request's seed never prints: `Debug` redacts it, whatever the seed.
+#[test]
+fn sampling_params_print_the_seed_redacted() {
+    for seed in [8_675_309, u64::MAX] {
+        let printed = format!("{:?}", SamplingParams::new(0.7, 3, 0.9, 0.1, seed).unwrap());
+        assert!(!printed.contains(&seed.to_string()), "{printed}");
+        assert!(printed.contains("seed: <redacted>"), "{printed}");
+    }
+}

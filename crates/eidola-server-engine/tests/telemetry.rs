@@ -292,3 +292,80 @@ async fn the_instruments_export_what_the_node_observes() {
     );
     provider.shutdown().unwrap();
 }
+
+/// A writer the node's log lines are captured into.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A request's seed reaches no log line, no exported metric and no refusal: answered,
+/// refused after its seed was read, or refused for the seed itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seed_reaches_no_log_metric_or_refusal() {
+    const SEED: u64 = 7_314_159_265_358_979_323;
+    let seed = SEED.to_string();
+    let logs = Captured::default();
+    let writer = logs.clone();
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish(),
+    )
+    .unwrap();
+    let node = TestNode::start(&[]).await;
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let provider = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_reader(
+            opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone())
+                .with_interval(Duration::from_secs(3600))
+                .build(),
+        )
+        .build();
+    node.telemetry
+        .register(&opentelemetry::metrics::MeterProvider::meter(
+            &provider, "test",
+        ));
+
+    let mut seeded = request("hi", 4);
+    seeded["temperature"] = 1.0.into();
+    seeded["seed"] = SEED.into();
+    let (status, v) = node.chat_json(&seeded).await;
+    assert_eq!(status, 200, "{v}");
+    let mut streamed = seeded.clone();
+    streamed["stream"] = true.into();
+    let events = node.chat_stream(&streamed).await;
+    assert!(!events.concat().contains(&seed));
+
+    let mut refused = seeded.clone();
+    refused["stop"] = serde_json::json!(["a", "b", "c", "d", "e"]);
+    let (status, v) = node.chat_json(&refused).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(!v.to_string().contains(&seed), "{v}");
+    let mut negative = request("hi", 4);
+    negative["seed"] = serde_json::json!(-(SEED as i64));
+    let (status, v) = node.chat_json(&negative).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(!v.to_string().contains(&seed), "{v}");
+
+    provider.force_flush().unwrap();
+    let exported = format!("{:?}", exporter.get_finished_metrics().unwrap());
+    assert!(
+        exported.contains("engine.node.requests"),
+        "metrics were exported"
+    );
+    assert!(!exported.contains(&seed), "{exported}");
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    assert!(!logged.is_empty(), "the node logged its lifecycle");
+    assert!(!logged.contains(&seed), "{logged}");
+    provider.shutdown().unwrap();
+}

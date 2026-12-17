@@ -761,6 +761,16 @@
               }
             ]
           },
+          "seed": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The sampler's seed: an integer from 0 to 2^63 − 1. Without one, each\nrequest draws a fresh random seed. The same request with the same seed,\nto the same pinned model on the same executor, is answered with the\nsame tokens, however busy the engine is; executors of one model agree\nonly within their numeric tolerance. A continuation sent with the same\nseed draws where the uninterrupted answer would have. At temperature 0\nthe seed changes nothing. See [`Seed`].",
+            "maximum": 9223372036854775807,
+            "minimum": 0
+          },
           "stop": {
             "oneOf": [
               {

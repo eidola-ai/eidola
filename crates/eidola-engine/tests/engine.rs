@@ -1656,3 +1656,89 @@ fn drafts_shed_for_a_request_that_stays_waiting_are_restored() {
     );
     assert_eq!(outputs[1], outputs[0]);
 }
+
+/// What a seed promises across requests: a request continuing a sampled answer cut
+/// short (its prompt the first prompt followed by the tokens generated so far), sent
+/// with the same seed, draws each token at the position the uninterrupted answer drew
+/// it, and so generates exactly that answer's remainder: with or without drafting,
+/// from a cached prefix or not. Another seed answers differently.
+#[test]
+fn a_seeded_continuation_reproduces_the_uninterrupted_answer() {
+    for spec_on in [false, true] {
+        let mut h = Harness::new(small_spec(512), sched(spec_on), MockConfig::default());
+        let mut rng = TestRng(11);
+        let mut differs = 0;
+        let mut id = 0;
+        for case in 0..16u64 {
+            let prompt = rng.var_tokens(3, 30, 32);
+            let seed = 7 + case * 1_000_003;
+            let p = SamplingParams::new(0.9, 0, 0.95, 0.0, seed).unwrap();
+            let cache = || {
+                if case % 2 == 0 {
+                    CacheScope::Keyed(salt(case as u8))
+                } else {
+                    CacheScope::Private
+                }
+            };
+            id += 1;
+            let whole = id;
+            h.submit(request(whole, prompt.clone(), p, 24, cache()));
+            h.run();
+            assert_eq!(h.outputs[&whole], h.expected(&prompt, &p, 24, &[]));
+            let cut = 1 + (case as usize % 20);
+            let mut continued = prompt.clone();
+            continued.extend(&h.outputs[&whole][..cut]);
+            for (seed, same) in [(seed, true), (seed + 1, false)] {
+                id += 1;
+                h.submit(request(
+                    id,
+                    continued.clone(),
+                    p.with_seed(seed),
+                    24 - cut as u32,
+                    cache(),
+                ));
+                h.run();
+                let rest = &h.outputs[&whole][cut..];
+                if same {
+                    assert_eq!(&h.outputs[&id][..], rest, "case {case}, spec {spec_on}");
+                } else if h.outputs[&id][..] != *rest {
+                    differs += 1;
+                }
+            }
+        }
+        assert!(differs > 0, "another seed must answer differently");
+    }
+}
+
+/// A sampled request preempted (and recomputed) while drafting draws the tokens an
+/// uninterrupted, undrafted run of the same seed draws.
+#[test]
+fn seeded_sampling_survives_preemption_while_drafting() {
+    let mut h = Harness::new(small_spec(41), sched(true), MockConfig::default());
+    let mut rng = TestRng(12);
+    let mut cases = Vec::new();
+    for id in 0..24u64 {
+        let prompt = rng.var_tokens(5, 25, 32);
+        let p = SamplingParams::new(0.8, 6, 0.9, 0.0, 31 * id + 5).unwrap();
+        cases.push((prompt.clone(), p));
+        h.submit(request(
+            id,
+            prompt,
+            p,
+            50,
+            CacheScope::Keyed(salt(id as u8)),
+        ));
+    }
+    h.run();
+    assert!(
+        h.eng.stats().preemptions > 0,
+        "workload must force preemption"
+    );
+    for (id, (prompt, p)) in cases.iter().enumerate() {
+        assert_eq!(
+            h.outputs[&(id as u64)],
+            h.expected(prompt, p, 50, &[]),
+            "request {id}"
+        );
+    }
+}

@@ -78,13 +78,28 @@
 /// * `top_k`: any; 0 disables.
 /// * `top_p`: in `(0, 1]`; 1 disables.
 /// * `min_p`: in `[0, 1]`; 0 disables.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// `Debug` prints the seed redacted: it is the request's own (a client's, or a fresh
+/// random one), and a log line must not carry it.
+#[derive(Clone, Copy, PartialEq)]
 pub struct SamplingParams {
     temperature: f32,
     top_k: u32,
     top_p: f32,
     min_p: f32,
     seed: u64,
+}
+
+impl std::fmt::Debug for SamplingParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SamplingParams")
+            .field("temperature", &self.temperature)
+            .field("top_k", &self.top_k)
+            .field("top_p", &self.top_p)
+            .field("min_p", &self.min_p)
+            .field("seed", &format_args!("<redacted>"))
+            .finish()
+    }
 }
 
 /// Sampling parameters outside the ranges [`SamplingParams`] documents.

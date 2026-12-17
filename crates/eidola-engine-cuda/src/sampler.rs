@@ -9,9 +9,10 @@ use crate::launch::dptr;
 use crate::module::{Kernel, KernelModule};
 use crate::{CudaError, Gpu, Result, launch, narrow};
 
-/// One row's sampling parameters as the kernels read them (`EidolaSampleRow`).
+/// One row's sampling parameters as the kernels read them (`EidolaSampleRow`). `Debug`
+/// prints the seed redacted, as `SamplingParams`'s does.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub struct SampleRow {
     pub temperature: f32,
     pub top_k: u32,
@@ -26,6 +27,20 @@ pub struct SampleRow {
 }
 
 const _: () = assert!(std::mem::size_of::<SampleRow>() == 32);
+
+impl std::fmt::Debug for SampleRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SampleRow")
+            .field("temperature", &self.temperature)
+            .field("top_k", &self.top_k)
+            .field("top_p", &self.top_p)
+            .field("min_p", &self.min_p)
+            .field("seed", &format_args!("<redacted>"))
+            .field("position", &self.position)
+            .field("logit_row", &self.logit_row)
+            .finish()
+    }
+}
 
 // SAFETY: plain `repr(C)` data with the kernel's layout; all-zero bits are a
 // valid (greedy) row.
