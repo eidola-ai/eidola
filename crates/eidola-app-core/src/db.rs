@@ -3830,7 +3830,9 @@ pub async fn continuation_source(
 
 /// The request body the Record keeps for the chat completion that produced
 /// `action_id` — the generation's own request row, the last one when there is
-/// more than one. `None` when there is none.
+/// more than one. `None` when there is none. A completion's path is its
+/// backend's base URL's path, if any, then `/v1/chat/completions`, so it is
+/// matched by that suffix.
 pub async fn generation_request_body(
     conn: &Connection,
     action_id: &str,
@@ -3838,7 +3840,7 @@ pub async fn generation_request_body(
     let mut rows = conn
         .query(
             "SELECT request_body FROM request \
-             WHERE action_id = ?1 AND path = '/v1/chat/completions' \
+             WHERE action_id = ?1 AND path LIKE '%/v1/chat/completions' \
                AND request_body IS NOT NULL \
              ORDER BY request_at DESC, id DESC LIMIT 1",
             [Value::Text(action_id.to_string())],
@@ -13999,6 +14001,30 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    /// A completion's row is found whatever path prefix its backend's base
+    /// URL has: the Record keeps the path the request went to.
+    #[tokio::test]
+    async fn a_generations_request_is_found_under_a_path_prefix() {
+        let db = open_memory_fresh().await;
+        let conn = db.connect().unwrap();
+        seed_record_fixture(&conn).await;
+        let body = b"{\"model\":\"gemma4-31b\"}".to_vec();
+        for (path, found) in [
+            ("/v1/chat/completions", true),
+            ("/eidola/v1/chat/completions", true),
+            ("/v1/models", false),
+        ] {
+            conn.execute(
+                "UPDATE request SET path = ?1 WHERE id = 'req-chat'",
+                [Value::Text(path.to_string())],
+            )
+            .await
+            .unwrap();
+            let kept = generation_request_body(&conn, "act-1").await.unwrap();
+            assert_eq!(kept, found.then(|| body.clone()), "{path}");
+        }
     }
 
     #[tokio::test]
