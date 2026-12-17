@@ -1203,10 +1203,17 @@ fn a_stalled_gateway_delays_no_other_gateways_provisioning() {
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert!(
-            mock_a.issuance_requests() > 1,
-            "the seeded gateway's pass ran too"
-        );
+        // The seeded gateway's pass runs too, on its own times: each of its
+        // requests is recorded before it leaves, so it may reach its stalled
+        // issuance just after the other gateway's top-up landed.
+        let started = std::time::Instant::now();
+        while mock_a.issuance_requests() <= 1 {
+            assert!(
+                started.elapsed() < stall / 2,
+                "the seeded gateway's pass ran too"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     });
 }
 
