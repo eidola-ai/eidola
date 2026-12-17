@@ -131,12 +131,11 @@ pub fn run_with(opts: LaunchOptions) {
     // frame a panic cannot unwind through, so a refusal the app understands
     // perfectly well (`DatabaseInUse`) ended as SIGABRT and a macOS crash
     // report. See [`crate::startup`].
-    let app_core = match stores::open_app_core() {
-        Ok(core) => core,
-        // The locale is resolved here rather than inside the reporter so the
-        // pure read happens once, on the path that needs it.
-        Err(e) => startup::report_and_exit(startup::locale(), &e),
-    };
+    let dirs = eidola_app_core::config::ProfileDirs::resolve(opts.profile_dir.as_deref())
+        .unwrap_or_else(|e| startup::report_and_exit(startup::locale(None), &e));
+    let app_core = stores::open_app_core(&dirs)
+        .unwrap_or_else(|e| startup::report_and_exit(startup::locale(Some(&dirs.config)), &e));
+    let relaunch_args = opts.relaunch_args(dirs.root);
 
     let application = gpui_platform::application()
         .with_assets(Assets)
@@ -144,7 +143,7 @@ pub fn run_with(opts: LaunchOptions) {
         // `cfg!`: on Linux this is a launch-mode decision (a `--windowless`
         // service must survive a visiting window closing), which no upstream
         // default can make for us.
-        .with_quit_mode(lifecycle::quit_mode(opts));
+        .with_quit_mode(lifecycle::quit_mode(&opts));
 
     // macOS reactivation (Dock icon, Spotlight relaunch of the running app,
     // a second `open -a Eidola`): focus a window, or open the Library when
@@ -158,7 +157,7 @@ pub fn run_with(opts: LaunchOptions) {
 
     application.run(move |cx: &mut App| {
         gpui_component::init(cx);
-        install_host_services(cx);
+        install_host_services_with_args(cx, relaunch_args);
         // `chrome.rs` draws this app's client-side decorations; gpui-component's
         // window border would stack a second set under them. On a
         // server-decorated window (every macOS window) that border is a
@@ -321,7 +320,7 @@ pub fn run_with(opts: LaunchOptions) {
         // the status menu dispatches them; before any window opens, because
         // `base_window_options` asks it to assert `Regular`. A windowless
         // macOS launch gets one too — that is exactly the toolbar-app shape.
-        status_item::install(&stores, opts, cx);
+        status_item::install(&stores, &opts, cx);
 
         // Windowless: the process *is* the app — no window at launch, no
         // foreground activation, and (per `lifecycle::quit_mode`) nothing
@@ -1251,17 +1250,15 @@ fn open_settings_window(cx: &mut App) {
 
 /// Install desktop navigation for the shared space UI (also used by UI harnesses).
 pub fn install_host_services(cx: &mut App) {
+    install_host_services_with_args(cx, Vec::new());
+}
+
+fn install_host_services_with_args(cx: &mut App, relaunch_args: Vec<String>) {
     cx.set_global(eidola_gui_common::host::HostServices {
         open_space: std::rc::Rc::new(open_space_window),
         raise_space: std::rc::Rc::new(raise_space_window),
         open_record: std::rc::Rc::new(open_record_request),
         open_url: std::rc::Rc::new(|cx, url| cx.open_url(&url)),
-        relaunch_args: std::rc::Rc::new(|| {
-            if lifecycle::LaunchOptions::from_env().windowless {
-                vec!["--windowless".into()]
-            } else {
-                vec![]
-            }
-        }),
+        relaunch_args: std::rc::Rc::new(move || relaunch_args.clone()),
     });
 }

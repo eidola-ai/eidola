@@ -64,9 +64,9 @@ pub fn dialog_text(locale: &str, error: &AppError) -> (SharedString, String) {
 /// resolve is not an error to report on top of an error: it simply leaves the
 /// system's own languages to decide, which is what "no stored preference"
 /// already means.
-pub fn locale() -> &'static str {
-    let stored = eidola_app_core::config::default_config_path()
-        .map(|path| eidola_app_core::config::Config::load_from(&path))
+pub fn locale(config_dir: Option<&std::path::Path>) -> &'static str {
+    let stored = config_dir
+        .map(|dir| eidola_app_core::config::Config::load_from(&dir.join("config.toml")))
         .and_then(|config| config.language().map(str::to_string));
     crate::i18n::resolve(stored.as_deref(), &crate::i18n::system_preferred())
 }

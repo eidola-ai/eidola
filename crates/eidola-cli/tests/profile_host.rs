@@ -13,42 +13,145 @@ impl Drop for Owner {
     }
 }
 
+fn cli(home: &std::path::Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidola"));
+    cmd.env_remove("EIDOLA_PROFILE_DIR")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_DATA_HOME", home.join("data"));
+    cmd
+}
+
+fn success(out: Output) -> String {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+impl Owner {
+    fn start(command: impl Fn() -> Command) -> Self {
+        let mut owner = Owner(
+            command()
+                .arg("serve")
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !command()
+            .args(["proxy", "status"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+        {
+            assert!(owner.0.try_wait().unwrap().is_none());
+            assert!(Instant::now() < deadline, "owner did not become ready");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        owner
+    }
+}
+
+#[test]
+fn development_and_default_profiles_can_run_side_by_side() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let root = home.path().join("dev profile");
+    let default = || cli(home.path());
+    let dev = || {
+        let mut cmd = default();
+        cmd.env("EIDOLA_PROFILE_DIR", &root);
+        cmd
+    };
+
+    let _personal = Owner::start(default);
+    let status = ["proxy", "status"];
+    // A missing owner must not fall through to the running default profile.
+    assert!(!dev().args(status).output().unwrap().status.success());
+    assert!(!root.exists());
+
+    // Offline admin by flag, read back by environment. Both the preferences
+    // file and the database must come from the selected profile.
+    std::fs::create_dir_all(root.join("config")).unwrap();
+    std::fs::write(root.join("config/config.toml"), "default_template = 'dev'").unwrap();
+    success(
+        default()
+            .env("EIDOLA_PROFILE_DIR", home.path().join("unused"))
+            .arg("--profile-dir")
+            .arg(&root)
+            .args(["configure", "--base-url", "https://dev.example"])
+            .output()
+            .unwrap(),
+    );
+    assert!(!home.path().join("unused").exists());
+    let summary = success(dev().output().unwrap());
+    assert!(summary.contains(&format!(
+        "config path: {:?}",
+        root.join("config/config.toml")
+    )));
+    assert!(summary.contains(&format!("database path: {:?}", root.join("data/eidola.db"))));
+    assert!(summary.contains("default_template: dev"), "{summary}");
+    assert!(
+        summary.contains("base_url: https://dev.example"),
+        "{summary}"
+    );
+    assert!(root.join("data/eidola.db").is_file());
+
+    let _development = Owner::start(dev);
+    assert!(root.join("data/eidola.sock").exists());
+    assert!(
+        !dev().output().unwrap().status.success(),
+        "same profile is locked"
+    );
+    success(
+        default()
+            .args(["proxy", "configure", "--port", "24001", "--profile-dir"])
+            .arg(&root)
+            .output()
+            .unwrap(),
+    );
+    assert!(success(dev().args(status).output().unwrap()).contains("port 24001"));
+    assert!(!success(default().args(status).output().unwrap()).contains("port 24001"));
+}
+
+#[test]
+fn invalid_profile_selection_never_opens_the_default() {
+    use std::os::unix::ffi::OsStrExt;
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    for invalid in [
+        "".as_ref(),
+        "relative".as_ref(),
+        std::ffi::OsStr::from_bytes(b"/bad\xff"),
+    ] {
+        let out = cli(home.path())
+            .env("EIDOLA_PROFILE_DIR", invalid)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("EIDOLA_PROFILE_DIR"));
+    }
+    let out = cli(home.path())
+        .args(["--profile-dir", "relative"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("absolute path"));
+    assert_eq!(home.path().read_dir().unwrap().count(), 0);
+}
+
 #[test]
 fn resident_owner_controls_binding_and_key_lifetime() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
-    let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidola"));
-        cmd.env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path().join("config"))
-            .env("XDG_DATA_HOME", home.path().join("data"));
-        cmd
-    };
+    let command = || cli(home.path());
     let output = |args: &[&str]| command().args(args).output().unwrap();
-    let success = |out: Output| {
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    };
     let before = output(&["proxy", "status"]);
     assert!(!before.status.success());
     assert!(String::from_utf8_lossy(&before.stderr).contains("eidola serve"));
     assert_eq!(home.path().read_dir().unwrap().count(), 0);
-    let mut owner = Owner(
-        command()
-            .arg("serve")
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !output(&["proxy", "status"]).status.success() {
-        assert!(owner.0.try_wait().unwrap().is_none());
-        assert!(Instant::now() < deadline, "owner did not become ready");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let mut owner = Owner::start(command);
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupied.local_addr().unwrap().port().to_string();
     success(output(&["proxy", "configure", "--port", &port]));
@@ -159,22 +262,8 @@ fn a_stop_signal_lets_a_running_completion_finish() {
     use std::io::{Read, Write};
 
     let home = tempfile::tempdir_in("/tmp").unwrap();
-    let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidola"));
-        cmd.env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path().join("config"))
-            .env("XDG_DATA_HOME", home.path().join("data"));
-        cmd
-    };
+    let command = || cli(home.path());
     let output = |args: &[&str]| command().args(args).output().unwrap();
-    let success = |out: Output| {
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    };
     let (opened_tx, opened) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
     let upstream = held_upstream(opened_tx, release_rx);
@@ -183,20 +272,7 @@ fn a_stop_signal_lets_a_running_completion_finish() {
         "backend", "add", "openai", "acme", "--url", &url, "--models", "m",
     ]));
 
-    let mut owner = Owner(
-        command()
-            .arg("serve")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !output(&["proxy", "status"]).status.success() {
-        assert!(owner.0.try_wait().unwrap().is_none());
-        assert!(Instant::now() < deadline, "owner did not become ready");
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let mut owner = Owner::start(command);
     let port = {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         free.local_addr().unwrap().port().to_string()
