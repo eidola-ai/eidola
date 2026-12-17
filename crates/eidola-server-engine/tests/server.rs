@@ -1434,9 +1434,12 @@ async fn live_requests_hold_no_preparation_slot() {
         "no admitted request holds a preparation slot"
     );
     drop(streams);
-    node.wait_for(Duration::from_secs(20), |s| s.in_engine == 0)
-        .await;
-    assert_eq!(node.admission.in_flight(), 0);
+    // Worker stats and HTTP response guards retire independently. The
+    // admission permit lives until the last owner on either side drops.
+    node.wait_for(Duration::from_secs(20), |s| {
+        s.in_engine == 0 && node.admission.in_flight() == 0
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

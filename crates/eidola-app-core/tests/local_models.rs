@@ -1526,15 +1526,14 @@ fn the_supervisors_shutdown_arm_emits_nothing() {
             let core = core.clone();
             async move { core.load_local_model("sleeper@local".into()).await }
         });
-        // Wait until the engine is registered and warming.
+        // Loading becomes visible at reservation, before the load emits
+        // LocalModels. The supervisor reaches spawn only after that emit.
         wait_for_state(&core, |s| {
-            s.models
-                .iter()
-                .any(|m| m.slug == "sleeper" && matches!(m.status, LocalModelStatus::Loading))
+            core.test_engine_spawn_count() == 1
+                && s.models
+                    .iter()
+                    .any(|m| m.slug == "sleeper" && matches!(m.status, LocalModelStatus::Loading))
         });
-
-        // Subscribe *after* the load's own emissions, so anything we see is
-        // the shutdown path's.
         let mut rx = core.subscribe_changes();
         assert_eq!(
             core.shutdown_engines(),
@@ -1576,10 +1575,15 @@ fn the_supervisors_shutdown_arm_emits_nothing() {
 /// and never answers, with a sleeping fake engine already configured: every
 /// `/health` probe hangs for as long as the test cares to watch.
 ///
-/// The returned runtime owns the proxy and must outlive the core.
+/// The returned runtime owns the proxy and must outlive the core. The
+/// receiver reports when a probe has actually reached this proxy.
 fn core_with_a_hanging_health_endpoint(
     dir: &std::path::Path,
-) -> (std::sync::Arc<AppCore>, tokio::runtime::Runtime) {
+) -> (
+    std::sync::Arc<AppCore>,
+    tokio::runtime::Runtime,
+    std::sync::mpsc::Receiver<()>,
+) {
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
 
     // A listener that accepts and never responds. Sockets are held so the
@@ -1589,10 +1593,12 @@ fn core_with_a_hanging_health_endpoint(
         .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
         .unwrap();
     let proxy_port = listener.local_addr().unwrap().port();
+    let (accepted, probes) = std::sync::mpsc::channel();
     rt.spawn(async move {
         let mut held = Vec::new();
         while let Ok((sock, _)) = listener.accept().await {
             held.push(sock);
+            let _ = accepted.send(());
         }
     });
 
@@ -1608,26 +1614,22 @@ fn core_with_a_hanging_health_endpoint(
     store_model(&core, &models_dir, "sleeper.gguf");
     core.set_llama_server_path(Some(write_sleeping_engine(dir)))
         .unwrap();
-    (std::sync::Arc::new(core), rt)
+    (std::sync::Arc::new(core), rt, probes)
 }
 
 #[test]
 fn a_hanging_health_probe_does_not_swallow_the_shutdown_signal() {
     run(|| {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (core, rt) = core_with_a_hanging_health_endpoint(dir.path());
+        let (core, rt, probes) = core_with_a_hanging_health_endpoint(dir.path());
 
         let handle = core.runtime().spawn({
             let core = core.clone();
             async move { core.load_local_model("sleeper@local".into()).await }
         });
-        wait_for_state(&core, |s| {
-            s.models
-                .iter()
-                .any(|m| m.slug == "sleeper" && matches!(m.status, LocalModelStatus::Loading))
-        });
-        // Give the loop time to enter a probe and hang in it.
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        probes
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the supervisor must be inside the hanging probe before shutdown");
 
         assert_eq!(core.shutdown_engines(), 1);
         let outcome = core
@@ -1658,7 +1660,7 @@ fn a_hanging_health_probe_does_not_swallow_the_shutdown_signal() {
 fn a_hanging_health_probe_still_hits_the_readiness_deadline() {
     run(|| {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (core, rt) = core_with_a_hanging_health_endpoint(dir.path());
+        let (core, rt, _probes) = core_with_a_hanging_health_endpoint(dir.path());
         core.test_set_engine_ready_timeout(std::time::Duration::from_millis(1500));
 
         let handle = core.runtime().spawn({

@@ -3142,6 +3142,18 @@ mod tests {
     /// cost growing with the square of the document takes 256).
     #[test]
     fn a_keystroke_costs_time_linear_in_the_document() {
+        // A short edit can fit between preemptions while every long edit
+        // gets interrupted. Charge this synchronous update only for CPU
+        // time on this thread, excluding other tests running in parallel.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let now = || {
+            use rustix::time::{ClockId, clock_gettime};
+            let time = clock_gettime(ClockId::ThreadCPUTime);
+            std::time::Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let now = std::time::Instant::now;
+
         type Shape = fn(usize) -> String;
         let shapes: [(&str, Shape); 6] = [
             ("fenced code", |n| "```\ncode\n```\n\n".repeat(n)),
@@ -3161,9 +3173,9 @@ mod tests {
                 let state = st(&src, src.len() / 2);
                 (0..5)
                     .map(|_| {
-                        let start = std::time::Instant::now();
+                        let start = now();
                         update(state.clone(), EditorEvent::InsertText("x".into()));
-                        start.elapsed()
+                        now() - start
                     })
                     .min()
                     .unwrap()
