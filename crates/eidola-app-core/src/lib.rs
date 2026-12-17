@@ -19693,11 +19693,19 @@ impl TurnPrep {
     /// neither a post nor authored by a participant, and a fake header would
     /// invite the model to address it as one. The assistant message keeps its
     /// own content verbatim too, because the follow-up request must present
-    /// the exact call objects the model emitted.
+    /// the exact call objects the model emitted — on an Eidola route, as far
+    /// as its request type names them: the gateway refuses a member it does
+    /// not, so any other is dropped before the request is priced.
     fn append_tool_round_messages(&mut self, calls: &[ParsedToolCall], outcomes: &[ToolOutcome]) {
-        self.messages.push(assistant_tool_call_message(
-            calls.iter().map(|c| c.raw.clone()).collect(),
-        ));
+        let mut assistant =
+            assistant_tool_call_message(calls.iter().map(|c| c.raw.clone()).collect());
+        if !self.plain_route {
+            let _ = eidola_common::chat_request::prune_message(
+                &mut assistant,
+                eidola_common::chat_request::UnknownMember::Drop,
+            );
+        }
+        self.messages.push(assistant);
         for outcome in outcomes {
             self.messages
                 .push(tool_result_message(&outcome.call_id, &outcome.content));

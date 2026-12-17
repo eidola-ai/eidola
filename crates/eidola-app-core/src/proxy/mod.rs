@@ -74,6 +74,7 @@
 //! declare the cached prefix its lineage's earlier answers left. See
 //! [`crate::proxy_cache`] and [`route`].
 
+pub mod contract;
 pub mod http;
 pub mod listener;
 pub mod route;

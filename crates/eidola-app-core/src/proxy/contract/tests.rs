@@ -1,0 +1,335 @@
+use super::*;
+use serde_json::json;
+
+const LIMIT: usize = eidola_common::engine_protocol::GATEWAY_MAX_REQUEST_BODY_BYTES;
+
+fn object(v: Value) -> Map<String, Value> {
+    v.as_object().expect("an object").clone()
+}
+
+/// The body the proxy builds around `messages` and `tools`.
+fn built(messages: Value, tools: Option<Value>) -> Value {
+    let messages = messages.as_array().unwrap().clone();
+    let tools = tools
+        .map(|t| t.as_array().unwrap().clone())
+        .unwrap_or_default();
+    eidola_common::chat_completion_request_body("m", &messages, 64, &tools, true, false, None, None)
+}
+
+fn hold(body: &mut Value, mode: UnknownMembers) -> Result<(), RequestRefusal> {
+    hold_to_contract(body, mode, LIMIT, true)
+}
+
+#[test]
+fn a_member_no_route_honors_is_refused_unless_it_changes_nothing() {
+    for (key, neutral, honored) in [
+        ("n", json!(1), json!(2)),
+        ("seed", json!(null), json!(7)),
+        (
+            "response_format",
+            json!({"type": "text"}),
+            json!({"type": "json_object"}),
+        ),
+        ("logprobs", json!(false), json!(true)),
+        ("presence_penalty", json!(0), json!(0.5)),
+        ("frequency_penalty", json!(0.0), json!(1)),
+        ("logit_bias", json!({}), json!({"50256": -100})),
+        ("functions", json!([]), json!([{"name": "f"}])),
+        ("function_call", json!("auto"), json!({"name": "f"})),
+    ] {
+        let mut body = json!({"model": "m", "messages": []});
+        body[key] = neutral;
+        assert_eq!(
+            read_members(&object(body.clone())).unwrap(),
+            Vec::<String>::new(),
+            "{key}"
+        );
+        body[key] = honored;
+        let refusal = read_members(&object(body)).unwrap_err();
+        assert_eq!(refusal.param, key);
+        assert_eq!(refusal.kind.code(), "unsupported_value");
+    }
+}
+
+#[test]
+fn unknown_members_are_listed_unless_they_say_nothing() {
+    let body = object(json!({
+        "model": "m", "messages": [], "user": "u", "metadata": {}, "store": null,
+        "cache_key": "k", "credentials": [{"token": "t"}], "x_extra": 1,
+        "stream_options": {"include_usage": true, "continuous_usage_stats": true},
+    }));
+    let unknown = read_members(&body).unwrap();
+    // In the body's order, which `serde_json`'s map keeps or sorts by the
+    // features the build unifies.
+    let mut listed = unknown.clone();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            "cache_key",
+            "credentials",
+            "stream_options.continuous_usage_stats",
+            "user",
+            "x_extra"
+        ]
+    );
+    assert!(refuse_unknown(&unknown, UnknownMembers::Drop).is_ok());
+    let refusal = refuse_unknown(&unknown, UnknownMembers::Refuse).unwrap_err();
+    assert_eq!(
+        (refusal.param.as_str(), refusal.kind.code()),
+        (unknown[0].as_str(), "unsupported_value")
+    );
+}
+
+/// A member name too long to quote is refused by the path holding it, and
+/// a value the reader quotes is quoted in part.
+#[test]
+fn a_long_member_name_is_never_quoted() {
+    let long = "k".repeat(65);
+    let unknown = read_members(&object(
+        json!({"model": "m", "messages": [], long.clone(): 1}),
+    ))
+    .unwrap();
+    let refusal = refuse_unknown(&unknown, UnknownMembers::Refuse).unwrap_err();
+    assert_eq!(refusal.param, "");
+    assert!(!refusal.to_string().contains(&long));
+    let mut body = built(
+        json!([{"role": "user", "content": "q", long.clone(): 1}]),
+        None,
+    );
+    let refusal = hold(&mut body, UnknownMembers::Refuse).unwrap_err();
+    assert_eq!(refusal.param, "messages[0]");
+    let mut body = built(
+        json!([{"role": "user", "content": "q", &long[..64]: 1}]),
+        None,
+    );
+    let refusal = hold(&mut body, UnknownMembers::Refuse).unwrap_err();
+    assert_eq!(refusal.param, format!("messages[0].{}", &long[..64]));
+    let role = "r".repeat(4096);
+    let mut body = built(json!([{"role": role.clone(), "content": "q"}]), None);
+    let refusal = hold(&mut body, UnknownMembers::Drop).unwrap_err();
+    assert_eq!(refusal.param, "messages[0]");
+    assert!(refusal.to_string().len() < 400, "{refusal}");
+}
+
+#[test]
+fn the_members_the_proxy_reads_are_typed() {
+    for (key, value) in [
+        ("temperature", json!("hot")),
+        ("stream", json!(1)),
+        ("tools", json!(["f"])),
+        ("stop", json!([1])),
+        ("max_tokens", json!(0)),
+        ("max_completion_tokens", json!(1.5)),
+        ("stream_options", json!({"include_usage": "yes"})),
+    ] {
+        let mut body = json!({"model": "m", "messages": []});
+        body[key] = value;
+        let refusal = read_members(&object(body)).unwrap_err();
+        assert!(refusal.param.starts_with(key), "{key}: {refusal}");
+        assert_eq!(refusal.kind.code(), "invalid_value");
+    }
+    let parallel = json!({
+        "model": "m", "messages": [], "parallel_tool_calls": false,
+        "tools": [{"type": "function", "function": {"name": "f"}}],
+    });
+    assert_eq!(
+        read_members(&object(parallel)).unwrap_err().param,
+        "parallel_tool_calls"
+    );
+    let cap = |v: Value| token_cap(&object(v)).unwrap();
+    assert_eq!(
+        cap(json!({"max_completion_tokens": null, "max_tokens": 9})),
+        Some(9)
+    );
+    assert_eq!(
+        cap(json!({"max_completion_tokens": 5, "max_tokens": 9})),
+        Some(5)
+    );
+}
+
+/// Every depth the shared type is strict at: an unknown member is dropped,
+/// or refused by name, and `cache_control` is dropped either way.
+#[test]
+fn nested_members_are_dropped_or_refused_by_path() {
+    let messages = json!([
+        {"role": "system", "content": "s", "cache_control": {"type": "ephemeral"}},
+        {"role": "user", "content": [
+            {"type": "text", "text": "q", "cache_control": {"type": "ephemeral"}}
+        ]},
+        {"role": "assistant", "content": null, "refusal": null, "tool_calls": [
+            {"id": "c", "type": "function", "index": 0,
+             "function": {"name": "f", "arguments": "{}"}}
+        ]},
+        {"role": "tool", "tool_call_id": "c", "content": "r"},
+    ]);
+    let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {}}}]);
+    let mut body = built(messages.clone(), Some(tools.clone()));
+    hold(&mut body, UnknownMembers::Drop).unwrap();
+    assert!(body["messages"][0].get("cache_control").is_none());
+    assert!(
+        body["messages"][1]["content"][0]
+            .get("cache_control")
+            .is_none()
+    );
+    assert!(body["messages"][2].get("refusal").is_none());
+    assert!(body["messages"][2]["tool_calls"][0].get("index").is_none());
+
+    // Under a refusing key, only `index` says something the type does not
+    // name.
+    let mut body = built(messages, Some(tools));
+    let refusal = hold(&mut body, UnknownMembers::Refuse).unwrap_err();
+    assert_eq!(refusal.param, "messages[2].tool_calls[0].index");
+    assert_eq!(refusal.kind.code(), "unsupported_value");
+
+    for (messages, tools, param) in [
+        (
+            json!([{"role": "user", "content": "q", "x": 1}]),
+            None,
+            "messages[0].x",
+        ),
+        (
+            json!([{"role": "user", "content": [{"type": "text", "text": "q", "x": 1}]}]),
+            None,
+            "messages[0].content[0].x",
+        ),
+        (
+            json!([{"role": "user", "content": "q"}]),
+            Some(json!([{"type": "function", "function": {"name": "f"}, "x": 1}])),
+            "tools[0].x",
+        ),
+        (
+            json!([{"role": "user", "content": "q"}]),
+            Some(json!([{"type": "function", "function": {"name": "f", "x": 1}}])),
+            "tools[0].function.x",
+        ),
+        (
+            json!([
+                {"role": "assistant", "tool_calls": [{"function": {"name": "f", "x": 1}}]},
+                {"role": "user", "content": "q"}
+            ]),
+            None,
+            "messages[0].tool_calls[0].function.x",
+        ),
+    ] {
+        let mut body = built(messages.clone(), tools.clone());
+        assert_eq!(
+            hold(&mut body, UnknownMembers::Refuse).unwrap_err().param,
+            param
+        );
+        let mut body = built(messages, tools);
+        hold(&mut body, UnknownMembers::Drop).unwrap();
+        let _: ChatCompletionRequest = serde_json::from_value(body).unwrap();
+    }
+}
+
+/// What the shared type or its subset refuses is refused here, naming where.
+#[test]
+fn the_shared_type_and_its_subset_refuse_by_member() {
+    let user = json!({"role": "user", "content": "q"});
+    for (messages, extra, param, code) in [
+        (
+            json!([{"role": "developer", "content": "d"}, user]),
+            json!({}),
+            "messages[0]",
+            "invalid_value",
+        ),
+        (
+            json!([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "u"}}]}]),
+            json!({}),
+            "messages[0].content[0]",
+            "unsupported_value",
+        ),
+        (
+            json!([user]),
+            json!({"temperature": -1}),
+            "temperature",
+            "invalid_value",
+        ),
+        (json!([user]), json!({"top_p": 0}), "top_p", "invalid_value"),
+        (json!([user]), json!({"stop": ""}), "stop", "invalid_value"),
+        (
+            json!([user]),
+            json!({"tool_choice": "required"}),
+            "tool_choice",
+            "unsupported_value",
+        ),
+        (
+            json!([user]),
+            json!({"continue_final_message": true}),
+            "continue_final_message",
+            "unsupported_value",
+        ),
+        (json!([]), json!({}), "messages", "invalid_value"),
+    ] {
+        let mut body = built(messages, None);
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let refusal = hold(&mut body, UnknownMembers::Drop).unwrap_err();
+        assert_eq!(
+            (refusal.param.as_str(), refusal.kind.code()),
+            (param, code),
+            "{refusal}"
+        );
+    }
+    let tools = json!([{"type": "function", "function": {"name": "f", "strict": true}}]);
+    let mut body = built(json!([user]), Some(tools));
+    assert_eq!(
+        hold(&mut body, UnknownMembers::Drop).unwrap_err().param,
+        "tools[0].function.strict"
+    );
+}
+
+/// The body is judged at the size its reader sees: padded to the route's
+/// limit once a payment and a key are added.
+#[test]
+fn a_body_past_the_route_s_size_with_its_payment_is_refused() {
+    let (spend, _) = spend_allowance();
+    let (key, _) = keyed_allowance();
+    let text = |n: usize| json!([{"role": "user", "content": "a".repeat(n)}]);
+    let base = serde_json::to_vec(&built(text(0), None)).unwrap().len();
+    let fits = LIMIT - spend - key - base;
+    hold(&mut built(text(fits), None), UnknownMembers::Drop).unwrap();
+    let refusal = hold(&mut built(text(fits + 1), None), UnknownMembers::Drop).unwrap_err();
+    assert_eq!(refusal.kind.code(), "request_too_large");
+    // Unpaid, the same body fits.
+    hold_to_contract(
+        &mut built(text(fits + 1), None),
+        UnknownMembers::Drop,
+        LIMIT,
+        false,
+    )
+    .unwrap();
+}
+
+/// [`member_refused`] names a member of every type the request reads: a
+/// member added to the type and not there is caught.
+#[test]
+fn every_member_of_the_request_is_named_when_refused() {
+    let named = [
+        "model",
+        "messages",
+        "tools",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "stream",
+        "add_generation_prompt",
+        "stream_options",
+        "stop",
+        "tool_choice",
+        "continue_final_message",
+    ];
+    // Never built by this proxy: the key, the payment and the declared prefix
+    // are added after the body is held to the contract.
+    let added = ["cache_key", "credentials", "cached_prefix"];
+    for member in contract::members::<ChatCompletionRequest>() {
+        assert!(named.contains(member) || added.contains(member), "{member}");
+    }
+    for member in named {
+        let mut body = built(json!([{"role": "user", "content": "q"}]), None);
+        body[member] = json!({"x": [1]});
+        assert_eq!(member_refused(&body), member);
+    }
+}

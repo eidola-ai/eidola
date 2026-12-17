@@ -28,10 +28,11 @@
 //! - **Headers** — [`UpstreamHeaders`]. An enumerated set, so a header a
 //!   future tool invents is dropped rather than passed.
 //! - **Body fields** — [`ProxyChatRequest::from_json`]. Also an enumerated
-//!   set, and not merely for symmetry: the Eidola server deserializes
-//!   `deny_unknown_fields`, so a body forwarded verbatim would turn one
-//!   unrecognised key from a downstream SDK into a 400 for the whole request.
-//!   Reading the fields we know keeps a request working instead.
+//!   set, and not merely for symmetry: the Eidola server refuses any member
+//!   its request type does not name, at every depth. A member the proxy does
+//!   not read is dropped, or refused when the caller's key says to, and one
+//!   that would change the answer if honored is refused under any key
+//!   ([`super::contract`]).
 //!
 //! The outer shape of what goes upstream is
 //! [`eidola_common::chat_completion_request_body`] — the same construction the
@@ -493,10 +494,12 @@ impl UpstreamHeaders {
 /// A chat-completion request as it arrived from a downstream tool, read by
 /// **allowlist**.
 ///
-/// Every field here is one the Eidola server's own request type accepts. A key
-/// the downstream sent that is not on this list is dropped — never forwarded,
-/// and never a refusal either: a client that adds a field Eidola has no
-/// opinion on should keep working.
+/// Every field here is one the Eidola server's own request type accepts, or
+/// one the proxy reads for itself. A key the downstream sent that is not on
+/// this list is never forwarded: it is dropped, unless the caller's key
+/// refuses unknown members ([`super::ProxyCaller::strict_fields`]), and a
+/// member no route honors is refused unless its value changes nothing
+/// ([`super::contract::read_members`]).
 #[derive(Clone, Debug, Default)]
 pub struct ProxyChatRequest {
     pub model: String,
@@ -536,12 +539,18 @@ pub struct ProxyChatRequest {
     /// Not read from the body: the surface that authenticated the request
     /// sets it. A request with none is never keyed.
     pub caller: Option<super::ProxyCaller>,
+    /// The top-level members the proxy does not read and whose values say
+    /// something, in the body's order: dropped, or the first refused when the
+    /// caller's key refuses unknown members.
+    pub unknown_members: Vec<String>,
 }
 
 impl ProxyChatRequest {
-    /// Read a downstream body. Refuses only what makes the request
-    /// unanswerable: a missing or non-string `model`, and a missing or
-    /// non-array `messages`.
+    /// Read a downstream body. Refuses what makes the request unanswerable (a
+    /// missing or non-string `model`, a missing or non-array `messages`), a
+    /// member the proxy reads that is of the wrong type, and one no route
+    /// honors at a value that would change the answer
+    /// ([`super::contract::read_members`]).
     pub fn from_json(body: &Value) -> Result<Self, AppError> {
         let object = body.as_object().ok_or_else(|| AppError::Config {
             message: "the request body must be a JSON object".into(),
@@ -560,24 +569,15 @@ impl ProxyChatRequest {
                 message: "`messages` is required and must be an array".into(),
             })?
             .clone();
+        let refused = |refusal| AppError::UnsupportedRequest { refusal };
+        let unknown_members = super::contract::read_members(object).map_err(refused)?;
         Ok(ProxyChatRequest {
             model,
             messages,
             // `max_tokens` is the older spelling half the ecosystem still sends.
             // Reading it is not a second construction — it lands in the one
             // field the outer shape carries.
-            //
-            // **Each spelling is converted before the fallback is taken**, so a
-            // field that is present but not a number — `null` above all, which
-            // SDKs emit for "unset" — reads as absent. Falling back on the *raw*
-            // value instead let `"max_completion_tokens": null` win the `or`,
-            // turn into `None`, and discard the caller's own `max_tokens` cap for
-            // the 4096 default: more output produced, and billed, than asked for.
-            max_completion_tokens: object
-                .get("max_completion_tokens")
-                .and_then(Value::as_u64)
-                .or_else(|| object.get("max_tokens").and_then(Value::as_u64))
-                .map(|n| u32::try_from(n).unwrap_or(u32::MAX)),
+            max_completion_tokens: super::contract::token_cap(object).map_err(refused)?,
             temperature: object.get("temperature").cloned(),
             top_p: object.get("top_p").cloned(),
             stop: object.get("stop").cloned(),
@@ -601,7 +601,14 @@ impl ProxyChatRequest {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             caller: None,
+            unknown_members,
         })
+    }
+
+    /// How the caller's key treats a member Eidola's request type does not
+    /// name.
+    fn unknown_members_mode(&self) -> super::contract::UnknownMembers {
+        super::contract::UnknownMembers::of(self.caller.as_ref())
     }
 
     /// Whether this request asks for a new assistant turn, so that its
@@ -628,20 +635,22 @@ impl ProxyChatRequest {
         self.tools.as_deref().unwrap_or(&[])
     }
 
-    /// Whether `format`'s renderer renders this request as it is sent, by the
-    /// rules its node refuses by ([`eidola_common::prompt_rules`]): a request
-    /// they refuse would be paid for and then refused.
+    /// Whether `format`'s renderer renders this request as `body` sends it,
+    /// by the rules its node refuses by ([`eidola_common::prompt_rules`]): a
+    /// request they refuse would be paid for and then refused.
     fn check_prompt_rules(
         &self,
         format: eidola_common::prompt_rules::PromptFormat,
+        body: &Value,
     ) -> Result<(), eidola_common::prompt_rules::Refusal> {
         use eidola_common::engine_protocol::ContinueField;
         use eidola_common::prompt_rules::{self, Conversation, Thinking};
+        let (tool_schemas, messages, _) = prompt_of(body);
         // The tools a node shows its model: those sent, unless
         // `tool_choice` is `"none"`.
-        let shown = !self.tool_schemas().is_empty()
+        let shown = !tool_schemas.is_empty()
             && self.tool_choice.as_ref().and_then(Value::as_str) != Some("none");
-        let tools = shown.then(|| Value::Array(self.tool_schemas().to_vec()));
+        let tools = shown.then(|| Value::Array(tool_schemas.to_vec()));
         let stop = match &self.stop {
             Some(Value::String(_)) => true,
             Some(Value::Array(stops)) => !stops.is_empty(),
@@ -658,7 +667,7 @@ impl ProxyChatRequest {
         prompt_rules::check(
             format,
             &Conversation {
-                messages: &self.messages,
+                messages,
                 tools: tools.as_ref(),
                 stop,
                 continuation,
@@ -1561,6 +1570,11 @@ impl Inner {
         // starts. Left openings are bounded apart from the slots
         // ([`LEFT_OPENINGS`]); past that bound the turn waits its opening out
         // and keeps its slot until it ends.
+        let refused = |refusal| AppError::UnsupportedRequest { refusal };
+        // A member the caller's key refuses is refused before a route is
+        // opened, which may start an engine.
+        super::contract::refuse_unknown(&request.unknown_members, request.unknown_members_mode())
+            .map_err(refused)?;
         let Some(inner) = self.self_ref.upgrade() else {
             return Err(AppError::Network {
                 message: "the core is shutting down".into(),
@@ -1599,12 +1613,21 @@ impl Inner {
                 });
             }
         };
-        // **Judged before anything is spent**, by the rules the route's node
-        // refuses by.
-        if let Some(architecture) = route.architecture {
-            request
-                .check_prompt_rules(architecture.prompt_format())
-                .map_err(|refusal| AppError::UnsupportedRequest { refusal })?;
+        // A thinking setting is honored only by a model whose prompt format
+        // renders it (below); on any other route it would be dropped.
+        if route.architecture.is_none() {
+            for (name, value) in [
+                ("enable_thinking", &request.enable_thinking),
+                ("reasoning_effort", &request.reasoning_effort),
+            ] {
+                if value.as_ref().is_some_and(|v| !v.is_null()) {
+                    return Err(refused(super::contract::RequestRefusal {
+                        param: name.to_string(),
+                        kind: super::contract::RefusalKind::Unsupported,
+                        message: format!("this model's route does not take `{name}`: leave it out"),
+                    }));
+                }
+            }
         }
         let max_completion_tokens =
             Self::proxy_completion_budget(request, route.declared_max_output);
@@ -1618,6 +1641,23 @@ impl Inner {
             max_completion_tokens,
             stream || whole.streams(),
         );
+        // **Judged before anything is spent**: on an Eidola route, the body
+        // as the gateway and its node read it, then by the rules the route's
+        // model refuses by.
+        if let Some(limit) = route.padding.limit() {
+            super::contract::hold_to_contract(
+                &mut body,
+                request.unknown_members_mode(),
+                limit,
+                route.pricing.is_some(),
+            )
+            .map_err(refused)?;
+        }
+        if let Some(architecture) = route.architecture {
+            request
+                .check_prompt_rules(architecture.prompt_format(), &body)
+                .map_err(|refusal| refused(refusal.into()))?;
+        }
         // A node answers only a stream carrying its usage; a caller that did
         // not ask for usage is not sent it ([`engine_chunk`]).
         if route.engine.is_some()
@@ -3626,11 +3666,18 @@ mod tests {
             "max_tokens": 128,
             "add_generation_prompt": false,
             "continue_final_message": "reasoning_content",
-            "logit_bias": {"1": 2},
+            "logit_bias": {},
             "x-vendor-extension": "whatever a future SDK sends"
         });
         let request = ProxyChatRequest::from_json(&body).expect("read");
         assert_eq!(request.model, "m@local");
+        let mut unknown = request.unknown_members.clone();
+        unknown.sort();
+        assert_eq!(
+            unknown,
+            ["stream_options.something_else", "x-vendor-extension"],
+            "what a key that refuses unknown members would refuse; a neutral `logit_bias` says nothing"
+        );
         assert!(request.stream);
         assert_eq!(request.max_completion_tokens, Some(128), "`max_tokens` too");
         assert_eq!(request.tool_schemas().len(), 1);

@@ -94,6 +94,18 @@ pub enum StreamEnd {
     Abort,
 }
 
+/// A chat body read as the gateway reads it: by its strict request type, then
+/// held to the subset it refuses by before verifying any spend.
+pub fn strict_gateway_read(body: &[u8]) -> Result<(), String> {
+    use eidola_common::chat_request::{ChatCompletionRequest, check_subset};
+    let shape =
+        eidola_common::engine_protocol::check_request_json(body).map_err(|e| e.to_string())?;
+    let request: ChatCompletionRequest = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    check_subset(&request, shape.values)
+        .map(|_| ())
+        .map_err(|r| format!("{}: {}", r.param, r.error))
+}
+
 /// How the mock should respond to `POST /v1/chat/completions`. Selected per
 /// test; each maps to a row in the `tests/bus.rs` exit-point table.
 #[derive(Clone, Copy, Debug)]
@@ -1404,6 +1416,13 @@ impl MockServer {
         self.issuer.blocking_asks.load(Ordering::SeqCst)
     }
 
+    /// Spending chat requests whose body the gateway's request type, or its
+    /// subset, refuses: each refused as the gateway refuses it, before any
+    /// spend is verified. What a client sends a gateway is never one.
+    pub fn contract_refusals(&self) -> Vec<String> {
+        self.issuer.contract_refusals.lock().unwrap().clone()
+    }
+
     pub fn hold_mismatches(&self) -> u64 {
         self.issuer.hold_mismatches.load(Ordering::SeqCst)
     }
@@ -2001,6 +2020,9 @@ struct Issuer {
     /// Spending chat requests that did not ask for a stream, which the
     /// gateway refuses.
     blocking_asks: AtomicU64,
+    /// Why each spending chat request the gateway's request type refused was
+    /// refused.
+    contract_refusals: std::sync::Mutex<Vec<String>>,
     /// What the caching engine served, by key ([`MockConfig::engine_prompt_tokens`]).
     engine_cache: std::sync::Mutex<Vec<EngineEntry>>,
     /// Each spend's part of its request's refused charge, by nullifier: the
@@ -2079,6 +2101,7 @@ impl Issuer {
             listed: std::sync::Mutex::new(std::collections::HashMap::new()),
             hold_mismatches: AtomicU64::new(0),
             blocking_asks: AtomicU64::new(0),
+            contract_refusals: std::sync::Mutex::new(Vec::new()),
             engine_cache: std::sync::Mutex::new(Vec::new()),
             refused_charges: std::sync::Mutex::new(std::collections::HashMap::new()),
             declared_refusals: AtomicU64::new(0),
@@ -2755,6 +2778,16 @@ async fn handle_conn(
                 }
                 GATEWAY_STREAM
                     .with(|on| on.set((!config.ignores_stream).then_some(config.answer_ms)));
+                // **The gateway's own reader**: its strict request type and
+                // the subset it refuses by, before any spend is verified.
+                if let Err(refusal) = strict_gateway_read(&req.body) {
+                    issuer
+                        .contract_refusals
+                        .lock()
+                        .unwrap()
+                        .push(refusal.clone());
+                    return write_json(&mut stream, 400, &error_body(&refusal)).await;
+                }
             }
             let inputs: Option<Vec<Presented>> = req
                 .spends

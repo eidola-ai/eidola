@@ -835,6 +835,346 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
     });
 }
 
+/// The proxy key `core`'s only key, by id.
+fn only_key_id(core: &AppCore) -> String {
+    core.runtime()
+        .block_on(core.proxy_keys())
+        .expect("keys")
+        .into_iter()
+        .next()
+        .expect("a key")
+        .id
+}
+
+/// Set whether `core`'s only key refuses unknown members.
+fn set_strict(core: &AppCore, strict: bool) {
+    let id = only_key_id(core);
+    assert!(
+        core.runtime()
+            .block_on(core.set_proxy_key_strict_fields(id, strict))
+            .expect("set")
+    );
+}
+
+/// **What the gateway would refuse after verifying a spend is refused here
+/// first, for free**: the body the proxy would send an Eidola route is read
+/// by the gateway's own request type and held to its subset, and a member no
+/// route honors is refused at any value that would change the answer, under
+/// any key. Each names its member, and nothing is issued, spent or sent.
+#[test]
+fn a_body_the_gateway_would_refuse_is_refused_before_paying() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let user = serde_json::json!({"role": "user", "content": "hi"});
+        let refused = [
+            (
+                serde_json::json!([{"role": "developer", "content": "be brief"}, user]),
+                serde_json::json!({}),
+                "messages[0]",
+                "invalid_value",
+            ),
+            (
+                serde_json::json!([{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": "https://example.invalid/a.png"}}
+                ]}]),
+                serde_json::json!({}),
+                "messages[0].content[0]",
+                "unsupported_value",
+            ),
+            (
+                serde_json::json!([user]),
+                serde_json::json!({"tools": [
+                    {"type": "function", "function": {"name": "f", "strict": true}}
+                ]}),
+                "tools[0].function.strict",
+                "unsupported_value",
+            ),
+            (
+                serde_json::json!([user]),
+                serde_json::json!({"tool_choice": "required", "tools": [
+                    {"type": "function", "function": {"name": "f"}}
+                ]}),
+                "tool_choice",
+                "unsupported_value",
+            ),
+            (
+                serde_json::json!([user]),
+                serde_json::json!({"temperature": -1}),
+                "temperature",
+                "invalid_value",
+            ),
+            (
+                serde_json::json!([user]),
+                serde_json::json!({"n": 2}),
+                "n",
+                "unsupported_value",
+            ),
+            (
+                serde_json::json!([user]),
+                serde_json::json!({"seed": 7}),
+                "seed",
+                "unsupported_value",
+            ),
+            (
+                serde_json::json!([user]),
+                serde_json::json!({"response_format": {"type": "json_object"}}),
+                "response_format",
+                "unsupported_value",
+            ),
+            (
+                serde_json::json!([user]),
+                serde_json::json!({"max_tokens": 0}),
+                "max_tokens",
+                "invalid_value",
+            ),
+        ];
+        for (messages, extra, param, code) in &refused {
+            for stream in [false, true] {
+                let mut extra = extra.clone();
+                extra["stream"] = serde_json::json!(stream);
+                let body = completion_body(messages, extra);
+                let (status, answer) = core
+                    .runtime()
+                    .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                assert_eq!(status, 400, "{answer}");
+                let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+                assert_eq!(error["error"]["param"], *param, "{answer}");
+                assert_eq!(error["error"]["code"], *code, "{answer}");
+            }
+        }
+        assert_eq!(mock.issuance_requests(), 0, "no credential was issued");
+        assert_eq!(mock.chat_hits(), 0, "no completion reached the upstream");
+        assert!(
+            completion_rows(&core)
+                .iter()
+                .all(|row| row.response_status.is_none() && row.credential_nonce.is_none()),
+        );
+
+        // At the values that change nothing, the same members are dropped.
+        let answer = complete(
+            &core,
+            &key,
+            &completion_body(
+                &serde_json::json!([user]),
+                serde_json::json!({"n": 1, "seed": null, "response_format": {"type": "text"},
+                                   "logit_bias": {}, "presence_penalty": 0}),
+            ),
+        );
+        assert!(answer["choices"].is_array(), "{answer}");
+        let sent = mock.chat_bodies();
+        assert_eq!(sent.len(), 1);
+        for member in [
+            "n",
+            "seed",
+            "response_format",
+            "logit_bias",
+            "presence_penalty",
+        ] {
+            assert!(sent[0].get(member).is_none(), "{}", sent[0]);
+        }
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
+    });
+}
+
+/// **A key says what an unknown member does**: dropped from what is sent
+/// (every key's setting until its reader changes it), or the request refused
+/// before anything is spent, naming the member, at any depth. A member whose
+/// value says nothing, and the `cache_control` hint, are dropped either way.
+#[test]
+fn a_strict_key_refuses_an_unknown_member_a_flexible_one_drops() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let messages = serde_json::json!([
+            {"role": "system", "content": "be brief", "cache_control": {"type": "ephemeral"}},
+            {"role": "user", "content": [
+                {"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}
+            ]},
+            {"role": "assistant", "content": null, "refusal": null, "tool_calls": [
+                {"id": "c", "type": "function", "index": 0,
+                 "function": {"name": "f", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c", "content": "r", "x_meta": {"trace": 1}},
+        ]);
+        let extra = serde_json::json!({
+            "user": "someone", "metadata": {}, "store": null,
+            "tools": [{"type": "function", "function": {"name": "f", "parameters": {}}}],
+        });
+        let body = completion_body(&messages, extra.clone());
+
+        // Flexible: answered, sent as the gateway's type names it.
+        let answer = complete(&core, &key, &body);
+        assert!(answer["choices"].is_array(), "{answer}");
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
+        let sent = mock.chat_bodies().pop().expect("sent");
+        assert!(sent.get("user").is_none(), "{sent}");
+        assert_eq!(
+            sent["messages"][0],
+            serde_json::json!({"role": "system", "content": "be brief"})
+        );
+        assert_eq!(
+            sent["messages"][1]["content"][0],
+            serde_json::json!({"type": "text", "text": "hi"})
+        );
+        assert!(
+            sent["messages"][2]["tool_calls"][0].get("index").is_none(),
+            "{sent}"
+        );
+        assert!(sent["messages"][3].get("x_meta").is_none(), "{sent}");
+
+        // Strict: refused before anything is spent, naming the member.
+        set_strict(&core, true);
+        let hits = mock.chat_hits();
+        let issued = mock.issuance_requests();
+        let refuse = |body: &str, param: &str| {
+            for stream in [false, true] {
+                let mut value: serde_json::Value = serde_json::from_str(body).unwrap();
+                value["stream"] = serde_json::json!(stream);
+                let (status, answer) = core.runtime().block_on(exchange(
+                    &core,
+                    &post("/v1/chat/completions", &key, &value.to_string()),
+                ));
+                assert_eq!(status, 400, "{answer}");
+                let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+                assert_eq!(error["error"]["param"], param, "{answer}");
+                assert_eq!(error["error"]["code"], "unsupported_value", "{answer}");
+            }
+        };
+        refuse(&body, "user");
+        let mut nested = extra.clone();
+        nested.as_object_mut().unwrap().remove("user");
+        refuse(
+            &completion_body(&messages, nested.clone()),
+            "messages[2].tool_calls[0].index",
+        );
+        let mut messages = messages.clone();
+        messages[2]["tool_calls"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("index");
+        refuse(
+            &completion_body(&messages, nested.clone()),
+            "messages[3].x_meta",
+        );
+        assert_eq!(mock.chat_hits(), hits, "nothing reached the upstream");
+        assert_eq!(mock.issuance_requests(), issued, "nothing was issued");
+
+        // What says nothing, and the caching hint, pass a strict key.
+        messages[3].as_object_mut().unwrap().remove("x_meta");
+        let answer = complete(&core, &key, &completion_body(&messages, nested));
+        assert!(answer["choices"].is_array(), "{answer}");
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
+    });
+}
+
+/// **Whatever the proxy accepts, the gateway reads.** Requests built from
+/// every combination of the members tools send — known and unknown, at every
+/// depth, neutral and not — under both key settings: each is either refused by
+/// the proxy before anything is spent, or sent as a body the gateway's strict
+/// request type and its subset accept (the mock gateway reads every paid body
+/// that way and refuses what they refuse). Priced as sent, too: the mock
+/// refuses a hold that is not the sent body's worst case.
+#[test]
+fn whatever_the_proxy_accepts_the_gateway_reads() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let messages = [
+            serde_json::json!([{"role": "user", "content": "hi"}]),
+            serde_json::json!([
+                {"role": "system", "content": "s", "cache_control": {"type": "ephemeral"}},
+                {"role": "user", "content": [{"type": "text", "text": "q", "x": null}]},
+            ]),
+            serde_json::json!([
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "", "refusal": null, "audio": null,
+                 "tool_calls": [{"id": "c", "type": "function", "index": 0,
+                                 "function": {"name": "f", "arguments": "{\"a\":1}"}}]},
+                {"role": "tool", "tool_call_id": "c", "content": "r", "name": "f"},
+            ]),
+            serde_json::json!([
+                {"role": "user", "content": "q", "x_vendor": {"a": 1}},
+                {"role": "assistant", "content": "partial", "reasoning_content": "r"},
+            ]),
+        ];
+        let tools = [
+            serde_json::Value::Null,
+            serde_json::json!([{"type": "function", "function": {"name": "f"}}]),
+            serde_json::json!([{"type": "function", "function":
+                {"name": "f", "description": "d", "parameters": {"type": "object"},
+                 "strict": false, "x": 1}, "namespace": null}]),
+            serde_json::json!([{"type": "function", "function": {"name": "f", "strict": true}}]),
+        ];
+        let extras = [
+            serde_json::json!({}),
+            serde_json::json!({"user": "u", "metadata": {}, "store": false}),
+            serde_json::json!({"n": 1, "seed": null, "logit_bias": {}, "temperature": 0.2,
+                               "top_p": 1, "stop": ["END"], "max_tokens": 32}),
+            serde_json::json!({"n": 2}),
+            serde_json::json!({"cache_key": "AAAA", "credentials": [], "cached_prefix": null}),
+            serde_json::json!({"stream_options": {"include_usage": true, "x": 1},
+                               "parallel_tool_calls": true, "tool_choice": "auto"}),
+            serde_json::json!({"continue_final_message": true, "add_generation_prompt": false}),
+            serde_json::json!({"top_p": 0, "temperature": "warm"}),
+        ];
+        let mut accepted = 0;
+        let mut refused = 0;
+        for strict in [false, true] {
+            set_strict(&core, strict);
+            for (m, messages) in messages.iter().enumerate() {
+                for (t, tools) in tools.iter().enumerate() {
+                    // Every extra against every message set would be slow;
+                    // two per pair, turning, cover each extra under each.
+                    for e in [(m + t) % extras.len(), (m + 2 * t + 3) % extras.len()] {
+                        let mut extra = extras[e].clone();
+                        if !tools.is_null() {
+                            extra["tools"] = tools.clone();
+                        }
+                        let body = completion_body(messages, extra);
+                        let hits = mock.chat_hits();
+                        let (status, answer) = core
+                            .runtime()
+                            .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                        if status == 200 {
+                            accepted += 1;
+                        } else {
+                            assert_eq!(status, 400, "{body}: {answer}");
+                            assert_eq!(mock.chat_hits(), hits, "refused unsent: {body}");
+                            refused += 1;
+                        }
+                        assert_eq!(
+                            mock.contract_refusals(),
+                            Vec::<String>::new(),
+                            "the gateway read what the proxy sent for {body} (strict {strict})"
+                        );
+                        assert_eq!(mock.hold_mismatches(), 0, "{body}");
+                    }
+                }
+            }
+        }
+        assert!(
+            accepted > 10 && refused > 10,
+            "{accepted} accepted, {refused} refused"
+        );
+    });
+}
+
 #[test]
 fn a_proxied_completion_pays_records_and_creates_no_conversation() {
     run(|| {
@@ -1303,7 +1643,7 @@ fn no_downstream_header_reaches_the_upstream() {
                 &key,
                 &format!(
                     r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hello"}}],
-                        "temperature":0.5,"logit_bias":{{"1":2}},"x-vendor":"anything"}}"#
+                        "temperature":0.5,"logit_bias":{{}},"x-vendor":"anything"}}"#
                 ),
             ),
         ));
