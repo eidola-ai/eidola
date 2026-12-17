@@ -33,6 +33,14 @@ pub const DEFAULT_DATABASE_POOL_SIZE: NonZeroUsize = NonZeroUsize::new(8).unwrap
 /// decision; anything above it is taken for a typo and refused.
 pub const MAX_DATABASE_POOL_SIZE: usize = 128;
 
+/// The entries of a variable listing secrets (the engine's `GATEWAY_TOKEN`,
+/// the gateway's `ISSUANCE_AUTHORIZATION_KEYS`): separated by any run of ASCII
+/// whitespace, line breaks included. No secret listed this way can itself
+/// contain whitespace, so the separator takes nothing from a secret's grammar.
+pub fn secret_list_entries(value: &str) -> impl Iterator<Item = &str> {
+    value.split_ascii_whitespace()
+}
+
 /// A process's environment prefix, validated.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Env {
@@ -199,6 +207,19 @@ mod tests {
     fn the_prefix_variable_itself_is_read_bare() {
         let lookup = vars(&[("GATEWAY_EIDOLA_ENV_PREFIX", "GATEWAY_")]);
         assert_eq!(Env::from_lookup(lookup).unwrap().prefix(), "");
+    }
+
+    #[test]
+    fn a_secret_list_is_separated_by_whitespace_alone() {
+        let entries = |value| secret_list_entries(value).collect::<Vec<_>>();
+        assert_eq!(entries("one"), ["one"]);
+        assert_eq!(
+            entries(" one  two\tthree\r\nfour\n"),
+            ["one", "two", "three", "four"]
+        );
+        assert_eq!(entries("one,two three"), ["one,two", "three"]);
+        assert!(entries("").is_empty());
+        assert!(entries(" \n").is_empty());
     }
 
     #[test]

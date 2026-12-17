@@ -4,7 +4,7 @@ Inference node serving **one model** across implemented architectures (`crates/e
 
 ## Trust boundary & boot checks
 
-- **Gateway token (`auth.rs`):** Constant-time `Authorization: Bearer <GATEWAY_TOKEN>` checked first on chat/info routes (protects compute, not privacy); shape validated by `is_gateway_token`, never measured.
+- **Caller tokens (`auth.rs`):** `GATEWAY_TOKEN` lists ≤ 4 whitespace-separated, separately revocable bearer tokens (callers, rotation overlap), checked first on chat/info routes against every slot in constant time (protects compute, not privacy); each passes `is_gateway_token`, never measured. The `secrets` list is measured: add tokens to this value, never a new secret.
 - **Weights hash (`model.rs`, `docs/model-identity.md`):** Chat requests require `X-Eidola-Weights-Sha256` checked **before reading the body** (`428`/`412`). Boot hashes covered files (`*.safetensors`, `config.json`, `model.safetensors.index.json`, `tokenizer.json`, `chat_template.jinja`, `generation_config.json`, `tiktoken.model`, and `tokenizer_config.json` beside it) via `canonical_manifest` (`scripts/weights-hash.py`) against `WEIGHTS_SHA256` before loading.
 - **Storage & swap:** `WEIGHTS_STORAGE=verified-readonly` resolves the dir once (`O_PATH`), requires regular files (no symlinks), and checks read-only mount + superblock (`/proc/self/mountinfo` on Linux). Linux boot refuses active swap (`/proc/swaps`) on `verified-readonly` or host-tiered (`KV_HOST_BYTES > 0`) nodes.
 - **GPU CC (`gpu_cc.rs`):** `GPU_CC=required` (mandatory on pinned CUDA nodes) `dlopen`s `libnvidia-ml.so.1` before opening GPUs and requires CC enabled, DevTools off, production env, and GPUs ready; never falls back to CPU.
@@ -20,7 +20,7 @@ Inference node serving **one model** across implemented architectures (`crates/e
 ## Logging, telemetry & configuration
 
 - **Content-free & OTLP (`telemetry.rs`):** Never log prompts, outputs, cache keys/salts, or per-request details (`ApiError::Display` is category-only; secrets zero on drop); log lifecycle only; `RUST_LOG` is ignored (fixed `info`). OTLP exports metrics/logs only (bundled roots) when prefixed `OTEL_EXPORTER_OTLP_ENDPOINT` is set; `engine.node.*` exports every 60 s with length-leaking counters floored to quanta, pool occupancy quantized to 1/256, and random `instance_id` matching `service.instance.id`.
-- **`EIDOLA_ENV_PREFIX`:** All vars required (no defaults) via `eidola_common::env` (`ENGINE_` in pinned configs, no bare fallback). Measured vars parse via `eidola_common::engine_deployment::parse_measured` (shared with gateway `build.rs`; `KV_BLOCK_SIZE` divides 256 with `PREFIX_CACHE=true`); secrets are strictly `GATEWAY_TOKEN` and `OTEL_EXPORTER_OTLP_{ENDPOINT,HEADERS}`. Keep `cuda.rs` KV/host derivations aligned with `engine_deployment` minimums.
+- **`EIDOLA_ENV_PREFIX`:** All vars required (no defaults) via `eidola_common::env` (`ENGINE_` in pinned configs, no bare fallback). Measured vars parse via `eidola_common::engine_deployment::parse_measured` (shared with gateway `build.rs`; `KV_BLOCK_SIZE` divides 256 with `PREFIX_CACHE=true`); secrets are strictly `GATEWAY_TOKEN` (the caller tokens) and `OTEL_EXPORTER_OTLP_{ENDPOINT,HEADERS}`. Keep `cuda.rs` KV/host derivations aligned with `engine_deployment` minimums.
 
 ## Release image & commands
 

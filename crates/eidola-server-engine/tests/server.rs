@@ -256,6 +256,29 @@ async fn gateway_token_is_required() {
     );
 }
 
+/// A node configured with several caller tokens accepts each of them and nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_listed_caller_token_is_accepted() {
+    let second = "second-caller-token";
+    let node = TestNode::start(&[(env::GATEWAY_TOKEN, &format!("{TOKEN} {second}"))]).await;
+    let info = format!("{}/v1/engine/info", node.base);
+    for (token, status) in [
+        (TOKEN, 200),
+        (second, 200),
+        ("removed-caller-token", 401),
+        (&format!("{TOKEN} {second}"), 401),
+    ] {
+        let r = node
+            .client
+            .get(&info)
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status().as_u16(), status, "{token}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn info_reports_the_node_identity() {
     let node = TestNode::start(&[]).await;
@@ -1713,6 +1736,21 @@ fn boot_refuses_a_token_of_the_wrong_shape() {
         assert!(err.contains("visible ASCII characters"), "{token:?}: {err}");
         assert!(!err.contains(token), "{err}");
     }
+    // A list of tokens is refused whole when any of them is malformed, repeated or one
+    // too many, and the error names the variable without echoing a token.
+    for list in [
+        format!("{TOKEN} short"),
+        format!("{TOKEN} second-caller-token {TOKEN}"),
+        format!("{TOKEN} caller-token-2-xx caller-token-3-xx caller-token-4-xx caller-token-5-xx"),
+    ] {
+        let mut map = env_map();
+        map.insert(env::GATEWAY_TOKEN, list.clone());
+        let err = config_from(&map).unwrap_err();
+        assert!(err.contains(env::GATEWAY_TOKEN), "{list:?}: {err}");
+        for token in list.split(' ') {
+            assert!(!err.contains(token), "{err}");
+        }
+    }
 }
 
 /// Under `EIDOLA_ENV_PREFIX` every variable, the token included, is read by its
@@ -1734,7 +1772,7 @@ fn boot_reads_every_variable_under_the_prefix() {
     assert_eq!(config.env.prefix(), "ENGINE_");
     assert!(
         config
-            .gateway_token
+            .caller_tokens
             .accepts(Some(format!("Bearer {TOKEN}").as_bytes()))
     );
     assert_eq!(

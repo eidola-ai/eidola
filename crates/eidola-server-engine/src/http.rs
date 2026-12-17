@@ -75,7 +75,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::time::{Interval, MissedTickBehavior};
 
 use crate::api::{self, ValidRequest};
-use crate::auth::GatewayToken;
+use crate::auth::CallerTokens;
 use crate::config::WeightsStorage;
 use crate::error::ApiError;
 use crate::model::LoadedModel;
@@ -110,7 +110,7 @@ pub struct AppState {
     pub device: Option<DeviceReport>,
     pub max_model_len: u32,
     pub model: Arc<LoadedModel>,
-    pub token: GatewayToken,
+    pub token: CallerTokens,
     pub salts: SaltDeriver,
     pub engine: EngineHandle,
     pub admission: Arc<Admission>,
