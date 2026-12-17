@@ -3577,6 +3577,7 @@ mod tests {
             pricing: None,
             external_auth: None,
             declared_max_output: None,
+            architecture: None,
             engine_lease: None,
             turn_client: None,
             keyed_eidola: None,
