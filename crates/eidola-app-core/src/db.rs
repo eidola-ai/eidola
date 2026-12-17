@@ -29,6 +29,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0001_record_every_request.sql"),
     include_str!("../schema/migrations/0002_proxy_key_strict_fields.sql"),
     include_str!("../schema/migrations/0003_participant_reasoning_effort.sql"),
+    include_str!("../schema/migrations/0004_participant_seed.sql"),
 ];
 
 /// Current schema version: the anchor's with every migration applied, which a
@@ -4688,6 +4689,9 @@ pub struct ParticipantRow {
     pub removed_at: Option<i64>,
     /// The reasoning level its turns ask for; `None` = the model's default.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// The sampler seed the participant's own turns are sent with
+    /// ([`read_seed`]).
+    pub seed: Option<u32>,
 }
 
 /// The effective (override-resolved) view of one member of a space or template:
@@ -4708,6 +4712,9 @@ pub struct EffectiveParticipantRow {
     pub role: String,
     /// The participant row's own: no membership overrides it.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// The participant row's own seed: a sampling setting, with no
+    /// per-membership override.
+    pub seed: Option<u32>,
 }
 
 /// One reference row (a membership pointing at a global), with its overrides —
@@ -4751,6 +4758,23 @@ fn effort_column(row: &turso::Row, index: usize) -> Result<Option<ReasoningEffor
 }
 
 // --- participant table -----------------------------------------------------
+
+/// The largest seed a participant carries: every backend kind takes it as a
+/// seed (a local model's is 32 bits, and `u32::MAX` asks it for a random
+/// one). The schema's CHECK holds the column to the same range.
+pub const MAX_PARTICIPANT_SEED: u32 = u32::MAX - 1;
+
+/// A participant's `seed` column at `index`: `None` for NULL.
+fn read_seed(row: &turso::Row, index: usize) -> Result<Option<u32>, AppError> {
+    row.get::<Option<i64>>(index)
+        .map_err(AppError::db)?
+        .map(|seed| {
+            u32::try_from(seed).map_err(|_| AppError::Database {
+                message: "a participant's seed is outside its range".into(),
+            })
+        })
+        .transpose()
+}
 
 /// Insert a participant row with an explicit scope + owner. `provider_id` is
 /// transport/forensic linkage (not a mirrored config column); copied instances
@@ -4826,7 +4850,7 @@ pub async fn get_participant(
         .prepare(
             "SELECT id, scope, owner_space_id, owner_template_id, kind, label, \
                     model_ref, system_prompt, notify_policy, role, removed_at, \
-                    reasoning_effort \
+                    reasoning_effort, seed \
              FROM participant WHERE id = ?1",
         )
         .await
@@ -4850,12 +4874,13 @@ pub async fn get_participant(
             role: row.get::<String>(9).map_err(AppError::db)?,
             removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
             reasoning_effort: effort_column(&row, 11)?,
+            seed: read_seed(&row, 12)?,
         })),
     }
 }
 
 /// Update a participant's own config columns (label, model_ref, system_prompt,
-/// notify_policy, role). Editing a global edits it everywhere; editing an owned
+/// notify_policy, role, seed). Editing a global edits it everywhere; editing an owned
 /// row edits that space/template only. Each `Some` replaces; the inner `Option`
 /// clears/sets the two nullable columns.
 ///
@@ -4911,6 +4936,10 @@ pub async fn update_participant_config(
     if let Some(r) = &write.role {
         params.push(Value::Text(r.clone()));
         sets.push(format!("role = ?{}", params.len()));
+    }
+    if let Some(seed) = &write.seed {
+        params.push(seed.map_or(Value::Null, |s| Value::Integer(i64::from(s))));
+        sets.push(format!("seed = ?{}", params.len()));
     }
     if sets.is_empty() {
         return Ok(false);
@@ -4996,7 +5025,7 @@ async fn owned_participants(
     let sql = format!(
         "SELECT id, scope, owner_space_id, owner_template_id, kind, label, \
                 model_ref, system_prompt, notify_policy, role, removed_at, \
-                reasoning_effort \
+                reasoning_effort, seed \
          FROM participant WHERE {owner_col} = ?1 AND removed_at IS NULL \
          ORDER BY created_at, id"
     );
@@ -5020,6 +5049,7 @@ async fn owned_participants(
             role: row.get::<String>(9).map_err(AppError::db)?,
             removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
             reasoning_effort: effort_column(&row, 11)?,
+            seed: read_seed(&row, 12)?,
         });
     }
     Ok(out)
@@ -5057,6 +5087,9 @@ pub struct PersonaWrite {
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
     /// The participant's `role` column — only the seeding paths set it.
     pub role: Option<String>,
+    /// The sampler seed its own turns are sent with; the inner `None` clears
+    /// it.
+    pub seed: Option<Option<u32>>,
     /// **What the caller believed it was editing.** Liveness is not the whole
     /// premise of a config write: an editor opened on a *space-owned* row was
     /// composed against a persona that promotion moves out from under it, and a
@@ -5091,6 +5124,7 @@ impl PersonaWrite {
             && self.system_prompt.is_none()
             && self.notify_policy.is_none()
             && self.reasoning_effort.is_none()
+            && self.seed.is_none()
     }
 
     /// Apply it, reporting whether any row changed. Every caller writes through
@@ -5323,6 +5357,8 @@ pub struct GlobalAgentRow {
     pub system_prompt: Option<String>,
     pub notify_policy: String,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// The sampler seed its turns are sent with ([`read_seed`]).
+    pub seed: Option<u32>,
     /// The agent's private notebook space, `None` for a global agent that has
     /// none. Only promotion creates one, and it does so in the same
     /// transaction as the scope flip — so a `None` here is a row from some
@@ -5344,7 +5380,7 @@ pub async fn list_global_agents(conn: &Connection) -> Result<Vec<GlobalAgentRow>
     let mut stmt = conn
         .prepare(
             "SELECT p.id, p.label, p.model_ref, p.system_prompt, p.notify_policy, s.id, \
-                    p.reasoning_effort \
+                    p.reasoning_effort, p.seed \
              FROM participant p \
              LEFT JOIN space s ON s.notebook_owner_participant_id = p.id \
              WHERE p.scope = 'global' AND p.kind = 'agent' AND p.removed_at IS NULL \
@@ -5363,6 +5399,7 @@ pub async fn list_global_agents(conn: &Connection) -> Result<Vec<GlobalAgentRow>
             notify_policy: row.get::<String>(4).map_err(AppError::db)?,
             notebook_space_id: row.get::<Option<String>>(5).map_err(AppError::db)?,
             reasoning_effort: effort_column(&row, 6)?,
+            seed: read_seed(&row, 7)?,
         });
     }
     Ok(out)
@@ -6869,7 +6906,7 @@ async fn effective_participants(
             SELECT p.id AS participant_id, p.scope AS scope, 'owned' AS source, \
                    p.kind AS kind, p.label AS label, p.model_ref AS model_ref, \
                    p.system_prompt AS system_prompt, p.notify_policy AS notify_policy, \
-                   p.role AS role, p.reasoning_effort AS reasoning_effort \
+                   p.role AS role, p.reasoning_effort AS reasoning_effort, p.seed AS seed \
             FROM participant p \
             WHERE p.{participant_owner_col} = ?1 AND p.removed_at IS NULL \
             UNION ALL \
@@ -6878,7 +6915,7 @@ async fn effective_participants(
                    COALESCE(r.override_model_ref, p.model_ref), \
                    COALESCE(r.override_system_prompt, p.system_prompt), \
                    COALESCE(r.override_notify_policy, p.notify_policy), \
-                   r.role, p.reasoning_effort \
+                   r.role, p.reasoning_effort, p.seed \
             FROM {ref_table} r \
             JOIN participant p ON p.id = r.participant_id AND p.scope = r.participant_scope \
             WHERE r.{owner_col} = ?2 AND r.left_at IS NULL AND p.removed_at IS NULL \
@@ -6905,6 +6942,7 @@ async fn effective_participants(
             notify_policy: row.get::<String>(7).map_err(AppError::db)?,
             role: row.get::<String>(8).map_err(AppError::db)?,
             reasoning_effort: effort_column(&row, 9)?,
+            seed: read_seed(&row, 10)?,
         });
     }
     Ok(out)
@@ -12422,6 +12460,92 @@ mod tests {
         assert_eq!(row.get::<i64>(1).unwrap(), 500);
         assert!(rows.next().await.unwrap().is_none());
 
+        initialize(&conn, false).await.unwrap();
+    }
+
+    /// **A profile as v0.1.1 left it opens with its wallet, and its
+    /// participants unseeded.** Every existing participant reads with no seed
+    /// (its turns draw a fresh one per request, as before); a seed can then
+    /// be set and cleared, and the column refuses one no backend takes.
+    #[tokio::test]
+    async fn a_v0_1_1_profile_keeps_its_wallet_and_its_participants_unseeded() {
+        let db = Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch(ANCHOR).await.unwrap();
+        set_user_version(&conn, ANCHOR_VERSION).await.unwrap();
+        conn.execute_batch(
+            "INSERT INTO backend (id, kind, display_name, base_url, role, created_at, updated_at)
+                 VALUES ('eidola', 'eidola', 'Eidola', 'https://gateway.example', 'gateway', 1, 1);
+             INSERT INTO issuer_key (backend_id, id, params_hash, public_key_data, params_data,
+                                     spend_until, accept_until, created_at)
+                 VALUES ('eidola', 'k1', 'h', x'01', x'02', 10, 20, 1);
+             INSERT INTO pre_credential (id, backend_id, type, issuer_key_id, data, credits,
+                                         idempotency_key, issuance_request, account_id, created_at)
+                 VALUES ('pc', 'eidola', 'issuance', 'k1', x'03', 500, zeroblob(32), x'04', 'a', 1);
+             INSERT INTO credential (nonce, backend_id, pre_credential_id, issuer_key_id, data,
+                                     credits, created_at)
+                 VALUES ('n1', 'eidola', 'pc', 'k1', x'05', 500, 2);
+             INSERT INTO participant (id, scope, kind, label, model_ref, system_prompt,
+                                      notify_policy, role, created_at)
+                 VALUES ('agent', 'global', 'agent', 'Critic', 'm', 'Be terse.',
+                         'human', 'member', 3);",
+        )
+        .await
+        .unwrap();
+
+        let conn = connect(&db).await.unwrap();
+        initialize(&conn, false).await.unwrap();
+        assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION);
+
+        let mut rows = conn
+            .query("SELECT nonce, credits, data FROM credential", ())
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().expect("the credential");
+        assert_eq!(row.get::<String>(0).unwrap(), "n1");
+        assert_eq!(row.get::<i64>(1).unwrap(), 500);
+        assert_eq!(row.get::<Vec<u8>>(2).unwrap(), vec![5]);
+        assert!(rows.next().await.unwrap().is_none());
+
+        let agent = get_participant(&conn, "agent").await.unwrap().unwrap();
+        assert_eq!(
+            (
+                agent.label.as_str(),
+                agent.system_prompt.as_deref(),
+                agent.seed
+            ),
+            ("Critic", Some("Be terse."), None)
+        );
+        let seed_write = |seed| PersonaWrite {
+            seed: Some(seed),
+            ..Default::default()
+        };
+        assert!(
+            seed_write(Some(MAX_PARTICIPANT_SEED))
+                .apply(&conn, "agent", 4)
+                .await
+                .unwrap()
+        );
+        let agent = get_participant(&conn, "agent").await.unwrap().unwrap();
+        assert_eq!(agent.seed, Some(MAX_PARTICIPANT_SEED));
+        assert!(seed_write(None).apply(&conn, "agent", 5).await.unwrap());
+        assert_eq!(
+            get_participant(&conn, "agent").await.unwrap().unwrap().seed,
+            None
+        );
+        for out_of_range in [-1, i64::from(u32::MAX)] {
+            assert!(
+                conn.execute(
+                    "UPDATE participant SET seed = ?1 WHERE id = 'agent'",
+                    (Value::Integer(out_of_range),),
+                )
+                .await
+                .is_err(),
+                "{out_of_range}"
+            );
+        }
+
+        // Reopening is an ordinary open of a current database.
         initialize(&conn, false).await.unwrap();
     }
 

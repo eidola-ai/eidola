@@ -33,7 +33,9 @@
 //!
 //! `cache_key` and `credentials` deserialize into types that print redacted,
 //! refuse to serialize, and scrub their text when dropped: no re-serialization
-//! of a request (the pricing walk's, say) can carry either anywhere.
+//! of a request (the pricing walk's, say) can carry either anywhere. `seed` is
+//! no secret, but it is request content, and is held the same way ([`Seed`]),
+//! short of the scrub.
 //!
 //! # Content and stop sequences are read once
 //!
@@ -79,6 +81,20 @@ pub struct ChatCompletionRequest {
     /// Nucleus sampling: greater than 0 and at most 1.
     #[serde(default)]
     pub top_p: Option<f32>,
+
+    /// The sampler's seed: an integer from 0 to 2^63 − 1. Without one, each
+    /// request draws a fresh random seed. The same request with the same seed,
+    /// to the same pinned model on the same executor, is answered with the
+    /// same tokens, however busy the engine is; executors of one model agree
+    /// only within their numeric tolerance. A continuation sent with the same
+    /// seed draws where the uninterrupted answer would have. At temperature 0
+    /// the seed changes nothing. See [`Seed`].
+    #[serde(default, skip_serializing_if = "never_serialized")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(value_type = Option<u64>, minimum = 0, maximum = 9223372036854775807_u64)
+    )]
+    pub seed: Option<Seed>,
 
     /// Whether to stream the answer. The gateway serves chat only as a
     /// stream, and refuses a request without `"stream": true` before
@@ -572,6 +588,103 @@ impl<'de> Deserialize<'de> for CacheKey {
         }
         key.copy_from_slice(&buf[..CACHE_KEY_BYTES]);
         Ok(Self(key))
+    }
+}
+
+/// A request's `seed`: an integer from 0 to [`MAX_SEED`].
+///
+/// The engine's sampler draws each token from a counter-based generator keyed
+/// on this seed and the token's position in the sequence, so the seed decides
+/// a sampled answer's random draws and nothing else. For one model pin served
+/// by one executor, the same request with the same seed is answered with the
+/// same tokens, whatever else the engine is serving, however the work is
+/// scheduled, chunked, drafted or preempted, and whether or not a prefix was
+/// cached. Executors of one model (CPU and GPU, or two GPU profiles) agree
+/// only within their documented numeric tolerance, so the promise does not
+/// span them. A continuation of a length-cut answer, sent with the same seed,
+/// draws its tokens at the positions the uninterrupted answer would have; it
+/// reproduces that answer's remainder when its prompt tokenizes to the first
+/// prompt followed by the tokens generated so far. At temperature 0 the
+/// answer is greedy and the seed changes nothing.
+///
+/// The value is request content, like the prompt: requests a caller sends
+/// with one seed are linked by it as by repeated text. It prints redacted, is
+/// never serialized (the gateway writes it into the node's body itself), and
+/// a refusal names the rule, never the value. Negative seeds are refused
+/// rather than mapped: one convention reads `-1` as "random", and a request
+/// answered under another reading than the caller's would be answered as if
+/// it had asked for something else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Seed(u64);
+
+/// The largest seed: every value up to it is a seed OpenAI's API takes (a
+/// 64-bit signed integer) and a distinct engine seed.
+pub const MAX_SEED: u64 = i64::MAX as u64;
+
+/// The refusal of a `seed` that is not one: fixed, quoting nothing.
+pub const SEED_SHAPE: &str = "seed must be an integer from 0 to 9223372036854775807";
+
+impl Seed {
+    /// A seed, if `value` is at most [`MAX_SEED`].
+    pub fn new(value: u64) -> Option<Self> {
+        (value <= MAX_SEED).then_some(Self(value))
+    }
+
+    /// The engine seed.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for Seed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Seed(<redacted>)")
+    }
+}
+
+/// Refuses, always, as [`CacheKey`]'s does.
+impl Serialize for Seed {
+    fn serialize<S: Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("a seed is never serialized"))
+    }
+}
+
+impl<'de> Deserialize<'de> for Seed {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Every visit refuses with the fixed message: serde's own would quote
+        // the value (`invalid value: integer `-5``).
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = Seed;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(SEED_SHAPE)
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Seed, E> {
+                Seed::new(v).ok_or_else(|| E::custom(SEED_SHAPE))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Seed, E> {
+                u64::try_from(v)
+                    .ok()
+                    .and_then(Seed::new)
+                    .ok_or_else(|| E::custom(SEED_SHAPE))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Seed, E> {
+                Err(E::custom(SEED_SHAPE))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Seed, E> {
+                Err(E::custom(SEED_SHAPE))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Seed, E> {
+                Err(E::custom(SEED_SHAPE))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, _: A) -> Result<Seed, A::Error> {
+                Err(de::Error::custom(SEED_SHAPE))
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, _: A) -> Result<Seed, A::Error> {
+                Err(de::Error::custom(SEED_SHAPE))
+            }
+        }
+        d.deserialize_any(Visitor)
     }
 }
 

@@ -42,6 +42,19 @@ struct Recorder {
     hash: Sha256,
 }
 
+/// A row's sampling parameters, seed included: `SamplingParams` prints its
+/// seed redacted, and the seed decides what the row samples.
+fn render_sampling(p: &SamplingParams) -> String {
+    format!(
+        "SamplingParams {{ temperature: {:?}, top_k: {:?}, top_p: {:?}, min_p: {:?}, seed: {:?} }}",
+        p.temperature(),
+        p.top_k(),
+        p.top_p(),
+        p.min_p(),
+        p.seed()
+    )
+}
+
 fn render_step(step: &StepInput) -> String {
     let mut s = String::new();
     let b = step.bucket;
@@ -87,8 +100,14 @@ fn render_step(step: &StepInput) -> String {
     for e in &step.seqs {
         write!(
             s,
-            "row {} {} {} {} {} {} {:?};",
-            e.slot, e.token_start, e.num_tokens, e.context_len, e.num_drafts, e.sample, e.sampling
+            "row {} {} {} {} {} {} {};",
+            e.slot,
+            e.token_start,
+            e.num_tokens,
+            e.context_len,
+            e.num_drafts,
+            e.sample,
+            render_sampling(&e.sampling)
         )
         .unwrap();
     }

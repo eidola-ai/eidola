@@ -1806,6 +1806,188 @@ fn blocking_and_streaming_dispatch_use_the_shared_request_body() {
     });
 }
 
+/// Set the seed of `space_id`'s agent answering as `MODEL`, and read it back
+/// as the roster shows it.
+fn set_agent_seed(core: &AppCore, space_id: &str, seed: Option<u32>) {
+    let agent = core
+        .runtime()
+        .block_on(core.list_space_participants(space_id.to_string()))
+        .expect("roster")
+        .into_iter()
+        .find(|p| p.kind == "agent" && p.model_ref.as_deref() == Some(MODEL))
+        .expect("the space's agent");
+    core.runtime()
+        .block_on(core.update_space_participant(
+            agent.id.clone(),
+            eidola_app_core::ParticipantUpdate {
+                seed: Some(seed),
+                ..Default::default()
+            },
+            eidola_app_core::ExpectedScope::Any,
+        ))
+        .expect("set the seed");
+    let shown = core
+        .runtime()
+        .block_on(core.list_space_participants(space_id.to_string()))
+        .expect("roster")
+        .into_iter()
+        .find(|p| p.id == agent.id)
+        .expect("the agent")
+        .seed;
+    assert_eq!(shown, seed);
+}
+
+/// **A participant's seed rides every request of its turns**, and only its
+/// own: a tool round and the answer after it, a regeneration, and a
+/// continuation of an answer cut at its ceiling each carry the responding
+/// agent's seed, on both transports; a turn of an agent with none, or whose
+/// seed was cleared, carries none, and the gateway draws a fresh one.
+#[test]
+fn a_participants_seed_rides_every_request_of_its_turns() {
+    const SEED: u32 = u32::MAX - 1;
+    for streaming in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: if streaming {
+                    ChatBehavior::ToolRoundsStreaming(1)
+                } else {
+                    ChatBehavior::ToolRoundsBlocking(1)
+                },
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            with_echo_tool(&core);
+            let turn = |text: &str, space: &str| {
+                let core = &core;
+                let space = Some(space.to_string());
+                if !streaming {
+                    return core
+                        .runtime()
+                        .block_on(core.chat(text.into(), MODEL.into(), space))
+                        .expect("the turn");
+                }
+                let (tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+                core.runtime()
+                    .block_on(async {
+                        let drain = async { while events_rx.recv().await.is_some() {} };
+                        let (result, ()) = tokio::join!(
+                            core.chat_stream(text.into(), MODEL.into(), space, tx),
+                            drain,
+                        );
+                        result
+                    })
+                    .expect("the turn")
+            };
+            let space = core
+                .runtime()
+                .block_on(core.create_space(None))
+                .expect("a space")
+                .id;
+            core.runtime()
+                .block_on(core.add_space_participant(
+                    space.clone(),
+                    eidola_app_core::NewParticipant {
+                        label: "Seeded".into(),
+                        model_ref: Some(MODEL.into()),
+                        ..Default::default()
+                    },
+                ))
+                .expect("the agent");
+            set_agent_seed(&core, &space, Some(SEED));
+            let seeded = turn("seeded", &space);
+            let sent = mock.chat_bodies();
+            assert_eq!(sent.len(), 2, "a tool round and its answer");
+            for body in &sent {
+                assert_eq!(body["seed"], SEED, "{body}");
+            }
+
+            core.runtime()
+                .block_on(core.regenerate(
+                    seeded.response_action_id.clone().expect("the answer"),
+                    MODEL.into(),
+                ))
+                .expect("the regeneration");
+            let sent = mock.chat_bodies();
+            assert_eq!(sent.len(), 3);
+            assert_eq!(sent[2]["seed"], SEED, "{}", sent[2]);
+
+            set_agent_seed(&core, &space, None);
+            turn("unseeded", &space);
+            let sent = mock.chat_bodies();
+            assert_eq!(sent.len(), 4);
+            assert!(sent[3].get("seed").is_none(), "{}", sent[3]);
+        });
+    }
+
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ContinueAfterLength {
+                cut: Cut::Answer,
+                again: false,
+            },
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let cut = core
+            .runtime()
+            .block_on(core.chat("How do tides work?".into(), MODEL.into(), None))
+            .expect("the cut-off turn");
+        set_agent_seed(&core, &cut.space_id, Some(7));
+        core.runtime()
+            .block_on(core.continue_answer(cut.response_action_id.clone().unwrap()))
+            .expect("the continuation");
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].get("seed").is_none());
+        assert_eq!(bodies[1]["seed"], 7);
+        assert!(bodies[1].get("continue_final_message").is_some());
+    });
+}
+
+/// A participant's seed is held to what every backend takes as one: past
+/// `MAX_PARTICIPANT_SEED`, the edit is refused as a setting out of range
+/// before anything is written, the rest of the edit included.
+#[test]
+fn a_seed_past_what_every_backend_takes_is_refused() {
+    run(|| {
+        let (_mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let first = core
+            .runtime()
+            .block_on(core.chat("hi".into(), MODEL.into(), None))
+            .expect("the turn");
+        let agent = core
+            .runtime()
+            .block_on(core.list_space_participants(first.space_id.clone()))
+            .expect("roster")
+            .into_iter()
+            .find(|p| p.kind == "agent")
+            .expect("the agent");
+        let refused = core.runtime().block_on(core.update_space_participant(
+            agent.id.clone(),
+            eidola_app_core::ParticipantUpdate {
+                label: Some("Renamed".into()),
+                seed: Some(Some(u32::MAX)),
+                ..Default::default()
+            },
+            eidola_app_core::ExpectedScope::Any,
+        ));
+        assert!(
+            matches!(&refused, Err(AppError::Config { message }) if message.contains("seed")),
+            "{refused:?}"
+        );
+        let after = core
+            .runtime()
+            .block_on(core.list_space_participants(first.space_id.clone()))
+            .expect("roster")
+            .into_iter()
+            .find(|p| p.id == agent.id)
+            .expect("the agent");
+        assert_eq!(after.label, agent.label);
+        assert_eq!(after.seed, None);
+    });
+}
+
 /// A streamed `ReasoningDelta` is **persisted** as a `thinking` content block
 /// on the inference, ahead of its `text` block — so reopening a space still
 /// shows the thinking disclosure instead of losing it with the process.
@@ -9118,6 +9300,7 @@ fn continue_is_offered_only_while_its_author_can_continue() {
                             system_prompt: None,
                             notify_policy: None,
                             reasoning_effort: None,
+                            seed: None,
                         },
                         eidola_app_core::ExpectedScope::Any,
                     ))
@@ -13474,6 +13657,7 @@ fn a_model_change_through_an_unkeyed_model_still_retires_the_key() {
                         system_prompt: None,
                         notify_policy: None,
                         reasoning_effort: None,
+                        seed: None,
                     },
                     eidola_app_core::ExpectedScope::Any,
                 ))
@@ -15151,6 +15335,7 @@ fn a_pin_whose_tag_moved_can_switch_to_the_newer_weights() {
                         system_prompt: None,
                         notify_policy: None,
                         reasoning_effort: None,
+                        seed: None,
                     },
                     eidola_app_core::ExpectedScope::Any,
                 ))
@@ -15275,6 +15460,7 @@ fn a_second_gateway_is_described_by_the_catalog_only_on_the_builds_measurements(
                             system_prompt: None,
                             notify_policy: None,
                             reasoning_effort: None,
+                            seed: None,
                         },
                         eidola_app_core::ExpectedScope::Any,
                     ))
@@ -16712,6 +16898,7 @@ fn a_forgotten_key_retires_its_client_at_the_write() {
                         system_prompt: None,
                         notify_policy: None,
                         reasoning_effort: None,
+                        seed: None,
                     },
                     eidola_app_core::ExpectedScope::Any,
                 ))

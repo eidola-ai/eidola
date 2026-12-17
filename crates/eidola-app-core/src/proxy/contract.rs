@@ -5,8 +5,8 @@
 //!
 //! - **The body's own members** ([`read_members`], every route). A member the
 //!   proxy reads is checked for its type. A member whose value would change
-//!   the answer if it were honored, and that no route honors (`n: 2`, a
-//!   `seed`, `response_format: json_object`, penalties, `logit_bias`, …:
+//!   the answer if it were honored, and that no route honors (`n: 2`,
+//!   `response_format: json_object`, penalties, `logit_bias`, …:
 //!   [`NOT_HONORED`]), refuses the request, whatever the key says: a caller
 //!   that asked for one would otherwise be answered as if it had not. Sent at
 //!   the value that changes nothing, it is dropped. Any other member is
@@ -157,7 +157,8 @@ impl UnknownMembers {
 /// ([`thinking_enable`] reads `chat_template_kwargs.enable_thinking`, vLLM's
 /// spelling, as the first); `prompt_cache_key` names the caller's
 /// prefix-cache lineage; `parallel_tool_calls` is honored at `true`, the only
-/// way a model answers.
+/// way a model answers; `seed` is forwarded where the route's backend honors
+/// it ([`local_seed`]).
 pub(crate) const READ_MEMBERS: &[&str] = &[
     "model",
     "messages",
@@ -177,6 +178,7 @@ pub(crate) const READ_MEMBERS: &[&str] = &[
     "chat_template_kwargs",
     "prompt_cache_key",
     "parallel_tool_calls",
+    "seed",
 ];
 
 /// A member no route honors, the values that change nothing, and how to say
@@ -219,7 +221,6 @@ pub(crate) const NOT_HONORED: &[NotHonored] = &[
     ("n", null_or_one, "1"),
     ("best_of", null_or_one, "1"),
     ("response_format", text_format, r#"{"type": "text"}"#),
-    ("seed", null, "null"),
     ("reasoning", null, "null"),
     ("verbosity", null, "null"),
     ("logprobs", null_or_false, "false"),
@@ -356,6 +357,7 @@ fn check_types(object: &Map<String, Value>) -> Result<(), RequestRefusal> {
     typed("enable_thinking", Value::is_boolean, "a boolean")?;
     typed("reasoning_effort", Value::is_string, "a string")?;
     typed("chat_template_kwargs", Value::is_object, "an object")?;
+    typed("seed", |v| v.is_i64() || v.is_u64(), "an integer")?;
     thinking_enable(object)?;
     if let Some(usage) = object
         .get("stream_options")
@@ -440,6 +442,25 @@ pub(crate) fn token_cap(object: &Map<String, Value>) -> Result<Option<u32>, Requ
     let newer = read("max_completion_tokens")?;
     let older = read("max_tokens")?;
     Ok(newer.or(older))
+}
+
+/// The largest seed `llama-server` takes as one: its seed is 32 bits, and
+/// `u32::MAX` asks it for a random one.
+pub(crate) const LOCAL_MAX_SEED: u64 = u32::MAX as u64 - 1;
+
+/// A caller's `seed`, held to what a local model's `llama-server` takes as
+/// one: an integer from 0 to [`LOCAL_MAX_SEED`]. A larger one would be
+/// truncated to 32 bits there (or read as "random"), answered as another seed
+/// than the caller asked for, so it is refused.
+pub(crate) fn local_seed(seed: Option<&Value>) -> Result<(), RequestRefusal> {
+    match seed {
+        None | Some(Value::Null) => Ok(()),
+        Some(value) if value.as_u64().is_some_and(|s| s <= LOCAL_MAX_SEED) => Ok(()),
+        Some(_) => Err(RequestRefusal::unsupported(
+            "seed",
+            format!("a local model takes a seed from 0 to {LOCAL_MAX_SEED}"),
+        )),
+    }
 }
 
 /// `body`'s messages and tools, as the proxy built it for an Eidola route,
@@ -615,6 +636,7 @@ fn member_refused(body: &Value) -> String {
             }
             "max_completion_tokens" => reads::<Option<u32>>(value),
             "temperature" | "top_p" => reads::<Option<f32>>(value),
+            "seed" => reads::<Option<contract::Seed>>(value),
             "stream" => reads::<bool>(value),
             "add_generation_prompt" => reads::<Option<bool>>(value),
             "stream_options" => reads::<Option<StreamOptions>>(value),

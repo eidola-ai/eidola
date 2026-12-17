@@ -82,6 +82,14 @@ pub(crate) struct ParticipantEdit {
     reference: Option<ParticipantReference>,
     label: Entity<InputState>,
     system_prompt: Entity<TextareaState>,
+    /// The agent's seed as typed: blank for none
+    /// ([`eidola_app_core::parse_participant_seed`]). The participant row's
+    /// own setting, with no per-space override, so it is shown and written
+    /// only when the editor edits the participant itself.
+    seed: Entity<InputState>,
+    /// Save was pressed over a seed that is not one: the field says so, and
+    /// nothing is written until it is.
+    seed_refused: bool,
     /// The working model selection (`None` = no model set).
     model_ref: Option<String>,
     notify_policy: String,
@@ -107,7 +115,9 @@ impl ParticipantEdit {
     /// a referenced global in Everyone mode) and Share, which saves the draft
     /// before promoting. One reading of "what the fields mean" for both, so the
     /// share can never write a different persona than the save beside it would.
-    fn as_everywhere_update(&self, cx: &gpui::App) -> ParticipantUpdate {
+    ///
+    /// `None` when the typed seed is not one: nothing may be written then.
+    fn as_everywhere_update(&self, cx: &gpui::App) -> Option<ParticipantUpdate> {
         let label = self.label.read(cx).value().trim().to_string();
         let system_prompt = self.system_prompt.read(cx).value().trim().to_string();
         let mut update = ParticipantUpdate {
@@ -119,8 +129,30 @@ impl ParticipantEdit {
             update.model_ref = Some(self.model_ref.clone().filter(|s| !s.is_empty()));
             update.system_prompt = Some((!system_prompt.is_empty()).then_some(system_prompt));
             update.reasoning_effort = Some(self.reasoning_effort);
+            update.seed = Some(self.typed_seed(cx)?);
         }
-        update
+        Some(update)
+    }
+
+    /// The seed field read: `None` when what it holds is not a seed.
+    fn typed_seed(&self, cx: &gpui::App) -> Option<Option<u32>> {
+        eidola_app_core::parse_participant_seed(&self.seed.read(cx).value())
+    }
+
+    /// Whether this editor edits the participant's own config (an owned
+    /// participant, or a referenced one in "Everyone" mode): the only edit a
+    /// seed belongs to.
+    fn edits_the_participant(&self) -> bool {
+        !self.is_referenced || self.mode == EditMode::Everywhere
+    }
+
+    /// Whether Save may write this edit: refuses, and marks the seed field,
+    /// when the edit carries a seed that is not one.
+    fn seed_holds(&mut self, cx: &gpui::App) -> bool {
+        let holds =
+            self.kind != "agent" || !self.edits_the_participant() || self.typed_seed(cx).is_some();
+        self.seed_refused = !holds;
+        holds
     }
 
     /// Whether the editor shows the reasoning setting: it writes the row's
@@ -435,6 +467,21 @@ impl SpaceView {
     }
 
     #[doc(hidden)]
+    pub fn inspector_editing_seed_state(&self) -> Option<Entity<InputState>> {
+        self.inspector_participant_edit
+            .as_ref()
+            .map(|e| e.seed.clone())
+    }
+
+    /// Whether the open editor's last Save was refused for its seed (tests).
+    #[doc(hidden)]
+    pub fn inspector_editing_seed_refused(&self) -> bool {
+        self.inspector_participant_edit
+            .as_ref()
+            .is_some_and(|e| e.seed_refused)
+    }
+
+    #[doc(hidden)]
     pub fn inspector_editing_prompt_state(&self) -> Option<Entity<TextareaState>> {
         self.inspector_participant_edit
             .as_ref()
@@ -522,6 +569,12 @@ impl SpaceView {
                 .placeholder(PROMPT_PLACEHOLDER)
                 .default_value(p.system_prompt.clone().unwrap_or_default())
         });
+        let random = crate::i18n::msg::participants_seed_placeholder(cx);
+        let seed = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(random)
+                .default_value(p.seed.map(|s| s.to_string()).unwrap_or_default())
+        });
         self.inspector_participant_edit = Some(ParticipantEdit {
             focus: cx.focus_handle(),
             participant_id: p.id.clone(),
@@ -530,6 +583,8 @@ impl SpaceView {
             reference: p.reference.clone(),
             label,
             system_prompt,
+            seed,
+            seed_refused: false,
             model_ref: p.model_ref.clone(),
             notify_policy: p.notify_policy.clone(),
             reasoning_effort: p.reasoning_effort,
@@ -677,6 +732,14 @@ impl SpaceView {
     pub fn inspector_save_participant_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space_id = self.space_id(cx);
         let held = self.inspector_field_focused(window, cx);
+        // A seed that is not one keeps the editor open, saying so, and writes
+        // nothing of the edit.
+        if let Some(edit) = self.inspector_participant_edit.as_mut()
+            && !edit.seed_holds(cx)
+        {
+            cx.notify();
+            return;
+        }
         let Some(edit) = self.inspector_participant_edit.take() else {
             return;
         };
@@ -706,7 +769,9 @@ impl SpaceView {
                 .participants
                 .update(cx, |s, cx| s.set_override(space_id, pid, ov, cx));
         } else {
-            let mut update = edit.as_everywhere_update(cx);
+            let Some(mut update) = edit.as_everywhere_update(cx) else {
+                return;
+            };
             if defer_model {
                 update.model_ref = None;
             }
@@ -817,10 +882,19 @@ impl SpaceView {
     pub fn inspector_confirm_promote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let space_id = self.space_id(cx);
         let held = self.inspector_field_focused(window, cx);
+        if let Some(edit) = self.inspector_participant_edit.as_mut()
+            && !edit.seed_holds(cx)
+        {
+            edit.promote_confirm = false;
+            cx.notify();
+            return;
+        }
         let Some(edit) = self.inspector_participant_edit.take() else {
             return;
         };
-        let mut update = edit.as_everywhere_update(cx);
+        let Some(mut update) = edit.as_everywhere_update(cx) else {
+            return;
+        };
         if self.defers_model_to_switch(&edit) {
             update.model_ref = None;
         }
@@ -2001,6 +2075,7 @@ impl SpaceView {
                         )
                         .child(Textarea::new(&edit.system_prompt).aria_label("System prompt")),
                 )
+                .child(self.render_inspector_participant_seed(edit, cx))
                 .child(field_label("Responds", cx))
                 .child(self.render_inspector_notify(&edit.notify_policy, "editor", true, cx));
         }
@@ -2074,6 +2149,47 @@ impl SpaceView {
                 ),
         )
         .into_any_element()
+    }
+
+    /// The agent's seed in its editor: a field when the editor edits the
+    /// participant itself, with what a seed does beneath it and, after a
+    /// refused Save, why; otherwise a line saying where it is set, since a
+    /// seed has no per-space override.
+    fn render_inspector_participant_seed(
+        &self,
+        edit: &ParticipantEdit,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if edit.edits_the_participant() {
+            return crate::participants::seed_field(
+                &edit.seed,
+                edit.seed_refused,
+                "space-inspector-p",
+                "space/inspector/participants/editor",
+                cx,
+            );
+        }
+        let text = crate::i18n::msg::participants_seed_shared(cx);
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(field_label(
+                &crate::i18n::msg::participants_seed_label(cx),
+                cx,
+            ))
+            .child(
+                div()
+                    .id("space-inspector-p-seed-shared")
+                    .probe(
+                        "space/inspector/participants/editor/seed/shared",
+                        gpui::Role::Label,
+                        text.clone(),
+                    )
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground.opacity(0.8))
+                    .child(text),
+            )
+            .into_any_element()
     }
 
     /// The share confirmation — what "Share this agent…" reveals in place.

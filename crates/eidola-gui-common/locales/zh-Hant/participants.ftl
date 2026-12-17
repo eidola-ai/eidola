@@ -24,3 +24,9 @@ participants-reasoning-low = 低
 participants-reasoning-medium = 中
 participants-reasoning-high = 高
 participants-reasoning-extra-high = 超高
+
+participants-seed-label = 種子
+participants-seed-placeholder = 隨機
+participants-seed-help = 設定種子後，此代理在同一模型上對同一對話會給出相同的回答，因此重新產生會重複該回答。留空則每次產生新的回答。
+participants-seed-invalid = 種子是 0 到 { $max } 之間的整數。
+participants-seed-shared = 此代理所在的所有空間共用它的種子：請編輯共享的參與者來變更。
