@@ -1808,6 +1808,7 @@ impl Inner {
             &cache.key_model,
             &cache.scope,
             cache.clock.now_ms().saturating_add(margin),
+            crate::prefix_cache::PromptSettings::of(body),
             tools,
             messages,
             cache.context_length,
@@ -2857,7 +2858,11 @@ fn note_proxy_answer(
         &cache.lineage,
         identity,
         ResumePoint {
-            prompt_digest: crate::prefix_cache::prompt_digest(tools, messages),
+            prompt_digest: crate::prefix_cache::prompt_digest(
+                crate::prefix_cache::PromptSettings::of(body),
+                tools,
+                messages,
+            ),
             message_count: messages.len() as i64,
             prompt_tokens,
         },

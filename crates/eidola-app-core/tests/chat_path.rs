@@ -15932,8 +15932,9 @@ fn a_tool_round_after_a_continued_round_declares_the_anchor() {
 }
 
 /// **Anything short of an exact prefix declares nothing**: an earlier post
-/// edited (the context changes ahead of what was cached), or the turn's tools
-/// changed (they render before every message).
+/// edited (the context changes ahead of what was cached), the turn's tools
+/// changed (they render before every message), or its reasoning setting
+/// changed (a template may write it anywhere in the prompt).
 #[test]
 fn a_changed_prefix_declares_nothing() {
     run(|| {
@@ -15964,6 +15965,36 @@ fn a_changed_prefix_declares_nothing() {
         let bodies = mock.chat_bodies();
         assert!(bodies[0].get("tools").is_none() && bodies[1].get("tools").is_some());
         assert_eq!(declared_prefix(&bodies[1]), None, "the tools changed");
+        assert_declarations_exact(&mock);
+    });
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            declared_architecture: Some("Qwen38Dense27B"),
+            ..declaring_config(ChatBehavior::OkStreaming)
+        });
+        with_account(&core);
+        let first = turn(&core, &long_prompt("one"), None, None);
+        let space = first.space_id.clone();
+        let agent = agent_of(&core, &space);
+        set_reasoning(
+            &core,
+            &space,
+            &agent,
+            Some(eidola_app_core::ReasoningEffort::Low),
+        );
+        turn(&core, "And why?", Some(space.clone()), None);
+        turn(&core, "And at the poles?", Some(space), None);
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies[1]["reasoning_effort"], "low");
+        assert_eq!(
+            declared_prefix(&bodies[1]),
+            None,
+            "the reasoning setting changed (a template may write it anywhere)"
+        );
+        assert!(
+            declared_prefix(&bodies[2]).is_some(),
+            "the same setting again"
+        );
         assert_declarations_exact(&mock);
     });
 }

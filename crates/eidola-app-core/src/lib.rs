@@ -18991,18 +18991,24 @@ impl TurnPrep {
         if let Some(prefix) = self.declared {
             prefix.insert_into(&mut body);
         }
+        if let Some(effort) = self.sent_reasoning_effort() {
+            body["reasoning_effort"] = effort;
+        }
+        body
+    }
+
+    /// The `reasoning_effort` this round's request carries: the responding
+    /// participant's, except where it cannot apply.
+    fn sent_reasoning_effort(&self) -> Option<serde_json::Value> {
         // A continuation renders no setting (its prompt ends inside the final
         // message), and its node refuses one that turns reasoning off while
         // the reasoning is what is continued: an answer begun under another
         // setting is continued without it.
         let continues_reasoning = self.continuation.as_ref().map(|c| c.field)
             == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
-        if let Some(effort) = self.reasoning_effort
-            && !(continues_reasoning && effort == ReasoningEffort::None)
-        {
-            body["reasoning_effort"] = serde_json::Value::from(effort.as_str());
-        }
-        body
+        self.reasoning_effort
+            .filter(|effort| !(continues_reasoning && *effort == ReasoningEffort::None))
+            .map(|effort| serde_json::Value::from(effort.as_str()))
     }
 
     /// The cached prefix this round's request may declare, or `None`.
@@ -19062,8 +19068,13 @@ impl TurnPrep {
         }
         // Bounded by the model's window, so the gateway's own check of the
         // declared limit against the window never refuses it.
+        let effort = self.sent_reasoning_effort();
         let prefix = prefix_cache::declaration(
             &point,
+            prefix_cache::PromptSettings {
+                enable_thinking: None,
+                reasoning_effort: effort.as_ref(),
+            },
             &self.tool_schemas,
             &self.messages,
             self.context_length,
@@ -19109,7 +19120,11 @@ impl TurnPrep {
             .and_then(|t| t.as_array())
             .unwrap_or(&empty);
         let point = prompt_tokens.map(|prompt_tokens| prefix_cache::ResumePoint {
-            prompt_digest: prefix_cache::prompt_digest(tools, messages),
+            prompt_digest: prefix_cache::prompt_digest(
+                prefix_cache::PromptSettings::of(request_body),
+                tools,
+                messages,
+            ),
             message_count: messages.len() as i64,
             prompt_tokens,
         });

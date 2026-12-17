@@ -243,7 +243,8 @@ pub(crate) struct KeyIdentity {
 /// declare.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResumePoint {
-    /// [`prompt_digest`] of the anchor's `tools` and `messages`, as sent.
+    /// [`prompt_digest`] of the anchor's settings, `tools` and `messages`, as
+    /// sent.
     pub prompt_digest: [u8; 32],
     /// How many `messages` the anchor sent.
     pub message_count: i64,
@@ -251,11 +252,34 @@ pub(crate) struct ResumePoint {
     pub prompt_tokens: i64,
 }
 
+/// What a prompt renders from besides its `tools` and `messages`: the
+/// request's thinking setting, as sent. A model's template can write it
+/// anywhere in the prompt (an effort instruction in the system turn), so two
+/// requests with equal messages and different settings need not share a token.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PromptSettings<'a> {
+    pub enable_thinking: Option<&'a serde_json::Value>,
+    pub reasoning_effort: Option<&'a serde_json::Value>,
+}
+
+impl<'a> PromptSettings<'a> {
+    /// The settings a request body carries; a `null` member is one left out.
+    pub(crate) fn of(body: &'a serde_json::Value) -> Self {
+        let member = |name: &str| body.get(name).filter(|value| !value.is_null());
+        Self {
+            enable_thinking: member("enable_thinking"),
+            reasoning_effort: member("reasoning_effort"),
+        }
+    }
+}
+
 /// The digest a [`ResumePoint`] compares a request's prompt by: its `tools`
 /// and `messages`, each in its JSON serialization (members sorted), domain
 /// separated and length prefixed so no two prompts share one by moving a
-/// boundary.
+/// boundary, then each thinking setting it sets, tagged by a length no part
+/// can have. A request that sets none digests as its tools and messages alone.
 pub(crate) fn prompt_digest(
+    settings: PromptSettings<'_>,
     tools: &[serde_json::Value],
     messages: &[serde_json::Value],
 ) -> [u8; 32] {
@@ -267,6 +291,17 @@ pub(crate) fn prompt_digest(
         let bytes = serde_json::to_vec(part).expect("a JSON value serializes");
         h.update((bytes.len() as u64).to_be_bytes());
         h.update(&bytes);
+    }
+    for (tag, setting) in [
+        (u64::MAX, settings.enable_thinking),
+        (u64::MAX - 1, settings.reasoning_effort),
+    ] {
+        if let Some(value) = setting {
+            let bytes = serde_json::to_vec(value).expect("a JSON value serializes");
+            h.update(tag.to_be_bytes());
+            h.update((bytes.len() as u64).to_be_bytes());
+            h.update(&bytes);
+        }
     }
     h.finalize().into()
 }
@@ -286,8 +321,8 @@ pub(crate) fn continuation_message(reasoning: &str, content: &str) -> serde_json
 /// ([`ResumePoint`]), or `None` when it can claim nothing.
 ///
 /// One rule for every request — a new turn, a tool round, a regeneration, a
-/// continuation of an answer: its `tools` are the anchor's and its leading
-/// `messages` are exactly the anchor's `messages`. It declares the anchor's
+/// continuation of an answer: its thinking settings and `tools` are the
+/// anchor's and its leading `messages` are exactly the anchor's `messages`. It declares the anchor's
 /// prompt, and what follows is added, priced by the byte contract: the new
 /// turn's messages, a tool round's call and results, or a continuation's
 /// partial assistant message holding the whole answer so far.
@@ -300,6 +335,7 @@ pub(crate) fn continuation_message(reasoning: &str, content: &str) -> serde_json
 /// nothing is declared.
 pub(crate) fn declaration(
     point: &ResumePoint,
+    settings: PromptSettings<'_>,
     tools: &[serde_json::Value],
     messages: &[serde_json::Value],
     context_length: u64,
@@ -307,7 +343,9 @@ pub(crate) fn declaration(
     use eidola_common::engine_protocol::declared_prompt;
     let prompt_tokens = u64::try_from(point.prompt_tokens).ok()?;
     let shared = usize::try_from(point.message_count).ok()?;
-    if messages.len() < shared || prompt_digest(tools, &messages[..shared]) != point.prompt_digest {
+    if messages.len() < shared
+        || prompt_digest(settings, tools, &messages[..shared]) != point.prompt_digest
+    {
         return None;
     }
     let added = eidola_common::prompt_charge(&messages[shared..], None);
@@ -383,7 +421,7 @@ mod tests {
         prompt_tokens: i64,
     ) -> ResumePoint {
         ResumePoint {
-            prompt_digest: prompt_digest(tools, messages),
+            prompt_digest: prompt_digest(PromptSettings::default(), tools, messages),
             message_count: messages.len() as i64,
             prompt_tokens,
         }
@@ -401,12 +439,12 @@ mod tests {
         let added = eidola_common::prompt_charge(&next[2..], None);
         assert_eq!(added.message_count(), 2);
         assert_eq!(
-            declaration(&point, &tools, &next, 0),
+            declaration(&point, PromptSettings::default(), &tools, &next, 0),
             declared_prompt(1_000, added.total_content_bytes(), 2, 0)
         );
         // A regeneration repeats it whole and adds nothing.
         assert_eq!(
-            declaration(&point, &tools, &first, 0),
+            declaration(&point, PromptSettings::default(), &tools, &first, 0),
             declared_prompt(1_000, 0, 0, 0)
         );
     }
@@ -418,14 +456,26 @@ mod tests {
         let point = point_for(&tools, &first, 1_000);
         // An edited earlier message.
         let edited = vec![msg("system", "s"), msg("user", "u1!"), msg("user", "u2")];
-        assert_eq!(declaration(&point, &tools, &edited, 0), None);
+        assert_eq!(
+            declaration(&point, PromptSettings::default(), &tools, &edited, 0),
+            None
+        );
         // Changed tools.
-        assert_eq!(declaration(&point, &[], &first, 0), None);
+        assert_eq!(
+            declaration(&point, PromptSettings::default(), &[], &first, 0),
+            None
+        );
         // A shorter prompt.
-        assert_eq!(declaration(&point, &tools, &first[..1], 0), None);
+        assert_eq!(
+            declaration(&point, PromptSettings::default(), &tools, &first[..1], 0),
+            None
+        );
         // Too little to declare: nothing at or past a quantum boundary.
         let small = point_for(&tools, &first, 256);
-        assert_eq!(declaration(&small, &tools, &first, 0), None);
+        assert_eq!(
+            declaration(&small, PromptSettings::default(), &tools, &first, 0),
+            None
+        );
     }
 
     #[test]
@@ -437,7 +487,7 @@ mod tests {
         continued.push(continuation_message("r", "partial answer"));
         let added = eidola_common::prompt_charge(&continued[2..], None);
         assert_eq!(
-            declaration(&point, &[], &continued, 0),
+            declaration(&point, PromptSettings::default(), &[], &continued, 0),
             declared_prompt(1_000, added.total_content_bytes(), 1, 0)
         );
         // A longer answer, continued again, declares the same anchor; only
@@ -445,8 +495,9 @@ mod tests {
         let mut again = first.clone();
         again.push(continuation_message("r", "partial answer, and more of it"));
         let longer = eidola_common::prompt_charge(&again[2..], None);
-        let first_decl = declaration(&point, &[], &continued, 0).unwrap();
-        let again_decl = declaration(&point, &[], &again, 0).unwrap();
+        let first_decl =
+            declaration(&point, PromptSettings::default(), &[], &continued, 0).unwrap();
+        let again_decl = declaration(&point, PromptSettings::default(), &[], &again, 0).unwrap();
         assert_eq!(first_decl.cached_tokens, again_decl.cached_tokens);
         assert_eq!(
             Some(again_decl),
@@ -465,19 +516,66 @@ mod tests {
         let point = point_for(&[], &first, 1_000);
         let mut next = first.clone();
         next.push(msg("user", &"x".repeat(30_000)));
-        let free = declaration(&point, &[], &next, 0).unwrap();
+        let free = declaration(&point, PromptSettings::default(), &[], &next, 0).unwrap();
         assert!(free.prompt_limit() > 8_192);
-        let bounded = declaration(&point, &[], &next, 8_192).unwrap();
+        let bounded = declaration(&point, PromptSettings::default(), &[], &next, 8_192).unwrap();
         assert_eq!(bounded.cached_tokens, free.cached_tokens);
         assert_eq!(bounded.prompt_limit(), 8_192);
         // An anchor the window could not have held declares nothing.
-        assert_eq!(declaration(&point, &[], &next, 999), None);
+        assert_eq!(
+            declaration(&point, PromptSettings::default(), &[], &next, 999),
+            None
+        );
+    }
+
+    #[test]
+    fn a_thinking_setting_is_part_of_the_prompt() {
+        let first = vec![msg("system", "s"), msg("user", "u")];
+        let mut next = first.clone();
+        next.push(msg("assistant", "a"));
+        next.push(msg("user", "v"));
+        let (low, high, on) = (
+            serde_json::json!("low"),
+            serde_json::json!("high"),
+            serde_json::json!(true),
+        );
+        let effort = |value| PromptSettings {
+            enable_thinking: None,
+            reasoning_effort: Some(value),
+        };
+        let point = ResumePoint {
+            prompt_digest: prompt_digest(effort(&low), &[], &first),
+            message_count: 2,
+            prompt_tokens: 1_000,
+        };
+        assert!(declaration(&point, effort(&low), &[], &next, 0).is_some());
+        assert_eq!(declaration(&point, effort(&high), &[], &next, 0), None);
+        assert_eq!(
+            declaration(&point, PromptSettings::default(), &[], &next, 0),
+            None
+        );
+        // Each member is its own part: a value moved between them is another
+        // prompt, and a body's `null` is a member left out.
+        let switched = PromptSettings {
+            enable_thinking: Some(&low),
+            reasoning_effort: None,
+        };
+        assert_ne!(prompt_digest(switched, &[], &first), point.prompt_digest);
+        let body = serde_json::json!({"enable_thinking": on, "reasoning_effort": null});
+        assert_eq!(
+            PromptSettings::of(&body),
+            PromptSettings {
+                enable_thinking: Some(&on),
+                reasoning_effort: None,
+            }
+        );
     }
 
     #[test]
     fn a_prompt_digest_moves_with_any_boundary() {
-        let a = prompt_digest(&[serde_json::json!("x")], &[serde_json::json!("y")]);
-        let b = prompt_digest(&[], &[serde_json::json!("x"), serde_json::json!("y")]);
+        let none = PromptSettings::default();
+        let a = prompt_digest(none, &[serde_json::json!("x")], &[serde_json::json!("y")]);
+        let b = prompt_digest(none, &[], &[serde_json::json!("x"), serde_json::json!("y")]);
         assert_ne!(a, b, "a tool moved into the messages is another prompt");
     }
 

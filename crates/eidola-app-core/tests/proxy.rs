@@ -6186,6 +6186,66 @@ fn a_proxied_request_declares_what_its_lineage_left() {
     });
 }
 
+/// **A request declares only an anchor sent with its thinking setting**: a
+/// model's template may write the setting anywhere in the prompt, so equal
+/// messages need not mean an equal prefix.
+#[test]
+fn a_changed_thinking_setting_declares_nothing() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            declared_architecture: Some("Qwen38Dense27B"),
+            ..caching_config(ChatBehavior::OkStreaming)
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let mut messages = vec![
+            serde_json::json!({"role": "system", "content": "you are a coder"}),
+            serde_json::json!({"role": "user", "content": long_prompt("one")}),
+        ];
+        let plain = serde_json::json!({"prompt_cache_key": "s"});
+        let low = serde_json::json!({"prompt_cache_key": "s", "reasoning_effort": "low"});
+        complete(
+            &core,
+            &key,
+            &completion_body(&messages.clone().into(), plain.clone()),
+        );
+        for (turn, extra) in [
+            ("and why twice?", &low),
+            ("and at the poles?", &low),
+            ("and the moon?", &plain),
+        ] {
+            messages.push(serde_json::json!({"role": "assistant", "content": "an answer"}));
+            messages.push(serde_json::json!({"role": "user", "content": turn}));
+            complete(
+                &core,
+                &key,
+                &completion_body(&messages.clone().into(), extra.clone()),
+            );
+        }
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 4);
+        let declares: Vec<bool> = bodies
+            .iter()
+            .map(|body| body.get("cached_prefix").is_some())
+            .collect();
+        assert_eq!(
+            declares,
+            [false, false, true, true],
+            "only a request repeating an anchor's setting declares"
+        );
+        // Returning to no setting declares the first request's prompt, the
+        // only anchor sent without one, not the longer one before it: more of
+        // the last request is new.
+        let new = |body: &serde_json::Value| body["cached_prefix"]["new_tokens"].as_u64();
+        let added = |body: &serde_json::Value| body["messages"].as_array().map(Vec::len);
+        assert!(added(&bodies[3]) > added(&bodies[2]));
+        assert!(new(&bodies[3]) > new(&bodies[2]));
+        assert_eq!(bodies[1]["reasoning_effort"], "low");
+        assert_eq!(mock.declaration_mismatches(), 0, "every declaration exact");
+    });
+}
+
 /// **A declaration the engine refuses is sent once more, undeclared**, and
 /// the caller sees only the answer: the refused exchange is in the Record,
 /// its hold settled, and nothing is left spending.
