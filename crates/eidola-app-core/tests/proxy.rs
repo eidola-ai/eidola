@@ -734,10 +734,10 @@ fn a_hold_past_one_denomination_is_refused_as_the_requests_problem() {
 /// names (here Qwen3.5): a `system` message after the first, a conversation
 /// holding no user's query, a replayed tool call whose arguments are no
 /// object, a stop sequence or continuation the format does not do, and a
-/// thinking setting other than the model's own. Each is answered `400`
-/// naming the member in `param`, blocking and streaming alike, with no
-/// credential issued and no completion sent, and the Record keeps it. A
-/// setting the model renders anyway is dropped, and the request answered.
+/// thinking setting whose members disagree. Each is answered `400` naming the
+/// member in `param`, blocking and streaming alike, with no credential issued
+/// and no completion sent, and the Record keeps it. A setting the model
+/// renders is sent, in the members the gateway reads.
 #[test]
 fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
     run(|| {
@@ -789,12 +789,13 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
             ),
             (
                 asked.clone(),
-                serde_json::json!({"enable_thinking": true}),
-                "enable_thinking",
+                serde_json::json!({"enable_thinking": false, "reasoning_effort": "low"}),
+                "reasoning_effort",
             ),
             (
                 asked.clone(),
-                serde_json::json!({"reasoning_effort": "low"}),
+                serde_json::json!({"chat_template_kwargs": {"enable_thinking": true},
+                                   "reasoning_effort": "none"}),
                 "reasoning_effort",
             ),
         ];
@@ -821,17 +822,133 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
                 .all(|row| row.response_status.is_none() && row.credential_nonce.is_none()),
             "{rows:#?}"
         );
-        // Qwen3.5 is served without thinking: asking for that is asking for
-        // nothing, and is not sent.
+        // A level outside OpenAI's, the two spellings of the switch
+        // disagreeing, and a template argument no route honors are refused
+        // the same way.
+        for (extra, param, code) in [
+            (
+                serde_json::json!({"reasoning_effort": "max"}),
+                "reasoning_effort",
+                "invalid_value",
+            ),
+            (
+                serde_json::json!({"enable_thinking": true,
+                                   "chat_template_kwargs": {"enable_thinking": false}}),
+                "enable_thinking",
+                "invalid_value",
+            ),
+            (
+                serde_json::json!({"chat_template_kwargs": {"preserve_thinking": false}}),
+                "chat_template_kwargs.preserve_thinking",
+                "unsupported_value",
+            ),
+        ] {
+            let body = completion_body(&asked, extra);
+            let (status, answer) = core
+                .runtime()
+                .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_eq!(status, 400, "{answer}");
+            let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+            assert_eq!(error["error"]["param"], param, "{answer}");
+            assert_eq!(error["error"]["code"], code, "{answer}");
+        }
+        assert_eq!(mock.issuance_requests(), 0, "no credential was issued");
+        assert_eq!(mock.chat_hits(), 0, "no completion reached the upstream");
+        // A setting Qwen3.5 renders is sent as the gateway reads it: an
+        // effort as given, and vLLM's spelling of the switch as the member.
+        for (extra, member, value) in [
+            (
+                serde_json::json!({"reasoning_effort": "low"}),
+                "reasoning_effort",
+                serde_json::json!("low"),
+            ),
+            (
+                serde_json::json!({"chat_template_kwargs": {"enable_thinking": true}}),
+                "enable_thinking",
+                serde_json::json!(true),
+            ),
+        ] {
+            let answer = complete(&core, &key, &completion_body(&asked, extra));
+            assert!(answer["choices"].is_array(), "{answer}");
+            let sent = mock.chat_bodies();
+            let sent = sent.last().expect("sent");
+            assert_eq!(sent[member], value, "{sent}");
+            assert!(sent.get("chat_template_kwargs").is_none(), "{sent}");
+        }
+    });
+}
+
+/// **A thinking setting goes only where it applies.** An external
+/// OpenAI-compatible backend is sent `reasoning_effort`, its own API's member,
+/// as the caller spelled it, for its reader to judge; `enable_thinking`, no
+/// member of that API, is refused before anything is sent, as both are on an
+/// Eidola route whose catalog row names no architecture.
+#[test]
+fn a_thinking_setting_goes_only_where_it_applies() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        let key = external_key(&core, &mock);
+        let core = Arc::new(core);
+        let asked = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let body = |extra: serde_json::Value| {
+            let mut body: serde_json::Value =
+                serde_json::from_str(&completion_body(&asked, extra)).unwrap();
+            body["model"] = serde_json::json!("m@acme");
+            body.to_string()
+        };
         let answer = complete(
             &core,
             &key,
-            &completion_body(&asked, serde_json::json!({"enable_thinking": false})),
+            &body(serde_json::json!({"reasoning_effort": "max"})),
         );
         assert!(answer["choices"].is_array(), "{answer}");
         let sent = mock.chat_bodies();
-        assert_eq!(sent.len(), 1);
-        assert!(sent[0].get("enable_thinking").is_none(), "{}", sent[0]);
+        assert_eq!(sent.last().expect("sent")["reasoning_effort"], "max");
+        for extra in [
+            serde_json::json!({"enable_thinking": false}),
+            serde_json::json!({"chat_template_kwargs": {"enable_thinking": true}}),
+        ] {
+            let (status, answer) = core.runtime().block_on(exchange(
+                &core,
+                &post("/v1/chat/completions", &key, &body(extra)),
+            ));
+            assert_eq!(status, 400, "{answer}");
+            let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+            assert_eq!(error["error"]["param"], "enable_thinking", "{answer}");
+        }
+        assert_eq!(mock.chat_bodies().len(), 1, "nothing more was sent");
+
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            declared_architecture: None,
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        for (extra, param) in [
+            (
+                serde_json::json!({"reasoning_effort": "low"}),
+                "reasoning_effort",
+            ),
+            (
+                serde_json::json!({"enable_thinking": true}),
+                "enable_thinking",
+            ),
+        ] {
+            let body = completion_body(&asked, extra);
+            let (status, answer) = core
+                .runtime()
+                .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_eq!(status, 400, "{answer}");
+            let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+            assert_eq!(error["error"]["param"], param, "{answer}");
+        }
+        assert_eq!(mock.issuance_requests(), 0, "no credential was issued");
+        assert_eq!(mock.chat_hits(), 0, "no completion reached the upstream");
     });
 }
 
@@ -6066,6 +6183,66 @@ fn a_proxied_request_declares_what_its_lineage_left() {
         assert_eq!(mock.declaration_mismatches(), 0, "every declaration exact");
         assert_eq!(mock.hold_mismatches(), 0, "every hold the worst case");
         assert_eq!(mock.declared_refusals(), 0);
+    });
+}
+
+/// **A request declares only an anchor sent with its thinking setting**: a
+/// model's template may write the setting anywhere in the prompt, so equal
+/// messages need not mean an equal prefix.
+#[test]
+fn a_changed_thinking_setting_declares_nothing() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            declared_architecture: Some("Qwen38Dense27B"),
+            ..caching_config(ChatBehavior::OkStreaming)
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let mut messages = vec![
+            serde_json::json!({"role": "system", "content": "you are a coder"}),
+            serde_json::json!({"role": "user", "content": long_prompt("one")}),
+        ];
+        let plain = serde_json::json!({"prompt_cache_key": "s"});
+        let low = serde_json::json!({"prompt_cache_key": "s", "reasoning_effort": "low"});
+        complete(
+            &core,
+            &key,
+            &completion_body(&messages.clone().into(), plain.clone()),
+        );
+        for (turn, extra) in [
+            ("and why twice?", &low),
+            ("and at the poles?", &low),
+            ("and the moon?", &plain),
+        ] {
+            messages.push(serde_json::json!({"role": "assistant", "content": "an answer"}));
+            messages.push(serde_json::json!({"role": "user", "content": turn}));
+            complete(
+                &core,
+                &key,
+                &completion_body(&messages.clone().into(), extra.clone()),
+            );
+        }
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 4);
+        let declares: Vec<bool> = bodies
+            .iter()
+            .map(|body| body.get("cached_prefix").is_some())
+            .collect();
+        assert_eq!(
+            declares,
+            [false, false, true, true],
+            "only a request repeating an anchor's setting declares"
+        );
+        // Returning to no setting declares the first request's prompt, the
+        // only anchor sent without one, not the longer one before it: more of
+        // the last request is new.
+        let new = |body: &serde_json::Value| body["cached_prefix"]["new_tokens"].as_u64();
+        let added = |body: &serde_json::Value| body["messages"].as_array().map(Vec::len);
+        assert!(added(&bodies[3]) > added(&bodies[2]));
+        assert!(new(&bodies[3]) > new(&bodies[2]));
+        assert_eq!(bodies[1]["reasoning_effort"], "low");
+        assert_eq!(mock.declaration_mismatches(), 0, "every declaration exact");
     });
 }
 

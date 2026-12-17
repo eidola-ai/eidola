@@ -8162,6 +8162,7 @@ fn the_roster_appears_only_once_a_space_is_multi_party() {
                     model_ref: Some(MODEL.into()),
                     system_prompt: None,
                     notify_policy: "explicit".into(),
+                    reasoning_effort: None,
                 },
             ))
             .expect("add agent");
@@ -9116,6 +9117,7 @@ fn continue_is_offered_only_while_its_author_can_continue() {
                             model_ref: Some(Some("another-model".into())),
                             system_prompt: None,
                             notify_policy: None,
+                            reasoning_effort: None,
                         },
                         eidola_app_core::ExpectedScope::Any,
                     ))
@@ -9975,6 +9977,7 @@ fn a_driven_turns_answer_is_continued_too() {
                     model_ref: Some(MODEL.into()),
                     system_prompt: None,
                     notify_policy: "explicit".into(),
+                    reasoning_effort: None,
                 },
             ))
             .expect("add agent");
@@ -10018,6 +10021,250 @@ fn a_turn_on_another_backend_is_neither_laddered_nor_continued() {
             Some(chat_harness::CEILING_TOKENS as u64),
             "the fallback ceiling, as before"
         );
+    });
+}
+
+// ===========================================================================
+// A participant's reasoning setting
+// ===========================================================================
+
+/// Set `participant`'s reasoning in `space` (a space-owned agent's own row).
+fn set_reasoning(
+    core: &AppCore,
+    space: &str,
+    participant: &str,
+    effort: Option<eidola_app_core::ReasoningEffort>,
+) {
+    core.runtime()
+        .block_on(core.update_space_participant(
+            participant.to_string(),
+            eidola_app_core::ParticipantUpdate {
+                reasoning_effort: Some(effort),
+                ..Default::default()
+            },
+            eidola_app_core::ExpectedScope::SpaceOwned {
+                space_id: space.to_string(),
+            },
+        ))
+        .expect("set reasoning");
+}
+
+/// **A participant's reasoning setting reaches an Eidola model whose catalog
+/// row names its architecture**, as `reasoning_effort`, in a body the
+/// gateway's strict request type accepts; one that sets none sends none, and
+/// returning to the model's default sends none again.
+#[test]
+fn a_participants_reasoning_is_sent_to_a_model_whose_prompt_format_is_known() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            declared_architecture: Some("Qwen38Dense27B"),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        let agent = agent_of(&core, &space);
+        let listed = core
+            .runtime()
+            .block_on(core.list_space_participants(space.clone()))
+            .expect("participants");
+        assert!(listed.iter().all(|p| p.reasoning_effort.is_none()));
+
+        set_reasoning(
+            &core,
+            &space,
+            &agent,
+            Some(eidola_app_core::ReasoningEffort::Low),
+        );
+        let listed = core
+            .runtime()
+            .block_on(core.list_space_participants(space.clone()))
+            .expect("participants");
+        let row = listed.iter().find(|p| p.id == agent).expect("the agent");
+        assert_eq!(
+            row.reasoning_effort,
+            Some(eidola_app_core::ReasoningEffort::Low)
+        );
+        turn(&core, "And the moon?", Some(space.clone()), None);
+        set_reasoning(&core, &space, &agent, None);
+        turn(&core, "And the sun?", Some(space.clone()), None);
+
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 3);
+        assert!(bodies[0].get("reasoning_effort").is_none(), "none set");
+        assert_eq!(bodies[1]["reasoning_effort"], "low");
+        assert!(bodies[2].get("reasoning_effort").is_none(), "the default");
+        eidola_server_gateway::types::test_chat_completion_request_is_accepted(bodies[1].clone())
+            .expect("the gateway's strict request type accepts it");
+    });
+}
+
+/// **A model whose catalog row names no architecture is sent no setting**:
+/// what a level means on it is unknown, so the participant's setting stays
+/// home rather than be refused or misread.
+#[test]
+fn a_model_whose_prompt_format_is_unknown_is_sent_no_reasoning_setting() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let first = turn(&core, "How do tides work?", None, None);
+        let space = first.space_id.clone();
+        let agent = agent_of(&core, &space);
+        set_reasoning(
+            &core,
+            &space,
+            &agent,
+            Some(eidola_app_core::ReasoningEffort::High),
+        );
+        turn(&core, "And the moon?", Some(space), None);
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies.iter().all(|b| b.get("reasoning_effort").is_none()));
+    });
+}
+
+/// **A turn on another backend is sent no setting**: an OpenAI-compatible
+/// server reads `reasoning_effort` its own way, or refuses it.
+#[test]
+fn a_turn_on_another_backend_is_sent_no_reasoning_setting() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkEitherTransport,
+            declared_architecture: Some("Qwen38Dense27B"),
+            ..MockConfig::default()
+        });
+        external_backend(&core, &mock.base_url);
+        let first = core
+            .runtime()
+            .block_on(core.chat("hi".into(), "qwen3-8b@ext".into(), None))
+            .expect("the turn completes");
+        let space = first.space_id.clone();
+        let agent = core
+            .runtime()
+            .block_on(core.list_space_participants(space.clone()))
+            .expect("participants")
+            .into_iter()
+            .find(|p| p.model_ref.as_deref() == Some("qwen3-8b@ext"))
+            .expect("the agent that answered")
+            .id;
+        set_reasoning(
+            &core,
+            &space,
+            &agent,
+            Some(eidola_app_core::ReasoningEffort::High),
+        );
+        core.runtime()
+            .block_on(core.chat("again".into(), "qwen3-8b@ext".into(), Some(space)))
+            .expect("the turn completes");
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies.iter().all(|b| b.get("reasoning_effort").is_none()));
+    });
+}
+
+/// **An answer longer than its ceiling is continued under the setting it
+/// began under**: every round of the turn carries it.
+#[test]
+fn every_round_of_a_continued_answer_carries_its_reasoning_setting() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            declared_architecture: Some("Qwen38Dense27B"),
+            ..ladder_config(
+                ChatBehavior::LongAnswer {
+                    requests: 3,
+                    fail_at: None,
+                },
+                131_072,
+            )
+        });
+        with_account(&core);
+        let space = core
+            .runtime()
+            .block_on(core.post_reply("Set up.".into(), None, None))
+            .expect("post")
+            .space_id;
+        let agent = add_model_agent(&core, &space, "Ada", "explicit");
+        set_reasoning(
+            &core,
+            &space,
+            &agent,
+            Some(eidola_app_core::ReasoningEffort::High),
+        );
+        core.runtime()
+            .block_on(answer_as(&core, &space, &agent, "Tell me everything."));
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 3, "the answer took three rounds");
+        for body in &bodies {
+            assert_eq!(body["reasoning_effort"], "high");
+        }
+        assert!(
+            bodies[1..]
+                .iter()
+                .all(|b| b.get("continue_final_message").is_some()),
+            "the later rounds continue the answer"
+        );
+    });
+}
+
+/// **Continuing an answer by hand sends the setting too**, except `none`
+/// beside a continuation of the reasoning: that renders nothing on a
+/// continuation and its node refuses the pair, so the reasoning is continued
+/// with no setting.
+#[test]
+fn a_continuation_sends_the_setting_unless_it_would_turn_off_the_reasoning_it_continues() {
+    run(|| {
+        for (cut, effort, sent) in [
+            (
+                Cut::Reasoning,
+                eidola_app_core::ReasoningEffort::Medium,
+                Some("medium"),
+            ),
+            (
+                Cut::Answer,
+                eidola_app_core::ReasoningEffort::None,
+                Some("none"),
+            ),
+            (Cut::Reasoning, eidola_app_core::ReasoningEffort::None, None),
+        ] {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::ContinueAfterLength { cut, again: false },
+                declared_architecture: Some("Qwen38Dense27B"),
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            let space = core
+                .runtime()
+                .block_on(core.post_reply("Set up.".into(), None, None))
+                .expect("post")
+                .space_id;
+            let agent = add_model_agent(&core, &space, "Ada", "explicit");
+            set_reasoning(&core, &space, &agent, Some(effort));
+            core.runtime()
+                .block_on(answer_as(&core, &space, &agent, "How do tides work?"));
+            let cut_id = core
+                .runtime()
+                .block_on(core.get_space_tree(space.clone()))
+                .expect("tree")
+                .pop()
+                .expect("the cut-off answer")
+                .action_id;
+            core.runtime()
+                .block_on(core.continue_answer(cut_id))
+                .expect("the continuation");
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 2);
+            assert_eq!(bodies[0]["reasoning_effort"], effort.as_str());
+            assert!(bodies[1].get("continue_final_message").is_some());
+            assert_eq!(
+                bodies[1].get("reasoning_effort").and_then(|v| v.as_str()),
+                sent,
+                "{cut:?} under {effort:?}"
+            );
+        }
     });
 }
 
@@ -12307,6 +12554,7 @@ fn other_spaces_and_other_participants_get_keys_of_their_own() {
                     model_ref: Some(MODEL.into()),
                     system_prompt: None,
                     notify_policy: "explicit".into(),
+                    reasoning_effort: None,
                 },
             ))
             .expect("add agent");
@@ -12616,6 +12864,7 @@ fn a_trailing_block_is_the_only_part_of_a_request_the_next_one_drops() {
                     model_ref: Some(MODEL.into()),
                     system_prompt: None,
                     notify_policy: "explicit".into(),
+                    reasoning_effort: None,
                 },
             ))
             .expect("add agent");
@@ -12759,6 +13008,7 @@ fn a_participant_that_leaves_forgets_its_key_and_the_others_keep_theirs() {
                     model_ref: Some(MODEL.into()),
                     system_prompt: None,
                     notify_policy: "explicit".into(),
+                    reasoning_effort: None,
                 },
             ))
             .expect("add agent");
@@ -13223,6 +13473,7 @@ fn a_model_change_through_an_unkeyed_model_still_retires_the_key() {
                         model_ref: Some(Some(model.to_string())),
                         system_prompt: None,
                         notify_policy: None,
+                        reasoning_effort: None,
                     },
                     eidola_app_core::ExpectedScope::Any,
                 ))
@@ -14899,6 +15150,7 @@ fn a_pin_whose_tag_moved_can_switch_to_the_newer_weights() {
                         model_ref: Some(Some(old_pin.clone())),
                         system_prompt: None,
                         notify_policy: None,
+                        reasoning_effort: None,
                     },
                     eidola_app_core::ExpectedScope::Any,
                 ))
@@ -15022,6 +15274,7 @@ fn a_second_gateway_is_described_by_the_catalog_only_on_the_builds_measurements(
                             model_ref: Some(Some(pin.to_string())),
                             system_prompt: None,
                             notify_policy: None,
+                            reasoning_effort: None,
                         },
                         eidola_app_core::ExpectedScope::Any,
                     ))
@@ -15679,8 +15932,9 @@ fn a_tool_round_after_a_continued_round_declares_the_anchor() {
 }
 
 /// **Anything short of an exact prefix declares nothing**: an earlier post
-/// edited (the context changes ahead of what was cached), or the turn's tools
-/// changed (they render before every message).
+/// edited (the context changes ahead of what was cached), the turn's tools
+/// changed (they render before every message), or its reasoning setting
+/// changed (a template may write it anywhere in the prompt).
 #[test]
 fn a_changed_prefix_declares_nothing() {
     run(|| {
@@ -15711,6 +15965,36 @@ fn a_changed_prefix_declares_nothing() {
         let bodies = mock.chat_bodies();
         assert!(bodies[0].get("tools").is_none() && bodies[1].get("tools").is_some());
         assert_eq!(declared_prefix(&bodies[1]), None, "the tools changed");
+        assert_declarations_exact(&mock);
+    });
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            declared_architecture: Some("Qwen38Dense27B"),
+            ..declaring_config(ChatBehavior::OkStreaming)
+        });
+        with_account(&core);
+        let first = turn(&core, &long_prompt("one"), None, None);
+        let space = first.space_id.clone();
+        let agent = agent_of(&core, &space);
+        set_reasoning(
+            &core,
+            &space,
+            &agent,
+            Some(eidola_app_core::ReasoningEffort::Low),
+        );
+        turn(&core, "And why?", Some(space.clone()), None);
+        turn(&core, "And at the poles?", Some(space), None);
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies[1]["reasoning_effort"], "low");
+        assert_eq!(
+            declared_prefix(&bodies[1]),
+            None,
+            "the reasoning setting changed (a template may write it anywhere)"
+        );
+        assert!(
+            declared_prefix(&bodies[2]).is_some(),
+            "the same setting again"
+        );
         assert_declarations_exact(&mock);
     });
 }
@@ -16224,6 +16508,7 @@ fn add_model_agent(core: &AppCore, space: &str, label: &str, policy: &str) -> St
                 model_ref: Some(MODEL.into()),
                 system_prompt: None,
                 notify_policy: policy.into(),
+                reasoning_effort: None,
             },
         ))
         .expect("add agent")
@@ -16426,6 +16711,7 @@ fn a_forgotten_key_retires_its_client_at_the_write() {
                         model_ref: Some(Some(model.to_string())),
                         system_prompt: None,
                         notify_policy: None,
+                        reasoning_effort: None,
                     },
                     eidola_app_core::ExpectedScope::Any,
                 ))

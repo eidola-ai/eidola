@@ -235,6 +235,7 @@ const DOORS: &[Door] = &[
                     model_ref: Some("some-model".into()),
                     system_prompt: None,
                     notify_policy: "explicit".into(),
+                    reasoning_effort: None,
                 },
             ))
             .unwrap();
@@ -361,6 +362,7 @@ fn a_space_with_participants_configured_and_no_posts_is_kept() {
                     model_ref: Some("some-model".into()),
                     system_prompt: Some("Be exact.".into()),
                     notify_policy: "human".into(),
+                    reasoning_effort: None,
                 },
             ))
             .unwrap();
@@ -930,6 +932,7 @@ const CONFIGURATION_DOORS: &[ConfigDoor] = &[
                 model_ref: Some("some-model".into()),
                 system_prompt: None,
                 notify_policy: "explicit".into(),
+                reasoning_effort: None,
             },
         )))
     }),
@@ -1077,6 +1080,7 @@ fn a_refusal_names_the_missing_space_rather_than_its_constraint() {
                             model_ref: Some("some-model".into()),
                             system_prompt: None,
                             notify_policy: "explicit".into(),
+                            reasoning_effort: None,
                         },
                     ))
                     .map(|_| ())

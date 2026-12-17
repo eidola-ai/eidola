@@ -1762,6 +1762,7 @@ mod driver {
                 ),
                 notify_policy: "human".into(),
                 notebook_space_id: Some("nb-ada".into()),
+                reasoning_effort: None,
             },
             eidola_app_core::GlobalAgentInfo {
                 id: "agent-critic".into(),
@@ -1770,6 +1771,7 @@ mod driver {
                 system_prompt: Some("Look for the weakest step in an argument.".into()),
                 notify_policy: "explicit".into(),
                 notebook_space_id: Some("nb-critic".into()),
+                reasoning_effort: None,
             },
         ]
     }
@@ -1800,6 +1802,7 @@ mod driver {
                 override_system_prompt: None,
                 override_notify_policy: None,
             }),
+            reasoning_effort: None,
         };
         let assistant = ParticipantInfo {
             id: "agent-assistant".into(),
@@ -1813,6 +1816,7 @@ mod driver {
             notify_policy: "human".into(),
             role: "member".into(),
             reference: None,
+            reasoning_effort: None,
         };
         let critic = ParticipantInfo {
             id: "agent-critic".into(),
@@ -1826,6 +1830,7 @@ mod driver {
             notify_policy: "all".into(),
             role: "member".into(),
             reference: None,
+            reasoning_effort: None,
         };
         ("demo".into(), vec![you, assistant, critic])
     }
@@ -1845,6 +1850,7 @@ mod driver {
                     model_ref: Some(eidola_app_core::config::DEFAULT_MODEL.into()),
                     system_prompt: None,
                     notify_policy: "human".into(),
+                    reasoning_effort: None,
                 }],
                 referenced: Vec::new(),
             },
@@ -1860,6 +1866,7 @@ mod driver {
                         model_ref: Some("gemma4-31b".into()),
                         system_prompt: Some("Lay out the evidence.".into()),
                         notify_policy: "all".into(),
+                        reasoning_effort: None,
                     },
                     TemplateParticipantInfo {
                         id: "t-research-2".into(),
@@ -1867,6 +1874,7 @@ mod driver {
                         model_ref: Some("qwen3-8b@my-vllm".into()),
                         system_prompt: Some("Push back hard.".into()),
                         notify_policy: "human".into(),
+                        reasoning_effort: None,
                     },
                 ],
                 // Saved from a space, so it carries the shared "You" by
@@ -1878,6 +1886,7 @@ mod driver {
                     model_ref: None,
                     system_prompt: Some("Keep me honest and ask before assuming.".into()),
                     notify_policy: "explicit".into(),
+                    reasoning_effort: None,
                 }],
             },
         ]
@@ -2115,6 +2124,7 @@ mod driver {
             completion_credits_per_token: 0.0,
             request_credits: None,
             availability: eidola_app_core::ModelAvailability::Available,
+            architecture: None,
         }]
     }
 
@@ -2416,6 +2426,7 @@ mod driver {
                 completion_credits_per_token: 1.5,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "kimi-k2-6".into(),
@@ -2430,6 +2441,7 @@ mod driver {
                 completion_credits_per_token: 9.0,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "qwen3-coder-watt".into(),
@@ -2444,6 +2456,7 @@ mod driver {
                 completion_credits_per_token: 5.25,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             // Enough further models that the picker dropdown overflows its
             // max-height and scrolls independently of the roster body — the QA
@@ -2461,6 +2474,7 @@ mod driver {
                 completion_credits_per_token: 2.4,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "deepseek-v3".into(),
@@ -2475,6 +2489,7 @@ mod driver {
                 completion_credits_per_token: 3.0,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "mistral-large-3".into(),
@@ -2489,6 +2504,7 @@ mod driver {
                 completion_credits_per_token: 4.5,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "gpt-oss-120b".into(),
@@ -2503,6 +2519,7 @@ mod driver {
                 completion_credits_per_token: 3.3,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "phi5-moe".into(),
@@ -2517,6 +2534,7 @@ mod driver {
                 completion_credits_per_token: 1.2,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "command-r-plus-2".into(),
@@ -2531,6 +2549,7 @@ mod driver {
                 completion_credits_per_token: 3.9,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "yi-large-2".into(),
@@ -2545,6 +2564,7 @@ mod driver {
                 completion_credits_per_token: 2.7,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "glm-5-air".into(),
@@ -2559,6 +2579,7 @@ mod driver {
                 completion_credits_per_token: 1.8,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
         ]
     }

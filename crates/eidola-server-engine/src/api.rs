@@ -16,7 +16,7 @@
 //! prints both (`eidola-engine-chat/AGENTS.md`).
 
 pub use eidola_common::chat_request::ChatCompletionRequest;
-use eidola_common::chat_request::check_subset;
+use eidola_common::chat_request::{ReasoningEffort, check_subset};
 use eidola_common::engine_protocol::{CachedPrefix, ContinueField, ToolChoice};
 use eidola_engine::secret::CacheKey;
 use eidola_engine_chat::json::{self as chat_json, Json};
@@ -60,6 +60,10 @@ pub struct ValidRequest {
     /// The declared cached prefix, checked against the tokenized prompt and then by the
     /// engine at admission.
     pub cached_prefix: Option<CachedPrefix>,
+    /// `enable_thinking` and `reasoning_effort`, which the model's prompt format renders
+    /// (`prompt_rules::thinking`).
+    pub enable_thinking: Option<bool>,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl std::fmt::Debug for ValidRequest {
@@ -112,6 +116,7 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
     // two trees are never held at once.
     let (max_completion_tokens, temperature, top_p) =
         (req.max_completion_tokens, req.temperature, req.top_p);
+    let (enable_thinking, reasoning_effort) = (req.enable_thinking, req.reasoning_effort);
     drop(req);
 
     // The same body, parsed order-preserving for the template.
@@ -150,6 +155,8 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
         cache_key,
         continuation,
         cached_prefix,
+        enable_thinking,
+        reasoning_effort,
     })
 }
 

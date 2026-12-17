@@ -60,7 +60,7 @@ fn prompt(messages: &Value, tools: Option<&Value>) -> qwen4::Qwen4Prompt {
         tools.map(|t| t.to_string()).as_deref(),
     )
     .unwrap();
-    qwen4::encode(&input, &qwen4_options()).unwrap()
+    qwen4::encode(&input, &qwen4_options(None).unwrap()).unwrap()
 }
 
 /// The prompt tokens for `messages` and `tools`, request data never a control token.
@@ -230,12 +230,12 @@ async fn a_plain_chat_is_what_the_engine_computes() {
     assert!(node.stats().drafted > 0, "the node drafts");
 }
 
-/// The node's request carries no thinking switch, effort or `preserve_thinking`, so the
-/// encoder's defaults render every prompt: thinking at effort `high`, the think block
-/// left open, every past turn's reasoning kept.
+/// A request that sets no thinking setting is rendered at the encoder's defaults
+/// (`preserve_thinking` is never set): thinking at effort `high`, the think block left
+/// open, every past turn's reasoning kept.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_prompt_thinks_at_the_encoders_defaults() {
-    let options = qwen4_options();
+    let options = qwen4_options(None).unwrap();
     assert!(options.add_generation_prompt);
     assert_eq!(
         (
@@ -591,14 +591,14 @@ async fn images_are_refused() {
     assert_eq!(status, 400, "{v}");
 }
 
-/// Fields outside the strict subset (a reasoning effort, the encoder's switches) are
-/// refused; so are a continuation, which the format cannot do exactly, and stop
+/// Fields outside the strict subset (an effort no OpenAI level names, the encoder's
+/// switches) are refused; so are a continuation, which the format cannot do exactly, and stop
 /// sequences, which an output parsed from ids cannot end at.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     let node = TestNode::start_qwen4(&[]).await;
     for (field, value) in [
-        ("reasoning_effort", json!("low")),
+        ("reasoning_effort", json!("max")),
         ("chat_template_kwargs", json!({"enable_thinking": false})),
         ("preserve_thinking", json!(false)),
     ] {

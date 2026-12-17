@@ -16,3 +16,12 @@ participants-model-updated-local = Modelo actualizado: { $tag } es un archivo di
 participants-model-dismiss-update = Descartar
 participants-model-dismiss-update-for = Descartar la actualización del modelo de { $name }
 participants-model-unavailable = { $model } (no disponible en la última comprobación)
+
+participants-reasoning-label = Razonamiento
+participants-reasoning-default = Predeterminado
+participants-reasoning-off = Desactivado
+participants-reasoning-on = Activado
+participants-reasoning-low = Bajo
+participants-reasoning-medium = Medio
+participants-reasoning-high = Alto
+participants-reasoning-extra-high = Muy alto

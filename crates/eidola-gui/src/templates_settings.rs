@@ -26,7 +26,7 @@
 //! `AppCore::set_template_router_model` (composed into `TemplatesStore::create`
 //! / `update`), not through the create/update signatures.
 
-use eidola_app_core::{NewTemplateParticipant, SpaceTemplateInfo};
+use eidola_app_core::{NewTemplateParticipant, ReasoningEffort, SpaceTemplateInfo};
 use gpui::{
     AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
@@ -41,7 +41,7 @@ use gpui_component::{
 use crate::participants::{
     DEFAULT_AGENT_SYSTEM_PROMPT, NOTIFY_POLICIES, RouterField, error_banner, field_label,
     ghost_button, ghost_button_labeled, load_error_panel, mode_chip, model_display, model_field,
-    notify_label, picker_value, router_field,
+    notify_label, picker_value, reasoning_field, router_field,
 };
 use crate::probe::Probe as _;
 use crate::space::display_name_for_participant;
@@ -64,6 +64,8 @@ struct ParticipantDraft {
     system_prompt: Entity<TextareaState>,
     model_ref: Option<String>,
     notify_policy: String,
+    /// Kept as stored while the model offers no choice of it.
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// Which model picker is open — at most one at a time (they share
@@ -193,27 +195,26 @@ impl TemplatesSettingsView {
 
     // --- Editing ---------------------------------------------------------
 
+    /// An editable draft seeded from `seed`'s values.
     fn new_participant_draft(
         &self,
-        label: &str,
-        model_ref: Option<String>,
-        system_prompt: Option<String>,
-        notify_policy: &str,
+        seed: NewTemplateParticipant,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ParticipantDraft {
-        let label_state = cx.new(|cx| InputState::new(window, cx).default_value(label));
+        let label_state = cx.new(|cx| InputState::new(window, cx).default_value(&seed.label));
         let prompt_state = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 8)
                 .placeholder("A short instruction for how this participant behaves.")
-                .default_value(system_prompt.unwrap_or_default())
+                .default_value(seed.system_prompt.unwrap_or_default())
         });
         ParticipantDraft {
             label: label_state,
             system_prompt: prompt_state,
-            model_ref,
-            notify_policy: notify_policy.to_string(),
+            model_ref: seed.model_ref,
+            notify_policy: seed.notify_policy,
+            reasoning_effort: seed.reasoning_effort,
         }
     }
 
@@ -222,10 +223,13 @@ impl TemplatesSettingsView {
     fn new_agent_draft(&self, window: &mut Window, cx: &mut Context<Self>) -> ParticipantDraft {
         let default_model = self.stores.config.read(cx).default_model();
         self.new_participant_draft(
-            "Assistant",
-            Some(default_model),
-            Some(DEFAULT_AGENT_SYSTEM_PROMPT.to_string()),
-            "human",
+            NewTemplateParticipant {
+                label: "Assistant".into(),
+                model_ref: Some(default_model),
+                system_prompt: Some(DEFAULT_AGENT_SYSTEM_PROMPT.to_string()),
+                notify_policy: "human".into(),
+                reasoning_effort: None,
+            },
             window,
             cx,
         )
@@ -260,10 +264,13 @@ impl TemplatesSettingsView {
             .iter()
             .map(|p| {
                 self.new_participant_draft(
-                    &p.label,
-                    p.model_ref.clone(),
-                    p.system_prompt.clone(),
-                    &p.notify_policy,
+                    NewTemplateParticipant {
+                        label: p.label.clone(),
+                        model_ref: p.model_ref.clone(),
+                        system_prompt: p.system_prompt.clone(),
+                        notify_policy: p.notify_policy.clone(),
+                        reasoning_effort: p.reasoning_effort,
+                    },
                     window,
                     cx,
                 )
@@ -300,6 +307,20 @@ impl TemplatesSettingsView {
         {
             draft.participants.remove(idx);
             draft.picker = None;
+        }
+        cx.notify();
+    }
+
+    pub fn set_participant_reasoning(
+        &mut self,
+        idx: usize,
+        effort: Option<ReasoningEffort>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = self.draft.as_mut()
+            && let Some(p) = draft.participants.get_mut(idx)
+        {
+            p.reasoning_effort = effort;
         }
         cx.notify();
     }
@@ -389,6 +410,7 @@ impl TemplatesSettingsView {
                         Some(system_prompt)
                     },
                     notify_policy: p.notify_policy.clone(),
+                    reasoning_effort: p.reasoning_effort,
                 }
             })
             .collect();
@@ -1010,6 +1032,15 @@ impl TemplatesSettingsView {
                 cx,
                 move |this, _, _, cx| this.toggle_participant_picker(idx, cx),
                 move |id, this, cx| this.set_participant_model(idx, id, cx),
+            ))
+            .children(reasoning_field(
+                &self.stores,
+                p.model_ref.as_deref(),
+                p.reasoning_effort,
+                &format!("tp-{idx}"),
+                &format!("settings/templates/participant/{idx}"),
+                cx,
+                move |effort, this: &mut Self, cx| this.set_participant_reasoning(idx, effort, cx),
             ))
             .child(
                 div()

@@ -242,10 +242,12 @@ fn member_lists_are_read_from_the_derived_types() {
         "cache_key",
         "credentials",
         "cached_prefix",
+        "reasoning_effort",
+        "enable_thinking",
     ] {
         assert!(request.contains(&m), "{m}");
     }
-    assert_eq!(request.len(), 15);
+    assert_eq!(request.len(), 17);
     assert_eq!(
         members::<Message>(),
         &[
@@ -373,4 +375,42 @@ fn secrets_never_print_or_serialize() {
     assert!(!serialized.contains("cache_key") && !serialized.contains("credentials"));
     assert!(serde_json::to_string(request.cache_key.as_ref().unwrap()).is_err());
     assert!(serde_json::to_string(request.credentials.as_ref().unwrap()).is_err());
+}
+
+#[test]
+fn reasoning_effort_is_one_of_openais_levels_and_enable_thinking_a_flag() {
+    for effort in ReasoningEffort::ALL {
+        let request = parse(with(&["reasoning_effort"], json!(effort.as_str()))).unwrap();
+        assert_eq!(request.reasoning_effort, Some(effort));
+        assert_eq!(
+            serde_json::to_value(effort).unwrap(),
+            json!(effort.as_str())
+        );
+        assert_eq!(ReasoningEffort::parse(effort.as_str()), Some(effort));
+    }
+    for refused in [
+        json!("max"),
+        json!("HIGH"),
+        json!("off"),
+        json!(75),
+        json!(true),
+    ] {
+        assert!(
+            parse(with(&["reasoning_effort"], refused.clone())).is_err(),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        parse(with(&["reasoning_effort"], json!(null)))
+            .unwrap()
+            .reasoning_effort,
+        None
+    );
+    assert_eq!(
+        parse(with(&["enable_thinking"], json!(false)))
+            .unwrap()
+            .enable_thinking,
+        Some(false)
+    );
+    assert!(parse(with(&["enable_thinking"], json!("false"))).is_err());
 }

@@ -723,6 +723,13 @@
             "maxItems": 2,
             "minItems": 1
           },
+          "enable_thinking": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the model reasons before it answers, at its default level\nwhen `true` (vLLM's and SGLang's switch). Refused beside a\n`reasoning_effort` that says otherwise."
+          },
           "max_completion_tokens": {
             "type": [
               "integer",
@@ -742,6 +749,17 @@
           "model": {
             "type": "string",
             "description": "The model: `tag`, `tag@sha256:<hex>` or `sha256:<hex>`."
+          },
+          "reasoning_effort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReasoningEffort",
+                "description": "How much the model reasons before it answers: OpenAI's levels, each\nrendered at the model's own nearest level at or above it, and `none`\nwith no reasoning ([`crate::prompt_rules::thinking`])."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "stop": {
             "oneOf": [
@@ -1772,6 +1790,18 @@
             "description": "Current attestation status."
           }
         }
+      },
+      "ReasoningEffort": {
+        "type": "string",
+        "description": "OpenAI's `reasoning_effort` levels. What each renders is its model's prompt\nformat's ([`crate::prompt_rules::thinking`]); a value outside these is\nrefused as a shape.",
+        "enum": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ]
       },
       "RefundInfo": {
         "type": "object",

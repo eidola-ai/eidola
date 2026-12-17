@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use eidola_common::prompt_rules::ReasoningEffort;
 use turso::{Builder, Connection, Database, Value};
 
 use crate::error::AppError;
@@ -27,6 +28,7 @@ const ANCHOR_VERSION: i64 = 32;
 const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0001_record_every_request.sql"),
     include_str!("../schema/migrations/0002_proxy_key_strict_fields.sql"),
+    include_str!("../schema/migrations/0003_participant_reasoning_effort.sql"),
 ];
 
 /// Current schema version: the anchor's with every migration applied, which a
@@ -3244,6 +3246,7 @@ pub async fn ensure_participant(
         label,
         None,
         None,
+        None,
         "explicit",
         "member",
         provider_id,
@@ -4683,6 +4686,8 @@ pub struct ParticipantRow {
     pub notify_policy: String,
     pub role: String,
     pub removed_at: Option<i64>,
+    /// The reasoning level its turns ask for; `None` = the model's default.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// The effective (override-resolved) view of one member of a space or template:
@@ -4701,6 +4706,8 @@ pub struct EffectiveParticipantRow {
     pub system_prompt: Option<String>,
     pub notify_policy: String,
     pub role: String,
+    /// The participant row's own: no membership overrides it.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// One reference row (a membership pointing at a global), with its overrides —
@@ -4730,6 +4737,19 @@ impl ParticipantRefRow {
     }
 }
 
+/// A `reasoning_effort` column, read as its level (the schema's `CHECK`
+/// admits nothing else).
+fn effort_column(row: &turso::Row, index: usize) -> Result<Option<ReasoningEffort>, AppError> {
+    match row.get::<Option<String>>(index).map_err(AppError::db)? {
+        None => Ok(None),
+        Some(text) => ReasoningEffort::parse(&text)
+            .map(Some)
+            .ok_or_else(|| AppError::Database {
+                message: format!("unknown reasoning_effort `{text}`"),
+            }),
+    }
+}
+
 // --- participant table -----------------------------------------------------
 
 /// Insert a participant row with an explicit scope + owner. `provider_id` is
@@ -4753,6 +4773,7 @@ pub async fn insert_participant(
     label: &str,
     model_ref: Option<&str>,
     system_prompt: Option<&str>,
+    reasoning_effort: Option<ReasoningEffort>,
     notify_policy: &str,
     role: &str,
     provider_id: Option<&str>,
@@ -4771,8 +4792,8 @@ pub async fn insert_participant(
     conn.execute(
         "INSERT INTO participant \
          (id, scope, owner_space_id, owner_template_id, kind, label, model_ref, \
-          system_prompt, notify_policy, role, provider_id, created_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+          system_prompt, notify_policy, role, provider_id, created_at, reasoning_effort) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         (
             Value::Text(id.to_string()),
             Value::Text(scope.to_string()),
@@ -4786,6 +4807,7 @@ pub async fn insert_participant(
             Value::Text(role.to_string()),
             opt_str(provider_id),
             Value::Integer(created_at),
+            opt_str(reasoning_effort.map(ReasoningEffort::as_str)),
         ),
     )
     .await
@@ -4803,7 +4825,8 @@ pub async fn get_participant(
     let mut stmt = conn
         .prepare(
             "SELECT id, scope, owner_space_id, owner_template_id, kind, label, \
-                    model_ref, system_prompt, notify_policy, role, removed_at \
+                    model_ref, system_prompt, notify_policy, role, removed_at, \
+                    reasoning_effort \
              FROM participant WHERE id = ?1",
         )
         .await
@@ -4826,6 +4849,7 @@ pub async fn get_participant(
             notify_policy: row.get::<String>(8).map_err(AppError::db)?,
             role: row.get::<String>(9).map_err(AppError::db)?,
             removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
+            reasoning_effort: effort_column(&row, 11)?,
         })),
     }
 }
@@ -4879,6 +4903,10 @@ pub async fn update_participant_config(
     if let Some(n) = &write.notify_policy {
         params.push(Value::Text(n.clone()));
         sets.push(format!("notify_policy = ?{}", params.len()));
+    }
+    if let Some(e) = &write.reasoning_effort {
+        params.push(opt_str(e.map(ReasoningEffort::as_str)));
+        sets.push(format!("reasoning_effort = ?{}", params.len()));
     }
     if let Some(r) = &write.role {
         params.push(Value::Text(r.clone()));
@@ -4967,7 +4995,8 @@ async fn owned_participants(
 ) -> Result<Vec<ParticipantRow>, AppError> {
     let sql = format!(
         "SELECT id, scope, owner_space_id, owner_template_id, kind, label, \
-                model_ref, system_prompt, notify_policy, role, removed_at \
+                model_ref, system_prompt, notify_policy, role, removed_at, \
+                reasoning_effort \
          FROM participant WHERE {owner_col} = ?1 AND removed_at IS NULL \
          ORDER BY created_at, id"
     );
@@ -4990,6 +5019,7 @@ async fn owned_participants(
             notify_policy: row.get::<String>(8).map_err(AppError::db)?,
             role: row.get::<String>(9).map_err(AppError::db)?,
             removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
+            reasoning_effort: effort_column(&row, 11)?,
         });
     }
     Ok(out)
@@ -5024,6 +5054,7 @@ pub struct PersonaWrite {
     pub model_ref: Option<Option<String>>,
     pub system_prompt: Option<Option<String>>,
     pub notify_policy: Option<String>,
+    pub reasoning_effort: Option<Option<ReasoningEffort>>,
     /// The participant's `role` column — only the seeding paths set it.
     pub role: Option<String>,
     /// **What the caller believed it was editing.** Liveness is not the whole
@@ -5059,6 +5090,7 @@ impl PersonaWrite {
             && self.model_ref.is_none()
             && self.system_prompt.is_none()
             && self.notify_policy.is_none()
+            && self.reasoning_effort.is_none()
     }
 
     /// Apply it, reporting whether any row changed. Every caller writes through
@@ -5290,6 +5322,7 @@ pub struct GlobalAgentRow {
     pub model_ref: Option<String>,
     pub system_prompt: Option<String>,
     pub notify_policy: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// The agent's private notebook space, `None` for a global agent that has
     /// none. Only promotion creates one, and it does so in the same
     /// transaction as the scope flip — so a `None` here is a row from some
@@ -5310,7 +5343,8 @@ pub struct GlobalAgentRow {
 pub async fn list_global_agents(conn: &Connection) -> Result<Vec<GlobalAgentRow>, AppError> {
     let mut stmt = conn
         .prepare(
-            "SELECT p.id, p.label, p.model_ref, p.system_prompt, p.notify_policy, s.id \
+            "SELECT p.id, p.label, p.model_ref, p.system_prompt, p.notify_policy, s.id, \
+                    p.reasoning_effort \
              FROM participant p \
              LEFT JOIN space s ON s.notebook_owner_participant_id = p.id \
              WHERE p.scope = 'global' AND p.kind = 'agent' AND p.removed_at IS NULL \
@@ -5328,6 +5362,7 @@ pub async fn list_global_agents(conn: &Connection) -> Result<Vec<GlobalAgentRow>
             system_prompt: row.get::<Option<String>>(3).map_err(AppError::db)?,
             notify_policy: row.get::<String>(4).map_err(AppError::db)?,
             notebook_space_id: row.get::<Option<String>>(5).map_err(AppError::db)?,
+            reasoning_effort: effort_column(&row, 6)?,
         });
     }
     Ok(out)
@@ -6834,7 +6869,7 @@ async fn effective_participants(
             SELECT p.id AS participant_id, p.scope AS scope, 'owned' AS source, \
                    p.kind AS kind, p.label AS label, p.model_ref AS model_ref, \
                    p.system_prompt AS system_prompt, p.notify_policy AS notify_policy, \
-                   p.role AS role \
+                   p.role AS role, p.reasoning_effort AS reasoning_effort \
             FROM participant p \
             WHERE p.{participant_owner_col} = ?1 AND p.removed_at IS NULL \
             UNION ALL \
@@ -6843,7 +6878,7 @@ async fn effective_participants(
                    COALESCE(r.override_model_ref, p.model_ref), \
                    COALESCE(r.override_system_prompt, p.system_prompt), \
                    COALESCE(r.override_notify_policy, p.notify_policy), \
-                   r.role \
+                   r.role, p.reasoning_effort \
             FROM {ref_table} r \
             JOIN participant p ON p.id = r.participant_id AND p.scope = r.participant_scope \
             WHERE r.{owner_col} = ?2 AND r.left_at IS NULL AND p.removed_at IS NULL \
@@ -6869,6 +6904,7 @@ async fn effective_participants(
             system_prompt: row.get::<Option<String>>(6).map_err(AppError::db)?,
             notify_policy: row.get::<String>(7).map_err(AppError::db)?,
             role: row.get::<String>(8).map_err(AppError::db)?,
+            reasoning_effort: effort_column(&row, 9)?,
         });
     }
     Ok(out)
@@ -7122,8 +7158,15 @@ pub async fn set_template_router_model(
 }
 
 /// A validated template-participant tuple for the transactional update:
-/// `(label, model_ref, system_prompt, notify_policy)` (agents only).
-pub type TemplateParticipantInput = (String, Option<String>, Option<String>, String);
+/// `(label, model_ref, system_prompt, notify_policy, reasoning_effort)`
+/// (agents only).
+pub type TemplateParticipantInput = (
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<ReasoningEffort>,
+);
 
 /// Update a template's settings **and/or** replace its OWNED participant set,
 /// **atomically** in one transaction. turso autocommits each statement, so a
@@ -7172,7 +7215,7 @@ async fn update_template_tx_body(
     }
     if let Some(participants) = participants {
         delete_template_owned_participants(conn, id).await?;
-        for (label, model_ref, system_prompt, notify_policy) in participants {
+        for (label, model_ref, system_prompt, notify_policy, reasoning_effort) in participants {
             insert_participant(
                 conn,
                 &uuid::Uuid::now_v7().to_string(),
@@ -7183,6 +7226,7 @@ async fn update_template_tx_body(
                 label,
                 model_ref.as_deref(),
                 system_prompt.as_deref(),
+                *reasoning_effort,
                 notify_policy,
                 "member",
                 None,
@@ -7303,6 +7347,7 @@ async fn instantiate_template_body(
             &p.label,
             p.model_ref.as_deref(),
             p.system_prompt.as_deref(),
+            p.reasoning_effort,
             &p.notify_policy,
             &p.role,
             None,
@@ -7395,6 +7440,7 @@ pub async fn template_from_space(
             &p.label,
             p.model_ref.as_deref(),
             p.system_prompt.as_deref(),
+            p.reasoning_effort,
             &p.notify_policy,
             &p.role,
             None,
@@ -12299,6 +12345,86 @@ mod tests {
         initialize(&conn, false).await.unwrap();
     }
 
+    /// **A v0.1.1 profile's agents come through at their models' own
+    /// reasoning, and can then be set.** Its wallet comes through beside them.
+    #[tokio::test]
+    async fn a_v0_1_1_profiles_agents_keep_their_models_reasoning() {
+        let db = Builder::new_local(":memory:").build().await.unwrap();
+        let conn = db.connect().unwrap();
+        conn.execute_batch(ANCHOR).await.unwrap();
+        set_user_version(&conn, ANCHOR_VERSION).await.unwrap();
+        conn.execute_batch(
+            "INSERT INTO backend (id, kind, display_name, base_url, role, created_at, updated_at)
+                 VALUES ('eidola', 'eidola', 'Eidola', 'https://gateway.example', 'gateway', 1, 1);
+             INSERT INTO issuer_key (backend_id, id, params_hash, public_key_data, params_data,
+                                     spend_until, accept_until, created_at)
+                 VALUES ('eidola', 'k1', 'h', x'01', x'02', 10, 20, 1);
+             INSERT INTO pre_credential (id, backend_id, type, issuer_key_id, data, credits,
+                                         idempotency_key, issuance_request, account_id, created_at)
+                 VALUES ('pc', 'eidola', 'issuance', 'k1', x'03', 500, zeroblob(32), x'04', 'a', 1);
+             INSERT INTO credential (nonce, backend_id, pre_credential_id, issuer_key_id, data,
+                                     credits, created_at)
+                 VALUES ('n1', 'eidola', 'pc', 'k1', x'05', 500, 2);
+             INSERT INTO participant (id, scope, kind, label, model_ref, system_prompt,
+                                      notify_policy, created_at)
+                 VALUES ('ada', 'global', 'agent', 'Ada', 'qwen@eidola', 'Be brief.', 'human', 3);",
+        )
+        .await
+        .unwrap();
+
+        let conn = connect(&db).await.unwrap();
+        initialize(&conn, false).await.unwrap();
+        assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION);
+
+        let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
+        assert_eq!(
+            (
+                ada.label.as_str(),
+                ada.model_ref.as_deref(),
+                ada.system_prompt.as_deref(),
+                ada.notify_policy.as_str(),
+                ada.reasoning_effort,
+            ),
+            ("Ada", Some("qwen@eidola"), Some("Be brief."), "human", None)
+        );
+
+        let set = |effort| PersonaWrite {
+            reasoning_effort: Some(effort),
+            ..PersonaWrite::default()
+        };
+        assert!(
+            set(Some(ReasoningEffort::High))
+                .apply(&conn, "ada", 4)
+                .await
+                .unwrap()
+        );
+        let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
+        assert_eq!(ada.reasoning_effort, Some(ReasoningEffort::High));
+        assert!(set(None).apply(&conn, "ada", 5).await.unwrap());
+        let ada = get_participant(&conn, "ada").await.unwrap().unwrap();
+        assert_eq!(ada.reasoning_effort, None);
+        // Only OpenAI's levels are stored.
+        assert!(
+            conn.execute(
+                "UPDATE participant SET reasoning_effort = 'max' WHERE id = 'ada'",
+                ()
+            )
+            .await
+            .is_err()
+        );
+
+        let mut rows = conn
+            .query("SELECT nonce, credits FROM credential", ())
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().expect("the credential");
+        assert_eq!(row.get::<String>(0).unwrap(), "n1");
+        assert_eq!(row.get::<i64>(1).unwrap(), 500);
+        assert!(rows.next().await.unwrap().is_none());
+
+        initialize(&conn, false).await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_database_from_a_newer_build_is_refused() {
         let db = Builder::new_local(":memory:").build().await.unwrap();
@@ -15155,6 +15281,7 @@ mod tests {
                 Some("gemma-4-e2b@local".to_string()),
                 None,
                 "human".to_string(),
+                None,
             )]),
             2_000,
         )
@@ -15198,6 +15325,7 @@ mod tests {
             None,
             "agent",
             "Squatter",
+            None,
             None,
             None,
             "explicit",
@@ -15277,6 +15405,7 @@ mod tests {
             "Bad",
             Some("gemma4-31b"),
             None,
+            None,
             "sometimes",
             "member",
             None,
@@ -15309,6 +15438,7 @@ mod tests {
             "agent",
             "Owned",
             Some("m"),
+            None,
             None,
             "explicit",
             "member",
@@ -15772,6 +15902,7 @@ mod tests {
             "Ada",
             None,
             None,
+            None,
             "explicit",
             "member",
             None,
@@ -15816,6 +15947,7 @@ mod tests {
             None,
             "agent",
             "Ada",
+            None,
             None,
             None,
             "explicit",
@@ -15922,6 +16054,7 @@ mod tests {
                 label,
                 Some(model),
                 None,
+                None,
                 "explicit",
                 "member",
                 None,
@@ -15934,8 +16067,20 @@ mod tests {
         // Replacement whose SECOND participant has an invalid notify_policy —
         // its insert violates the CHECK mid-transaction, forcing a rollback.
         let bad: Vec<TemplateParticipantInput> = vec![
-            ("New1".into(), Some("nm1".into()), None, "explicit".into()),
-            ("New2".into(), Some("nm2".into()), None, "bogus".into()),
+            (
+                "New1".into(),
+                Some("nm1".into()),
+                None,
+                "explicit".into(),
+                None,
+            ),
+            (
+                "New2".into(),
+                Some("nm2".into()),
+                None,
+                "bogus".into(),
+                None,
+            ),
         ];
         let r = update_template_tx(
             &conn,
@@ -15980,6 +16125,7 @@ mod tests {
             "Old",
             Some("m"),
             None,
+            None,
             "explicit",
             "member",
             None,
@@ -15988,8 +16134,13 @@ mod tests {
         .await
         .unwrap();
 
-        let new: Vec<TemplateParticipantInput> =
-            vec![("Fresh".into(), Some("nm".into()), None, "human".into())];
+        let new: Vec<TemplateParticipantInput> = vec![(
+            "Fresh".into(),
+            Some("nm".into()),
+            None,
+            "human".into(),
+            None,
+        )];
         update_template_tx(&conn, "t-ok", Some("Renamed"), Some(7), Some(&new), 2_000)
             .await
             .unwrap();
@@ -16105,6 +16256,7 @@ mod tests {
                 None,
                 "agent",
                 "Cartographer",
+                None,
                 None,
                 None,
                 "explicit",
@@ -16226,8 +16378,8 @@ mod tests {
             .await
             .unwrap();
         insert_participant(
-            &conn, "g", "global", None, None, "agent", "Ada", None, None, "explicit", "member",
-            None, 1,
+            &conn, "g", "global", None, None, "agent", "Ada", None, None, None, "explicit",
+            "member", None, 1,
         )
         .await
         .unwrap();
@@ -16255,8 +16407,8 @@ mod tests {
 
         // The ordinary case still joins, and stays idempotent.
         insert_participant(
-            &conn, "h", "global", None, None, "agent", "Bo", None, None, "explicit", "member",
-            None, 1,
+            &conn, "h", "global", None, None, "agent", "Bo", None, None, None, "explicit",
+            "member", None, 1,
         )
         .await
         .unwrap();
@@ -16287,8 +16439,8 @@ mod tests {
             .unwrap();
         for (id, label) in [("g", "Ada"), ("r", "Cy"), ("t", "User")] {
             insert_participant(
-                &conn, id, "global", None, None, "agent", label, None, None, "explicit", "member",
-                None, 1,
+                &conn, id, "global", None, None, "agent", label, None, None, None, "explicit",
+                "member", None, 1,
             )
             .await
             .unwrap();
@@ -16452,6 +16604,7 @@ mod tests {
                     "Mara",
                     None,
                     None,
+                    None,
                     "explicit",
                     "member",
                     None,
@@ -16531,6 +16684,7 @@ mod tests {
                     None,
                     "agent",
                     "Mara",
+                    None,
                     None,
                     None,
                     "explicit",

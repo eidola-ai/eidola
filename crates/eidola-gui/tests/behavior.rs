@@ -3111,6 +3111,7 @@ fn inspector_participants_render_with_scroll_indicator(cx: &mut TestAppContext) 
                 completion_credits_per_token: 2.0,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             })
             .collect();
     });
@@ -4582,6 +4583,7 @@ fn agent_participant(id: &str, label: &str) -> eidola_app_core::ParticipantInfo 
         notify_policy: "human".into(),
         role: "member".into(),
         reference: None,
+        reasoning_effort: None,
     }
 }
 
@@ -9393,6 +9395,7 @@ fn a_save_racing_a_weights_switch_keeps_the_newer_pin(cx: &mut TestAppContext) {
                     model_ref: Some(Some(old_pin.clone())),
                     system_prompt: None,
                     notify_policy: None,
+                    reasoning_effort: None,
                 },
                 eidola_app_core::ExpectedScope::Any,
             ))
@@ -9483,6 +9486,7 @@ fn a_share_racing_a_weights_switch_keeps_the_newer_pin(cx: &mut TestAppContext) 
                 model_ref: Some(Some(old_pin.clone())),
                 system_prompt: None,
                 notify_policy: None,
+                reasoning_effort: None,
             },
             eidola_app_core::ExpectedScope::Any,
         ))
@@ -11117,6 +11121,7 @@ fn space_post_fans_out_one_turn_per_planned_responder(cx: &mut TestAppContext) {
                 model_ref: Some("kimi-k2-6".into()),
                 system_prompt: None,
                 notify_policy: "human".into(),
+                reasoning_effort: None,
             },
         ))
         .expect("add second agent");
@@ -15796,6 +15801,7 @@ fn inspector_participants_stub_scene(
                 notify_policy: "human".into(),
                 role: "member".into(),
                 reference: None,
+                reasoning_effort: None,
             }],
         ));
     });
@@ -16011,6 +16017,7 @@ fn space_inspector_typing_in_a_system_prompt_does_not_jump_to_the_composer(
                 notify_policy: "human".into(),
                 role: "member".into(),
                 reference: None,
+                reasoning_effort: None,
             }],
         ));
     });
@@ -18526,6 +18533,7 @@ async fn a_model_with_nothing_serving_it_is_marked_and_its_refusal_says_so(
         completion_credits_per_token: 2.0,
         request_credits: None,
         availability,
+        architecture: None,
     };
     let stores = stub_stores(cx, |s| {
         s.models = vec![
@@ -18874,6 +18882,7 @@ fn a_watching_reader_may_quote_elsewhere_but_not_here(cx: &mut TestAppContext) {
                 notify_policy: "all".into(),
                 role: "member".into(),
                 reference: None,
+                reasoning_effort: None,
             }],
         ));
         s.space_settings = Some((

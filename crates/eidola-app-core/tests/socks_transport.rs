@@ -499,6 +499,7 @@ fn each_group_keeps_one_proxy_and_live_groups_spread_across_the_pool() {
                         model_ref: Some(MODEL.into()),
                         system_prompt: None,
                         notify_policy: "human".into(),
+                        reasoning_effort: None,
                     },
                 ))
                 .expect("an agent")

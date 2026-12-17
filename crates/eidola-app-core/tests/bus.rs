@@ -269,9 +269,9 @@
 //!
 //! **Participants & templates (Participants v1).** Two domains outside the
 //! chat path. Per-space participant CRUD emits `Change::Participants`
-//! (`add_space_participant` / `update_space_participant` /
-//! `remove_space_participant`, each after its durable write; a rejected update
-//! emits nothing). **A departure that closes delegations says so too**:
+//! (`add_space_participant` / `update_space_participant` — any of its fields,
+//! a reasoning setting alone included / `remove_space_participant`, each after
+//! its durable write; a rejected update emits nothing). **A departure that closes delegations says so too**:
 //! `remove_space_participant` archives the rooms the departing agent was
 //! running for the conversation it left, and emits `Change::Space` per closed
 //! room plus one `SpaceIndex` beside its `Participants` — the same
@@ -1778,6 +1778,22 @@ fn add_update_remove_participant_emit_participants() {
         assert!(
             drain(&mut rx).contains(&Change::Participants),
             "update_space_participant should emit Participants"
+        );
+
+        // A reasoning setting alone is a write like any other field's.
+        core.runtime()
+            .block_on(core.update_space_participant(
+                added.id.clone(),
+                eidola_app_core::ParticipantUpdate {
+                    reasoning_effort: Some(Some(eidola_app_core::ReasoningEffort::Low)),
+                    ..Default::default()
+                },
+                eidola_app_core::ExpectedScope::Any,
+            ))
+            .unwrap();
+        assert!(
+            drain(&mut rx).contains(&Change::Participants),
+            "a reasoning-only update should emit Participants"
         );
 
         // An invalid notify policy is rejected and emits nothing.

@@ -82,7 +82,6 @@ Also outstanding:
   - build and measure the node image;
   - cover two GPUs in confidential mode (encrypted NVLink or host staging, and attestation of both GPUs).
 - **Decisions open for a product:**
-  - the node always renders thinking on at effort `high`, because the request subset carries no thinking switch or `reasoning_effort`;
   - answers are never continuable, while the client continues bounded output;
   - draft ids and boundary activations cross devices through the VM's host memory.
 - **Not exercised on rented hardware:** the executor's memory scenarios on two physical GPUs (the containers' memory-lock limit was 8 MiB).

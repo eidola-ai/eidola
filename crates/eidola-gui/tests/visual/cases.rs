@@ -1869,6 +1869,7 @@ fn agent_participant(id: &str, label: &str) -> eidola_app_core::ParticipantInfo 
         notify_policy: "human".into(),
         role: "member".into(),
         reference: None,
+        reasoning_effort: None,
     }
 }
 
@@ -1888,6 +1889,7 @@ fn inspector_participants() -> (String, Vec<eidola_app_core::ParticipantInfo>) {
         notify_policy: "explicit".into(),
         role: "member".into(),
         reference: None,
+        reasoning_effort: None,
     };
     let mut ida = agent_participant("agent-b", "Ida");
     ida.system_prompt = Some("Keep the thread honest; challenge weak claims.".into());
@@ -1937,6 +1939,7 @@ fn model_stores(cx: &mut App) -> Stores {
                 completion_credits_per_token: 1.5,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             ModelInfo {
                 id: "kimi-k2-6".into(),
@@ -1956,6 +1959,7 @@ fn model_stores(cx: &mut App) -> Stores {
                 completion_credits_per_token: 9.0,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             // A backend that declares nothing — a generic OpenAI-compatible
             // listing or a local file. Undeclared is the common case, so the
@@ -1973,6 +1977,7 @@ fn model_stores(cx: &mut App) -> Stores {
                 completion_credits_per_token: 5.25,
                 request_credits: None,
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
             // A per-request-priced row, which the picker renders differently.
             // Deliberately a synthetic id: nothing in the catalog is priced
@@ -1991,6 +1996,7 @@ fn model_stores(cx: &mut App) -> Stores {
                 completion_credits_per_token: 0.0,
                 request_credits: Some(9_000.0),
                 availability: eidola_app_core::ModelAvailability::Available,
+                architecture: None,
             },
         ];
     })

@@ -1225,6 +1225,7 @@ mod tests {
             completion_credits_per_token: 0.0,
             request_credits: None,
             availability: crate::ModelAvailability::Available,
+            architecture: None,
         });
         assert_eq!(entry["id"], "gemma@local");
         assert_eq!(entry["object"], "model");

@@ -71,3 +71,17 @@ participants-model-dismiss-update-for = Dismiss the model update for { $name }
 # and is refused before anything is sent if the model is still unavailable.
 # $model is the option's own label, an id or a pinned model.
 participants-model-unavailable = { $model } (unavailable at last check)
+
+# A participant's reasoning setting: how much its model thinks before it
+# answers. Offered only for a model whose levels this build knows. The field's
+# accessible name, then its choices. **Default** leaves the model at its own
+# setting and is an ordinary choice. **Off** and **On** are for a model that
+# either thinks or does not; the rest are its named levels, lowest first.
+participants-reasoning-label = Reasoning
+participants-reasoning-default = Default
+participants-reasoning-off = Off
+participants-reasoning-on = On
+participants-reasoning-low = Low
+participants-reasoning-medium = Medium
+participants-reasoning-high = High
+participants-reasoning-extra-high = Extra high

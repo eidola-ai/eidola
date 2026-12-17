@@ -86,6 +86,7 @@ fn shared_agent(core: &AppCore, space_id: &str, label: &str) -> String {
                 model_ref: Some(MODEL.to_string()),
                 system_prompt: None,
                 notify_policy: "human".into(),
+                reasoning_effort: None,
             },
         ))
         .expect("add agent");
@@ -600,6 +601,7 @@ fn a_driven_turns_answer_is_continued_within_its_turn() {
                         model_ref: Some(chat_harness::MODEL.to_string()),
                         system_prompt: None,
                         notify_policy: "human".into(),
+                        reasoning_effort: None,
                     },
                 ))
                 .expect("add agent");

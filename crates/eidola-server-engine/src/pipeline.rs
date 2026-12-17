@@ -20,7 +20,7 @@ use std::sync::Arc;
 use eidola_common::engine_protocol::ContinueField;
 use eidola_common::engine_protocol::DeclaredPrefixRefusal;
 use eidola_common::engine_protocol::MAX_COMPLETION_TOKENS;
-use eidola_common::prompt_rules::{self, Conversation};
+use eidola_common::prompt_rules::{self, Conversation, Thinking, Thinks};
 use eidola_engine::engine::{CacheScope, FinishReason as EngineFinish, Request, RequestId};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::SaltDeriver;
@@ -81,9 +81,10 @@ pub fn prepare(
     prepare_checked(model, salts, max_model_len, id, req)
 }
 
-/// The shared prompt rules (`eidola_common::prompt_rules::check`) over `req` for the
-/// model's format: the node's one answer to a conversation its format does not render,
-/// the answer a client reads before it pays. Its renderer never refuses what this accepts
+/// The shared prompt rules over `req` for the model's format
+/// (`eidola_common::prompt_rules::check`, then `prompt_rules::thinking`): the node's one
+/// answer to a conversation or thinking setting its format does not render, the answer a
+/// client reads before it pays. Its renderer never refuses what this accepts
 /// (`tests/prompt_rules.rs` holds the two to one verdict both ways).
 pub fn check_format(model: &LoadedModel, req: &ValidRequest) -> Result<(), ApiError> {
     let conversation = Conversation {
@@ -92,8 +93,19 @@ pub fn check_format(model: &LoadedModel, req: &ValidRequest) -> Result<(), ApiEr
         stop: !req.stop.is_empty(),
         continuation: req.continuation,
     };
-    prompt_rules::check(model.prompt_format(), &conversation)
+    let format = model.prompt_format();
+    prompt_rules::check(format, &conversation)
+        .and_then(|()| prompt_rules::thinking(format, thinking_of(req)))
+        .map(|_| ())
         .map_err(|refusal| ApiError::invalid(refusal.to_string()))
+}
+
+fn thinking_of(req: &ValidRequest) -> Thinking {
+    Thinking {
+        enable_thinking: req.enable_thinking,
+        reasoning_effort: req.reasoning_effort,
+        continuation: req.continuation,
+    }
 }
 
 /// [`prepare`] after [`check_format`] has accepted `req`: renders, tokenizes and builds
@@ -106,6 +118,9 @@ pub fn prepare_checked(
     id: RequestId,
     req: ValidRequest,
 ) -> Result<Prepared, ApiError> {
+    // The setting the format renders: what `check_format` accepted.
+    let thinks = prompt_rules::thinking(model.prompt_format(), thinking_of(&req))
+        .map_err(|refusal| ApiError::invalid(refusal.to_string()))?;
     let ValidRequest {
         messages,
         tools,
@@ -142,7 +157,7 @@ pub fn prepare_checked(
     // chunks prompt spans runs serially (`eidola_engine::span`).
     let (tokens, generated_spans, output) = match model.served() {
         Served::Qwen4 { tokenizer, .. } => {
-            let (prompt, output) = render_qwen4(messages, tools, parse_tools)?;
+            let (prompt, output) = render_qwen4(messages, tools, parse_tools, thinks)?;
             match tokenizer
                 .encode_prompt_spans(&prompt, limit)
                 .map_err(invalid)?
@@ -154,11 +169,11 @@ pub fn prepare_checked(
         served => {
             let (prompt, output) = match served {
                 Served::Mimo { template, .. } => {
-                    render_mimo(template, messages, tools, parse_tools, continuation)?
+                    render_mimo(template, messages, tools, parse_tools, continuation, thinks)?
                 }
-                Served::DeepSeek { .. } => render_deepseek(messages, tools, parse_tools)?,
+                Served::DeepSeek { .. } => render_deepseek(messages, tools, parse_tools, thinks)?,
                 Served::Qwen { template, .. } => {
-                    render_qwen(template, messages, tools, parse_tools)?
+                    render_qwen(template, messages, tools, parse_tools, thinks)?
                 }
                 Served::Qwen4 { .. } => unreachable!("matched above"),
             };
@@ -209,15 +224,24 @@ pub fn prepare_checked(
     })
 }
 
+/// The `enable_thinking` a template is rendered with for a request's setting: undefined
+/// when it sets nothing, so the template's default holds.
+fn enable_thinking(thinks: Option<Thinks>) -> Option<bool> {
+    thinks.map(Thinks::thinks)
+}
+
 /// MiMo-V2.6: the model's template over the request, history tool-call arguments
 /// normalized first; a continuation's prompt ends inside the final message, at the field
-/// it continues, and its output is parsed from there.
+/// it continues, and its output is parsed from there. Its one thinking switch is
+/// `enable_thinking`, which only the generation prompt reads, so a continuation renders
+/// the same prompt whatever the setting.
 fn render_mimo(
     template: &eidola_engine_chat::mimo::ChatTemplate,
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
     continuation: Option<ContinueField>,
+    thinks: Option<Thinks>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
     let schemas = if parse_tools {
         tools.as_ref().map(ToolSchemas::from_tools)
@@ -231,7 +255,7 @@ fn render_mimo(
     let continuing = continuation.map(|field| field.field());
     let options = RenderOptions {
         add_generation_prompt: continuing.is_none(),
-        enable_thinking: None,
+        enable_thinking: enable_thinking(thinks),
         continue_final_message: continuing,
     };
     let prompt = template
@@ -241,11 +265,23 @@ fn render_mimo(
     Ok((prompt, output))
 }
 
-/// The DeepSeek-V4.1 encoder's options for a request: the format's request defaults
-/// (`EncodeOptions::from_request`), since the node's request subset carries neither a
-/// thinking switch nor a `reasoning_effort`: thinking on, effort `high`.
-pub fn deepseek_options() -> EncodeOptions {
-    EncodeOptions::from_request(None, None).expect("the defaults are valid")
+/// The DeepSeek-V4.1 encoder's options for a request's thinking setting: the format's
+/// request defaults (`EncodeOptions::from_request`: thinking on, effort `high`) when it
+/// sets nothing, chat mode for no reasoning, and otherwise thinking at the level the
+/// shared rules name (one of the encoder's own: `low`, `high`).
+pub fn deepseek_options(thinks: Option<Thinks>) -> Result<EncodeOptions, ApiError> {
+    Ok(match thinks {
+        None => EncodeOptions::from_request(None, None).expect("the defaults are valid"),
+        Some(Thinks::Off) => EncodeOptions::new(false),
+        Some(Thinks::On(level)) => EncodeOptions {
+            reasoning_effort: match level {
+                None => deepseek::ReasoningEffort::default(),
+                Some(name) => deepseek::ReasoningEffort::level(name)
+                    .ok_or(ApiError::Internal("an effort the encoder has no level for"))?,
+            },
+            ..EncodeOptions::new(true)
+        },
+    })
 }
 
 /// DeepSeek-V4.1: the compiled-in encoder over the request (the request's tools on its
@@ -258,13 +294,14 @@ fn render_deepseek(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
+    thinks: Option<Thinks>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let schemas = match (&tools, parse_tools) {
         (Some(tools), true) => Some(deepseek::tool_schemas(tools).map_err(invalid)?),
         _ => None,
     };
-    let options = deepseek_options();
+    let options = deepseek_options(thinks)?;
     let input = ChatInput { messages, tools };
     let prompt = deepseek::encode(&input, options).map_err(invalid)?;
     let header = [
@@ -293,27 +330,32 @@ fn render_deepseek(
     ))
 }
 
-/// A Qwen model's template options for a request. The node's subset carries no thinking
-/// switch, `reasoning_effort` or `preserve_thinking`, so each is left undefined, as for
-/// MiMo-V2.6, and the template's defaults hold.
+/// A Qwen model's template options for a request's thinking setting. One it does not
+/// set leaves `enable_thinking` and `reasoning_effort` undefined, so the template's
+/// defaults hold; `preserve_thinking` is always left undefined.
 ///
 /// - **Qwen3.8**: thinking on, at its default effort (`xhigh`), and every past turn's
 ///   reasoning kept. Keeping it is what makes a new turn's prompt this turn's prompt and
 ///   output followed by more, the token prefix a client declares cached
 ///   (`eidola-engine-chat/AGENTS.md` → Qwen3.8 → Prefix across turns); with
 ///   `preserve_thinking` false the reasoning before the last user message is dropped, and
-///   no later turn would extend an earlier one.
-/// - **Qwen3.5**: thinking off (its template thinks only when `enable_thinking` is true).
-///   Its template renders the reasoning only of turns after the last user message, so a
-///   tool loop's next prompt extends this one and its output, and a new user message's
-///   extends the user turn's first request only to its generation header, four tokens
-///   before its end (`eidola-engine-chat/AGENTS.md` → Qwen3.5 → Prefix across turns).
-pub fn qwen_options() -> qwen::RenderOptions {
+///   no later turn would extend an earlier one. A setting renders `enable_thinking`, and
+///   when it reasons the effort the shared rules name (`low`, `medium` or `xhigh`).
+/// - **Qwen3.5**: thinking off (its template thinks only when `enable_thinking` is true),
+///   and no effort. Its template renders the reasoning only of turns after the last user
+///   message, so a tool loop's next prompt extends this one and its output, and a new user
+///   message's extends the user turn's first request only to its generation header, four
+///   tokens before its end (`eidola-engine-chat/AGENTS.md` → Qwen3.5 → Prefix across
+///   turns).
+pub fn qwen_options(thinks: Option<Thinks>) -> qwen::RenderOptions {
     qwen::RenderOptions {
         add_generation_prompt: true,
-        enable_thinking: None,
+        enable_thinking: enable_thinking(thinks),
         preserve_thinking: None,
-        reasoning_effort: None,
+        reasoning_effort: match thinks {
+            Some(Thinks::On(Some(level))) => Some(level.to_string()),
+            _ => None,
+        },
     }
 }
 
@@ -326,13 +368,14 @@ fn render_qwen(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
+    thinks: Option<Thinks>,
 ) -> Result<(Prompt, OutputConfig), ApiError> {
     let schemas = if parse_tools {
         tools.as_ref().map(ToolSchemas::from_tools)
     } else {
         None
     };
-    let options = qwen_options();
+    let options = qwen_options(thinks);
     let input = ChatInput { messages, tools };
     let prompt = template
         .render_prompt(&input, &options)
@@ -344,14 +387,28 @@ fn render_qwen(
     Ok((prompt, output))
 }
 
-/// Qwen4's encoder options for a request: the format's request defaults
-/// (`qwen4::EncodeOptions::from_request`), since the node's request subset carries no
-/// thinking switch, `reasoning_effort` or `preserve_thinking`: thinking at effort `high`
-/// (the reference's default), and every past turn's reasoning kept, so a new turn's
-/// prompt extends the last one and its output (`eidola_engine_chat::qwen4`, When the next
-/// turn extends this one).
-pub fn qwen4_options() -> qwen4::EncodeOptions {
-    qwen4::EncodeOptions::from_request(None, None, None).expect("the defaults are valid")
+/// Qwen4's encoder options for a request's thinking setting: the format's request
+/// defaults (`qwen4::EncodeOptions::from_request`: thinking at effort `high`, the
+/// reference's default) when it sets nothing, effort `off` for no reasoning, and
+/// otherwise the effort the shared rules name (`low`, `high` or `xhigh`).
+/// `preserve_thinking` is always left at its default, every past turn's reasoning kept,
+/// so a new turn's prompt extends the last one and its output (`eidola_engine_chat::qwen4`,
+/// When the next turn extends this one).
+pub fn qwen4_options(thinks: Option<Thinks>) -> Result<qwen4::EncodeOptions, ApiError> {
+    let effort = match thinks {
+        None => None,
+        Some(Thinks::Off) => Some(qwen4::ReasoningEffort::Off),
+        Some(Thinks::On(level)) => Some(
+            level
+                .and_then(qwen4::ReasoningEffort::level)
+                .filter(|effort| effort.thinks())
+                .ok_or(ApiError::Internal("an effort the encoder has no level for"))?,
+        ),
+    };
+    Ok(qwen4::EncodeOptions {
+        reasoning_effort: effort,
+        ..qwen4::EncodeOptions::from_request(None, None, None).expect("the defaults are valid")
+    })
 }
 
 /// Qwen4: the compiled-in encoder over the request (its tools on the first system turn),
@@ -363,6 +420,7 @@ fn render_qwen4(
     messages: Json,
     tools: Option<Json>,
     parse_tools: bool,
+    thinks: Option<Thinks>,
 ) -> Result<(qwen4::Qwen4Prompt, Decoding), ApiError> {
     let invalid = |e: eidola_engine_chat::ChatError| ApiError::invalid(e.to_string());
     let tools_schemas = if parse_tools {
@@ -371,7 +429,7 @@ fn render_qwen4(
         None
     };
     let input = ChatInput { messages, tools };
-    let prompt = qwen4::encode(&input, &qwen4_options()).map_err(invalid)?;
+    let prompt = qwen4::encode(&input, &qwen4_options(thinks)?).map_err(invalid)?;
     let thinks = prompt.effort().thinks();
     Ok((
         prompt,

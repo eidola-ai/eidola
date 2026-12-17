@@ -11,7 +11,7 @@
 //! router).
 //!
 //! What lives here: the notify-policy vocabulary, the default agent charter,
-//! the model/router picker fields (with their grouped catalogs and accessible
+//! the reasoning field, the model/router picker fields (with their grouped catalogs and accessible
 //! names), the chips and ghost buttons, and the two error surfaces
 //! (`load_error_panel` for a failed read, `error_banner` for a refused write).
 //!
@@ -74,6 +74,131 @@ pub fn notify_label(policy: &str) -> &'static str {
         .find(|(v, _)| *v == policy)
         .map(|(_, l)| *l)
         .unwrap_or("when asked")
+}
+
+/// The catalog row a model selection names, where a fetched catalog lists
+/// it: by its name, or by the weights a pin holds to.
+pub fn catalog_model(
+    stores: &Stores,
+    selection: &str,
+    cx: &gpui::App,
+) -> Option<eidola_app_core::ModelInfo> {
+    use eidola_app_core::model_reference::ModelReference;
+    let wanted = eidola_app_core::parse_model_ref(selection);
+    let pinned = match ModelReference::parse(&wanted.model) {
+        Ok(ModelReference::Pin { sha256, .. }) => Some(sha256.to_string()),
+        _ => None,
+    };
+    let models = stores.models.read(cx);
+    let catalog = models
+        .catalogs()
+        .iter()
+        .find(|c| c.backend.id == wanted.backend_id)?;
+    catalog
+        .models
+        .value()?
+        .iter()
+        .find(|m| {
+            eidola_app_core::parse_model_ref(&m.id).model == wanted.model
+                || pinned.is_some() && m.sha256 == pinned
+        })
+        .cloned()
+}
+
+/// The reasoning levels a participant answering with `model_ref` is offered
+/// (`ModelInfo::reasoning_choices`), with the model they were read from.
+/// `None` where none are: no model, or one whose levels this build does not
+/// know — a turn sends it none.
+pub fn reasoning_choices(
+    stores: &Stores,
+    model_ref: Option<&str>,
+    cx: &gpui::App,
+) -> Option<(
+    eidola_app_core::ModelInfo,
+    Vec<(
+        eidola_app_core::ReasoningEffort,
+        eidola_app_core::ReasoningLabel,
+    )>,
+)> {
+    let model = catalog_model(stores, model_ref.filter(|m| !m.is_empty())?, cx)?;
+    let choices = model.reasoning_choices();
+    (!choices.is_empty()).then_some((model, choices))
+}
+
+/// What a reasoning choice reads as; `None` is the model's own default.
+pub fn reasoning_label_text(
+    label: Option<eidola_app_core::ReasoningLabel>,
+    cx: &gpui::App,
+) -> SharedString {
+    use crate::i18n::msg;
+    use eidola_app_core::ReasoningLabel as L;
+    match label {
+        None => msg::participants_reasoning_default(cx),
+        Some(L::Off) => msg::participants_reasoning_off(cx),
+        Some(L::On) => msg::participants_reasoning_on(cx),
+        Some(L::Low) => msg::participants_reasoning_low(cx),
+        Some(L::Medium) => msg::participants_reasoning_medium(cx),
+        Some(L::High) => msg::participants_reasoning_high(cx),
+        Some(L::ExtraHigh) => msg::participants_reasoning_extra_high(cx),
+    }
+}
+
+/// The **Reasoning** field: a labeled row of choices, **Default** first, for
+/// a participant whose model offers any ([`reasoning_choices`]); `None`
+/// otherwise, where the setting is kept as it stands and not shown.
+///
+/// A stored level the model does not offer by name is shown as the choice it
+/// renders as (`high` on a model whose levels are low, medium and extra high
+/// shows as Extra high) and kept until another choice is made.
+pub fn reasoning_field<V: 'static>(
+    stores: &Stores,
+    model_ref: Option<&str>,
+    current: Option<eidola_app_core::ReasoningEffort>,
+    id_prefix: &str,
+    probe_prefix: &str,
+    cx: &Context<V>,
+    on_pick: impl Fn(Option<eidola_app_core::ReasoningEffort>, &mut V, &mut Context<V>)
+    + Clone
+    + 'static,
+) -> Option<gpui::AnyElement> {
+    let (model, choices) = reasoning_choices(stores, model_ref, cx)?;
+    let shown = current.and_then(|e| model.reasoning_label(e));
+    let name = crate::i18n::msg::participants_reasoning_label(cx);
+    let options =
+        std::iter::once((None, None)).chain(choices.into_iter().map(|(e, l)| (Some(e), Some(l))));
+    let mut row = h_flex()
+        .id(SharedString::from(format!("{id_prefix}-reasoning")))
+        .probe(
+            SharedString::from(format!("{probe_prefix}/reasoning")),
+            gpui::Role::Group,
+            name.clone(),
+        )
+        .gap_1()
+        .flex_wrap();
+    for (effort, label) in options {
+        let key = effort.map_or("default", eidola_app_core::ReasoningEffort::as_str);
+        let on_pick = on_pick.clone();
+        row = row.child(mode_chip(
+            SharedString::from(format!("{id_prefix}-reasoning-{key}")),
+            SharedString::from(format!("{probe_prefix}/reasoning/{key}")),
+            reasoning_label_text(label, cx),
+            if current.is_none() {
+                effort.is_none()
+            } else {
+                label.is_some() && label == shown
+            },
+            cx,
+            cx.listener(move |this, _, _, cx| on_pick(effort, this, cx)),
+        ));
+    }
+    Some(
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(field_label(&name, cx))
+            .child(row)
+            .into_any_element(),
+    )
 }
 
 /// Which editor writes a referenced global's fields.

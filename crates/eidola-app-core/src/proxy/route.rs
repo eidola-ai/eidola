@@ -523,12 +523,16 @@ pub struct ProxyChatRequest {
     /// them to their rule, and an external backend to its own.
     pub continue_final_message: Option<Value>,
     pub add_generation_prompt: Option<Value>,
-    /// `enable_thinking` and `reasoning_effort`, as sent. **Never forwarded**:
-    /// a node renders every request at its model's own thinking setting, so
-    /// on a route whose model names its prompt format a value that renders
-    /// that setting is dropped and any other refused before anything is spent
-    /// ([`Self::check_prompt_rules`]).
-    pub enable_thinking: Option<Value>,
+    /// The caller's thinking switch: `enable_thinking`, or
+    /// `chat_template_kwargs.enable_thinking`
+    /// ([`super::contract::thinking_enable`]). Sent only to a route whose
+    /// model names its prompt format, which renders it
+    /// ([`Self::check_prompt_rules`]); refused on any other.
+    pub enable_thinking: Option<bool>,
+    /// `reasoning_effort`, as sent: to a route whose model names its prompt
+    /// format, held to the shared type's levels and to what the format
+    /// renders; to an external OpenAI-compatible backend, forwarded as its own
+    /// API's member, for its reader to judge; refused on any other.
     pub reasoning_effort: Option<Value>,
     /// The caller's `prompt_cache_key` (the OpenAI field), when it sent a
     /// string. **Never forwarded**: it names the caller's lineage
@@ -594,8 +598,11 @@ impl ProxyChatRequest {
                 .unwrap_or(false),
             continue_final_message: object.get("continue_final_message").cloned(),
             add_generation_prompt: object.get("add_generation_prompt").cloned(),
-            enable_thinking: object.get("enable_thinking").cloned(),
-            reasoning_effort: object.get("reasoning_effort").cloned(),
+            enable_thinking: super::contract::thinking_enable(object).map_err(refused)?,
+            reasoning_effort: object
+                .get("reasoning_effort")
+                .filter(|effort| !effort.is_null())
+                .cloned(),
             prompt_cache_key: object
                 .get("prompt_cache_key")
                 .and_then(Value::as_str)
@@ -673,13 +680,46 @@ impl ProxyChatRequest {
                 continuation,
             },
         )?;
-        prompt_rules::check_thinking(
+        prompt_rules::thinking(
             format,
             Thinking {
-                enable_thinking: self.enable_thinking.as_ref(),
-                reasoning_effort: self.reasoning_effort.as_ref(),
+                enable_thinking: self.enable_thinking,
+                // Held to the shared type's levels by the body's reading
+                // (`contract::hold_to_contract`) before the rules are asked.
+                reasoning_effort: self
+                    .reasoning_effort
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .and_then(prompt_rules::ReasoningEffort::parse),
+                continuation,
             },
         )
+        .map(|_| ())
+    }
+}
+
+/// What a route does with a caller's thinking setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProxyThinking {
+    /// Its model names its prompt format, which renders both members
+    /// (`eidola_common::prompt_rules::thinking`).
+    Rendered,
+    /// An external OpenAI-compatible backend: `reasoning_effort` is its own
+    /// API's member, forwarded for it to judge; `enable_thinking` is no member
+    /// of that API.
+    Forwarded,
+    /// Neither is taken: a local engine, or an Eidola row naming no
+    /// architecture.
+    Refused,
+}
+
+impl ProxyThinking {
+    fn of_route(kind: backends::BackendKind, renders: bool) -> Self {
+        match (kind, renders) {
+            (_, true) => ProxyThinking::Rendered,
+            (backends::BackendKind::OpenAi, false) => ProxyThinking::Forwarded,
+            _ => ProxyThinking::Refused,
+        }
     }
 }
 
@@ -1546,7 +1586,8 @@ impl Inner {
     /// | --- | --- |
     /// | `resolve_proxy_target` | the backend is not exposed, was removed or disabled; the profile's read failed; a target that cannot be built |
     /// | `open_proxy_route` | an engine the exposure setting does not permit starting, auto-start off, a load that failed, an engine unloaded while starting; a catalog that did not answer, did not attest, or does not list the model |
-    /// | `check_prompt_rules` | on a route whose catalog row names its architecture, a request its model's renderer refuses or a thinking setting other than the model's own (`UnsupportedRequest`) |
+    /// | `ProxyThinking::of_route` | a thinking setting the route does not take: `enable_thinking` on a route whose model names no prompt format, `reasoning_effort` on a local engine or an Eidola row naming no architecture (`UnsupportedRequest`) |
+    /// | `check_prompt_rules` | on a route whose catalog row names its architecture, a request its model's renderer refuses or a thinking setting it would not apply as sent (`UnsupportedRequest`) |
     /// | `db_conn` | the profile's database cannot be opened |
     /// | the zero-charge refusal | catalog pricing that computes no charge |
     /// | `acquire_spend` | no account, no credential to spend, the wallet read or write failed |
@@ -1613,20 +1654,32 @@ impl Inner {
                 });
             }
         };
-        // A thinking setting is honored only by a model whose prompt format
-        // renders it (below); on any other route it would be dropped.
-        if route.architecture.is_none() {
-            for (name, value) in [
-                ("enable_thinking", &request.enable_thinking),
-                ("reasoning_effort", &request.reasoning_effort),
-            ] {
-                if value.as_ref().is_some_and(|v| !v.is_null()) {
-                    return Err(refused(super::contract::RequestRefusal {
-                        param: name.to_string(),
-                        kind: super::contract::RefusalKind::Unsupported,
-                        message: format!("this model's route does not take `{name}`: leave it out"),
-                    }));
-                }
+        // **A thinking setting goes only where it applies**: to a model whose
+        // prompt format renders it (judged below, before anything is spent),
+        // and `reasoning_effort`, OpenAI's own member, to an external
+        // OpenAI-compatible backend, whose reader judges it as it does the
+        // rest of what it is sent. Anywhere else it would be dropped: a local
+        // engine's template, or an Eidola catalog row that names no
+        // architecture, says nothing of what it renders.
+        let thinking = ProxyThinking::of_route(target.kind, route.architecture.is_some());
+        for (name, sent, taken) in [
+            (
+                "enable_thinking",
+                request.enable_thinking.is_some(),
+                thinking == ProxyThinking::Rendered,
+            ),
+            (
+                "reasoning_effort",
+                request.reasoning_effort.is_some(),
+                thinking != ProxyThinking::Refused,
+            ),
+        ] {
+            if sent && !taken {
+                return Err(refused(super::contract::RequestRefusal {
+                    param: name.to_string(),
+                    kind: super::contract::RefusalKind::Unsupported,
+                    message: format!("this model's route does not take `{name}`: leave it out"),
+                }));
             }
         }
         let max_completion_tokens =
@@ -1641,6 +1694,14 @@ impl Inner {
             max_completion_tokens,
             stream || whole.streams(),
         );
+        if let Some(object) = body.as_object_mut() {
+            if let Some(effort) = &request.reasoning_effort {
+                object.insert("reasoning_effort".to_string(), effort.clone());
+            }
+            if let Some(enable) = request.enable_thinking {
+                object.insert("enable_thinking".to_string(), Value::Bool(enable));
+            }
+        }
         // **Judged before anything is spent**: on an Eidola route, the body
         // as the gateway and its node read it, then by the rules the route's
         // model refuses by.
@@ -1747,6 +1808,7 @@ impl Inner {
             &cache.key_model,
             &cache.scope,
             cache.clock.now_ms().saturating_add(margin),
+            crate::prefix_cache::PromptSettings::of(body),
             tools,
             messages,
             cache.context_length,
@@ -2796,7 +2858,11 @@ fn note_proxy_answer(
         &cache.lineage,
         identity,
         ResumePoint {
-            prompt_digest: crate::prefix_cache::prompt_digest(tools, messages),
+            prompt_digest: crate::prefix_cache::prompt_digest(
+                crate::prefix_cache::PromptSettings::of(body),
+                tools,
+                messages,
+            ),
             message_count: messages.len() as i64,
             prompt_tokens,
         },

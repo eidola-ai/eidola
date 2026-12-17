@@ -66,7 +66,7 @@ fn prompt_text(messages: &Value, tools: Option<&Value>) -> String {
         tools.map(|t| t.to_string()).as_deref(),
     )
     .unwrap();
-    template.render(&input, &qwen_options()).unwrap()
+    template.render(&input, &qwen_options(None)).unwrap()
 }
 
 /// The prompt tokens for `messages` and `tools`, request data never a control token.
@@ -80,7 +80,7 @@ fn prompt_tokens(messages: &Value, tools: Option<&Value>) -> Vec<u32> {
         tools.map(|t| t.to_string()).as_deref(),
     )
     .unwrap();
-    let prompt = template.render_prompt(&input, &qwen_options()).unwrap();
+    let prompt = template.render_prompt(&input, &qwen_options(None)).unwrap();
     model.tokenizer().encode_prompt(&prompt).unwrap()
 }
 
@@ -240,12 +240,12 @@ async fn a_plain_chat_is_what_the_engine_computes() {
     assert!(node.stats().drafted > 0, "the node drafts");
 }
 
-/// The node's request carries no thinking switch, effort or `preserve_thinking`, so the
-/// template's defaults render every prompt: thinking on (the generation prompt opens the
+/// A request that sets no thinking setting is rendered at the template's defaults
+/// (`preserve_thinking` is never set): thinking on (the generation prompt opens the
 /// reasoning) at the default effort, whose instructions the template writes.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_prompt_thinks_at_the_templates_defaults() {
-    let options = qwen_options();
+    let options = qwen_options(None);
     assert!(options.add_generation_prompt);
     assert_eq!(
         (
@@ -563,13 +563,13 @@ async fn the_weights_hash_is_checked() {
     assert_eq!(status, 404, "{v}");
 }
 
-/// Fields outside the strict subset (a reasoning effort, the template's switches) are
-/// refused, and so is a continuation, which the format cannot do exactly.
+/// Fields outside the strict subset (an effort no OpenAI level names, the template's
+/// switches) are refused, and so is a continuation, which the format cannot do exactly.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_the_subset_or_the_format_does_not_have_is_refused() {
     let node = TestNode::start_qwen(&[]).await;
     for (field, value) in [
-        ("reasoning_effort", json!("low")),
+        ("reasoning_effort", json!("max")),
         ("chat_template_kwargs", json!({"enable_thinking": false})),
         ("preserve_thinking", json!(false)),
     ] {

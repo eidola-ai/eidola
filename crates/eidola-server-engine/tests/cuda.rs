@@ -574,7 +574,7 @@ fn the_nodes_deepseek_configuration_computes_what_the_cpu_executor_does() {
     .unwrap();
     let prompt = eidola_engine_chat::deepseek::encode(
         &input,
-        eidola_server_engine::pipeline::deepseek_options(),
+        eidola_server_engine::pipeline::deepseek_options(None).unwrap(),
     )
     .unwrap();
     let prompt = model.tokenizer().encode_prompt(&prompt).unwrap();
@@ -1089,7 +1089,7 @@ fn qwen_long_prompt() -> Vec<u32> {
     )
     .unwrap();
     let prompt = template
-        .render_prompt(&input, &eidola_server_engine::pipeline::qwen_options())
+        .render_prompt(&input, &eidola_server_engine::pipeline::qwen_options(None))
         .unwrap();
     let prompt = model.tokenizer().encode_prompt(&prompt).unwrap();
     assert!(
@@ -1723,8 +1723,11 @@ async fn real_qwen4_serves_what_the_executor_computes() {
         for (id, text) in QWEN4_HEALTH_PROMPTS.iter().enumerate() {
             let messages = json!([{"role": "user", "content": text}]).to_string();
             let input = ChatInput::from_json(&messages, None).unwrap();
-            let prompt =
-                format::encode(&input, &eidola_server_engine::pipeline::qwen4_options()).unwrap();
+            let prompt = format::encode(
+                &input,
+                &eidola_server_engine::pipeline::qwen4_options(None).unwrap(),
+            )
+            .unwrap();
             let prompt = tokenizer
                 .encode_prompt(&prompt, usize::MAX)
                 .unwrap()

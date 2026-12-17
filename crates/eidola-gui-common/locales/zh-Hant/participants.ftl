@@ -15,3 +15,12 @@ participants-model-updated-local = 模型已更新：{ $tag } 與此代理上次
 participants-model-dismiss-update = 忽略
 participants-model-dismiss-update-for = 忽略 { $name } 的模型更新
 participants-model-unavailable = { $model }（上次檢查時無法使用）
+
+participants-reasoning-label = 推理
+participants-reasoning-default = 預設
+participants-reasoning-off = 關閉
+participants-reasoning-on = 開啟
+participants-reasoning-low = 低
+participants-reasoning-medium = 中
+participants-reasoning-high = 高
+participants-reasoning-extra-high = 超高

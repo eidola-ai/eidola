@@ -316,8 +316,8 @@ impl ProxyCacheStore {
             .is_some_and(|entry| entry.identity == identity && entry.holds(key_model, scope, at))
     }
 
-    /// The cached prefix a request of `lineage` over `tools` and `messages`
-    /// may declare, or `None`: the lineage's key must still hold at `now`
+    /// The cached prefix a request of `lineage` over `settings`, `tools` and
+    /// `messages` may declare, or `None`: the lineage's key must still hold at `now`
     /// (the caller's clock, advanced by its client's send margin), and
     /// the request must begin with exactly one of its anchors' prompts
     /// ([`crate::prefix_cache::declaration`]). Of several that it begins
@@ -329,6 +329,7 @@ impl ProxyCacheStore {
         key_model: &str,
         scope: &CacheScope,
         now: i64,
+        settings: crate::prefix_cache::PromptSettings<'_>,
         tools: &[Value],
         messages: &[Value],
         context_length: u64,
@@ -342,7 +343,7 @@ impl ProxyCacheStore {
             .anchors
             .iter()
             .filter_map(|point| {
-                crate::prefix_cache::declaration(point, tools, messages, context_length)
+                crate::prefix_cache::declaration(point, settings, tools, messages, context_length)
             })
             .max_by_key(|prefix| prefix.cached_tokens)
     }
@@ -427,7 +428,7 @@ fn make_room(entries: &mut HashMap<ProxyLineage, Entry>, proxy_key_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::prefix_cache::{PromptCachePolicy, prompt_digest};
+    use crate::prefix_cache::{PromptCachePolicy, PromptSettings, prompt_digest};
 
     const POLICY: PromptCachePolicy = PromptCachePolicy {
         idle_ttl_ms: 900_000,
@@ -617,7 +618,7 @@ mod tests {
                 &l,
                 id,
                 ResumePoint {
-                    prompt_digest: prompt_digest(&[], messages),
+                    prompt_digest: prompt_digest(PromptSettings::default(), &[], messages),
                     message_count: messages.len() as i64,
                     prompt_tokens: tokens,
                 },
@@ -630,15 +631,42 @@ mod tests {
             next
         };
         let first = store
-            .declaration(&l, "w", &scope(), 1_001, &[], &extend(&one), 0)
+            .declaration(
+                &l,
+                "w",
+                &scope(),
+                1_001,
+                PromptSettings::default(),
+                &[],
+                &extend(&one),
+                0,
+            )
             .expect("the first session's anchor");
         let second = store
-            .declaration(&l, "w", &scope(), 1_001, &[], &extend(&two), 0)
+            .declaration(
+                &l,
+                "w",
+                &scope(),
+                1_001,
+                PromptSettings::default(),
+                &[],
+                &extend(&two),
+                0,
+            )
             .expect("the second session's anchor");
         assert!(second.cached_tokens > first.cached_tokens);
         assert!(
             store
-                .declaration(&l, "w", &scope(), 1_001, &[], &[msg("system", "s")], 0)
+                .declaration(
+                    &l,
+                    "w",
+                    &scope(),
+                    1_001,
+                    PromptSettings::default(),
+                    &[],
+                    &[msg("system", "s")],
+                    0
+                )
                 .is_none(),
             "a prompt extending no anchor declares nothing"
         );
@@ -650,6 +678,7 @@ mod tests {
                     "w",
                     &scope(),
                     1_000 + POLICY.idle_ttl_ms,
+                    PromptSettings::default(),
                     &[],
                     &extend(&one),
                     0
@@ -659,7 +688,16 @@ mod tests {
         store.forget_anchors(&l);
         assert!(
             store
-                .declaration(&l, "w", &scope(), 1_001, &[], &extend(&one), 0)
+                .declaration(
+                    &l,
+                    "w",
+                    &scope(),
+                    1_001,
+                    PromptSettings::default(),
+                    &[],
+                    &extend(&one),
+                    0
+                )
                 .is_none()
         );
     }
@@ -673,7 +711,7 @@ mod tests {
         let (_, new) = claimed(store.claim(&l, "w", &scope(), store.epoch(), None, late));
         let messages = vec![msg("system", "s"), msg("user", "u")];
         let point = ResumePoint {
-            prompt_digest: prompt_digest(&[], &messages),
+            prompt_digest: prompt_digest(PromptSettings::default(), &[], &messages),
             message_count: 2,
             prompt_tokens: 1_000,
         };
@@ -682,14 +720,32 @@ mod tests {
         next.push(msg("user", "more"));
         assert!(
             store
-                .declaration(&l, "w", &scope(), late + 1, &[], &next, 0)
+                .declaration(
+                    &l,
+                    "w",
+                    &scope(),
+                    late + 1,
+                    PromptSettings::default(),
+                    &[],
+                    &next,
+                    0
+                )
                 .is_none(),
             "an answer under the retired key is no anchor for its successor"
         );
         store.note_answered(&l, new, point);
         assert!(
             store
-                .declaration(&l, "w", &scope(), late + 1, &[], &next, 0)
+                .declaration(
+                    &l,
+                    "w",
+                    &scope(),
+                    late + 1,
+                    PromptSettings::default(),
+                    &[],
+                    &next,
+                    0
+                )
                 .is_some()
         );
     }
@@ -707,7 +763,7 @@ mod tests {
                 &l,
                 id,
                 ResumePoint {
-                    prompt_digest: prompt_digest(&[], messages),
+                    prompt_digest: prompt_digest(PromptSettings::default(), &[], messages),
                     message_count: 2,
                     prompt_tokens: 1_000,
                 },
@@ -717,7 +773,16 @@ mod tests {
             let mut next = messages.clone();
             next.push(msg("user", "more"));
             store
-                .declaration(&l, "w", &scope(), 1_001, &[], &next, 0)
+                .declaration(
+                    &l,
+                    "w",
+                    &scope(),
+                    1_001,
+                    PromptSettings::default(),
+                    &[],
+                    &next,
+                    0,
+                )
                 .is_some()
         };
         assert!(!declares(&sessions[0]), "the oldest was dropped");

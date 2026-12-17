@@ -12,15 +12,16 @@
 //! ([`pipeline::prepare_checked`]). `PROPTEST_CASES` sets the cases per format (256 by
 //! default).
 //!
-//! Thinking settings, which the node does not take, are enumerated instead
-//! ([`thinking_settings_are_accepted_exactly_where_they_render_the_default`]): the
-//! rules accept one exactly when the format renders it as its default.
+//! The generated requests carry thinking settings too (`enable_thinking`,
+//! `reasoning_effort`). What each renders is enumerated against the formats' references
+//! ([`thinking_settings_render_as_their_references_do`]).
 
 mod common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use eidola_common::chat_request::ReasoningEffort;
 use eidola_common::prompt_rules::{self, PromptFormat, Thinking};
 use eidola_engine::secret::SaltDeriver;
 use eidola_engine_chat::json as chat_json;
@@ -423,8 +424,21 @@ fn request() -> impl Strategy<Value = String> {
         prop::sample::select(vec![None, Some("auto"), Some("none")]),
         prop::option::weighted(0.15, Just(())),
         prop::option::weighted(0.15, (continued(), any::<bool>())),
+        prop::option::weighted(0.3, prop::sample::select(vec!["true", "false", "null"])),
+        prop::option::weighted(
+            0.3,
+            prop::sample::select(vec![
+                "\"none\"",
+                "\"minimal\"",
+                "\"low\"",
+                "\"medium\"",
+                "\"high\"",
+                "\"xhigh\"",
+                "null",
+            ]),
+        ),
     )
-        .prop_map(|(mut messages, tools, choice, stop, continuation)| {
+        .prop_map(|(mut messages, tools, choice, stop, continuation, enable, effort)| {
             let continuation = continuation.map(|((field, last), explicit)| {
                 messages.push(last);
                 (field, explicit.then_some(false))
@@ -448,6 +462,12 @@ fn request() -> impl Strategy<Value = String> {
                 if let Some(generation) = generation {
                     body.push_str(&format!(",\"add_generation_prompt\":{generation}"));
                 }
+            }
+            if let Some(enable) = enable {
+                body.push_str(&format!(",\"enable_thinking\":{enable}"));
+            }
+            if let Some(effort) = effort {
+                body.push_str(&format!(",\"reasoning_effort\":{effort}"));
             }
             body.push('}');
             body
@@ -614,64 +634,117 @@ fn qwen4_renders_exactly_what_the_rules_accept() {
     holds(common::qwen4_loaded(), PromptFormat::Qwen4);
 }
 
-/// The prompt `model` renders for `input` under a thinking setting, or `None` where its
-/// format refuses the setting or cannot take it at all.
-fn render_thinking(
-    model: &LoadedModel,
-    input: &ChatInput,
-    enable: Option<&Value>,
-    effort: Option<&Value>,
-) -> Option<String> {
-    let json = |v: Option<&Value>| v.map(|v| chat_json::parse(&v.to_string()).unwrap());
-    let flag = match enable {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(()),
-    };
-    let effort = effort.filter(|e| !e.is_null());
-    match model.served() {
+/// A reference's own thinking keyword arguments: `enable_thinking`, and its
+/// `reasoning_effort` as its template or encoder spells it.
+#[derive(Clone, Copy, Debug, Default)]
+struct Kwargs {
+    enable_thinking: Option<bool>,
+    reasoning_effort: Option<&'static str>,
+}
+
+/// The tokens `model`'s reference renders `input` in under `kwargs` (MiMo's and the
+/// Qwen templates' keyword arguments; the Qwen4 and DeepSeek encoders' request
+/// options), or `None` where it refuses them.
+fn reference_tokens(model: &LoadedModel, input: &ChatInput, kwargs: Kwargs) -> Option<Vec<u32>> {
+    let effort = kwargs
+        .reasoning_effort
+        .map(|e| chat_json::parse(&json!(e).to_string()).unwrap());
+    let enable = kwargs.enable_thinking.map(chat_json::Json::Bool);
+    let prompt = match model.served() {
         Served::Qwen { template, .. } => {
             let options = qwen::RenderOptions {
                 add_generation_prompt: true,
-                enable_thinking: flag.ok()?,
+                enable_thinking: kwargs.enable_thinking,
                 preserve_thinking: None,
-                reasoning_effort: match effort {
-                    None => None,
-                    Some(e) => Some(e.as_str()?.to_string()),
-                },
+                reasoning_effort: kwargs.reasoning_effort.map(str::to_string),
             };
-            template.render(input, &options).ok()
+            template.render_prompt(input, &options).ok()?
         }
-        Served::Qwen4 { .. } => {
-            let options = qwen4::EncodeOptions::from_request(
-                json(enable).as_ref(),
-                json(effort).as_ref(),
-                None,
-            )
-            .ok()?;
-            Some(qwen4::encode(input, &options).ok()?.text().to_string())
+        Served::Mimo { template, .. } => {
+            assert!(
+                kwargs.reasoning_effort.is_none(),
+                "MiMo's template has no effort"
+            );
+            let options = mimo::RenderOptions {
+                add_generation_prompt: true,
+                enable_thinking: kwargs.enable_thinking,
+                continue_final_message: None,
+            };
+            template.render_prompt(input, options).ok()?
         }
         Served::DeepSeek { .. } => {
             let options =
-                deepseek::EncodeOptions::from_request(flag.ok()?, json(effort).as_ref()).ok()?;
-            Some(deepseek::encode(input, options).ok()?.into_text())
+                deepseek::EncodeOptions::from_request(kwargs.enable_thinking, effort.as_ref())
+                    .ok()?;
+            deepseek::encode(input, options).ok()?
         }
-        Served::Mimo { template, .. } => {
-            if effort.is_some() {
-                return None;
-            }
-            let options = mimo::RenderOptions {
-                add_generation_prompt: true,
-                enable_thinking: flag.ok()?,
-                continue_final_message: None,
-            };
-            Some(template.render_prompt(input, options).ok()?.into_text())
+        Served::Qwen4 { tokenizer, .. } => {
+            let options =
+                qwen4::EncodeOptions::from_request(enable.as_ref(), effort.as_ref(), None).ok()?;
+            let prompt = qwen4::encode(input, &options).ok()?;
+            return tokenizer.encode_prompt(&prompt, usize::MAX).unwrap();
         }
+    };
+    Some(model.tokenizer().encode_prompt(&prompt).unwrap())
+}
+
+/// What a reference is asked for each thinking member alone: the table of
+/// `eidola_common::prompt_rules::thinking`, written as each reference's own arguments
+/// (DeepSeek-V4.1's reference reads OpenAI's levels itself).
+fn kwargs_of(format: PromptFormat, member: (&str, &Value)) -> Kwargs {
+    let enable = |on: bool| Kwargs {
+        enable_thinking: Some(on),
+        reasoning_effort: None,
+    };
+    let effort = |name: &'static str| Kwargs {
+        enable_thinking: None,
+        reasoning_effort: Some(name),
+    };
+    match member {
+        ("enable_thinking", Value::Bool(on)) => enable(*on),
+        ("reasoning_effort", Value::String(level)) => match (format, level.as_str()) {
+            (PromptFormat::DeepSeekV41, level) => effort(
+                ["none", "minimal", "low", "medium", "high", "xhigh"]
+                    .into_iter()
+                    .find(|l| *l == level)
+                    .unwrap(),
+            ),
+            (PromptFormat::Qwen4, "none") => effort("off"),
+            (_, "none") => enable(false),
+            (PromptFormat::Qwen38, "minimal" | "low") => effort("low"),
+            (PromptFormat::Qwen38, "medium") => effort("medium"),
+            (PromptFormat::Qwen38, "high" | "xhigh") => effort("xhigh"),
+            (PromptFormat::Qwen4, "minimal" | "low") => effort("low"),
+            (PromptFormat::Qwen4, "medium" | "high") => effort("high"),
+            (PromptFormat::Qwen4, "xhigh") => effort("xhigh"),
+            (PromptFormat::Qwen35 | PromptFormat::MimoV26, _) => enable(true),
+            other => panic!("no reference reading of {other:?}"),
+        },
+        other => panic!("not a thinking member: {other:?}"),
     }
 }
 
+/// The node's prompt tokens for `body`, or its refusal.
+fn node_tokens(model: &LoadedModel, salts: &SaltDeriver, body: &Value) -> Result<Vec<u32>, String> {
+    let message = |e: ApiError| match e {
+        ApiError::InvalidRequest(message) => message,
+        other => other.to_string(),
+    };
+    let req = parse_request(body.to_string().as_bytes(), "m").map_err(message)?;
+    // Refused at admission, before the node queues it, or rendered.
+    pipeline::check_format(model, &req).map_err(message)?;
+    let prepared = pipeline::prepare_checked(model, salts, 1 << 24, 1, req)
+        .expect("what admission accepts renders");
+    Ok(prepared.request.prompt)
+}
+
+/// Every thinking setting renders as its format's reference does: each member alone
+/// renders as the reference's own arguments for it (`kwargs_of`), and a non-default one
+/// changes the prompt; two members are accepted exactly when each alone agrees on whether
+/// the model reasons (renders `enable_thinking: false`'s prompt or not), and then render
+/// the effort's prompt. A value outside OpenAI's levels is no request's.
 #[test]
-fn thinking_settings_are_accepted_exactly_where_they_render_the_default() {
+fn thinking_settings_render_as_their_references_do() {
     let messages = json!([
         {"role": "system", "content": "s"},
         {"role": "user", "content": "hi"},
@@ -682,35 +755,25 @@ fn thinking_settings_are_accepted_exactly_where_they_render_the_default() {
         messages: chat_json::parse(&messages.to_string()).unwrap(),
         tools: None,
     };
-    let enables = [
-        None,
-        Some(json!(null)),
-        Some(json!(true)),
-        Some(json!(false)),
-        Some(json!("on")),
-    ];
-    let efforts = [
-        None,
-        Some(json!(null)),
-        Some(json!("xhigh")),
-        Some(json!("high")),
-        Some(json!("medium")),
-        Some(json!("low")),
-        Some(json!("minimal")),
-        Some(json!("none")),
-        Some(json!("max")),
-        Some(json!("off")),
-        Some(json!("")),
-        Some(json!("HIGH")),
-        Some(json!(0)),
-        Some(json!(1)),
-        Some(json!(50)),
-        Some(json!(75)),
-        Some(json!(100)),
-        Some(json!(101)),
-        Some(json!(75.5)),
-        Some(json!(true)),
-    ];
+    let body = |members: &[(&str, &Value)]| {
+        let mut body = json!({
+            "model": "m",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": messages,
+        });
+        for (key, value) in members {
+            body[*key] = (*value).clone();
+        }
+        body
+    };
+    let enables = [json!(null), json!(true), json!(false)];
+    let efforts: Vec<Value> = ["none", "minimal", "low", "medium", "high", "xhigh"]
+        .into_iter()
+        .map(|e| json!(e))
+        .chain([json!(null)])
+        .collect();
+    let salts = SaltDeriver::new();
     for (model, format) in [
         (common::loaded(), PromptFormat::MimoV26),
         (common::deepseek_loaded(), PromptFormat::DeepSeekV41),
@@ -718,23 +781,139 @@ fn thinking_settings_are_accepted_exactly_where_they_render_the_default() {
         (common::qwen35_loaded(), PromptFormat::Qwen35),
         (common::qwen4_loaded(), PromptFormat::Qwen4),
     ] {
-        let default = render_thinking(&model, &input, None, None).expect("the default renders");
-        for enable in &enables {
-            for effort in &efforts {
-                let rendered = render_thinking(&model, &input, enable.as_ref(), effort.as_ref());
-                let rules = prompt_rules::check_thinking(
+        let default = node_tokens(&model, &salts, &body(&[])).unwrap();
+        assert_eq!(
+            Some(&default),
+            reference_tokens(&model, &input, Kwargs::default()).as_ref(),
+            "{format:?}"
+        );
+        // Each member alone.
+        let mut alone = Vec::new();
+        for (key, values) in [
+            ("enable_thinking", &enables[..]),
+            ("reasoning_effort", &efforts),
+        ] {
+            for value in values {
+                let node = node_tokens(&model, &salts, &body(&[(key, value)]))
+                    .unwrap_or_else(|e| panic!("{format:?} {key} {value}: {e}"));
+                if value.is_null() {
+                    assert_eq!(node, default, "{format:?} {key} null");
+                    continue;
+                }
+                let reference = reference_tokens(&model, &input, kwargs_of(format, (key, value)))
+                    .unwrap_or_else(|| panic!("{format:?}: the reference refuses {key} {value}"));
+                assert_eq!(node, reference, "{format:?} {key} {value}");
+                let thinks = prompt_rules::thinking(
                     format,
                     Thinking {
-                        enable_thinking: enable.as_ref(),
-                        reasoning_effort: effort.as_ref(),
+                        enable_thinking: value.as_bool(),
+                        reasoning_effort: value.as_str().and_then(ReasoningEffort::parse),
+                        continuation: None,
                     },
-                );
+                )
+                .unwrap()
+                .unwrap();
                 assert_eq!(
-                    rules.is_ok(),
-                    rendered.as_deref() == Some(default.as_str()),
-                    "{format:?} enable_thinking {enable:?} reasoning_effort {effort:?}: {rules:?}"
+                    node == default,
+                    thinks == prompt_rules::default_thinking(format),
+                    "{format:?} {key} {value}: a setting changes the prompt exactly when it is not the default"
                 );
+                alone.push(((key, value), node));
             }
+        }
+        // Both members.
+        for enable in &enables {
+            for effort in &efforts {
+                let node = node_tokens(
+                    &model,
+                    &salts,
+                    &body(&[("enable_thinking", enable), ("reasoning_effort", effort)]),
+                );
+                // A member sent as `null` is one left out; one that is sent says
+                // whether the model reasons, and the two must say the same.
+                let of = |key: &str, value: &Value| {
+                    alone
+                        .iter()
+                        .find(|((k, v), _)| *k == key && *v == value)
+                        .map(|(_, tokens)| tokens)
+                };
+                let off = of("enable_thinking", &enables[2]).unwrap();
+                let agree = match (
+                    of("enable_thinking", enable),
+                    of("reasoning_effort", effort),
+                ) {
+                    (Some(a), Some(b)) => (a == off) == (b == off),
+                    _ => true,
+                };
+                assert_eq!(
+                    node.is_ok(),
+                    agree,
+                    "{format:?} enable_thinking {enable} reasoning_effort {effort}: {node:?}"
+                );
+                if let Ok(tokens) = node {
+                    let expected = of("reasoning_effort", effort)
+                        .or(of("enable_thinking", enable))
+                        .unwrap_or(&default);
+                    assert_eq!(&tokens, expected, "{format:?} {enable} {effort}");
+                }
+            }
+        }
+        // Outside the type: refused before any rule reads it.
+        for (key, value) in [
+            ("reasoning_effort", json!("max")),
+            ("reasoning_effort", json!("off")),
+            ("reasoning_effort", json!("HIGH")),
+            ("reasoning_effort", json!(75)),
+            ("enable_thinking", json!("on")),
+        ] {
+            assert!(
+                parse_request(body(&[(key, &value)]).to_string().as_bytes(), "m").is_err(),
+                "{format:?} {key} {value}"
+            );
+        }
+    }
+}
+
+/// On a continuation a thinking setting renders nothing: MiMo's template reads
+/// `enable_thinking` only in the generation header a continuation leaves off. So it is
+/// taken where it agrees with the field continued, and turning reasoning off for a
+/// continuation of the reasoning is refused.
+#[test]
+fn a_continuation_renders_the_same_prompt_whatever_its_setting() {
+    let model = common::loaded();
+    let salts = SaltDeriver::new();
+    for (field, last) in [
+        (json!(true), json!({"role": "assistant", "content": "a"})),
+        (
+            json!("reasoning_content"),
+            json!({"role": "assistant", "reasoning_content": "r"}),
+        ),
+    ] {
+        let body = |effort: Option<&str>| {
+            let mut body = json!({
+                "model": "m",
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "messages": [{"role": "user", "content": "hi"}, last],
+                "continue_final_message": field,
+                "add_generation_prompt": false,
+            });
+            if let Some(effort) = effort {
+                body["reasoning_effort"] = json!(effort);
+            }
+            body
+        };
+        let plain = node_tokens(&model, &salts, &body(None)).unwrap();
+        assert_eq!(
+            node_tokens(&model, &salts, &body(Some("high"))),
+            Ok(plain.clone())
+        );
+        let off = node_tokens(&model, &salts, &body(Some("none")));
+        if field == json!(true) {
+            assert_eq!(off, Ok(plain));
+        } else {
+            let refusal = off.unwrap_err();
+            assert!(refusal.contains("cannot turn reasoning off"), "{refusal}");
         }
     }
 }

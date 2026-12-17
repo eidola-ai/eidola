@@ -25,7 +25,7 @@
 //!   agent's posts, authorship and memory all stand, and nothing here says
 //!   otherwise.
 
-use eidola_app_core::{GlobalAgentInfo, ParticipantUpdate};
+use eidola_app_core::{GlobalAgentInfo, ParticipantUpdate, ReasoningEffort};
 use gpui::{
     AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
     Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window,
@@ -39,7 +39,7 @@ use gpui_component::{
 
 use crate::participants::{
     NOTIFY_POLICIES, error_banner, field_label, ghost_button, ghost_button_labeled,
-    load_error_panel, mode_chip, model_display, model_field, notify_label,
+    load_error_panel, mode_chip, model_display, model_field, notify_label, reasoning_field,
 };
 use crate::probe::Probe as _;
 use crate::stores::{AgentsStore, Stores};
@@ -60,6 +60,9 @@ struct AgentDraft {
     system_prompt: Entity<TextareaState>,
     model_ref: Option<String>,
     notify_policy: String,
+    /// Kept as stored while the model offers no choice of it, so a save that
+    /// did not show it leaves it alone.
+    reasoning_effort: Option<ReasoningEffort>,
     /// The editor subtree's own focus handle — what the handback question is
     /// asked of. **Containment, not an enumeration of fields**: the editor holds
     /// more than its two inputs, and a predicate that lists them answers "not
@@ -215,6 +218,7 @@ impl AgentsSettingsView {
             focus: cx.focus_handle(),
             model_ref: agent.model_ref.clone(),
             notify_policy: agent.notify_policy.clone(),
+            reasoning_effort: agent.reasoning_effort,
             picker_open: false,
         });
         cx.notify();
@@ -259,6 +263,13 @@ impl AgentsSettingsView {
         }
     }
 
+    pub fn set_draft_reasoning(&mut self, effort: Option<ReasoningEffort>, cx: &mut Context<Self>) {
+        if let Some(draft) = self.draft.as_mut() {
+            draft.reasoning_effort = effort;
+            cx.notify();
+        }
+    }
+
     pub fn toggle_picker(&mut self, cx: &mut Context<Self>) {
         if let Some(draft) = self.draft.as_mut() {
             draft.picker_open = !draft.picker_open;
@@ -298,6 +309,7 @@ impl AgentsSettingsView {
             model_ref: Some(draft.model_ref.clone().filter(|s| !s.is_empty())),
             system_prompt: Some((!system_prompt.is_empty()).then_some(system_prompt)),
             notify_policy: Some(draft.notify_policy.clone()),
+            reasoning_effort: Some(draft.reasoning_effort),
         };
         self.agents_store
             .update(cx, |s, cx| s.update_agent(draft.participant_id, update, cx));
@@ -800,6 +812,15 @@ impl AgentsSettingsView {
                 cx,
                 |this: &mut Self, _, _, cx| this.toggle_picker(cx),
                 |id, this: &mut Self, cx| this.select_model(id, cx),
+            ))
+            .children(reasoning_field(
+                &self.stores,
+                draft.model_ref.as_deref(),
+                draft.reasoning_effort,
+                "agent-editor",
+                "settings/agents/editor",
+                cx,
+                |effort, this: &mut Self, cx| this.set_draft_reasoning(effort, cx),
             ))
             .child(field_label("Charter", cx))
             .child(

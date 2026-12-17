@@ -453,6 +453,7 @@ fn stalled_summary_headers_release_archival_and_a_queued_walk() {
                         model_ref: Some(MODEL.into()),
                         system_prompt: None,
                         notify_policy: "human".into(),
+                        reasoning_effort: None,
                     },
                 )
                 .await

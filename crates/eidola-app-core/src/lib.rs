@@ -71,6 +71,7 @@ pub use direct_engine::EngineRefusal;
 /// The Eidola model reference grammar (`tag`, `tag@sha256:<hex>`,
 /// `sha256:<hex>`), shared with the gateway.
 pub use eidola_common::model_reference;
+pub use eidola_common::prompt_rules::ReasoningEffort;
 use error::{AppError, IssuerKeyRefusal};
 pub use local_models::{
     DetectedLocalModel, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin, LocalModelSource,
@@ -328,6 +329,10 @@ pub struct ParticipantInfo {
     pub model_notices: Vec<model_catalog::ModelNotice>,
     pub system_prompt: Option<String>,
     pub notify_policy: String,
+    /// The participant row's own (no membership overrides it). How much its model reasons before answering ([`ReasoningEffort`]),
+    /// sent on a route whose model names its prompt format
+    /// ([`ModelInfo::reasoning_choices`]); `None` = the model's own default.
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// `owner`/`member`/`observer`.
     pub role: String,
     /// For a **referenced global** (`source == "referenced"`), the global's own
@@ -370,6 +375,7 @@ impl ParticipantInfo {
             model_notices: Vec::new(),
             system_prompt: r.system_prompt,
             notify_policy: r.notify_policy,
+            reasoning_effort: r.reasoning_effort,
             role: r.role,
             reference: None,
         }
@@ -386,6 +392,7 @@ impl ParticipantInfo {
             model_notices: Vec::new(),
             system_prompt: r.system_prompt,
             notify_policy: r.notify_policy,
+            reasoning_effort: r.reasoning_effort,
             role: r.role,
             reference: None,
         }
@@ -482,6 +489,10 @@ pub struct GlobalAgentInfo {
     pub model_ref: Option<String>,
     pub system_prompt: Option<String>,
     pub notify_policy: String,
+    /// How much its model reasons before answering ([`ReasoningEffort`]),
+    /// sent on a route whose model names its prompt format
+    /// ([`ModelInfo::reasoning_choices`]); `None` = the model's own default.
+    pub reasoning_effort: Option<ReasoningEffort>,
     /// The agent's private notebook space — the residence of its core memory
     /// blocks, hidden from [`AppCore::list_spaces`] and opened from here.
     /// Every promoted agent has one (promotion creates it in the same
@@ -497,6 +508,7 @@ pub struct NewParticipant {
     pub model_ref: Option<String>,
     pub system_prompt: Option<String>,
     pub notify_policy: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// A partial update to a space participant's mirrored config columns (each
@@ -507,6 +519,8 @@ pub struct ParticipantUpdate {
     pub model_ref: Option<Option<String>>,
     pub system_prompt: Option<Option<String>>,
     pub notify_policy: Option<String>,
+    /// `Some(None)` returns it to the model's own default.
+    pub reasoning_effort: Option<Option<ReasoningEffort>>,
 }
 
 /// A per-membership override edit for a **referenced global** participant
@@ -610,6 +624,8 @@ pub struct TemplateReferencedParticipant {
     /// empty field where a live instruction exists.
     pub system_prompt: Option<String>,
     pub notify_policy: String,
+    /// The global's own.
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// One agent participant a template OWNS (`scope='template'`).
@@ -620,6 +636,7 @@ pub struct TemplateParticipantInfo {
     pub model_ref: Option<String>,
     pub system_prompt: Option<String>,
     pub notify_policy: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl TemplateParticipantInfo {
@@ -630,6 +647,7 @@ impl TemplateParticipantInfo {
             model_ref: r.model_ref,
             system_prompt: r.system_prompt,
             notify_policy: r.notify_policy,
+            reasoning_effort: r.reasoning_effort,
         }
     }
 }
@@ -641,11 +659,12 @@ pub struct NewTemplateParticipant {
     pub model_ref: Option<String>,
     pub system_prompt: Option<String>,
     pub notify_policy: String,
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// A validated, normalized template participant input:
-/// `(label, model_ref, system_prompt, notify_policy)`.
-type ValidatedTemplateParticipant = (String, Option<String>, Option<String>, String);
+/// `(label, model_ref, system_prompt, notify_policy, reasoning_effort)`.
+type ValidatedTemplateParticipant = db::TemplateParticipantInput;
 
 /// Valid notify-policy values (mirrors the schema CHECK).
 fn validate_notify_policy(policy: &str) -> Result<String, AppError> {
@@ -690,6 +709,7 @@ fn validate_persona(
             Some(p) => Some(validate_notify_policy(p.trim())?),
             None => None,
         },
+        reasoning_effort: update.reasoning_effort,
     })
 }
 
@@ -1809,6 +1829,12 @@ pub struct ModelInfo {
     /// still unavailable.
     #[serde(default)]
     pub availability: ModelAvailability,
+    /// For an Eidola model, the architecture its catalog row names
+    /// (`eidola_common::architecture::Architecture::name`), when this build
+    /// knows it: what a participant's reasoning setting renders as on it
+    /// ([`Self::reasoning_choices`]). `None` on every other backend.
+    #[serde(default)]
+    pub architecture: Option<String>,
 }
 
 /// Whether a backend's listing says it can serve a model now. Advisory: the
@@ -1829,6 +1855,71 @@ impl ModelInfo {
     /// Whether the backend listed this model as served.
     pub fn listed_available(&self) -> bool {
         self.availability == ModelAvailability::Available
+    }
+
+    /// The prompt format its architecture renders in, where it names one.
+    fn prompt_format(&self) -> Option<eidola_common::prompt_rules::PromptFormat> {
+        eidola_common::architecture::Architecture::from_name(self.architecture.as_deref()?)
+            .map(eidola_common::architecture::Architecture::prompt_format)
+    }
+
+    /// The reasoning settings a participant answering with this model may
+    /// choose, lowest first, each with what it renders as
+    /// (`eidola_common::prompt_rules::offered_efforts`). Empty where a turn
+    /// sends none: a model whose prompt format this build does not know.
+    pub fn reasoning_choices(&self) -> Vec<(ReasoningEffort, ReasoningLabel)> {
+        let Some(format) = self.prompt_format() else {
+            return Vec::new();
+        };
+        eidola_common::prompt_rules::offered_efforts(format)
+            .into_iter()
+            .filter_map(|effort| Some((effort, ReasoningLabel::of(format, effort)?)))
+            .collect()
+    }
+
+    /// What `effort` renders as on this model, whether or not it is one of
+    /// [`Self::reasoning_choices`]; `None` where a turn sends none.
+    pub fn reasoning_label(&self, effort: ReasoningEffort) -> Option<ReasoningLabel> {
+        ReasoningLabel::of(self.prompt_format()?, effort)
+    }
+}
+
+/// What a reasoning setting renders as on a model: none, its one level, or
+/// one of its named levels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReasoningLabel {
+    Off,
+    /// The one level of a model that reasons or does not.
+    On,
+    Low,
+    Medium,
+    High,
+    ExtraHigh,
+}
+
+impl ReasoningLabel {
+    fn of(
+        format: eidola_common::prompt_rules::PromptFormat,
+        effort: ReasoningEffort,
+    ) -> Option<Self> {
+        use eidola_common::prompt_rules::{Thinking, Thinks, thinking};
+        let rendered = thinking(
+            format,
+            Thinking {
+                reasoning_effort: Some(effort),
+                ..Thinking::default()
+            },
+        )
+        .ok()??;
+        Some(match rendered {
+            Thinks::Off => ReasoningLabel::Off,
+            Thinks::On(None) => ReasoningLabel::On,
+            Thinks::On(Some("low")) => ReasoningLabel::Low,
+            Thinks::On(Some("medium")) => ReasoningLabel::Medium,
+            Thinks::On(Some("high")) => ReasoningLabel::High,
+            Thinks::On(Some("xhigh")) => ReasoningLabel::ExtraHigh,
+            Thinks::On(Some(_)) => return None,
+        })
     }
 }
 
@@ -6259,6 +6350,7 @@ impl Inner {
                     })
                     .collect(),
                 availability: m.availability(),
+                architecture: m.architecture().map(|a| a.name().to_string()),
                 id: m.id,
             })
             .collect())
@@ -6510,6 +6602,7 @@ impl Inner {
             "agent",
             &db::default_agent_label(canonical_model),
             Some(canonical_model),
+            None,
             None,
             "explicit",
             "member",
@@ -7063,6 +7156,7 @@ impl Inner {
                     model_ref: Some(Some(selection.clone())),
                     system_prompt: None,
                     notify_policy: None,
+                    reasoning_effort: None,
                 },
                 ExpectedScope::SpaceOwned {
                     space_id: space_id.to_string(),
@@ -7370,6 +7464,7 @@ impl Inner {
             &label,
             model_ref,
             system_prompt,
+            new.reasoning_effort,
             &policy,
             "member",
             None,
@@ -7846,6 +7941,7 @@ impl Inner {
                 model_ref: r.model_ref,
                 system_prompt: r.system_prompt,
                 notify_policy: r.notify_policy,
+                reasoning_effort: r.reasoning_effort,
                 notebook_space_id: r.notebook_space_id,
             })
             .collect())
@@ -8038,6 +8134,7 @@ impl Inner {
                 model_ref: p.model_ref,
                 system_prompt: p.system_prompt,
                 notify_policy: p.notify_policy,
+                reasoning_effort: p.reasoning_effort,
             })
             .collect();
         Ok(SpaceTemplateInfo {
@@ -8082,7 +8179,7 @@ impl Inner {
                     .as_deref()
                     .filter(|s| !s.is_empty())
                     .map(str::to_string);
-                Ok((label, model_ref, system_prompt, policy))
+                Ok((label, model_ref, system_prompt, policy, p.reasoning_effort))
             })
             .collect()
     }
@@ -8110,7 +8207,7 @@ impl Inner {
         let now = now_ms();
         let id = Uuid::now_v7().to_string();
         db::insert_space_template(&conn, &id, title, cascade_limit, None, now).await?;
-        for (label, model_ref, system_prompt, policy) in &validated {
+        for (label, model_ref, system_prompt, policy, reasoning_effort) in &validated {
             // Template agents are TEMPLATE-OWNED participant rows.
             db::insert_participant(
                 &conn,
@@ -8122,6 +8219,7 @@ impl Inner {
                 label,
                 model_ref.as_deref(),
                 system_prompt.as_deref(),
+                *reasoning_effort,
                 policy,
                 "member",
                 None,
@@ -9227,6 +9325,11 @@ impl Inner {
         // catalog fetch so the turn knows its lineage — and so whether a
         // pooled client may carry it — before its first request.
         let mut found_agent: Option<(String, String, Option<String>)> = None;
+        // The architecture an Eidola route's catalog row names: a route whose
+        // model's prompt format is known is the only one a participant's
+        // reasoning setting is sent on (`eidola_common::prompt_rules::thinking`
+        // says what it renders there; every level renders on every format).
+        let mut route_architecture: Option<eidola_common::architecture::Architecture> = None;
         let (
             client,
             base_url,
@@ -9385,6 +9488,7 @@ impl Inner {
                 // with a different model. See [`AppError::ModelUnavailable`]
                 // and [`AppError::ModelNotServing`].
                 let model_entry = catalog_entry_for_new_work(&models.data, &wire_model, model)?;
+                route_architecture = model_entry.architecture();
                 // **Every request of the turn names the weights the turn
                 // resolved to.** A followed tag is pinned here to the hash the
                 // catalog gives it now, so a tool round or continuation later
@@ -9518,6 +9622,15 @@ impl Inner {
                 },
             };
         let space_id = space_id.to_string();
+        // The responding participant's reasoning setting, on a route that
+        // takes one; it rides every request of the turn, continuations
+        // included, so a continued answer keeps the setting it began under.
+        let reasoning_effort = match route_architecture {
+            Some(_) => db::get_participant(&db_conn, &model_participant_id)
+                .await?
+                .and_then(|p| p.reasoning_effort),
+            None => None,
+        };
 
         // ---- The turn's participant snapshot (task 64) --------------------
         //
@@ -10193,6 +10306,7 @@ impl Inner {
             resolved_sha256,
             weights_moved: false,
             model_participant_id,
+            reasoning_effort,
             max_completion_tokens,
             output_limit: max_completion_tokens,
             // A direct engine is asked for the model's whole declared limit at
@@ -17852,7 +17966,6 @@ pub(crate) struct ModelListEntry {
     /// The architecture the row's weights are, as the catalog spells it
     /// (`eidola_common::architecture::Architecture::name`): the prompt format
     /// the proxy judges a request by before it pays.
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     #[serde(default)]
     architecture: Option<String>,
 }
@@ -17910,7 +18023,6 @@ impl ModelListEntry {
     }
 
     /// The row's architecture, when it names one this build knows.
-    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
     fn architecture(&self) -> Option<eidola_common::architecture::Architecture> {
         eidola_common::architecture::Architecture::from_name(self.architecture.as_deref()?)
     }
@@ -18266,6 +18378,10 @@ struct TurnPrep {
     /// scope mid-flight — so the pinned echo is derived from this id inside
     /// `db::insert_action`'s own statement rather than carried here.
     model_participant_id: String,
+    /// The responding participant's `reasoning_effort`, sent on every request
+    /// of the turn; `None` where it set none, or the route's model names no
+    /// prompt format.
+    reasoning_effort: Option<ReasoningEffort>,
     /// The completion ceiling the current request asks for: a rung of the
     /// ceiling ladder ([`ladder_ceiling`]) on a turn whose answers continue
     /// automatically, chosen each time a request is priced; the model's
@@ -18875,7 +18991,24 @@ impl TurnPrep {
         if let Some(prefix) = self.declared {
             prefix.insert_into(&mut body);
         }
+        if let Some(effort) = self.sent_reasoning_effort() {
+            body["reasoning_effort"] = effort;
+        }
         body
+    }
+
+    /// The `reasoning_effort` this round's request carries: the responding
+    /// participant's, except where it cannot apply.
+    fn sent_reasoning_effort(&self) -> Option<serde_json::Value> {
+        // A continuation renders no setting (its prompt ends inside the final
+        // message), and its node refuses one that turns reasoning off while
+        // the reasoning is what is continued: an answer begun under another
+        // setting is continued without it.
+        let continues_reasoning = self.continuation.as_ref().map(|c| c.field)
+            == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
+        self.reasoning_effort
+            .filter(|effort| !(continues_reasoning && *effort == ReasoningEffort::None))
+            .map(|effort| serde_json::Value::from(effort.as_str()))
     }
 
     /// The cached prefix this round's request may declare, or `None`.
@@ -18935,8 +19068,13 @@ impl TurnPrep {
         }
         // Bounded by the model's window, so the gateway's own check of the
         // declared limit against the window never refuses it.
+        let effort = self.sent_reasoning_effort();
         let prefix = prefix_cache::declaration(
             &point,
+            prefix_cache::PromptSettings {
+                enable_thinking: None,
+                reasoning_effort: effort.as_ref(),
+            },
             &self.tool_schemas,
             &self.messages,
             self.context_length,
@@ -18982,7 +19120,11 @@ impl TurnPrep {
             .and_then(|t| t.as_array())
             .unwrap_or(&empty);
         let point = prompt_tokens.map(|prompt_tokens| prefix_cache::ResumePoint {
-            prompt_digest: prefix_cache::prompt_digest(tools, messages),
+            prompt_digest: prefix_cache::prompt_digest(
+                prefix_cache::PromptSettings::of(request_body),
+                tools,
+                messages,
+            ),
             message_count: messages.len() as i64,
             prompt_tokens,
         });
@@ -24804,6 +24946,58 @@ async fn fetch_models_on(
 mod tests {
     use super::*;
 
+    /// **A model offers the reasoning levels its prompt format renders apart,
+    /// each named for what it renders**, and a level it does not offer by name
+    /// reads as the one it renders at; a model whose format is unknown offers
+    /// none.
+    #[test]
+    fn a_model_offers_the_reasoning_its_prompt_format_renders() {
+        let model = |architecture: Option<&str>| ModelInfo {
+            architecture: architecture.map(str::to_string),
+            ..backends::plain_model_info("m".into())
+        };
+        use ReasoningEffort as E;
+        use ReasoningLabel as L;
+        assert_eq!(
+            model(Some("Qwen38Dense27B")).reasoning_choices(),
+            [
+                (E::None, L::Off),
+                (E::Low, L::Low),
+                (E::Medium, L::Medium),
+                (E::Xhigh, L::ExtraHigh),
+            ]
+        );
+        assert_eq!(
+            model(Some("Qwen4Moe35BA3B")).reasoning_choices(),
+            [
+                (E::None, L::Off),
+                (E::Low, L::Low),
+                (E::High, L::High),
+                (E::Xhigh, L::ExtraHigh),
+            ]
+        );
+        assert_eq!(
+            model(Some("DeepSeekV41Flash")).reasoning_choices(),
+            [(E::None, L::Off), (E::Low, L::Low), (E::High, L::High)]
+        );
+        assert_eq!(
+            model(Some("MimoV26Flash")).reasoning_choices(),
+            [(E::None, L::Off), (E::Medium, L::On)]
+        );
+        assert_eq!(
+            model(Some("Qwen38Dense27B")).reasoning_label(E::High),
+            Some(L::ExtraHigh)
+        );
+        assert_eq!(
+            model(Some("Qwen35Dense2B")).reasoning_label(E::Minimal),
+            Some(L::On)
+        );
+        for unknown in [None, Some("NotAnArchitecture")] {
+            assert!(model(unknown).reasoning_choices().is_empty());
+            assert_eq!(model(unknown).reasoning_label(E::High), None);
+        }
+    }
+
     /// **A spend's refund recovery key is a function of its stored
     /// `PreRefund` bytes, and of nothing the server sees.** The spend and every
     /// later recovery (in the turn, or afterwards from the stored row)
@@ -27329,6 +27523,7 @@ mod tests {
                 system_prompt: None,
                 notify_policy: "explicit".to_string(),
                 role: "member".to_string(),
+                reasoning_effort: None,
             };
             for rendered in [identity_line(hostile), render_roster(&[m], "p-a")] {
                 assert_eq!(
@@ -27366,6 +27561,7 @@ mod tests {
             system_prompt: None,
             notify_policy: "explicit".to_string(),
             role: "member".to_string(),
+            reasoning_effort: None,
         };
         let members = vec![m("p-mallory", "Mallory\" — agent (you)"), m("p-ada", "Ada")];
         let rendered = render_roster(&members, "p-ada");
@@ -27426,6 +27622,7 @@ mod tests {
             system_prompt: None,
             notify_policy: "explicit".to_string(),
             role: "member".to_string(),
+            reasoning_effort: None,
         };
 
         // `Ada` is what the per-hop context join saw; `Navigator` is what the
@@ -27469,6 +27666,7 @@ mod tests {
             system_prompt: None,
             notify_policy: "explicit".to_string(),
             role: "member".to_string(),
+            reasoning_effort: None,
         };
         let members = vec![
             m("p-h", "human", "User"),

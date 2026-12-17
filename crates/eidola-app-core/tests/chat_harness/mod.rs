@@ -5915,6 +5915,7 @@ fn seat_default_agent_on_mock(core: &AppCore) {
                 model_ref: Some(MODEL.into()),
                 system_prompt: Some(SEEDED_AGENT_SYSTEM_PROMPT.into()),
                 notify_policy: "human".into(),
+                reasoning_effort: None,
             }]),
         ))
         .expect("seat the default agent on the mock's model");
