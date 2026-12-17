@@ -812,10 +812,10 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
         // **The request's own problem, named.** Refused before anything was
         // issued, spent or sent, so a caller that drops or changes the member
         // can send it again.
-        AppError::UnsupportedRequest { .. } => (
+        AppError::UnsupportedRequest { refusal } => (
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
-            Some("unsupported_value"),
+            Some(refusal.kind.code()),
             Disclosure::Detail,
         ),
         // **The request, not the funding.** Its worst case is more than the
@@ -995,7 +995,10 @@ pub(crate) fn error_answer(error: &AppError) -> ErrorAnswer {
         }
     };
     let param = match error {
-        AppError::UnsupportedRequest { refusal } => Some(refusal.param.clone()),
+        // A member of the request itself too long to name has no path.
+        AppError::UnsupportedRequest { refusal } => {
+            Some(refusal.param.clone()).filter(|param| !param.is_empty())
+        }
         _ => None,
     };
     ErrorAnswer {
@@ -1472,6 +1475,7 @@ mod tests {
         let caller = super::super::ProxyCaller {
             key_id: "k".into(),
             auto_prompt_cache: false,
+            strict_fields: false,
             epoch: 0,
         };
         assert!(matches!(admit(Some(Ok(Some(caller)))), Admission::Admit(_)));

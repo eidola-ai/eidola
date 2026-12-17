@@ -66,7 +66,8 @@ pub const SMALL_BODY_MEMORY_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 /// the most one takes (`eidola_common::engine_deployment::read_slot_bytes` at
 /// the largest body and the JSON value cap: the body, its text copied into
 /// the parse, and the parse's nodes; measured for the node, which holds one
-/// tree more than the gateway does).
+/// tree more than the gateway does, and for the gateway with the checks it
+/// makes before verifying a spend by `tests/parse_memory.rs`).
 pub fn large_body_permits() -> usize {
     let each = eidola_common::engine_deployment::read_slot_bytes(
         MAX_REQUEST_BODY_BYTES as u64,

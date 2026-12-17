@@ -74,6 +74,8 @@ proxy-key-revoke = Revoke
 proxy-key-revoke-name = Revoke the key named { $label }
 proxy-key-auto-cache = Cache automatically
 proxy-key-auto-cache-name = Cache requests from { $label } that name no cache key
+proxy-key-strict-fields = Refuse unknown fields
+proxy-key-strict-fields-name = Refuse requests from { $label } that send a field Eidola does not take
 
 # The one moment the key exists in full.
 proxy-key-minted = Copy this now. Eidola stored only its hash and cannot show it again.

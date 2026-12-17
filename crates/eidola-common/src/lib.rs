@@ -4,7 +4,9 @@
 //! on both sides of a contract boundary — the anonymous-credit pricing
 //! contract for chat-completion prompt holds ([`chargeable_prompt_tokens`]),
 //! the credit arithmetic of a request's hold and charge ([`pricing`]),
-//! outer chat-request construction ([`chat_completion_request_body`]), the
+//! outer chat-request construction ([`chat_completion_request_body`]) and the
+//! one strict type the gateway and the inference node read it with, which a
+//! client holds what it builds to (`chat_request`), the
 //! wire contract shared by clients, the gateway and the inference nodes
 //! ([`engine_protocol`]: the prefix-cache key's shape and the weights
 //! header, and the cadence a node's stream is framed at), which
@@ -45,8 +47,10 @@
 //! > `unsafe-libyaml` behind the optional `deployment` feature, `base64`
 //! > and `serde` behind the optional `spend-credentials` feature, and
 //! > `hmac`, `sha2` and `base64` behind the optional
-//! > `issuance-authorization` feature. Any addition needs the same argument
-//! > written down.
+//! > `issuance-authorization` feature, `serde`, `zeroize` and the
+//! > `spend-credentials` set behind the optional `chat-request` feature, and
+//! > `utoipa` behind the optional `openapi` feature. Any addition needs the
+//! > same argument written down.
 //!
 //! [`env`] adds no dependency (it is `std` alone), and belongs here because
 //! how a prefix applies is a contract between a measured config and the code
@@ -70,6 +74,12 @@
 //! the message both authenticate. Both already carry `hmac 0.13` (the
 //! gateway through `hkdf`, the account service through `eidola-billing`),
 //! `sha2 0.11` and `base64 0.23`.
+//! `chat-request` is enabled by the request's three readers and writers, the
+//! gateway, the inference node and app-core, each of which depends on `serde`
+//! (derive), `zeroize 1` and `base64 0.23` itself: one type is the request
+//! every one of them reads, so no reader can take a member another refuses.
+//! `openapi` is enabled by the gateway alone, which publishes that type's
+//! schema with `utoipa 6`, a dependency of its own.
 //!
 //! `serde_json` qualifies on both counts: every consumer (app-core, gateway,
 //! inference node, gui; cli via app-core) already carries it, so admitting it
@@ -139,6 +149,8 @@
 //! is for the walk, never for the accounting semantics.
 
 pub mod architecture;
+#[cfg(feature = "chat-request")]
+pub mod chat_request;
 pub mod embed;
 pub mod engine_deployment;
 pub mod engine_protocol;
@@ -166,10 +178,9 @@ use serde_json::Value;
 /// Build the OpenAI-compatible chat-completion request body Eidola sends.
 ///
 /// The client keeps messages and tool schemas as raw JSON because tool
-/// payloads must pass through unchanged. Keeping this small outer shape here
-/// makes the server's strict request deserialization directly testable against
-/// the body app-core actually sends, without making the whole request a shared
-/// runtime type.
+/// payloads must pass through unchanged. What this builds is read by the
+/// strict request type (`chat_request::ChatCompletionRequest`), which the
+/// client holds its body to before it pays.
 ///
 /// An empty `tools` slice omits the field. `include_usage` only matters for a
 /// streaming request; it adds the local-engine `stream_options` request.

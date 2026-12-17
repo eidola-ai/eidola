@@ -74,6 +74,7 @@
 //! declare the cached prefix its lineage's earlier answers left. See
 //! [`crate::proxy_cache`] and [`route`].
 
+pub mod contract;
 pub mod http;
 pub mod listener;
 pub mod route;
@@ -90,6 +91,7 @@ pub enum Control {
     Keys,
     CreateKey { label: String },
     RevokeKey { id: String },
+    KeyFields { id: String, strict: bool },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -233,6 +235,11 @@ pub struct ProxyKeyInfo {
     /// Whether the tool's requests that name no `prompt_cache_key` are sent
     /// under a prefix-cache key anyway ([`ProxyCaller::auto_prompt_cache`]).
     pub auto_prompt_cache: bool,
+    /// Whether the tool's requests are refused for a member Eidola's request
+    /// type does not name, rather than sent without it
+    /// ([`ProxyCaller::strict_fields`]).
+    #[serde(default)]
+    pub strict_fields: bool,
 }
 
 /// The tool a request came from, as its proxy key authenticated it.
@@ -245,6 +252,12 @@ pub struct ProxyCaller {
     /// under a prefix-cache key anyway, scoped by how their prompt begins.
     /// Off unless the reader turned it on for this key.
     pub auto_prompt_cache: bool,
+    /// Whether a member of the tool's request that Eidola's request type does
+    /// not name refuses the request, naming the member (`true`), or is dropped
+    /// from what is sent. Dropped unless the reader turned this on for this
+    /// key. A member that would change the answer if it were honored is
+    /// refused either way ([`super::contract`]).
+    pub strict_fields: bool,
     /// The proxy cache store's epoch, read **before** the key's row was:
     /// every forget that could withdraw what the row granted — its
     /// revocation, its automatic caching turned off, a backend withdrawn —
@@ -538,6 +551,7 @@ impl Inner {
                 last_used_at: row.last_used_at,
                 revoked_at: row.revoked_at,
                 auto_prompt_cache: row.auto_prompt_cache,
+                strict_fields: row.strict_fields,
             })
             .collect())
     }
@@ -566,6 +580,7 @@ impl Inner {
                 last_used_at: None,
                 revoked_at: None,
                 auto_prompt_cache: false,
+                strict_fields: false,
             },
             key,
         })
@@ -607,6 +622,22 @@ impl Inner {
         Ok(wrote)
     }
 
+    /// Set whether a live key's requests are refused for a member Eidola's
+    /// request type does not name, rather than sent without it.
+    pub(crate) async fn set_proxy_key_strict_fields(
+        &self,
+        id: &str,
+        strict: bool,
+    ) -> Result<bool, AppError> {
+        let conn = self.db_conn().await?;
+        let wrote = db::set_proxy_key_strict_fields(&conn, id, strict).await?;
+        drop(conn);
+        if wrote {
+            self.bus.emit(Change::Proxy);
+        }
+        Ok(wrote)
+    }
+
     /// Authenticate a presented key, and stamp its last use.
     ///
     /// The digest is what is compared, so a presented secret never reaches the
@@ -630,8 +661,12 @@ impl Inner {
         // was read is seen as a moved epoch (`ProxyCaller::epoch`).
         let epoch = self.proxy_cache.epoch();
         let conn = self.db_conn().await?;
-        let Some((id, last_used_at, auto_prompt_cache)) =
-            db::find_live_proxy_key(&conn, &key_digest(presented)).await?
+        let Some(db::LiveProxyKey {
+            id,
+            last_used_at,
+            auto_prompt_cache,
+            strict_fields,
+        }) = db::find_live_proxy_key(&conn, &key_digest(presented)).await?
         else {
             return Ok(None);
         };
@@ -642,6 +677,7 @@ impl Inner {
         Ok(Some(ProxyCaller {
             key_id: id,
             auto_prompt_cache,
+            strict_fields,
             epoch,
         }))
     }
@@ -722,6 +758,21 @@ impl AppCore {
         let inner = self.inner.clone();
         self.runtime
             .spawn(async move { inner.set_proxy_key_auto_prompt_cache(&id, on).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// Set whether a key's requests are refused for a member Eidola's request
+    /// type does not name, rather than sent without it. Answers whether a
+    /// live key was written.
+    pub async fn set_proxy_key_strict_fields(
+        &self,
+        id: String,
+        strict: bool,
+    ) -> Result<bool, AppError> {
+        let inner = self.inner.clone();
+        self.runtime
+            .spawn(async move { inner.set_proxy_key_strict_fields(&id, strict).await })
             .await
             .map_err(join_err)?
     }

@@ -270,6 +270,14 @@ impl ProxySettingsView {
         cx.notify();
     }
 
+    /// Turn a key's "refuse unknown fields" on or off. The switch stays where
+    /// it is, so the keyboard stays with it.
+    pub fn set_key_strict_fields(&mut self, id: String, strict: bool, cx: &mut Context<Self>) {
+        self.proxy
+            .update(cx, |s, cx| s.set_key_strict_fields(id, strict, cx));
+        cx.notify();
+    }
+
     /// Acknowledge the generated key. **The value goes with the press** — only
     /// its digest was ever stored, so nothing can bring it back.
     pub fn dismiss_minted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -810,6 +818,14 @@ impl Render for ProxySettingsView {
                     ) {
                         col = col.child(band);
                     }
+                    if let Some(band) = self.refusal_band(
+                        ProxyOp::StrictFields(key.id.clone()),
+                        &format!("settings/proxy/keys/{index}/strict-fields"),
+                        SharedString::from(key.label.clone()),
+                        cx,
+                    ) {
+                        col = col.child(band);
+                    }
                 }
             }
         }
@@ -1128,6 +1144,9 @@ impl ProxySettingsView {
         let live = key.is_live();
         let auto = key.auto_prompt_cache;
         let auto_name = msg::proxy_key_auto_cache_name(cx, label.to_string());
+        let strict_key = key.id.clone();
+        let strict = key.strict_fields;
+        let strict_name = msg::proxy_key_strict_fields_name(cx, label.to_string());
         h_flex()
             .id(SharedString::from(format!("proxy-key-row-{index}")))
             .track_focus(&self.slot(&key_slot(&key.id), cx))
@@ -1186,6 +1205,37 @@ impl ProxySettingsView {
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(msg::proxy_key_auto_cache(cx)),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!(
+                            "proxy-key-strict-fields-{index}"
+                        )))
+                        // The widget is the node; see `serve_switch`.
+                        .probe_bounds(
+                            format!("settings/proxy/keys/{index}/strict-fields"),
+                            gpui::Role::Switch,
+                            strict_name.clone(),
+                        )
+                        .child(
+                            Switch::new(SharedString::from(format!(
+                                "proxy-key-strict-fields-switch-{index}"
+                            )))
+                            .accessibility_label(strict_name)
+                            .small()
+                            .checked(strict)
+                            .on_click(cx.listener(
+                                move |this, checked: &bool, _, cx| {
+                                    this.set_key_strict_fields(strict_key.clone(), *checked, cx);
+                                },
+                            )),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(msg::proxy_key_strict_fields(cx)),
                 )
                 .child(ghost_button_labeled(
                     SharedString::from(format!("proxy-key-revoke-{index}")),

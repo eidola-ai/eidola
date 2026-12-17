@@ -62,7 +62,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 
 - GUI owns DB lock and proxy/IPC listeners; CLI dials IPC and falls back to `new_for_command`.
 - IPC: typed verbs only (no raw-DB, trust-bundle, or engine-token verbs); reject id `0`/dups.
-- Proxy: space-free turn (bills + forensic rows only); header/body allowlists; no redirects.
+- Proxy: space-free turn (bills + forensic rows only); header/body allowlists; no redirects. An Eidola route's body is held to the gateway's request type before any spend (`proxy::contract`); a key drops or refuses unknown members (`strict_fields`), and a member no route honors is refused unless neutral.
 - Proxy strips `refunds`, settles in-band refunds across all four arms before recovery, keeps `ProxyLineage` in RAM.
 - Proxy admission counts work, not sockets: a `proxy::work::Ticket` rides the turn's own task until it settles; full shutdown drains via `AppCore::drain_proxy`.
 

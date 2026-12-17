@@ -89,15 +89,16 @@ pub enum AppError {
     #[error("config error: {refusal}")]
     ProxyRefused { refusal: crate::proxy::ProxyRefusal },
 
-    /// A proxied request its route's model does not render, or a thinking
-    /// setting it would not honor, refused before anything was issued, spent
-    /// or sent (`eidola_common::prompt_rules`, the rules its inference node
-    /// refuses by). Carries the member refused, which the proxy answers as
-    /// the error's `param`.
+    /// A proxied request refused before anything was issued, spent or sent:
+    /// a member its route would not honor or its reader would refuse, or one
+    /// its caller's key refuses (`proxy::contract`), or a prompt its route's
+    /// model does not render (`eidola_common::prompt_rules`, the rules its
+    /// inference node refuses by). Carries the member refused, which the
+    /// proxy answers as the error's `param`.
     #[cfg(feature = "desktop")]
     #[error("{refusal}")]
     UnsupportedRequest {
-        refusal: eidola_common::prompt_rules::Refusal,
+        refusal: crate::proxy::contract::RequestRefusal,
     },
 
     /// An HTTP request failed at the transport layer.

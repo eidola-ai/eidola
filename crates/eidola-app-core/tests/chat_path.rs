@@ -7838,13 +7838,13 @@ fn streamed_tool_calls_preserve_provider_specific_fields() {
             chat: ChatBehavior::ToolRoundsStreamingWithExtras(1),
             ..MockConfig::default()
         });
-        with_account(&core);
+        external_backend(&core, &mock.base_url);
         with_echo_tool(&core);
 
         let (tx, _rx_events) = tokio::sync::mpsc::unbounded_channel();
         let result = core
             .runtime()
-            .block_on(core.chat_stream("use the tool".into(), MODEL.into(), None, tx))
+            .block_on(core.chat_stream("use the tool".into(), "qwen3-8b@ext".into(), None, tx))
             .expect("streaming tool turn succeeds");
         assert_eq!(result.content, chat_harness::TOOL_FINAL_CONTENT);
 
@@ -7879,6 +7879,43 @@ fn streamed_tool_calls_preserve_provider_specific_fields() {
         assert!(
             call.get("index").is_none(),
             "the streaming framing key must not be replayed: {call}"
+        );
+    });
+}
+
+/// **On an Eidola route a replayed call carries only what the gateway's
+/// request type names**: the gateway refuses any other member, so a field the
+/// provider added is dropped before the follow-up is priced, and the follow-up
+/// is answered.
+#[test]
+fn an_eidola_route_replays_a_call_as_its_request_type_names_it() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ToolRoundsStreamingWithExtras(1),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        with_echo_tool(&core);
+
+        let (tx, _rx_events) = tokio::sync::mpsc::unbounded_channel();
+        let result = core
+            .runtime()
+            .block_on(core.chat_stream("use the tool".into(), MODEL.into(), None, tx))
+            .expect("streaming tool turn succeeds");
+        assert_eq!(result.content, chat_harness::TOOL_FINAL_CONTENT);
+        assert_eq!(mock.contract_refusals(), Vec::<String>::new());
+
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 2);
+        let msgs = bodies[1]["messages"].as_array().expect("messages");
+        let call = &msgs[msgs.len() - 2]["tool_calls"][0];
+        assert_eq!(
+            call,
+            &serde_json::json!({
+                "id": tool_call_id(1),
+                "type": "function",
+                "function": {"name": TOOL_NAME, "arguments": r#"{"text":"round-1"}"#},
+            })
         );
     });
 }

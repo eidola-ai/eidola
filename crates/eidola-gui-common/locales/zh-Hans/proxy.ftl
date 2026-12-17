@@ -43,6 +43,8 @@ proxy-key-revoke = 吊销
 proxy-key-revoke-name = 吊销名为 { $label } 的密钥
 proxy-key-auto-cache = 自动缓存
 proxy-key-auto-cache-name = 缓存 { $label } 未指明缓存密钥的请求
+proxy-key-strict-fields = 拒绝未知字段
+proxy-key-strict-fields-name = 拒绝 { $label } 发送 Eidola 不接受字段的请求
 
 proxy-key-minted = 现在就复制。Eidola 只保存了它的哈希，无法再次显示。
 proxy-key-copy = 复制

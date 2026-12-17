@@ -50,6 +50,19 @@ pub enum Key {
     Revoke {
         id: String,
     },
+    /// What a key's requests do with a member Eidola's request type does not
+    /// name: `flexible` drops it, `strict` refuses the request, naming it.
+    Fields {
+        id: String,
+        #[arg(value_enum)]
+        mode: Fields,
+    },
+}
+
+#[derive(Clone, clap::ValueEnum)]
+pub enum Fields {
+    Flexible,
+    Strict,
 }
 
 pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
@@ -60,9 +73,14 @@ pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
                     let keys: Vec<ProxyKeyInfo> = session.proxy(Control::Keys).await?;
                     for key in keys {
                         println!(
-                            "{}\t{}\t{}",
+                            "{}\t{}\t{}\t{}",
                             key.id,
                             if key.is_live() { "active" } else { "revoked" },
+                            if key.strict_fields {
+                                "strict"
+                            } else {
+                                "flexible"
+                            },
                             key.label
                         );
                     }
@@ -71,6 +89,18 @@ pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
                     let minted: MintedProxyKey =
                         session.proxy(Control::CreateKey { label }).await?;
                     println!("{}", minted.key);
+                }
+                Key::Fields { id, mode } => {
+                    let strict = matches!(mode, Fields::Strict);
+                    let wrote: bool = session.proxy(Control::KeyFields { id, strict }).await?;
+                    println!(
+                        "{}",
+                        if wrote {
+                            if strict { "strict" } else { "flexible" }
+                        } else {
+                            "no active key matched"
+                        }
+                    );
                 }
                 Key::Revoke { id } => {
                     let revoked: bool = session.proxy(Control::RevokeKey { id }).await?;

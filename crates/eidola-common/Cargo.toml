@@ -50,9 +50,20 @@ sha2 = { version = "0.11", optional = true }
 # through `hkdf`, the account service through `eidola-billing`),
 # `sha2 0.11` and `base64 0.23`.
 hmac = { version = "0.13", optional = true }
+# `chat_request`: the outer chat-completion request, one strict type read by
+# the gateway and the inference node and built and checked by app-core. Its
+# secret members (the prefix-cache key, the credentials' refund keys) are
+# scrubbed on drop. Optional, enabled only by those three, each of which
+# already depends on `serde` (derive), `zeroize 1` and `base64 0.23`.
+zeroize = { version = "1", optional = true }
+# The request's OpenAPI schema, derived beside it. Optional, enabled only by
+# the gateway, which publishes the schema and depends on `utoipa 6` itself.
+utoipa = { version = "6", optional = true }
 
 [features]
 deployment = ["dep:serde_yaml", "dep:serde", "dep:unsafe-libyaml", "dep:sha2"]
 spend-credentials = ["dep:base64", "dep:serde"]
 catalog = ["dep:toml", "dep:sha2", "dep:serde"]
 issuance-authorization = ["dep:hmac", "dep:sha2", "dep:base64"]
+chat-request = ["dep:serde", "dep:zeroize", "spend-credentials"]
+openapi = ["chat-request", "dep:utoipa"]

@@ -1495,6 +1495,10 @@ CREATE TABLE proxy_backend (
 -- default: a request that names a cache key is keyed whatever
 -- this says, and one that names none is unkeyed unless the
 -- reader turns this on for that tool.
+--
+-- `strict_fields` says what the proxy does with a member of a
+-- request that Eidola's request type does not name: drop it (0,
+-- the default) or refuse the request, naming the member (1).
 -- ============================================================
 CREATE TABLE proxy_key (
     id                 TEXT PRIMARY KEY,        -- UUIDv7
@@ -1506,6 +1510,9 @@ CREATE TABLE proxy_key (
     revoked_at         INTEGER,
     auto_prompt_cache  INTEGER NOT NULL DEFAULT 0 CHECK (
                            auto_prompt_cache IN (0, 1)
+                       ),
+    strict_fields      INTEGER NOT NULL DEFAULT 0 CHECK (
+                           strict_fields IN (0, 1)
                        )
 );
 

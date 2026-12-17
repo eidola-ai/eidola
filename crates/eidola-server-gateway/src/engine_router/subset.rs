@@ -1,163 +1,258 @@
-//! The node's accepted subset, checked before a request is routed to a node.
+//! The node's accepted subset, checked before any spend is verified.
 //!
-//! The gateway's public request type is wider than what an inference node
-//! (`eidola-server-engine`) accepts: `tool_choice: "required"` and named
-//! functions, a zero completion limit, long or many stop sequences, image
-//! parts, unknown keys on a text part, and sampling values the engine cannot
-//! define all parse here and are refused there. A request bound for a node is
-//! held to the node's rules first, so a publicly valid request the node would
-//! refuse is refused here, with the node's reason, and never forwarded.
-//!
-//! The rules that are a function of a parsed request are
-//! `eidola_common::engine_protocol`'s, the functions the node itself calls, so
-//! the two sides cannot drift. Two rules are mirrored, each with its source:
-//! the content-part shape (the node's `api::ContentPart` denies unknown keys
-//! on every variant, while the gateway's type ignores them, so the parts are
-//! read again from the request's bytes), and the sampling ranges
-//! (`eidola_engine::sampling::SamplingParams::new`).
+//! The gateway's request type is the node's (`eidola_common::chat_request`),
+//! but a node serves only part of what the type can say: text, `tool_choice`
+//! `auto` or `none`, its stop and sampling bounds, a continuation of a final
+//! message that can be continued, and the conversations its model's prompt
+//! format renders. Both rules are `eidola_common`'s, the functions the node
+//! itself refuses by ([`eidola_common::chat_request::check_subset`],
+//! [`eidola_common::prompt_rules::check`]), so the two sides cannot disagree,
+//! and the gateway applies them before it verifies a spend: a request refused
+//! here was never paid for, and cost the gateway no proof verification.
 //!
 //! Every refusal is a fixed message: nothing from the request is quoted, so
 //! the error is log-safe as well as client-facing.
 
-use eidola_common::engine_protocol::{
-    SubsetError, check_cached_prefix, check_continuation, check_max_completion_tokens,
-    check_request_json, check_stop, check_tool_call_arguments, check_tool_choice,
+use eidola_common::architecture::Architecture;
+use eidola_common::chat_request::{
+    ContentPart, ImageUrl, Message, MessageContent, Tool, ToolCall, check_subset,
 };
-use serde::Deserialize;
+use eidola_common::engine_protocol::check_request_json;
+use eidola_common::prompt_rules::{self, Conversation};
+use serde_json::Value;
 
 use crate::engine_trust::protocol::ValidatedRequest;
 use crate::error::ServerError;
-use crate::types::StopSequence;
 
 /// Refuse `request` unless an inference node accepts it.
 pub fn check(request: &ValidatedRequest) -> Result<(), ServerError> {
-    let parsed = request.request();
-    let refuse = |e: SubsetError| ServerError::BadRequest {
-        message: e.to_string(),
-    };
-    if parsed.messages.is_empty() {
-        return Err(refuse(SubsetError::EmptyMessages));
-    }
-    check_content_parts(request.raw())?;
-    check_max_completion_tokens(parsed.max_completion_tokens).map_err(refuse)?;
-    match &parsed.stop {
-        None => {}
-        Some(StopSequence::Single(s)) => check_stop(std::slice::from_ref(s)).map_err(refuse)?,
-        Some(StopSequence::Multiple(v)) => check_stop(v).map_err(refuse)?,
-    }
-    check_tool_choice(parsed.tool_choice.as_ref()).map_err(refuse)?;
-    check_continuation(
-        parsed
-            .continue_final_message
-            .as_ref()
-            .map(|c| c.to_value())
-            .as_ref(),
-        parsed.add_generation_prompt,
-        parsed.messages.last().map(|m| m.as_final()),
-    )
-    .map_err(refuse)?;
-    check_cached_prefix(
-        parsed.cached_prefix.map(|p| p.0),
-        parsed.cache_key.is_some(),
-    )
-    .map_err(refuse)?;
-    // The values string tool-call arguments encode count toward the body's cap, as
-    // the node counts them.
+    // The values string tool-call arguments encode count toward the body's
+    // cap, as the node counts them.
     let values = check_request_json(request.raw())
         .map_err(|e| ServerError::BadRequest {
             message: e.to_string(),
         })?
         .values;
-    check_tool_call_arguments(
-        values,
-        parsed
-            .messages
-            .iter()
-            .flat_map(|m| m.tool_calls.iter().flatten()),
-    )
-    .map_err(refuse)?;
-    check_sampling(parsed.temperature, parsed.top_p)
+    check_subset(request.request(), values)
+        .map(|_| ())
+        .map_err(|refusal| ServerError::BadRequest {
+            message: refusal.error.to_string(),
+        })
 }
 
-/// The engine's sampling ranges (`SamplingParams::new`): a temperature finite
-/// and at least 0, a `top_p` in (0, 1]. A JSON number too large for an `f32`
-/// parses to infinity, which the node refuses.
-fn check_sampling(temperature: Option<f32>, top_p: Option<f32>) -> Result<(), ServerError> {
-    if let Some(t) = temperature
-        && !(t.is_finite() && t >= 0.0)
-    {
-        return Err(ServerError::BadRequest {
-            message: "temperature must be finite and at least 0".to_string(),
-        });
+/// Refuse `request` unless a node serving `architecture` renders it
+/// ([`prompt_rules::check`]; [`prompt_rules::check_thinking`] has nothing to
+/// read: the request type takes no thinking setting).
+///
+/// The rules read the conversation as the node does: a member sent as an
+/// explicit `null` is not one left out, which the parsed request cannot tell
+/// apart, so which members each message sends, and which as `null`, is read
+/// from the bytes. Their values are the parsed request's own, **lent** to the
+/// rules (moved into the conversation they read and back), so the check holds
+/// no second copy of the conversation: a body is read before any spend is
+/// verified, within one read slot's memory
+/// (`eidola_common::engine_deployment::read_slot_bytes`; measured by
+/// `tests/parse_memory.rs`).
+pub fn check_prompt(
+    request: &mut ValidatedRequest,
+    architecture: Architecture,
+) -> Result<(), ServerError> {
+    #[derive(serde::Deserialize)]
+    struct Body {
+        messages: Vec<Members>,
     }
-    if let Some(p) = top_p
-        && !(p > 0.0 && p <= 1.0)
-    {
-        return Err(ServerError::BadRequest {
-            message: "top_p must be greater than 0 and at most 1".to_string(),
-        });
-    }
-    Ok(())
-}
-
-/// The messages as the node reads their content parts. Every other member is
-/// ignored here: the gateway's strict type already holds them to the node's
-/// shape.
-#[derive(Deserialize)]
-struct Body<'a> {
-    #[serde(borrow)]
-    messages: Vec<MessageContent<'a>>,
-}
-
-#[derive(Deserialize)]
-struct MessageContent<'a> {
-    #[serde(borrow, default)]
-    content: Option<&'a serde_json::value::RawValue>,
-}
-
-/// The node's content part, variant for variant, unknown keys denied on each.
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-enum NodeContentPart {
-    Text {
-        #[allow(dead_code)]
-        text: serde::de::IgnoredAny,
-    },
-    ImageUrl {
-        #[allow(dead_code)]
-        image_url: serde::de::IgnoredAny,
-    },
-}
-
-/// Text parts only, each exactly `{type, text}`. The node's template renders
-/// parts from the body as sent and reads an `image_url`, `image`, `audio` or
-/// `video` key on any part as multimodal content, so it refuses every key it
-/// does not name; the gateway's own type ignores such keys, so they are read
-/// here from the bytes that will be forwarded.
-fn check_content_parts(raw: &[u8]) -> Result<(), ServerError> {
     let unreadable = || ServerError::BadRequest {
-        message: "a content part may carry only \"type\" and \"text\"".to_string(),
+        message: "the request body could not be read".to_string(),
     };
-    let body: Body<'_> = serde_json::from_slice(raw).map_err(|_| unreadable())?;
-    for message in &body.messages {
-        let Some(content) = message.content else {
-            continue;
-        };
-        if !content.get().starts_with('[') {
-            continue;
+    let sent: Body = serde_json::from_slice(request.raw()).map_err(|_| unreadable())?;
+    let parsed = request.request_mut();
+    if sent.messages.len() != parsed.messages.len() {
+        return Err(unreadable());
+    }
+    let continuation = check_subset(parsed, 0)
+        .map_err(|refusal| ServerError::BadRequest {
+            message: refusal.error.to_string(),
+        })?
+        .continuation;
+    let stop = parsed
+        .stop
+        .as_ref()
+        .is_some_and(|s| !s.as_slice().is_empty());
+    let shown = parsed
+        .tool_choice
+        .as_ref()
+        .is_none_or(|c| c.0.as_str() != Some("none"));
+
+    let messages: Vec<Value> = parsed
+        .messages
+        .iter_mut()
+        .zip(&sent.messages)
+        .map(|(message, members)| lend_message(message, members))
+        .collect();
+    let tools = parsed
+        .tools
+        .take()
+        .map(|tools| Value::Array(tools.into_iter().map(|tool| tool.0).collect()));
+    let checked = prompt_rules::check(
+        architecture.prompt_format(),
+        &Conversation {
+            messages: &messages,
+            tools: tools.as_ref().filter(|_| shown),
+            stop,
+            continuation,
+        },
+    );
+    // Every member lent is returned before anything else is read.
+    for (message, value) in parsed.messages.iter_mut().zip(messages) {
+        return_message(message, value);
+    }
+    if let Some(Value::Array(tools)) = tools {
+        parsed.tools = Some(tools.into_iter().map(Tool).collect());
+    }
+    checked.map_err(|refusal| ServerError::BadRequest {
+        message: refusal.to_string(),
+    })
+}
+
+/// A message's members as the bytes send them: each name, and whether its
+/// value is `null`. Nothing of a value is kept.
+struct Members(Vec<(String, bool)>);
+
+impl<'de> serde::Deserialize<'de> for Members {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = Members;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a message")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Members, A::Error> {
+                let mut members = Vec::new();
+                while let Some(name) = map.next_key::<String>()? {
+                    let value = map.next_value::<Option<serde::de::IgnoredAny>>()?;
+                    members.push((name, value.is_none()));
+                }
+                Ok(Members(members))
+            }
         }
-        let parts: Vec<NodeContentPart> =
-            serde_json::from_str(content.get()).map_err(|_| unreadable())?;
-        if parts
-            .iter()
-            .any(|p| matches!(p, NodeContentPart::ImageUrl { .. }))
-        {
-            return Err(ServerError::BadRequest {
-                message: SubsetError::ImageContent.to_string(),
-            });
+        deserializer.deserialize_map(Visit)
+    }
+}
+
+/// `message`'s members moved into the object the bytes sent, `null` where
+/// they sent `null`.
+fn lend_message(message: &mut Message, members: &Members) -> Value {
+    let mut object = serde_json::Map::new();
+    for (name, null) in &members.0 {
+        let value = if *null {
+            Value::Null
+        } else {
+            match name.as_str() {
+                "role" => serde_json::to_value(message.role).unwrap_or(Value::Null),
+                "content" => message
+                    .content
+                    .take()
+                    .map_or(Value::Null, content_into_value),
+                "name" => message.name.take().map_or(Value::Null, Value::String),
+                "tool_calls" => message.tool_calls.take().map_or(Value::Null, |calls| {
+                    Value::Array(calls.into_iter().map(|call| call.0).collect())
+                }),
+                "tool_call_id" => message
+                    .tool_call_id
+                    .take()
+                    .map_or(Value::Null, Value::String),
+                "reasoning_content" => message
+                    .reasoning_content
+                    .take()
+                    .map_or(Value::Null, Value::String),
+                // The strict type names every member a message may send.
+                _ => Value::Null,
+            }
+        };
+        object.insert(name.clone(), value);
+    }
+    Value::Object(object)
+}
+
+/// What [`lend_message`] took from `message`, given back.
+fn return_message(message: &mut Message, value: Value) {
+    let Value::Object(object) = value else {
+        return;
+    };
+    for (name, value) in object {
+        let text = |value: Value| match value {
+            Value::String(text) => Some(text),
+            _ => None,
+        };
+        match name.as_str() {
+            "content" => message.content = content_from_value(value),
+            "name" => message.name = text(value),
+            "tool_calls" => {
+                if let Value::Array(calls) = value {
+                    message.tool_calls = Some(calls.into_iter().map(ToolCall).collect());
+                }
+            }
+            "tool_call_id" => message.tool_call_id = text(value),
+            "reasoning_content" => message.reasoning_content = text(value),
+            _ => {}
         }
     }
-    Ok(())
+}
+
+fn content_into_value(content: MessageContent) -> Value {
+    match content {
+        MessageContent::Text(text) => Value::String(text),
+        MessageContent::Parts(parts) => Value::Array(
+            parts
+                .into_iter()
+                .map(|part| match part {
+                    ContentPart::Text { text } => {
+                        let mut object = serde_json::Map::new();
+                        object.insert("type".into(), Value::String("text".into()));
+                        object.insert("text".into(), Value::String(text));
+                        Value::Object(object)
+                    }
+                    image => serde_json::to_value(image).unwrap_or(Value::Null),
+                })
+                .collect(),
+        ),
+    }
+}
+
+fn content_from_value(value: Value) -> Option<MessageContent> {
+    match value {
+        Value::String(text) => Some(MessageContent::Text(text)),
+        Value::Array(parts) => Some(MessageContent::Parts(
+            parts
+                .into_iter()
+                .filter_map(|part| {
+                    let Value::Object(mut object) = part else {
+                        return None;
+                    };
+                    let text = |value: Option<Value>| match value {
+                        Some(Value::String(text)) => Some(text),
+                        _ => None,
+                    };
+                    if object.get("type").and_then(Value::as_str) == Some("text") {
+                        return text(object.remove("text")).map(|text| ContentPart::Text { text });
+                    }
+                    let Some(Value::Object(mut image)) = object.remove("image_url") else {
+                        return None;
+                    };
+                    Some(ContentPart::ImageUrl {
+                        image_url: ImageUrl {
+                            url: text(image.remove("url"))?,
+                            detail: text(image.remove("detail")),
+                        },
+                    })
+                })
+                .collect(),
+        )),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -200,9 +295,9 @@ mod tests {
                 "text only",
             ),
             (
-                "",
-                r#"[{"type":"text","text":"a","image":"x"}]"#,
-                "only \"type\" and \"text\"",
+                r#","tools":[{"type":"function","function":{"name":"f","strict":true}}]"#,
+                r#""hi""#,
+                "structured outputs",
             ),
         ];
         for (extra, content, reason) in cases {
@@ -286,15 +381,82 @@ mod tests {
         assert!(check(&request(&at_cap, r#""hi""#)).is_ok());
     }
 
+    /// A key a part does not name never reaches the subset: the type refuses
+    /// it, before anything else reads the request.
+    #[test]
+    fn a_part_with_an_unknown_key_is_refused_by_the_type() {
+        let text = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"a","image":"x"}]}]}"#;
+        assert!(ValidatedRequest::from_bytes(bytes::Bytes::from(text)).is_err());
+    }
+
     /// A refusal never quotes the request.
     #[test]
     fn a_refusal_quotes_nothing_from_the_request() {
         let secret = "do-not-echo-this";
         let request = request(
-            "",
-            &format!(r#"[{{"type":"text","text":"{secret}","{secret}":1}}]"#),
+            &format!(
+                r#","tools":[{{"type":"function","function":{{"name":"{secret}","strict":true}}}}]"#
+            ),
+            &format!(r#"[{{"type":"image_url","image_url":{{"url":"{secret}"}}}}]"#),
         );
         assert!(!refusal(&request).contains(secret));
         assert!(!check(&request).unwrap_err().to_string().contains(secret));
+    }
+
+    /// A conversation the model's prompt format does not render is refused,
+    /// with the format's reason, and one it renders passes.
+    #[test]
+    fn what_the_format_refuses_is_refused() {
+        let mut later_system = request(
+            "",
+            r#""hi"},{"role":"system","content":"later"},{"role":"user","content":"again""#,
+        );
+        let message = match check_prompt(&mut later_system, Architecture::Qwen35Dense2B) {
+            Err(ServerError::BadRequest { message }) => message,
+            other => panic!("{other:?}"),
+        };
+        assert!(message.contains("system message only first"), "{message}");
+        assert!(check_prompt(&mut request("", r#""hi""#), Architecture::Qwen35Dense2B).is_ok());
+        let mut stop = request(r#","stop":"x""#, r#""hi""#);
+        assert!(check_prompt(&mut stop, Architecture::Qwen4Moe35BA3B).is_err());
+        assert!(check_prompt(&mut stop, Architecture::Qwen35Dense2B).is_ok());
+    }
+
+    /// What the rules read is the request's own members, lent and given
+    /// back: the request reads as it did, whatever they decide, and a member
+    /// sent as `null` reaches them as `null`.
+    #[test]
+    fn the_rules_are_lent_the_request_and_give_it_back() {
+        let body = r#"{"model":"m","messages":[
+            {"role":"system","content":"s","name":"n"},
+            {"role":"user","content":[{"type":"text","text":"q"}]},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"c","type":"function","function":{"name":"f","arguments":"{\"a\":1}"}}]},
+            {"role":"tool","tool_call_id":"c","content":"r"},
+            {"role":"user","content":null},
+            {"role":"assistant","content":"so","reasoning_content":"far"}],
+            "tools":[{"type":"function","function":{"name":"f","parameters":{"b":null}}}],
+            "add_generation_prompt":false,"continue_final_message":"content"}"#;
+        for architecture in Architecture::ALL {
+            let mut validated =
+                ValidatedRequest::from_bytes(bytes::Bytes::from(body)).expect("the type reads it");
+            let before = serde_json::to_string(validated.request()).unwrap();
+            let _ = check_prompt(&mut validated, architecture);
+            assert_eq!(serde_json::to_string(validated.request()).unwrap(), before);
+        }
+        // `content: null` on a user message is refused by a format that
+        // takes none, and an absent one is not.
+        let null = request("", "null");
+        let absent = ValidatedRequest::from_bytes(bytes::Bytes::from(
+            r#"{"model":"m","messages":[{"role":"user"}]}"#,
+        ))
+        .unwrap();
+        let refused = |mut r: ValidatedRequest| {
+            Architecture::ALL
+                .into_iter()
+                .filter(|a| check_prompt(&mut r, *a).is_err())
+                .count()
+        };
+        assert!(refused(null) > refused(absent));
     }
 }

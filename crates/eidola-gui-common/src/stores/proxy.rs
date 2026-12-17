@@ -65,6 +65,8 @@ pub enum ProxyOp {
     Revoke(String),
     /// One key's "cache automatically" switch.
     AutoCache(String),
+    /// One key's "refuse unknown fields" switch.
+    StrictFields(String),
 }
 
 /// What one settings write assigns — and, read back from a snapshot, what that
@@ -170,11 +172,11 @@ pub struct ProxyStore {
     /// superseded write in the chain lands accepted, and restored when the
     /// chain's current write is refused. See [`Self::settle_settings`].
     restore: HashMap<ProxyOp, SettingsEdit>,
-    /// **The same, for each key's "cache automatically" switch**: what the
-    /// database is known to hold for that key's flag, present exactly while a
-    /// chain of writes to it is in flight. See
-    /// [`Self::set_key_auto_prompt_cache`].
-    key_restore: HashMap<String, bool>,
+    /// **The same, for each key's switches** ([`ProxyOp::AutoCache`],
+    /// [`ProxyOp::StrictFields`]): what the database is known to hold for
+    /// that key's flag, present exactly while a chain of writes to it is in
+    /// flight. See [`Self::set_key_auto_prompt_cache`].
+    key_restore: HashMap<ProxyOp, bool>,
     /// Why the listener is not running, when the reader asked for it to be.
     /// Separate from `op_errors` because the write succeeded — what failed is
     /// the socket, and the two want different words. Typed for the same
@@ -325,7 +327,9 @@ impl ProxyStore {
     ) {
         self.op_errors.retain(|op, _| match op {
             ProxyOp::Backend(id) => backends.is_none_or(|ids| ids.contains(id)),
-            ProxyOp::Revoke(id) | ProxyOp::AutoCache(id) => keys.is_none_or(|ids| ids.contains(id)),
+            ProxyOp::Revoke(id) | ProxyOp::AutoCache(id) | ProxyOp::StrictFields(id) => {
+                keys.is_none_or(|ids| ids.contains(id))
+            }
             _ => true,
         });
     }
@@ -648,15 +652,9 @@ impl ProxyStore {
     /// followed by a failed read never leaves a value on screen the database
     /// refused.
     pub fn set_key_auto_prompt_cache(&mut self, id: String, on: bool, cx: &mut Context<Self>) {
-        let op = ProxyOp::AutoCache(id.clone());
-        if let Some(current) = self.key_auto_prompt_cache(&id) {
-            self.key_restore.entry(id.clone()).or_insert(current);
-        }
-        self.set_key_flag(&id, on);
-        let landed_id = id.clone();
-        let landed = op.clone();
-        self.start_op(
-            op,
+        self.set_key_switch(
+            ProxyOp::AutoCache(id.clone()),
+            on,
             cx,
             move |core| async move {
                 bridge(core, move |c| async move {
@@ -664,40 +662,88 @@ impl ProxyStore {
                 })
                 .await
             },
-            move |this, landing, result, _cx| match (landing, result) {
-                (Landing::Superseded, Ok(_)) => {
-                    this.key_restore.insert(landed_id, on);
-                }
-                (Landing::Superseded, Err(_)) => {}
-                (Landing::Current, Ok(_)) => {
-                    this.key_restore.remove(&landed_id);
-                }
-                (Landing::Current, Err(e)) => {
-                    if let Some(confirmed) = this.key_restore.remove(&landed_id) {
-                        this.set_key_flag(&landed_id, confirmed);
-                    }
-                    this.op_errors.insert(landed, e);
-                }
+        );
+    }
+
+    /// Set whether a key's requests are refused for a member Eidola's request
+    /// type does not name (`strict`), or sent without it. The same row rules
+    /// as [`Self::set_key_auto_prompt_cache`].
+    pub fn set_key_strict_fields(&mut self, id: String, strict: bool, cx: &mut Context<Self>) {
+        self.set_key_switch(
+            ProxyOp::StrictFields(id.clone()),
+            strict,
+            cx,
+            move |core| async move {
+                bridge(core, move |c| async move {
+                    c.set_proxy_key_strict_fields(id, strict).await
+                })
+                .await
             },
         );
     }
 
-    /// A key's flag as the cached listing holds it.
-    fn key_auto_prompt_cache(&self, id: &str) -> Option<bool> {
-        self.keys
-            .value()?
-            .iter()
-            .find(|key| key.id == id)
-            .map(|key| key.auto_prompt_cache)
+    /// One key switch's write ([`Self::set_key_auto_prompt_cache`]): the row
+    /// advances as it leaves, and a refused write takes it back to what the
+    /// database is known to hold.
+    fn set_key_switch<Fut>(
+        &mut self,
+        op: ProxyOp,
+        on: bool,
+        cx: &mut Context<Self>,
+        write: impl FnOnce(Arc<AppCore>) -> Fut + 'static,
+    ) where
+        Fut: std::future::Future<Output = Result<bool, AppError>> + 'static,
+    {
+        if let Some(current) = self.key_flag(&op) {
+            self.key_restore.entry(op.clone()).or_insert(current);
+        }
+        self.set_key_flag(&op, on);
+        let landed = op.clone();
+        self.start_op(op, cx, write, move |this, landing, result, _cx| {
+            match (landing, result) {
+                (Landing::Superseded, Ok(_)) => {
+                    this.key_restore.insert(landed, on);
+                }
+                (Landing::Superseded, Err(_)) => {}
+                (Landing::Current, Ok(_)) => {
+                    this.key_restore.remove(&landed);
+                }
+                (Landing::Current, Err(e)) => {
+                    if let Some(confirmed) = this.key_restore.remove(&landed) {
+                        this.set_key_flag(&landed, confirmed);
+                    }
+                    this.op_errors.insert(landed, e);
+                }
+            }
+        });
     }
 
-    fn set_key_flag(&mut self, id: &str, on: bool) {
+    /// A key's flag, named by its switch's op, as the cached listing holds
+    /// it.
+    fn key_flag(&self, op: &ProxyOp) -> Option<bool> {
+        let (ProxyOp::AutoCache(id) | ProxyOp::StrictFields(id)) = op else {
+            return None;
+        };
+        let key = self.keys.value()?.iter().find(|key| &key.id == id)?;
+        Some(match op {
+            ProxyOp::StrictFields(_) => key.strict_fields,
+            _ => key.auto_prompt_cache,
+        })
+    }
+
+    fn set_key_flag(&mut self, op: &ProxyOp, on: bool) {
+        let (ProxyOp::AutoCache(id) | ProxyOp::StrictFields(id)) = op else {
+            return;
+        };
         if let Some(key) = self
             .keys
             .value_mut()
-            .and_then(|keys| keys.iter_mut().find(|key| key.id == id))
+            .and_then(|keys| keys.iter_mut().find(|key| &key.id == id))
         {
-            key.auto_prompt_cache = on;
+            match op {
+                ProxyOp::StrictFields(_) => key.strict_fields = on,
+                _ => key.auto_prompt_cache = on,
+            }
         }
     }
 

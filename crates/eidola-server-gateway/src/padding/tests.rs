@@ -754,7 +754,7 @@ async fn every_refusal_on_the_router_is_padded_and_echoes_nothing() {
     async fn chat(
         crate::handlers::ChatRequest(validated, _): crate::handlers::ChatRequest,
     ) -> Result<&'static str, crate::error::ServerError> {
-        crate::auth::presented_spend(&validated.request().credentials.0)?;
+        crate::auth::presented_spend(validated.request().credentials())?;
         Ok("ok")
     }
     async fn body_only(

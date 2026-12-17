@@ -7,298 +7,11 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-/// A chat completion request.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ChatCompletionRequest {
-    /// ID of the model to use.
-    pub model: String,
-
-    /// A list of messages comprising the conversation.
-    pub messages: Vec<Message>,
-
-    /// The maximum number of completion tokens to generate.
-    #[serde(default)]
-    pub max_completion_tokens: Option<u32>,
-
-    /// Sampling temperature between 0 and 2.
-    #[serde(default)]
-    pub temperature: Option<f32>,
-
-    /// Nucleus sampling parameter.
-    #[serde(default)]
-    pub top_p: Option<f32>,
-
-    /// Whether to stream the response. Must be `true`: every chat answer is
-    /// a stream, and a request without it is refused before anything is
-    /// spent. A client that reads one whole answer assembles it from the
-    /// stream.
-    #[serde(default)]
-    pub stream: bool,
-
-    /// Streaming options. The OpenAI-compatible field; we accept it for
-    /// API parity with clients that already set it (e.g. an SDK setting
-    /// `include_usage: true` to capture token counts in the final chunk).
-    /// Note: the server sets `include_usage` to `true` before forwarding
-    /// upstream, and the final usage chunk reaches the client whatever it
-    /// asked: usage is required for accurate per-token refunds and isn't a
-    /// client choice.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_options: Option<StreamOptions>,
-
-    /// Up to 4 sequences where the API will stop generating.
-    #[serde(default)]
-    pub stop: Option<StopSequence>,
-
-    /// Tool (function) definitions the model may call.
-    ///
-    /// **Opaque pass-through.** Each entry is forwarded upstream verbatim:
-    /// the server never executes a tool and has no reason to understand the
-    /// JSON Schema inside `function.parameters`, while modelling it would
-    /// mean rejecting (via this struct's `deny_unknown_fields`) every
-    /// provider extension a client legitimately sends. Keeping the entries
-    /// as raw `Value`s is also what lets the pricing contract measure
-    /// exactly the bytes that go on the wire — see
-    /// `handlers::chargeable_prompt_tokens_for`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tools: Option<Vec<serde_json::Value>>,
-
-    /// How the model should choose among `tools` (`"none"` / `"auto"` /
-    /// `"required"`, or a `{"type":"function", …}` object). Opaque
-    /// pass-through for the same reason as [`Self::tools`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_choice: Option<serde_json::Value>,
-
-    /// Whether the prompt ends with the header of a new assistant turn. Omit
-    /// it, or send `false` with `continue_final_message` (vLLM's convention:
-    /// its default is `true`, and it refuses the two together).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub add_generation_prompt: Option<bool>,
-
-    /// Continue the final assistant message instead of answering it: the
-    /// prompt ends inside that message, so the model resumes exactly where it
-    /// stopped. `true` (or `"content"`) continues its `content`;
-    /// `"reasoning_content"` continues its `reasoning_content`, for a message
-    /// that stopped before any answer. The members and their meaning are
-    /// vLLM's and SGLang's, and the field name is `transformers`'
-    /// `apply_chat_template` argument; the rules are
-    /// `eidola_common::engine_protocol::check_continuation`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub continue_final_message: Option<ContinueFinalMessage>,
-
-    /// The client's prefix-cache key: 32 bytes, base64url without padding
-    /// (`eidola_common::engine_protocol`). The engine scopes prefix-cache
-    /// reuse to requests carrying the same key; without one, nothing a
-    /// request computes is reused by any other.
-    ///
-    /// **Secret, and never serialized.** It is held decoded in a
-    /// scrubbed-on-drop buffer, prints redacted, and `Serialize` skips it, so
-    /// no re-serialization of a request (the pricing walk's, say) can carry
-    /// it anywhere. The one writer is
-    /// `engine_trust::protocol::engine_request_body`.
-    // `skip_serializing_if` with a predicate that always skips, rather than
-    // `skip_serializing`, so the OpenAPI schema (which drops a
-    // `skip_serializing` field) still documents the field clients may send.
-    #[serde(default, skip_serializing_if = "never_serialized")]
-    #[schema(value_type = Option<String>, min_length = 43, max_length = 43, pattern = "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$")]
-    pub cache_key: Option<CacheKey>,
-
-    /// The anonymous credits paying for this request: one element per spend
-    /// (one, or two: a drain and a fill), each an ACT Token and its refund
-    /// recovery key (`eidola_common::spend_credentials`), in the order the
-    /// charge is consumed from them. Required; a request without it is
-    /// refused before anything is recorded, as is one that carries a
-    /// credential in a header instead.
-    ///
-    /// **Secret, and never serialized**, like `cache_key`: it prints
-    /// redacted, `Serialize` skips it, and the body forwarded to an engine
-    /// leaves it out (`engine_trust::protocol::engine_request_body`).
-    #[serde(default, skip_serializing_if = "never_serialized")]
-    #[schema(value_type = Vec<SpendCredential>, min_items = 1, max_items = 2)]
-    pub credentials: Credentials,
-
-    /// The prompt's declared cached prefix (`eidola_common::engine_protocol::
-    /// CachedPrefix`): its first `cached_tokens` tokens are in the engine's
-    /// prefix cache under this request's `cache_key`, and it has at most
-    /// `new_tokens` after them. The cached part is priced by this declaration;
-    /// new tokens are held at the budget and charged at reported usage within
-    /// it. Tier selection uses the reported total capped at cached plus new.
-    /// The engine refuses it before computing anything unless both hold (`409`,
-    /// `cached_prefix_missing` or `prompt_budget_exceeded`). It needs a
-    /// `cache_key`, at least one cached token, and a model that sells a
-    /// cached rate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schema(value_type = Option<CachedPrefix>)]
-    pub cached_prefix: Option<CachedPrefixMember>,
-}
-
-/// A request's `cached_prefix` member, read by the shared rule
-/// (`eidola_common::engine_protocol::CachedPrefix::from_value`): an object of
-/// exactly `cached_tokens` and `new_tokens`, each an integer that fits `u32`.
-/// Anything else is refused at deserialization with a fixed message.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CachedPrefixMember(pub eidola_common::engine_protocol::CachedPrefix);
-
-impl Serialize for CachedPrefixMember {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.to_value().serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for CachedPrefixMember {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(d)?;
-        eidola_common::engine_protocol::CachedPrefix::from_value(&value)
-            .map(Self)
-            .ok_or_else(|| {
-                serde::de::Error::custom(
-                    "cached_prefix must be {\"cached_tokens\": <u32>, \"new_tokens\": <u32>}",
-                )
-            })
-    }
-}
-
-/// A request's declared cached prefix (the member [`CachedPrefixMember`]
-/// reads): exactly these two members.
-#[derive(ToSchema)]
-#[allow(dead_code)]
-pub struct CachedPrefix {
-    /// Leading prompt tokens held in the prefix cache under the request's
-    /// `cache_key`. At least 1.
-    #[schema(minimum = 1)]
-    pub cached_tokens: u32,
-    /// The most prompt tokens the request may have after them.
-    pub new_tokens: u32,
-}
-
-/// The `skip_serializing_if` predicate of a member that is never serialized.
-fn never_serialized<T>(_: &T) -> bool {
-    true
-}
-
-/// A request body's `credentials` member, as it arrived: each element held to
-/// its strict shape (`eidola_common::spend_credentials::CredentialWire`),
-/// its values decoded only by `auth::presented_spends`.
-#[derive(Clone, Default, Deserialize)]
-#[serde(transparent)]
-pub struct Credentials(pub Vec<eidola_common::spend_credentials::CredentialWire>);
-
-impl std::fmt::Debug for Credentials {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Credentials(<{} redacted>)", self.0.len())
-    }
-}
-
-/// Refuses, always: a request's `credentials` are skipped when the request
-/// serializes, and this impl exists only because that skip is spelled as a
-/// predicate. Nothing may serialize a credential by accident.
-impl Serialize for Credentials {
-    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-        Err(serde::ser::Error::custom(
-            "credentials are never serialized",
-        ))
-    }
-}
-
-/// One element of a request body's `credentials` member, as documented.
-#[derive(ToSchema)]
-#[allow(dead_code)]
-pub struct SpendCredential {
-    /// One ACT Token (`token_type`, `challenge_digest`, `issuer_key_id`, the
-    /// encoded spend proof) as base64url with padding: the one spelling, so a
-    /// value that does not re-encode to itself is refused.
-    #[schema(pattern = "^[A-Za-z0-9_-]*={0,2}$")]
-    pub token: String,
-    /// The spend's refund recovery key: exactly 64 lowercase hex digits. The
-    /// stored copy of the spend's refund is sealed under it, and recovery
-    /// must present it again.
-    #[schema(min_length = 64, max_length = 64, pattern = "^[0-9a-f]{64}$")]
-    pub refund_key: String,
-}
-
-/// What `continue_final_message` may carry: a flag, or the name of the final
-/// message's field to continue.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-#[serde(untagged)]
-pub enum ContinueFinalMessage {
-    Flag(bool),
-    Field(String),
-}
-
-impl ContinueFinalMessage {
-    /// The member as the shared continuation rule reads it.
-    pub fn to_value(&self) -> serde_json::Value {
-        match self {
-            ContinueFinalMessage::Flag(b) => serde_json::Value::Bool(*b),
-            ContinueFinalMessage::Field(s) => serde_json::Value::String(s.clone()),
-        }
-    }
-}
-
-/// A client's decoded prefix-cache key.
-///
-/// Deserialized from its wire text, which must satisfy
-/// `eidola_common::engine_protocol::is_cache_key_text`; the text is scrubbed
-/// once decoded, and a refusal names the rule, never the value. Copies out of
-/// reach here: the request body's bytes in the HTTP stack's buffers, and
-/// `serde_json`'s scratch buffer when the JSON string uses escapes.
-#[derive(Clone)]
-pub struct CacheKey(Box<zeroize::Zeroizing<[u8; eidola_common::engine_protocol::CACHE_KEY_BYTES]>>);
-
-impl CacheKey {
-    /// The key's bytes.
-    pub fn as_bytes(&self) -> &[u8; eidola_common::engine_protocol::CACHE_KEY_BYTES] {
-        &self.0
-    }
-
-    /// A key from its bytes, for tests of what consumes one.
-    #[cfg(test)]
-    pub(crate) fn from_bytes(bytes: [u8; eidola_common::engine_protocol::CACHE_KEY_BYTES]) -> Self {
-        Self(Box::new(zeroize::Zeroizing::new(bytes)))
-    }
-}
-
-impl std::fmt::Debug for CacheKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CacheKey(<redacted>)")
-    }
-}
-
-/// Refuses, always: a request's `cache_key` is skipped when the request
-/// serializes, and this impl exists only because that skip is spelled as a
-/// predicate. Nothing may serialize a key by accident.
-impl Serialize for CacheKey {
-    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
-        Err(serde::ser::Error::custom("a cache key is never serialized"))
-    }
-}
-
-impl<'de> Deserialize<'de> for CacheKey {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        use base64::Engine as _;
-        use eidola_common::engine_protocol::{CACHE_KEY_BYTES, is_cache_key_text};
-
-        let text = zeroize::Zeroizing::new(String::deserialize(d)?);
-        if !is_cache_key_text(&text) {
-            return Err(serde::de::Error::custom(
-                "cache_key must be 32 bytes, base64url without padding",
-            ));
-        }
-        let mut key = Box::new(zeroize::Zeroizing::new([0u8; CACHE_KEY_BYTES]));
-        // The decoder wants room for its length estimate; the slack is
-        // scrubbed with the buffer.
-        let mut buf = zeroize::Zeroizing::new([0u8; CACHE_KEY_BYTES + 3]);
-        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode_slice(text.as_bytes(), &mut buf[..]);
-        if decoded != Ok(CACHE_KEY_BYTES) {
-            return Err(serde::de::Error::custom(
-                "cache_key must be 32 bytes, base64url without padding",
-            ));
-        }
-        key.copy_from_slice(&buf[..CACHE_KEY_BYTES]);
-        Ok(Self(key))
-    }
-}
+pub use eidola_common::chat_request::{
+    CacheKey, CachedPrefixMember, ChatCompletionRequest, ContentPart, ContinueFinalMessage,
+    Credentials, ImageUrl, Message, MessageContent, Role, StopSequence, StreamOptions, Tool,
+    ToolCall, ToolChoice,
+};
 
 /// Deserialize a real client body through the server's strict request type.
 ///
@@ -311,173 +24,6 @@ pub fn test_chat_completion_request_is_accepted(
     body: serde_json::Value,
 ) -> Result<(), serde_json::Error> {
     serde_json::from_value::<ChatCompletionRequest>(body).map(|_| ())
-}
-
-/// OpenAI-compatible streaming options.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct StreamOptions {
-    /// Include token-usage statistics in the final stream chunk. The
-    /// server forces this on for upstream calls so it can compute
-    /// accurate refunds; the field exists here only to round-trip
-    /// honest clients.
-    #[serde(default)]
-    pub include_usage: bool,
-}
-
-/// Stop sequence can be a single string or array of strings.
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-#[serde(untagged)]
-pub enum StopSequence {
-    Single(String),
-    Multiple(Vec<String>),
-}
-
-impl StopSequence {
-    pub fn into_vec(self) -> Vec<String> {
-        match self {
-            StopSequence::Single(s) => vec![s],
-            StopSequence::Multiple(v) => v,
-        }
-    }
-}
-
-/// A message in the conversation.
-#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Message {
-    /// The role of the message author.
-    pub role: Role,
-
-    /// The content of the message.
-    ///
-    /// Nullable since tool calling: an assistant message that only called
-    /// tools carries `"content": null`. The key is deliberately **always
-    /// serialized** (no `skip_serializing_if`) — several chat templates
-    /// require it to exist, and clients send the explicit `null` for that
-    /// reason, so dropping it on the way upstream would change the request.
-    #[serde(default)]
-    pub content: Option<MessageContent>,
-
-    /// An optional name for the participant.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-
-    /// Tool calls the assistant made, replayed by the client verbatim on the
-    /// follow-up request.
-    ///
-    /// **Opaque pass-through**, like [`ChatCompletionRequest::tools`]: the
-    /// client is required to replay the call objects it received
-    /// unchanged (ids and any provider extension fields intact), so the
-    /// server must not normalize them through a narrower struct.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_calls: Option<Vec<serde_json::Value>>,
-
-    /// The id of the tool call this message answers (`role: "tool"` only).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<String>,
-
-    /// An assistant message's reasoning, which the model's chat template
-    /// renders before its content: what a continuation of a message that
-    /// stopped mid-reasoning carries, and charged as prompt text
-    /// (`eidola_common::prompt_charge`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_content: Option<String>,
-}
-
-impl Message {
-    /// This message as the continuation rule reads a final message.
-    pub fn as_final(&self) -> eidola_common::engine_protocol::FinalMessage<'_> {
-        use eidola_common::engine_protocol::{FinalContent, FinalMessage};
-        FinalMessage {
-            is_assistant: self.role == Role::Assistant,
-            content: match &self.content {
-                None => FinalContent::Absent,
-                Some(MessageContent::Text(text)) => FinalContent::Text(text),
-                Some(MessageContent::Parts(_)) => FinalContent::Parts,
-            },
-            has_tool_calls: self.tool_calls.as_ref().is_some_and(|c| !c.is_empty()),
-            reasoning_content: self.reasoning_content.as_deref(),
-        }
-    }
-
-    /// UTF-8 byte length of the message's text content — 0 when the content
-    /// is absent or `null` (an assistant message that only called tools).
-    pub fn content_byte_len(&self) -> usize {
-        self.content.as_ref().map(|c| c.byte_len()).unwrap_or(0)
-    }
-}
-
-/// The role of a message author.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, ToSchema)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    System,
-    User,
-    Assistant,
-    /// The result of a tool call, keyed by `tool_call_id`.
-    Tool,
-}
-
-/// Message content can be a simple string or array of content parts (for multimodal).
-#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
-#[serde(untagged)]
-pub enum MessageContent {
-    Text(String),
-    Parts(Vec<ContentPart>),
-}
-
-impl MessageContent {
-    /// Extract plain text from the content.
-    pub fn as_text(&self) -> Option<&str> {
-        match self {
-            MessageContent::Text(s) => Some(s),
-            MessageContent::Parts(parts) => {
-                // Return first text part if any
-                parts.iter().find_map(|p| match p {
-                    ContentPart::Text { text } => Some(text.as_str()),
-                    _ => None,
-                })
-            }
-        }
-    }
-
-    /// Total byte length of all text content (for token estimation).
-    pub fn byte_len(&self) -> usize {
-        match self {
-            MessageContent::Text(s) => s.len(),
-            MessageContent::Parts(parts) => parts
-                .iter()
-                .map(|p| match p {
-                    ContentPart::Text { text } => text.len(),
-                    ContentPart::ImageUrl { .. } => 0,
-                })
-                .sum(),
-        }
-    }
-}
-
-/// A content part within a multimodal message.
-#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ContentPart {
-    /// Text content.
-    Text { text: String },
-
-    /// Image content via URL.
-    ImageUrl { image_url: ImageUrl },
-}
-
-/// An image URL reference.
-#[derive(Debug, Clone, Deserialize, Serialize, ToSchema)]
-#[serde(deny_unknown_fields)]
-pub struct ImageUrl {
-    /// The URL of the image, or a base64-encoded data URI.
-    pub url: String,
-
-    /// Optional detail level for the image.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
 }
 
 /// The reason the model stopped generating.
@@ -1118,30 +664,6 @@ mod tests {
     }
 
     #[test]
-    fn test_message_content_as_text() {
-        let text_content = MessageContent::Text("Hello".to_string());
-        assert_eq!(text_content.as_text(), Some("Hello"));
-
-        let parts_content = MessageContent::Parts(vec![
-            ContentPart::Text {
-                text: "First".to_string(),
-            },
-            ContentPart::Text {
-                text: "Second".to_string(),
-            },
-        ]);
-        assert_eq!(parts_content.as_text(), Some("First")); // Returns first text
-
-        let image_only = MessageContent::Parts(vec![ContentPart::ImageUrl {
-            image_url: ImageUrl {
-                url: "https://example.com".to_string(),
-                detail: None,
-            },
-        }]);
-        assert_eq!(image_only.as_text(), None);
-    }
-
-    #[test]
     fn test_serialize_chunk() {
         let chunk = ChatCompletionChunk {
             id: "chatcmpl-123".to_string(),
@@ -1205,7 +727,6 @@ mod tests {
                 "tool_calls": [{
                     "id": "call_1",
                     "type": "function",
-                    "provider_extra": {"trace": "abc"},
                     "function": {"name": "calc", "arguments": "{\"expr\":\"2+2\"}"}
                 }]
             }),
@@ -1362,9 +883,9 @@ mod tests {
         "messages": [
             {"role": "user", "content": "what is 2+2?"},
             {"role": "assistant", "content": null, "tool_calls": [
-                {"id": "call_1", "type": "function", "index": 0,
+                {"id": "call_1", "type": "function",
                  "function": {"name": "calc", "arguments": "{\"expr\":\"2+2\"}"},
-                 "provider_extra": {"trace": "abc"}}
+                 "namespace": null}
             ]},
             {"role": "tool", "tool_call_id": "call_1", "content": "4"}
         ],
@@ -1390,8 +911,8 @@ mod tests {
         assert!(assistant.content.is_none());
         assert_eq!(assistant.content_byte_len(), 0);
         let calls = assistant.tool_calls.as_ref().expect("tool_calls parsed");
-        assert_eq!(calls[0]["id"], "call_1");
-        assert_eq!(calls[0]["function"]["name"], "calc");
+        assert_eq!(calls[0].0["id"], "call_1");
+        assert_eq!(calls[0].0["function"]["name"], "calc");
 
         // Tool result message.
         let tool = &request.messages[2];
@@ -1401,7 +922,7 @@ mod tests {
 
         // Request-level tool advertisement.
         assert_eq!(request.tools.as_ref().unwrap().len(), 1);
-        assert_eq!(request.tool_choice.as_ref().unwrap(), "auto");
+        assert_eq!(request.tool_choice.as_ref().unwrap().0, "auto");
     }
 
     #[test]
@@ -1413,8 +934,8 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&request).unwrap()).unwrap();
         let original: serde_json::Value = serde_json::from_str(TOOL_REQUEST).unwrap();
 
-        // Opaque pass-through: provider extension fields and the streaming
-        // `index` key inside a call object survive the proxy.
+        // A call object is forwarded as it arrived, its explicit `null`s
+        // included: what is forwarded is what was priced.
         assert_eq!(
             forwarded["messages"][1]["tool_calls"], original["messages"][1]["tool_calls"],
             "tool_calls must be forwarded verbatim"
@@ -1427,6 +948,27 @@ mod tests {
         // the key to exist on an assistant tool-call message.
         assert!(forwarded["messages"][1].get("content").is_some());
         assert!(forwarded["messages"][1]["content"].is_null());
+    }
+
+    /// A member a call object's shape does not name is refused, not carried:
+    /// a provider's extension, or the streaming `index` of a delta.
+    #[test]
+    fn a_call_or_tool_with_an_unknown_member_is_refused() {
+        let request: serde_json::Value = serde_json::from_str(TOOL_REQUEST).unwrap();
+        for (path, member) in [
+            ("/messages/1/tool_calls/0", "index"),
+            ("/messages/1/tool_calls/0", "provider_extra"),
+            ("/messages/1/tool_calls/0/function", "extra"),
+            ("/tools/0", "extra"),
+            ("/tools/0/function", "extra"),
+        ] {
+            let mut body = request.clone();
+            body.pointer_mut(path).unwrap()[member] = serde_json::json!(0);
+            assert!(
+                serde_json::from_value::<ChatCompletionRequest>(body).is_err(),
+                "{path}.{member}"
+            );
+        }
     }
 
     #[test]

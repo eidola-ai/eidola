@@ -849,7 +849,7 @@ fn check_hold_equals_worst_case(
     request_body = ChatCompletionRequest,
     responses(
         (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `ChatCompletionChunk` events, then an `EidolaStreamMetadata` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the metadata event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = ChatCompletionChunk),
-        (status = 400, description = "Invalid request; a request that does not set `stream` to true (every chat answer is a stream), a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a completion ceiling past the model's `max_output_tokens`, a `cached_prefix` without a `cache_key` or with no cached token, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
+        (status = 400, description = "Invalid request; a member the request type does not name, at any depth; a request outside what a node serves (an image part, a `tool_choice` other than `auto` or `none`, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a request that does not set `stream` to true (every chat answer is a stream), a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a completion ceiling past the model's `max_output_tokens`, a `cached_prefix` without a `cache_key` or with no cached token, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
         (status = 401, description = "Authentication failed", body = ErrorResponse),
         (status = 402, description = "A hold below the worst-case cost (charged the request fee, or the whole hold where it is smaller)", body = ErrorResponse),
         (status = 404, description = "The model reference names no model (`model_not_found`); charged the request fee", body = ErrorResponse),
@@ -889,9 +889,14 @@ pub async fn chat_completions(
         .unwrap_or_else(|_| "other".to_string());
     let stream = validated.request().stream;
 
+    // **Before any proof is verified**: a request a node would refuse is
+    // refused while nothing is spent, which costs the gateway a parse and
+    // costs the client nothing. Proof verification is the expensive step, so
+    // nothing a client can make fail cheaply may come after it.
     let presented = refuse_unstreamed(validated.request())
         .and_then(|()| crate::auth::refuse_header_credentials(&headers))
-        .and_then(|()| crate::auth::presented_spends(&validated.request().credentials.0));
+        .and_then(|()| refuse_unserved(&mut validated, resolution.as_ref().ok()))
+        .and_then(|()| crate::auth::presented_spends(validated.request().credentials()));
     let result = match presented {
         Ok(acts) => chat_completions_phases(&state, acts, validated, resolution, reading).await,
         Err(e) => Err(e),
@@ -943,6 +948,25 @@ fn refuse_unstreamed(request: &ChatCompletionRequest) -> Result<(), ServerError>
     Err(ServerError::BadRequest {
         message: "a chat completion is served only as a stream: set `stream` to true".to_string(),
     })
+}
+
+/// Refuse, before anything is spent, a request no node serving its model
+/// would answer: one outside the node's accepted subset, or, for a model that
+/// resolved, a conversation its prompt format does not render (both by the
+/// node's own rules, `engine_router::subset`). A model that did not resolve is
+/// refused after the spend, as before, charged the request fee.
+fn refuse_unserved(
+    validated: &mut ValidatedRequest,
+    resolved: Option<&ResolvedModel>,
+) -> Result<(), ServerError> {
+    crate::engine_router::subset::check(validated)?;
+    // Every catalog row names an implemented architecture (`models`).
+    if let Some(architecture) = resolved
+        .and_then(|r| eidola_common::architecture::Architecture::from_name(&r.model.architecture))
+    {
+        crate::engine_router::subset::check_prompt(validated, architecture)?;
+    }
+    Ok(())
 }
 
 async fn chat_completions_phases(
@@ -2618,6 +2642,63 @@ pub(crate) mod tests {
         );
     }
 
+    /// **A request no node would serve is refused before any spend**, ahead
+    /// of every check of its credentials: here a credential that would itself
+    /// be refused, which the request is refused for instead.
+    #[tokio::test]
+    async fn a_request_a_node_would_refuse_is_refused_before_any_spend() {
+        let state = crate::AppState::new(
+            crate::backend::Catalog::new(None).unwrap(),
+            None,
+            crate::db::create_pool(
+                "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
+                None,
+                None,
+                eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+            )
+            .unwrap(),
+            [0u8; 32],
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            None,
+            None,
+        );
+        let ask = |extra: &str| {
+            let body = format!(
+                r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"stream":true{extra},"credentials":[{{"token":"not-a-token","refund_key":"{}"}}]}}"#,
+                "0".repeat(64)
+            );
+            ChatRequest(
+                ValidatedRequest::from_bytes(axum::body::Bytes::from(body)).unwrap(),
+                BodyPermit(None),
+            )
+        };
+        for unserved in [
+            r#","tool_choice":"required""#,
+            r#","tools":[{"type":"function","function":{"name":"f","strict":true}}]"#,
+            r#","temperature":-1"#,
+            r#","stop":"""#,
+        ] {
+            let refused = chat_completions(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                ask(unserved),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(refused, ServerError::BadRequest { .. }),
+                "{unserved}: {refused:?}"
+            );
+        }
+        let served = chat_completions(State(state.clone()), axum::http::HeaderMap::new(), ask(""))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(served, ServerError::Unauthorized { .. }),
+            "a request a node serves reaches its credential's checks: {served:?}"
+        );
+    }
+
     pub(crate) fn test_model() -> Model {
         Model {
             id: "test-model".to_string(),
@@ -4097,12 +4178,12 @@ pub(crate) mod tests {
         // Tool schema:   154 (compact JSON).
         // ceil(260*2/3) + 8*3 + 32 = 174 + 24 + 32 = 230.
         let call_bytes =
-            eidola_common::json_text_bytes(&req.messages[1].tool_calls.as_ref().unwrap()[0]);
+            eidola_common::json_text_bytes(&req.messages[1].tool_calls.as_ref().unwrap()[0].0);
         assert_eq!(
             call_bytes, 93,
             "the fixture's call entry must stay 93 bytes"
         );
-        let tool_bytes = eidola_common::json_text_bytes(&req.tools.as_ref().unwrap()[0]);
+        let tool_bytes = eidola_common::json_text_bytes(&req.tools.as_ref().unwrap()[0].0);
         assert_eq!(tool_bytes, 154, "the fixture's schema must stay 154 bytes");
         assert_eq!(chargeable_prompt_tokens_for(&req), 230);
     }
@@ -4159,20 +4240,20 @@ pub(crate) mod tests {
             "a longer call id is more forwarded bytes and must cost more"
         );
 
-        // A provider extension field on the entry counts too — it is
-        // forwarded verbatim by the same pass-through rule.
-        let with_extension: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        // Every member of the entry counts, a namespace a format renders
+        // included: the entry is forwarded as it arrived.
+        let with_namespace: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
             "model": "test-model",
             "messages": [{"role": "assistant", "content": null, "tool_calls": [
                 {"id": "c", "type": "function",
                  "function": {"name": "calc", "arguments": "{}"},
-                 "provider_extra": {"trace": "0123456789abcdef"}}
+                 "namespace": "0123456789abcdef"}
             ]}],
         }))
         .unwrap();
         assert!(
-            chargeable_prompt_tokens_for(&with_extension) > chargeable_prompt_tokens_for(&short),
-            "a forwarded provider extension must not ride free"
+            chargeable_prompt_tokens_for(&with_namespace) > chargeable_prompt_tokens_for(&short),
+            "a forwarded member must not ride free"
         );
     }
 
