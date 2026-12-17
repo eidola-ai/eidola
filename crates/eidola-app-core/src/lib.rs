@@ -8,6 +8,7 @@ pub mod db;
 pub mod decline;
 pub mod direct_engine;
 pub mod discovery;
+pub mod drafts;
 mod durability;
 pub mod error;
 pub mod file_acl;
@@ -2559,6 +2560,8 @@ struct Inner {
     /// load through the rename that publishes the save (see
     /// [`Inner::update_config`]).
     config_write: Mutex<()>,
+    /// The order of this process's draft saves and posts (see [`drafts`]).
+    draft_marks: drafts::DraftMarks,
     /// The one lock under which the in-memory copy of the registry is
     /// written ([`accounts::RegistryLock`]): every refresh takes it, and every
     /// account write holds it from its database write through the refresh
@@ -8576,6 +8579,20 @@ impl Inner {
         reply_to: Option<&str>,
         references: &[ReferenceSpec],
     ) -> Result<PostResult, AppError> {
+        self.post_from(space_id, prompt, reply_to, references, None)
+            .await
+    }
+
+    /// [`Self::post`], deleting the saved `draft` it was written from in the
+    /// post's own transaction.
+    async fn post_from(
+        &self,
+        space_id: Option<&str>,
+        prompt: &str,
+        reply_to: Option<&str>,
+        references: &[ReferenceSpec],
+        draft: Option<&str>,
+    ) -> Result<PostResult, AppError> {
         let prompt = prompt.trim();
         if prompt.is_empty() {
             return Err(AppError::Internal {
@@ -8685,6 +8702,7 @@ impl Inner {
                 reply_to: reply_ante.as_deref(),
                 references,
                 join_author,
+                draft,
                 created_at: now,
             },
         )
@@ -13809,6 +13827,7 @@ impl AppCore {
                     self_ref: self_ref.clone(),
                     config_path: config_dir.join("config.toml"),
                     config_write: Mutex::new(()),
+                    draft_marks: drafts::DraftMarks::default(),
                     registry_write: tokio::sync::Mutex::new(accounts::RegistryLock),
                     account_setups: tokio::sync::Mutex::new(std::collections::HashMap::new()),
                     account_setup_tickets: std::sync::atomic::AtomicU64::new(0),

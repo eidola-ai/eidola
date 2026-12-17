@@ -459,7 +459,7 @@ pub enum SpaceEvent {
     /// The durable write of one accepted composer post has settled. This
     /// precedes notification planning and transcript reloads: failures in
     /// either of those later steps must never turn a saved post back into a
-    /// draft. Only the sending view owns a draft for this sequence.
+    /// draft. Only the sending view holds the editor for this sequence.
     PostSettled {
         sequence: u64,
         result: Result<(), AppError>,
@@ -1976,12 +1976,14 @@ impl Space {
     /// (empty prompt or busy).
     /// `references` are the draft's pending quoted references (specs in
     /// ordinal order, matching the body's `{{ embed N }}` markers); empty for
-    /// a plain post.
+    /// a plain post. `draft` is the saved draft this was written in, deleted
+    /// by the write that makes it a post.
     pub fn submit(
         &mut self,
         prompt: String,
         reply_to: Option<String>,
         references: Vec<ReferenceSpec>,
+        draft: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.is_busy() {
@@ -2060,13 +2062,20 @@ impl Space {
                 });
                 return;
             }
-            let outcome = bridge::post(app_core.clone(), prompt, space_id, reply_to, references)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(AppError::Internal {
-                        message: "submit task cancelled".into(),
-                    })
-                });
+            let outcome = bridge::post(
+                app_core.clone(),
+                prompt,
+                space_id,
+                reply_to,
+                references,
+                draft,
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(AppError::Internal {
+                    message: "submit task cancelled".into(),
+                })
+            });
             match outcome {
                 Ok(post) => {
                     let _ = this.update(cx, |this, cx| this.settle_post(post_sequence, Ok(()), cx));
@@ -2147,12 +2156,13 @@ impl Space {
     /// turn and persists it via `AppCore::post`; on completion the transcript
     /// reloads from the tree. Returns `true` if accepted, `false` if a no-op
     /// (empty / busy).
-    /// `references`: see [`Self::submit`].
+    /// `references`, `draft`: see [`Self::submit`].
     pub fn post_only(
         &mut self,
         prompt: String,
         reply_to: Option<String>,
         references: Vec<ReferenceSpec>,
+        draft: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.is_busy() {
@@ -2199,13 +2209,20 @@ impl Space {
                 });
                 return;
             }
-            let outcome = bridge::post(app_core.clone(), prompt, space_id, reply_to, references)
-                .await
-                .unwrap_or_else(|_| {
-                    Err(AppError::Internal {
-                        message: "post task cancelled".into(),
-                    })
-                });
+            let outcome = bridge::post(
+                app_core.clone(),
+                prompt,
+                space_id,
+                reply_to,
+                references,
+                draft,
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(AppError::Internal {
+                    message: "post task cancelled".into(),
+                })
+            });
             let receipt = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
             let _ = this.update(cx, |this, cx| this.settle_post(post_sequence, receipt, cx));
             Self::finish_reload(this, cx, app_core, outcome.map(|r| r.space_id)).await;

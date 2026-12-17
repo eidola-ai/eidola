@@ -157,17 +157,44 @@ pub fn plan_notifications(
 
 /// Save a post without requesting a response (the save side of save-vs-request:
 /// `⌘⇧↩`). Needs no credential. `reply_to`, when set, branches off that post
-/// (vs the linear tail).
+/// (vs the linear tail). `draft`, when set, is the saved draft it was written
+/// in, deleted by the same write.
 pub fn post(
     core: Arc<AppCore>,
     prompt: String,
     space_id: String,
     reply_to: Option<String>,
     references: Vec<ReferenceSpec>,
+    draft: Option<String>,
 ) -> oneshot::Receiver<Result<PostResult, AppError>> {
     spawn_oneshot(core, move |core| async move {
-        core.post_with_references(prompt, Some(space_id), reply_to, references)
-            .await
+        match draft {
+            Some(draft) => {
+                core.post_draft(draft, prompt, space_id, reply_to, references)
+                    .await
+            }
+            None => {
+                core.post_with_references(prompt, Some(space_id), reply_to, references)
+                    .await
+            }
+        }
+    })
+}
+
+/// Save drafts, answering for each by id and revision. The saves are running
+/// when this returns, whatever becomes of the receiver.
+#[allow(clippy::type_complexity)]
+pub fn save_drafts(
+    core: Arc<AppCore>,
+    drafts: Vec<eidola_app_core::drafts::DraftWrite>,
+) -> oneshot::Receiver<Result<Vec<(String, u64, Result<bool, AppError>)>, AppError>> {
+    spawn_oneshot(core, move |core| async move {
+        let mut saved = Vec::with_capacity(drafts.len());
+        for draft in drafts {
+            let (id, revision) = (draft.id.clone(), draft.revision);
+            saved.push((id, revision, core.save_draft(draft).await));
+        }
+        Ok(saved)
     })
 }
 

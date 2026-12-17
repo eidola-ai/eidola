@@ -23,6 +23,7 @@ pub mod account;
 pub mod agents;
 pub mod backends;
 pub mod config;
+pub mod drafts;
 pub mod local_models;
 pub mod models;
 pub mod network;
@@ -48,6 +49,7 @@ pub use account::AccountStore;
 pub use agents::AgentsStore;
 pub use backends::{BackendOp, BackendsStore};
 pub use config::{ConfigStore, GatewayAccount};
+pub use drafts::{DraftsChanged, DraftsFailure, DraftsStore};
 pub use local_models::{LocalModelsStore, LocalOp};
 pub use models::{BackendCatalog, ModelsStore};
 pub use network::NetworkStore;
@@ -84,6 +86,9 @@ pub struct Stores {
     pub account: Entity<AccountStore>,
     pub wallet: Entity<WalletStore>,
     pub spaces: Entity<SpacesStore>,
+    /// The unsent drafts of every open space, shared by its windows and saved
+    /// as they are written; re-read on `Change::Drafts`.
+    pub drafts: Entity<DraftsStore>,
     #[cfg(feature = "desktop")]
     pub update: Entity<UpdateStore>,
     /// Per-space participant membership (the Participants view's data source);
@@ -226,6 +231,7 @@ impl Stores {
         let wallet =
             cx.new(|_| WalletStore::stub(fixture.credential_lifecycle, fixture.credentials));
         let spaces = cx.new(|_| SpacesStore::stub(fixture.spaces));
+        let drafts = cx.new(|_| DraftsStore::new(None));
         #[cfg(feature = "desktop")]
         let update = cx.new(|_| UpdateStore::stub(fixture.update_check, fixture.update_checking));
         let participants = cx.new(|_| ParticipantsStore::stub(fixture.participants));
@@ -252,6 +258,7 @@ impl Stores {
             account,
             wallet,
             spaces,
+            drafts,
             #[cfg(feature = "desktop")]
             update,
             participants,
@@ -288,6 +295,7 @@ impl Stores {
         let account = cx.new(|_| AccountStore::new(app_core.clone()));
         let wallet = cx.new(|_| WalletStore::new(app_core.clone()));
         let spaces = cx.new(|_| SpacesStore::new(app_core.clone()));
+        let drafts = cx.new(|_| DraftsStore::new(app_core.clone()));
         #[cfg(feature = "desktop")]
         let update = cx.new(|_| UpdateStore::new(app_core.clone()));
         let participants = cx.new(|_| ParticipantsStore::new(app_core.clone()));
@@ -308,6 +316,7 @@ impl Stores {
             account,
             wallet,
             spaces,
+            drafts,
             #[cfg(feature = "desktop")]
             update,
             participants,
@@ -444,6 +453,9 @@ pub struct StoresStub {
 /// ask — which is exactly why the disposal cannot ask for itself. A stale
 /// `true` only keeps a space; a stale `false` cannot happen, because nothing
 /// can begin writing to a space whose last window has gone.
+///
+/// A draft being saved is **not** asked about: a draft is no use of a space,
+/// and a save that lands after the disposal writes nothing.
 pub fn space_writes_in_flight(stores: &Stores, space_id: &str, cx: &App) -> bool {
     stores.spaces.read(cx).writes_in_flight(space_id)
         || stores.space_settings.read(cx).writes_in_flight(space_id)
@@ -641,6 +653,9 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
                 .space_settings
                 .update(cx, |s, cx| s.refresh_if_cached(&id, cx));
         }
+        Change::Drafts(id) => {
+            stores.drafts.update(cx, |s, cx| s.refresh(&id, cx));
+        }
         // Record listings are window-scoped reader entities; no global store
         // owns their rows. The RecordStore is the bus seam those readers
         // observe: bumping its epoch lets every open Record window mark
@@ -749,6 +764,7 @@ fn refresh_everything(stores: &Stores, cx: &mut App) {
     });
     #[cfg(feature = "desktop")]
     stores.update.update(cx, |s, cx| s.refresh(cx));
+    stores.drafts.update(cx, |s, cx| s.refresh_all(cx));
     stores.templates.update(cx, |s, cx| s.refresh(cx));
     stores.participants.update(cx, |s, cx| s.refresh_all(cx));
     stores.agents.update(cx, |s, cx| s.refresh(cx));

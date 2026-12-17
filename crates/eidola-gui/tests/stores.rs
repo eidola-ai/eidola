@@ -2325,7 +2325,13 @@ fn a_first_post_into_a_brand_new_space_waits_out_its_insert(cx: &mut TestAppCont
 
     let space = stores.spaces.update(cx, |s, cx| s.create(cx));
     let accepted = space.update(cx, |s, cx| {
-        s.submit("The tide is the moon's doing.".into(), None, Vec::new(), cx)
+        s.submit(
+            "The tide is the moon's doing.".into(),
+            None,
+            Vec::new(),
+            None,
+            cx,
+        )
     });
     assert!(accepted, "the composer's first post is accepted");
     let space_id = space.read_with(cx, |s, _| s.id().to_string());
@@ -2384,6 +2390,7 @@ fn a_post_into_a_space_that_was_never_created_is_refused(cx: &mut TestAppContext
             "into thin air".into(),
             None,
             Vec::new(),
+            None,
             cx
         )),
         "the draft is still accepted — the refusal is reported, not guessed at"
@@ -2747,7 +2754,13 @@ fn a_reopen_before_the_verdict_cancels_the_disposal(cx: &mut TestAppContext) {
 
     // Released, not merely un-deleted: a save waits on the same gate.
     assert!(reopened.update(cx, |s, cx| {
-        s.submit("The tide is the moon's doing.".into(), None, Vec::new(), cx)
+        s.submit(
+            "The tide is the moon's doing.".into(),
+            None,
+            Vec::new(),
+            None,
+            cx,
+        )
     }));
     wait_until(cx, "the post lands in the space that was kept", |_| {
         core.runtime()
@@ -2791,7 +2804,13 @@ fn a_window_waiting_on_a_verdict_never_writes_and_then_reports_it(cx: &mut TestA
 
     // A save issued into that window is accepted on the frame and held.
     assert!(space.update(cx, |s, cx| {
-        s.submit("The tide is the moon's doing.".into(), None, Vec::new(), cx)
+        s.submit(
+            "The tide is the moon's doing.".into(),
+            None,
+            Vec::new(),
+            None,
+            cx,
+        )
     }));
     backing.settle();
     assert_eq!(
@@ -2910,7 +2929,13 @@ fn a_refused_creation_after_an_early_send_says_so_instead_of_spinning(cx: &mut T
     let space = stores.spaces.update(cx, |s, cx| s.create(cx));
     let space_id = space.read_with(cx, |s, _| s.id().to_string());
     assert!(space.update(cx, |s, cx| {
-        s.submit("The tide is the moon's doing.".into(), None, Vec::new(), cx)
+        s.submit(
+            "The tide is the moon's doing.".into(),
+            None,
+            Vec::new(),
+            None,
+            cx,
+        )
     }));
 
     stores.spaces.update(cx, |s, cx| {

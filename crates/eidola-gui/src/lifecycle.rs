@@ -291,6 +291,7 @@ pub fn install_shutdown(
     cx: &mut App,
 ) {
     let core = stores.app_core();
+    let drafts = stores.drafts.clone();
     cx.on_app_quit(move |cx: &mut App| {
         // **One hook, because the order is the point.** gpui invokes quit
         // observers in registration order, so splitting these across two would
@@ -306,11 +307,15 @@ pub fn install_shutdown(
         //    out (`crate::ipc::ControlSocket::close`).
         // 2. **The bus bridge**, so no `Change` reaches a store's `refresh`
         //    after gpui has set `quitting`.
-        // 3. **The engines**, signalled from the live registry.
+        // 3. **The drafts**, whose last edits may still be waiting for a
+        //    pause in typing.
+        // 4. **The engines**, signalled from the live registry.
         //
-        // Then the returned future yields, because signalling is not reaping.
+        // Then the returned future yields, because signalling is not reaping
+        // and a save that has started has not finished.
         close_door();
         bridge.quiesce();
+        let saves = drafts.read(cx).save_all();
         let timer = cx.background_executor().timer(ENGINE_TEARDOWN_GRACE);
         let had_core = core.is_some();
         if let Some(core) = core.as_ref() {
@@ -319,6 +324,11 @@ pub fn install_shutdown(
         async move {
             if had_core {
                 timer.await;
+            }
+            if let Some(saves) = saves
+                && let Err(e) = saves.await
+            {
+                eprintln!("eidola-gui: a draft was not saved before quitting: {e}");
             }
         }
     })
