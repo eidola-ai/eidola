@@ -99,6 +99,24 @@ jobs:
           python3 -I .github/scripts/rust-check-scope.py < "$RUNNER_TEMP/changed-paths" \
             | tee -a "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
 
+      - name: Keep merged schema migrations unchanged
+        # Databases that applied a numbered migration never apply it again,
+        # so a merged one is fixed forward, never edited. BASE_SHA was fetched
+        # by the scope step; HEAD is the PR's merge commit, so migrations the
+        # base gained since the branch point count as present on both sides.
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only --no-renames --diff-filter=MDT "$BASE_SHA" HEAD \
+            -- 'crates/eidola-schema/migrations/[0-9]*.sql')"
+          if [ -n "$changed" ]; then
+            echo "::error::Merged migrations changed or removed; add a new migration instead:"
+            echo "$changed"
+            exit 1
+          fi
+
       - name: Test check scope planner
         run: |
           python3 -I .github/scripts/test-rust-check-scope.py
@@ -483,7 +501,7 @@ jobs:
             (cd "$dir" && "$executable" < /dev/null)
           done < "$tests"
 
-      - name: Test billing transactions and recovery with PostgreSQL
+      - name: Test schema migrations, billing transactions and recovery with PostgreSQL
         # Runs the test executables the workspace test build made, from the
         # listing above, rather than `cargo test -p <crate>`, which would
         # compile its own variant of the shared dependencies. The database
@@ -495,7 +513,7 @@ jobs:
           # Each package's test executables, as "<package dir><TAB><executable>".
           tests="$RUNNER_TEMP/billing-tests.tsv"
           : > "$tests"
-          for package in eidola-billing eidola-billing-worker eidola-server-accounts eidola-server-gateway; do
+          for package in eidola-schema eidola-billing eidola-billing-worker eidola-server-accounts eidola-server-gateway; do
             id="$(cargo metadata --no-deps --format-version 1 \
               | jq -r --arg name "$package" '.packages[] | select(.name == $name) | .id')"
             jq -r --arg id "$id" \
@@ -534,7 +552,7 @@ jobs:
             sleep 1
           done
           docker exec -i eidola-billing-tests psql -U billing_test -d billing_test -v ON_ERROR_STOP=1 \
-            < crates/eidola-server-gateway/schema/schema.sql
+            < crates/eidola-schema/schema.sql
           # Plaintext over the network is refused by the server too.
           if docker exec eidola-billing-tests psql \
             "host=127.0.0.1 user=billing_test dbname=billing_test sslmode=disable" -c 'SELECT 1' >/dev/null 2>&1; then

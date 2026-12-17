@@ -2985,6 +2985,11 @@ fn error_copy(e: &AppError, stores: &Stores, cx: &gpui::App) -> String {
         AppError::ModelUnavailable { model } => {
             crate::i18n::msg::space_error_model_unavailable(cx, model.clone()).to_string()
         }
+        // Still listed, with nothing serving it now: the same promise, and
+        // waiting is a way out as well as choosing another model.
+        AppError::ModelNotServing { model } => {
+            crate::i18n::msg::space_error_model_not_serving(cx, model.clone()).to_string()
+        }
         // An on-device model this profile has not added, one whose file went
         // away, and one whose file changed: each says what is true now and
         // that nothing was sent.

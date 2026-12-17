@@ -44,21 +44,16 @@
 //! The Record stays exact through the sharing: every response names the
 //! connection that carried it, by the identity the transport gave the
 //! connection when it dialed it and the attestation it passed then
-//! (`crate::transport::ConnectionInfo`). A [`TurnClient`] writes each
-//! connection's `connection` row once, the first time a response of it is
-//! read, and names that row for every later response of it
-//! ([`TurnClient::connection_of`]). A turn that reuses a connection an
+//! (`crate::transport::ConnectionInfo`), and the transport's recorder writes
+//! each connection's `connection` row once and names it on every request it
+//! carried (`crate::transport::record`). A turn that reuses a connection an
 //! earlier turn opened therefore names that earlier turn's connection row,
-//! which is where the attestation its request relied on is recorded. Nothing
-//! is guessed: a response that names no attested connection names no row.
+//! which is where the attestation its request relied on is recorded.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::transport::ConnectionInfo;
-
 use crate::changes::{BroadcastSource, ChangeSource};
-use crate::error::AppError;
 use crate::prefix_cache::{CacheScope, Claim, KeyIdentity, decide};
 use crate::{CacheClock, db};
 
@@ -122,8 +117,7 @@ enum State {
     Retired(Option<Binding>),
 }
 
-/// A client a turn's requests go out on, and the `connection` rows its
-/// connections were recorded as.
+/// A client a turn's requests go out on.
 pub(crate) struct TurnClient {
     /// Which client this is, for the test seam that observes sharing.
     #[cfg_attr(not(feature = "test-support"), allow(dead_code))]
@@ -134,10 +128,6 @@ pub(crate) struct TurnClient {
     built_under: Option<String>,
     /// How far ahead of a send its key must hold ([`SEND_SLACK_MS`]).
     send_margin_ms: i64,
-    /// Each recorded connection's row, by the identity the transport gave the
-    /// connection. Held across a recording so two turns sharing the client
-    /// never write one connection twice.
-    recorded: tokio::sync::Mutex<HashMap<u64, String>>,
     state: Mutex<State>,
 }
 
@@ -156,7 +146,6 @@ impl TurnClient {
             client,
             built_under: Some(built_under),
             send_margin_ms: budget_ms.saturating_add(SEND_SLACK_MS),
-            recorded: tokio::sync::Mutex::new(HashMap::new()),
             state: Mutex::new(State::Unbound),
         })
     }
@@ -169,7 +158,6 @@ impl TurnClient {
             client,
             built_under: None,
             send_margin_ms: SEND_SLACK_MS,
-            recorded: tokio::sync::Mutex::new(HashMap::new()),
             state: Mutex::new(State::Unbound),
         })
     }
@@ -230,62 +218,6 @@ impl TurnClient {
             State::Unbound => None,
         };
         *state = State::Retired(carried);
-    }
-
-    /// The `connection` row of the connection that carried a response,
-    /// written the first time a response of that connection is read: its
-    /// attestation upserted, and a row naming it and the transport it went
-    /// over (`clearnet` or `tor`, as the transport named the connection).
-    ///
-    /// **Exact, and never a guess**: the transport names the connection behind
-    /// every response it dials for (`crate::transport::Response::connection`),
-    /// with the attestation it passed, so a response is attributed to the
-    /// attestation it relied on even when an earlier turn opened the
-    /// connection or the client holds several. `None` for a response that
-    /// names no attested connection (a plain route, or the test seam's
-    /// unattested client).
-    pub(crate) async fn connection_of(
-        &self,
-        connection: Option<ConnectionInfo>,
-        conn: &turso::Connection,
-        provider_id: &str,
-        base_url: &str,
-        now: i64,
-    ) -> Result<Option<String>, AppError> {
-        let Some(ConnectionInfo {
-            id,
-            attestation: Some(attestation),
-            transport,
-        }) = connection
-        else {
-            return Ok(None);
-        };
-        let mut recorded = self.recorded.lock().await;
-        if let Some(row) = recorded.get(&id) {
-            return Ok(Some(row.clone()));
-        }
-        db::upsert_attestation(
-            conn,
-            &attestation.attestation_hash,
-            &attestation.attestation_doc,
-            Some(&attestation.pcr_digest),
-            now,
-        )
-        .await?;
-        let row = uuid::Uuid::now_v7().to_string();
-        db::insert_connection(
-            conn,
-            &row,
-            provider_id,
-            base_url,
-            transport,
-            Some(&attestation.attestation_hash),
-            now,
-            now,
-        )
-        .await?;
-        recorded.insert(id, row.clone());
-        Ok(Some(row))
     }
 }
 

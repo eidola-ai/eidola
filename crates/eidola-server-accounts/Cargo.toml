@@ -55,6 +55,7 @@ opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
 opentelemetry-appender-tracing = "0.33"
 
 [dev-dependencies]
+eidola-schema = { path = "../eidola-schema" }
 tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 hmac = "0.13"

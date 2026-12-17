@@ -78,10 +78,10 @@ pub type KeyCache = Arc<RwLock<IssuerKeys>>;
 /// refund is signed when the response completes, and the stored refund token
 /// answers `POST /v1/credentials/refund`. The key stays usable for that work
 /// until `accept_until + RETENTION_PAST_ACCEPT`, and the gateway prunes a
-/// key's nullifiers (`db::prune_expired_nullifiers`, called only with this
-/// constant) only after that same instant. So no nullifier is pruned while
-/// its key could still accept a spend, with this whole margin to spare
-/// against clock skew between gateway instances and the database.
+/// key's nullifiers (`prune_retired_nullifiers`, the only caller of
+/// `db::prune_nullifier_batch`) only after that same instant. So no nullifier
+/// is pruned while its key could still accept a spend, with this whole margin
+/// to spare against clock skew between gateway instances and the database.
 ///
 /// The client stops starting spends `CREDENTIAL_SPEND_MARGIN` (10 min) before
 /// `accept_until` and stops recovering at `accept_until`, so its useful
@@ -122,9 +122,8 @@ pub fn key_usable(accept_until: SystemTime, key_use: KeyUse, now: SystemTime) ->
 }
 
 /// Whether a key's nullifiers may be pruned at `now`: only once nothing can
-/// use the key any more. Mirrors the condition in the SQL
-/// `prune_expired_nullifiers`, which the gateway calls with
-/// `RETENTION_PAST_ACCEPT`.
+/// use the key any more. `db::PRUNE_NULLIFIER_BATCH` states it in SQL, given a
+/// cutoff `RETENTION_PAST_ACCEPT` before a pass's reading of the clock.
 pub fn nullifiers_prunable(accept_until: SystemTime, now: SystemTime) -> bool {
     now >= retain_until(accept_until)
 }
@@ -417,35 +416,120 @@ impl RefundStage {
 /// outside the enclave and would learn when each request ran), and counted,
 /// so two requests presenting one nullifier (a double spend, refused at
 /// recording) do not end each other's entry.
+///
+/// **Shutting down** ([`LiveSpends::drain`]) closes the set: no spend enters
+/// it again, so no nullifier is recorded from then on, and the process exits
+/// only once every spend in it has left, or at a deadline past which those
+/// left are a crash's, settled by recovery.
+pub struct LiveSpends {
+    serving: std::sync::Mutex<Serving>,
+    /// Woken each time the set empties.
+    emptied: tokio::sync::Notify,
+    /// Set once every request still served is to end at once.
+    ending: tokio::sync::watch::Sender<bool>,
+}
+
 #[derive(Default)]
-pub struct LiveSpends(std::sync::Mutex<HashMap<(String, Vec<u8>), usize>>);
+struct Serving {
+    spends: HashMap<(String, Vec<u8>), usize>,
+    /// No spend enters once set.
+    closed: bool,
+}
+
+impl Default for LiveSpends {
+    fn default() -> Self {
+        Self {
+            serving: Default::default(),
+            emptied: tokio::sync::Notify::new(),
+            ending: tokio::sync::watch::Sender::new(false),
+        }
+    }
+}
 
 impl LiveSpends {
     /// Mark `act` as being served by this process until the returned guard,
-    /// and every clone of the `Arc` it is held in, is dropped.
-    pub fn serve(self: &Arc<Self>, act: &crate::auth::ActSpend) -> LiveSpend {
+    /// and every clone of the `Arc` it is held in, is dropped; refused (`503`)
+    /// once the process is shutting down, before anything is recorded.
+    pub fn serve(self: &Arc<Self>, act: &crate::auth::ActSpend) -> Result<LiveSpend, ServerError> {
         let entry = (
             hex::encode(act.issuer_key_hash),
             act.spend_proof.nullifier().to_bytes().to_vec(),
         );
-        *self
-            .0
-            .lock()
-            .expect("live spends lock")
-            .entry(entry.clone())
-            .or_default() += 1;
-        LiveSpend {
+        let mut serving = self.serving.lock().expect("live spends lock");
+        if serving.closed {
+            return Err(ServerError::ServiceUnavailable(
+                "the gateway is shutting down and takes no new paid requests".to_string(),
+            ));
+        }
+        *serving.spends.entry(entry.clone()).or_default() += 1;
+        Ok(LiveSpend {
             set: Arc::clone(self),
             entry,
-        }
+        })
     }
 
     /// Whether this process is serving the spend `(issuer_key_id, nullifier)`.
     pub fn is_live(&self, issuer_key_id: &str, nullifier: &[u8]) -> bool {
-        self.0
+        self.serving
             .lock()
             .expect("live spends lock")
+            .spends
             .contains_key(&(issuer_key_id.to_string(), nullifier.to_vec()))
+    }
+
+    /// How many spends this process is serving.
+    pub fn count(&self) -> usize {
+        self.serving.lock().expect("live spends lock").spends.len()
+    }
+
+    /// Stop serving, for a process that is shutting down: take no spend from
+    /// now on, let the requests being served end on their own until `end_at`,
+    /// end every one still running then, as early as it can be
+    /// (`handlers::RequestLimit`), and wait for the last to leave, after its
+    /// final refund's write, until `give_up_at`. Returns how many spends were
+    /// still served then: each is left with the provisional refund recorded
+    /// with it, which recovery in the next process declares final, as after
+    /// a crash.
+    pub async fn drain(
+        &self,
+        end_at: tokio::time::Instant,
+        give_up_at: tokio::time::Instant,
+    ) -> usize {
+        self.serving.lock().expect("live spends lock").closed = true;
+        if tokio::time::timeout_at(end_at, self.emptied())
+            .await
+            .is_err()
+        {
+            self.ending.send_replace(true);
+            let _ = tokio::time::timeout_at(give_up_at, self.emptied()).await;
+        }
+        self.count()
+    }
+
+    /// Resolves once every request still served is to end at once
+    /// ([`LiveSpends::drain`]).
+    pub(crate) async fn ending(&self) {
+        let mut ending = self.ending.subscribe();
+        // The sender is `self`, so the wait ends only when it is set.
+        let _ = ending.wait_for(|ending| *ending).await;
+    }
+
+    /// Whether every request still served is to end at once.
+    pub(crate) fn is_ending(&self) -> bool {
+        *self.ending.borrow()
+    }
+
+    /// Resolves once no spend is served.
+    async fn emptied(&self) {
+        loop {
+            let emptied = self.emptied.notified();
+            tokio::pin!(emptied);
+            emptied.as_mut().enable();
+            if self.count() == 0 {
+                return;
+            }
+            emptied.await;
+        }
     }
 }
 
@@ -458,12 +542,15 @@ pub struct LiveSpend {
 
 impl Drop for LiveSpend {
     fn drop(&mut self) {
-        let mut set = self.set.0.lock().expect("live spends lock");
-        if let Some(count) = set.get_mut(&self.entry) {
+        let mut serving = self.set.serving.lock().expect("live spends lock");
+        if let Some(count) = serving.spends.get_mut(&self.entry) {
             *count -= 1;
             if *count == 0 {
-                set.remove(&self.entry);
+                serving.spends.remove(&self.entry);
             }
+        }
+        if serving.spends.is_empty() {
+            self.set.emptied.notify_waiters();
         }
     }
 }
@@ -1440,6 +1527,55 @@ const KEY_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 /// Maximum random jitter added to the check interval.
 const KEY_CHECK_JITTER: Duration = Duration::from_secs(300);
 
+/// Heap blocks one pruning batch walks: about 8 MiB of the nullifier table,
+/// so one batch's transaction, and the WAL it writes, stay small however
+/// large the cohort a key retires with.
+const PRUNE_BATCH_BLOCKS: std::num::NonZeroU32 = std::num::NonZeroU32::new(1000).unwrap();
+
+/// Pause between pruning batches, spreading a pass's writes out.
+const PRUNE_BATCH_PAUSE: Duration = Duration::from_millis(100);
+
+/// Prune the nullifiers of every key past its retention at `now`
+/// (`retain_until(accept_until) < now`), one batch of `blocks` heap blocks at
+/// a time with `pause` between batches. Returns how many were pruned.
+///
+/// `now` is the reading `db::check_clock_skew` validated against both clocks,
+/// and the whole pass prunes against it: a clock that jumps after the check
+/// cannot bring a key still in its window into the pass.
+///
+/// A pass that finds another gateway holding the pruning lock at its first
+/// batch gives way: that one is pruning the same rows. Later in the pass the
+/// lock may belong to a pass that has just started, so the batch waits a
+/// pause and tries the same blocks again. Each batch commits on its own, so
+/// the future may be dropped at any point; the next pass starts over and
+/// finds only what is left.
+pub(crate) async fn prune_retired_nullifiers(
+    pool: &deadpool_postgres::Pool,
+    now: SystemTime,
+    blocks: std::num::NonZeroU32,
+    pause: Duration,
+) -> Result<i64, ServerError> {
+    let Some(retired_before) = now.checked_sub(RETENTION_PAST_ACCEPT) else {
+        return Ok(0);
+    };
+    let mut total = 0;
+    let mut from_block = 0;
+    loop {
+        match db::prune_nullifier_batch(pool, retired_before, from_block, blocks).await? {
+            db::PruneBatch::Busy if from_block == 0 => return Ok(total),
+            db::PruneBatch::Busy => {}
+            db::PruneBatch::Pruned { pruned, next_block } => {
+                total += pruned;
+                let Some(next_block) = next_block else {
+                    return Ok(total);
+                };
+                from_block = next_block;
+            }
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// Spawn a background task that periodically ensures keys are provisioned.
 pub fn spawn_key_rotation_task(
     key_cache: KeyCache,
@@ -1457,13 +1593,16 @@ pub fn spawn_key_rotation_task(
             // Drift can develop during a long process lifetime (NTP
             // hiccups, hypervisor migration, etc.); skipping the
             // iteration is safer than provisioning a key with a bogus
-            // issuance window. The next iteration will retry.
-            if let Err(e) = db::check_clock_skew(&pool, db::MAX_CLOCK_SKEW).await {
-                warn!("skipping key rotation iteration: {}", e);
-                continue;
-            }
-
-            let evicted = evict_retired_keys(&mut *key_cache.write().await, SystemTime::now());
+            // issuance window. The next iteration will retry. The reading
+            // the check validated serves eviction and pruning.
+            let now = match db::check_clock_skew(&pool, db::MAX_CLOCK_SKEW).await {
+                Ok(now) => now,
+                Err(e) => {
+                    warn!("skipping key rotation iteration: {}", e);
+                    continue;
+                }
+            };
+            let evicted = evict_retired_keys(&mut *key_cache.write().await, now);
             if evicted > 0 {
                 info!("evicted {evicted} retired issuer key(s) from the cache");
             }
@@ -1479,7 +1618,8 @@ pub fn spawn_key_rotation_task(
 
             // Same deadline as the eviction above: a key's nullifiers go
             // only once nothing can use the key.
-            match db::prune_expired_nullifiers(&pool, RETENTION_PAST_ACCEPT).await {
+            match prune_retired_nullifiers(&pool, now, PRUNE_BATCH_BLOCKS, PRUNE_BATCH_PAUSE).await
+            {
                 Ok(0) => {}
                 Ok(n) => info!("pruned {n} nullifier(s) of retired issuer keys"),
                 Err(e) => warn!("nullifier pruning failed: {}", e),
@@ -2574,6 +2714,7 @@ pub(crate) mod tests {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let master_key = [0u8; 32];
@@ -2649,16 +2790,25 @@ pub(crate) mod tests {
         assert!(RETENTION_PAST_ACCEPT > 2 * skew);
     }
 
-    /// The SQL pruning condition is the one `nullifiers_prunable` states,
-    /// parameterized by the margin the gateway passes in.
+    /// The query prunes a key only where `nullifiers_prunable` allows it:
+    /// a pass's cutoff is `RETENTION_PAST_ACCEPT` before its reading, and the
+    /// query takes the keys whose `accept_until` is before the cutoff.
     #[test]
-    fn the_schema_prunes_on_the_shared_deadline() {
-        let schema = include_str!("../schema/schema.sql");
-        assert!(schema.contains(
-            "CREATE OR REPLACE FUNCTION prune_expired_nullifiers(p_retain_past_accept INTERVAL)"
-        ));
-        assert!(schema.contains("WHERE accept_until + p_retain_past_accept < now()"));
-        assert!(schema.contains("DROP FUNCTION IF EXISTS prune_expired_nullifiers();"));
+    fn pruning_uses_the_shared_deadline() {
+        assert!(db::PRUNE_NULLIFIER_BATCH.contains("WHERE accept_until < $1"));
+        assert!(db::PRUNE_NULLIFIER_BATCH.contains("WHERE k.accept_until < $1"));
+        let now = SystemTime::now();
+        let cutoff = now - RETENTION_PAST_ACCEPT;
+        let second = Duration::from_secs(1);
+        for (accept_until, pruned) in [
+            (cutoff - second, true),
+            (cutoff, false),
+            (cutoff + second, false),
+        ] {
+            assert_eq!(accept_until < cutoff, pruned);
+            assert!(!pruned || nullifiers_prunable(accept_until, now));
+            assert!(pruned || !nullifiers_prunable(accept_until, now - second));
+        }
     }
 
     /// A refund is signed under the spent credential's own key, never the
@@ -2711,7 +2861,13 @@ pub(crate) mod tests {
     #[ignore]
     async fn pruning_and_lookup_honour_the_retention_margin() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
+        let pool = db::create_pool(
+            &url,
+            None,
+            db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
         let master_key = [0u8; 32];
         let now = SystemTime::now();
         // This exercises the database's own filters, which read the plain
@@ -2770,7 +2926,7 @@ pub(crate) mod tests {
                 .is_none()
         );
 
-        db::prune_expired_nullifiers(&pool, RETENTION_PAST_ACCEPT)
+        prune_retired_nullifiers(&pool, SystemTime::now(), PRUNE_BATCH_BLOCKS, Duration::ZERO)
             .await
             .unwrap();
         // The lapsing key's nullifier survives: recording it again is refused
@@ -2786,12 +2942,259 @@ pub(crate) mod tests {
                 .unwrap()
         );
 
-        // A non-positive margin is refused outright.
+        // A straggler recorded under a retired key goes on the next pass.
+        prune_retired_nullifiers(&pool, SystemTime::now(), PRUNE_BATCH_BLOCKS, Duration::ZERO)
+            .await
+            .unwrap();
         assert!(
-            db::prune_expired_nullifiers(&pool, Duration::ZERO)
+            db::record_nullifier(&pool, &retired.id, &[7u8; 32], &any_sealed_token())
                 .await
-                .is_err()
+                .unwrap()
         );
+        prune_retired_nullifiers(&pool, SystemTime::now(), PRUNE_BATCH_BLOCKS, Duration::ZERO)
+            .await
+            .unwrap();
+    }
+
+    /// Pruning walks the table in batches of a bounded number of heap blocks,
+    /// sparing live keys' rows, and one gateway at a time: while another
+    /// session holds the pruning lock, a pass does nothing. Prunes as a role
+    /// granted only what the gateway's pruning needs (`SELECT` on `issuer_key`,
+    /// `SELECT` and `DELETE` on `nullifier`). Runs in a schema of its own, so
+    /// nothing else retires or records nullifiers beside it. Needs
+    /// `DATABASE_URL`, as a role that can create roles.
+    #[tokio::test]
+    #[ignore]
+    async fn pruning_runs_in_bounded_batches_one_gateway_at_a_time() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let cert = db::test_ssl_cert();
+        let admin = db::create_pool(
+            &url,
+            None,
+            cert.as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
+        let schema = format!("gateway_prune_{:016x}", OsRng.next_u64());
+        let admin = admin.get().await.unwrap();
+        admin
+            .batch_execute(&format!(
+                "CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public; CREATE SCHEMA {schema}"
+            ))
+            .await
+            .unwrap();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let scoped = format!("{url}{separator}options=-c%20search_path%3D{schema},public");
+        let pool = db::create_pool(
+            &scoped,
+            None,
+            cert.as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(eidola_schema::SCHEMA)
+            .await
+            .unwrap();
+        let role = format!("{schema}_gateway");
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {role} NOLOGIN; \
+                 GRANT {role} TO CURRENT_USER; \
+                 GRANT USAGE ON SCHEMA {schema}, public TO {role}; \
+                 GRANT SELECT ON {schema}.issuer_key TO {role}; \
+                 GRANT SELECT, DELETE ON {schema}.nullifier TO {role}"
+            ))
+            .await
+            .unwrap();
+        let as_gateway = format!("{scoped}%20-c%20role%3D{role}");
+        let gateway = db::create_pool(
+            &as_gateway,
+            None,
+            cert.as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
+
+        let master_key = [0u8; 32];
+        let now = SystemTime::now();
+        let row_ending_at = |accept_until: SystemTime| {
+            let mut row = generate_key(&master_key, 0).unwrap();
+            row.issue_from = accept_until - 14 * DAY;
+            row.issue_until = accept_until - 7 * DAY;
+            row.accept_until = accept_until;
+            row
+        };
+        let retired = row_ending_at(now - RETENTION_PAST_ACCEPT - HOUR);
+        let live = row_ending_at(now + DAY);
+        let client = pool.get().await.unwrap();
+        for key in [&retired, &live] {
+            client
+                .execute(
+                    "INSERT INTO issuer_key (id, private_key_enc, public_key, domain_separator, \
+                     issue_from, issue_until, accept_until) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[
+                        &key.id,
+                        &key.private_key_enc,
+                        &key.public_key,
+                        &key.domain_separator,
+                        &key.issue_from,
+                        &key.issue_until,
+                        &key.accept_until,
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        // The two keys' spends interleave, as they do across a rollover.
+        const PER_KEY: i64 = 300;
+        for i in 0..PER_KEY {
+            for key in [&retired, &live] {
+                let value = Sha256::digest(i.to_be_bytes());
+                assert!(
+                    db::record_nullifier(&pool, &key.id, value.as_slice(), &any_sealed_token())
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        async fn count(client: &deadpool_postgres::Client, key_id: &str) -> i64 {
+            client
+                .query_one(
+                    "SELECT count(*) FROM nullifier WHERE issuer_key_id = $1",
+                    &[&key_id],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        }
+
+        const ONE: std::num::NonZeroU32 = std::num::NonZeroU32::MIN;
+        let retired_before = now - RETENTION_PAST_ACCEPT;
+
+        // While another session holds the lock, neither a batch nor a pass
+        // touches anything.
+        let mut holder = pool.get().await.unwrap();
+        let held = holder.transaction().await.unwrap();
+        held.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('eidola-nullifier-prune'), \
+             'nullifier'::regclass::oid::INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db::prune_nullifier_batch(&gateway, retired_before, 0, ONE)
+                .await
+                .unwrap(),
+            db::PruneBatch::Busy
+        );
+        assert_eq!(
+            prune_retired_nullifiers(&gateway, now, ONE, Duration::ZERO)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(count(&client, &retired.id).await, PER_KEY);
+        held.rollback().await.unwrap();
+
+        // One block at a time: every batch prunes only part of the retired
+        // cohort, and the pass ends once it reaches the end of the table.
+        let mut batches = Vec::new();
+        let mut from_block = 0;
+        loop {
+            match db::prune_nullifier_batch(&gateway, retired_before, from_block, ONE)
+                .await
+                .unwrap()
+            {
+                db::PruneBatch::Busy => panic!("nothing else holds the lock"),
+                db::PruneBatch::Pruned { pruned, next_block } => {
+                    batches.push(pruned);
+                    match next_block {
+                        Some(next) => {
+                            assert_eq!(next, from_block + 1);
+                            from_block = next;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        assert!(batches.len() > 1);
+        assert!(batches.iter().all(|&pruned| pruned < PER_KEY));
+        assert_eq!(batches.iter().sum::<i64>(), PER_KEY);
+        assert_eq!(count(&client, &retired.id).await, 0);
+        assert_eq!(count(&client, &live.id).await, PER_KEY);
+
+        // A pass that meets the lock after its first batch waits and carries
+        // on from where it was: another session takes the lock once the pass
+        // has pruned some but not all of the cohort, and holds it across
+        // several of the pass's pauses. The pass deletes nothing meanwhile,
+        // and is still running when the lock is released.
+        for i in PER_KEY..2 * PER_KEY {
+            for key in [&retired, &live] {
+                let value = Sha256::digest(i.to_be_bytes());
+                assert!(
+                    db::record_nullifier(&pool, &key.id, value.as_slice(), &any_sealed_token())
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        let pass = tokio::spawn({
+            let gateway = gateway.clone();
+            async move { prune_retired_nullifiers(&gateway, now, ONE, Duration::from_millis(200)).await }
+        });
+        let contend = async {
+            while count(&client, &retired.id).await == PER_KEY {
+                if pass.is_finished() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let held = holder.transaction().await.unwrap();
+            held.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('eidola-nullifier-prune'), \
+                 'nullifier'::regclass::oid::INTEGER)",
+                &[],
+            )
+            .await
+            .unwrap();
+            let remaining = count(&client, &retired.id).await;
+            assert!(remaining > 0, "the lock was taken before the pass ended");
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert_eq!(count(&client, &retired.id).await, remaining);
+            assert!(!pass.is_finished(), "a pass waits out a busy batch");
+            held.rollback().await.unwrap();
+        };
+        contend.await;
+        assert_eq!(pass.await.unwrap().unwrap(), PER_KEY);
+        assert_eq!(count(&client, &retired.id).await, 0);
+        assert_eq!(count(&client, &live.id).await, 2 * PER_KEY);
+
+        // With nothing left to prune, a pass ends at its first batch.
+        assert_eq!(
+            db::prune_nullifier_batch(&gateway, retired_before, 0, ONE)
+                .await
+                .unwrap(),
+            db::PruneBatch::Pruned {
+                pruned: 0,
+                next_block: None
+            }
+        );
+
+        drop(client);
+        drop(holder);
+        gateway.close();
+        pool.close();
+        admin
+            .batch_execute(&format!(
+                "DROP SCHEMA {schema} CASCADE; DROP OWNED BY {role}; DROP ROLE {role}"
+            ))
+            .await
+            .unwrap();
     }
 
     // --- Refund-token sealing ---
@@ -3022,9 +3425,9 @@ pub(crate) mod tests {
         let nullifier = act.spend_proof.nullifier().to_bytes().to_vec();
         let live = Arc::new(LiveSpends::default());
         assert!(!live.is_live(&key_id, &nullifier));
-        let first = Arc::new(live.serve(&act));
+        let first = Arc::new(live.serve(&act).unwrap());
         let task_copy = Arc::clone(&first);
-        let duplicate = live.serve(&act);
+        let duplicate = live.serve(&act).unwrap();
         drop(duplicate);
         assert!(
             live.is_live(&key_id, &nullifier),
@@ -3037,6 +3440,86 @@ pub(crate) mod tests {
         );
         drop(task_copy);
         assert!(!live.is_live(&key_id, &nullifier));
+    }
+
+    /// **A shutdown records no spend and waits for the ones it serves.**
+    /// Draining closes the set at once: a spend presented after that is
+    /// refused (`503`) before anything could record it, while every spend
+    /// already served stays live. The drain lets them end on their own until
+    /// its first bound, ends the rest then (each request's
+    /// `LiveSpends::ending` resolves), and returns as soon as the last one
+    /// leaves; past its second bound it gives up and says how many were
+    /// left.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_takes_no_spend_and_waits_for_the_served_ones() {
+        let mut keys = Cache::new();
+        let hash = add_key(&mut keys, SystemTime::now() + DAY);
+        let (quick, _) = spend(&keys[&hash], 1000, 300);
+        let (slow, _) = spend(&keys[&hash], 1000, 300);
+        let (stuck, _) = spend(&keys[&hash], 1000, 300);
+        let (late, _) = spend(&keys[&hash], 1000, 300);
+        let start = tokio::time::Instant::now();
+        let (end_at, give_up_at) = (
+            start + Duration::from_secs(5),
+            start + Duration::from_secs(8),
+        );
+
+        // Settles on its own, inside the first bound.
+        let live = Arc::new(LiveSpends::default());
+        let quick = live.serve(&quick).unwrap();
+        let ended_quick = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(quick);
+        });
+        // Settles once ended.
+        let slow = live.serve(&slow).unwrap();
+        let ended_slow = tokio::spawn({
+            let live = live.clone();
+            async move {
+                live.ending().await;
+                assert_eq!(
+                    tokio::time::Instant::now(),
+                    end_at,
+                    "ended at the first bound"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(slow);
+            }
+        });
+        let drained = tokio::spawn({
+            let live = live.clone();
+            async move { live.drain(end_at, give_up_at).await }
+        });
+        tokio::task::yield_now().await;
+        match live.serve(&late) {
+            Err(ServerError::ServiceUnavailable(_)) => {}
+            Err(e) => panic!("expected 503, got {e:?}"),
+            Ok(_) => panic!("a draining process took a new spend"),
+        }
+        assert_eq!(drained.await.unwrap(), 0, "both settled");
+        assert_eq!(
+            tokio::time::Instant::now(),
+            end_at + Duration::from_millis(100),
+            "the drain ends when the last spend leaves"
+        );
+        ended_quick.await.unwrap();
+        ended_slow.await.unwrap();
+
+        // One that never leaves: the drain gives up at its second bound.
+        let live = Arc::new(LiveSpends::default());
+        let start = tokio::time::Instant::now();
+        let stuck = live.serve(&stuck).unwrap();
+        assert_eq!(
+            live.drain(
+                start + Duration::from_secs(5),
+                start + Duration::from_secs(8)
+            )
+            .await,
+            1
+        );
+        assert_eq!(tokio::time::Instant::now(), start + Duration::from_secs(8));
+        drop(stuck);
+        assert_eq!(live.count(), 0);
     }
 
     /// **No forks.** A spend can be answered by two refunds: the provisional
@@ -3345,7 +3828,7 @@ pub(crate) mod tests {
                 br#"{"model":"unknown","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
             ))
             .unwrap();
-        let live = Arc::new(state.live_spends.serve(&act));
+        let live = Arc::new(state.live_spends.serve(&act).unwrap());
         let recording = async move {
             Ok(crate::handlers::tests::paid_inputs(
                 vec![crate::auth::ActSpend {
@@ -3457,6 +3940,7 @@ pub(crate) mod tests {
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
             db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let master_key: [u8; 32] =
@@ -3604,8 +4088,8 @@ pub(crate) mod tests {
         let (fill, fill_pre) = input(next, 5_000, 2_000, 91).await;
         let (p_drain, p_fill) = (provisional_of(&drain).await, provisional_of(&fill).await);
         let lives = [
-            Arc::new(state.live_spends.serve(&drain)),
-            Arc::new(state.live_spends.serve(&fill)),
+            Arc::new(state.live_spends.serve(&drain).unwrap()),
+            Arc::new(state.live_spends.serve(&fill).unwrap()),
         ];
         let sealed = record_spends(&state, &[(&drain, &p_drain), (&fill, &p_fill)], stage)
             .await
@@ -3666,6 +4150,7 @@ pub(crate) mod tests {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         AppState::new(
@@ -3888,6 +4373,7 @@ pub(crate) mod tests {
             &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
             None,
             db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let master_key: [u8; 32] =
@@ -4056,7 +4542,7 @@ pub(crate) mod tests {
         // so; once the request settles, the final one replaces it.
         let (in_flight, in_flight_pre) = spend(1000, 300).await;
         let in_flight_act = act_of(in_flight.clone(), ck.clone());
-        let serving = Arc::new(state.live_spends.serve(&in_flight_act));
+        let serving = Arc::new(state.live_spends.serve(&in_flight_act).unwrap());
         let provisional = {
             let cache = cache.read().await;
             verify_presented_spend(cache.get(&key_hash).unwrap(), &in_flight_act).unwrap()
@@ -4202,6 +4688,208 @@ pub(crate) mod tests {
         }
     }
 
+    /// **A shutdown writes the final refunds it can, records nothing new,
+    /// and leaves the rest to recovery**, against Postgres. Two paid
+    /// requests are being settled by their own tasks when the drain starts:
+    /// one settles once the drain ends what is left, and its final refund is
+    /// stored before the drain returns; the other cannot settle before the
+    /// drain gives up, and its row keeps its provisional refund. A spend
+    /// presented once the drain has started is refused, its nullifier
+    /// unrecorded. In the next process (a state of its own, serving
+    /// nothing), recovery answers the first with its final refund and
+    /// declares the second's provisional one final, as after a crash; the
+    /// second's settlement, writing late, then changes nothing, and asked
+    /// again recovery gives the same answer.
+    ///
+    /// `DATABASE_URL` and `CREDENTIAL_MASTER_KEY` as `just test-integration`
+    /// sets them.
+    #[test]
+    #[ignore]
+    fn a_shutdown_settles_what_it_can_and_recovery_the_rest() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(a_shutdown_settles_what_it_can())
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn a_shutdown_settles_what_it_can() {
+        use crate::auth::ActSpend;
+        use crate::backend::Catalog;
+        use crate::handlers::{record_inputs, settle_inputs};
+
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+        let pool = db::create_pool(
+            &std::env::var("DATABASE_URL").expect("DATABASE_URL must be set"),
+            None,
+            db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
+        let master_key: [u8; 32] =
+            hex::decode(std::env::var("CREDENTIAL_MASTER_KEY").unwrap_or_else(|_| "00".repeat(32)))
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let cache: KeyCache = Arc::new(RwLock::new(HashMap::new()));
+        let key_hash = ensure_keys(&cache, &master_key, &pool).await.unwrap();
+        let key_id = hex::encode(key_hash);
+        let process = || {
+            AppState::new(
+                Catalog::new(None).unwrap(),
+                None,
+                pool.clone(),
+                master_key,
+                cache.clone(),
+                None,
+                None,
+            )
+        };
+        let state = process();
+        let ck = client_key(7);
+
+        // A spend of `share` from a credential of 1,000, with its
+        // provisional refund.
+        let spend = async |share: u128| {
+            let cache = cache.read().await;
+            let key = cache.get(&key_hash).unwrap();
+            let pre = PreIssuance::random(OsRng);
+            let request = pre.request(&key.params, OsRng);
+            let response = key
+                .secret_key
+                .issue::<ACT_L>(
+                    &key.params,
+                    &request,
+                    credit_to_scalar::<ACT_L>(1000).unwrap(),
+                    key.request_context_scalar,
+                    OsRng,
+                )
+                .unwrap();
+            let (proof, _) = pre
+                .to_credit_token::<ACT_L>(&key.params, key.secret_key.public(), &request, &response)
+                .unwrap()
+                .prove_spend::<ACT_L>(
+                    &key.params,
+                    credit_to_scalar::<ACT_L>(share).unwrap(),
+                    OsRng,
+                )
+                .unwrap();
+            let act = ActSpend {
+                challenge_digest: compute_challenge_digest(),
+                issuer_key_hash: key_hash,
+                spend_proof: proof,
+                refund_key: ck.clone(),
+                provisional: None,
+                live: None,
+            };
+            let provisional = verify_presented_spend(key, &act).unwrap();
+            (act, provisional)
+        };
+        let recover = async |state: &AppState, act: &ActSpend| {
+            let Json(r) = recover_presented_refund(state, act).await.unwrap();
+            (r.refunds[0].refund.clone(), r.provisional)
+        };
+
+        // Two requests recorded and being served, each settled by a task of
+        // its own: the first once the drain ends it, the second only once
+        // let go, after the drain.
+        let (settles, settles_provisional) = spend(300).await;
+        let (stays, stays_provisional) = spend(300).await;
+        let (refused, refused_provisional) = spend(300).await;
+        let stays_provisional_cbor = stays_provisional.cbor.clone();
+        let record = async |act: &ActSpend, provisional: SignedRefund| {
+            record_inputs(
+                state.clone(),
+                vec![act.clone()],
+                vec![300],
+                vec![provisional],
+            )
+            .await
+        };
+        let settling = record(&settles, settles_provisional).await.unwrap();
+        let settled = tokio::spawn({
+            let state = state.clone();
+            async move {
+                state.live_spends.ending().await;
+                settle_inputs(&state, &settling, 100).await
+            }
+        });
+        let staying = record(&stays, stays_provisional).await.unwrap();
+        let (let_go, held) = tokio::sync::oneshot::channel::<()>();
+        let late = tokio::spawn({
+            let state = state.clone();
+            async move {
+                let _ = held.await;
+                settle_inputs(&state, &staying, 100).await
+            }
+        });
+
+        let now = tokio::time::Instant::now();
+        let drain = tokio::spawn({
+            let live = state.live_spends.clone();
+            async move {
+                live.drain(
+                    now + Duration::from_millis(200),
+                    now + Duration::from_secs(2),
+                )
+                .await
+            }
+        });
+        tokio::task::yield_now().await;
+        match record(&refused, refused_provisional).await {
+            Err(ServerError::ServiceUnavailable(_)) => {}
+            Err(e) => panic!("expected 503, got {e:?}"),
+            Ok(_) => panic!("a draining process recorded a spend"),
+        }
+        assert!(
+            db::get_refund_token(&pool, &key_id, &refused.spend_proof.nullifier().to_bytes())
+                .await
+                .unwrap()
+                .is_none(),
+            "a refused spend's nullifier is not recorded"
+        );
+        assert_eq!(drain.await.unwrap(), 1, "one request was left unsettled");
+        let settled = settled.await.unwrap();
+        assert_eq!(settled.len(), 1);
+
+        // In this process, the unsettled one is still served: provisional.
+        let (_, provisional) = recover(&state, &stays).await;
+        assert!(provisional, "served by this process, so still provisional");
+
+        // The next process.
+        let next = process();
+        let (refund, provisional) = recover(&next, &settles).await;
+        assert!(!provisional, "settled before the exit");
+        assert_eq!(refund, settled[0].refund, "its final refund was stored");
+        let (declared, provisional) = recover(&next, &stays).await;
+        assert!(
+            !provisional,
+            "nothing serves it, so its provisional refund is final"
+        );
+        assert_eq!(
+            URL_SAFE_NO_PAD.decode(&declared).unwrap(),
+            stays_provisional_cbor
+        );
+        let _ = let_go.send(());
+        let in_band = late.await.unwrap();
+        assert_ne!(
+            in_band[0].refund, declared,
+            "the late settlement signed another refund"
+        );
+        assert_eq!(
+            recover(&next, &stays).await,
+            (declared, false),
+            "and stored none of it"
+        );
+    }
+
     /// **Recovery refuses a share of zero before it verifies or reads
     /// anything**, as the chat spend does: a valid proof of a zero charge,
     /// under a key that accepts spends, is answered 400 without reaching the
@@ -4277,6 +4965,7 @@ pub(crate) mod tests {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let mut keys = Cache::new();
@@ -4520,6 +5209,7 @@ pub(crate) mod tests {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         let mut keys = Cache::new();
@@ -4599,7 +5289,13 @@ pub(crate) mod tests {
     #[ignore]
     async fn keys_stay_on_the_calendar_across_restarts_and_an_edited_row_is_refused() {
         let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-        let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
+        let pool = db::create_pool(
+            &url,
+            None,
+            db::test_ssl_cert().as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
         let master_key: [u8; 32] =
             hex::decode(std::env::var("CREDENTIAL_MASTER_KEY").unwrap_or_else(|_| "00".repeat(32)))
                 .unwrap()
@@ -4692,6 +5388,7 @@ pub(crate) mod tests {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap();
         AppState::new(
@@ -5060,7 +5757,13 @@ pub(crate) mod tests {
     fn a_key_the_database_does_not_hold_is_retired() {
         run_on_large_stack(|| async {
             let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-            let pool = db::create_pool(&url, None, db::test_ssl_cert().as_deref()).unwrap();
+            let pool = db::create_pool(
+                &url,
+                None,
+                db::test_ssl_cert().as_deref(),
+                eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+            )
+            .unwrap();
             let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut held = Cache::new();
             let params_key = add_key(&mut held, SystemTime::now() + DAY);

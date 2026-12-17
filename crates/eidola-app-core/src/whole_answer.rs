@@ -20,9 +20,9 @@
 //! taken out of it is held to the caller's ceiling on the answer
 //! ([`AnswerHold`], which the streaming round keeps too). A stream that ends
 //! without saying it finished — the gateway cut it short — is no whole
-//! answer: it is an [`AnswerFailure`]
-//! carrying the refunds the stream delivered and what the Record keeps of it,
-//! which is what a streaming twin does with the same ending.
+//! answer: it is an [`AnswerFailure`] carrying the refunds the stream
+//! delivered, which is what a streaming twin does with the same ending. The
+//! exchange itself is recorded by the transport ([`crate::transport::record`]).
 
 use std::collections::BTreeMap;
 
@@ -31,7 +31,6 @@ use serde_json::Value;
 use crate::backends::BackendKind;
 use crate::error::AppError;
 use crate::peer_read::{self, BoundedBody};
-use crate::recorded::{self, RecordedBody};
 
 /// How a backend gives a blocking caller one whole answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +43,12 @@ pub(crate) enum WholeAnswer {
     /// is, read **strictly** ([`Strictness::Node`]), silence bounded by its
     /// route's idle bound.
     Node(std::time::Duration),
+    /// [`Self::Assembled`], with silence bounded ([`Strictness::Padded`]):
+    /// the gateway writes a frame on every tick from the moment it answers,
+    /// so a reader that must not wait on a stopped gateway for ever can hold
+    /// it to an idle bound. Only the proxy reads one.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    Padded(std::time::Duration),
 }
 
 /// How a stream's events are read ([`read_events`]).
@@ -60,23 +65,23 @@ pub(crate) enum Strictness {
     /// silence past the route's idle bound (`EngineLiveness::idle`), or an end
     /// before `[DONE]` is a failed stream, never a whole one.
     Node(std::time::Duration),
+    /// [`Self::Lenient`], and silence past the bound is a failed read: a
+    /// padded stream that has stopped.
+    Padded(std::time::Duration),
 }
 
-/// A whole answer: its body as a blocking backend writes it, and what the
-/// Record keeps of the exchange.
+/// A whole answer: its body as a blocking backend writes it.
 pub(crate) struct Answer {
     /// The completion (or, for a non-2xx, the error document), read under the
     /// caller's ceiling.
     pub(crate) body: BoundedBody,
-    pub(crate) record: Vec<u8>,
 }
 
 /// An answer that did not arrive whole: a read that failed, a stream cut
 /// short, or a stream that was not one. The exchange happened, so the
-/// Record keeps what arrived, and the refunds it carried settle the spend.
+/// refunds it carried settle the spend.
 pub(crate) struct AnswerFailure {
     pub(crate) error: AppError,
-    pub(crate) record: Vec<u8>,
     /// The `refunds` the answer delivered before it ended, if any.
     pub(crate) refund: Option<Value>,
 }
@@ -110,6 +115,7 @@ impl WholeAnswer {
     pub(crate) fn strictness(self) -> Strictness {
         match self {
             WholeAnswer::Node(idle) => Strictness::Node(idle),
+            WholeAnswer::Padded(idle) => Strictness::Padded(idle),
             WholeAnswer::Body | WholeAnswer::Assembled => Strictness::Lenient,
         }
     }
@@ -128,13 +134,19 @@ impl WholeAnswer {
         backend_id: &str,
     ) -> Result<Answer, Box<AnswerFailure>> {
         let status = response.status();
+        // A padded backend writes a whole body at once, so its silence is
+        // bounded as its stream's is.
+        let silence = match self {
+            WholeAnswer::Padded(idle) => Some(idle),
+            _ => None,
+        };
         if self == WholeAnswer::Body || !status.is_success() {
-            return read_body(response, ceiling).await;
+            return read_body(response, ceiling, silence).await;
         }
         if !crate::is_event_stream(response.headers()) {
             // Asked for a stream, answered something else: refused, after its
             // refunds are read, since the credential is spent either way.
-            let answer = read_body(response, ceiling).await?;
+            let answer = read_body(response, ceiling, silence).await?;
             let refund = (!answer.body.over_ceiling)
                 .then(|| serde_json::from_slice::<Value>(&answer.body.bytes).ok())
                 .flatten()
@@ -144,11 +156,7 @@ impl WholeAnswer {
             } else {
                 not_an_event_stream(backend_id, status.as_u16())
             };
-            return Err(Box::new(AnswerFailure {
-                error,
-                record: answer.record,
-                refund,
-            }));
+            return Err(Box::new(AnswerFailure { error, refund }));
         }
         let mut assembler = Assembler::under(ceiling);
         let envelope = peer_read::MAX_ASSEMBLED_STREAM_BYTES.max(ceiling);
@@ -159,7 +167,6 @@ impl WholeAnswer {
         if let Some(error) = read.read_error {
             return Err(Box::new(AnswerFailure {
                 error,
-                record: read.raw.seal_response(false),
                 refund: read.refund,
             }));
         }
@@ -167,14 +174,12 @@ impl WholeAnswer {
         if assembler.hold.past_ceiling() {
             return Err(Box::new(AnswerFailure {
                 error: peer_read::answer_past_ceiling(backend_id),
-                record: read.raw.seal_response(read.finished),
                 refund: read.refund,
             }));
         }
         if !read.finished && !assembler.finished() {
             return Err(Box::new(AnswerFailure {
                 error: stream_ended_unfinished(),
-                record: read.raw.seal_response(true),
                 refund: read.refund,
             }));
         }
@@ -184,8 +189,14 @@ impl WholeAnswer {
                 bytes: body.to_string().into_bytes(),
                 over_ceiling: false,
             },
-            record: read.raw.seal_response(true),
         })
+    }
+}
+
+/// The failure a padded stream that stopped sending becomes.
+pub(crate) fn stream_went_silent(backend_id: &str) -> AppError {
+    AppError::Network {
+        message: format!("`{backend_id}` stopped sending its stream"),
     }
 }
 
@@ -193,16 +204,13 @@ impl WholeAnswer {
 async fn read_body(
     response: crate::transport::Response,
     ceiling: usize,
+    silence: Option<std::time::Duration>,
 ) -> Result<Answer, Box<AnswerFailure>> {
-    match peer_read::read_bounded(response, ceiling).await {
-        Ok(body) => {
-            let record = recorded::recorded_answer(&body);
-            Ok(Answer { body, record })
-        }
+    match peer_read::read_bounded_within(response, ceiling, silence).await {
+        Ok(body) => Ok(Answer { body }),
         Err(failure) => Err(Box::new(AnswerFailure {
             error: failure.error,
-            record: recorded::recorded_cut_answer(&failure.partial),
-            refund: None,
+            refund: peer_read::refund_in(&failure.partial),
         })),
     }
 }
@@ -228,8 +236,6 @@ pub(crate) fn stream_ended_unfinished() -> AppError {
 
 /// What reading a stream came to.
 pub(crate) struct EventsRead {
-    /// What the Record keeps, padding counted and not kept.
-    pub(crate) raw: RecordedBody,
     /// What stopped the read before the upstream's own end, if anything did.
     pub(crate) read_error: Option<AppError>,
     /// Whether `[DONE]` arrived.
@@ -246,9 +252,8 @@ const END_OF_STREAM_WAIT: std::time::Duration = std::time::Duration::from_secs(1
 /// Read a server-sent event stream to its end, handing each event's JSON
 /// data to `on_event` (`[DONE]` is [`EventsRead::finished`]).
 ///
-/// **Three bounds, because a peer chooses every byte here.** What the Record
-/// keeps ([`RecordedBody`], the retention cap), what one event may accumulate
-/// before it is refused ([`peer_read::MAX_SSE_EVENT_BYTES`], the frame
+/// **Two bounds, because a peer chooses every byte here.** What one event
+/// may accumulate before it is refused ([`peer_read::MAX_SSE_EVENT_BYTES`], the frame
 /// buffer's ceiling: a backend that never ends an event would otherwise grow
 /// it until the process dies), and what the whole stream may deliver
 /// (`ceiling`, on its envelope: every event that is not padding counts in
@@ -273,15 +278,21 @@ pub(crate) async fn read_events(
     let mut byte_stream = response.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     let mut scan = crate::EventScan::default();
-    let mut raw = RecordedBody::default();
+    // What the stream is made of so far: every event that is not padding
+    // ([`crate::is_padding_event`]), counted in full.
+    let mut payload = 0usize;
     let mut read_error: Option<AppError> = None;
     let mut finished = false;
     let mut refund: Option<Value> = None;
     let idle = match strictness {
-        Strictness::Node(idle) => Some(idle),
+        Strictness::Node(idle) | Strictness::Padded(idle) => Some(idle),
         Strictness::Lenient => None,
     };
-    let strict = idle.is_some();
+    let strict = matches!(strictness, Strictness::Node(_));
+    // Silence ends a read without cutting what had arrived: an event whose
+    // JSON is whole, short only of its blank line, is still read for its
+    // refund below.
+    let mut went_silent = false;
 
     loop {
         // A node writes a frame on every tick whatever its engine is doing,
@@ -291,10 +302,15 @@ pub(crate) async fn read_events(
             match crate::rt::timeout(idle, byte_stream.next()).await {
                 Ok(chunk) => chunk,
                 Err(_) => {
-                    read_error = Some(crate::direct_engine::refused(
-                        backend_id,
-                        crate::direct_engine::EngineRefusal::Unresponsive,
-                    ));
+                    read_error = Some(if strict {
+                        crate::direct_engine::refused(
+                            backend_id,
+                            crate::direct_engine::EngineRefusal::Unresponsive,
+                        )
+                    } else {
+                        stream_went_silent(backend_id)
+                    });
+                    went_silent = true;
                     break;
                 }
             }
@@ -333,7 +349,9 @@ pub(crate) async fn read_events(
             // The boundary itself — 2, 3 or 4 bytes, whichever pair of line
             // terminators matched — goes to the Record with its event.
             let boundary = buf.drain(..boundary_len).collect::<Vec<u8>>();
-            raw.push_event(&event_bytes, &boundary);
+            if !crate::is_padding_event(&event_bytes) {
+                payload += event_bytes.len() + boundary.len();
+            }
             // A node's block is read by the shared reader, which knows only
             // what a node writes: anything else ends the stream as a failure.
             if strict {
@@ -344,7 +362,7 @@ pub(crate) async fn read_events(
                         continue;
                     }
                     Ok(Some(NodeEvent::Json(json))) => {
-                        if raw.payload_received() > ceiling {
+                        if payload > ceiling {
                             read_error = Some(past_stream_ceiling(ceiling));
                             stopped = true;
                             break;
@@ -364,7 +382,7 @@ pub(crate) async fn read_events(
             // transport chunk: the Eidola server streams fixed-size frames on
             // a fixed tick, filled with comment events for as long as the
             // answer runs. The event that crosses the ceiling is not used.
-            if raw.payload_received() > ceiling {
+            if payload > ceiling {
                 read_error = Some(past_stream_ceiling(ceiling));
                 stopped = true;
                 break;
@@ -399,7 +417,6 @@ pub(crate) async fn read_events(
         }
         if oversized || peer_read::event_past_ceiling(None, buf.len()) {
             read_error = Some(peer_read::oversized_event(backend_id));
-            raw.push_event(&buf, &[]);
             buf.clear();
             break;
         }
@@ -427,10 +444,6 @@ pub(crate) async fn read_events(
         })
         .await;
     }
-    // Whatever arrived and was not drained as an event (a partial event, or
-    // what followed `[DONE]`) is recorded as it came.
-    raw.push_event(&buf, &[]);
-
     // A node's stream is whole only once it said `[DONE]`: a finish reason
     // on a chunk is the engine's, and the stream may still fail after it.
     if strict && read_error.is_none() && !finished {
@@ -441,7 +454,7 @@ pub(crate) async fn read_events(
     // nothing in it becomes part of the answer; a refund in it is still the
     // credential's successor, and wallet material settles wherever the server
     // put it.
-    if read_error.is_none()
+    if (read_error.is_none() || went_silent)
         && !finished
         && let Ok(tail) = std::str::from_utf8(&buf)
         && let Some(payload) = crate::sse_event_data(tail)
@@ -452,7 +465,6 @@ pub(crate) async fn read_events(
     }
 
     EventsRead {
-        raw,
         read_error,
         finished,
         refund,
@@ -520,7 +532,7 @@ pub(crate) fn node_event(
 }
 
 /// The `object` of the gateway's terminal metadata event.
-const METADATA_OBJECT: &str = "eidola.chat.completion.metadata";
+pub(crate) const METADATA_OBJECT: &str = "eidola.chat.completion.metadata";
 
 /// One choice as its deltas arrive.
 #[derive(Default)]
@@ -735,7 +747,7 @@ impl Assembler {
             .collect();
         let mut body = serde_json::Map::new();
         body.insert("id".into(), self.id.unwrap_or_else(|| "".into()));
-        body.insert("object".into(), "eidola.chat.completion".into());
+        body.insert("object".into(), "chat.completion".into());
         body.insert("created".into(), self.created.unwrap_or_else(|| 0.into()));
         body.insert("model".into(), self.model.unwrap_or_else(|| "".into()));
         body.insert("choices".into(), Value::Array(choices));

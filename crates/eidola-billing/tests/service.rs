@@ -166,11 +166,7 @@ impl Fixture {
             .build()
             .unwrap();
         let c = pool.get().await.unwrap();
-        c.batch_execute(include_str!(
-            "../../eidola-server-gateway/schema/schema.sql"
-        ))
-        .await
-        .unwrap();
+        c.batch_execute(eidola_schema::SCHEMA).await.unwrap();
         let account = Uuid::new_v4();
         c.execute(
             "INSERT INTO account(id,secret_hash,stripe_customer_id) VALUES($1,'test','cus_1')",

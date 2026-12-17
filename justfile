@@ -98,7 +98,7 @@ engine-direct:
 db-reset:
     docker compose exec postgres dropdb -U eidola --if-exists eidola
     docker compose exec postgres createdb -U eidola eidola
-    docker compose exec postgres psql -U eidola -d eidola -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/schema.sql
+    docker compose exec -T postgres psql -U eidola -d eidola -v ON_ERROR_STOP=1 -f - < crates/eidola-schema/schema.sql
 
 # --- Build (local toolchain, fast iteration) ---
 
@@ -248,21 +248,24 @@ mobile-android-repro *args:
     mobile/android/repro.sh {{args}}
 
 # Build and run a system: gateway, accounts, billing, cli, gui, notepad, www, or engine-server
+[positional-arguments]
 run system *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    case "{{ system }}" in
+    system="$1"
+    shift
+    case "$system" in
       gateway)
-        cargo run -p eidola-server-gateway -- {{ args }}
+        cargo run -p eidola-server-gateway -- "$@"
         ;;
       accounts)
-        cargo run -p eidola-server-accounts -- {{ args }}
+        cargo run -p eidola-server-accounts -- "$@"
         ;;
       billing)
-        cargo run -p eidola-billing-worker -- {{ args }}
+        cargo run -p eidola-billing-worker -- "$@"
         ;;
       cli)
-        cargo run -p eidola-cli -- {{ args }}
+        cargo run -p eidola-cli -- "$@"
         ;;
       gui)
         # Build + assemble the .app, then `open` it so AppKit launches us
@@ -273,23 +276,29 @@ run system *args:
         # focus. On non-macOS we fall back to `cargo run`.
         if [[ "$(uname -s)" == "Darwin" ]]; then
           just build gui
-          open -W "crates/eidola-gui/build/Eidola.app" --args {{ args }}
+          # A running stable copy must not swallow the dev launch. Pass
+          # the profile explicitly through LaunchServices, even if empty.
+          launch=(open -n -W)
+          if [[ -n "${EIDOLA_PROFILE_DIR+x}" ]]; then
+            launch+=(--env "EIDOLA_PROFILE_DIR=$EIDOLA_PROFILE_DIR")
+          fi
+          "${launch[@]}" "crates/eidola-gui/build/Eidola.app" --args "$@"
         else
-          cargo run -p eidola-gui -- {{ args }}
+          cargo run -p eidola-gui -- "$@"
         fi
         ;;
       notepad)
         if [[ "$(uname -s)" == "Darwin" ]]; then
           just build notepad
-          open -W "crates/eidola-notepad/build/Eidola Notepad.app" --args {{ args }}
+          open -W "crates/eidola-notepad/build/Eidola Notepad.app" --args "$@"
         else
-          cargo run -p eidola-notepad -- {{ args }}
+          cargo run -p eidola-notepad -- "$@"
         fi
         ;;
       www)
         # Dev server at http://127.0.0.1:8000 — drafts included, rebuilds
         # on change. Pass --addr <host:port> to override.
-        cargo run -q -p eidola-www -- serve {{ args }}
+        cargo run -q -p eidola-www -- serve "$@"
         ;;
       engine-server)
         # An inference node on 127.0.0.1:8090 serving the synthetic dev model (random
@@ -299,7 +308,6 @@ run system *args:
         # the weights hash is printed below and served by GET /v1/engine/info. No
         # EIDOLA_ENV_PREFIX, so the names are read as written. See
         # crates/eidola-server-engine/AGENTS.md.
-        set -- {{ args }}
         dir=target/engine-dev-model id=mimo-dev family=
         if [ "${1:-}" = qwen ]; then
           dir=target/engine-dev-model-qwen id=qwen-dev family=--qwen
@@ -335,7 +343,7 @@ run system *args:
           cargo run -p eidola-server-engine -- "$@"
         ;;
       *)
-        echo "error: unknown system '{{ system }}' (expected: gateway, accounts, billing, cli, gui, notepad, www, engine-server)" >&2
+        echo "error: unknown system '$system' (expected: gateway, accounts, billing, cli, gui, notepad, www, engine-server)" >&2
         exit 1
         ;;
     esac
@@ -408,6 +416,18 @@ test-billing:
     cargo test -p eidola-billing -- --ignored --test-threads=1
     cargo test -p eidola-billing-worker -- --ignored --test-threads=1
     cargo test -p eidola-server-accounts -- --ignored --test-threads=1
+
+# Schema migration tests create and drop databases of their own, so the role
+# in BILLING_TEST_DATABASE_URL needs CREATEDB.
+test-schema:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${BILLING_TEST_DATABASE_URL:?set BILLING_TEST_DATABASE_URL to a disposable Postgres database}"
+    if [ -z "${DATABASE_SSL_CERT:-}" ] && [ -f .dev-certs/postgres/ca.pem ]; then
+        DATABASE_SSL_CERT="$(cat .dev-certs/postgres/ca.pem)"
+        export DATABASE_SSL_CERT
+    fi
+    cargo test -p eidola-schema -- --include-ignored --test-threads=1
 
 # Run E2E webhook smoke tests (requires STRIPE_API_KEY)
 test-webhook-smoke:

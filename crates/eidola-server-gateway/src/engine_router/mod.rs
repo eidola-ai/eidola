@@ -696,6 +696,18 @@ impl EngineRouter {
             .collect()
     }
 
+    /// Whether pinned model `model` (a weights hash) has an upstream taking
+    /// traffic now ([`Breaker::serving`]): what `/v1/models` publishes as its
+    /// availability. One bit per model, never which or how many upstreams.
+    /// A request is still routed by the state it finds when it arrives.
+    pub fn serving(&self, model: &str) -> bool {
+        self.inner
+            .upstreams
+            .load()
+            .get(model)
+            .is_some_and(|list| list.iter().any(|u| u.breaker().serving()))
+    }
+
     /// Read placement from `source` and apply it, then probe what is due. A
     /// failed read keeps the current placement.
     pub async fn refresh(&self, source: &dyn PlacementSource) {

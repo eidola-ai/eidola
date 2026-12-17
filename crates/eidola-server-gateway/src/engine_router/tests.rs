@@ -1042,6 +1042,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap(),
         [0u8; 32],
@@ -1054,7 +1055,7 @@ async fn a_stream_dropped_before_it_opens_is_settled() {
         .unwrap();
     assert_eq!(verification_count::of(&proof), 1);
 
-    let live = Arc::new(state.live_spends.serve(&act));
+    let live = Arc::new(state.live_spends.serve(&act).unwrap());
     let recording = async move {
         Ok(crate::handlers::tests::paid_inputs(
             vec![crate::auth::ActSpend {
@@ -1649,7 +1650,13 @@ fn catalog_model() -> Model {
 async fn placement_reads_the_schemas_table() {
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
-    let pool = crate::db::create_pool(&url, None, crate::db::test_ssl_cert().as_deref()).unwrap();
+    let pool = crate::db::create_pool(
+        &url,
+        None,
+        crate::db::test_ssl_cert().as_deref(),
+        eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+    )
+    .unwrap();
     let model = format!("placement-test-{}", uuid::Uuid::new_v4());
     let client = pool.get().await.unwrap();
     for (url, enabled) in [("https://b.test", true), ("https://a.test", false)] {
@@ -2164,6 +2171,7 @@ fn paying_state(
             "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
             None,
             None,
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
         )
         .unwrap(),
         [0u8; 32],
@@ -2189,7 +2197,7 @@ async fn paid_handler_on(
     crate::handlers::check_presented_spends(state, std::slice::from_ref(&act))
         .await
         .unwrap();
-    let live = Arc::new(state.live_spends.serve(&act));
+    let live = Arc::new(state.live_spends.serve(&act).unwrap());
     let recording = async move {
         Ok(crate::handlers::tests::paid_inputs(
             vec![crate::auth::ActSpend {
@@ -3194,4 +3202,217 @@ async fn local_cpu_wiring_attests_and_checks_the_catalog_weights() {
             .await
             .is_err()
     );
+}
+
+/// **A shutdown ends the paid requests it still serves and settles each as
+/// its deadline would have.** Once the drain ends what is left
+/// (`LiveSpends::drain`), a stream whose engine holds its answer open, its
+/// client still reading, ends early: charged what the same stream ended at
+/// its deadline is charged, its refund handed over in band, and no `[DONE]`.
+/// A request that declares a cached prefix, still waiting for its engine's
+/// admission, is refused for the request fee, and so is one the shutdown
+/// ended before it was sent to any engine. Each leaves the live set once
+/// settled, so the drain returns with nothing unsettled.
+#[test]
+fn a_shutdown_ends_and_settles_the_requests_it_serves() {
+    // Signing a refund needs more stack than a test thread has.
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(a_shutdown_ends_and_settles())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn a_shutdown_ends_and_settles() {
+    let fee = eidola_common::pricing::REQUEST_FEE_CREDITS as u128;
+    // Answered under a drain that ends what it serves `end_after` from its
+    // start, which is before the request runs: the answer, and how many
+    // spends the drain left unsettled.
+    let drained = async |router: &EngineRouter,
+                         validated: ValidatedRequest,
+                         hold: u128,
+                         end_after: Duration| {
+        let (handler, c, state, _, _) =
+            paid_handler_for(router, validated, hold, MAX_REQUEST_DURATION).await;
+        let drain = tokio::spawn({
+            let live = state.live_spends.clone();
+            async move {
+                let now = tokio::time::Instant::now();
+                live.drain(now + end_after, now + Duration::from_secs(5))
+                    .await
+            }
+        });
+        while end_after.is_zero() && !state.live_spends.is_ending() {
+            tokio::task::yield_now().await;
+        }
+        let (status, finished, token, body) = answered(handler, &c).await;
+        let credits = anonymous_credits::p384::scalar_to_credit::<
+            { eidola_common::spend_credentials::ACT_L },
+        >(&token.credits())
+        .unwrap();
+        let unsettled = drain.await.unwrap();
+        assert_eq!(state.live_spends.count(), 0);
+        (status, finished, credits, body, unsettled)
+    };
+    let routed = async |mode: Mode| {
+        let e = engine(Identity::of(MODEL_A)).await;
+        let router = router_for(&[&e], models());
+        router
+            .apply_placement(&[e.row(MODEL_A, DEPLOYMENT_A)])
+            .await;
+        router.probe_due().await;
+        e.set_mode(mode);
+        (e, router)
+    };
+    let plain = || request(MODEL_A, None, true);
+    let plain_hold =
+        crate::handlers::tests::worst_case_cost(plain().request(), &catalog_model()).unwrap();
+
+    // A stream its engine holds open.
+    let (a, router) = routed(Mode::Hold).await;
+    let (status, finished, at_deadline, _) =
+        paid_request_for(&router, plain(), plain_hold, Duration::from_millis(500)).await;
+    assert_eq!(status, 200);
+    assert!(!finished);
+    assert!(at_deadline < CREDITS, "charged for what it held");
+    let (status, finished, credits, body, unsettled) =
+        drained(&router, plain(), plain_hold, Duration::from_millis(500)).await;
+    assert_eq!(status, 200);
+    assert!(!finished, "an ended stream is no finished answer");
+    assert_eq!(body["object"], "eidola.chat.completion.metadata");
+    assert_eq!(credits, at_deadline, "charged as at its deadline");
+    assert_eq!(unsettled, 0);
+    a.state.release.notify_waiters();
+
+    // A declared prefix its engine has not admitted.
+    let (b, router) = routed(Mode::Stall).await;
+    let declared = declared_request(&key_text(3));
+    let hold =
+        crate::handlers::tests::worst_case_cost(declared.request(), &catalog_model()).unwrap();
+    let (status, finished, credits, body, unsettled) =
+        drained(&router, declared, hold, Duration::from_millis(500)).await;
+    assert_eq!(status, 503);
+    assert!(!finished);
+    assert_eq!(body["error"]["type"], "service_unavailable");
+    assert_eq!(credits, CREDITS - fee, "charged the fee alone");
+    assert_eq!(unsettled, 0);
+    b.state.release.notify_waiters();
+
+    // Ended before it was sent.
+    let (c, router) = routed(Mode::Serve).await;
+    let (status, finished, credits, body, unsettled) =
+        drained(&router, plain(), plain_hold, Duration::ZERO).await;
+    assert_eq!(status, 503);
+    assert!(!finished);
+    assert_eq!(body["error"]["type"], "service_unavailable");
+    assert_eq!(credits, CREDITS - fee, "charged the fee alone");
+    assert_eq!(unsettled, 0);
+    assert!(c.chats().is_empty(), "no engine was asked");
+}
+
+/// What `GET /v1/models` on `state` says of the model `sha256`, with the
+/// response's `Cache-Control`; every other listed model is asserted
+/// unavailable, since no engine serves it here.
+async fn listed_availability(state: &crate::AppState, sha256: &str) -> String {
+    let response = crate::handlers::list_models(State(state.clone()))
+        .await
+        .into_response();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[axum::http::header::CACHE_CONTROL],
+        "no-store",
+        "availability is live state"
+    );
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let listing: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let mut found = None;
+    for model in listing["data"].as_array().unwrap() {
+        let availability = model["availability"].as_str().unwrap().to_string();
+        if model["sha256"] == sha256 {
+            found = Some(availability);
+        } else {
+            assert_eq!(availability, "unavailable", "{}", model["sha256"]);
+        }
+    }
+    found.expect("a model with no engine is still listed")
+}
+
+/// **The listing's availability follows the router's live state**, and the
+/// model stays listed whatever it is: unavailable until an engine for it is
+/// placed and verified; available while any one of its engines takes
+/// traffic (failover); unavailable when none does, and again once one
+/// recovers; unavailable when placement removes its last engine.
+#[tokio::test]
+async fn the_model_listing_follows_placement_and_engine_health() {
+    let sha256: &'static str = crate::models::MODEL_CATALOG
+        .iter()
+        .find(|row| !row.lifecycle.is_retired())
+        .unwrap()
+        .sha256;
+    let identity = || Identity {
+        model: sha256,
+        weights: sha256,
+        ..Identity::of(MODEL_A)
+    };
+    let engines = [engine(identity()).await, engine(identity()).await];
+    let refs: Vec<&Engine> = engines.iter().collect();
+    let router = router_for(
+        &refs,
+        vec![EngineModel::fixture(
+            pinned(sha256, sha256),
+            vec![(DEPLOYMENT_A.into(), pin(MEASUREMENT_A, None))],
+        )],
+    );
+    let state = paying_state(&router, crate::credentials::tests::Cache::new(), None);
+    let rows: Vec<EnginePlacementRow> = engines
+        .iter()
+        .map(|e| e.row(sha256, DEPLOYMENT_A))
+        .collect();
+
+    // No placement, then placed but not yet verified.
+    assert_eq!(listed_availability(&state, sha256).await, "unavailable");
+    router.apply_placement(&rows[..1]).await;
+    assert_eq!(listed_availability(&state, sha256).await, "unavailable");
+
+    // A single deployed engine, verified.
+    router.probe_due().await;
+    assert_eq!(listed_availability(&state, sha256).await, "available");
+
+    // A second engine; the first fails its probe and opens. The model is
+    // still served, by the other.
+    router.apply_placement(&rows).await;
+    router.probe_due().await;
+    engines[0].state.healthy.store(false, Ordering::Relaxed);
+    router.probe_due().await;
+    assert!(!upstream(&router, sha256, &engines[0].base_url).routable());
+    assert_eq!(listed_availability(&state, sha256).await, "available");
+    router.send(&request(sha256, None, true)).await.unwrap();
+
+    // Neither takes traffic: unavailable, and a request is refused.
+    engines[1].state.healthy.store(false, Ordering::Relaxed);
+    router.probe_due().await;
+    assert_eq!(listed_availability(&state, sha256).await, "unavailable");
+    assert!(is_unavailable(
+        &router.send(&request(sha256, None, true)).await
+    ));
+
+    // Recovery: once its backoff has passed, a passing probe lets one back
+    // in (half-open), and the model is available again.
+    engines[1].state.healthy.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    router.probe_due().await;
+    assert_eq!(listed_availability(&state, sha256).await, "available");
+
+    // Placement removes every engine: listed, unavailable.
+    router.apply_placement(&[]).await;
+    assert_eq!(listed_availability(&state, sha256).await, "unavailable");
 }

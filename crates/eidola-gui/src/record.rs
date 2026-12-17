@@ -1,15 +1,18 @@
 //! The Record window — the trust door's engine room.
 //!
-//! Everything the app ever sent or received is recorded in the local Turso
-//! database; this window is the door to that raw record. Three sections:
+//! Every request the app sends, and what came back, is recorded in the local
+//! Turso database by app-core's transport; this window is the door to that
+//! raw record. Three sections:
 //!
 //! - **Attestations** — hardware attestation documents captured per
 //!   connection (`attestation` table). Detail: the full raw document,
 //!   pretty-printed when it parses as JSON, hex otherwise.
-//! - **Requests** — every HTTP request/response pair (`request` joined with
-//!   `connection`). Detail: raw headers and bodies, selectable, capped at
-//!   64 KiB inline (Copy always yields the full payload). Nothing is
-//!   redacted — this is the user's own traffic on their own machine.
+//! - **Requests** — every HTTP request/response pair, with the origin and
+//!   route it went to (`request`, joined with `connection` for an attested
+//!   one). Detail: raw headers and bodies, selectable, capped at 64 KiB
+//!   inline (Copy always yields the full payload). Only what would hand a
+//!   reader of this profile a credential is withheld: a credential header's
+//!   value (its scheme stays), a spend proof, a prefix-cache key.
 //! - **Spending** — the `spend_trail` view: credential → request → action →
 //!   space, grouped by credential.
 //!

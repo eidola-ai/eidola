@@ -332,15 +332,14 @@ fn print_public_key(spki: &[u8]) {
     println!("  fingerprint    : {}", crate::sha256_hex(spki));
 }
 
-/// Read and unseal the attestant's key, prompting for its passphrase.
-pub fn unseal_interactively(path: &std::path::Path) -> Result<MlDsaSigner> {
-    let file =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+/// Unseal the same bytes whose public key we checked. The removable
+/// volume need not stay mounted after the initial read.
+pub fn unseal_interactively(path: &std::path::Path, file: &str) -> Result<MlDsaSigner> {
     let passphrase = Zeroizing::new(rpassword::prompt_password(format!(
-        "Passphrase for ML-DSA-87 attestant key {} (will not echo): ",
+        "\n  {}\n> ML-DSA-87 passphrase (hidden): ",
         path.display()
     ))?);
-    unseal(&file, &passphrase).with_context(|| format!("unsealing {}", path.display()))
+    unseal(file, &passphrase).with_context(|| format!("unsealing {}", path.display()))
 }
 
 #[cfg(test)]

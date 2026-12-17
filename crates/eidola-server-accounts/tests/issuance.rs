@@ -3,14 +3,17 @@
 //! and pruning. Each test runs in its own schema of an explicitly selected
 //! test database. Run with BILLING_TEST_DATABASE_URL and --ignored.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime};
 
 use anonymous_credits::p384::{Params, PreIssuance};
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use deadpool_postgres::{Manager, Pool};
+use deadpool_postgres::{Hook, Manager, Pool};
+use eidola_billing::store::{Purchase, Store};
 use eidola_common::issuance_authorization::{
     AuthorizationError, AuthorizationKey, AuthorizationKeys, IssuanceAuthorization,
 };
@@ -35,6 +38,8 @@ fn params() -> Params {
 
 struct TestDb {
     pool: Pool,
+    /// Connections checked out of `pool`, new or recycled.
+    checkouts: Arc<AtomicUsize>,
     admin: tokio_postgres::Client,
     schema: String,
 }
@@ -65,20 +70,29 @@ impl TestDb {
             .unwrap();
         let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
         config.options(format!("-c search_path={schema},public"));
+        let checkouts = Arc::new(AtomicUsize::new(0));
+        let count = |checkouts: &Arc<AtomicUsize>| {
+            let checkouts = checkouts.clone();
+            Hook::sync_fn(move |_, _| {
+                checkouts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        };
         let pool = Pool::builder(Manager::new(config, tls))
             .max_size(8)
+            .post_create(count(&checkouts))
+            .post_recycle(count(&checkouts))
             .build()
             .unwrap();
         pool.get()
             .await
             .unwrap()
-            .batch_execute(include_str!(
-                "../../eidola-server-gateway/schema/schema.sql"
-            ))
+            .batch_execute(eidola_schema::SCHEMA)
             .await
             .unwrap();
         Self {
             pool,
+            checkouts,
             admin,
             schema,
         }
@@ -218,6 +232,50 @@ async fn post_issuance(
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+/// A fresh issuance behind the terms gate checks a connection out once to
+/// authenticate, once for the lookups before the proof check, and once for
+/// the terms gate and the debit; a retry answered from what was stored, once
+/// after authenticating.
+#[test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+fn an_issuance_checks_out_one_connection_per_phase() {
+    on_large_stack(|| async {
+        let db = TestDb::new().await;
+        let state = AppState::new(
+            db.pool.clone(),
+            None,
+            Some(AuthorizationKey::from_bytes([0x11; 32])),
+            None,
+        )
+        .unwrap();
+        let account = db.funded_account(5_000).await;
+        let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
+        for document in ["terms_of_service", "privacy_policy"] {
+            let row = db::RequiredDocumentRow {
+                document: document.to_string(),
+                version: 1,
+                sha256: "ab".repeat(32),
+                url: "https://example.invalid/terms".to_string(),
+            };
+            db::record_required_document(&db.pool, &row).await.unwrap();
+            db::insert_acceptance(&db.pool, account, document, 1, &row.sha256)
+                .await
+                .unwrap();
+        }
+        let cbor = blinded_request(&params());
+        let idem = "3d".repeat(32);
+
+        for expected in [3, 2] {
+            let before = db.checkouts.load(Ordering::SeqCst);
+            let (status, body) = post_issuance(&state, account, &cbor, 1_000, &idem, &key_id).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(db.checkouts.load(Ordering::SeqCst) - before, expected);
+        }
+        assert_eq!(db.balance(account).await, 4_000);
+        db.finish().await;
+    });
 }
 
 /// Issuance through the endpoint: the authorization verifies under the
@@ -369,26 +427,38 @@ async fn concurrent_issuances_cannot_spend_one_balance_twice() {
     let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
     let account = db.funded_account(1_000).await;
 
-    // The first issuance takes the whole balance and has not committed.
+    // Another balance mutation takes the whole balance, as every one does
+    // under the account lock, and has not committed.
     let mut first = db.pool.get().await.unwrap();
     let tx = first.transaction().await.unwrap();
-    let ids: Option<Vec<Uuid>> = tx
-        .query_one(
-            "SELECT debit_account($1, 1000, 'credential_issuance', NULL, $2, TRUE)",
-            &[&account, &key_id],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(ids.is_some_and(|ids| !ids.is_empty()));
+    tx.execute(
+        "SELECT 1 FROM account WHERE id = $1 FOR UPDATE",
+        &[&account],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "INSERT INTO credit_ledger (account_id, delta, reason, memo) \
+         VALUES ($1, -1000, 'manual_adjustment', 'test')",
+        &[&account],
+    )
+    .await
+    .unwrap();
 
     // The second must wait for it rather than read the same balance.
     let second = {
         let pool = db.pool.clone();
         let key_id = key_id.clone();
         tokio::spawn(async move {
-            db::record_credential_issuance(&pool, account, &[3u8; 32], &[0u8; 32], &key_id, 1_000)
-                .await
+            db::record_credential_issuance(
+                &db::checkout(&pool).await.unwrap(),
+                account,
+                &[3u8; 32],
+                &[0u8; 32],
+                &key_id,
+                1_000,
+            )
+            .await
         })
     };
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -404,6 +474,112 @@ async fn concurrent_issuances_cannot_spend_one_balance_twice() {
     );
     assert_eq!(db.balance(account).await, 0);
     drop(first);
+    db.finish().await;
+}
+
+/// The debit reads the unexpired lots once, under the account lock: it never
+/// takes from an expired lot, takes the earliest expiry first and
+/// never-expiring credits last, and refuses an amount the lots' total cannot
+/// cover even when the positive lots alone could.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_debit_takes_unexpired_lots_in_expiry_order_against_their_total() {
+    let db = TestDb::new().await;
+    let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
+    // A never-expiring credit of 100.
+    let account = db.funded_account(100).await;
+    let store = Store::new(db.pool.clone());
+    let day = Duration::from_secs(86_400);
+    let now = SystemTime::now();
+    let purchase =
+        |name: &str, credits: i64, purchased_at: SystemTime, expires_at: SystemTime| Purchase {
+            id: format!("{name}_{}", Uuid::new_v4()),
+            account_id: account,
+            charge_id: None,
+            payment_intent: None,
+            invoice_id: None,
+            currency: "usd".into(),
+            paid_minor: 0,
+            credits,
+            expires_at,
+            purchased_at,
+            kind: "purchase".into(),
+        };
+    let expired = purchase("expired", 1_000, now - 2 * day, now - day);
+    let later = purchase("later", 300, now, now + 2 * day);
+    let sooner = purchase("sooner", 200, now, now + day);
+    for p in [&expired, &later, &sooner] {
+        store.record_purchase(p).await.unwrap();
+    }
+    let issue = |n: u8, credits: i64| {
+        let pool = db.pool.clone();
+        let key_id = key_id.clone();
+        async move {
+            db::record_credential_issuance(
+                &db::checkout(&pool).await.unwrap(),
+                account,
+                &[n; 32],
+                &[n; 32],
+                &key_id,
+                credits,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(db.balance(account).await, 600);
+    assert_eq!(issue(1, 601).await, IssuanceRecord::Insufficient);
+    let IssuanceRecord::Issued { issuance_id } = issue(2, 550).await else {
+        panic!("an issuance the unexpired lots cover is debited");
+    };
+    let taken: Vec<(Option<String>, i64)> = db
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query(
+            "SELECT cl.purchase_id, cl.credential_credits FROM credit_ledger cl \
+             JOIN credential_issuance_allocation ca ON ca.ledger_entry_id = cl.id \
+             WHERE ca.issuance_id = $1 ORDER BY cl.created_at, cl.id",
+            &[&issuance_id],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        taken,
+        [
+            (Some(sooner.id.clone()), 200),
+            (Some(later.id.clone()), 300),
+            (None, 50),
+        ]
+    );
+    assert_eq!(db.balance(account).await, 50);
+
+    // Drive the never-expiring credits below zero, then fund a fresh lot:
+    // the lot alone holds 500, but the account's total is 400.
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO credit_ledger (account_id, delta, reason, memo) \
+             VALUES ($1, -150, 'manual_adjustment', 'test')",
+            &[&account],
+        )
+        .await
+        .unwrap();
+    assert_eq!(db.balance(account).await, -100);
+    store
+        .record_purchase(&purchase("fresh", 500, now, now + day))
+        .await
+        .unwrap();
+    assert_eq!(db.balance(account).await, 400);
+    assert_eq!(issue(3, 500).await, IssuanceRecord::Insufficient);
+    assert!(matches!(issue(4, 400).await, IssuanceRecord::Issued { .. }));
+    assert_eq!(db.balance(account).await, 0);
     db.finish().await;
 }
 
@@ -429,8 +605,15 @@ async fn an_issuance_racing_its_own_retry_is_debited_once() {
         let pool = db.pool.clone();
         let key_id = key_id.clone();
         tokio::spawn(async move {
-            db::record_credential_issuance(&pool, account, &[9u8; 32], &[1u8; 32], &key_id, 1_000)
-                .await
+            db::record_credential_issuance(
+                &db::checkout(&pool).await.unwrap(),
+                account,
+                &[9u8; 32],
+                &[1u8; 32],
+                &key_id,
+                1_000,
+            )
+            .await
         })
     };
     let a = attempt();
@@ -476,10 +659,16 @@ async fn stored_issuances_are_pruned_on_their_keys_deadline() {
     let live = db.key(-7_200.0, 86_400.0, 172_800.0).await;
     let account = db.funded_account(5_000).await;
     for (idem, key) in [([1u8; 32], &retired), ([2u8; 32], &live)] {
-        let outcome =
-            db::record_credential_issuance(&db.pool, account, &idem, &[0u8; 32], key, 100)
-                .await
-                .unwrap();
+        let outcome = db::record_credential_issuance(
+            &db::checkout(&db.pool).await.unwrap(),
+            account,
+            &idem,
+            &[0u8; 32],
+            key,
+            100,
+        )
+        .await
+        .unwrap();
         assert!(matches!(outcome, IssuanceRecord::Issued { .. }));
     }
     db.pool
@@ -501,14 +690,14 @@ async fn stored_issuances_are_pruned_on_their_keys_deadline() {
             >= 1
     );
     assert!(
-        db::find_credential_issuance(&db.pool, account, &[1u8; 32])
+        db::find_credential_issuance(&db::checkout(&db.pool).await.unwrap(), account, &[1u8; 32])
             .await
             .unwrap()
             .is_none(),
         "a retired key's stored issuance survived pruning"
     );
     assert!(
-        db::find_credential_issuance(&db.pool, account, &[2u8; 32])
+        db::find_credential_issuance(&db::checkout(&db.pool).await.unwrap(), account, &[2u8; 32])
             .await
             .unwrap()
             .is_some(),
@@ -532,9 +721,14 @@ async fn an_attempt_stalled_past_its_keys_window_never_debits_after_a_retry_is_r
 
     // While the window is open, nothing is final: the original may land.
     assert_eq!(
-        db::resolve_issuance_key(&db.pool, account, &idem, &key_id)
-            .await
-            .unwrap(),
+        db::resolve_issuance_key(
+            &db::checkout(&db.pool).await.unwrap(),
+            account,
+            &idem,
+            &key_id
+        )
+        .await
+        .unwrap(),
         IssuanceKeyState::Issuing
     );
 
@@ -543,21 +737,33 @@ async fn an_attempt_stalled_past_its_keys_window_never_debits_after_a_retry_is_r
     // The retry, refused for the retired key: the verdict the client abandons
     // the issuance on.
     assert_eq!(
-        db::resolve_issuance_key(&db.pool, account, &idem, &key_id)
-            .await
-            .unwrap(),
+        db::resolve_issuance_key(
+            &db::checkout(&db.pool).await.unwrap(),
+            account,
+            &idem,
+            &key_id
+        )
+        .await
+        .unwrap(),
         IssuanceKeyState::Retired
     );
     // The original, arriving at the debit only now, debits nothing.
     assert_eq!(
-        db::record_credential_issuance(&db.pool, account, &idem, &[1u8; 32], &key_id, 1_000,)
-            .await
-            .unwrap(),
+        db::record_credential_issuance(
+            &db::checkout(&db.pool).await.unwrap(),
+            account,
+            &idem,
+            &[1u8; 32],
+            &key_id,
+            1_000,
+        )
+        .await
+        .unwrap(),
         IssuanceRecord::Retired
     );
     assert_eq!(db.balance(account).await, 5_000);
     assert!(
-        db::find_credential_issuance(&db.pool, account, &idem)
+        db::find_credential_issuance(&db::checkout(&db.pool).await.unwrap(), account, &idem)
             .await
             .unwrap()
             .is_none()

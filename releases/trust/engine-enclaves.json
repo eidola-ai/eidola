@@ -3,14 +3,14 @@
     "2a94a85c36b9d4d29ef733142091f88853fcce4d9f3ca4a1725dbfabab7f1dec": [
       {
         "config": "deploy/engine/mimo-v2.6-flash/b300x1/tinfoil-config.yml",
-        "config_sha256": "a577719ade87ad123512285be645bb544a3774c86e55340261fd60b754ab6161",
-        "cvm_version": "0.15.8+gpu@sha256:5f328fdbb69cb1430e15bcc0f4ca11ecffd9afd85301fe27691a147b81511883",
+        "config_sha256": "c928e14dcee219ddda26041cbefa928db5c22a48cea39745faa700d68b5e87f6",
+        "cvm_version": "0.15.9+gpu@sha256:f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
         "pin": {
           "expected_gpus": 1,
           "platform": {
             "tdx": {
-              "mrconfigid": "a577719ade87ad123512285be645bb544a3774c86e55340261fd60b754ab616100000000000000000000000000000000",
-              "mrtd": "c811bc64e2007ce48ea4c34fd8f92e3a6e7498e5906be4e2270cb96ff01c84ceab057ea1ca7edbe39c6b74c916b52b2e",
+              "mrconfigid": "c928e14dcee219ddda26041cbefa928db5c22a48cea39745faa700d68b5e87f600000000000000000000000000000000",
+              "mrtd": "89a4e091673ecaf6f270c3778e28716a306b78f0bbd452f601dc4c83c9dcaae4f65916d641c6d034ed2a4b2ca0cb1b0f",
               "policy": {
                 "cached_keys": "true",
                 "dynamic_platform": "true",
@@ -45,14 +45,14 @@
     "4fc667ee21b46b0f7127370ea42c8766988e62433a7737b7eb434f77b93035e1": [
       {
         "config": "deploy/engine/qwen3.8-27b/b200x1/tinfoil-config.yml",
-        "config_sha256": "4005404e7908bc81180d4fffae49dc1fd74b875e1818dfc79a7a0f8b6fe99a16",
-        "cvm_version": "0.15.8+gpu@sha256:5f328fdbb69cb1430e15bcc0f4ca11ecffd9afd85301fe27691a147b81511883",
+        "config_sha256": "06279d822b951f3f89676a55363936d13067d374f373529a674b95c4250a3bbc",
+        "cvm_version": "0.15.9+gpu@sha256:f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
         "pin": {
           "expected_gpus": 1,
           "platform": {
             "tdx": {
-              "mrconfigid": "4005404e7908bc81180d4fffae49dc1fd74b875e1818dfc79a7a0f8b6fe99a1600000000000000000000000000000000",
-              "mrtd": "c811bc64e2007ce48ea4c34fd8f92e3a6e7498e5906be4e2270cb96ff01c84ceab057ea1ca7edbe39c6b74c916b52b2e",
+              "mrconfigid": "06279d822b951f3f89676a55363936d13067d374f373529a674b95c4250a3bbc00000000000000000000000000000000",
+              "mrtd": "89a4e091673ecaf6f270c3778e28716a306b78f0bbd452f601dc4c83c9dcaae4f65916d641c6d034ed2a4b2ca0cb1b0f",
               "policy": {
                 "cached_keys": "true",
                 "dynamic_platform": "true",
@@ -88,14 +88,14 @@
     "b6e06fb21d798d6fd4c165e268c23bea65ad52776342c1b004c0caab062ead27": [
       {
         "config": "deploy/engine/qwen3.5-2b/cpu16/tinfoil-config.yml",
-        "config_sha256": "af6fa23acf79480122c8e112f46de467edc93999c826cae68833802f1edab589",
-        "cvm_version": "0.15.8@sha256:d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4",
+        "config_sha256": "d81017725bbd7026f674c82cae4eefe9729d5fd9f28e98fcdd00feea6f702cf5",
+        "cvm_version": "0.15.9@sha256:fd61671855b4ef092e30ed08f80e6e9a6eb91cf9366f12613d58a5392290c164",
         "pin": {
           "platform": {
             "sev_snp": {
               "guest_policy": "0x30133",
-              "host_data": "af6fa23acf79480122c8e112f46de467edc93999c826cae68833802f1edab589",
-              "measurement": "f0fe0afafc6896108c0e0f8b102297fd0cf7d1181b629a6b6e8f2326f23e310606dcd02127a6658acf96afaf9661f365"
+              "host_data": "d81017725bbd7026f674c82cae4eefe9729d5fd9f28e98fcdd00feea6f702cf5",
+              "measurement": "c55703a2ed358d08ce7eca1a20e35aec50994eb4433b5ce95364a64a3624f4093a46e82998983566a2ddb74b6d3d2388"
             }
           }
         },
@@ -114,14 +114,14 @@
     "f81646822922277694df56febefe56e174c7eb639cedbe0956eb92c04ba87346": [
       {
         "config": "deploy/engine/qwen4-35b-a3b/b200x1/tinfoil-config.yml",
-        "config_sha256": "e098c9f3b9c3e6a154f9aae33546881239b1a96dd24e9e5070d66691cebb2cd7",
-        "cvm_version": "0.15.8+gpu@sha256:5f328fdbb69cb1430e15bcc0f4ca11ecffd9afd85301fe27691a147b81511883",
+        "config_sha256": "bfab24c6da30c9e8289d0e71c129d3b23fb8b4f53679820a7acfb522272188db",
+        "cvm_version": "0.15.9+gpu@sha256:f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c",
         "pin": {
           "expected_gpus": 1,
           "platform": {
             "tdx": {
-              "mrconfigid": "e098c9f3b9c3e6a154f9aae33546881239b1a96dd24e9e5070d66691cebb2cd700000000000000000000000000000000",
-              "mrtd": "c811bc64e2007ce48ea4c34fd8f92e3a6e7498e5906be4e2270cb96ff01c84ceab057ea1ca7edbe39c6b74c916b52b2e",
+              "mrconfigid": "bfab24c6da30c9e8289d0e71c129d3b23fb8b4f53679820a7acfb522272188db00000000000000000000000000000000",
+              "mrtd": "89a4e091673ecaf6f270c3778e28716a306b78f0bbd452f601dc4c83c9dcaae4f65916d641c6d034ed2a4b2ca0cb1b0f",
               "policy": {
                 "cached_keys": "true",
                 "dynamic_platform": "true",

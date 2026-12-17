@@ -13,7 +13,10 @@ services:
       - "127.0.0.1:5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./crates/eidola-server-gateway/schema:/docker-entrypoint-initdb.d:ro
+      # The schema crate's directory, not the file alone: a file mount would
+      # keep pointing at the inode an editor or a checkout replaces. The
+      # entrypoint runs only the top-level `*.sql`, which is `schema.sql`.
+      - ./crates/eidola-schema:/docker-entrypoint-initdb.d:ro
       # TLS-only: its certificate, key and hba rules, from
       # scripts/dev-postgres-tls.sh (which scripts/dev.sh runs).
       - ./.dev-certs/postgres:/tls:ro
@@ -34,6 +37,7 @@ services:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.
       DATABASE_SSL_CERT: ${DATABASE_SSL_CERT:-}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-}
       CREDENTIAL_MASTER_KEY: ${CREDENTIAL_MASTER_KEY:-0000000000000000000000000000000000000000000000000000000000000000}
       # Where clients find the account service: the host's port below, since
       # the client, not the gateway, calls it.
@@ -184,6 +188,7 @@ services:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.
       DATABASE_SSL_CERT: ${DATABASE_SSL_CERT:-}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-}
       STRIPE_API_KEY: ${STRIPE_API_KEY:-}
       STRIPE_WEBHOOK_SECRET: ${STRIPE_WEBHOOK_SECRET:-}
       # Development only, not a secret: the gateway's default
@@ -218,6 +223,7 @@ services:
       DATABASE_URL: postgres://eidola@postgres/eidola?sslmode=verify-full
       # The root of the database's certificate; scripts/dev.sh exports it.
       DATABASE_SSL_CERT: ${DATABASE_SSL_CERT:-}
+      DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-}
       STRIPE_API_KEY: ${STRIPE_API_KEY:-}
     profiles: ["billing"]
     depends_on:

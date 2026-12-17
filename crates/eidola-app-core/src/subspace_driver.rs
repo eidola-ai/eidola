@@ -385,6 +385,8 @@ impl DelegationFailure {
             // partway) is the upstream's; one only a person lifts (its token,
             // weights, model or pins) is the room's configuration.
             AppError::EngineRefused { refusal, .. } if refusal.is_retryable() => Self::Upstream,
+            // The backend lists the model with nothing serving it now.
+            AppError::ModelNotServing { .. } => Self::Upstream,
             AppError::EngineRefused { .. } => Self::Configuration,
             AppError::NoAccount
             | AppError::InsufficientBalance { .. }

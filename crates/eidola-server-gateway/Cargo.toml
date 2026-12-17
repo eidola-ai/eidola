@@ -122,6 +122,7 @@ eidola-common = { path = "../eidola-common", features = ["deployment", "catalog"
 tinfoil-verifier = { path = "../tinfoil-verifier", features = ["platform-endorsements"] }
 
 [dev-dependencies]
+eidola-schema = { path = "../eidola-schema" }
 # The same module, compiled into the crate's tests.
 eidola-common = { path = "../eidola-common", features = ["deployment", "catalog"] }
 tinfoil-verifier = { path = "../tinfoil-verifier", features = ["platform-endorsements"] }

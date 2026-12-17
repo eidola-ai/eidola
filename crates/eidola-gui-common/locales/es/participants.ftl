@@ -15,3 +15,4 @@ participants-model-updated = Modelo actualizado: { $tag } ahora designa pesos m�
 participants-model-updated-local = Modelo actualizado: { $tag } es un archivo distinto del que usó este agente en su última respuesta.
 participants-model-dismiss-update = Descartar
 participants-model-dismiss-update-for = Descartar la actualización del modelo de { $name }
+participants-model-unavailable = { $model } (no disponible en la última comprobación)

@@ -60,9 +60,7 @@ impl TestDb {
         pool.get()
             .await
             .unwrap()
-            .batch_execute(include_str!(
-                "../../eidola-server-gateway/schema/schema.sql"
-            ))
+            .batch_execute(eidola_schema::SCHEMA)
             .await
             .unwrap();
         Self {
@@ -137,7 +135,7 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
         );
     }
     assert!(
-        db::get_accepted_versions(&fixture.pool, account)
+        db::get_accepted_versions(&db::checkout(&fixture.pool).await.unwrap(), account)
             .await
             .unwrap()
             .is_empty()
@@ -202,7 +200,7 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
         StatusCode::NO_CONTENT
     );
     assert_eq!(
-        db::get_accepted_versions(&fixture.pool, account)
+        db::get_accepted_versions(&db::checkout(&fixture.pool).await.unwrap(), account)
             .await
             .unwrap(),
         [("terms_of_service".into(), 2)]

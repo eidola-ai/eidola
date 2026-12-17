@@ -151,7 +151,7 @@ Running `eidola serve` between CLI invocations gives the headless wallet the sam
 **Why it matters.** Two small edge cases can cost a user a limited amount of prepaid credit:
 
 - **Credit left in a token when its weekly key expires.** Because refund change stays under the spent token's original weekly key so expired credits cannot live forever, any leftover change still unspent when a key's two-week lifetime ends is lost ([When a key expires](anonymous-credits.md#when-a-key-expires)).
-- **A gateway crash mid-request.** If the gateway crashes between recording a spend's nullifier and writing its final refund, crash recovery returns the rest of your token immediately via the provisional refund, but the single request's upfront hold is lost ([Sealed refunds and crash recovery](anonymous-credits.md#sealed-refunds-and-crash-recovery)).
+- **A gateway crash mid-request.** If the gateway crashes between recording a spend's nullifier and writing its final refund, or is stopped before a shutdown can write it, crash recovery returns the rest of your token immediately via the provisional refund, but the single request's upfront hold is lost ([Sealed refunds and crash recovery](anonymous-credits.md#sealed-refunds-and-crash-recovery)).
 
 **Where things stand today.** Small $1.00 allocations, oldest-first spending, two-token draining, and pausing background buffering for idle wallets keep expiring leftovers small. Gateway crashes are rare, and the provisional refund ensures a crash can never wipe out a token's whole balance — only the hold of the one interrupted request.
 

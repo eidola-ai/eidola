@@ -56,7 +56,7 @@ schema=$(docker compose exec -T postgres psql -U eidola -d eidola -tAc \
     "SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='account'")
 if [ -z "$schema" ]; then
     docker compose exec -T postgres psql -U eidola -d eidola \
-        -v ON_ERROR_STOP=1 -f /docker-entrypoint-initdb.d/schema.sql -q
+        -v ON_ERROR_STOP=1 -f - -q < crates/eidola-schema/schema.sql
 else
     echo '==> Keeping existing database (just db-reset recreates it).'
 fi
