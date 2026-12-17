@@ -4,7 +4,7 @@
 # carries except the human attestations, which attestants add afterwards
 # with `just release-attest`. Once the release carries enough of them, and
 # the signed macOS app from `artifacts.yml`, a maintainer dispatches this
-# workflow with the tag. `just release-publish` builds the release tool that
+# workflow with the tag. `just release-publish` runs the release tool that
 # attests the tag (from its previous release), which checks every
 # attestation and release signature against the threshold its clients pin
 # and the macOS signing outputs against the unsigned build, then uploads
@@ -37,8 +37,7 @@ jobs:
   publish:
     name: Publish release.json
     runs-on: ubuntu-24.04
-    # Mostly two cold builds: `just`, and the release tool from the
-    # previous release.
+    # Allow for a cold build of both tools if the cache was evicted.
     timeout-minutes: 60
     permissions:
       contents: write # upload release.json and mark the release latest
@@ -59,16 +58,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup show
-
-      - name: Build just
-        # Pinned by the crates/devtools workspace, as `just check` uses it.
-        run: cargo build --locked --quiet --manifest-path crates/devtools/Cargo.toml -p just
+      # Use the action from this workflow's revision even when publishing
+      # an older tag. The main push ahead of the tag warms both caches.
+      - name: Prepare publishing tools
+        id: tools
+        uses: $/.github/actions/publish-tools
 
       - name: Publish, or rehearse a pre-release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EIDOLA_RELEASE_TOOL: ${{ steps.tools.outputs.release-tool }}
           TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail

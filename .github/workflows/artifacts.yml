@@ -59,6 +59,58 @@ jobs:
           echo "::error::Build & Verify Artifacts runs only for this repo's 'next' -> 'main' promotion PR (got head '${HEAD_REPO}:${HEAD_REF}'). Failing fast to avoid the expensive OCI + macOS build; Enforce Branching Strategy will retarget this PR onto next."
           exit 1
 
+  # Publish Release is normally dispatched from main. A tag's cache
+  # would be local to that tag. Warm main's in parallel with the builds
+  # so the first publish of a new version can hit both entries.
+  publish-tools:
+    name: Warm publishing tools
+    needs: guard
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: $/.github/actions/publish-tools
+
+  # The Apple checks need the tag's own tool. Build it cold, in parallel
+  # with the images, and pass it only within this run. The signing job
+  # never downloads it.
+  tag-release-tool:
+    name: Build the tag's release tool
+    needs: guard
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the release tool
+        id: build
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          set -euo pipefail
+          cargo build --locked -q -p release-tool
+          echo "sha256=$(sha256sum target/debug/release-tool | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tag-release-tool
+          path: target/debug/release-tool
+          if-no-files-found: error
+          overwrite: true
+
   # ── The trust root: server images + enclave recompute (Namespace runner) ────
   # Mirrors the local `just update-manifest` flow so every downstream
   # consumer (the cli images, the apple, linux and mobile client builds,
@@ -152,13 +204,8 @@ jobs:
           path: ~/.cache/eidola/cvm
           key: cvm-${{ hashFiles('deploy/gateway/tinfoil-config.yml') }}
 
-      - name: Build the input mirror proxy
-        # A tool, not a release input: its crates come from crates.io as
-        # Cargo.lock pins them. Built in a step that holds no mirror
-        # credential.
-        run: |
-          rustup show
-          cargo build --locked --release -p eidola-input-mirror
+      - name: Prepare the input mirror proxy
+        uses: $/.github/actions/input-mirror
 
       - name: Start the input mirror proxy
         # Mirror-only on v* tags; read-write on main pushes, the only runs
@@ -431,13 +478,8 @@ jobs:
           printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
-      - name: Build the input mirror proxy
-        # A tool, not a release input: its crates come from crates.io as
-        # Cargo.lock pins them. Built in a step that holds no mirror
-        # credential.
-        run: |
-          rustup show
-          cargo build --locked --release -p eidola-input-mirror
+      - name: Prepare the input mirror proxy
+        uses: $/.github/actions/input-mirror
 
       - name: Start the input mirror proxy
         # Mirror-only on v* tags; read-write on main pushes, the only runs
@@ -689,13 +731,8 @@ jobs:
           printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
-      - name: Build the input mirror proxy
-        # A tool, not a release input: its crates come from crates.io as
-        # Cargo.lock pins them. Built in a step that holds no mirror
-        # credential.
-        run: |
-          rustup show
-          cargo build --locked --release -p eidola-input-mirror
+      - name: Prepare the input mirror proxy
+        uses: $/.github/actions/input-mirror
 
       - name: Start the input mirror proxy
         # Mirror-only on v* tags; read-write on main pushes, the only runs
@@ -875,13 +912,8 @@ jobs:
             /usr/share/swift
           echo "Root disk avail: $before -> $(df --output=avail -BG / | tail -1)"
 
-      - name: Build the input mirror proxy
-        # A tool, not a release input: its crates come from crates.io as
-        # Cargo.lock pins them. Built in a step that holds no mirror
-        # credential.
-        run: |
-          rustup show
-          cargo build --locked --release -p eidola-input-mirror
+      - name: Prepare the input mirror proxy
+        uses: $/.github/actions/input-mirror
 
       - name: Start the input mirror proxy
         # Mirror-only on v* tags; read-write on main pushes, the only runs
@@ -1094,13 +1126,8 @@ jobs:
       - name: Record the runner's hardware
         run: .github/scripts/runner-hardware.sh
 
-      - name: Build the input mirror proxy
-        # A tool, not a release input: its crates come from crates.io as
-        # Cargo.lock pins them. Built in a step that holds no mirror
-        # credential.
-        run: |
-          rustup show
-          cargo build --locked --release -p eidola-input-mirror
+      - name: Prepare the input mirror proxy
+        uses: $/.github/actions/input-mirror
 
       - name: Start the input mirror proxy
         # Mirror-only on v* tags; read-write on main pushes, the only runs
@@ -1301,9 +1328,8 @@ jobs:
           persist-credentials: false
 
       - name: Build the input mirror proxy
-        # A tool, not a release input: its crates come from crates.io as
-        # Cargo.lock pins them. Built in a step that holds no mirror
-        # credential.
+        # Keep the independent cross-check isolated from the build
+        # jobs' proxy cache, even on non-tag runs.
         run: |
           rustup show
           cargo build --locked --release -p eidola-input-mirror
@@ -1373,6 +1399,8 @@ jobs:
       # inputs a tag requires the mirror to hold, and they come from their
       # hosts.
       HOST_FETCH: ${{ !startsWith(github.ref, 'refs/tags/v') && 'http://127.0.0.1:5055/http/' || '' }}
+    outputs:
+      measured_config: ${{ steps.gateway.outputs.config }}
     permissions:
       contents: read
 
@@ -1396,13 +1424,20 @@ jobs:
       - name: Build the measurer
         run: cargo build --locked -q -p measure-enclave --bin measure-engine-enclaves
 
-      - name: Build the input mirror proxy
-        # A tool, not a release input: its crates come from crates.io as
-        # Cargo.lock pins them. Built in a step that holds no mirror
-        # credential.
+      # measured-config is another binary of the crate just built. Send
+      # only its output to the release job, preserving the exact bytes.
+      - name: Measure the gateway config for the release
+        if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        id: gateway
         run: |
-          rustup show
-          cargo build --locked --release -p eidola-input-mirror
+          set -euo pipefail
+          cargo run --locked -q -p measure-enclave --bin measured-config -- \
+            deploy/gateway/tinfoil-config.yml > "$RUNNER_TEMP/tinfoil-config.json"
+          config=$(base64 -w0 "$RUNNER_TEMP/tinfoil-config.json")
+          echo "config=$config" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare the input mirror proxy
+        uses: $/.github/actions/input-mirror
 
       - name: Start the input mirror proxy
         # Mirror-only on v* tags; read-write on main pushes, the only runs
@@ -2066,13 +2101,8 @@ jobs:
           printf '%s\n' "$STAMPED_CONFIG" > deploy/gateway/tinfoil-config.yml
           printf '%s\n' "$SERVER_ENCLAVE" > releases/trust/server-enclave.json
 
-      - name: Build the input mirror proxy
-        # A tool, not a release input: its crates come from crates.io as
-        # Cargo.lock pins them. Built in a step that holds no mirror
-        # credential.
-        run: |
-          rustup show
-          cargo build --locked --release -p eidola-input-mirror
+      - name: Prepare the input mirror proxy
+        uses: $/.github/actions/input-mirror
 
       - name: Start the input mirror proxy
         # Mirror-only on v* tags; read-write on main pushes, the only runs
@@ -2320,13 +2350,8 @@ jobs:
           printf '%s' "$LINUX_DEB_MANIFEST" > /tmp/linux-deb-artifact-manifest.json
           printf '%s' "$MOBILE_MANIFEST" > /tmp/mobile-artifact-manifest.json
 
-      - name: Build the input mirror proxy
-        # A tool, not a release input: its crates come from crates.io as
-        # Cargo.lock pins them. Built in a step that holds no mirror
-        # credential.
-        run: |
-          rustup show
-          cargo build --locked --release -p eidola-input-mirror
+      - name: Prepare the input mirror proxy
+        uses: $/.github/actions/input-mirror
 
       - name: Start the input mirror proxy
         # Mirror-only on v* tags; read-write on main pushes, the only runs
@@ -2438,10 +2463,10 @@ jobs:
   # app. Each is gated on the tag, and each waits on its inputs through
   # `needs`, so nothing sits on a runner waiting for the builds.
   #
-  # 1. **The release** (`release`), created only once `provider-cross-check`
-  #    has passed: the enclave block of `artifact-manifest.json`, and every
-  #    engine pin, checked against the platform provider's own measurer and
-  #    statements. `sign-release.yml` signs only once the release exists, so
+  # 1. **The release** (`release`) waits for the measured gateway config
+  #    from `engine-enclaves` and for `provider-cross-check` to verify the
+  #    manifest's enclave block and every engine pin against the provider's
+  #    own tools. `sign-release.yml` signs only once the release exists, so
   #    a tag whose enclaves disagree with the provider is neither released
   #    nor signed. The release carries the gateway's config, its measured
   #    form (`tinfoil-config.json`, whose SHA-256 is the gateway's HOST_DATA)
@@ -2476,10 +2501,9 @@ jobs:
   # already exists, so nothing after it runs.
   release:
     name: Create the release
-    needs: provider-cross-check
+    needs: [provider-cross-check, engine-enclaves]
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
-    # Mostly a cold build of `measured-config`.
     timeout-minutes: 60
     permissions:
       contents: write # create the GitHub release for the tag
@@ -2490,18 +2514,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup show
-
-      - name: Write the gateway config's measured form
+      - name: Check the measured config against the manifest's HOST_DATA
+        env:
+          MEASURED_CONFIG: ${{ needs.engine-enclaves.outputs.measured_config }}
         run: |
           set -euo pipefail
-          # The bytes HOST_DATA is the SHA-256 of, published so that a
-          # verifier can check it with `sha256sum` alone. The cross-check
-          # held the recorded HOST_DATA to the provider's own CLI; these
-          # bytes must hash to it.
-          cargo run --locked -q -p measure-enclave --bin measured-config -- \
-            deploy/gateway/tinfoil-config.yml > "$RUNNER_TEMP/tinfoil-config.json"
+          # The provider cross-check independently verified this digest.
+          printf '%s' "$MEASURED_CONFIG" | base64 -d > "$RUNNER_TEMP/tinfoil-config.json"
           host_data="$(jq -er '.enclave.sev_snp.host_data' artifact-manifest.json)"
           [ "$(sha256sum "$RUNNER_TEMP/tinfoil-config.json" | cut -d' ' -f1)" = "$host_data" ] || {
             echo "::error::the measured config does not hash to the manifest's HOST_DATA"; exit 1; }
@@ -2609,10 +2628,11 @@ jobs:
   # idempotent.
   publish-assets:
     name: Attach verified release assets
-    # Every job of the run, not only those that upload `release-assets-*`: a
+    # Every tag build, not only those that upload `release-assets-*`: a
     # tag publishes only what a wholly successful run built and verified.
     needs:
       - release
+      - tag-release-tool
       - guard
       - oci
       - oci-cli
@@ -2801,10 +2821,9 @@ jobs:
   # never replaced (see `macos-sign`).
   macos-signed-assets:
     name: Attach the signed macOS app
-    needs: macos-sign
+    needs: [macos-sign, tag-release-tool]
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
-    # Mostly a cold build of the release tool.
     timeout-minutes: 60
     permissions:
       contents: write # attach assets to the tag's release
@@ -2815,8 +2834,21 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust toolchain
-        run: rustup show
+      - name: Download this run's release tool
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tag-release-tool
+          path: ${{ runner.temp }}/tool
+
+      - name: Check the release tool against the build job's digest
+        env:
+          TOOL_SHA256: ${{ needs.tag-release-tool.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          tool="$RUNNER_TEMP/tool/release-tool"
+          [[ "$TOOL_SHA256" =~ ^[0-9a-f]{64}$ && "$(sha256sum "$tool" | cut -d' ' -f1)" == "$TOOL_SHA256" ]] || {
+            echo "::error::release tool does not match the tag build's sha256"; exit 1; }
+          chmod +x "$tool"
 
       - name: Download the signed app
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -2845,9 +2877,6 @@ jobs:
             --pattern eidola-gui-macos-universal-unsigned.zip \
             --dir "$RUNNER_TEMP/unsigned"
 
-      - name: Build the release tool from the tag
-        run: cargo build --locked -q -p release-tool
-
       - name: Detach the signatures and check all three files
         env:
           TAG: ${{ github.ref_name }}
@@ -2858,7 +2887,7 @@ jobs:
             --manifest artifact-manifest.json \
             --version "${TAG#v}" \
             --out "$RUNNER_TEMP/detached" \
-            --release-tool target/debug/release-tool
+            --release-tool "$RUNNER_TEMP/tool/release-tool"
 
       - name: Attach both to the release
         env:

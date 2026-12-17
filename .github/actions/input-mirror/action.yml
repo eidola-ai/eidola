@@ -1,0 +1,37 @@
+name: Prepare the input mirror
+description: Build the Cargo proxy before the step that holds mirror credentials.
+runs:
+  using: composite
+  steps:
+    # The mobile checks span two Ubuntu releases and CPU architectures.
+    # Keep tags completely cold, as for the other Cargo caches.
+    - name: Identify the runner distribution
+      if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      id: distro
+      shell: bash
+      run: |
+        source /etc/os-release
+        echo "version=$ID-$VERSION_ID" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the proxy
+      if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      id: proxy
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/release/eidola-input-mirror
+        # eidola-tls is the proxy's only workspace dependency.
+        key: input-mirror-v1-${{ steps.distro.outputs.version }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'Cargo.toml', 'Cargo.lock', 'crates/eidola-input-mirror/**', 'crates/eidola-tls/**') }}
+
+    - name: Build the proxy
+      if: steps.proxy.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo build --locked --release -p eidola-input-mirror
+
+    # Save before starting the proxy, so later jobs can reuse it even
+    # while this job is building images. PRs only read main's cache.
+    - name: Save the proxy
+      if: github.ref == 'refs/heads/main' && steps.proxy.outputs.cache-hit != 'true' && steps.proxy.outputs.cache-primary-key != ''
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: target/release/eidola-input-mirror
+        key: ${{ steps.proxy.outputs.cache-primary-key }}

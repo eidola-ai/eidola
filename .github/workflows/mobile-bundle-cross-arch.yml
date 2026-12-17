@@ -67,12 +67,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Build the input mirror proxy
-        # A tool, not an input of the bundle: its crates come from crates.io
-        # as Cargo.lock pins them.
-        run: |
-          rustup show
-          cargo build --locked --release -p eidola-input-mirror
+      - name: Prepare the input mirror proxy
+        uses: $/.github/actions/input-mirror
 
       - name: Start the input mirror proxy
         # Read-through: the mirror is a fallback here, never written (the
