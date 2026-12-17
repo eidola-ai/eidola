@@ -21,6 +21,8 @@ The PostgreSQL schema shared by the gateway, the account service, the billing wo
 - The anchor with the numbered migrations applied leaves the same catalog as a fresh `schema.sql`. "Same" covers relations, columns in order, constraints, indexes, function text, comments and seeded rows in `public`, and which schemas and extensions exist.
 - Every deferred step applies cleanly to a fresh `schema.sql`.
 
+It also lints every migration but the anchor (see [Lint](#lint)), without a database.
+
 ## Phases
 
 - **Expand** steps work with every running binary: new tables, nullable or defaulted columns, new indexes. Apply one before rolling out the binary that needs it.
@@ -39,18 +41,43 @@ Each migration opens with a comment header:
 -- Transaction: none   (only when a statement cannot run in a transaction)
 ```
 
-- **Statements are plain SQL.** No psql meta-commands, and function bodies are dollar-quoted.
-- **By default a migration is one transaction**, wrapped in `BEGIN;` … `COMMIT;`. On a table in use, start it with `SET LOCAL lock_timeout = '5s';` so that a blocked `ALTER` fails rather than queueing every query behind it.
-- **`Transaction: none`** is for statements such as `CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY`. These cannot run in a transaction, so each statement commits on its own. Make every statement re-runnable (`IF NOT EXISTS` / `IF EXISTS`), because a failure leaves the earlier ones applied; the tests apply such a migration twice. A failed `CREATE INDEX CONCURRENTLY` leaves an `INVALID` index behind; drop it and run the step again.
+- **Statements are plain SQL.** No psql meta-commands or variables, and function bodies are dollar-quoted. The tests refuse what they cannot split into statements as psql does.
+- **By default a migration is one transaction**, wrapped in `BEGIN;` … `COMMIT;`. Start it with `SET LOCAL lock_timeout = '5s';`, so that a blocked `ALTER` fails rather than queueing every query behind it, and `SET LOCAL statement_timeout`, to bound the whole step. The linter requires both.
+- **`Transaction: none`** is for statements such as `CREATE INDEX CONCURRENTLY` and `DROP INDEX CONCURRENTLY`. These cannot run in a transaction, so each statement commits on its own. Set the timeouts with plain `SET`, which lasts for psql's session, and give `statement_timeout` room for the whole build. Make every statement re-runnable (`IF NOT EXISTS` / `IF EXISTS`), because a failure leaves the earlier ones applied; the tests apply such a migration twice. A failed `CREATE INDEX CONCURRENTLY` leaves an `INVALID` index behind; drop it and run the step again.
 - **Function and comment text must match `schema.sql` exactly.** The catalog comparison is literal.
 - **A merged numbered migration never changes.** Databases that applied it will not apply it again, so fix it forward with a new migration. CI refuses a pull request that modifies or deletes one.
+
+## Lint
+
+`tests/migrations.rs` lints every numbered migration after the anchor, and every deferred step, with [squawk](https://squawkhq.com)'s linter (the `squawk-linter` crate, pinned exactly), judging by PostgreSQL 17.
+
+**Rules.** Every rule squawk has is on, its opt-in ones included, except two:
+
+- `require-table-schema`: the schema is `public`, and statements name their objects unqualified.
+- `ban-add-column`: adding a nullable column is how an expand step starts, and binaries name the columns they read.
+
+A rule a newer squawk adds is on once the pin moves. The test refuses to run without `require-concurrent-index-creation`, `require-timeout-settings` (`require-lock-timeout` and `require-statement-timeout`), `adding-not-nullable-field`, `ban-drop-column`, `constraint-missing-not-valid` and `adding-foreign-key-constraint`. The rules fall in two groups:
+
+- **Locks and rewrites on a live table:** the timeout rules, `require-concurrent-index-creation` and `-deletion`, `constraint-missing-not-valid`, `adding-foreign-key-constraint`, `changing-column-type`, `adding-field-with-default` and the like.
+- **Binaries still running:** the `ban-drop-*` and `renaming-*` rules, `adding-required-field`, `adding-not-nullable-field`, `ban-new-write-restriction`, `ban-set-default`, `ban-revoke`, `ban-replace-view-function`, and the policy and row-level-security rules. A contract step usually breaks one of these on purpose, so it carries an exception saying why that is safe once its `Requires` holds.
+
+**Exceptions** are squawk's own comments. Each names the rules it excuses, and ends in one line saying why:
+
+```sql
+-- squawk-ignore ban-drop-column -- no running binary reads it (Requires)
+ALTER TABLE issuer_key DROP COLUMN note;
+```
+
+`squawk-ignore` covers the statement after it; `squawk-ignore-file` covers the whole file. The test fails on an exception that names no rule, gives no reason, or excuses nothing, and on `squawk-disable-assume-in-transaction`: whether a file runs in a transaction is what its `BEGIN` or its `Transaction: none` header says. Never turn a rule off for every file to make one pass. A statement squawk cannot parse fails the test too, rather than going unlinted.
+
+**The anchor is not linted.** Its bytes are frozen, so it can neither carry an exception nor fix a finding. It is also a fresh start, run into an empty database with no traffic, where the lock, timeout and compatibility rules have nothing to protect. Every change after it is a numbered migration, and is linted.
 
 ## Changing the schema
 
 1. Edit `schema.sql` to the new shape.
 2. Add `migrations/NNNN_name.sql`, using the next number, to take the previous shape there.
 3. Put any contract step that has to wait in `migrations/deferred/name.sql`. Leave it out of `schema.sql` for now.
-4. Run `just test-schema` against a disposable database, and `just test-billing` if code changes with it.
+4. Run `just test-schema` against a disposable database, and `just test-billing` if code changes with it. The lint runs in plain `cargo test -p eidola-schema` too.
 
 If another change takes the same number first, rebase and renumber. The layout test refuses repeated numbers and gaps.
 
