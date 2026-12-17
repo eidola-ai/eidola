@@ -137,10 +137,9 @@ pub const MAX_REQUEST_JSON_DEPTH: usize = 64;
 /// Deepest nesting a node's chat formats decode a string's JSON to (a history
 /// tool call's `arguments`; [`check_tool_call_arguments`]): their parsers
 /// refuse deeper text, so a deeper one is refused here. It is the bound of the
-/// node's own decoder (`eidola-engine-chat`'s `json::MAX_DEPTH`), which the
-/// node holds equal to it, and it is deeper than a body may nest because a
-/// node gives out tool-call arguments nested that deep, which a client sends
-/// back as history.
+/// node's own decoder ([`crate::py_json::MAX_DEPTH`]), and it is deeper than a
+/// body may nest because a node gives out tool-call arguments nested that
+/// deep, which a client sends back as history.
 pub const MAX_ENCODED_JSON_DEPTH: usize = 256;
 
 /// What [`check_request_json`] found in a body it accepts.

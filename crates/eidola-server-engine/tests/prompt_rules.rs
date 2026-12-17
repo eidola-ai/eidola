@@ -139,8 +139,10 @@ const ENCODED: &[&str] = &[
     "x",
 ];
 
-fn encoded() -> impl Strategy<Value = String> {
-    let whole = prop::sample::select(vec![
+/// Whole encoded texts at the decoder's edges: each is also replayed in every
+/// format's tool-call shapes on every run ([`edges`]).
+fn encoded_edges() -> Vec<String> {
+    vec![
         String::new(),
         "  ".into(),
         "{}".into(),
@@ -163,7 +165,11 @@ fn encoded() -> impl Strategy<Value = String> {
         format!("{{\"a\": {}{}}}", "[".repeat(255), "]".repeat(255)),
         format!("{{\"a\": {}1{}}}", "[".repeat(255), "]".repeat(255)),
         format!("{}{}", "[".repeat(257), "]".repeat(257)),
-    ]);
+    ]
+}
+
+fn encoded() -> impl Strategy<Value = String> {
+    let whole = prop::sample::select(encoded_edges());
     let pieces =
         prop::collection::vec(prop::sample::select(ENCODED), 0..6).prop_map(|parts| parts.concat());
     prop_oneof![6 => whole, 1 => pieces]
@@ -448,7 +454,82 @@ fn request() -> impl Strategy<Value = String> {
         })
 }
 
-/// Generates requests for `model` and holds its renderer to the rules.
+/// Every [`encoded_edges`] text as a replayed call's `arguments`, in each shape a
+/// format reads a call in (`function`, `custom`, the call itself), and as a string
+/// encoding it once more.
+fn edges() -> Vec<String> {
+    let mut bodies = Vec::new();
+    for text in encoded_edges() {
+        let twice = serde_json::to_string(&text).unwrap();
+        for arguments in [text, twice] {
+            let arguments = serde_json::Value::String(arguments);
+            for call in [
+                json!({"id": "c", "type": "function", "function": {"name": "f", "arguments": arguments}}),
+                json!({"id": "c", "custom": {"name": "f", "arguments": arguments}}),
+                json!({"id": "c", "name": "f", "arguments": arguments}),
+            ] {
+                bodies.push(
+                    json!({
+                        "model": "m",
+                        "stream": true,
+                        "stream_options": {"include_usage": true},
+                        "messages": [
+                            {"role": "user", "content": "hi"},
+                            {"role": "assistant", "tool_calls": [call]},
+                            {"role": "tool", "tool_call_id": "c", "content": "r"},
+                        ],
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+    bodies
+}
+
+/// The rules' verdict on `body` and the renderer's, or `None` for a body outside the
+/// wire subset.
+#[allow(clippy::type_complexity)]
+fn verdicts(
+    model: &LoadedModel,
+    salts: &SaltDeriver,
+    body: &str,
+) -> Option<(Result<(), ApiError>, Result<(), ApiError>)> {
+    let req = match parse_request(body.as_bytes(), "m") {
+        Ok(req) => req,
+        Err(e) => {
+            if std::env::var_os("PROMPT_RULES_DEBUG").is_some() {
+                eprintln!("outside the subset: {e:?}");
+            }
+            return None;
+        }
+    };
+    let rules = pipeline::check_format(model, &req);
+    let (continues, stops) = (req.continuation.is_some(), !req.stop.is_empty());
+    // A window no generated prompt fills: the length of a prompt is not its format's
+    // to refuse.
+    let rendered = match pipeline::prepare_checked(model, salts, 1 << 24, 1, req) {
+        // What a renderer can do at all: only MiMo's template takes a continuation
+        // (its options name the field), and only output decoded to text meets a stop
+        // sequence (Qwen4's is parsed from ids). A prompt rendered without what the
+        // request asks for is not the request's.
+        Ok(prepared) => {
+            let continued = matches!(model.served(), Served::Mimo { .. });
+            let stopped = matches!(prepared.output, pipeline::Decoding::Text(_));
+            if (continues && !continued) || (stops && !stopped) {
+                Err(ApiError::invalid("the renderer cannot do what is asked"))
+            } else {
+                Ok(())
+            }
+        }
+        Err(ApiError::ContextLengthExceeded(_)) => Ok(()),
+        Err(e) => Err(e),
+    };
+    Some((rules, rendered))
+}
+
+/// Holds `model`'s renderer to the rules: on every [`edges`] body, then on generated
+/// requests.
 fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
     assert_eq!(model.prompt_format(), format);
     let salts = SaltDeriver::new();
@@ -456,40 +537,28 @@ fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
         failure_persistence: None,
         ..Config::default()
     });
+    // A text the wire subset refuses (nested past its bound) never reaches a format.
+    let mut judged = 0;
+    for body in edges() {
+        let Some((rules, rendered)) = verdicts(&model, &salts, &body) else {
+            continue;
+        };
+        judged += 1;
+        assert_eq!(
+            rules.is_ok(),
+            rendered.is_ok(),
+            "{format:?}: rules {:?}, renderer {:?}\n{body}",
+            rules.err(),
+            rendered.err(),
+        );
+    }
+    assert!(judged > edges().len() / 2, "{judged} edge bodies judged");
     let (subset, accepted) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let outcome = runner.run(&request(), |body| {
-        let req = match parse_request(body.as_bytes(), "m") {
-            Ok(req) => req,
-            Err(e) => {
-                if std::env::var_os("PROMPT_RULES_DEBUG").is_some() {
-                    eprintln!("outside the subset: {e:?}");
-                }
-                return Ok(());
-            }
+        let Some((rules, rendered)) = verdicts(&model, &salts, &body) else {
+            return Ok(());
         };
         subset.fetch_add(1, Ordering::Relaxed);
-        let rules = pipeline::check_format(&model, &req);
-        // A window no generated prompt fills: the length of a prompt is not its
-        // format's to refuse.
-        let (continues, stops) = (req.continuation.is_some(), !req.stop.is_empty());
-        let rendered = pipeline::prepare_checked(&model, &salts, 1 << 24, 1, req);
-        let rendered = match rendered {
-            // What a renderer can do at all: only MiMo's template takes a
-            // continuation (its options name the field), and only output decoded to
-            // text meets a stop sequence (Qwen4's is parsed from ids). A prompt
-            // rendered without what the request asks for is not the request's.
-            Ok(prepared) => {
-                let continued = matches!(model.served(), Served::Mimo { .. });
-                let stopped = matches!(prepared.output, pipeline::Decoding::Text(_));
-                if (continues && !continued) || (stops && !stopped) {
-                    Err(ApiError::invalid("the renderer cannot do what is asked"))
-                } else {
-                    Ok(())
-                }
-            }
-            Err(ApiError::ContextLengthExceeded(_)) => Ok(()),
-            Err(e) => Err(e),
-        };
         if rules.is_ok() {
             accepted.fetch_add(1, Ordering::Relaxed);
         }

@@ -28,15 +28,16 @@
 //! The rules read JSON through [`JsonView`], which the node's
 //! order-preserving tree and `serde_json::Value` both implement, so the two
 //! readers apply them to the request as each holds it. A string that encodes
-//! JSON (a replayed tool call's `arguments`) is read as the node's decoder
-//! reads it ([`decode`]), down to the first error it stops at.
+//! JSON (a replayed tool call's `arguments`) is read by the node's own decoder
+//! ([`crate::py_json`]).
 //!
 //! [`check_thinking`] is the same kind of rule for a request's thinking
 //! settings, which a node does not take: a setting is accepted only when its
 //! format renders it exactly as its default, so dropping it changes nothing.
 
 use crate::architecture::Architecture;
-use crate::engine_protocol::{ContinueField, MAX_ENCODED_JSON_DEPTH};
+use crate::engine_protocol::ContinueField;
+use crate::py_json::{self, Json};
 
 /// A prompt format: how a node renders a conversation for one family of
 /// models.
@@ -195,281 +196,6 @@ pub fn is_py_whitespace(c: char) -> bool {
 /// Python's `str.strip()`.
 pub fn py_strip(text: &str) -> &str {
     text.trim_matches(is_py_whitespace)
-}
-
-/// CPython's limit on the digits of an integer converted from text
-/// (`sys.int_info.default_max_str_digits`), which the node's decoder enforces
-/// on an integer in a JSON text.
-pub const PY_MAX_INT_DIGITS: usize = 4300;
-
-/// What a JSON text holds at its top, as the node's decoder reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Decoded {
-    Object,
-    /// An array, and whether every item is an object (an empty one's are).
-    Array {
-        all_objects: bool,
-    },
-    /// A string, decoded.
-    String(String),
-    /// `null`, a boolean or a number.
-    Scalar,
-}
-
-/// Why the node's decoder refuses a JSON text: the first error it meets,
-/// reading from the start.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecodeError {
-    /// An escaped UTF-16 surrogate without its pair (`"\ud800"`), which a
-    /// Rust string cannot hold.
-    LoneSurrogate,
-    /// A value nested [`MAX_ENCODED_JSON_DEPTH`] containers deep.
-    TooDeep,
-    /// Anything else: not JSON, or an integer of more than
-    /// [`PY_MAX_INT_DIGITS`] digits.
-    Malformed,
-}
-
-/// Reads a JSON text as the node's decoder (`eidola-engine-chat`'s
-/// `json::parse`, or with `constants` its `parse_python_lenient`, which also
-/// reads `NaN`, `Infinity` and `-Infinity`) reads it: RFC 8259 with Python's
-/// limits, the first error stopping it. Its tests hold the two to the same
-/// answer on every text.
-pub fn decode(text: &str, constants: bool) -> Result<Decoded, DecodeError> {
-    let mut scanner = Scanner {
-        text,
-        bytes: text.as_bytes(),
-        pos: 0,
-        constants,
-    };
-    scanner.skip_ws();
-    let value = scanner.value(0, true)?;
-    scanner.skip_ws();
-    if scanner.pos != scanner.bytes.len() {
-        return Err(DecodeError::Malformed);
-    }
-    Ok(value)
-}
-
-struct Scanner<'a> {
-    text: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    constants: bool,
-}
-
-impl Scanner<'_> {
-    fn skip_ws(&mut self) {
-        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
-        }
-    }
-
-    fn eat(&mut self, literal: &str) -> bool {
-        let found = self.bytes[self.pos..].starts_with(literal.as_bytes());
-        if found {
-            self.pos += literal.len();
-        }
-        found
-    }
-
-    /// The value here; a string's text is kept only at the top.
-    fn value(&mut self, depth: usize, top: bool) -> Result<Decoded, DecodeError> {
-        if depth >= MAX_ENCODED_JSON_DEPTH {
-            return Err(DecodeError::TooDeep);
-        }
-        match self.bytes.get(self.pos) {
-            Some(b'{') => self.object(depth),
-            Some(b'[') => self.array(depth),
-            Some(b'"') => Ok(Decoded::String(self.string(top)?)),
-            Some(b'n') if self.eat("null") => Ok(Decoded::Scalar),
-            Some(b't') if self.eat("true") => Ok(Decoded::Scalar),
-            Some(b'f') if self.eat("false") => Ok(Decoded::Scalar),
-            Some(b'N') if self.constants && self.eat("NaN") => Ok(Decoded::Scalar),
-            Some(b'I') if self.constants && self.eat("Infinity") => Ok(Decoded::Scalar),
-            Some(b'-') if self.constants && self.eat("-Infinity") => Ok(Decoded::Scalar),
-            Some(b'-' | b'0'..=b'9') => self.number(),
-            _ => Err(DecodeError::Malformed),
-        }
-    }
-
-    fn object(&mut self, depth: usize) -> Result<Decoded, DecodeError> {
-        self.pos += 1;
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b'}') {
-            self.pos += 1;
-            return Ok(Decoded::Object);
-        }
-        loop {
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b'"') {
-                return Err(DecodeError::Malformed);
-            }
-            self.string(false)?;
-            self.skip_ws();
-            if self.bytes.get(self.pos) != Some(&b':') {
-                return Err(DecodeError::Malformed);
-            }
-            self.pos += 1;
-            self.skip_ws();
-            self.value(depth + 1, false)?;
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(b'}') => {
-                    self.pos += 1;
-                    return Ok(Decoded::Object);
-                }
-                _ => return Err(DecodeError::Malformed),
-            }
-        }
-    }
-
-    fn array(&mut self, depth: usize) -> Result<Decoded, DecodeError> {
-        self.pos += 1;
-        let mut all_objects = true;
-        self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b']') {
-            self.pos += 1;
-            return Ok(Decoded::Array { all_objects });
-        }
-        loop {
-            self.skip_ws();
-            all_objects &= self.value(depth + 1, false)? == Decoded::Object;
-            self.skip_ws();
-            match self.bytes.get(self.pos) {
-                Some(b',') => self.pos += 1,
-                Some(b']') => {
-                    self.pos += 1;
-                    return Ok(Decoded::Array { all_objects });
-                }
-                _ => return Err(DecodeError::Malformed),
-            }
-        }
-    }
-
-    fn hex4(&mut self) -> Result<u32, DecodeError> {
-        let Some(hex) = self.text.get(self.pos..self.pos + 4) else {
-            return Err(DecodeError::Malformed);
-        };
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(DecodeError::Malformed);
-        }
-        self.pos += 4;
-        u32::from_str_radix(hex, 16).map_err(|_| DecodeError::Malformed)
-    }
-
-    /// The string here, decoded when `keep`.
-    fn string(&mut self, keep: bool) -> Result<String, DecodeError> {
-        self.pos += 1;
-        let mut out = String::new();
-        loop {
-            let start = self.pos;
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if b == b'"' || b == b'\\' || b < 0x20 {
-                    break;
-                }
-                self.pos += 1;
-            }
-            if keep {
-                out.push_str(&self.text[start..self.pos]);
-            }
-            match self.bytes.get(self.pos) {
-                None => return Err(DecodeError::Malformed),
-                Some(b'"') => {
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                Some(b'\\') => {
-                    self.pos += 1;
-                    let Some(&escape) = self.bytes.get(self.pos) else {
-                        return Err(DecodeError::Malformed);
-                    };
-                    self.pos += 1;
-                    let c = match escape {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{8}',
-                        b'f' => '\u{c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let first = self.hex4()?;
-                            let code = if (0xd800..0xdc00).contains(&first) {
-                                if !self.bytes[self.pos..].starts_with(b"\\u") {
-                                    return Err(DecodeError::LoneSurrogate);
-                                }
-                                self.pos += 2;
-                                let second = self.hex4()?;
-                                if !(0xdc00..0xe000).contains(&second) {
-                                    return Err(DecodeError::LoneSurrogate);
-                                }
-                                0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00)
-                            } else if (0xdc00..0xe000).contains(&first) {
-                                return Err(DecodeError::LoneSurrogate);
-                            } else {
-                                first
-                            };
-                            char::from_u32(code).ok_or(DecodeError::Malformed)?
-                        }
-                        _ => return Err(DecodeError::Malformed),
-                    };
-                    if keep {
-                        out.push(c);
-                    }
-                }
-                Some(_) => return Err(DecodeError::Malformed),
-            }
-        }
-    }
-
-    fn number(&mut self) -> Result<Decoded, DecodeError> {
-        if self.bytes[self.pos] == b'-' {
-            self.pos += 1;
-        }
-        let int_start = self.pos;
-        match self.bytes.get(self.pos) {
-            Some(b'0') => self.pos += 1,
-            Some(b'1'..=b'9') => {
-                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(DecodeError::Malformed),
-        }
-        let int_digits = self.pos - int_start;
-        let mut is_float = false;
-        // A fraction or an exponent counts only when complete; the decoder
-        // otherwise stops before it, and what follows is extra data.
-        if self.bytes.get(self.pos) == Some(&b'.')
-            && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit)
-        {
-            is_float = true;
-            self.pos += 1;
-            while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
-            let mut look = self.pos + 1;
-            if matches!(self.bytes.get(look), Some(b'+' | b'-')) {
-                look += 1;
-            }
-            if self.bytes.get(look).is_some_and(u8::is_ascii_digit) {
-                is_float = true;
-                self.pos = look;
-                while self.bytes.get(self.pos).is_some_and(u8::is_ascii_digit) {
-                    self.pos += 1;
-                }
-            }
-        }
-        if !is_float && int_digits > PY_MAX_INT_DIGITS {
-            return Err(DecodeError::Malformed);
-        }
-        Ok(Decoded::Scalar)
-    }
 }
 
 /// A conversation as a node renders it: what the rules read of a request.
@@ -668,8 +394,8 @@ fn qwen_call<J: JsonView>(call: &J, at: &str, qwen38: bool) -> Result<(), Refusa
             (JsonKind::Object, _) => Ok(()),
             (_, Some("")) if qwen38 => Ok(()),
             (_, Some("")) => Err(Refusal::new(at, QWEN35_EMPTY_ARGUMENTS)),
-            (_, Some(text)) => match decode(text, false) {
-                Ok(Decoded::Object) => Ok(()),
+            (_, Some(text)) => match py_json::parse(text) {
+                Ok(Json::Object(_)) => Ok(()),
                 _ => Err(Refusal::new(at, QWEN_ARGUMENTS)),
             },
             _ => Err(Refusal::new(at, QWEN_ARGUMENTS)),
@@ -786,10 +512,11 @@ fn qwen4_call<J: JsonView>(call: &J, at: &str) -> Result<(), Refusal> {
         Some((JsonKind::String, text)) => {
             let text = py_strip(text.as_str().unwrap_or_default());
             text.is_empty()
-                || matches!(
-                    decode(text, true),
-                    Ok(Decoded::Object | Decoded::Array { all_objects: true })
-                )
+                || match py_json::parse_python_lenient(text) {
+                    Ok(Json::Object(_)) => true,
+                    Ok(Json::Array(items)) => items.iter().all(|i| matches!(i, Json::Object(_))),
+                    _ => false,
+                }
         }
         Some((JsonKind::Array, items)) => {
             items.as_array().unwrap_or_default().iter().all(is_object)
@@ -943,15 +670,15 @@ fn deepseek_call<J: JsonView>(call: &J, at: &str) -> Result<(), Refusal> {
         let Some(given) = text.take() else {
             break;
         };
-        match decode(&given, true) {
-            Ok(Decoded::String(inner)) => text = Some(inner),
-            Ok(_) | Err(DecodeError::Malformed) => {}
-            Err(DecodeError::LoneSurrogate | DecodeError::TooDeep) => {
+        match py_json::parse_python_lenient(&given) {
+            Ok(Json::Str(inner)) => text = Some(inner),
+            Err(e) if e.is_lone_surrogate() || e.is_too_deep() => {
                 return Err(Refusal::new(
                     format!("{function_at}.arguments"),
                     DEEPSEEK_ARGUMENTS,
                 ));
             }
+            Ok(_) | Err(_) => {}
         }
     }
     Ok(())
@@ -1050,7 +777,10 @@ fn mimo_call<J: JsonView>(call: &J, at: &str) -> Result<(), Refusal> {
         None | Some((JsonKind::Null | JsonKind::Object, _)) => true,
         Some((JsonKind::String, _)) if input => true,
         Some((JsonKind::String, text)) => {
-            decode(text.as_str().unwrap_or_default(), false) == Ok(Decoded::Object)
+            matches!(
+                py_json::parse(text.as_str().unwrap_or_default()),
+                Ok(Json::Object(_))
+            )
         }
         Some(_) => false,
     };
@@ -1364,60 +1094,6 @@ mod tests {
         assert!(!d(
             json!({"function": {"name": "f", "description": 5}, "namespace": {"name": "n", "description": "d"}})
         ));
-    }
-
-    #[test]
-    fn the_decoder_stops_at_its_first_error() {
-        assert_eq!(decode("{}", false), Ok(Decoded::Object));
-        assert_eq!(
-            decode(" [ {} , {} ] ", false),
-            Ok(Decoded::Array { all_objects: true })
-        );
-        assert_eq!(
-            decode("[{}, 1]", false),
-            Ok(Decoded::Array { all_objects: false })
-        );
-        assert_eq!(
-            decode("\"a\\u00e9\"", false),
-            Ok(Decoded::String("a\u{e9}".into()))
-        );
-        assert_eq!(decode("NaN", false), Err(DecodeError::Malformed));
-        assert_eq!(decode("-Infinity", true), Ok(Decoded::Scalar));
-        assert_eq!(decode("1.", false), Err(DecodeError::Malformed));
-        assert_eq!(
-            decode("\"\\udc00\"", false),
-            Err(DecodeError::LoneSurrogate)
-        );
-        assert_eq!(
-            decode("\"\\ud800\\u0041\"", false),
-            Err(DecodeError::LoneSurrogate)
-        );
-        assert_eq!(
-            decode("\"\\ud800\\uZZZZ\"", false),
-            Err(DecodeError::Malformed)
-        );
-        assert_eq!(decode(&"7".repeat(4300), false), Ok(Decoded::Scalar));
-        assert_eq!(
-            decode(&"7".repeat(4301), false),
-            Err(DecodeError::Malformed)
-        );
-        assert_eq!(
-            decode(&format!("{}.5", "7".repeat(5000)), false),
-            Ok(Decoded::Scalar)
-        );
-        let open = "[".repeat(255);
-        assert_eq!(
-            decode(&format!("{open}1"), false),
-            Err(DecodeError::Malformed)
-        );
-        assert_eq!(
-            decode(&format!("{open}[1"), false),
-            Err(DecodeError::TooDeep)
-        );
-        assert_eq!(
-            decode(&format!("{open}[]"), false),
-            Err(DecodeError::Malformed)
-        );
     }
 
     #[test]
