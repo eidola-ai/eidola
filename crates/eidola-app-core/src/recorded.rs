@@ -249,9 +249,10 @@ pub(crate) fn recorded_request(sent: &[u8]) -> Vec<u8> {
 
 /// Top-level members of a JSON body, sent or received, whose value is a
 /// secret the Record never keeps: an account's secret, an issuance's
-/// idempotency key and authorization, and the blinded request and signed
-/// response that become credentials. A new member that carries one belongs
-/// here. Only the top level is read: a chat body's tools may name a property
+/// idempotency key and authorization, the blinded request and signed
+/// response that become credentials, and the billing portal's and
+/// checkout's session links, each a way into the account while it lasts. A
+/// new member that carries one belongs here. Only the top level is read: a chat body's tools may name a property
 /// `secret`, and a continuation resends that body as the Record holds it.
 pub(crate) const SECRET_MEMBERS: &[&str] = &[
     "secret",
@@ -259,6 +260,8 @@ pub(crate) const SECRET_MEMBERS: &[&str] = &[
     "authorization",
     "issuance_request",
     "issuance_response",
+    "portal_url",
+    "checkout_url",
 ];
 
 /// What the Record shows in place of a secret member's value.

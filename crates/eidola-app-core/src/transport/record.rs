@@ -42,7 +42,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 
-use bytes::Bytes;
 use http::{HeaderMap, Method, StatusCode};
 
 use super::{BodyStream, ConnectionInfo, Error};
@@ -164,8 +163,9 @@ pub(super) struct Draft {
     transport: &'static str,
     pub(super) backend_id: Option<String>,
     pub(super) credential_nonce: Option<String>,
-    /// The bytes of a deferred body, once the transport has asked for them.
-    deferred: Option<Arc<Mutex<Option<Bytes>>>>,
+    /// What the Record keeps of a deferred body, once the transport has
+    /// asked for it.
+    deferred: Option<Arc<Mutex<Option<Vec<u8>>>>>,
 }
 
 impl Draft {
@@ -194,7 +194,9 @@ impl Draft {
         self.sink = None;
     }
 
-    /// A deferred body that keeps a copy of what it produces for this row.
+    /// A deferred body that keeps what the Record keeps of what it produces
+    /// for this row: bounded and with its secrets withheld as soon as it is
+    /// produced, so no copy of the whole body outlives its send.
     pub(super) fn capture(&mut self, body: super::Body) -> super::Body {
         let super::BodyKind::Deferred(chunk) = body.kind else {
             return body;
@@ -204,7 +206,8 @@ impl Draft {
         super::Body {
             kind: super::BodyKind::Deferred(Box::pin(async move {
                 let bytes = chunk.await?;
-                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(bytes.clone());
+                let kept = crate::recorded::recorded_request(&bytes);
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(kept);
                 Ok(bytes)
             })),
         }
@@ -272,7 +275,7 @@ struct Open {
     id: String,
     origin: String,
     request_at: i64,
-    deferred: Option<Arc<Mutex<Option<Bytes>>>>,
+    deferred: Option<Arc<Mutex<Option<Vec<u8>>>>>,
     head: Option<Head>,
     body: RecordedBody,
     /// The frame buffer of a server-sent event stream, which is kept event by
@@ -468,7 +471,7 @@ impl Open {
             kept
         });
         let finish = crate::db::FinishedRequest {
-            request_body: deferred.as_deref().map(crate::recorded::recorded_request),
+            request_body: deferred,
             response_status: head.as_ref().map(|h| i64::from(h.status.as_u16())),
             response_headers: head.map(|h| h.headers),
             response_body,

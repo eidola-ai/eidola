@@ -18199,6 +18199,57 @@ fn only_stripes_hosted_payment_pages_are_handed_back() {
     });
 }
 
+/// **A payment page's session link is not kept in the Record.** Checkout's
+/// and the billing portal's answers are recorded, each with its link
+/// withheld: the link opens the account's billing while it lasts.
+#[test]
+fn a_payment_pages_link_is_not_kept_in_the_record() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        let rt = core.runtime();
+        let link = "https://billing.stripe.com/p/session/test_s3cret";
+        mock.set_payment_url(link);
+        rt.block_on(core.account_checkout("eidola", "price_1".into()))
+            .expect("checkout");
+        rt.block_on(core.account_portal("eidola")).expect("portal");
+        let rows = rt.block_on(core.list_requests(200, 0)).expect("the Record");
+        for (path, member) in [
+            ("/v1/account/checkout", "checkout_url"),
+            ("/v1/account/portal", "portal_url"),
+        ] {
+            let row = rows
+                .iter()
+                .find(|r| r.path == path)
+                .unwrap_or_else(|| panic!("{path} is recorded"));
+            let detail = rt
+                .block_on(core.request_detail(row.id.clone()))
+                .expect("detail")
+                .expect("a recorded row");
+            let body: serde_json::Value =
+                serde_json::from_slice(detail.response_body.as_deref().expect("its answer"))
+                    .expect("JSON");
+            assert_eq!(body[member], "<redacted>", "{path}");
+        }
+        for row in &rows {
+            let detail = rt
+                .block_on(core.request_detail(row.id.clone()))
+                .expect("detail")
+                .expect("a recorded row");
+            for kept in [detail.request_body, detail.response_body]
+                .into_iter()
+                .flatten()
+            {
+                assert!(
+                    !String::from_utf8_lossy(&kept).contains("s3cret"),
+                    "{}",
+                    row.path
+                );
+            }
+        }
+    });
+}
+
 /// Every request holds the maximum across its reachable schedules, including
 /// an undeclared resend. Both chat entry points present the exact hold.
 #[test]
