@@ -23,8 +23,9 @@
 //! What it carries matches the native client: methods, headers in the order
 //! given (with reqwest's defaults — `Accept: */*`, the client's `User-Agent` —
 //! added where absent), a body known up front or produced once its connection
-//! is open, a streamed response, a whole-request timeout, and reqwest's redirect
-//! rules where the client follows redirects.
+//! is open, a streamed response, and a whole-request timeout. A redirect is
+//! followed, where the client follows them, by the facade ([`super::send`]),
+//! each hop sent here as a request of its own.
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -38,9 +39,6 @@ use tinfoil_verifier::pipe::{ATTESTATION_DEADLINE, AttestingPipe, Dialer, PipeSt
 
 use super::{Body, BodyStream, ConnectionInfo, Error, HostNetwork, Redirects, Route};
 use crate::rt;
-
-/// The most redirects a following client takes, as reqwest's default policy.
-const MAX_REDIRECTS: usize = 10;
 
 /// How long a kept connection may sit unused before the client closes it
 /// rather than send on it: reqwest's default.
@@ -58,6 +56,8 @@ pub(super) struct PipeClient {
     pub(super) dialer: Arc<dyn Dialer>,
     pub(super) tls: PipeTls,
     pub(super) user_agent: Option<&'static str>,
+    /// Whether the facade follows this client's redirects
+    /// ([`super::send`]).
     pub(super) redirects: Redirects,
     /// Bounds dialing and the TLS handshake.
     pub(super) connect_timeout: Option<Duration>,
@@ -135,13 +135,13 @@ impl PipeClient {
         }
     }
 
-    /// Send `request`, following redirects if this client does, bounded by
-    /// its timeout from here until its body has been read.
+    /// Send `request`, one hop, bounded by its timeout from here until its
+    /// body has been read.
     pub(super) async fn execute(&self, request: PipeRequest) -> Result<PipeResponse, Error> {
         let deadline = request
             .timeout
             .map(|timeout| rt::Instant::now() + timeout + self.timeout_extension);
-        let sent = self.follow(request);
+        let sent = self.send_once(request);
         let mut response = match deadline {
             Some(deadline) => rt::timeout_at(deadline, sent)
                 .await
@@ -150,95 +150,6 @@ impl PipeClient {
         };
         response.deadline = deadline;
         Ok(response)
-    }
-
-    /// reqwest's redirect rules: up to [`MAX_REDIRECTS`]; `301`/`302`/`303`
-    /// drop the body and its headers and turn anything but `GET`/`HEAD` into
-    /// `GET`; `307`/`308` resend the body, and are handed back as the answer
-    /// when it cannot be resent (a deferred body is produced once); a hop to
-    /// another origin drops the credentials. No `Referer` is added: it would
-    /// carry the previous URL, query and all, to the next host.
-    async fn follow(&self, mut request: PipeRequest) -> Result<PipeResponse, Error> {
-        let mut hops = 0;
-        loop {
-            let resend = match self.redirects {
-                Redirects::Follow => request.body.try_clone(),
-                Redirects::Refuse => None,
-            };
-            let previous = (
-                request.method.clone(),
-                request.url.clone(),
-                request.headers.clone(),
-                request.timeout,
-            );
-            // Only the first hop's request can be one that never left: once
-            // a hop has been answered, the request has been sent.
-            let response = match self.send_once(request).await {
-                Ok(response) => response,
-                Err(e) if hops > 0 => return Err(e.after_sending()),
-                Err(e) => return Err(e),
-            };
-            if self.redirects == Redirects::Refuse || !response.status.is_redirection() {
-                return Ok(response);
-            }
-            let (method, url, mut headers, timeout) = previous;
-            let next = response
-                .headers
-                .get(header::LOCATION)
-                .and_then(|location| location.to_str().ok())
-                .and_then(|location| url.join(location).ok())
-                .filter(|next| matches!(next.scheme(), "http" | "https"));
-            let Some(next) = next else {
-                return Ok(response);
-            };
-            let (method, body) = match response.status {
-                StatusCode::MOVED_PERMANENTLY | StatusCode::FOUND | StatusCode::SEE_OTHER => {
-                    for name in [
-                        header::TRANSFER_ENCODING,
-                        header::CONTENT_ENCODING,
-                        header::CONTENT_TYPE,
-                        header::CONTENT_LENGTH,
-                    ] {
-                        headers.remove(name);
-                    }
-                    let method = match method {
-                        Method::GET | Method::HEAD => method,
-                        _ => Method::GET,
-                    };
-                    (method, Body::empty())
-                }
-                StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT => match resend {
-                    Some(body) => (method, body),
-                    None => return Ok(response),
-                },
-                _ => return Ok(response),
-            };
-            hops += 1;
-            if hops > MAX_REDIRECTS {
-                return Err(Error::request("too many redirects"));
-            }
-            if (next.scheme(), next.host_str(), next.port_or_known_default())
-                != (url.scheme(), url.host_str(), url.port_or_known_default())
-            {
-                for name in [
-                    header::AUTHORIZATION,
-                    header::COOKIE,
-                    header::PROXY_AUTHORIZATION,
-                    header::WWW_AUTHENTICATE,
-                ] {
-                    headers.remove(name);
-                }
-                headers.remove("cookie2");
-            }
-            drop(response);
-            request = PipeRequest {
-                method,
-                url: next,
-                headers,
-                body,
-                timeout,
-            };
-        }
     }
 
     /// One request on its own connection. A relayed route sends nothing

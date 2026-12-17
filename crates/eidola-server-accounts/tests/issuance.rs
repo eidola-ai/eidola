@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anonymous_credits::p384::{Params, PreIssuance};
 use axum::body::{Body, to_bytes};
@@ -13,6 +13,7 @@ use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use deadpool_postgres::{Hook, Manager, Pool};
+use eidola_billing::store::{Purchase, Store};
 use eidola_common::issuance_authorization::{
     AuthorizationError, AuthorizationKey, AuthorizationKeys, IssuanceAuthorization,
 };
@@ -426,18 +427,23 @@ async fn concurrent_issuances_cannot_spend_one_balance_twice() {
     let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
     let account = db.funded_account(1_000).await;
 
-    // The first issuance takes the whole balance and has not committed.
+    // Another balance mutation takes the whole balance, as every one does
+    // under the account lock, and has not committed.
     let mut first = db.pool.get().await.unwrap();
     let tx = first.transaction().await.unwrap();
-    let ids: Option<Vec<Uuid>> = tx
-        .query_one(
-            "SELECT debit_account($1, 1000, 'credential_issuance', NULL, $2, TRUE)",
-            &[&account, &key_id],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(ids.is_some_and(|ids| !ids.is_empty()));
+    tx.execute(
+        "SELECT 1 FROM account WHERE id = $1 FOR UPDATE",
+        &[&account],
+    )
+    .await
+    .unwrap();
+    tx.execute(
+        "INSERT INTO credit_ledger (account_id, delta, reason, memo) \
+         VALUES ($1, -1000, 'manual_adjustment', 'test')",
+        &[&account],
+    )
+    .await
+    .unwrap();
 
     // The second must wait for it rather than read the same balance.
     let second = {
@@ -468,6 +474,112 @@ async fn concurrent_issuances_cannot_spend_one_balance_twice() {
     );
     assert_eq!(db.balance(account).await, 0);
     drop(first);
+    db.finish().await;
+}
+
+/// The debit reads the unexpired lots once, under the account lock: it never
+/// takes from an expired lot, takes the earliest expiry first and
+/// never-expiring credits last, and refuses an amount the lots' total cannot
+/// cover even when the positive lots alone could.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_debit_takes_unexpired_lots_in_expiry_order_against_their_total() {
+    let db = TestDb::new().await;
+    let key_id = db.key(ISSUING.0, ISSUING.1, ISSUING.2).await;
+    // A never-expiring credit of 100.
+    let account = db.funded_account(100).await;
+    let store = Store::new(db.pool.clone());
+    let day = Duration::from_secs(86_400);
+    let now = SystemTime::now();
+    let purchase =
+        |name: &str, credits: i64, purchased_at: SystemTime, expires_at: SystemTime| Purchase {
+            id: format!("{name}_{}", Uuid::new_v4()),
+            account_id: account,
+            charge_id: None,
+            payment_intent: None,
+            invoice_id: None,
+            currency: "usd".into(),
+            paid_minor: 0,
+            credits,
+            expires_at,
+            purchased_at,
+            kind: "purchase".into(),
+        };
+    let expired = purchase("expired", 1_000, now - 2 * day, now - day);
+    let later = purchase("later", 300, now, now + 2 * day);
+    let sooner = purchase("sooner", 200, now, now + day);
+    for p in [&expired, &later, &sooner] {
+        store.record_purchase(p).await.unwrap();
+    }
+    let issue = |n: u8, credits: i64| {
+        let pool = db.pool.clone();
+        let key_id = key_id.clone();
+        async move {
+            db::record_credential_issuance(
+                &db::checkout(&pool).await.unwrap(),
+                account,
+                &[n; 32],
+                &[n; 32],
+                &key_id,
+                credits,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(db.balance(account).await, 600);
+    assert_eq!(issue(1, 601).await, IssuanceRecord::Insufficient);
+    let IssuanceRecord::Issued { issuance_id } = issue(2, 550).await else {
+        panic!("an issuance the unexpired lots cover is debited");
+    };
+    let taken: Vec<(Option<String>, i64)> = db
+        .pool
+        .get()
+        .await
+        .unwrap()
+        .query(
+            "SELECT cl.purchase_id, cl.credential_credits FROM credit_ledger cl \
+             JOIN credential_issuance_allocation ca ON ca.ledger_entry_id = cl.id \
+             WHERE ca.issuance_id = $1 ORDER BY cl.created_at, cl.id",
+            &[&issuance_id],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        taken,
+        [
+            (Some(sooner.id.clone()), 200),
+            (Some(later.id.clone()), 300),
+            (None, 50),
+        ]
+    );
+    assert_eq!(db.balance(account).await, 50);
+
+    // Drive the never-expiring credits below zero, then fund a fresh lot:
+    // the lot alone holds 500, but the account's total is 400.
+    db.pool
+        .get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO credit_ledger (account_id, delta, reason, memo) \
+             VALUES ($1, -150, 'manual_adjustment', 'test')",
+            &[&account],
+        )
+        .await
+        .unwrap();
+    assert_eq!(db.balance(account).await, -100);
+    store
+        .record_purchase(&purchase("fresh", 500, now, now + day))
+        .await
+        .unwrap();
+    assert_eq!(db.balance(account).await, 400);
+    assert_eq!(issue(3, 500).await, IssuanceRecord::Insufficient);
+    assert!(matches!(issue(4, 400).await, IssuanceRecord::Issued { .. }));
+    assert_eq!(db.balance(account).await, 0);
     db.finish().await;
 }
 

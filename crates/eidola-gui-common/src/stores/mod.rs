@@ -115,7 +115,7 @@ pub struct Stores {
     pub record: Entity<RecordStore>,
 }
 
-/// Open the real `AppCore` over this machine's config and data directories —
+/// Open the real `AppCore` over the selected config and data directories —
 /// the app's one fallible startup step, and deliberately **not** a store
 /// concern.
 ///
@@ -124,8 +124,7 @@ pub struct Stores {
 /// (`DatabaseInUse` when another Eidola holds the single-writer database, a
 /// directory that will not resolve, a schema version this build refuses), and
 /// the caller reports it through `crate::startup` rather than constructing
-/// anything. Directory resolution returns the same typed error as everything
-/// else here, so one surface renders the whole class.
+/// anything.
 ///
 /// **It also starts the sub-space turn driver** — see the call below.
 ///
@@ -137,15 +136,10 @@ pub struct Stores {
 /// validation one moment; see its docs for why running app-core's startup sweep
 /// this early is safe.
 #[cfg(feature = "desktop")]
-pub fn open_app_core() -> Result<Arc<AppCore>, eidola_app_core::error::AppError> {
-    let missing = |what: &str| eidola_app_core::error::AppError::Config {
-        message: format!("could not determine the Eidola {what} directory for this account"),
-    };
-    let config_dir = eidola_app_core::config::default_config_path()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .ok_or_else(|| missing("configuration"))?;
-    let data_dir = eidola_app_core::config::default_data_dir().ok_or_else(|| missing("data"))?;
-    let core = Arc::new(open_after_commands(config_dir, data_dir)?);
+pub fn open_app_core(
+    dirs: &eidola_app_core::config::ProfileDirs,
+) -> Result<Arc<AppCore>, eidola_app_core::error::AppError> {
+    let core = Arc::new(open_after_commands(dirs)?);
     core.start_profile_host()?;
     Ok(core)
 }
@@ -169,16 +163,15 @@ const COMMAND_HOLDER_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// command is worth waiting on (`eidola_app_core::db::lock_holder`).
 #[cfg(feature = "desktop")]
 fn open_after_commands(
-    config_dir: std::path::PathBuf,
-    data_dir: std::path::PathBuf,
+    dirs: &eidola_app_core::config::ProfileDirs,
 ) -> Result<AppCore, eidola_app_core::error::AppError> {
     use eidola_app_core::db::{LockHolder, lock_holder};
     use eidola_app_core::error::AppError;
     let deadline = std::time::Instant::now() + COMMAND_HOLDER_WAIT;
     loop {
-        match AppCore::new(config_dir.clone(), data_dir.clone()) {
+        match AppCore::new(dirs.config.clone(), dirs.data.clone()) {
             Err(AppError::DatabaseInUse { .. })
-                if lock_holder(&data_dir) == Some(LockHolder::Command)
+                if lock_holder(&dirs.data) == Some(LockHolder::Command)
                     && std::time::Instant::now() < deadline =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(100));

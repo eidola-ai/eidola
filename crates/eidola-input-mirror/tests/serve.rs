@@ -73,14 +73,14 @@ fn empty_credentials_start_read_through_and_stop_cleanly() {
             Event::Stopped
         ]
     );
-    check(&dir.path().join("record.jsonl")).unwrap();
+    check(&dir.path().join("record.jsonl"), false).unwrap();
 }
 
 #[test]
 fn empty_credentials_start_mirror_only() {
     let dir = tempfile::tempdir().unwrap();
     start_and_stop(serve("mirror-only", dir.path(), &EMPTY_S3), dir.path());
-    let summary: Summary = check(&dir.path().join("record.jsonl")).unwrap();
+    let summary: Summary = check(&dir.path().join("record.jsonl"), false).unwrap();
     assert_eq!(summary.mode, Some(Mode::MirrorOnly));
     assert!(summary.stopped);
 }
@@ -96,7 +96,7 @@ fn a_killed_proxy_fails_the_check() {
     }
     child.kill().unwrap();
     child.wait().unwrap();
-    let error = check(&dir.path().join("record.jsonl")).unwrap_err();
+    let error = check(&dir.path().join("record.jsonl"), false).unwrap_err();
     assert!(error.to_string().contains("no clean shutdown"), "{error}");
 }
 

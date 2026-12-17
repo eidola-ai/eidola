@@ -217,7 +217,7 @@ CREATE TABLE credit_ledger (
     expires_at      TIMESTAMPTZ,
     credential_key_id    TEXT REFERENCES issuer_key(id),
     credential_credits   BIGINT,
-    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
 
     -- Credits from payments must be positive; debits must be negative;
     -- manual adjustments can go either way. delta = 0 is never valid.
@@ -292,8 +292,12 @@ COMMENT ON COLUMN credit_ledger.expires_at IS
     'Cash refund eligibility frozen by a hold or closure outlives this date.';
 
 COMMENT ON COLUMN credit_ledger.created_at IS
-    'When this ledger entry was created in our system. NOT the upstream event '
-    'timestamp — for that, look up the stripe_event_id via Stripe''s API.';
+    'When this ledger entry was written in our system, by the clock read at '
+    'the insert (not the transaction''s start). Every writer holds the account '
+    'row lock until it commits, so an account''s entries commit in '
+    '(created_at, id) order and the ledger endpoint''s cursor never passes an '
+    'entry that commits later. NOT the upstream event timestamp — for that, '
+    'look up the stripe_event_id via Stripe''s API.';
 
 COMMENT ON COLUMN credit_ledger.credential_key_id IS
     'Only set for credential_issuance entries. The issuer key ID '
@@ -306,9 +310,11 @@ COMMENT ON COLUMN credit_ledger.credential_credits IS
     'several purchase lots; its whole credential size is credential_issuance.credits, '
     'and credential_issuance_allocation links every debit that funded it.';
 
--- Primary query path: "what is this account's available balance?"
-CREATE INDEX idx_ledger_account_balance ON credit_ledger (account_id, expires_at)
-    INCLUDE (delta);
+-- The account's balance and lots: idx_ledger_account_lots, below, once
+-- purchase_id exists.
+
+-- The ledger endpoint's pages, in (created_at, id) order.
+CREATE INDEX idx_ledger_account_history ON credit_ledger (account_id, created_at, id);
 
 -- Audit/admin: "show me all entries for a given reason this month"
 CREATE INDEX idx_ledger_reason_created ON credit_ledger (reason, created_at);
@@ -514,6 +520,13 @@ COMMENT ON COLUMN engine_placement.base_url IS
 -- with no margin for spends accepted just before it; it is dropped.
 DROP FUNCTION IF EXISTS prune_expired_nullifiers();
 
+-- Kept for gateways that still call it, whose pruning deletes a retired key's
+-- whole cohort in this one statement. Current gateways prune in bounded
+-- batches by a query of their own (db::PRUNE_NULLIFIER_BATCH in
+-- eidola-server-gateway), on the same deadline;
+-- migrations/deferred/drop_prune_expired_nullifiers_interval.sql drops this
+-- once no running gateway calls it.
+
 CREATE OR REPLACE FUNCTION prune_expired_nullifiers(p_retain_past_accept INTERVAL)
 RETURNS BIGINT
 LANGUAGE plpgsql
@@ -542,6 +555,10 @@ COMMENT ON FUNCTION prune_expired_nullifiers(INTERVAL) IS
     'pruned while its key could accept a spend. Do not call it by hand with '
     'a smaller interval. Returns the number of nullifiers pruned.';
 
+-- migrations/deferred/drop_ledger_debit_functions.sql drops this, debit_account
+-- and available_balance once no running account service calls them: the
+-- account service debits and reads balances by its own queries.
+--
 -- Record an issuance idempotently. Locks the account row (debit_account would
 -- take the same lock) before looking for an earlier issuance under the key, so
 -- a retry racing its own original waits for it and then finds its row rather
@@ -812,6 +829,11 @@ ALTER TABLE credit_ledger ADD FOREIGN KEY(billing_operation_id,account_id) REFER
 ALTER TABLE credit_ledger ADD FOREIGN KEY(purchase_id,expires_at) REFERENCES billing_purchase(id,expires_at);
 ALTER TABLE credit_ledger ADD CONSTRAINT purchase_expiry_required CHECK (purchase_id IS NULL OR expires_at IS NOT NULL);
 CREATE INDEX idx_ledger_purchase ON credit_ledger(purchase_id);
+-- Balance and debit allocation under the account lock: index-only ranges over
+-- the account's unexpired entries (expires_at past the clock, then expires_at
+-- IS NULL), already in lot order, never touching the heap or an expired entry.
+CREATE INDEX idx_ledger_account_lots ON credit_ledger (account_id, expires_at, purchase_id)
+    INCLUDE (delta);
 CREATE INDEX idx_ledger_operation ON credit_ledger(billing_operation_id);
 
 CREATE TABLE billing_refund_operation (
@@ -946,6 +968,9 @@ COMMENT ON COLUMN billing_event.received_at IS
     'pending work for monitoring, and a scheduling tie-break. Not a Stripe '
     'timestamp; a repeated request does not move it.';
 
+-- migrations/deferred/drop_ledger_debit_functions.sql drops this with
+-- record_credential_issuance.
+--
 -- Purchase-level allocation replaces pools which accidentally merged prices.
 -- This signature is also called by record_credential_issuance.
 CREATE OR REPLACE FUNCTION debit_account(
@@ -998,6 +1023,9 @@ BEGIN
 END;
 $$;
 
+-- migrations/deferred/drop_ledger_debit_functions.sql drops this with
+-- record_credential_issuance.
+--
 -- Debt is money, in its original currency; never an at-par credit overdraft.
 -- The negative equivalent is only a display when no positive credits remain.
 CREATE OR REPLACE FUNCTION available_balance(p_account_id UUID)

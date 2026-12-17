@@ -4,7 +4,10 @@
 //! up to the moment the proxy stops however it stops. [`check`] reads it back:
 //! a record whose proxy ran mirror-only fails on any miss, because BuildKit
 //! falls back to the upstream registry on its own when a mirror fails, and the
-//! build succeeding says nothing about where its inputs came from.
+//! build succeeding says nothing about where its inputs came from. For the
+//! same reason a job whose Nix builds were to substitute through the proxy
+//! fails if they asked it for nothing: Nix configured to use other caches
+//! builds just as well.
 
 use std::io::{BufRead as _, Write as _};
 use std::path::Path;
@@ -99,6 +102,9 @@ pub struct Summary {
     pub from_upstream: usize,
     pub passthrough: usize,
     pub absent: usize,
+    /// Requests of the `/nix/` substituter (not `/nix/upload/`): what Nix
+    /// asked the proxy for.
+    pub nix_requests: usize,
     pub unpinned: Vec<String>,
     pub mismatches: Vec<(String, String)>,
     pub uploaded: usize,
@@ -119,6 +125,14 @@ impl Summary {
             }
             let event: Event = serde_json::from_str(&line)
                 .with_context(|| format!("{}:{}: not a record event", path.display(), n + 1))?;
+            if let Event::Served { request, .. }
+            | Event::Absent { request }
+            | Event::Miss { request, .. } = &event
+                && request.starts_with("/nix/")
+                && !request.starts_with("/nix/upload/")
+            {
+                summary.nix_requests += 1;
+            }
             match event {
                 Event::Started { mode, requested } => {
                     summary.mode = Some(mode);
@@ -145,19 +159,22 @@ impl Summary {
 /// Reads the record at `path`, prints a summary to stderr, and fails if the
 /// proxy ran mirror-only and missed anything, or if the record does not show
 /// the proxy starting and shutting down cleanly: a proxy that died partway
-/// leaves BuildKit pulling from docker.io unrecorded.
-pub fn check(path: &Path) -> anyhow::Result<Summary> {
+/// leaves BuildKit pulling from docker.io unrecorded. With `nix`, the job's
+/// Nix builds were to substitute through the proxy, and it fails too if they
+/// asked it for nothing.
+pub fn check(path: &Path, nix: bool) -> anyhow::Result<Summary> {
     let summary = Summary::read(path)?;
     let Some(mode) = summary.mode else {
         anyhow::bail!("{} records no start event", path.display());
     };
     eprintln!(
-        "input mirror ({mode}): {} served from the mirror, {} from upstream ({} unpinned), {} passed through, {} absent, {} not matching their pins, {} uploaded, {} upload failures, {} misses",
+        "input mirror ({mode}): {} served from the mirror, {} from upstream ({} unpinned), {} passed through, {} absent, {} Nix substituter requests, {} not matching their pins, {} uploaded, {} upload failures, {} misses",
         summary.from_mirror,
         summary.from_upstream,
         summary.unpinned.len(),
         summary.passthrough,
         summary.absent,
+        summary.nix_requests,
         summary.mismatches.len(),
         summary.uploaded,
         summary.upload_failures.len(),
@@ -186,6 +203,12 @@ pub fn check(path: &Path) -> anyhow::Result<Summary> {
     if !summary.stopped {
         anyhow::bail!(
             "{} records no clean shutdown: the proxy stopped early, and what the build fetched after that is unknown",
+            path.display()
+        );
+    }
+    if nix && summary.nix_requests == 0 {
+        anyhow::bail!(
+            "{}: Nix asked the proxy for nothing; the builds did not substitute through it",
             path.display()
         );
     }
@@ -229,7 +252,7 @@ mod tests {
     fn a_clean_record_passes_in_every_mode() {
         for mode in [Mode::ReadWrite, Mode::ReadThrough, Mode::MirrorOnly] {
             let file = record(&[started(mode), Event::Stopped]);
-            assert!(check(file.path()).is_ok(), "{mode}");
+            assert!(check(file.path(), false).is_ok(), "{mode}");
         }
     }
 
@@ -237,10 +260,10 @@ mod tests {
     fn misses_fail_only_mirror_only() {
         for mode in [Mode::ReadWrite, Mode::ReadThrough] {
             let file = record(&[started(mode), miss(), Event::Stopped]);
-            assert!(check(file.path()).is_ok(), "{mode}");
+            assert!(check(file.path(), false).is_ok(), "{mode}");
         }
         let file = record(&[started(Mode::MirrorOnly), miss(), Event::Stopped]);
-        let error = check(file.path()).unwrap_err().to_string();
+        let error = check(file.path(), false).unwrap_err().to_string();
         assert!(error.contains("not in the mirror"), "{error}");
     }
 
@@ -248,7 +271,7 @@ mod tests {
     fn a_record_without_a_clean_shutdown_fails() {
         for mode in [Mode::ReadWrite, Mode::ReadThrough, Mode::MirrorOnly] {
             let file = record(&[started(mode)]);
-            let error = check(file.path()).unwrap_err().to_string();
+            let error = check(file.path(), false).unwrap_err().to_string();
             assert!(error.contains("no clean shutdown"), "{mode}: {error}");
         }
     }
@@ -256,9 +279,9 @@ mod tests {
     #[test]
     fn a_record_without_a_start_or_at_all_fails() {
         let file = record(&[Event::Stopped]);
-        assert!(check(file.path()).is_err());
+        assert!(check(file.path(), false).is_err());
         let file = record(&[]);
-        assert!(check(file.path()).is_err());
-        assert!(check(Path::new("/nonexistent/record.jsonl")).is_err());
+        assert!(check(file.path(), false).is_err());
+        assert!(check(Path::new("/nonexistent/record.jsonl"), false).is_err());
     }
 }

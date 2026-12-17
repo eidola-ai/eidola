@@ -109,14 +109,22 @@ enum Command {
         /// up front because the updater verifies no other. release-tool
         /// fetches the pubkey with `cosign public-key --key <ref>` and
         /// checks it is the P-384 half of a pinned attestant before signing.
-        #[arg(long, env = "EIDOLA_ATTESTANT_COSIGN_KEY")]
-        cosign_key: String,
+        #[arg(
+            long,
+            env = "EIDOLA_ATTESTANT_COSIGN_KEY",
+            required_unless_present = "resume"
+        )]
+        cosign_key: Option<String>,
 
         /// The attestant's ML-DSA-87 key file (`release-tool ml-dsa
         /// keygen`), the other half of the same pinned attestant. Its
         /// passphrase is asked for before any claim is shown.
-        #[arg(long, env = "EIDOLA_ATTESTANT_ML_DSA_KEY")]
-        ml_dsa_key: PathBuf,
+        #[arg(
+            long,
+            env = "EIDOLA_ATTESTANT_ML_DSA_KEY",
+            required_unless_present = "resume"
+        )]
+        ml_dsa_key: Option<PathBuf>,
 
         /// Short attestant identifier — used as the filename suffix
         /// (`attestation-<id>.json`) and recorded in `release.json`. The
@@ -134,6 +142,13 @@ enum Command {
         /// `the State of California, United States`).
         #[arg(long, env = "EIDOLA_ATTESTANT_JURISDICTION")]
         jurisdiction: String,
+
+        /// Verify and reuse this attestant's uploaded attestation. Only
+        /// sign the release transition if both of its signatures are
+        /// missing. With --dry-run, do the public checks without opening
+        /// either key.
+        #[arg(long)]
+        resume: bool,
 
         /// Do everything but affirm, sign and upload: verify the manifest,
         /// compute the transition, render every claim (without asking for
@@ -401,6 +416,7 @@ fn main() -> Result<()> {
             attestant_id,
             attestant_name,
             jurisdiction,
+            resume,
             dry_run,
         } => attest::run(attest::Args {
             release_checkout: cli
@@ -413,6 +429,7 @@ fn main() -> Result<()> {
             attestant_id,
             attestant_name,
             jurisdiction,
+            resume,
             dry_run,
         }),
         Command::Publish { tag, rehearse, out } => publish::run(publish::Args {

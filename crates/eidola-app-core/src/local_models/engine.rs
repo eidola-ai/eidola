@@ -2464,7 +2464,12 @@ async fn supervise_engine(
         // never enforced, and every caller joining the warming engine stuck
         // for as long as the socket stays open.
         let probe = async {
-            match http.get(&health_url).send().await {
+            match http
+                .get(&health_url)
+                .off_record(READINESS_POLL)
+                .send()
+                .await
+            {
                 Ok(r) if r.status().is_success() => check_engine_key(&http, port, &secret).await,
                 _ => Ok(false),
             }
@@ -2601,6 +2606,10 @@ impl Drop for EngineKeyFile {
     }
 }
 
+/// Why a spawned engine's readiness probes are not in the Record: they go to
+/// a loopback port, several times a second while a model loads.
+const READINESS_POLL: &str = "a local engine's readiness poll, on loopback";
+
 /// Whether the engine answering on `port` holds `secret` as its key, asked
 /// of `/props`, one of the endpoints the key guards (`/health` and the model
 /// listing are open by design): `Ok(true)` when a request without the key is
@@ -2614,7 +2623,7 @@ async fn check_engine_key(
     secret: &EngineSecret,
 ) -> Result<bool, String> {
     let url = format!("http://127.0.0.1:{port}/props");
-    let Ok(anonymous) = client.get(&url).send().await else {
+    let Ok(anonymous) = client.get(&url).off_record(READINESS_POLL).send().await else {
         return Ok(false);
     };
     let status = anonymous.status();
@@ -2624,9 +2633,12 @@ async fn check_engine_key(
              not serving from an engine other accounts on this machine could use"
         ));
     }
-    let keyed = crate::with_authorization(client.get(&url), Some(&secret.bearer()))
-        .send()
-        .await;
+    let keyed = crate::with_authorization(
+        client.get(&url).off_record(READINESS_POLL),
+        Some(&secret.bearer()),
+    )
+    .send()
+    .await;
     let Ok(keyed) = keyed else {
         return Ok(false);
     };

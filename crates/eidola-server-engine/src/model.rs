@@ -574,6 +574,21 @@ impl LoadedModel {
         }
     }
 
+    /// The prompt format the model's requests are rendered in, which the shared prompt
+    /// rules (`eidola_common::prompt_rules`) refuse a request by.
+    pub fn prompt_format(&self) -> eidola_common::prompt_rules::PromptFormat {
+        use eidola_common::prompt_rules::PromptFormat;
+        match &self.served {
+            Served::Mimo { .. } => PromptFormat::MimoV26,
+            Served::DeepSeek { .. } => PromptFormat::DeepSeekV41,
+            Served::Qwen { template, .. } => match template.kind() {
+                qwen::TemplateKind::Qwen3_8 => PromptFormat::Qwen38,
+                qwen::TemplateKind::Qwen3_5 => PromptFormat::Qwen35,
+            },
+            Served::Qwen4 { .. } => PromptFormat::Qwen4,
+        }
+    }
+
     /// The longest sequence the model's positions allow (`max_position_embeddings`).
     pub fn max_positions(&self) -> u32 {
         let n = match &self.served {

@@ -169,6 +169,107 @@ fn a_signed_download_url_is_fetched_with_its_authorization() {
             ["signed-model.gguf"],
             "nothing but the model is written beside it"
         );
+        // The Record shows the query's names and none of its values.
+        let rows = recorded(&core);
+        assert!(
+            rows.iter()
+                .any(|r| r.path == "/models/signed-model.gguf?token=<redacted>"),
+            "{rows:?}"
+        );
+        assert_no_row_holds(&core, "s3cret");
+    });
+}
+
+/// The Record's rows, newest first.
+fn recorded(core: &AppCore) -> Vec<eidola_app_core::RequestInfo> {
+    core.runtime()
+        .block_on(core.list_requests(50, 0))
+        .expect("the Record")
+}
+
+/// No row of the Record holds `secret`: path, headers, bodies or error.
+fn assert_no_row_holds(core: &AppCore, secret: &str) {
+    for row in recorded(core) {
+        let detail = core
+            .runtime()
+            .block_on(core.request_detail(row.id.clone()))
+            .expect("detail")
+            .expect("a recorded row");
+        let text = format!("{row:?} {detail:?}");
+        let bodies = [detail.request_body, detail.response_body]
+            .into_iter()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect::<String>();
+        assert!(!text.contains(secret) && !bodies.contains(secret), "{text}");
+    }
+}
+
+/// **A redirect's every hop is a row of its own.** A signed link that sends
+/// the download on to a CDN is two requests, to two places: the Record shows
+/// both, the redirect as the redirect it was, and neither link's signature.
+#[test]
+fn a_redirected_download_records_each_hop() {
+    run(|| {
+        // A client the facade follows redirects for, as every client the app
+        // builds is: a raw reqwest client follows them out of its sight.
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let client = eidola_app_core::transport::Client::test_plain_over(std::sync::Arc::new(
+            eidola_app_core::transport::TcpDialer,
+        ));
+        let core = AppCore::with_test_http_client(
+            dir.path().to_path_buf(),
+            dir.path().join("data"),
+            client,
+        )
+        .expect("open core");
+        let mock = core.runtime().block_on(async {
+            let mock = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/models/hop-model.gguf"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(302)
+                        .insert_header("location", "/cdn/hop-model.gguf?sig=cdn-s3cret"),
+                )
+                .mount(&mock)
+                .await;
+            wiremock::Mock::given(wiremock::matchers::method("GET"))
+                .and(wiremock::matchers::path("/cdn/hop-model.gguf"))
+                .respond_with(
+                    wiremock::ResponseTemplate::new(200).set_body_bytes(vec![0x47u8; 2048]),
+                )
+                .mount(&mock)
+                .await;
+            mock
+        });
+
+        let url = format!("{}/models/hop-model.gguf?token=s3cret", mock.uri());
+        core.runtime()
+            .block_on(core.download_local_model(url))
+            .expect("download starts");
+        wait_for_state(&core, |s| {
+            s.models
+                .iter()
+                .any(|m| m.slug == "hop-model" && m.status == LocalModelStatus::Available)
+        });
+
+        let mut hops: Vec<(String, Option<i64>)> = recorded(&core)
+            .into_iter()
+            .map(|r| (r.path, r.response_status))
+            .collect();
+        hops.reverse();
+        assert_eq!(
+            hops,
+            vec![
+                (
+                    "/models/hop-model.gguf?token=<redacted>".to_string(),
+                    Some(302)
+                ),
+                ("/cdn/hop-model.gguf?sig=<redacted>".to_string(), Some(200)),
+            ]
+        );
+        assert_no_row_holds(&core, "s3cret");
     });
 }
 
@@ -231,6 +332,14 @@ fn a_failed_signed_download_keeps_its_token_out_of_the_error() {
                 .exists(),
             "a failed download leaves no file"
         );
+        // The Record keeps the failure, and not the credential: reqwest's
+        // own text names the URL.
+        let rows = recorded(&core);
+        assert!(
+            rows.iter().any(|r| r.error.is_some()),
+            "the failed send is recorded: {rows:?}"
+        );
+        assert_no_row_holds(&core, "s3cret");
     });
 }
 
@@ -399,8 +508,10 @@ fn download_persists_model_and_emits() {
             "got {changes:?}"
         );
         assert!(
-            changes.iter().all(|c| *c == Change::LocalModels),
-            "downloads must not touch other domains: {changes:?}"
+            changes
+                .iter()
+                .all(|c| matches!(c, Change::LocalModels | Change::Record)),
+            "downloads touch no other domain than the Record of their request: {changes:?}"
         );
     });
 }

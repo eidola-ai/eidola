@@ -78,10 +78,10 @@ pub type KeyCache = Arc<RwLock<IssuerKeys>>;
 /// refund is signed when the response completes, and the stored refund token
 /// answers `POST /v1/credentials/refund`. The key stays usable for that work
 /// until `accept_until + RETENTION_PAST_ACCEPT`, and the gateway prunes a
-/// key's nullifiers (`db::prune_expired_nullifiers`, called only with this
-/// constant) only after that same instant. So no nullifier is pruned while
-/// its key could still accept a spend, with this whole margin to spare
-/// against clock skew between gateway instances and the database.
+/// key's nullifiers (`prune_retired_nullifiers`, the only caller of
+/// `db::prune_nullifier_batch`) only after that same instant. So no nullifier
+/// is pruned while its key could still accept a spend, with this whole margin
+/// to spare against clock skew between gateway instances and the database.
 ///
 /// The client stops starting spends `CREDENTIAL_SPEND_MARGIN` (10 min) before
 /// `accept_until` and stops recovering at `accept_until`, so its useful
@@ -122,9 +122,8 @@ pub fn key_usable(accept_until: SystemTime, key_use: KeyUse, now: SystemTime) ->
 }
 
 /// Whether a key's nullifiers may be pruned at `now`: only once nothing can
-/// use the key any more. Mirrors the condition in the SQL
-/// `prune_expired_nullifiers`, which the gateway calls with
-/// `RETENTION_PAST_ACCEPT`.
+/// use the key any more. `db::PRUNE_NULLIFIER_BATCH` states it in SQL, given a
+/// cutoff `RETENTION_PAST_ACCEPT` before a pass's reading of the clock.
 pub fn nullifiers_prunable(accept_until: SystemTime, now: SystemTime) -> bool {
     now >= retain_until(accept_until)
 }
@@ -1528,6 +1527,55 @@ const KEY_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 /// Maximum random jitter added to the check interval.
 const KEY_CHECK_JITTER: Duration = Duration::from_secs(300);
 
+/// Heap blocks one pruning batch walks: about 8 MiB of the nullifier table,
+/// so one batch's transaction, and the WAL it writes, stay small however
+/// large the cohort a key retires with.
+const PRUNE_BATCH_BLOCKS: std::num::NonZeroU32 = std::num::NonZeroU32::new(1000).unwrap();
+
+/// Pause between pruning batches, spreading a pass's writes out.
+const PRUNE_BATCH_PAUSE: Duration = Duration::from_millis(100);
+
+/// Prune the nullifiers of every key past its retention at `now`
+/// (`retain_until(accept_until) < now`), one batch of `blocks` heap blocks at
+/// a time with `pause` between batches. Returns how many were pruned.
+///
+/// `now` is the reading `db::check_clock_skew` validated against both clocks,
+/// and the whole pass prunes against it: a clock that jumps after the check
+/// cannot bring a key still in its window into the pass.
+///
+/// A pass that finds another gateway holding the pruning lock at its first
+/// batch gives way: that one is pruning the same rows. Later in the pass the
+/// lock may belong to a pass that has just started, so the batch waits a
+/// pause and tries the same blocks again. Each batch commits on its own, so
+/// the future may be dropped at any point; the next pass starts over and
+/// finds only what is left.
+pub(crate) async fn prune_retired_nullifiers(
+    pool: &deadpool_postgres::Pool,
+    now: SystemTime,
+    blocks: std::num::NonZeroU32,
+    pause: Duration,
+) -> Result<i64, ServerError> {
+    let Some(retired_before) = now.checked_sub(RETENTION_PAST_ACCEPT) else {
+        return Ok(0);
+    };
+    let mut total = 0;
+    let mut from_block = 0;
+    loop {
+        match db::prune_nullifier_batch(pool, retired_before, from_block, blocks).await? {
+            db::PruneBatch::Busy if from_block == 0 => return Ok(total),
+            db::PruneBatch::Busy => {}
+            db::PruneBatch::Pruned { pruned, next_block } => {
+                total += pruned;
+                let Some(next_block) = next_block else {
+                    return Ok(total);
+                };
+                from_block = next_block;
+            }
+        }
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// Spawn a background task that periodically ensures keys are provisioned.
 pub fn spawn_key_rotation_task(
     key_cache: KeyCache,
@@ -1545,13 +1593,16 @@ pub fn spawn_key_rotation_task(
             // Drift can develop during a long process lifetime (NTP
             // hiccups, hypervisor migration, etc.); skipping the
             // iteration is safer than provisioning a key with a bogus
-            // issuance window. The next iteration will retry.
-            if let Err(e) = db::check_clock_skew(&pool, db::MAX_CLOCK_SKEW).await {
-                warn!("skipping key rotation iteration: {}", e);
-                continue;
-            }
-
-            let evicted = evict_retired_keys(&mut *key_cache.write().await, SystemTime::now());
+            // issuance window. The next iteration will retry. The reading
+            // the check validated serves eviction and pruning.
+            let now = match db::check_clock_skew(&pool, db::MAX_CLOCK_SKEW).await {
+                Ok(now) => now,
+                Err(e) => {
+                    warn!("skipping key rotation iteration: {}", e);
+                    continue;
+                }
+            };
+            let evicted = evict_retired_keys(&mut *key_cache.write().await, now);
             if evicted > 0 {
                 info!("evicted {evicted} retired issuer key(s) from the cache");
             }
@@ -1567,7 +1618,8 @@ pub fn spawn_key_rotation_task(
 
             // Same deadline as the eviction above: a key's nullifiers go
             // only once nothing can use the key.
-            match db::prune_expired_nullifiers(&pool, RETENTION_PAST_ACCEPT).await {
+            match prune_retired_nullifiers(&pool, now, PRUNE_BATCH_BLOCKS, PRUNE_BATCH_PAUSE).await
+            {
                 Ok(0) => {}
                 Ok(n) => info!("pruned {n} nullifier(s) of retired issuer keys"),
                 Err(e) => warn!("nullifier pruning failed: {}", e),
@@ -2738,16 +2790,25 @@ pub(crate) mod tests {
         assert!(RETENTION_PAST_ACCEPT > 2 * skew);
     }
 
-    /// The SQL pruning condition is the one `nullifiers_prunable` states,
-    /// parameterized by the margin the gateway passes in.
+    /// The query prunes a key only where `nullifiers_prunable` allows it:
+    /// a pass's cutoff is `RETENTION_PAST_ACCEPT` before its reading, and the
+    /// query takes the keys whose `accept_until` is before the cutoff.
     #[test]
-    fn the_schema_prunes_on_the_shared_deadline() {
-        let schema = eidola_schema::SCHEMA;
-        assert!(schema.contains(
-            "CREATE OR REPLACE FUNCTION prune_expired_nullifiers(p_retain_past_accept INTERVAL)"
-        ));
-        assert!(schema.contains("WHERE accept_until + p_retain_past_accept < now()"));
-        assert!(schema.contains("DROP FUNCTION IF EXISTS prune_expired_nullifiers();"));
+    fn pruning_uses_the_shared_deadline() {
+        assert!(db::PRUNE_NULLIFIER_BATCH.contains("WHERE accept_until < $1"));
+        assert!(db::PRUNE_NULLIFIER_BATCH.contains("WHERE k.accept_until < $1"));
+        let now = SystemTime::now();
+        let cutoff = now - RETENTION_PAST_ACCEPT;
+        let second = Duration::from_secs(1);
+        for (accept_until, pruned) in [
+            (cutoff - second, true),
+            (cutoff, false),
+            (cutoff + second, false),
+        ] {
+            assert_eq!(accept_until < cutoff, pruned);
+            assert!(!pruned || nullifiers_prunable(accept_until, now));
+            assert!(pruned || !nullifiers_prunable(accept_until, now - second));
+        }
     }
 
     /// A refund is signed under the spent credential's own key, never the
@@ -2865,7 +2926,7 @@ pub(crate) mod tests {
                 .is_none()
         );
 
-        db::prune_expired_nullifiers(&pool, RETENTION_PAST_ACCEPT)
+        prune_retired_nullifiers(&pool, SystemTime::now(), PRUNE_BATCH_BLOCKS, Duration::ZERO)
             .await
             .unwrap();
         // The lapsing key's nullifier survives: recording it again is refused
@@ -2881,12 +2942,259 @@ pub(crate) mod tests {
                 .unwrap()
         );
 
-        // A non-positive margin is refused outright.
+        // A straggler recorded under a retired key goes on the next pass.
+        prune_retired_nullifiers(&pool, SystemTime::now(), PRUNE_BATCH_BLOCKS, Duration::ZERO)
+            .await
+            .unwrap();
         assert!(
-            db::prune_expired_nullifiers(&pool, Duration::ZERO)
+            db::record_nullifier(&pool, &retired.id, &[7u8; 32], &any_sealed_token())
                 .await
-                .is_err()
+                .unwrap()
         );
+        prune_retired_nullifiers(&pool, SystemTime::now(), PRUNE_BATCH_BLOCKS, Duration::ZERO)
+            .await
+            .unwrap();
+    }
+
+    /// Pruning walks the table in batches of a bounded number of heap blocks,
+    /// sparing live keys' rows, and one gateway at a time: while another
+    /// session holds the pruning lock, a pass does nothing. Prunes as a role
+    /// granted only what the gateway's pruning needs (`SELECT` on `issuer_key`,
+    /// `SELECT` and `DELETE` on `nullifier`). Runs in a schema of its own, so
+    /// nothing else retires or records nullifiers beside it. Needs
+    /// `DATABASE_URL`, as a role that can create roles.
+    #[tokio::test]
+    #[ignore]
+    async fn pruning_runs_in_bounded_batches_one_gateway_at_a_time() {
+        let url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+        let cert = db::test_ssl_cert();
+        let admin = db::create_pool(
+            &url,
+            None,
+            cert.as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
+        let schema = format!("gateway_prune_{:016x}", OsRng.next_u64());
+        let admin = admin.get().await.unwrap();
+        admin
+            .batch_execute(&format!(
+                "CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public; CREATE SCHEMA {schema}"
+            ))
+            .await
+            .unwrap();
+        let separator = if url.contains('?') { '&' } else { '?' };
+        let scoped = format!("{url}{separator}options=-c%20search_path%3D{schema},public");
+        let pool = db::create_pool(
+            &scoped,
+            None,
+            cert.as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
+        pool.get()
+            .await
+            .unwrap()
+            .batch_execute(eidola_schema::SCHEMA)
+            .await
+            .unwrap();
+        let role = format!("{schema}_gateway");
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {role} NOLOGIN; \
+                 GRANT {role} TO CURRENT_USER; \
+                 GRANT USAGE ON SCHEMA {schema}, public TO {role}; \
+                 GRANT SELECT ON {schema}.issuer_key TO {role}; \
+                 GRANT SELECT, DELETE ON {schema}.nullifier TO {role}"
+            ))
+            .await
+            .unwrap();
+        let as_gateway = format!("{scoped}%20-c%20role%3D{role}");
+        let gateway = db::create_pool(
+            &as_gateway,
+            None,
+            cert.as_deref(),
+            eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+        )
+        .unwrap();
+
+        let master_key = [0u8; 32];
+        let now = SystemTime::now();
+        let row_ending_at = |accept_until: SystemTime| {
+            let mut row = generate_key(&master_key, 0).unwrap();
+            row.issue_from = accept_until - 14 * DAY;
+            row.issue_until = accept_until - 7 * DAY;
+            row.accept_until = accept_until;
+            row
+        };
+        let retired = row_ending_at(now - RETENTION_PAST_ACCEPT - HOUR);
+        let live = row_ending_at(now + DAY);
+        let client = pool.get().await.unwrap();
+        for key in [&retired, &live] {
+            client
+                .execute(
+                    "INSERT INTO issuer_key (id, private_key_enc, public_key, domain_separator, \
+                     issue_from, issue_until, accept_until) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[
+                        &key.id,
+                        &key.private_key_enc,
+                        &key.public_key,
+                        &key.domain_separator,
+                        &key.issue_from,
+                        &key.issue_until,
+                        &key.accept_until,
+                    ],
+                )
+                .await
+                .unwrap();
+        }
+        // The two keys' spends interleave, as they do across a rollover.
+        const PER_KEY: i64 = 300;
+        for i in 0..PER_KEY {
+            for key in [&retired, &live] {
+                let value = Sha256::digest(i.to_be_bytes());
+                assert!(
+                    db::record_nullifier(&pool, &key.id, value.as_slice(), &any_sealed_token())
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        async fn count(client: &deadpool_postgres::Client, key_id: &str) -> i64 {
+            client
+                .query_one(
+                    "SELECT count(*) FROM nullifier WHERE issuer_key_id = $1",
+                    &[&key_id],
+                )
+                .await
+                .unwrap()
+                .get(0)
+        }
+
+        const ONE: std::num::NonZeroU32 = std::num::NonZeroU32::MIN;
+        let retired_before = now - RETENTION_PAST_ACCEPT;
+
+        // While another session holds the lock, neither a batch nor a pass
+        // touches anything.
+        let mut holder = pool.get().await.unwrap();
+        let held = holder.transaction().await.unwrap();
+        held.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('eidola-nullifier-prune'), \
+             'nullifier'::regclass::oid::INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            db::prune_nullifier_batch(&gateway, retired_before, 0, ONE)
+                .await
+                .unwrap(),
+            db::PruneBatch::Busy
+        );
+        assert_eq!(
+            prune_retired_nullifiers(&gateway, now, ONE, Duration::ZERO)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(count(&client, &retired.id).await, PER_KEY);
+        held.rollback().await.unwrap();
+
+        // One block at a time: every batch prunes only part of the retired
+        // cohort, and the pass ends once it reaches the end of the table.
+        let mut batches = Vec::new();
+        let mut from_block = 0;
+        loop {
+            match db::prune_nullifier_batch(&gateway, retired_before, from_block, ONE)
+                .await
+                .unwrap()
+            {
+                db::PruneBatch::Busy => panic!("nothing else holds the lock"),
+                db::PruneBatch::Pruned { pruned, next_block } => {
+                    batches.push(pruned);
+                    match next_block {
+                        Some(next) => {
+                            assert_eq!(next, from_block + 1);
+                            from_block = next;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        assert!(batches.len() > 1);
+        assert!(batches.iter().all(|&pruned| pruned < PER_KEY));
+        assert_eq!(batches.iter().sum::<i64>(), PER_KEY);
+        assert_eq!(count(&client, &retired.id).await, 0);
+        assert_eq!(count(&client, &live.id).await, PER_KEY);
+
+        // A pass that meets the lock after its first batch waits and carries
+        // on from where it was: another session takes the lock once the pass
+        // has pruned some but not all of the cohort, and holds it across
+        // several of the pass's pauses. The pass deletes nothing meanwhile,
+        // and is still running when the lock is released.
+        for i in PER_KEY..2 * PER_KEY {
+            for key in [&retired, &live] {
+                let value = Sha256::digest(i.to_be_bytes());
+                assert!(
+                    db::record_nullifier(&pool, &key.id, value.as_slice(), &any_sealed_token())
+                        .await
+                        .unwrap()
+                );
+            }
+        }
+        let pass = tokio::spawn({
+            let gateway = gateway.clone();
+            async move { prune_retired_nullifiers(&gateway, now, ONE, Duration::from_millis(200)).await }
+        });
+        let contend = async {
+            while count(&client, &retired.id).await == PER_KEY {
+                if pass.is_finished() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            let held = holder.transaction().await.unwrap();
+            held.execute(
+                "SELECT pg_advisory_xact_lock(hashtext('eidola-nullifier-prune'), \
+                 'nullifier'::regclass::oid::INTEGER)",
+                &[],
+            )
+            .await
+            .unwrap();
+            let remaining = count(&client, &retired.id).await;
+            assert!(remaining > 0, "the lock was taken before the pass ended");
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert_eq!(count(&client, &retired.id).await, remaining);
+            assert!(!pass.is_finished(), "a pass waits out a busy batch");
+            held.rollback().await.unwrap();
+        };
+        contend.await;
+        assert_eq!(pass.await.unwrap().unwrap(), PER_KEY);
+        assert_eq!(count(&client, &retired.id).await, 0);
+        assert_eq!(count(&client, &live.id).await, 2 * PER_KEY);
+
+        // With nothing left to prune, a pass ends at its first batch.
+        assert_eq!(
+            db::prune_nullifier_batch(&gateway, retired_before, 0, ONE)
+                .await
+                .unwrap(),
+            db::PruneBatch::Pruned {
+                pruned: 0,
+                next_block: None
+            }
+        );
+
+        drop(client);
+        drop(holder);
+        gateway.close();
+        pool.close();
+        admin
+            .batch_execute(&format!(
+                "DROP SCHEMA {schema} CASCADE; DROP OWNED BY {role}; DROP ROLE {role}"
+            ))
+            .await
+            .unwrap();
     }
 
     // --- Refund-token sealing ---

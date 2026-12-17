@@ -122,7 +122,7 @@ struct StatusItemGlobal {
 
 impl gpui::Global for StatusItemGlobal {}
 
-pub fn install(stores: &Stores, opts: LaunchOptions, cx: &mut App) {
+pub fn install(stores: &Stores, opts: &LaunchOptions, cx: &mut App) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };

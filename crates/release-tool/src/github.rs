@@ -145,8 +145,20 @@ pub fn download_asset(repo: &str, tag: &str, name: &str, dest: &std::path::Path)
 
 /// Upload `files` to the release `tag`, replacing assets of the same name.
 pub fn upload(repo: &str, tag: &str, files: &[&std::path::Path]) -> Result<()> {
+    upload_files(repo, tag, files, true)
+}
+
+/// Never replace an asset, including one that appeared while signing.
+pub fn upload_new(repo: &str, tag: &str, files: &[&std::path::Path]) -> Result<()> {
+    upload_files(repo, tag, files, false)
+}
+
+fn upload_files(repo: &str, tag: &str, files: &[&std::path::Path], replace: bool) -> Result<()> {
     let mut cmd = Command::new("gh");
-    cmd.args(["release", "upload", tag, "--repo", repo, "--clobber"]);
+    cmd.args(["release", "upload", tag, "--repo", repo]);
+    if replace {
+        cmd.arg("--clobber");
+    }
     for f in files {
         cmd.arg(f);
     }

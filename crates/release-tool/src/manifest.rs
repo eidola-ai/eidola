@@ -27,11 +27,10 @@ pub fn fetch_verified_manifest(
     tag: &str,
     reproduced: Option<&Path>,
 ) -> Result<Vec<u8>> {
-    println!("== fetching {tag}'s artifact-manifest.json ==");
+    println!("== Verifying {tag} artifact-manifest.json ==");
     let manifest_bytes = crate::github::fetch_asset(repo, tag, "artifact-manifest.json")?;
     let bundle_bytes = crate::github::fetch_asset(repo, tag, "artifact-manifest.json.sigstore")?;
 
-    println!("== verifying CI's signature ==");
     let trust = eidola_app_core::updater::trust::load()
         .map_err(|e| anyhow::anyhow!("loading sigstore trust root: {e}"))?;
     let verified = eidola_app_core::updater::ci_sigstore::verify_ci_signature_with(
@@ -54,14 +53,13 @@ pub fn fetch_verified_manifest(
     println!("      identity: {}", verified.ci_identity);
     println!("      issuer:   {}", verified.ci_issuer);
     println!(
-        "      rekor:    https://search.sigstore.dev/?logIndex={}",
+        "      Rekor:    https://search.sigstore.dev/?logIndex={}",
         verified.rekor_log_index
     );
 
     let Some(reproduced) = reproduced else {
         return Ok(manifest_bytes);
     };
-    println!("== comparing with the reproduced manifest ==");
     let reproduced_bytes = std::fs::read(reproduced)
         .with_context(|| format!("reading the reproduced manifest {}", reproduced.display()))?;
     if reproduced_bytes != manifest_bytes {
@@ -79,6 +77,6 @@ pub fn fetch_verified_manifest(
             reproduced.display()
         );
     }
-    println!("  ✓ CI's manifest is the reproduced one, byte for byte");
+    println!("  ✓ Reproduced manifest matches byte for byte");
     Ok(manifest_bytes)
 }

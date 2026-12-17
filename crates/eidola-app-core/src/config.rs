@@ -192,14 +192,69 @@ impl AccountRecovery {
     }
 }
 
+fn default_config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("eidola"))
+}
+
 /// Returns the default config file path: `<config_dir>/eidola/config.toml`.
 pub fn default_config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("eidola").join("config.toml"))
+    default_config_dir().map(|d| d.join("config.toml"))
 }
 
 /// Returns the default data directory: `<data_dir>/eidola/`.
 pub fn default_data_dir() -> Option<PathBuf> {
     dirs::data_dir().map(|d| d.join("eidola"))
+}
+
+/// The two roots of a desktop profile, resolved together before opening
+/// the database or looking for its owner. Resolution never creates files.
+#[cfg(feature = "desktop")]
+#[derive(Debug)]
+pub struct ProfileDirs {
+    pub config: PathBuf,
+    pub data: PathBuf,
+    /// Preserve an explicit selection across a GUI relaunch, even if the
+    /// launcher does not inherit this process's environment.
+    pub root: Option<String>,
+}
+
+#[cfg(feature = "desktop")]
+impl ProfileDirs {
+    /// `--profile-dir` takes precedence over `EIDOLA_PROFILE_DIR`. A bad
+    /// override must never silently select the user's ordinary profile.
+    pub fn resolve(flag: Option<&str>) -> Result<Self, AppError> {
+        let root = flag
+            .map(std::ffi::OsString::from)
+            .or_else(|| std::env::var_os("EIDOLA_PROFILE_DIR"));
+        if let Some(root) = root {
+            // The database path and the updater's relaunch args are strings.
+            // Lossy conversion could open a different file than we locked.
+            let root = root.into_string().map_err(|_| AppError::Config {
+                message: "EIDOLA_PROFILE_DIR must be valid UTF-8".into(),
+            })?;
+            let path = Path::new(&root);
+            if !path.is_absolute() {
+                return Err(AppError::Config {
+                    message: "--profile-dir or EIDOLA_PROFILE_DIR must be an absolute path".into(),
+                });
+            }
+            // The database owner tightens permissions on its directory.
+            // Never chmod the caller's chosen parent.
+            return Ok(Self {
+                config: path.join("config"),
+                data: path.join("data"),
+                root: Some(root),
+            });
+        }
+        let missing = |what: &str| AppError::Config {
+            message: format!("could not determine the Eidola {what} directory for this account"),
+        };
+        Ok(Self {
+            config: default_config_dir().ok_or_else(|| missing("configuration"))?,
+            data: default_data_dir().ok_or_else(|| missing("data"))?,
+            root: None,
+        })
+    }
 }
 
 /// User-facing client config, deserialized from `config.toml`. Fields

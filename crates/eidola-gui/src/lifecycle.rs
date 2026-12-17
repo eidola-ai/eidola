@@ -45,14 +45,16 @@ use gpui::{App, QuitMode};
 
 use crate::stores::{BusBridge, Stores};
 
-/// Usage text for the GUI binary. Short by design — the GUI takes no real
-/// configuration; `--windowless` is the service launch mode.
+/// Usage text for the GUI binary.
 pub const USAGE: &str = "\
 Eidola — a native client for confidential inference.
 
 Usage: eidola-gui [OPTIONS]
 
 Options:
+      --profile-dir <DIR>
+                     Use DIR/config and DIR/data for this profile (absolute
+                     path, overrides EIDOLA_PROFILE_DIR)
       --windowless   Run with no window. The process hosts the app (loaded
                      local engines, background polling) and waits; on Linux
                      this is the systemd user-service mode — see
@@ -61,29 +63,51 @@ Options:
 ";
 
 /// How the process was launched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LaunchOptions {
+    /// The command-line override, before resolving the environment.
+    pub profile_dir: Option<String>,
     /// Start with no window and keep running with none. The process is the
     /// service; a window is a visitor.
     pub windowless: bool,
 }
 
 impl LaunchOptions {
-    /// Parse the process arguments (excluding argv[0]).
-    pub fn from_env() -> Self {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        Self::parse(&args)
-    }
-
     /// Parse an argument list. Deliberately lenient about anything it does
     /// not recognise: macOS hands launched apps flags of its own
     /// (`-psn_0_…` from LaunchServices, `-NSDocumentRevisionsDebugMode` from
     /// Xcode), and refusing to start over one of those would be a bug, not
     /// rigour.
-    pub fn parse<S: AsRef<str>>(args: &[S]) -> Self {
-        Self {
-            windowless: args.iter().any(|a| a.as_ref() == "--windowless"),
+    pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Self, &'static str> {
+        let mut opts = Self::default();
+        let mut args = args.iter().map(AsRef::as_ref);
+        while let Some(arg) = args.next() {
+            let dir = match arg {
+                "--windowless" => {
+                    opts.windowless = true;
+                    continue;
+                }
+                "--profile-dir" => args.next().ok_or("--profile-dir requires a directory")?,
+                _ if let Some(dir) = arg.strip_prefix("--profile-dir=") => dir,
+                _ => continue,
+            };
+            if opts.profile_dir.replace(dir.to_owned()).is_some() {
+                return Err("--profile-dir may only be supplied once");
+            }
         }
+        Ok(opts)
+    }
+
+    /// Use the resolved override, including one supplied by the environment.
+    pub fn relaunch_args(&self, root: Option<String>) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.windowless {
+            args.push("--windowless".into());
+        }
+        if let Some(dir) = root {
+            args.extend(["--profile-dir".into(), dir]);
+        }
+        args
     }
 
     /// True when the argument list asks for the usage text.
@@ -111,7 +135,7 @@ impl LaunchOptions {
 ///   be a leak. A user who *wants* the long-lived process asks for it
 ///   explicitly with `--windowless`, which is what the systemd user unit
 ///   launches.
-pub fn quit_mode(opts: LaunchOptions) -> QuitMode {
+pub fn quit_mode(opts: &LaunchOptions) -> QuitMode {
     if opts.windowless || cfg!(target_os = "macos") {
         QuitMode::Explicit
     } else {
@@ -383,14 +407,36 @@ mod tests {
 
     #[test]
     fn parse_recognizes_windowless_and_ignores_platform_flags() {
-        assert!(!LaunchOptions::parse::<&str>(&[]).windowless);
-        assert!(LaunchOptions::parse(&["--windowless"]).windowless);
+        assert!(!LaunchOptions::parse::<&str>(&[]).unwrap().windowless);
+        assert!(LaunchOptions::parse(&["--windowless"]).unwrap().windowless);
         // LaunchServices / Xcode hand these to a launched .app; ignoring
         // them is the point, not an oversight.
         let noisy = ["-psn_0_1234567", "-NSDocumentRevisionsDebugMode", "YES"];
-        assert!(!LaunchOptions::parse(&noisy).windowless);
+        assert!(!LaunchOptions::parse(&noisy).unwrap().windowless);
         let mixed = ["-psn_0_1234567", "--windowless"];
-        assert!(LaunchOptions::parse(&mixed).windowless);
+        assert!(LaunchOptions::parse(&mixed).unwrap().windowless);
+    }
+
+    #[test]
+    fn relaunch_preserves_profile_and_windowless_but_skips_platform_flags() {
+        let opts =
+            LaunchOptions::parse(&["-psn_1", "--profile-dir=/tmp/dev build", "--windowless"])
+                .unwrap();
+        assert_eq!(opts.profile_dir.as_deref(), Some("/tmp/dev build"));
+        let args = opts.relaunch_args(opts.profile_dir.clone());
+        assert_eq!(args, ["--windowless", "--profile-dir", "/tmp/dev build"]);
+        assert_eq!(LaunchOptions::parse(&args).unwrap(), opts);
+
+        let env_only = LaunchOptions::default();
+        assert_eq!(
+            env_only.relaunch_args(Some("/tmp/env".into())),
+            ["--profile-dir", "/tmp/env"]
+        );
+        assert!(env_only.relaunch_args(None).is_empty());
+        assert!(LaunchOptions::parse(&["--profile-dir"]).is_err());
+        assert!(
+            LaunchOptions::parse(&["--profile-dir", "/tmp/a", "--profile-dir=/tmp/b"]).is_err()
+        );
     }
 
     #[test]
@@ -402,17 +448,20 @@ mod tests {
 
     #[test]
     fn windowless_never_quits_on_its_own() {
-        let windowless = LaunchOptions { windowless: true };
-        assert_eq!(quit_mode(windowless), QuitMode::Explicit);
+        let windowless = LaunchOptions {
+            windowless: true,
+            ..Default::default()
+        };
+        assert_eq!(quit_mode(&windowless), QuitMode::Explicit);
     }
 
     #[test]
     fn windowed_quit_mode_follows_the_platform_idiom() {
         let windowed = LaunchOptions::default();
         if cfg!(target_os = "macos") {
-            assert_eq!(quit_mode(windowed), QuitMode::Explicit);
+            assert_eq!(quit_mode(&windowed), QuitMode::Explicit);
         } else {
-            assert_eq!(quit_mode(windowed), QuitMode::LastWindowClosed);
+            assert_eq!(quit_mode(&windowed), QuitMode::LastWindowClosed);
         }
     }
 }

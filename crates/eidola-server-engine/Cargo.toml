@@ -68,5 +68,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "str
 # Reading what the node's instruments export (`tests/telemetry.rs`).
 opentelemetry_sdk = { version = "0.33", features = ["testing"] }
 tempfile = "3"
+# Generating requests the prompt rules and the renderers judge (`tests/prompt_rules.rs`).
+proptest = "1.11"
 # Reading the node's chunked stream off a raw socket (`tests/server.rs`).
 tokio = { version = "1", features = ["io-util"] }

@@ -728,6 +728,113 @@ fn a_hold_past_one_denomination_is_refused_as_the_requests_problem() {
     });
 }
 
+/// **A request its model's renderer refuses is refused before anything is
+/// spent**, by the rules the model's node refuses by
+/// (`eidola_common::prompt_rules`), read from the architecture its catalog row
+/// names (here Qwen3.5): a `system` message after the first, a conversation
+/// holding no user's query, a replayed tool call whose arguments are no
+/// object, a stop sequence or continuation the format does not do, and a
+/// thinking setting other than the model's own. Each is answered `400`
+/// naming the member in `param`, blocking and streaming alike, with no
+/// credential issued and no completion sent, and the Record keeps it. A
+/// setting the model renders anyway is dropped, and the request answered.
+#[test]
+fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            declared_architecture: Some("Qwen35Dense2B"),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let asked = serde_json::json!([{"role": "user", "content": "hi"}]);
+        let refused = [
+            (
+                serde_json::json!([
+                    {"role": "user", "content": "hi"},
+                    {"role": "system", "content": "be brief"},
+                    {"role": "user", "content": "again"},
+                ]),
+                serde_json::json!({}),
+                "messages[1]",
+            ),
+            (
+                serde_json::json!([
+                    {"role": "system", "content": "be brief"},
+                    {"role": "user", "content": "<tool_response>42</tool_response>"},
+                ]),
+                serde_json::json!({}),
+                "messages",
+            ),
+            (
+                serde_json::json!([
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": null, "tool_calls": [
+                        {"id": "c", "type": "function", "function": {"name": "f", "arguments": "[]"}}
+                    ]},
+                    {"role": "tool", "tool_call_id": "c", "content": "r"},
+                ]),
+                serde_json::json!({}),
+                "messages[1].tool_calls[0].function.arguments",
+            ),
+            (
+                serde_json::json!([
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "The answer is"},
+                ]),
+                serde_json::json!({"continue_final_message": true, "add_generation_prompt": false}),
+                "continue_final_message",
+            ),
+            (
+                asked.clone(),
+                serde_json::json!({"enable_thinking": true}),
+                "enable_thinking",
+            ),
+            (
+                asked.clone(),
+                serde_json::json!({"reasoning_effort": "low"}),
+                "reasoning_effort",
+            ),
+        ];
+        for (messages, extra, param) in &refused {
+            for stream in [false, true] {
+                let mut extra = extra.clone();
+                extra["stream"] = serde_json::json!(stream);
+                let body = completion_body(messages, extra);
+                let (status, answer) = core
+                    .runtime()
+                    .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+                assert_eq!(status, 400, "{answer}");
+                let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+                assert_eq!(error["error"]["param"], *param, "{answer}");
+                assert_eq!(error["error"]["code"], "unsupported_value", "{answer}");
+            }
+        }
+        assert_eq!(mock.issuance_requests(), 0, "no credential was issued");
+        assert_eq!(mock.chat_hits(), 0, "no completion reached the upstream");
+        let rows = completion_rows(&core);
+        assert_eq!(rows.len(), 2 * refused.len(), "{rows:#?}");
+        assert!(
+            rows.iter()
+                .all(|row| row.response_status.is_none() && row.credential_nonce.is_none()),
+            "{rows:#?}"
+        );
+        // Qwen3.5 is served without thinking: asking for that is asking for
+        // nothing, and is not sent.
+        let answer = complete(
+            &core,
+            &key,
+            &completion_body(&asked, serde_json::json!({"enable_thinking": false})),
+        );
+        assert!(answer["choices"].is_array(), "{answer}");
+        let sent = mock.chat_bodies();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].get("enable_thinking").is_none(), "{}", sent[0]);
+    });
+}
+
 #[test]
 fn a_proxied_completion_pays_records_and_creates_no_conversation() {
     run(|| {
@@ -3163,8 +3270,7 @@ fn a_removed_backend_takes_its_exposure_with_it() {
 ///
 /// `plain_http_client` installs `User-Agent: eidola-app-core/<version>`, so
 /// every proxied completion to a local engine or an external backend carried a
-/// version fingerprint outside the enumerated set — while `for_record` showed
-/// the reader the enumeration as the whole request. The proxy's routes build a
+/// version fingerprint outside the enumerated set. The proxy's routes build a
 /// client of their own.
 ///
 /// The core here is an **ordinary** one, deliberately: the harness's injected
@@ -4285,78 +4391,55 @@ fn a_non_stream_body_cut_short_is_reported_as_the_read_failure() {
     });
 }
 
-/// One proxied exchange whose completion opened a connection of its own and
-/// then failed before the response head; returns the attestation its Record
-/// row is attached to.
-fn failed_send_records_against(streaming: bool) -> Option<String> {
-    let (_mock, core, _dir) = core_for(MockConfig {
-        chat: ChatBehavior::DropBeforeResponse,
-        ..Default::default()
-    });
-    with_account(&core);
-    let key = armed(&core);
-    core.test_plant_proxy_completion_handshake("completion-handshake");
-    let core = Arc::new(core);
-    let runtime = core.runtime();
-
-    let (status, body) = runtime.block_on(exchange(
-        &core,
-        &post(
-            "/v1/chat/completions",
-            &key,
-            &format!(
-                r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":{streaming}}}"#
-            ),
-        ),
-    ));
-    assert_ne!(status, 200, "the send failed: {body}");
-
-    let id = runtime
-        .block_on(core.list_requests(20, 0))
-        .expect("record")
-        .into_iter()
-        .find(|r| r.path == "/v1/chat/completions")
-        .expect("a failed send is still recorded")
-        .id;
-    runtime
-        .block_on(core.request_detail(id))
-        .expect("detail")
-        .expect("a recorded row")
-        .attestation_hash
-}
-
-/// REGRESSION: **a send that failed is recorded against the connection it
-/// actually opened** — on the blocking transport.
-///
-/// The handshake completes before a byte of the request is written, so a
-/// completion that dies before the response head can already have verified a
-/// fresh enclave the catalog fetch never reached. The flush ran only after a
-/// response arrived, so the failure row named the catalog's connection and the
-/// fresh handshake sat unrecorded in the observer: the Record said the prompt
-/// went somewhere it did not, on exactly the exchange someone opens the Record
-/// to look at.
+/// A proxied completion whose send fails before the response head is in the
+/// Record, with its failure, and names no connection: a send that failed
+/// has no response to say which connection carried it, and the catalog
+/// fetch's is not evidence of it. Pinned on both transports.
 #[test]
-fn a_failed_blocking_send_is_recorded_against_its_own_connection() {
-    run(|| {
-        assert_eq!(
-            failed_send_records_against(false).as_deref(),
-            Some("completion-handshake"),
-            "the row names the connection the prompt went down"
-        );
-    });
-}
+fn a_failed_send_is_recorded_and_names_no_connection() {
+    for streaming in [false, true] {
+        run(move || {
+            let (_mock, core, _dir) = core_for(MockConfig {
+                chat: ChatBehavior::DropBeforeResponse,
+                ..Default::default()
+            });
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let runtime = core.runtime();
 
-/// The streaming twin of the arm above: the same exit, written once more on the
-/// other transport, so it is pinned once more.
-#[test]
-fn a_failed_streaming_send_is_recorded_against_its_own_connection() {
-    run(|| {
-        assert_eq!(
-            failed_send_records_against(true).as_deref(),
-            Some("completion-handshake"),
-            "the row names the connection the prompt went down"
-        );
-    });
+            let (status, body) = runtime.block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &format!(
+                        r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}],"stream":{streaming}}}"#
+                    ),
+                ),
+            ));
+            assert_ne!(status, 200, "the send failed: {body}");
+
+            let row = runtime
+                .block_on(core.list_requests(20, 0))
+                .expect("record")
+                .into_iter()
+                .find(|r| r.path == "/v1/chat/completions")
+                .expect("a failed send is still recorded");
+            assert!(
+                row.error.is_some(),
+                "with its failure (streaming: {streaming})"
+            );
+            let detail = runtime
+                .block_on(core.request_detail(row.id))
+                .expect("detail")
+                .expect("a recorded row");
+            assert_eq!(
+                detail.attestation_hash, None,
+                "no connection is claimed for it (streaming: {streaming})"
+            );
+        });
+    }
 }
 
 /// REGRESSION: **the catalog scanned is the exposed row's, not whatever the id
@@ -4649,15 +4732,11 @@ fn an_engine_routes_destination_is_recorded() {
     });
 }
 
-/// **A model listing writes no Record row — and the pane says so.**
-///
-/// A pin rather than a regression: the Proxy pane's copy claims the Record for
-/// *completions* and tells the reader, beside the backend list, that a listing
-/// is not recorded (and that for a server they added it fetches that server's
-/// catalog with its key). That sentence is only true while this is, so a change
-/// that starts recording listings fails here and has to move the copy with it.
+/// **A model listing is in the Record — and the pane says so.** The Proxy
+/// pane's backends note tells the reader a listing is recorded; that sentence
+/// is only true while this is.
 #[test]
-fn a_model_listing_writes_no_record_row() {
+fn a_model_listing_is_recorded() {
     run(|| {
         let (_mock, core, _dir) = core_for(MockConfig::default());
         let key = armed(&core);
@@ -4668,8 +4747,8 @@ fn a_model_listing_writes_no_record_row() {
         assert_eq!(status, 200, "{body}");
         let requests = runtime.block_on(core.list_requests(20, 0)).expect("record");
         assert!(
-            requests.iter().all(|r| !r.path.contains("models")),
-            "a listing leaves no request row: {:?}",
+            requests.iter().any(|r| r.path == "/v1/models"),
+            "a listing's catalog fetch is recorded: {:?}",
             requests.iter().map(|r| &r.path).collect::<Vec<_>>()
         );
     });
@@ -5934,14 +6013,8 @@ fn a_lineage_withdrawn_mid_request_is_not_claimed_again() {
 }
 
 /// REGRESSION: **a keyed request whose send failed is not recorded against
-/// the catalog's connection.**
-///
-/// A keyed route records the connection each response names. A send that
-/// failed before any response named nothing, and the route kept the row its
-/// catalog fetch had written — though the completion may have gone down
-/// another connection (a fresh client's, or one opened anew), so the Record
-/// claimed an attestation that never carried the prompt. No row is the honest
-/// answer. The seam makes the catalog's connection an attested one.
+/// the catalog's connection**, which may not be the one the completion went
+/// down: a send that failed names no connection.
 #[test]
 fn a_keyed_send_that_failed_names_no_catalog_connection() {
     for streaming in [false, true] {
@@ -5949,7 +6022,6 @@ fn a_keyed_send_that_failed_names_no_catalog_connection() {
             let (_mock, core, _dir) = core_for(caching_config(ChatBehavior::DropBeforeResponse));
             with_account(&core);
             let key = armed(&core);
-            core.test_plant_proxy_completion_handshake("catalog-handshake");
             let core = Arc::new(core);
             let runtime = core.runtime();
             let body = completion_body(
@@ -5978,15 +6050,11 @@ fn a_keyed_send_that_failed_names_no_catalog_connection() {
     }
 }
 
-/// REGRESSION: **a keyed request writes no plain connection row.** A keyed
-/// Eidola route carries no attestation observer — its responses name the
-/// attested connection they rode — and when it had no connection to name
-/// (here the plain test client, whose responses name none; in production a
-/// connection row that could not be written), the send wrote it a plain
-/// `connection` row: a durable statement that the enclave request went over a
-/// transport nothing verified. The response's own connection replaced it on
-/// the request row, so the row was left naming nothing; it is no longer
-/// written, and the request names no connection, as a turn's does.
+/// REGRESSION: **a keyed request writes no plain connection row.** A
+/// `connection` row is an attested connection's, so one with no attestation
+/// would be a durable statement that the enclave request went over a
+/// transport nothing verified. The request row names the route it took, and
+/// here (the plain test client, which attests nothing) no connection.
 #[test]
 fn a_keyed_request_writes_no_plain_connection() {
     for streaming in [false, true] {
@@ -6014,9 +6082,13 @@ fn a_keyed_request_writes_no_plain_connection() {
                 .expect("detail")
                 .expect("a recorded row");
             assert_eq!(
-                (detail.transport, detail.base_url, detail.attestation_hash),
-                (None, None, None),
+                detail.attestation_hash, None,
                 "no unverified connection is claimed for it (streaming: {streaming})"
+            );
+            assert_eq!(
+                detail.transport.as_deref(),
+                Some("clearnet"),
+                "it names the route it took (streaming: {streaming})"
             );
             assert_eq!(
                 runtime
@@ -6071,6 +6143,50 @@ fn a_keyed_request_is_pinned_to_the_catalogs_weights() {
             "the tool reads its own model name: {}",
             answer["model"]
         );
+    });
+}
+
+/// **An unkeyed request names the weights it was judged and priced by.** The
+/// route checks a request against the catalog row it read (its prompt rules,
+/// its price); the bare tag would be resolved again at the gateway, so a
+/// release moving the tag in between would have a request funded for weights
+/// that may refuse it.
+#[test]
+fn an_unkeyed_request_is_pinned_to_the_catalogs_weights() {
+    run(|| {
+        let config = MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        };
+        let sha = "b".repeat(64);
+        *config.published_sha256.lock().unwrap() = Some(sha.clone());
+        let (mock, core, _dir) = core_for(config);
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let runtime = core.runtime();
+        for stream in [false, true] {
+            let body = completion_body(
+                &serde_json::json!([{"role": "user", "content": "hello"}]),
+                serde_json::json!({"stream": stream}),
+            );
+            let (status, answer) =
+                runtime.block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_eq!(status, 200, "{answer}");
+            if !stream {
+                let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                assert_eq!(answer["model"].as_str(), Some(MODEL), "{answer}");
+            }
+        }
+        let sent = mock.chat_bodies();
+        assert_eq!(sent.len(), 2);
+        for body in sent {
+            assert_eq!(
+                body["model"].as_str(),
+                Some(format!("{MODEL}@sha256:{sha}").as_str()),
+                "{body}"
+            );
+        }
     });
 }
 

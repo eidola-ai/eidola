@@ -19,6 +19,7 @@ Every `cvmimage` release rebuilt so far, with the SHA-256 of its CPU release man
 
 | Release | Rebuilt | CPU manifest SHA-256 | GPU manifest SHA-256 | Result |
 | --- | --- | --- | --- | --- |
+| v0.15.9 | 2026-12-16 | `fd61671855b4ef092e30ed08f80e6e9a6eb91cf9366f12613d58a5392290c164` | `f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c` | every file byte-identical |
 | v0.15.8 | 2026-12-13 | `d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4` | `5f328fdbb69cb1430e15bcc0f4ca11ecffd9afd85301fe27691a147b81511883` | every file byte-identical |
 | v0.15.6 | 2026-12-04 | `4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d` | `7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11` | every file byte-identical |
 | v0.15.4-rc.2 | 2026-11-20 | `689c945f62d8f8507d5051dfdc97abc019e7ea5c9cc153557fe8b6850db45dc2` | `de67844398b970d5bbddd9ab42f7cded933b49d268ca0b7f8e86861b2e1f2094` | every file byte-identical |
@@ -83,34 +84,30 @@ The updater checks the comparison again, vendors both manifests, appends the fou
 
 **Checked separately:** Sigstore build-provenance attestations on the release files are verified by `scripts/artifact-manifest.sh --verify-attestations`, and `measure-enclave`'s known-answer tests verify that Eidola's independent measurement calculation reproduces all four launch digests from the IGVM images.
 
-## Last rebuild log for v0.15.8 (2026-12-13)
+## Last rebuild log for v0.15.9 (2026-12-16)
 
 All 17 published files and the checksum file itself reproduced byte for byte.
 
-- [Source commit `a62cc18c2ed4777ccfa50afe83538f7c7257db89`](https://github.com/tinfoilsh/cvmimage/commit/a62cc18c2ed4777ccfa50afe83538f7c7257db89)
-- [Release checksums](https://github.com/tinfoilsh/cvmimage/releases/download/v0.15.8/tinfoil-inference-v0.15.8-checksums.sha256) with SHA-256 `02a42d69f24ea8f66456e1823825cd938d0409bfe553981a3500a955461cfbdb`
-- The annotated tag object was `206f7eb93bc0edfd918ee4eb0a7c292858610afd`. GitHub verified the provenance of both release manifests and the checksum file at this tag and commit.
-- The build used a fresh Nix store on Apple Silicon with Docker Desktop, Rosetta, 14 CPUs and a 24 GiB memory limit. Two Nix jobs ran with up to 12 cores each. The compiler took 4m 39s, the CPU image 19m 05s, the GPU image 45m 06s and packaging 32s. A direct `diff -qr` also matched all 18 files.
-- Inputs included Nix 2.35.1, nixpkgs `f49e816f5626998d0b70d713bd2cdc70d2207c56`, Ubuntu snapshot `20261209`, Linux `7.0.0-48.48`, Docker 29.10.1 and NVIDIA 595.112.13.
-
-This release includes the [Secure TSC frequency fix](https://github.com/tinfoilsh/cvmimage/pull/551) for AMD guests and [periodic clock correction](https://github.com/tinfoilsh/cvmimage/pull/552) using signed timestamps. The SEV-SNP guest policy remains `0x30133`. Eidola independently reproduced all four launch measurements. The provider's CLI agreed with all five measured config hashes.
+- [Source commit `b795b9b3579bee3b85eb0ea6d3ae31506c0a6b9a`](https://github.com/tinfoilsh/cvmimage/commit/b795b9b3579bee3b85eb0ea6d3ae31506c0a6b9a)
+- [Release checksums](https://github.com/tinfoilsh/cvmimage/releases/download/v0.15.9/tinfoil-inference-v0.15.9-checksums.sha256) with SHA-256 `1d31f5da00b40bc05a42235ea7661872eaeb5a17130a06f1d9e099163d8ade75`
+- [GitHub Actions rebuild](https://github.com/eidola-ai/eidola/actions/runs/49884674166/attempts/1) on Linux x86-64
 
 | Artifact | SHA-256 (published and rebuilt) |
 | --- | --- |
-| `cvmc-v0.15.8` | `c4d5f08db18d1e3a8bd897c9ea01e4bfbb2808cb550c435ac88e70658265f95c` |
-| `tinfoil-inference-v0.15.8+gpu-manifest.json` | `5f328fdbb69cb1430e15bcc0f4ca11ecffd9afd85301fe27691a147b81511883` |
-| `tinfoil-inference-v0.15.8+gpu.initrd` | `a911d202298dea84397bfa45846cf55bf38fe426df784ec9f252380a4f284c7e` |
-| `tinfoil-inference-v0.15.8+gpu.raw` | `6d5baaa53ddae56e6dbe790d60fd3faf3a7660b5de9555d9d20bdf994c315fac` |
-| `tinfoil-inference-v0.15.8+gpu.vmlinuz` | `5c7a6d22ef0dd00fe550b5974aef136a0ab78836b6dbb884a724470b1ce3b53d` |
-| `tinfoil-inference-v0.15.8-manifest.json` | `d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4` |
-| `tinfoil-inference-v0.15.8.initrd` | `a911d202298dea84397bfa45846cf55bf38fe426df784ec9f252380a4f284c7e` |
-| `tinfoil-inference-v0.15.8.raw` | `594dbd4b87938f3b573e5c1e96962b80cbe80f451c2f06d49f91f2e209c959c5` |
-| `tinfoil-inference-v0.15.8.vmlinuz` | `0832496525e20437be2d02674af3720f1cf14299f04a920e28c489f00fbca3a7` |
-| `tinfoil-snp-v0.15.8+gpu.igvm` | `9de525d92ed112e0f8d2c2569add2b7cdb35c1f3a152bb84f289be493e20ba4d` |
-| `tinfoil-snp-v0.15.8+gpu.igvm.manifest.json` | `083321a2a964e66be1a3afd1a08ace52fae0d401cbd8a50fc5e8c31043cd47a3` |
-| `tinfoil-snp-v0.15.8.igvm` | `d93be863e3ade3f813d74162b0031d3b976d51b38924928aa5ff998002e9d340` |
-| `tinfoil-snp-v0.15.8.igvm.manifest.json` | `c81145573817999ab06e1663eec2a72ac144cff801c326876ec1e3e81aaa1dbd` |
-| `tinfoil-tdx-v0.15.8+gpu.igvm` | `b7163268552ac944a03dbeb6d30e70c9628d995f6416b026a1c8931a30519123` |
-| `tinfoil-tdx-v0.15.8+gpu.igvm.manifest.json` | `3c545e44111c4c2dd4d813a8d59334d8df051e13f62c3bea64dba8538739c76b` |
-| `tinfoil-tdx-v0.15.8.igvm` | `0939bfb8e3c90d4b7ade97eaf992f3a940b85f43f4351aa00779a8ae6265cf7d` |
-| `tinfoil-tdx-v0.15.8.igvm.manifest.json` | `c135829e3cbe3a209b4e189d34ddce4fdab7005547e82ea3934cf769ae09be71` |
+| `cvmc-v0.15.9` | `c4d5f08db18d1e3a8bd897c9ea01e4bfbb2808cb550c435ac88e70658265f95c` |
+| `tinfoil-inference-v0.15.9+gpu-manifest.json` | `f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c` |
+| `tinfoil-inference-v0.15.9+gpu.initrd` | `a911d202298dea84397bfa45846cf55bf38fe426df784ec9f252380a4f284c7e` |
+| `tinfoil-inference-v0.15.9+gpu.raw` | `4b951d00510c8db198c6243d9571649c9fded426637ba6c6bfa5afd95b3be558` |
+| `tinfoil-inference-v0.15.9+gpu.vmlinuz` | `5c7a6d22ef0dd00fe550b5974aef136a0ab78836b6dbb884a724470b1ce3b53d` |
+| `tinfoil-inference-v0.15.9-manifest.json` | `fd61671855b4ef092e30ed08f80e6e9a6eb91cf9366f12613d58a5392290c164` |
+| `tinfoil-inference-v0.15.9.initrd` | `a911d202298dea84397bfa45846cf55bf38fe426df784ec9f252380a4f284c7e` |
+| `tinfoil-inference-v0.15.9.raw` | `0d485fcf59f51778893a60210f947eaf7e5da9fba536dd827d2fd02ebd8ba66f` |
+| `tinfoil-inference-v0.15.9.vmlinuz` | `0832496525e20437be2d02674af3720f1cf14299f04a920e28c489f00fbca3a7` |
+| `tinfoil-snp-v0.15.9+gpu.igvm` | `e933f36b8f5d29828965d3ada32c82cccdf070339d090cf03074c655d4ececf1` |
+| `tinfoil-snp-v0.15.9+gpu.igvm.manifest.json` | `5541b7d5bd0fd53f151a3238ef59920a26e5f599a1cfe0b102a0f9bd0894f4c8` |
+| `tinfoil-snp-v0.15.9.igvm` | `9e41ae3ad62a84d8a9332954fe3d82dc6178d2cbb06aeb7b585f8cae1b9355ac` |
+| `tinfoil-snp-v0.15.9.igvm.manifest.json` | `cc8dc6bc373942e6c59437a3fc02e302d3e679c909d0f9020364e7dae15b634b` |
+| `tinfoil-tdx-v0.15.9+gpu.igvm` | `b0a8126a4f6bdacf367aba7c5706f305e5f1e1b7c38c9fde8c1bfd8fa3a856c1` |
+| `tinfoil-tdx-v0.15.9+gpu.igvm.manifest.json` | `80b5097cdf54a22ef8ef04075d724f33e24438688fb36fb6408ef7251b645581` |
+| `tinfoil-tdx-v0.15.9.igvm` | `a2e7fb24d48076b78a29f582bd9d7a876c7d518173c5fe50a42ca12abacfa3cf` |
+| `tinfoil-tdx-v0.15.9.igvm.manifest.json` | `0d774b24762783d6933afd792458771089e43c7d587719411ae85912a667632c` |

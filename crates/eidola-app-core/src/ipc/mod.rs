@@ -1464,6 +1464,11 @@ impl WireError {
             // The same reasoning, for the same shape: a typed refusal whose
             // purpose on this side is the sentence `message` already carries.
             AppError::ProxyRefused { .. } => ("ProxyRefused", json!({})),
+            // Raised only on the proxy's own surface, never over IPC; the
+            // member it names is the one field a reader could act on.
+            AppError::UnsupportedRequest { refusal } => {
+                ("UnsupportedRequest", json!({ "param": refusal.param }))
+            }
             AppError::Network { message } => ("Network", json!({ "message": message })),
             AppError::Attestation { message } => ("Attestation", json!({ "message": message })),
             AppError::Tor { failure } => ("Tor", json!({ "failure": failure })),

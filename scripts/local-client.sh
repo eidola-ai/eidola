@@ -19,9 +19,9 @@
 # involved and no verification is weakened: the client still runs the full
 # per-handshake SEV-SNP attestation, just against the mock shim's chain.
 #
-# The GUI and the CLI share one profile (both resolve `dirs::config_dir()` /
-# `dirs::data_dir()`), so this configures both at once — and because the
-# local database is single-writer, any running Eidola must be quit first.
+# Export EIDOLA_PROFILE_DIR=/absolute/path to configure a separate dev
+# profile. Stop the GUI or `eidola serve` for that profile first. Other
+# profiles can stay running.
 #
 # The one step this script does *not* perform is trusting the mock TLS root
 # in your OS trust store: that needs `sudo`, and the exact invocation is

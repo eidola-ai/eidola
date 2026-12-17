@@ -245,16 +245,6 @@ impl BackendTransport {
         matches!(self, BackendTransport::Direct)
     }
 
-    /// The Record's name for a connection carried this way
-    /// (`connection.transport`).
-    pub(crate) fn record_name(&self) -> &'static str {
-        match self {
-            BackendTransport::Direct => "clearnet",
-            BackendTransport::Tor => "tor",
-            BackendTransport::Socks5h => "socks5h",
-        }
-    }
-
     /// The profile's transport as stored: no row is `direct`, and a value
     /// this build does not know is a database error, never read as some
     /// other transport.
@@ -1694,8 +1684,7 @@ impl Inner {
                 })?;
                 let client = self
                     .external_client(row, crate::ExternalPurpose::Catalog)
-                    .await?
-                    .client;
+                    .await?;
                 let mut req = client.get(format!("{base_url}/v1/models"));
                 if let Some(key) = &row.api_key {
                     req = req.bearer_auth(key);

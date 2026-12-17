@@ -288,8 +288,6 @@ async fn a_stream_cut_short_is_a_failure_carrying_its_refunds() {
         failure.error
     );
     assert_eq!(failure.refund, Some(metadata_members()["refunds"].clone()));
-    let record = String::from_utf8_lossy(&failure.record);
-    assert!(record.contains("Half an an"), "{record}");
 }
 
 /// A stream that said it finished in a `finish_reason`, without `[DONE]`,
@@ -306,10 +304,10 @@ async fn a_finish_reason_without_done_is_a_whole_answer() {
     assert!(body.get("refunds").is_none());
 }
 
-/// A stream whose read fails partway hands back the refunds it delivered
-/// before the failure (none here) and what arrived.
+/// A stream whose read fails partway is a failure, with the refunds it
+/// delivered before it (none here).
 #[tokio::test]
-async fn a_stream_that_breaks_is_a_failure_keeping_what_arrived() {
+async fn a_stream_that_breaks_is_a_failure() {
     let body = framed(&cut_stream()[..1]);
     let response = serving_once(200, "text/event-stream", body, true).await;
     let Err(failure) = WholeAnswer::Assembled
@@ -319,7 +317,7 @@ async fn a_stream_that_breaks_is_a_failure_keeping_what_arrived() {
         panic!("a broken stream is not an answer");
     };
     assert!(failure.error.to_string().contains("stream read failed"));
-    assert!(String::from_utf8_lossy(&failure.record).contains("Half an an"));
+    assert_eq!(failure.refund, None);
 }
 
 /// **The read cap bounds the assembled answer**: a stream whose data passes

@@ -543,6 +543,7 @@ pub fn engine_catalog(
     use eidola_app_core::direct_engine::{EngineCatalog, EngineModel, EnginePin};
     let model = |sha256: &'static str| EngineModel {
         sha256,
+        architecture: "Qwen35Dense2B",
         context_length: 32_768,
         max_output_tokens: Some(4_096),
         output_budget_class: "standard",

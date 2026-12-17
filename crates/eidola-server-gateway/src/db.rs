@@ -8,6 +8,7 @@ use deadpool_postgres::{Manager, ManagerConfig, Object, Pool, RecyclingMethod};
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use tokio_postgres::config::SslMode;
+use tokio_postgres::types::Type;
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::credentials::SealedRefundToken;
@@ -199,8 +200,9 @@ fn db_error_summary(e: &tokio_postgres::Error) -> String {
 }
 
 /// Verify that this server's wall clock and the database's wall clock
-/// agree to within `max_skew`. Returns the measured absolute drift on
-/// success. Errors if the query fails or the drift exceeds `max_skew`.
+/// agree to within `max_skew`. Returns the earlier of the two readings it
+/// compared, an instant both clocks agree has passed. Errors if the query
+/// fails or the drift exceeds `max_skew`.
 ///
 /// The check brackets `SELECT clock_timestamp()` between two
 /// `SystemTime::now()` reads on the server and compares the database
@@ -216,7 +218,7 @@ fn db_error_summary(e: &tokio_postgres::Error) -> String {
 pub async fn check_clock_skew(
     pool: &Pool,
     max_skew: std::time::Duration,
-) -> Result<std::time::Duration, ServerError> {
+) -> Result<SystemTime, ServerError> {
     use crate::telemetry::metrics;
 
     let client = checkout(pool).await.inspect_err(|_| {
@@ -262,7 +264,7 @@ pub async fn check_clock_skew(
     }
 
     tracing::debug!("db clock check: {direction} server by {drift:?}");
-    Ok(drift)
+    Ok(db_time.min(server_mid))
 }
 
 /// Spawn a background task that issues `SELECT 1` against the pool on a
@@ -526,35 +528,113 @@ pub async fn get_issuer_key_by_hash(
     )
 }
 
-/// Delete the nullifiers of every key retired at least `retain_past_accept`
-/// ago (`accept_until + retain_past_accept < now()`). Returns how many were
-/// deleted.
+/// One batch of nullifier pruning, in one statement, sent with its parameter
+/// types so that a batch is one exchange with no separate prepare.
 ///
-/// Called with `credentials::RETENTION_PAST_ACCEPT`, the same margin that
-/// bounds every use of a key, so a nullifier outlives anything that could
-/// accept a spend of it.
-#[tracing::instrument(skip_all, name = "db.prune_expired_nullifiers", fields(otel.status_code))]
-pub async fn prune_expired_nullifiers(
+/// Parameters: `$1` the cutoff (a key is retired when its `accept_until` is
+/// before it), `$2` the first heap block, `$3` how many blocks. The batch
+/// takes a transaction-scoped advisory lock, keyed to the table, without
+/// waiting: while another session holds it, `held` is false and nothing is
+/// deleted, so one gateway prunes at a time and nothing about a gateway is
+/// stored, and the batch skips its other reads too. A pass starting at block
+/// 0 with no retired key's nullifier left ends there: one primary-key probe
+/// per retired key, ordered by the key's columns so that the planner probes
+/// the index rather than scanning the heap for a row. Otherwise the batch
+/// deletes retired keys' rows in its block range: rows of consecutive keys
+/// interleave in the heap, and walking it in physical order touches each page
+/// once per pass and bounds what one batch dirties.
+/// `more` says whether blocks remain past the range.
+pub(crate) const PRUNE_NULLIFIER_BATCH: &str = "\
+WITH lock AS (
+    SELECT pg_try_advisory_xact_lock(
+        hashtext('eidola-nullifier-prune'), 'nullifier'::regclass::oid::INTEGER
+    ) AS held
+), retired AS (
+    SELECT coalesce(array_agg(id), '{}') AS ids FROM issuer_key
+    WHERE accept_until < $1
+), pending AS (
+    SELECT CASE WHEN NOT (SELECT held FROM lock) THEN FALSE
+                WHEN $2::BIGINT > 0 THEN TRUE ELSE EXISTS (
+        SELECT 1 FROM issuer_key k CROSS JOIN LATERAL (
+            SELECT 1 FROM nullifier n WHERE n.issuer_key_id = k.id ORDER BY n.value LIMIT 1
+        ) probe
+        WHERE k.accept_until < $1
+    ) END AS has_work
+), deleted AS (
+    DELETE FROM nullifier
+    WHERE (SELECT held FROM lock) AND (SELECT has_work FROM pending)
+      AND ctid >= format('(%s,0)', $2::BIGINT)::tid
+      AND ctid < format('(%s,0)', $2::BIGINT + $3::BIGINT)::tid
+      AND issuer_key_id = ANY ((SELECT ids FROM retired)::TEXT[])
+    RETURNING 1
+)
+SELECT (SELECT held FROM lock) AS held,
+       (SELECT count(*) FROM deleted) AS pruned,
+       (SELECT has_work FROM pending)
+           AND $2::BIGINT + $3::BIGINT
+               < pg_relation_size('nullifier') / current_setting('block_size')::BIGINT AS more";
+
+/// One batch of pruning, as [`prune_nullifier_batch`] reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PruneBatch {
+    /// Another session holds the pruning lock; this one did nothing.
+    Busy,
+    /// `pruned` nullifiers were deleted. The pass continues from `next_block`,
+    /// or is complete when it is `None`.
+    Pruned {
+        pruned: i64,
+        next_block: Option<u32>,
+    },
+}
+
+/// Delete the nullifiers, in heap blocks `[from_block, from_block + blocks)`,
+/// of every key whose `accept_until` is before `retired_before`: one bounded
+/// batch of a pass that starts at block 0.
+///
+/// `credentials::prune_retired_nullifiers` sets the cutoff once per pass, from
+/// a clock-checked reading, `RETENTION_PAST_ACCEPT` before it, the same
+/// margin that bounds every use of a key, so a nullifier outlives anything
+/// that could accept a spend of it. Needs only `SELECT` on `issuer_key` and
+/// `SELECT`, `DELETE` on `nullifier`.
+#[tracing::instrument(skip_all, name = "db.prune_nullifier_batch", fields(otel.status_code))]
+pub async fn prune_nullifier_batch(
     pool: &Pool,
-    retain_past_accept: std::time::Duration,
-) -> Result<i64, ServerError> {
+    retired_before: SystemTime,
+    from_block: u32,
+    blocks: std::num::NonZeroU32,
+) -> Result<PruneBatch, ServerError> {
     crate::telemetry::span_result(
         async {
-            let retain_secs = retain_past_accept.as_secs_f64();
+            let (from, count) = (i64::from(from_block), i64::from(blocks.get()));
             let client = checkout(pool).await?;
             let row = client
-                .query_one(
-                    "SELECT prune_expired_nullifiers(make_interval(secs => $1)) AS pruned",
-                    &[&retain_secs],
+                .query_typed_one(
+                    PRUNE_NULLIFIER_BATCH,
+                    &[
+                        (&retired_before, Type::TIMESTAMPTZ),
+                        (&from, Type::INT8),
+                        (&count, Type::INT8),
+                    ],
                 )
                 .await
                 .map_err(|e| {
                     ServerError::Internal(format!(
-                        "prune_expired_nullifiers failed: {}",
+                        "nullifier pruning failed: {}",
                         db_error_summary(&e)
                     ))
                 })?;
-            Ok(row.get("pruned"))
+            if !row.get::<_, bool>("held") {
+                return Ok(PruneBatch::Busy);
+            }
+            let next_block = if row.get::<_, bool>("more") {
+                u32::try_from(from + count).ok()
+            } else {
+                None
+            };
+            Ok(PruneBatch::Pruned {
+                pruned: row.get("pruned"),
+                next_block,
+            })
         }
         .await,
     )

@@ -5,15 +5,16 @@
 #   input-mirror.sh start       start the proxy in the background on
 #                               127.0.0.1:$INPUT_MIRROR_PORT and wait until it
 #                               answers
-#   input-mirror.sh nix         make it Nix's substituter, in place of
-#                               cache.nixos.org (other caches configured as
-#                               extra substituters stay)
+#   input-mirror.sh nix         make it Nix's substituter for the rest of the
+#                               job, in place of cache.nixos.org (other
+#                               configured substituters stay, after it)
 #   input-mirror.sh nix-upload  upload what the job's Nix builds fetched
 #                               themselves, when the proxy is read-write
 #   input-mirror.sh stop        stop it (pending uploads finish first) and
 #                               check its record: any run fails if the proxy
 #                               did not stop cleanly, a mirror-only run also
-#                               on any miss
+#                               on any miss, and after `nix` if Nix asked the
+#                               proxy for nothing
 #
 # The binary is built beforehand, in a step that holds no mirror credential:
 # `cargo build --locked --release -p eidola-input-mirror`, or
@@ -111,20 +112,29 @@ stop() {
   echo "::group::input mirror log"
   cat "$dir/proxy.log"
   echo "::endgroup::"
-  if ! "$dir/eidola-input-mirror" check --record "$dir/record.jsonl"; then
-    echo "::error::the input mirror record fails its check: the proxy did not run to a clean stop, or a mirror-only build fetched inputs the mirror does not hold (see above and the input-mirror record artifact)"
+  local check=(check --record "$dir/record.jsonl")
+  if [[ -f "$dir/nix" ]]; then
+    check+=(--nix)
+  fi
+  if ! "$dir/eidola-input-mirror" "${check[@]}"; then
+    echo "::error::the input mirror record fails its check: the proxy did not run to a clean stop, a mirror-only build fetched inputs the mirror does not hold, or Nix did not substitute through it (see above and the input-mirror record artifact)"
     exit 1
   fi
   exit "$failed"
 }
 
-# The system configuration, after whatever set its substituters before, so
-# this one wins. The daemon, which substitutes for the builds, reads that file
-# only when it starts, and clients do not forward what they read from it: it
-# is restarted. Other caches configured as extra substituters in the user's
-# configuration stay, which clients do forward.
+# The proxy as Nix's substituter, in place of cache.nixos.org, with every
+# other configured substituter kept after it. `cachix use` (cachix-action)
+# writes a whole `substituters` line, cache.nixos.org included, into the
+# user's configuration, which overrides the system one and which a trusted
+# client passes to the daemon with each connection; NIX_CONFIG overrides
+# both, and later steps get it through GITHUB_ENV. The system configuration
+# names the proxy too, for clients that send no substituters, and the daemon
+# is restarted to read it. Whether the builds then substituted through the
+# proxy is checked from its record at `stop`.
 nix_substituter() {
-  echo "substituters = http://127.0.0.1:${port}/nix" | sudo tee -a /etc/nix/nix.conf >/dev/null
+  local proxy="http://127.0.0.1:${port}/nix" others="" substituter config delimiter effective
+  echo "substituters = $proxy" | sudo tee -a /etc/nix/nix.conf >/dev/null
   case "$(uname -s)" in
     # Without systemd (Namespace's runners) Nix is installed single-user:
     # there is no daemon, and each nix command reads the file itself.
@@ -135,15 +145,38 @@ nix_substituter() {
       exit 1
       ;;
   esac
+  local up=0
   for _ in $(seq 1 30); do
     if nix store info >/dev/null 2>&1; then
-      echo "Nix substituters: $(nix config show substituters)"
-      return 0
+      up=1
+      break
     fi
     sleep 1
   done
-  echo "::error::the Nix daemon did not come back after its restart"
-  exit 1
+  if [[ "$up" != 1 ]]; then
+    echo "::error::the Nix daemon did not come back after its restart"
+    exit 1
+  fi
+  for substituter in $(nix config show substituters); do
+    case "${substituter%/}" in
+      https://cache.nixos.org | "$proxy") ;;
+      *) others+=" $substituter" ;;
+    esac
+  done
+  config="substituters = ${proxy}${others}"
+  if [[ -n "${NIX_CONFIG:-}" ]]; then
+    config="${NIX_CONFIG}"$'\n'"${config}"
+  fi
+  export NIX_CONFIG="$config"
+  delimiter="NIX_CONFIG_$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
+  printf 'NIX_CONFIG<<%s\n%s\n%s\n' "$delimiter" "$config" "$delimiter" >>"${GITHUB_ENV:?}"
+  effective="$(nix config show substituters)"
+  echo "Nix substituters: $effective"
+  if [[ "$effective" != "$proxy"* || " $effective " == *" https://cache.nixos.org"* ]]; then
+    echo "::error::Nix's substituters are not the proxy's: $effective"
+    exit 1
+  fi
+  touch "$dir/nix"
 }
 
 # Content-addressed paths the builds fetched rather than substituted

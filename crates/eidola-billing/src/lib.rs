@@ -6,6 +6,7 @@
 
 pub mod connection;
 pub mod error;
+pub mod issuance;
 pub mod metrics;
 pub mod runtime;
 pub mod service;

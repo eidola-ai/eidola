@@ -2704,14 +2704,6 @@ struct Inner {
     #[cfg(feature = "test-support")]
     proxy_authorized_window:
         Mutex<Option<tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>>>,
-    /// Test-only handshake to plant in the next proxied Eidola route **after
-    /// its catalog fetch has been recorded** — the observation the completion's
-    /// own connection would make. The plain test client never invokes an
-    /// attestation observer, so without this the one case that matters (the
-    /// completion riding a connection the catalog fetch never opened) cannot
-    /// occur in a test at all.
-    #[cfg(feature = "test-support")]
-    proxy_planted_handshake: Mutex<Option<String>>,
     /// Test-only fault: the next keyed proxied send cannot be given a client,
     /// as when its pooled one may not carry it and a fresh one cannot be
     /// built. Taken by `ready_keyed_client`, so the failure lands after the
@@ -3858,7 +3850,6 @@ impl Inner {
     async fn build_client(
         &self,
         eidola: &EidolaResolved,
-        attestation_observer: Option<tinfoil_verifier::AttestationObserver>,
     ) -> Result<crate::transport::Client, AppError> {
         if !eidola.enabled {
             return Err(AppError::BackendDisabled {
@@ -3907,7 +3898,6 @@ impl Inner {
             &eidola.base_url,
             hardware_root_der.as_deref(),
             hardware_intermediate_der.as_deref(),
-            attestation_observer,
         )
         .await
         .map(|(client, _)| client)
@@ -3931,7 +3921,7 @@ impl Inner {
         let client = match gateway {
             Some(client) => client,
             None => {
-                built = self.build_client(eidola, None).await?;
+                built = self.build_client(eidola).await?;
                 &built
             }
         };
@@ -4164,7 +4154,7 @@ impl Inner {
         &self,
         eidola: &EidolaResolved,
     ) -> Result<Arc<client_pool::TurnClient>, AppError> {
-        let client = self.build_client(eidola, None).await?;
+        let client = self.build_client(eidola).await?;
         Ok(client_pool::TurnClient::attested(
             self.next_client_serial(),
             client,
@@ -4266,7 +4256,7 @@ impl Inner {
         &self,
         row: &db::BackendRow,
         purpose: ExternalPurpose,
-    ) -> Result<ExternalClient, AppError> {
+    ) -> Result<crate::transport::Client, AppError> {
         // A disabled backend is sent nothing (`AppError::BackendDisabled`).
         if !row.enabled {
             return Err(AppError::BackendDisabled {
@@ -4282,12 +4272,11 @@ impl Inner {
                 #[cfg(feature = "desktop")]
                 ExternalPurpose::Proxy => self.proxy_client()?,
             };
-            return Ok(ExternalClient { client, transport });
+            return Ok(client);
         }
         self.check_transport_supported(&transport)?;
         backends::check_external_target(&transport, row.base_url.as_deref())?;
-        let client = self.external_client_over(row, &transport, &network, purpose)?;
-        Ok(ExternalClient { client, transport })
+        self.external_client_over(row, &transport, &network, purpose)
     }
 
     /// An external backend's client over a transport that is not direct.
@@ -4587,12 +4576,6 @@ impl ExternalPurpose {
             ExternalPurpose::Proxy => (None, transport::Redirects::Refuse),
         }
     }
-}
-
-/// An external backend's client, and the transport it was built for.
-pub(crate) struct ExternalClient {
-    pub(crate) client: crate::transport::Client,
-    pub(crate) transport: backends::BackendTransport,
 }
 
 /// The `eidola` backend's resolved connection + trust bundle. Overrides come
@@ -5402,7 +5385,7 @@ impl Inner {
         }
         let separator = self.domain_separator(backend).await?;
         let eidola = self.eidola_resolved(backend).await?;
-        let client = self.build_client(&eidola, None).await?;
+        let client = self.build_client(&eidola).await?;
         let key = current_issuer_key(
             &client,
             backend,
@@ -5619,7 +5602,7 @@ impl Inner {
             return Ok(Vec::new());
         }
         let eidola = self.eidola_resolved(backend).await?;
-        let client = self.build_client(&eidola, None).await?;
+        let client = self.build_client(&eidola).await?;
         let account = self.account_service_of(&eidola, Some(&client)).await?;
         let params = params_from_domain_separator(&self.domain_separator(backend).await?)?;
         let mut recovered = Vec::new();
@@ -5745,7 +5728,7 @@ impl Inner {
             return Ok(ProvisionOutcome::Idle);
         }
 
-        let client = self.build_client(&eidola, None).await?;
+        let client = self.build_client(&eidola).await?;
         let key = current_issuer_key(
             &client,
             backend,
@@ -6019,7 +6002,7 @@ impl Inner {
 
         let eidola = self.eidola_resolved(backend).await?;
         let base_url = eidola.base_url.as_str();
-        let client = self.build_client(&eidola, None).await?;
+        let client = self.build_client(&eidola).await?;
         let params = params_from_domain_separator(&self.domain_separator(backend).await?)?;
         let now = now_ms();
         let mut recovered = Vec::new();
@@ -6230,7 +6213,7 @@ impl Inner {
     /// row-honouring half of [`Self::available_models`], for a caller that
     /// authorized a specific row and must not read the id again.
     async fn eidola_models(&self, eidola: &EidolaResolved) -> Result<Vec<ModelInfo>, AppError> {
-        let client = self.build_client(eidola, None).await?;
+        let client = self.build_client(eidola).await?;
 
         // A direct engine serves one model: the weights it says it serves,
         // once they are found to be a catalog row this build serves under a
@@ -9245,14 +9228,9 @@ impl Inner {
         // catalog fetch so the turn knows its lineage — and so whether a
         // pooled client may carry it — before its first request.
         let mut found_agent: Option<(String, String, Option<String>)> = None;
-        // What the turn's requests are carried over, for the Record of a
-        // route no enclave vouches for; an engine is always reached directly.
-        let mut route_transport = backends::BackendTransport::Direct;
         let (
-            provider_id,
             client,
             base_url,
-            connection_id,
             context_length,
             remote_pricing,
             external_auth,
@@ -9295,17 +9273,13 @@ impl Inner {
                 engine_lease = Some(leased.lease);
                 let (engine_url, context_tokens) = (leased.url, leased.context_tokens);
                 let engine_auth = leased.secret.bearer();
-                let provider_id =
-                    db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
                 let client = client_pool::TurnClient::plain(
                     self.next_client_serial(),
                     self.completion_client()?,
                 );
                 (
-                    provider_id,
                     client,
                     engine_url,
-                    None,
                     context_tokens as u64,
                     None,
                     Some(engine_auth),
@@ -9321,22 +9295,16 @@ impl Inner {
                     .ok_or_else(|| AppError::NotConfigured {
                         message: format!("backend `{}` has no base URL", backend.id),
                     })?;
-                let provider_id =
-                    db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
                 let external = self
                     .external_client(&backend, ExternalPurpose::Completion)
                     .await?;
-                route_transport = external.transport;
-                let client =
-                    client_pool::TurnClient::plain(self.next_client_serial(), external.client);
+                let client = client_pool::TurnClient::plain(self.next_client_serial(), external);
                 let auth = backend.api_key.as_ref().map(|k| format!("Bearer {k}"));
                 // Context length is unknown for a generic server — 0
                 // resolves to the fallback completion ceiling below.
                 (
-                    provider_id,
                     client,
                     base_url,
-                    None,
                     0u64,
                     None,
                     auth,
@@ -9356,8 +9324,6 @@ impl Inner {
                     &backends::network(&db_conn).await?,
                 )?;
                 let base_url = eidola.base_url.clone();
-                let provider_id =
-                    db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
 
                 // **The client this turn's requests go out on** (see
                 // [`client_pool`]): its lineage's pooled one, if it has one
@@ -9398,21 +9364,17 @@ impl Inner {
                 // A gateway lists what it serves; a direct engine says which
                 // weights it serves, and they are listed from this build's
                 // catalog as its gateway would list them.
-                let (models, carried_by) = match eidola.role {
+                let models = match eidola.role {
                     backends::EidolaRole::Gateway => {
-                        fetch_models_on(client.client(), &base_url).await?
+                        fetch_models(client.client(), &base_url).await?
                     }
                     backends::EidolaRole::Engine => {
-                        let (route, carried_by) =
-                            self.open_engine_route(&eidola, client.client()).await?;
+                        let (route, _) = self.open_engine_route(&eidola, client.client()).await?;
                         let models = self.engine_listing(&route);
                         engine_route = Some(Arc::new(route));
-                        (models, carried_by)
+                        models
                     }
                 };
-                let connection_id = client
-                    .connection_of(carried_by, &db_conn, &provider_id, &base_url, now)
-                    .await?;
                 turn_eidola = Some(eidola.clone());
 
                 // The catalog is allowed to shrink, and removing a row does not
@@ -9459,10 +9421,8 @@ impl Inner {
                     ToolPolicy::Learned
                 };
                 (
-                    provider_id,
                     client,
                     base_url,
-                    connection_id,
                     model_entry.context_length,
                     pricing,
                     None,
@@ -9545,6 +9505,8 @@ impl Inner {
                 None => match found_agent {
                     Some(found) => found,
                     None => {
+                        let provider_id =
+                            db::ensure_provider(&db_conn, &backend.id, "inference", now).await?;
                         self.resolve_or_mint_agent_by_model(
                             &db_conn,
                             space_id,
@@ -10214,7 +10176,6 @@ impl Inner {
 
         let mut prep = TurnPrep {
             db_conn,
-            provider_id,
             backend_id: backend.id,
             engine_lease,
             client_slot: Arc::new(Mutex::new(client)),
@@ -10225,7 +10186,6 @@ impl Inner {
             },
             eidola: turn_eidola,
             inner: self.self_ref.clone(),
-            connection_id,
             base_url,
             now,
             space_id,
@@ -10271,7 +10231,6 @@ impl Inner {
             spend: None,
             external_auth: auth_value,
             plain_route: backend_kind != BackendKind::Eidola,
-            route_transport,
             whole: whole_answer::WholeAnswer::for_route(backend_kind, engine_route.as_deref()),
             engine: engine_route,
             bus: self.bus.clone(),
@@ -10917,7 +10876,6 @@ impl Inner {
         // its answer is assembled into the body this round reads
         // (`whole_answer`).
         let request_body_json = prep.request_body(prep.whole.streams());
-        let request_at = now_ms();
 
         // Send the chat request. On failure, attempt refund recovery before
         // propagating the error so the credential isn't abandoned. Local
@@ -10931,15 +10889,11 @@ impl Inner {
         let mut request = prep.with_body(post, &request_body_json);
         request = with_authorization(request, prep.external_auth.as_deref());
         let chat_result = prep.send(request).await;
-        let response_at;
 
-        let (status, response_text, body, response_record) = match chat_result {
+        let (status, response_text, body, record_id) = match chat_result {
             Ok(resp) => {
-                prep.flush_new_attestations(&resp)
-                    .await
-                    .inspect_err(|_| emit_user_turn())?;
-
                 let status = resp.status();
+                let record_id = resp.record_id();
                 // **Bounded as it arrives** (`peer_read`'s class rule), and an
                 // answer that did not arrive whole — a read that failed, or a
                 // stream cut short — is a failure of an exchange that
@@ -10951,23 +10905,13 @@ impl Inner {
                     .whole
                     .read(resp, peer_read::MAX_RESPONSE_BYTES, &prep.backend_id)
                     .await;
-                // The answer has arrived only now: an assembled one opens
-                // when generation starts and is read for as long as it runs.
-                response_at = now_ms();
-                let (answer, response_record) = match whole {
-                    Ok(whole_answer::Answer { body, record }) => (body, record),
+                let answer = match whole {
+                    Ok(whole_answer::Answer { body }) => body,
                     Err(failure) => {
                         let e = failure.error;
                         prep.settle(failure.refund.as_ref()).await;
-                        prep.insert_unattached_request(
-                            &request_body_json,
-                            request_at,
-                            now_ms(),
-                            status.as_u16(),
-                            failure.record,
-                            Some(e.to_string()),
-                        )
-                        .await?;
+                        prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
+                            .await;
                         self.bus.emit(Change::Space(prep.space_id.clone()));
                         self.bus.emit(Change::Record);
                         return Err(e);
@@ -11016,21 +10960,14 @@ impl Inner {
                     }
                     Err(refusal) => {
                         prep.settle(None).await;
-                        prep.insert_unattached_request(
-                            &request_body_json,
-                            request_at,
-                            response_at,
-                            status.as_u16(),
-                            response_record,
-                            Some(refusal.to_string()),
-                        )
-                        .await?;
+                        prep.note_exchange(record_id.as_deref(), Some(refusal.to_string()))
+                            .await;
                         self.bus.emit(Change::Space(prep.space_id.clone()));
                         self.bus.emit(Change::Record);
                         return Err(refusal);
                     }
                 };
-                (status, text, parsed, response_record)
+                (status, text, parsed, record_id)
             }
             Err(failure) => {
                 // A request that never left releases its hold at no cost; one
@@ -11073,15 +11010,6 @@ impl Inner {
         if !status.is_success()
             && let Some(refused) = prep.declared_prefix_refusal(status, &body, &response_text)
         {
-            prep.insert_unattached_request(
-                &request_body_json,
-                request_at,
-                response_at,
-                status.as_u16(),
-                response_record,
-                None,
-            )
-            .await?;
             self.bus.emit(Change::Record);
             return Ok(RoundOutcome::PrefixRefused(refused));
         }
@@ -11142,15 +11070,6 @@ impl Inner {
                     // Record the raw exchange (no action to attach it to)
                     // so the Record still shows what came back, then fail
                     // the turn honestly.
-                    prep.insert_unattached_request(
-                        &request_body_json,
-                        request_at,
-                        response_at,
-                        status.as_u16(),
-                        response_record.clone(),
-                        None,
-                    )
-                    .await?;
                     self.bus.emit(Change::Space(prep.space_id.clone()));
                     self.bus.emit(Change::Record);
                     return Err(e);
@@ -11173,11 +11092,7 @@ impl Inner {
                 &response_content,
                 input_tokens,
                 output_tokens,
-                &request_body_json,
-                request_at,
-                response_at,
-                status.as_u16(),
-                response_record.clone(),
+                record_id.clone(),
             )
             .await?;
 
@@ -11233,15 +11148,6 @@ impl Inner {
             // carrying: the loop writes that answer as it stood, under the
             // turn's item.
             if self.should_degrade_tools(prep, round, &rejected) || prep.carries_answer() {
-                prep.insert_unattached_request(
-                    &request_body_json,
-                    request_at,
-                    response_at,
-                    status.as_u16(),
-                    response_record.clone(),
-                    None,
-                )
-                .await?;
                 self.bus.emit(Change::Space(prep.space_id.clone()));
                 self.bus.emit(Change::Record);
                 return Err(rejected);
@@ -11285,11 +11191,7 @@ impl Inner {
             if resumable && prep.continues_answer(output_tokens) {
                 prep.carry_answer(
                     Exchange {
-                        request_body_json: &request_body_json,
-                        request_at,
-                        response_at,
-                        http_status: status.as_u16(),
-                        response_body: response_record,
+                        record_id: record_id.clone(),
                     },
                     input_tokens,
                     output_tokens,
@@ -11323,11 +11225,7 @@ impl Inner {
                 &response_reasoning,
                 &response_content,
                 Some(Exchange {
-                    request_body_json: &request_body_json,
-                    request_at,
-                    response_at,
-                    http_status: status.as_u16(),
-                    response_body: response_record.clone(),
+                    record_id: record_id.clone(),
                 }),
             )
             .await?;
@@ -11826,7 +11724,6 @@ impl Inner {
         // and overrides the value), but it's also unnecessary, so we
         // keep our outgoing request minimal.
         let request_body_json = prep.request_body(true);
-        let request_at = now_ms();
 
         let mut request = prep.with_body(
             prep.client()
@@ -11838,12 +11735,7 @@ impl Inner {
         let chat_result = prep.send(request).await;
 
         let resp = match chat_result {
-            Ok(resp) => {
-                prep.flush_new_attestations(&resp)
-                    .await
-                    .inspect_err(|_| emit_user_turn())?;
-                resp
-            }
+            Ok(resp) => resp,
             Err(failure) => {
                 // Boxed, like the round itself: a recovery is a request of its
                 // own, and the round's state machine is the crate's largest.
@@ -11855,6 +11747,7 @@ impl Inner {
         };
 
         let status = resp.status();
+        let record_id = resp.record_id();
 
         // **Two arms answer before any stream exists, and each can carry the
         // round's refund in its body.** A non-2xx is an error document — the
@@ -11883,15 +11776,8 @@ impl Inner {
                 Err(failure) => {
                     let e = failure.error;
                     prep.settle(None).await;
-                    prep.insert_unattached_request(
-                        &request_body_json,
-                        request_at,
-                        now_ms(),
-                        status.as_u16(),
-                        recorded::recorded_cut_answer(&failure.partial),
-                        Some(e.to_string()),
-                    )
-                    .await?;
+                    prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
+                        .await;
                     self.bus.emit(Change::Space(prep.space_id.clone()));
                     self.bus.emit(Change::Record);
                     return Err(e);
@@ -11911,15 +11797,6 @@ impl Inner {
                 let body = serde_json::from_str::<serde_json::Value>(&response_text)
                     .unwrap_or(serde_json::Value::Null);
                 if let Some(refused) = prep.declared_prefix_refusal(status, &body, &response_text) {
-                    prep.insert_unattached_request(
-                        &request_body_json,
-                        request_at,
-                        now_ms(),
-                        status.as_u16(),
-                        recorded::recorded_answer(&answer),
-                        None,
-                    )
-                    .await?;
                     self.bus.emit(Change::Record);
                     return Ok(RoundOutcome::PrefixRefused(refused));
                 }
@@ -11933,22 +11810,16 @@ impl Inner {
             } else {
                 prep.upstream_error(status, &response_text)
             };
-            prep.insert_unattached_request(
-                &request_body_json,
-                request_at,
-                now_ms(),
-                status.as_u16(),
-                recorded::recorded_answer(&answer),
-                // A non-2xx read whole needs no error column: its status
-                // already says what happened, and nothing of this app's was
-                // refused. A body the ceiling stopped was refused, whatever
-                // its status.
+            // A non-2xx read whole needs no verdict: its status already says
+            // what happened, and nothing of this app's was refused. A body the
+            // ceiling stopped was refused, whatever its status.
+            prep.note_exchange(
+                record_id.as_deref(),
                 (status.is_success() || answer.over_ceiling).then(|| failure.to_string()),
             )
-            .await?;
-            // Request row committed; Wallet was emitted at spend start (and
-            // again when the hold settled). post owns the user-turn
-            // SpaceIndex.
+            .await;
+            // Wallet was emitted at spend start (and again when the hold
+            // settled). post owns the user-turn SpaceIndex.
             self.bus.emit(Change::Space(prep.space_id.clone()));
             self.bus.emit(Change::Record);
             return Err(failure);
@@ -11997,7 +11868,6 @@ impl Inner {
         // `[DONE]` even when the server's own persistence of that token failed
         // (the one case recovery can never answer) — is the reader's to find.
         let whole_answer::EventsRead {
-            raw,
             read_error,
             finished,
             refund: inline_refund,
@@ -12096,17 +11966,11 @@ impl Inner {
             },
         )
         .await;
-        let response_at = now_ms();
 
         // **The in-band token first, recovery only for its absence** — see
         // [`TurnPrep::settle`]. A tool round settles its hold here, before the
         // next round's; the final `Wallet` emission below covers a successor.
         prep.settle(inline_refund.as_ref()).await;
-
-        // A read this app stopped — a transport failure, or a ceiling — knows
-        // how far it got and not how large the response was; the seal says
-        // which.
-        let response_buf = raw.seal_response(read_error.is_none());
 
         // **A stream whose read failed is a failure of an exchange that
         // happened**: the deltas already forwarded are partial data from a
@@ -12115,15 +11979,8 @@ impl Inner {
         // the failure as its error. No `inference` — the upstream never claimed
         // a completion.
         if let Some(e) = read_error {
-            prep.insert_unattached_request(
-                &request_body_json,
-                request_at,
-                response_at,
-                status.as_u16(),
-                response_buf,
-                Some(e.to_string()),
-            )
-            .await?;
+            prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
+                .await;
             self.bus.emit(Change::Space(prep.space_id.clone()));
             self.bus.emit(Change::Record);
             return Err(e);
@@ -12136,15 +11993,8 @@ impl Inner {
         // its error, and no answer is written from what was taken in.
         if answer_hold.past_ceiling() {
             let e = peer_read::answer_past_ceiling(&prep.backend_id);
-            prep.insert_unattached_request(
-                &request_body_json,
-                request_at,
-                response_at,
-                status.as_u16(),
-                response_buf,
-                Some(e.to_string()),
-            )
-            .await?;
+            prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
+                .await;
             self.bus.emit(Change::Space(prep.space_id.clone()));
             self.bus.emit(Change::Record);
             return Err(e);
@@ -12204,15 +12054,6 @@ impl Inner {
         // stream without the sentinel — the spec does not require it — is not
         // punished for saying it was done in the other place.
         if !finished && finish_reason.is_none() {
-            prep.insert_unattached_request(
-                &request_body_json,
-                request_at,
-                response_at,
-                status.as_u16(),
-                response_buf,
-                None,
-            )
-            .await?;
             self.bus.emit(Change::Space(prep.space_id.clone()));
             self.bus.emit(Change::Record);
             return Err(whole_answer::stream_ended_unfinished());
@@ -12225,15 +12066,6 @@ impl Inner {
         let tool_calls = match assembled {
             Ok(calls) => calls,
             Err(e) => {
-                prep.insert_unattached_request(
-                    &request_body_json,
-                    request_at,
-                    response_at,
-                    status.as_u16(),
-                    response_buf,
-                    None,
-                )
-                .await?;
                 self.bus.emit(Change::Space(prep.space_id.clone()));
                 self.bus.emit(Change::Record);
                 return Err(e);
@@ -12252,11 +12084,7 @@ impl Inner {
                 &full_content,
                 input_tokens,
                 output_tokens,
-                &request_body_json,
-                request_at,
-                response_at,
-                status.as_u16(),
-                response_buf,
+                record_id.clone(),
             )
             .await?;
 
@@ -12308,11 +12136,7 @@ impl Inner {
         if resumable && prep.continues_answer(output_tokens) {
             prep.carry_answer(
                 Exchange {
-                    request_body_json: &request_body_json,
-                    request_at,
-                    response_at,
-                    http_status: status.as_u16(),
-                    response_body: response_buf,
+                    record_id: record_id.clone(),
                 },
                 input_tokens,
                 output_tokens,
@@ -12340,11 +12164,7 @@ impl Inner {
                 &full_reasoning,
                 &full_content,
                 Some(Exchange {
-                    request_body_json: &request_body_json,
-                    request_at,
-                    response_at,
-                    http_status: status.as_u16(),
-                    response_body: response_buf,
+                    record_id: record_id.clone(),
                 }),
             )
             .await?;
@@ -13850,11 +13670,7 @@ impl AppCore {
             #[cfg(not(target_family = "wasm"))]
             storage::ProfileFiles::Disk => durability::Durability::default(),
         };
-        let transport = transport.with_durability(durability.clone());
-        #[cfg(feature = "test-support")]
-        let http_override = http_override.map(|client| client.with_durability(durability));
-        #[cfg(not(feature = "test-support"))]
-        let _ = durability;
+        let transport = transport.with_durability(durability);
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
         let runtime = rt::new_runtime().map_err(|e| AppError::Internal {
             message: format!("failed to create tokio runtime: {e}"),
@@ -13871,145 +13687,151 @@ impl AppCore {
             #[cfg(feature = "desktop")]
             proxy_work: Default::default(),
             bus: bus.clone(),
-            inner: Arc::new_cyclic(|self_ref| Inner {
-                self_ref: self_ref.clone(),
-                config_path: config_dir.join("config.toml"),
-                config_write: Mutex::new(()),
-                registry_write: tokio::sync::Mutex::new(accounts::RegistryLock),
-                account_setups: tokio::sync::Mutex::new(std::collections::HashMap::new()),
-                account_setup_tickets: std::sync::atomic::AtomicU64::new(0),
+            inner: Arc::new_cyclic(|self_ref| {
+                // Every client the core builds records its exchanges here.
+                let transport = transport.with_recorder(transport::Recorder::new(self_ref.clone()));
                 #[cfg(feature = "test-support")]
-                registry_pause: Mutex::new(None),
-                registry: std::sync::RwLock::default(),
-                data_dir,
-                files,
-                db: tokio::sync::OnceCell::new(),
-                update_state: Mutex::new(UpdateStateCell::default()),
-                update_checks_started: std::sync::atomic::AtomicU64::new(0),
-                update_polling: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(feature = "desktop")]
-                desktop_update: std::sync::Mutex::new(DesktopUpdateCell::default()),
-                #[cfg(feature = "desktop")]
-                desktop_update_op: tokio::sync::Mutex::new(()),
-                bus: bus.clone(),
-                local: Arc::new(local_models::LocalRuntime::default()),
-                spend_gate: BackendGates::default(),
-                issuance_gate: BackendGates::default(),
-                spend_recovery_gate: BackendGates::default(),
-                provisioner_started: std::sync::atomic::AtomicBool::new(false),
-                provision_check_ms: Mutex::new((
-                    duration_ms(PROVISION_CHECK_MIN) as u64,
-                    duration_ms(PROVISION_CHECK_MAX) as u64,
-                )),
-                issuance_request_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(
-                    ISSUANCE_REQUEST_TIMEOUT,
-                )
-                    as u64),
-                provision_wait_ms: std::sync::atomic::AtomicU64::new(duration_ms(
-                    PROVISION_WAIT_TIMEOUT,
-                ) as u64),
-                issuance_settle_ms: std::sync::atomic::AtomicU64::new(duration_ms(
-                    ISSUANCE_SETTLE_AGE,
-                ) as u64),
-                live_spends: Arc::new(Mutex::new(std::collections::HashSet::new())),
-                backend_config_gates: Mutex::new(std::collections::HashMap::new()),
-                #[cfg(feature = "test-support")]
-                backend_config_pause: Mutex::new(None),
-                model_catalog: std::sync::RwLock::new(model_catalog::CATALOG),
-                engine_catalog: std::sync::RwLock::new(direct_engine::EngineCatalog::compiled()),
-                engine_served: std::sync::Mutex::default(),
-                engine_liveness: std::sync::Mutex::default(),
-                subspace_driver_started: std::sync::atomic::AtomicBool::new(false),
-                subspace_drivers: Mutex::new(std::collections::HashMap::new()),
-                subspace_walks: Mutex::new(std::collections::HashMap::new()),
-                rooms_spawned_here: Mutex::new(Some(std::collections::HashSet::new())),
-                regenerating_items: Arc::new(Mutex::new(std::collections::HashMap::new())),
-                walk_permits: Arc::new(tokio::sync::Semaphore::new(
-                    subspace_driver::MAX_CONCURRENT_WALKS,
-                )),
-                awaiting_anchor: Mutex::new(std::collections::HashMap::new()),
-                anchor_wait_seq: std::sync::atomic::AtomicU64::new(0),
-                anchor_wait_grace_ms: std::sync::atomic::AtomicU64::new(0),
-                #[cfg(feature = "test-support")]
-                anchor_window: Mutex::new(None),
-                #[cfg(feature = "test-support")]
-                cascade_window: Mutex::new(None),
-                #[cfg(feature = "test-support")]
-                entry_window: Mutex::new(None),
-                #[cfg(feature = "test-support")]
-                persist_window: Mutex::new(None),
-                #[cfg(feature = "test-support")]
-                claim_window: Mutex::new(None),
-                #[cfg(feature = "test-support")]
-                proxy_resolve_window: Mutex::new(None),
-                #[cfg(feature = "test-support")]
-                proxy_authorized_window: Mutex::new(None),
-                #[cfg(feature = "test-support")]
-                proxy_planted_handshake: Mutex::new(None),
-                #[cfg(feature = "test-support")]
-                proxy_client_fault: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(feature = "test-support")]
-                unsent_send_fault: std::sync::atomic::AtomicI64::new(-1),
-                ordinary_spaces: Mutex::new(std::collections::HashSet::new()),
-                #[cfg(feature = "test-support")]
-                plan_faults: std::sync::atomic::AtomicU32::new(0),
-                #[cfg(feature = "test-support")]
-                enumeration_faults: std::sync::atomic::AtomicU32::new(0),
-                #[cfg(feature = "test-support")]
-                enumeration_pauses: Mutex::new(Vec::new()),
-                #[cfg(feature = "test-support")]
-                anchor_lookup_faults: std::sync::atomic::AtomicU32::new(0),
-                summary_gate: tokio::sync::Mutex::new(()),
-                space_lifecycle: tokio::sync::RwLock::new(()),
-                #[cfg(feature = "test-support")]
-                summary_headers_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(
-                    utility::SUMMARY_HEADERS_LIMIT,
-                )
-                    as u64),
-                #[cfg(feature = "test-support")]
-                summary_request_window: Mutex::new(None),
-                #[cfg(feature = "test-support")]
-                summary_response_window: Mutex::new(None),
-                summary_triggers: Mutex::new(std::collections::HashMap::new()),
-                summary_attempts: Mutex::new(std::collections::HashMap::new()),
-                memory_gate: tokio::sync::Mutex::new(()),
-                memory_enabled: std::sync::atomic::AtomicBool::new(false),
-                tools: std::sync::RwLock::new(tools::ToolRegistry::new()),
-                tool_incapable_models: std::sync::RwLock::new(std::collections::HashSet::new()),
-                #[cfg(feature = "test-support")]
-                http_override,
-                account_service_origins: Arc::default(),
-                transport,
-                #[cfg(not(target_family = "wasm"))]
-                tor,
-                #[cfg(not(target_family = "wasm"))]
-                external_dialers: Mutex::new(std::collections::HashMap::new()),
-                #[cfg(not(target_family = "wasm"))]
-                socks: socks::SocksSlot::default(),
-                #[cfg(feature = "test-support")]
-                socks_list_url: Mutex::new(None),
-                #[cfg(feature = "test-support")]
-                trust_declared_capabilities: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(feature = "test-support")]
-                spend_recovery_timeout_ms: std::sync::atomic::AtomicU64::new(0),
-                cache_clock: cache_clock.clone(),
-                client_pool: client_pool::ClientPool::new(
-                    bus.clone(),
-                    cache_clock,
-                    self_ref.clone(),
-                    Arc::clone(&proxy_cache),
-                ),
-                proxy_cache,
-                client_serials: std::sync::atomic::AtomicU64::new(1),
-                #[cfg(feature = "test-support")]
-                client_builds: std::sync::atomic::AtomicU64::new(0),
-                #[cfg(feature = "test-support")]
-                fail_cache_key_cleanup: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(feature = "test-support")]
-                fail_account_writes: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(feature = "test-support")]
-                issuer_calendar: Mutex::new(ISSUER_CALENDAR),
-                _db_lock: db_lock,
+                let http_override = http_override.map(|client| client.on(&transport));
+                Inner {
+                    self_ref: self_ref.clone(),
+                    config_path: config_dir.join("config.toml"),
+                    config_write: Mutex::new(()),
+                    registry_write: tokio::sync::Mutex::new(accounts::RegistryLock),
+                    account_setups: tokio::sync::Mutex::new(std::collections::HashMap::new()),
+                    account_setup_tickets: std::sync::atomic::AtomicU64::new(0),
+                    #[cfg(feature = "test-support")]
+                    registry_pause: Mutex::new(None),
+                    registry: std::sync::RwLock::default(),
+                    data_dir,
+                    files,
+                    db: tokio::sync::OnceCell::new(),
+                    update_state: Mutex::new(UpdateStateCell::default()),
+                    update_checks_started: std::sync::atomic::AtomicU64::new(0),
+                    update_polling: std::sync::atomic::AtomicBool::new(false),
+                    #[cfg(feature = "desktop")]
+                    desktop_update: std::sync::Mutex::new(DesktopUpdateCell::default()),
+                    #[cfg(feature = "desktop")]
+                    desktop_update_op: tokio::sync::Mutex::new(()),
+                    bus: bus.clone(),
+                    local: Arc::new(local_models::LocalRuntime::default()),
+                    spend_gate: BackendGates::default(),
+                    issuance_gate: BackendGates::default(),
+                    spend_recovery_gate: BackendGates::default(),
+                    provisioner_started: std::sync::atomic::AtomicBool::new(false),
+                    provision_check_ms: Mutex::new((
+                        duration_ms(PROVISION_CHECK_MIN) as u64,
+                        duration_ms(PROVISION_CHECK_MAX) as u64,
+                    )),
+                    issuance_request_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(
+                        ISSUANCE_REQUEST_TIMEOUT,
+                    )
+                        as u64),
+                    provision_wait_ms: std::sync::atomic::AtomicU64::new(duration_ms(
+                        PROVISION_WAIT_TIMEOUT,
+                    )
+                        as u64),
+                    issuance_settle_ms: std::sync::atomic::AtomicU64::new(duration_ms(
+                        ISSUANCE_SETTLE_AGE,
+                    )
+                        as u64),
+                    live_spends: Arc::new(Mutex::new(std::collections::HashSet::new())),
+                    backend_config_gates: Mutex::new(std::collections::HashMap::new()),
+                    #[cfg(feature = "test-support")]
+                    backend_config_pause: Mutex::new(None),
+                    model_catalog: std::sync::RwLock::new(model_catalog::CATALOG),
+                    engine_catalog: std::sync::RwLock::new(direct_engine::EngineCatalog::compiled()),
+                    engine_served: std::sync::Mutex::default(),
+                    engine_liveness: std::sync::Mutex::default(),
+                    subspace_driver_started: std::sync::atomic::AtomicBool::new(false),
+                    subspace_drivers: Mutex::new(std::collections::HashMap::new()),
+                    subspace_walks: Mutex::new(std::collections::HashMap::new()),
+                    rooms_spawned_here: Mutex::new(Some(std::collections::HashSet::new())),
+                    regenerating_items: Arc::new(Mutex::new(std::collections::HashMap::new())),
+                    walk_permits: Arc::new(tokio::sync::Semaphore::new(
+                        subspace_driver::MAX_CONCURRENT_WALKS,
+                    )),
+                    awaiting_anchor: Mutex::new(std::collections::HashMap::new()),
+                    anchor_wait_seq: std::sync::atomic::AtomicU64::new(0),
+                    anchor_wait_grace_ms: std::sync::atomic::AtomicU64::new(0),
+                    #[cfg(feature = "test-support")]
+                    anchor_window: Mutex::new(None),
+                    #[cfg(feature = "test-support")]
+                    cascade_window: Mutex::new(None),
+                    #[cfg(feature = "test-support")]
+                    entry_window: Mutex::new(None),
+                    #[cfg(feature = "test-support")]
+                    persist_window: Mutex::new(None),
+                    #[cfg(feature = "test-support")]
+                    claim_window: Mutex::new(None),
+                    #[cfg(feature = "test-support")]
+                    proxy_resolve_window: Mutex::new(None),
+                    #[cfg(feature = "test-support")]
+                    proxy_authorized_window: Mutex::new(None),
+                    #[cfg(feature = "test-support")]
+                    proxy_client_fault: std::sync::atomic::AtomicBool::new(false),
+                    #[cfg(feature = "test-support")]
+                    unsent_send_fault: std::sync::atomic::AtomicI64::new(-1),
+                    ordinary_spaces: Mutex::new(std::collections::HashSet::new()),
+                    #[cfg(feature = "test-support")]
+                    plan_faults: std::sync::atomic::AtomicU32::new(0),
+                    #[cfg(feature = "test-support")]
+                    enumeration_faults: std::sync::atomic::AtomicU32::new(0),
+                    #[cfg(feature = "test-support")]
+                    enumeration_pauses: Mutex::new(Vec::new()),
+                    #[cfg(feature = "test-support")]
+                    anchor_lookup_faults: std::sync::atomic::AtomicU32::new(0),
+                    summary_gate: tokio::sync::Mutex::new(()),
+                    space_lifecycle: tokio::sync::RwLock::new(()),
+                    #[cfg(feature = "test-support")]
+                    summary_headers_timeout_ms: std::sync::atomic::AtomicU64::new(duration_ms(
+                        utility::SUMMARY_HEADERS_LIMIT,
+                    )
+                        as u64),
+                    #[cfg(feature = "test-support")]
+                    summary_request_window: Mutex::new(None),
+                    #[cfg(feature = "test-support")]
+                    summary_response_window: Mutex::new(None),
+                    summary_triggers: Mutex::new(std::collections::HashMap::new()),
+                    summary_attempts: Mutex::new(std::collections::HashMap::new()),
+                    memory_gate: tokio::sync::Mutex::new(()),
+                    memory_enabled: std::sync::atomic::AtomicBool::new(false),
+                    tools: std::sync::RwLock::new(tools::ToolRegistry::new()),
+                    tool_incapable_models: std::sync::RwLock::new(std::collections::HashSet::new()),
+                    #[cfg(feature = "test-support")]
+                    http_override,
+                    account_service_origins: Arc::default(),
+                    transport,
+                    #[cfg(not(target_family = "wasm"))]
+                    tor,
+                    #[cfg(not(target_family = "wasm"))]
+                    external_dialers: Mutex::new(std::collections::HashMap::new()),
+                    #[cfg(not(target_family = "wasm"))]
+                    socks: socks::SocksSlot::default(),
+                    #[cfg(feature = "test-support")]
+                    socks_list_url: Mutex::new(None),
+                    #[cfg(feature = "test-support")]
+                    trust_declared_capabilities: std::sync::atomic::AtomicBool::new(false),
+                    #[cfg(feature = "test-support")]
+                    spend_recovery_timeout_ms: std::sync::atomic::AtomicU64::new(0),
+                    cache_clock: cache_clock.clone(),
+                    client_pool: client_pool::ClientPool::new(
+                        bus.clone(),
+                        cache_clock,
+                        self_ref.clone(),
+                        Arc::clone(&proxy_cache),
+                    ),
+                    proxy_cache,
+                    client_serials: std::sync::atomic::AtomicU64::new(1),
+                    #[cfg(feature = "test-support")]
+                    client_builds: std::sync::atomic::AtomicU64::new(0),
+                    #[cfg(feature = "test-support")]
+                    fail_cache_key_cleanup: std::sync::atomic::AtomicBool::new(false),
+                    #[cfg(feature = "test-support")]
+                    fail_account_writes: std::sync::atomic::AtomicBool::new(false),
+                    #[cfg(feature = "test-support")]
+                    issuer_calendar: Mutex::new(ISSUER_CALENDAR),
+                    _db_lock: db_lock,
+                }
             }),
         })
     }
@@ -16147,9 +15969,10 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// Test-only seam: how many `connection` rows name no attestation — the
-    /// plain routes' destinations, each a statement that an unverified
-    /// transport was used.
+    /// Test-only seam: how many `connection` rows name no attestation. A
+    /// connection row is written only for an attested connection, so this is
+    /// always zero; each such row would state that an unverified transport
+    /// carried an enclave's request.
     #[doc(hidden)]
     #[cfg(feature = "test-support")]
     pub async fn test_unattested_connections(&self) -> Result<i64, AppError> {
@@ -16435,22 +16258,6 @@ impl AppCore {
             .lock()
             .expect("proxy authorized window lock poisoned") = Some(tx);
         rx
-    }
-
-    /// Test-only seam: the next proxied Eidola route observes one more
-    /// handshake, named `attestation_hash`, after its catalog fetch was
-    /// recorded — as though the completion opened a fresh connection (see
-    /// `Inner::proxy_planted_handshake`). On a keyed route, whose responses
-    /// name their own connection, it is instead the attested connection its
-    /// catalog fetch went down.
-    #[doc(hidden)]
-    #[cfg(feature = "test-support")]
-    pub fn test_plant_proxy_completion_handshake(&self, attestation_hash: &str) {
-        *self
-            .inner
-            .proxy_planted_handshake
-            .lock()
-            .expect("planted handshake lock poisoned") = Some(attestation_hash.to_string());
     }
 
     /// Test-only seam: the next keyed proxied send cannot be given a client
@@ -18043,6 +17850,12 @@ pub(crate) struct ModelListEntry {
     /// an unreadable catalog.
     #[serde(default)]
     availability: Option<serde_json::Value>,
+    /// The architecture the row's weights are, as the catalog spells it
+    /// (`eidola_common::architecture::Architecture::name`): the prompt format
+    /// the proxy judges a request by before it pays.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    #[serde(default)]
+    architecture: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -18095,6 +17908,12 @@ impl ModelListEntry {
         prefix_cache::PromptCachePolicy::from_catalog(
             self.capabilities.as_ref()?.prompt_cache.as_ref(),
         )
+    }
+
+    /// The row's architecture, when it names one this build knows.
+    #[cfg_attr(not(feature = "desktop"), allow(dead_code))]
+    fn architecture(&self) -> Option<eidola_common::architecture::Architecture> {
+        eidola_common::architecture::Architecture::from_name(self.architecture.as_deref()?)
     }
 
     fn declared_budget_class(&self) -> Option<OutputBudgetClass> {
@@ -18363,13 +18182,10 @@ fn sum_tokens(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     }
 }
 
-/// One request's exchange as a request row records it.
-struct Exchange<'a> {
-    request_body_json: &'a serde_json::Value,
-    request_at: i64,
-    response_at: i64,
-    http_status: u16,
-    response_body: Vec<u8>,
+/// One request's exchange: the `request` row the transport recorded for it
+/// (`None` where nothing is recorded).
+struct Exchange {
+    record_id: Option<String>,
 }
 
 // ============================================================================
@@ -18390,7 +18206,6 @@ struct Exchange<'a> {
 /// here.
 struct TurnPrep {
     db_conn: turso::Connection,
-    provider_id: String,
     /// The configured backend this turn routes through — recorded on the
     /// request row (the forensic reference).
     backend_id: String,
@@ -18416,18 +18231,9 @@ struct TurnPrep {
     eidola: Option<EidolaResolved>,
     /// What builds that fresh client ([`Inner::fresh_turn_client`]).
     inner: std::sync::Weak<Inner>,
-    /// The `connection` row the request rows record: on an attested route,
-    /// the row of the connection that carried the latest response
-    /// ([`client_pool::TurnClient::connection_of`]); on a plain one, written
-    /// once before the first send ([`Self::attach_plain_connection`]).
-    connection_id: Option<String>,
     /// Whether this turn's route is one **no enclave vouches for** — an
-    /// engine or an external backend — so its destination is recorded by a
-    /// plain `connection` row rather than by a handshake.
+    /// engine or an external backend — whose requests are sent unpadded.
     plain_route: bool,
-    /// What a plain route's requests are carried over, as its `connection`
-    /// row records it.
-    route_transport: backends::BackendTransport,
     /// How this turn's blocking rounds get one whole answer from its backend
     /// (`whole_answer`): the completion itself, or a stream assembled into
     /// one.
@@ -19294,24 +19100,14 @@ impl TurnPrep {
     /// continued in the field it stopped in.
     async fn carry_answer(
         &mut self,
-        exchange: Exchange<'_>,
+        exchange: Exchange,
         input_tokens: Option<i64>,
         output_tokens: Option<i64>,
         reasoning: String,
         content: String,
     ) -> Result<(), AppError> {
-        let id = self
-            .insert_unattached_request(
-                exchange.request_body_json,
-                exchange.request_at,
-                exchange.response_at,
-                exchange.http_status,
-                exchange.response_body,
-                None,
-            )
-            .await?;
         let generated = self.request_generated(output_tokens);
-        self.answer.request_ids.push(id);
+        self.answer.request_ids.extend(exchange.record_id);
         self.answer.input_tokens = sum_tokens(self.answer.input_tokens, input_tokens);
         self.answer.output_tokens = sum_tokens(self.answer.output_tokens, output_tokens);
         self.answer.credits += self.charge_credits;
@@ -19358,31 +19154,6 @@ impl TurnPrep {
             .header(http::header::CONTENT_TYPE, "application/json")
             .header(http::header::CONTENT_LENGTH, len)
             .body(stream)
-    }
-
-    /// Record the attestations the turn's client observed since the last
-    /// recording, and adopt the `connection` row of the connection that
-    /// carried `response` — which may be one an earlier turn of the lineage
-    /// opened, when the client is pooled. Leaves a plain route's row as it
-    /// is.
-    async fn flush_new_attestations(
-        &mut self,
-        response: &crate::transport::Response,
-    ) -> Result<(), AppError> {
-        if let Some(cid) = self
-            .turn_client()
-            .connection_of(
-                response.connection(),
-                &self.db_conn,
-                &self.provider_id,
-                &self.base_url,
-                self.now,
-            )
-            .await?
-        {
-            self.connection_id = Some(cid);
-        }
-        Ok(())
     }
 
     /// Apply a response's `refunds` array to the pending spend — writes each
@@ -19466,10 +19237,9 @@ impl TurnPrep {
         }
     }
 
-    /// Build `request`, record a plain route's destination, then send it —
-    /// the one door both transports send a round through, so the destination
-    /// row is written exactly between a build that succeeded and a send that
-    /// was attempted ([`Self::attach_plain_connection`]).
+    /// Build `request`, tagged for the Record with the turn's backend and
+    /// credential, then send it — the one door both transports send a round
+    /// through.
     ///
     /// **It is also where the turn's client is chosen for the request**
     /// ([`Self::ready_client`]), so no request of a turn goes out on a client
@@ -19498,6 +19268,8 @@ impl TurnPrep {
             None => request,
         };
         let request = request
+            .record_backend(&self.backend_id)
+            .record_credential(self.credential_nonce())
             .build()
             .map_err(|e| unsent(AppError::from_request(e)))?;
         self.ready_client().await.map_err(unsent)?;
@@ -19511,7 +19283,6 @@ impl TurnPrep {
                 message: "the test seam refused this send before it left".into(),
             }));
         }
-        self.attach_plain_connection().await;
         self.cache_clock.at_send();
         let client = self.turn_client();
         #[cfg(feature = "test-support")]
@@ -19609,95 +19380,27 @@ impl TurnPrep {
         }
     }
 
-    /// Give a plain route its `connection` row — **once a send is about to be
-    /// attempted, and not before**, and once per turn (an engine's address and
-    /// an external backend's URL do not move under a held lease or a resolved
-    /// row).
-    ///
-    /// **The Record's question is where the prompt went, and it has to stay
-    /// answerable after every mutation.** An attested route answers it through
-    /// the `connection` row its handshake writes; a plain route wrote none, so
-    /// the request row's only path to a URL was its `backend_id` — a key to a
-    /// row the reader can edit, or remove and re-add under the same name with
-    /// another URL, and an engine's address is a port that changes on every
-    /// start. The row written here is the URL this turn sends to, transport
-    /// `clearnet`, and **no** attestation, which is the truthful statement that
-    /// nothing was verified ([`insert_plain_connection`]). Written after the
-    /// request is built and before it is sent, because a `connection` row is a
-    /// statement that a transport was used and a build that refuses sends
-    /// nothing. Best-effort, like the proxy's: a failed insert costs the row,
-    /// never the turn.
-    async fn attach_plain_connection(&mut self) {
-        if !self.plain_route || self.connection_id.is_some() {
-            return;
-        }
-        match insert_plain_connection(
-            &self.db_conn,
-            &self.provider_id,
-            &self.base_url,
-            &self.route_transport,
-            now_ms(),
-        )
-        .await
-        {
-            Ok(id) => self.connection_id = Some(id),
-            Err(e) => eprintln!("warning: a turn's destination was not recorded: {e}"),
-        }
-    }
-
     /// The nonce of the spending credential, if this turn carries a spend.
-    /// Recorded on request rows; `None` keeps local turns honest in the
-    /// Record.
+    /// Recorded on the round's request row; `None` keeps local turns honest
+    /// in the Record.
     fn credential_nonce(&self) -> Option<String> {
         self.spend.as_ref().map(|s| s.first_nonce().to_string())
     }
 
-    /// Record a raw request/response with **no action to attach it to**.
-    ///
-    /// Used where a round produced nothing persistable as an action — the
-    /// structurally-malformed `tool_calls` exit, and the streaming non-2xx arm
-    /// (which has the same shape). The Record still shows the exchange, which
-    /// is the whole point of keeping raw bodies.
-    ///
-    /// `error` is this app's own verdict on the exchange where it refused or
-    /// lost one the upstream's status does not describe — a body that was not
-    /// the shape asked for, a read that failed or met a ceiling — so the row
-    /// never presents as an answered request what the turn did not accept.
-    #[allow(clippy::too_many_arguments)]
-    async fn insert_unattached_request(
-        &self,
-        request_body_json: &serde_json::Value,
-        request_at: i64,
-        response_at: i64,
-        http_status: u16,
-        response_body: Vec<u8>,
-        error: Option<String>,
-    ) -> Result<String, AppError> {
-        let id = Uuid::now_v7().to_string();
-        db::insert_request(
-            &self.db_conn,
-            &db::Request {
-                id: id.clone(),
-                connection_id: self.connection_id.clone(),
-                action_id: None,
-                method: "POST".to_string(),
-                path: "/v1/chat/completions".to_string(),
-                request_headers: None,
-                request_body: Some(recorded::recorded_request(request_body_json)),
-                response_status: Some(http_status as i64),
-                response_headers: None,
-                response_body: Some(response_body),
-                request_at,
-                response_at: Some(response_at),
-                duration_ms: Some(response_at - request_at),
-                error,
-                credential_nonce: self.credential_nonce(),
-                created_at: now_ms(),
-                backend_id: Some(self.backend_id.clone()),
-            },
-        )
-        .await?;
-        Ok(id)
+    /// State this app's own verdict on a round's recorded exchange
+    /// (`record_id`, the transport's row for it) where it refused or lost one
+    /// the upstream's status does not describe — a body that was not the
+    /// shape asked for, a read that failed or met a ceiling — so the row never
+    /// presents as an answered request what the turn did not accept. Best
+    /// effort, like every write to the Record: the exchange happened whether
+    /// or not this is written down.
+    async fn note_exchange(&self, record_id: Option<&str>, error: Option<String>) {
+        let (Some(id), Some(error)) = (record_id, error) else {
+            return;
+        };
+        if let Err(e) = db::note_request_error(&self.db_conn, id, &error).await {
+            eprintln!("warning: a verdict on a recorded exchange was not written: {e}");
+        }
     }
 
     /// Persist one **tool round**: the model's tool-requesting output as a
@@ -19775,11 +19478,7 @@ impl TurnPrep {
         content: &str,
         input_tokens: Option<i64>,
         output_tokens: Option<i64>,
-        request_body_json: &serde_json::Value,
-        request_at: i64,
-        response_at: i64,
-        http_status: u16,
-        response_body: Vec<u8>,
+        record_id: Option<String>,
     ) -> Result<String, AppError> {
         db::begin_write(&self.db_conn).await?;
         let written = self
@@ -19789,11 +19488,7 @@ impl TurnPrep {
                 content,
                 input_tokens,
                 output_tokens,
-                request_body_json,
-                request_at,
-                response_at,
-                http_status,
-                response_body,
+                record_id,
             )
             .await;
         match written {
@@ -19821,11 +19516,7 @@ impl TurnPrep {
         content: &str,
         input_tokens: Option<i64>,
         output_tokens: Option<i64>,
-        request_body_json: &serde_json::Value,
-        request_at: i64,
-        response_at: i64,
-        http_status: u16,
-        response_body: Vec<u8>,
+        record_id: Option<String>,
     ) -> Result<String, AppError> {
         // A round whose answer was continued before it called a tool is
         // written as one action, carrying every request it took.
@@ -19902,30 +19593,9 @@ impl TurnPrep {
             ordinal += 1;
         }
 
-        db::attach_requests(&self.db_conn, &answer.request_ids, &action_id).await?;
-        db::insert_request(
-            &self.db_conn,
-            &db::Request {
-                id: Uuid::now_v7().to_string(),
-                connection_id: self.connection_id.clone(),
-                action_id: Some(action_id.clone()),
-                method: "POST".to_string(),
-                path: "/v1/chat/completions".to_string(),
-                request_headers: None,
-                request_body: Some(recorded::recorded_request(request_body_json)),
-                response_status: Some(http_status as i64),
-                response_headers: None,
-                response_body: Some(response_body),
-                request_at,
-                response_at: Some(response_at),
-                duration_ms: Some(response_at - request_at),
-                error: None,
-                credential_nonce: self.credential_nonce(),
-                created_at: now_ms(),
-                backend_id: Some(self.backend_id.clone()),
-            },
-        )
-        .await?;
+        let mut request_ids = answer.request_ids;
+        request_ids.extend(record_id);
+        db::attach_requests(&self.db_conn, &request_ids, &action_id).await?;
 
         self.trace_action_ids.push(action_id.clone());
         self.trace_reply_to = Some(action_id.clone());
@@ -20173,7 +19843,7 @@ impl TurnPrep {
         output_tokens: Option<i64>,
         reasoning: &str,
         content: &str,
-        exchange: Option<Exchange<'_>>,
+        exchange: Option<Exchange>,
     ) -> Result<Option<String>, AppError> {
         db::begin_write(&self.db_conn).await?;
         let persisted = self
@@ -20248,26 +19918,15 @@ impl TurnPrep {
         output_tokens: Option<i64>,
         reasoning: &str,
         content: &str,
-        exchange: Option<Exchange<'_>>,
+        exchange: Option<Exchange>,
     ) -> Result<Option<String>, AppError> {
         match self.revalidate_mechanical_report().await? {
             MechanicalReportGate::Proceed => {}
             MechanicalReportGate::Closed | MechanicalReportGate::Stale => {
-                // Keep the exchange in the Record. Closed: write no post
-                // about work nobody wants continued. Stale: the model wrote
+                // The exchange stays in the Record, attached to nothing.
+                // Closed: write no post about work nobody wants continued. Stale: the model wrote
                 // about wording a reader no longer sees, so the driver
                 // retries rather than settling a misleading footnote.
-                if let Some(exchange) = exchange {
-                    self.insert_unattached_request(
-                        exchange.request_body_json,
-                        exchange.request_at,
-                        exchange.response_at,
-                        exchange.http_status,
-                        exchange.response_body,
-                        None,
-                    )
-                    .await?;
-                }
                 return Ok(None);
             }
         }
@@ -20401,32 +20060,9 @@ impl TurnPrep {
             .await?;
         }
 
-        db::attach_requests(&self.db_conn, &answer.request_ids, &inference_action_id).await?;
-        if let Some(exchange) = exchange {
-            db::insert_request(
-                &self.db_conn,
-                &db::Request {
-                    id: Uuid::now_v7().to_string(),
-                    connection_id: self.connection_id.clone(),
-                    action_id: Some(inference_action_id.clone()),
-                    method: "POST".to_string(),
-                    path: "/v1/chat/completions".to_string(),
-                    request_headers: None,
-                    request_body: Some(recorded::recorded_request(exchange.request_body_json)),
-                    response_status: Some(exchange.http_status as i64),
-                    response_headers: None,
-                    response_body: Some(exchange.response_body),
-                    request_at: exchange.request_at,
-                    response_at: Some(exchange.response_at),
-                    duration_ms: Some(exchange.response_at - exchange.request_at),
-                    error: None,
-                    credential_nonce: self.credential_nonce(),
-                    created_at: now_ms(),
-                    backend_id: Some(self.backend_id.clone()),
-                },
-            )
-            .await?;
-        }
+        let mut request_ids = answer.request_ids;
+        request_ids.extend(exchange.and_then(|exchange| exchange.record_id));
+        db::attach_requests(&self.db_conn, &request_ids, &inference_action_id).await?;
 
         Ok(Some(inference_action_id))
     }
@@ -25151,77 +24787,6 @@ async fn fetch_models_on(
         message: format!("failed to parse models response: {e}"),
     })?;
     Ok((models, connection))
-}
-
-/// Record the attestations a client's observer captured as `connection`
-/// rows: the proxy's record of its one request's handshakes.
-#[cfg(feature = "desktop")]
-async fn flush_attestations(
-    attestation_log: &Mutex<Vec<tinfoil_verifier::VerifiedAttestation>>,
-    db_conn: &turso::Connection,
-    provider_id: &str,
-    base_url: &str,
-    transport: &str,
-    now: i64,
-) -> Result<Option<String>, AppError> {
-    let attestations: Vec<_> = attestation_log.lock().unwrap().drain(..).collect();
-    let mut connection_id = None;
-    for att in &attestations {
-        db::upsert_attestation(
-            db_conn,
-            &att.attestation_hash,
-            &att.attestation_doc,
-            Some(&att.pcr_digest),
-            now,
-        )
-        .await?;
-        let cid = Uuid::now_v7().to_string();
-        db::insert_connection(
-            db_conn,
-            &cid,
-            provider_id,
-            base_url,
-            transport,
-            Some(&att.attestation_hash),
-            now,
-            now,
-        )
-        .await?;
-        connection_id = Some(cid);
-    }
-    Ok(connection_id)
-}
-
-/// Record the destination of a route **no enclave vouches for** — an engine or
-/// an external backend: a `connection` row naming the URL a request is about to
-/// be sent to, the transport it goes over (`clearnet` for a direct connection,
-/// `tor`), and **no** `attestation_hash`.
-///
-/// The schema already admits the honest shape, so nothing is claimed that did
-/// not happen: a row with no attestation is the statement that nothing was
-/// verified. Shared by the chat turn ([`TurnPrep::attach_plain_connection`])
-/// and the proxy, so both plain routes record their destination in the same
-/// place an attested route records its own.
-async fn insert_plain_connection(
-    db_conn: &turso::Connection,
-    provider_id: &str,
-    base_url: &str,
-    transport: &backends::BackendTransport,
-    now: i64,
-) -> Result<String, AppError> {
-    let id = Uuid::now_v7().to_string();
-    db::insert_connection(
-        db_conn,
-        &id,
-        provider_id,
-        base_url,
-        transport.record_name(),
-        None,
-        now,
-        now,
-    )
-    .await?;
-    Ok(id)
 }
 
 // ============================================================================

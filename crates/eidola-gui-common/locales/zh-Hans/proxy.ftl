@@ -19,7 +19,7 @@ proxy-binding-save = 保存
 proxy-binding-cancel = 取消
 
 proxy-backends = 后端
-proxy-backends-note = 只有你在这里勾选的才可访问。工具指定其他任何内容都会被告知该模型不存在。请求模型列表不会写入记录；对于你自己添加的服务器，它会用该服务器的密钥向其索取模型目录。
+proxy-backends-note = 只有你在这里勾选的才可访问。工具指定其他任何内容都会被告知该模型不存在。请求模型列表也会写入记录；对于你自己添加的服务器，它会用该服务器的密钥向其索取模型目录。
 proxy-backend-name = 通过代理提供 { $backend }
 proxy-backends-empty = 尚未配置任何后端。
 

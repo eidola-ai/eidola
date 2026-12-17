@@ -21,6 +21,9 @@ use session::{Session, Startup};
 #[derive(Parser)]
 #[command(name = "eidola", about = "Eidola CLI")]
 struct Cli {
+    /// Use DIR/config and DIR/data for this profile (absolute path, overrides EIDOLA_PROFILE_DIR)
+    #[arg(long, global = true, value_name = "DIR")]
+    profile_dir: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -709,15 +712,6 @@ enum SpacesCommand {
     },
 }
 
-/// This machine's profile directories.
-fn profile_dirs() -> (std::path::PathBuf, std::path::PathBuf) {
-    let config_dir = config::default_config_path()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .expect("could not determine config directory");
-    let data_dir = config::default_data_dir().expect("could not determine data directory");
-    (config_dir, data_dir)
-}
-
 /// Read a hardware-CA PEM from disk and check that it parses — the two
 /// input-shaped ways `--hardware-*-ca` can fail, both pulled ahead of every
 /// write so `configure` can't commit half a trust bundle. `None` path in,
@@ -993,7 +987,9 @@ fn report_startup(e: &Startup) {
             );
         }
         Startup::Dial(e) => failure_hint(e),
-        Startup::NoOwner => {}
+        Startup::NoOwner => {
+            eprintln!("hint: use the same --profile-dir or EIDOLA_PROFILE_DIR as the owner");
+        }
     }
 }
 
@@ -1156,19 +1152,17 @@ fn main() {
         eidola_app_core::updater::install_kind::Program::Cli,
     );
 
-    if let Some(Command::Serve { proxy }) = &cli.command {
-        let (config, data) = profile_dirs();
-        if let Err(e) = host::run(config, data, *proxy) {
-            report(&Failure::App(e));
-            std::process::exit(1);
-        }
-        return;
-    }
-
     // `service` never touches the local database — and must not: the running
     // service holds its exclusive lock, so building the core here would make
     // `eidola service stop` fail exactly when it is needed.
     if let Some(Command::Service { command }) = &cli.command {
+        // The one systemd user unit has no per-invocation profile selection.
+        if cli.profile_dir.is_some() || std::env::var_os("EIDOLA_PROFILE_DIR").is_some() {
+            report(&Failure::App(AppError::Config {
+                message: "`eidola service` manages the default profile only. Use `eidola serve` for a custom profile".into(),
+            }));
+            std::process::exit(1);
+        }
         let result = match command {
             ServiceCommand::Install { exec, headless } => service::install(exec.clone(), *headless),
             ServiceCommand::Start => service::start(),
@@ -1210,8 +1204,19 @@ fn main() {
         }
     }
 
-    let (config_dir, data_dir) = profile_dirs();
-    let session = match Session::open(config_dir, data_dir, cli.offline_admin()) {
+    let dirs = config::ProfileDirs::resolve(cli.profile_dir.as_deref()).unwrap_or_else(|e| {
+        report(&Failure::App(e));
+        std::process::exit(1);
+    });
+    if let Some(Command::Serve { proxy }) = &cli.command {
+        if let Err(e) = host::run(dirs.config, dirs.data, *proxy) {
+            report(&Failure::App(e));
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    let session = match Session::open(dirs.config, dirs.data, cli.offline_admin()) {
         Ok(session) => session,
         Err(e) => {
             report_startup(&e);
@@ -1246,7 +1251,8 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
             let wallet = core.wallet_lifecycle(EIDOLA_BACKEND_ID).await?;
             let (spending, active) = wallet_sections(&wallet);
             println!("wallet_credentials: {} {}", spending.len(), active.len());
-            println!("config path: {:?}", config::default_config_path());
+            println!("config path: {:?}", core.config_dir().join("config.toml"));
+            println!("database path: {:?}", core.data_dir().join("eidola.db"));
             println!(
                 "base_url: {}{}",
                 trust.base_url,

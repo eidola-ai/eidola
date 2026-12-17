@@ -41,6 +41,8 @@ include!(concat!(env!("OUT_DIR"), "/engine_pins.gen.rs"));
 pub struct EngineModel {
     /// The weights hash, lowercase hex.
     pub sha256: &'static str,
+    /// The architecture, as the catalog spells it.
+    pub architecture: &'static str,
     pub context_length: u64,
     pub max_output_tokens: Option<u64>,
     /// `standard` or `reasoning`.
@@ -79,6 +81,7 @@ impl EngineModel {
             "id": id,
             "sha256": self.sha256,
             "tags": tags,
+            "architecture": self.architecture,
             "context_length": self.context_length,
             "max_output_tokens": self.max_output_tokens,
             "output_budget_class": self.output_budget_class,

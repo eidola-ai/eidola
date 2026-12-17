@@ -47,7 +47,10 @@ pub mod deepseek;
 pub mod error;
 pub mod format;
 mod jinja;
-pub mod json;
+/// The request's JSON, read and written with Python's `json` semantics: the node's
+/// one parser, shared with the prompt rules a client checks a request by
+/// (`eidola_common::prompt_rules`).
+pub use eidola_common::py_json as json;
 pub mod mimo;
 pub mod output;
 pub mod prompt;

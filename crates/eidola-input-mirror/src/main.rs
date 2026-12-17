@@ -34,6 +34,10 @@ enum Command {
         /// The record `serve` wrote.
         #[arg(long)]
         record: PathBuf,
+        /// The job's Nix builds substituted through the proxy: fail if they
+        /// asked it for nothing.
+        #[arg(long)]
+        nix: bool,
     },
     /// Print the store paths a job's Nix builds fetched themselves, which
     /// `nix copy` uploads through `/nix/upload/`, one per line.
@@ -144,7 +148,7 @@ fn main() -> anyhow::Result<()> {
         .init();
     match Cli::parse().command {
         Command::Serve(args) => tokio::runtime::Runtime::new()?.block_on(serve(*args)),
-        Command::Check { record } => record::check(&record).map(drop),
+        Command::Check { record, nix } => record::check(&record, nix).map(drop),
         Command::NixUploads {
             path_info,
             flake_archive,

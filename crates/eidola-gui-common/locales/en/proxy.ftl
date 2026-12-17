@@ -9,10 +9,11 @@
 # beside the others, and it is also what the nav row's probe name derives
 # from — and a probe name is a stable selector that must never localize.
 
-# What the pane is for, above everything else on it. The Record claim is
-# about completions, deliberately: a model listing writes no row (nor does the
-# app's own model picker), so the backends note below says so where the reader
-# chooses which servers a tool may list. Attestation and wallet
+# What the pane is for, above everything else on it. Every request the app
+# makes is written into the Record; the lead names completions because they
+# are what a tool asks for, and the backends note below adds that a model
+# listing is recorded too, where the reader chooses which servers a tool may
+# list. Attestation and wallet
 # payment belong to the hosted Eidola route alone; an on-device model and an
 # external server get neither, so the sentence says which is which rather
 # than lending every route the hosted one's properties.
@@ -44,7 +45,7 @@ proxy-binding-cancel = Cancel
 
 # Which backends may be reached.
 proxy-backends = Backends
-proxy-backends-note = Only what you tick here can be reached. A tool naming anything else is told the model does not exist. Asking for the model list is not written into the Record, and for a server you added it asks that server for its catalog, with that server's key.
+proxy-backends-note = Only what you tick here can be reached. A tool naming anything else is told the model does not exist. Asking for the model list is written into the Record too, and for a server you added it asks that server for its catalog, with that server's key.
 proxy-backend-name = Offer { $backend } through the proxy
 proxy-backends-empty = No backends are configured yet.
 

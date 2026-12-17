@@ -32,6 +32,25 @@ The Rust toolchain version is pinned in `rust-toolchain.toml` (the Rust of the p
 
 All Rust workspace packages live under `crates/`, including the code generation binary `generate-openapi` and operational utilities such as `tinfoil-shim-mock` and `measure-enclave`. `crates/devtools/` is its own small workspace, excluded from the main one, that version-pins upstream Rust-based dev tools — `just`, the [rumdl](https://rumdl.dev/) markdown linter, and [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) — in its own `Cargo.lock`; `.envrc` builds them and direnv exposes them on `PATH`. `just check` runs rumdl and cargo-deny, and `just lint-md-fix` applies auto-fixes.
 
+### Run a separate development profile
+
+Leave your installed Eidola running. In a development shell, select an absolute directory for the build from this checkout.
+
+```bash
+export EIDOLA_PROFILE_DIR="$HOME/.eidola-dev"
+just run gui                  # or just run cli serve for a headless owner
+```
+
+In another terminal, use the same environment variable or pass the directory explicitly.
+
+```bash
+just run cli --profile-dir "$HOME/.eidola-dev" proxy status
+```
+
+Both the GUI and the CLI accept `--profile-dir DIR`, which takes precedence over `EIDOLA_PROFILE_DIR`. The profile keeps preferences in `DIR/config/config.toml` and the database, lock and control socket in `DIR/data/`. A new profile starts with the built-in service pins and no accounts or conversations. With neither option set, Eidola uses the usual platform directories. Keep the path short enough for the Unix socket at `DIR/data/eidola.sock`.
+
+To test against the local stack, export the variable **before** running `just client-local` and keep it set for `just client-reset`. Stop only the owner of that profile for offline changes. If both profiles serve inference over HTTP, choose different ports with `eidola proxy configure --port`. The Linux `eidola service` commands manage the default profile only. On macOS, `just run gui` opens a separate process. To launch a built bundle directly, use `open -n /path/to/Eidola.app --args --profile-dir "$HOME/.eidola-dev"`.
+
 ### Server
 
 The server requires environment variables to work correctly. See .env.example. Every database connection is verified TLS; `sslmode=disable` is refused. For local development, `DATABASE_URL=postgres://eidola@localhost/eidola?sslmode=verify-full` reaches the Postgres container from `compose.yaml`, which serves only TLS with a certificate from a private root that `scripts/dev-postgres-tls.sh` makes; `DATABASE_SSL_CERT` is that root (`.dev-certs/postgres/ca.pem`), which `just services` writes into `.env.local`. For production, point `DATABASE_URL` at an external Postgres with `sslmode=verify-full`, and provide `DATABASE_SSL_CERT` only if the database's certificate does not chain to the default WebPKI roots.
@@ -97,7 +116,7 @@ Profile-backed commands require a running owner: the desktop app, or `eidola ser
 
 To run the CLI against a local development stack:
 
-`just client-local` performs steps 2 and 3 below — it reads the shim's cert set, writes the overrides, and prints (never runs) the one `sudo` command that has to trust the mock TLS root. `just client-reset` clears every override back to the built-in trust-root pins. The steps below are what those recipes automate, and the reference for doing it by hand. Both the GUI and the CLI read one profile, so either recipe configures both — quit any running Eidola first, since the local database is single-writer.
+`just client-local` performs steps 2 and 3 below — it reads the shim's cert set, writes the overrides, and prints (never runs) the one `sudo` command that has to trust the mock TLS root. `just client-reset` clears every override back to the built-in trust-root pins. The steps below are what those recipes automate, and the reference for doing it by hand. Both recipes configure the [selected profile](#run-a-separate-development-profile) for the GUI and CLI. Quit the app or stop `eidola serve` for that profile first.
 
 1. **Start the stack:** `just dev` (starts Postgres, the gateway, Qwen3.5-2B on the CPU, and both attestation shims).
 2. **Trust the Mock TLS Root:** On its first boot the shim generates two independent root CAs in `./.dev-certs/`:

@@ -168,14 +168,9 @@ impl BoundedBody {
     }
 }
 
-/// A read that failed part-way, with **what had arrived before it failed**.
-///
-/// The prefix is part of the exchange: a peer that sent half a body and then
-/// reset sent that half, and a surface that records exchanges records it — a
-/// row claiming an empty response where bytes arrived is a trail describing an
-/// exchange that did not happen. A caller with no record to write converts
-/// this into its error (`?` does, through the `From` below) and the prefix is
-/// dropped there, deliberately rather than by the reader.
+/// A read that failed part-way. What had arrived before it failed is also in
+/// the Record, which the transport kept as it was read
+/// ([`crate::transport::record`]).
 #[derive(Debug)]
 pub(crate) struct ReadFailure {
     pub(crate) error: AppError,

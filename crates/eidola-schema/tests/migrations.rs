@@ -1,8 +1,9 @@
 //! The migrations directory against `schema.sql`.
 //!
-//! Without a database: every file is named, numbered and headed as
-//! `README.md` describes, the anchor is unchanged, and every file splits into
-//! statements. With one (the `#[ignore]`d tests, given
+//! Without a database: every file is named, numbered and headed as `README.md`
+//! describes, the anchor is unchanged, every file splits into statements, and
+//! every migration but the anchor passes squawk's linter, with the rules and
+//! exceptions `README.md` describes. With one (the `#[ignore]`d tests, given
 //! `BILLING_TEST_DATABASE_URL`, and `DATABASE_SSL_CERT` for a root outside the
 //! WebPKI): the anchor with every numbered migration applied has the catalog a
 //! fresh `schema.sql` has, and every deferred step applies to a fresh
@@ -16,6 +17,8 @@ use std::sync::Arc;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
 use sha2::{Digest, Sha256};
+use squawk_linter::{Linter, Rule};
+use squawk_syntax::{SourceFile, SyntaxKind};
 use tokio_postgres::Client;
 use tokio_postgres::config::SslMode;
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -247,8 +250,9 @@ fn migration_files_follow_the_layout() {
 /// semicolon outside parentheses, a comment, a quoted string or identifier, or
 /// a dollar-quoted body. Each is sent on its own, so a `Transaction: none`
 /// migration's `CREATE INDEX CONCURRENTLY` runs outside a transaction block,
-/// as it does under psql. Refuses psql meta-commands and `BEGIN ATOMIC`
-/// bodies, which this does not parse.
+/// as it does under psql. Refuses what it cannot split as psql would, rather
+/// than guess: psql meta-commands and variables, `BEGIN ATOMIC` bodies, and
+/// unbalanced parentheses.
 fn split_statements(sql: &str) -> Result<Vec<Statement>, String> {
     let bytes = sql.as_bytes();
     // The text with every comment, string and dollar-quoted body blanked
@@ -259,14 +263,20 @@ fn split_statements(sql: &str) -> Result<Vec<Statement>, String> {
     let mut depth = 0usize;
     let mut start = 0;
     let mut i = 0;
-    let mut at_line_start = true;
     while i < bytes.len() {
         let b = bytes[i];
-        if at_line_start && b == b'\\' {
-            return Err("psql meta-commands are not allowed".into());
-        }
-        at_line_start = b == b'\n' || (at_line_start && (b == b' ' || b == b'\t'));
         match b {
+            // Outside a string, a backslash starts a psql meta-command
+            // wherever it is on the line.
+            b'\\' => return Err("psql meta-commands are not allowed".into()),
+            // psql replaces `:name`, `:'name'` and `:"name"` with a variable
+            // it knows, its built-in ones included; `::` is a cast.
+            b':' if bytes.get(i + 1).is_some_and(|&c| {
+                c == b'\'' || c == b'"' || c == b'_' || c.is_ascii_alphabetic()
+            }) && (i == 0 || bytes[i - 1] != b':') =>
+            {
+                return Err("psql variables are not allowed".into());
+            }
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 while i < bytes.len() && bytes[i] != b'\n' {
                     code[i] = b' ';
@@ -308,7 +318,13 @@ fn split_statements(sql: &str) -> Result<Vec<Statement>, String> {
                         None => return Err("unterminated string".into()),
                         Some(b'\\') if escapes => i += 2,
                         Some(b'\'') if bytes.get(i + 1) == Some(&b'\'') => i += 2,
-                        Some(b'\'') => break,
+                        Some(b'\'') => match continuation(bytes, i + 1) {
+                            // The string goes on in a segment of its own,
+                            // read as the first one is: `E'a'\n'\';'` is one
+                            // string.
+                            Some(next) => i = next + 1,
+                            None => break,
+                        },
                         Some(_) => i += 1,
                     }
                 }
@@ -346,7 +362,9 @@ fn split_statements(sql: &str) -> Result<Vec<Statement>, String> {
                 }
             }
             b'(' => depth += 1,
-            b')' => depth = depth.saturating_sub(1),
+            b')' => {
+                depth = depth.checked_sub(1).ok_or("a `)` closes no parenthesis")?;
+            }
             b';' if depth == 0 => {
                 push_statement(&mut statements, &sql[start..i], &code[start..i])?;
                 start = i + 1;
@@ -355,8 +373,34 @@ fn split_statements(sql: &str) -> Result<Vec<Statement>, String> {
         }
         i += 1;
     }
+    if depth != 0 {
+        return Err("a `(` is never closed".into());
+    }
     push_statement(&mut statements, &sql[start..], &code[start..])?;
     Ok(statements)
+}
+
+/// Where a string literal that ended just before `at` continues, if it does:
+/// the opening quote of a next segment separated from it by whitespace that
+/// holds at least one newline, and by `--` comments, as PostgreSQL's lexer
+/// joins `'a'\n'b'` into `'ab'`.
+fn continuation(bytes: &[u8], mut at: usize) -> Option<usize> {
+    let mut newline = false;
+    loop {
+        match bytes.get(at)? {
+            b'\n' | b'\r' => newline = true,
+            b' ' | b'\t' | b'\x0b' | b'\x0c' => {}
+            b'-' if bytes.get(at + 1) == Some(&b'-') => {
+                while bytes.get(at).is_some_and(|&c| c != b'\n') {
+                    at += 1;
+                }
+                continue;
+            }
+            b'\'' if newline => return Some(at),
+            _ => return None,
+        }
+        at += 1;
+    }
 }
 
 /// One statement: its text as written, and its words outside comments,
@@ -435,11 +479,207 @@ fn statements_split_where_psql_splits_them() {
     assert!(split_statements("COMMENT ON TABLE t IS 'not BEGIN ATOMIC';").is_ok());
     let rule = "CREATE RULE r AS ON INSERT TO t DO ALSO (SELECT 1; SELECT 2);\nSELECT 3;";
     assert_eq!(split_statements(rule).unwrap().len(), 2);
+    // A string continued on a later line is read as its first segment is: in
+    // an escape string, `\'` in a later segment is a quote, not its end.
+    let continued = split_statements("SELECT E'a' -- c\n\n  '\\';';\nSELECT 2;").unwrap();
+    assert_eq!(continued.len(), 2);
+    assert_eq!(continued[0].sql, "SELECT E'a' -- c\n\n  '\\';'");
+    let standard = split_statements("SELECT 'a'\n'\\';\nSELECT 2;").unwrap();
+    assert_eq!(standard[0].sql, "SELECT 'a'\n'\\'");
     assert!(split_statements("\\i other.sql\n").is_err());
+    assert!(split_statements("SELECT 1 \\gset\n").is_err());
+    assert!(split_statements("SELECT :'v';").is_err());
+    assert!(split_statements("SELECT :v;").is_err());
+    assert_eq!(split_statements("SELECT 1::TEXT;").unwrap().len(), 1);
+    assert!(split_statements("SELECT (1;\nSELECT 2;").is_err());
+    assert!(split_statements("SELECT 1);").is_err());
     assert!(split_statements("SELECT 'open").is_err());
     assert!(
         split_statements("CREATE FUNCTION f() RETURNS INT BEGIN ATOMIC SELECT 1; END;").is_err()
     );
+}
+
+// ---------------------------------------------------------------------------
+// Lint
+// ---------------------------------------------------------------------------
+
+/// The PostgreSQL major the live database runs. Some rules depend on it: from
+/// 11, adding a column with a constant default no longer rewrites the table.
+const PG_VERSION: &str = "17";
+
+/// The squawk rules left off, each with why. Every other rule is on, opt-in
+/// ones included, so a rule a newer squawk adds is on when the pin moves.
+const RULES_OFF: [(Rule, &str); 2] = [
+    (
+        Rule::RequireTableSchema,
+        "the schema is `public`, and every statement names its objects unqualified",
+    ),
+    (
+        Rule::BanAddColumn,
+        "adding a nullable column is how an expand step starts; binaries name the columns they read",
+    ),
+];
+
+/// The rules this test must never run without, whatever `RULES_OFF` says.
+const RULES_REQUIRED: [Rule; 7] = [
+    Rule::RequireConcurrentIndexCreation,
+    Rule::RequireLockTimeout,
+    Rule::RequireStatementTimeout,
+    Rule::AddingNotNullableField,
+    Rule::BanDropColumn,
+    Rule::ConstraintMissingNotValid,
+    Rule::AddingForeignKeyConstraint,
+];
+
+fn linter() -> Linter {
+    let mut linter = Linter::from(
+        enum_iterator::all::<Rule>().filter(|rule| RULES_OFF.iter().all(|(off, _)| off != rule)),
+    );
+    linter.settings.pg_version = PG_VERSION.parse().unwrap();
+    // Every migration says how it runs: in the `BEGIN`/`COMMIT` it opens and
+    // closes, which squawk reads, or statement by statement.
+    linter.settings.assume_in_transaction = false;
+    linter
+}
+
+/// What squawk finds in one migration, after the exceptions it carries, and
+/// every exception that does not follow the rules for one, as messages.
+///
+/// An exception is squawk's own comment, `-- squawk-ignore <rules>` for the
+/// statement after it or `-- squawk-ignore-file <rules>` for the whole file,
+/// naming its rules and ending in `-- <why>`. One that names no rule, gives no
+/// reason, or excuses nothing is itself a finding.
+fn lint(sql: &str) -> Vec<String> {
+    let parse = SourceFile::parse(sql);
+    let mut found: Vec<String> = parse
+        .errors()
+        .iter()
+        .map(|e| format!("squawk cannot parse this: {e}"))
+        .collect();
+    let line = |at: usize| sql[..at].matches('\n').count() + 1;
+    let violations = linter().lint(&parse, sql);
+    for v in &violations {
+        found.push(format!(
+            "line {}: {}: {}",
+            line(v.text_range.start().into()),
+            v.code,
+            v.message
+        ));
+    }
+    for token in parse
+        .syntax_node()
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == SyntaxKind::COMMENT)
+    {
+        let at = line(token.text_range().start().into());
+        let text = token.text();
+        if text.contains("squawk-disable-assume-in-transaction") {
+            found.push(format!(
+                "line {at}: squawk reads whether a file runs in a transaction from its own \
+                 `BEGIN`, not from this comment"
+            ));
+        }
+        let Some((rules, _, _)) = squawk_linter::ignore::ignore_rule_info(&token) else {
+            continue;
+        };
+        if rules.trim().is_empty() {
+            found.push(format!(
+                "line {at}: an exception names the rules it excuses"
+            ));
+        }
+        let reason = text
+            .strip_prefix("--")
+            .and_then(|body| body.split_once("--"))
+            .map(|(_, why)| why.trim());
+        if reason.is_none_or(str::is_empty) {
+            found.push(format!(
+                "line {at}: an exception ends in `-- <why>`, one line saying why it is safe"
+            ));
+        }
+        // Linted without this one comment, the file has more findings.
+        let range = token.text_range();
+        let mut without = sql.to_string();
+        without.replace_range(
+            usize::from(range.start())..usize::from(range.end()),
+            &" ".repeat(text.len()),
+        );
+        let reparsed = SourceFile::parse(&without);
+        if linter().lint(&reparsed, &without).len() <= violations.len() {
+            found.push(format!("line {at}: this exception excuses nothing"));
+        }
+    }
+    found
+}
+
+#[test]
+fn migrations_pass_the_linter() {
+    let lint_rules = linter().rules;
+    for rule in RULES_REQUIRED {
+        assert!(lint_rules.contains(&rule), "{rule} must stay on");
+    }
+    let mut findings = Vec::new();
+    // The anchor is not linted: its bytes are frozen, so it can carry no
+    // exception and fix no finding, and it is a fresh start, run into an
+    // empty database with nothing reading or writing it. Every change after
+    // it is a migration, linted here.
+    let (numbered, deferred) = (numbered(), deferred());
+    let files = (numbered[1..].iter().map(|m| ("migrations", m)))
+        .chain(deferred.iter().map(|m| ("migrations/deferred", m)));
+    for (dir, m) in files {
+        findings.extend(
+            lint(&m.sql)
+                .into_iter()
+                .map(|f| format!("{dir}/{}: {f}", m.name)),
+        );
+    }
+    assert!(findings.is_empty(), "{}", findings.join("\n"));
+}
+
+#[test]
+fn the_linter_refuses_an_unsafe_migration() {
+    let unsafe_migration = "\
+-- squawk-ignore ban-drop-table
+BEGIN;
+CREATE INDEX spend_at ON nullifier (value);
+ALTER TABLE issuer_key ADD COLUMN note TEXT NOT NULL;
+ALTER TABLE issuer_key ADD CONSTRAINT note_short CHECK (length(note) < 10);
+ALTER TABLE nullifier ADD CONSTRAINT nullifier_key FOREIGN KEY (issuer_key_id) REFERENCES issuer_key (id);
+ALTER TABLE issuer_key ALTER COLUMN accept_until SET NOT NULL;
+ALTER TABLE issuer_key DROP COLUMN old;
+-- squawk-ignore ban-drop-view --
+COMMIT;
+";
+    let found = lint(unsafe_migration).join("\n");
+    for expected in [
+        "require-concurrent-index-creation",
+        "require-lock-timeout",
+        "require-statement-timeout",
+        "adding-required-field",
+        "adding-not-nullable-field",
+        "constraint-missing-not-valid",
+        "adding-foreign-key-constraint",
+        "ban-drop-column",
+        "line 1: an exception ends in `-- <why>`",
+        "line 1: this exception excuses nothing",
+        "line 9: an exception ends in `-- <why>`",
+        "line 9: this exception excuses nothing",
+    ] {
+        assert!(found.contains(expected), "missing {expected} in:\n{found}");
+    }
+
+    let safe_migration = "\
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '30s';
+ALTER TABLE issuer_key ADD COLUMN note TEXT;
+-- squawk-ignore ban-new-write-restriction -- every running binary writes short notes
+ALTER TABLE issuer_key ADD CONSTRAINT note_short CHECK (length(note) < 10) NOT VALID;
+-- squawk-ignore ban-drop-column -- no binary reads it since the expand step
+ALTER TABLE issuer_key DROP COLUMN old;
+COMMIT;
+";
+    assert_eq!(lint(safe_migration), Vec::<String>::new());
 }
 
 // ---------------------------------------------------------------------------
