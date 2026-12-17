@@ -242,11 +242,16 @@ const QUIT_SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// but it shares 200ms with the rest of the teardown. A quit the person asked
 /// for can wait for the disk. It goes ahead either way: an app that will not
 /// quit is the worse failure, and every earlier edit was saved as it was made.
+///
+/// Asking again while one is under way joins it; what was typed in between is
+/// the quit hook's to save.
 pub fn save_and_quit(cx: &mut App) {
+    if cx.has_global::<Quitting>() {
+        return;
+    }
     let saving = save_all(cx);
     let patience = cx.background_executor().timer(QUIT_SAVE_WAIT);
-    // Process-scoped one-shot: what would own it is what is ending.
-    cx.spawn(async move |cx: &mut gpui::AsyncApp| {
+    let quitting = cx.spawn(async move |cx: &mut gpui::AsyncApp| {
         tokio::select! {
             saved = saving => {
                 if let Err(e) = saved {
@@ -255,10 +260,18 @@ pub fn save_and_quit(cx: &mut App) {
             }
             _ = patience => {}
         }
-        cx.update(|cx| cx.quit());
-    })
-    .detach();
+        cx.update(|cx| {
+            drop(cx.remove_global::<Quitting>());
+            cx.quit();
+        });
+    });
+    cx.set_global(Quitting(quitting));
 }
+
+/// The quit under way, if there is one.
+struct Quitting(#[allow(dead_code)] gpui::Task<()>);
+
+impl gpui::Global for Quitting {}
 
 /// Best-effort teardown when the app quits — **the whole sequence, in order**.
 ///

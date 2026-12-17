@@ -144,12 +144,19 @@ pub fn restore(cx: &mut App) -> bool {
         (std::mem::take(&mut this.aside), this.stores.clone())
     });
     // A space archived while the app was in the background.
-    if !aside.is_empty()
+    let spaces: Vec<String> = aside
+        .iter()
+        .filter_map(|w| match &w.kind {
+            WindowContent::Space(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    if !spaces.is_empty()
         && let Some(core) = stores.app_core()
     {
         let archived = core
             .runtime()
-            .block_on(core.archived_open_windows())
+            .block_on(core.archived_among(spaces))
             .unwrap_or_default();
         aside.retain(|w| !matches!(&w.kind, WindowContent::Space(id) if archived.contains(id)));
     }
@@ -168,6 +175,10 @@ pub fn restore(cx: &mut App) -> bool {
 
 /// Save the list, unless the last save is known to have landed. The save is on
 /// its way when this returns, and the answer covers any sent before it.
+///
+/// A window whose space never gets a row is left off the list without an error:
+/// it has nothing to come back to. Text written in it is the drafts' to answer
+/// for (`DraftsStore::save_all`).
 pub fn save_now(cx: &mut App) -> Option<impl Future<Output = Result<(), AppError>> + use<>> {
     let windows = installed(cx)?;
     let save = windows.read(cx).save()?;
@@ -176,15 +187,15 @@ pub fn save_now(cx: &mut App) -> Option<impl Future<Output = Result<(), AppError
     // from inside it.
     let mut saved = save();
     Some(async move {
-        for _ in 0..MISSING_SPACE_TRIES {
+        for _ in 1..MISSING_SPACE_TRIES {
             if saved.await? {
-                break;
+                return Ok(());
             }
             // A new space's own row is still on its way.
             executor.timer(MISSING_SPACE_PAUSE).await;
             saved = save();
         }
-        Ok(())
+        saved.await.map(|_| ())
     })
 }
 

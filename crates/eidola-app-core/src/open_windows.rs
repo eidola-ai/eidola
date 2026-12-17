@@ -137,20 +137,20 @@ async fn list(conn: &Connection) -> Result<Vec<OpenWindow>, AppError> {
     Ok(out)
 }
 
-/// The archived spaces on the list.
-async fn archived(conn: &Connection) -> Result<Vec<String>, AppError> {
-    let mut rows = conn
-        .query(
-            "SELECT DISTINCT s.id FROM open_window w \
-             JOIN space s ON s.id = w.space_id \
-             WHERE s.archived_at IS NOT NULL",
-            (),
-        )
-        .await
-        .map_err(AppError::db)?;
+/// Those of `space_ids` that are archived.
+async fn archived(conn: &Connection, space_ids: Vec<String>) -> Result<Vec<String>, AppError> {
     let mut out = Vec::new();
-    while let Some(row) = rows.next().await.map_err(AppError::db)? {
-        out.push(row.get::<String>(0).map_err(AppError::db)?);
+    for id in space_ids {
+        let mut rows = conn
+            .query(
+                "SELECT 1 FROM space WHERE id = ?1 AND archived_at IS NOT NULL",
+                (Value::Text(id.clone()),),
+            )
+            .await
+            .map_err(AppError::db)?;
+        if rows.next().await.map_err(AppError::db)?.is_some() {
+            out.push(id);
+        }
     }
     Ok(out)
 }
@@ -235,11 +235,11 @@ impl AppCore {
             .map_err(join_err)?
     }
 
-    /// The spaces on the saved list that have been archived since. Pure read.
-    pub async fn archived_open_windows(&self) -> Result<Vec<String>, AppError> {
+    /// Those of `space_ids` that are archived. Pure read.
+    pub async fn archived_among(&self, space_ids: Vec<String>) -> Result<Vec<String>, AppError> {
         let inner = self.inner.clone();
         self.runtime
-            .spawn(async move { archived(&inner.db_conn().await?).await })
+            .spawn(async move { archived(&inner.db_conn().await?, space_ids).await })
             .await
             .map_err(join_err)?
     }

@@ -360,7 +360,8 @@ fn going_away_again_at_once_keeps_the_draft_being_written(cx: &mut TestAppContex
     assert_eq!(aside[0].active_draft_id, draft);
 }
 
-/// The command line can archive a space while the app has no window.
+/// The command line can archive a space while the app has no window — even one
+/// whose window the stored list has yet to hear of.
 #[gpui::test]
 fn a_space_archived_in_the_background_is_not_reopened(cx: &mut TestAppContext) {
     let scene = scene(cx);
@@ -371,9 +372,8 @@ fn a_space_archived_in_the_background_is_not_reopened(cx: &mut TestAppContext) {
     wait_until(cx, "the space's row commits", |_| {
         scene.space_exists(&space)
     });
-    cx.executor().advance_clock(Duration::from_secs(1));
-    wait_until(cx, "the list is saved", |_| scene.saved().len() == 2);
     retire(cx);
+    assert!(scene.saved().is_empty(), "the list is not stored yet");
     scene
         .core
         .runtime()
@@ -408,6 +408,37 @@ fn saving_now_answers_for_everything_unsaved(cx: &mut TestAppContext) {
     });
     assert_eq!(scene.saved().len(), 1);
     assert_eq!(space_of(&scene.saved()[0]), space);
+}
+
+/// Text in a space that never reaches storage is an error, so that an update
+/// does not restart over it. Clearing the text leaves nothing to lose.
+#[gpui::test]
+fn text_whose_space_is_not_stored_is_not_called_saved(cx: &mut TestAppContext) {
+    let scene = scene(cx);
+    let drafts = scene.stores.drafts.clone();
+    let space = "no-such-space";
+    let answer = |cx: &mut TestAppContext| {
+        let saving = cx
+            .update(|cx| drafts.read(cx).save_all(cx))
+            .expect("something to save");
+        let mut saving = Box::pin(cx.update(|cx| cx.spawn(async move |_| saving.await)));
+        let mut answer = None;
+        wait_until(cx, "the save answers", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(60));
+            answer = futures_ready(&mut saving);
+            answer.is_some()
+        });
+        answer.unwrap()
+    };
+    let id = drafts
+        .update(cx, |d, cx| {
+            d.acquire(space, cx);
+            d.write_for_test(space, None, "The tide", cx)
+        })
+        .expect("a draft");
+    assert!(answer(cx).is_err());
+    drafts.update(cx, |d, cx| d.write_for_test(space, Some(&id), "", cx));
+    assert!(answer(cx).is_ok());
 }
 
 fn futures_ready<T: 'static>(task: &mut std::pin::Pin<Box<gpui::Task<T>>>) -> Option<T> {

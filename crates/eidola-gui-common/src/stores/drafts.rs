@@ -416,6 +416,9 @@ impl DraftsStore {
     /// Start saving everything unsaved, in every space, and answer with how it
     /// went. The saves are on their way when this returns: a caller that is
     /// quitting waits on the answer for as long as it can afford.
+    ///
+    /// Text on screen whose space still has no row when the tries run out is an
+    /// error: the screen holds the only copy.
     pub fn save_all(
         &self,
         cx: &gpui::App,
@@ -425,12 +428,20 @@ impl DraftsStore {
             .iter()
             .flat_map(|(id, space)| space.unsaved(id))
             .collect();
+        // A deletion has nothing to delete in a space that is not there, and
+        // with no window left such a space took its drafts with it.
+        let needed: Vec<String> = self
+            .spaces
+            .values()
+            .filter(|space| space.views > 0)
+            .flat_map(|space| space.drafts.iter().map(|d| d.id.clone()))
+            .collect();
         let core = self.app_core.clone().filter(|_| !writes.is_empty())?;
         let mut saves = bridge::save_drafts(core.clone(), writes.clone());
         let executor = cx.background_executor().clone();
         Some(async move {
             let mut missing = writes;
-            for _ in 0..MISSING_SPACE_TRIES {
+            for tries_left in (0..MISSING_SPACE_TRIES).rev() {
                 let mut landed = Vec::new();
                 for (id, _, saved) in settled(saves.await)? {
                     if saved? {
@@ -438,12 +449,17 @@ impl DraftsStore {
                     }
                 }
                 missing.retain(|w| !landed.contains(&w.id));
-                if missing.is_empty() {
+                if missing.is_empty() || tries_left == 0 {
                     break;
                 }
                 // A new space's own row is still on its way.
                 executor.timer(MISSING_SPACE_PAUSE).await;
                 saves = bridge::save_drafts(core.clone(), missing.clone());
+            }
+            if missing.iter().any(|w| needed.contains(&w.id)) {
+                return Err(AppError::Internal {
+                    message: "a draft was not saved: its space is not stored yet".into(),
+                });
             }
             Ok(())
         })
@@ -664,6 +680,20 @@ impl DraftsStore {
             .filter(|d| d.posting.is_none())
             .map(|d| (d.parent.as_ref().map(|p| p.to_string()), d.body.clone()))
             .collect()
+    }
+
+    /// Test seam: write `body` in a space's draft, as a window would. Answers
+    /// with the draft's id, or `None` when that ended it.
+    #[doc(hidden)]
+    pub fn write_for_test(
+        &mut self,
+        space_id: &str,
+        id: Option<&str>,
+        body: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        self.publish(space_id, id, None, body, &[], cx)
+            .map(|(id, _)| id)
     }
 
     /// Test seam: stand the space's failure line up without a failing disk.
