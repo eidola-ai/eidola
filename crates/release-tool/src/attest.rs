@@ -29,7 +29,12 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
+use crate::github;
 use eidola_app_core::trust_root;
+use zeroize::Zeroizing;
+
+mod resume;
+mod signing;
 
 pub struct Args {
     /// The attestant's checkout of the release's tag. The tool reads only
@@ -41,12 +46,13 @@ pub struct Args {
     /// Cosign `--key` value: a local PEM path, a PKCS#11 URI
     /// (`pkcs11:slot-id=...;object=...`), or any KMS URI cosign
     /// supports. Passed through to cosign verbatim.
-    pub cosign_key: String,
+    pub cosign_key: Option<String>,
     /// The attestant's ML-DSA-87 key file.
-    pub ml_dsa_key: PathBuf,
+    pub ml_dsa_key: Option<PathBuf>,
     pub attestant_id: String,
     pub attestant_name: String,
     pub jurisdiction: String,
+    pub resume: bool,
     /// Stop short of every act with an effect outside this machine:
     /// affirming, signing and uploading. What would have been signed is
     /// written under `target/attest-dry-run/<tag>/` instead.
@@ -55,7 +61,6 @@ pub struct Args {
 
 pub fn run(args: Args) -> Result<()> {
     require_tool("gh")?;
-    require_tool("cosign")?;
 
     validate_attestant_id(&args.attestant_id)?;
     if args.attestant_name.trim().is_empty() {
@@ -64,54 +69,10 @@ pub fn run(args: Args) -> Result<()> {
     if args.jurisdiction.trim().is_empty() {
         bail!("--jurisdiction must not be empty");
     }
-    if args.cosign_key.trim().is_empty() {
-        bail!("--cosign-key must not be empty (path to PEM, pkcs11: URI, or KMS URI)");
-    }
-    // Software-keyed cosign keys are passphrase-encrypted. PKCS#11 and
-    // KMS-backed keys don't use COSIGN_PASSWORD — the device prompts
-    // for its own PIN. We can't easily distinguish here, so we warn
-    // only when the path looks like a local file and the env var is
-    // unset.
-    if is_local_key_path(&args.cosign_key) && std::env::var("COSIGN_PASSWORD").is_err() {
-        bail!(
-            "--cosign-key looks like a local file but COSIGN_PASSWORD is not set. \
-             Local cosign keys are passphrase-encrypted; export COSIGN_PASSWORD \
-             (or empty string for a passphrase-less key) and retry."
-        );
-    }
-    // For a PKCS#11 key, cosign needs the PIN in COSIGN_PKCS11_PIN — its
-    // own interactive prompt is unreachable against a YubiKey (it dies in
-    // GetTokenInfo before prompting; see
-    // docs/contributing/release-attestant-yubikey.md). If the operator
-    // hasn't exported it, prompt once here (no echo) and set it so the
-    // child cosign processes — `cosign public-key` below and
-    // `cosign sign-blob` later — inherit it.
-    if args.cosign_key.starts_with("pkcs11:") && std::env::var_os("COSIGN_PKCS11_PIN").is_none() {
-        let pin = rpassword::prompt_password(
-            "Enter PIN for PKCS#11 attestant key (COSIGN_PKCS11_PIN, will not echo): ",
-        )
-        .context("reading the PKCS#11 PIN")?;
-        if pin.is_empty() {
-            bail!(
-                "no PIN entered. Export COSIGN_PKCS11_PIN or enter it at the prompt, then retry."
-            );
-        }
-        // SAFETY: single-threaded at this point; set before any cosign
-        // child process is spawned, so there is no concurrent env access.
-        unsafe { std::env::set_var("COSIGN_PKCS11_PIN", pin) };
-    }
-
-    let release_version = args
-        .tag
-        .strip_prefix('v')
-        .ok_or_else(|| anyhow::anyhow!("tag `{}` must start with `v`", args.tag))?
-        .to_string();
+    let release_version = crate::release::tag_version(&args.tag)?;
     // A pre-release is built and CI-signed like any tag, but no client ever
     // installs one (`previous.rs`), so nothing about it is ever attested.
-    let pre_release = !semver::Version::parse(&release_version)
-        .with_context(|| format!("tag `{}` is not a release version", args.tag))?
-        .pre
-        .is_empty();
+    let pre_release = !release_version.pre.is_empty();
     if pre_release && !args.dry_run {
         bail!(
             "`{}` is a pre-release: it is never attested or offered to clients. \
@@ -128,21 +89,13 @@ pub fn run(args: Args) -> Result<()> {
         &args.tag,
         Some(&args.release_checkout.join("artifact-manifest.json")),
     )?;
-    let git_commit = release.git_commit.clone();
-    let previous = release.fields.previous_release.clone();
-    let artifact_manifest_sha256 = release.manifest_sha256.clone();
-    let privacy_guarantees_doc_sha256 = release.fields.privacy_guarantees_sha256.clone();
-    println!();
-    println!(
-        "Confirm these commits are the ones `release-verify` showed. They are\n\
-         recorded verbatim in the signed attestation."
-    );
+    let git_commit = &release.git_commit;
+    let previous = &release.fields.previous_release;
+    let artifact_manifest_sha256 = &release.manifest_sha256;
+    if !args.resume {
+        println!("  Check both commits against `release-verify` before affirming the claims.");
+    }
 
-    // The templates this build carries are the ones the clients checking
-    // this release embed: they re-render every claim from their own copy
-    // and reject any mismatch.
-    let templates = eidola_attestation::load_from_str(trust_root::ATTESTATION_TEMPLATES_JSON)
-        .context("loading the attestation templates this build carries")?;
     // From the policy those clients hold to the one this release's own
     // clients embed, as its manifest records it.
     let transition = eidola_attestation::trust_shapes::ReleaseTransition {
@@ -151,7 +104,219 @@ pub fn run(args: Args) -> Result<()> {
         installed_policy_sha256: release.fields.update_policy_sha256.clone(),
     };
 
-    let spki_der = fetch_cosign_pubkey_spki_der(&args.cosign_key)?;
+    // The statement every release signer signs, in the release schema the
+    // clients checking this release read.
+    if !trust_root::SUPPORTED_RELEASE_SCHEMA_VERSIONS
+        .contains(&eidola_attestation::update_policy::RELEASE_SCHEMA)
+    {
+        bail!(
+            "release schema {} is not one the clients checking {} accept",
+            eidola_attestation::update_policy::RELEASE_SCHEMA,
+            args.tag
+        );
+    }
+    let statement = eidola_attestation::update_policy::statement(
+        &eidola_attestation::update_policy::StatementFields {
+            schema_version: eidola_attestation::update_policy::RELEASE_SCHEMA,
+            version: &release_version.to_string(),
+            git_tag: &args.tag,
+            git_commit,
+            previous_release: previous,
+            transition: &transition,
+        },
+    )?;
+    let tmp = tempfile::tempdir().context("creating tempdir")?;
+    let statement_path = tmp.path().join("release-statement.json");
+    fs::write(&statement_path, &statement)?;
+
+    // Both paths check the same release fields as the updater. Only publish
+    // can fill in the timestamp and asset references.
+    let index = eidola_attestation::ReleaseIndex {
+        schema_version: eidola_attestation::update_policy::RELEASE_SCHEMA,
+        version: release_version.to_string(),
+        git_commit: git_commit.clone(),
+        git_tag: args.tag.clone(),
+        released_at: String::new(),
+        previous_release: previous.clone(),
+        artifact_manifest: eidola_attestation::trust_shapes::ArtifactManifestRef {
+            url: String::new(),
+            sigstore_bundle_url: String::new(),
+        },
+        human_attestations: Vec::new(),
+        transition: Some(transition.clone()),
+        release_signatures: None,
+        artifacts: None,
+        apple_signature_bundle: None,
+        apple_shipped_artifact: None,
+    };
+    let prior_fingerprint = if args.resume {
+        match resume::check(&args, &release, &index, &statement)? {
+            resume::State::Complete => return Ok(()),
+            resume::State::Pending(fingerprint) => Some(fingerprint),
+        }
+    } else {
+        if !args.dry_run {
+            resume::require_fresh(
+                &github::list_assets(&args.repo, &args.tag)?,
+                &args.attestant_id,
+            )?;
+        }
+        None
+    };
+
+    // A resumed dry run must work without a token or access to either key.
+    let signer = if args.resume && args.dry_run {
+        None
+    } else {
+        let signer = open_signer(&args)?;
+        if let Some(fingerprint) = prior_fingerprint {
+            if fingerprint != signer.attestant.ecdsa_p384_fingerprint() {
+                bail!("the uploaded attestation belongs to a different signing pair");
+            }
+        } else {
+            let paths = attest_claims(&args, &release, index, &signer, tmp.path())?;
+            if !args.dry_run {
+                println!("\n== Uploading the attestation and signatures ==");
+                let files = paths.each_ref().map(|p| p.as_path());
+                if let Err(error) = github::upload_new(&args.repo, &args.tag, &files) {
+                    return Err(save_upload(error, tmp));
+                }
+            }
+        }
+        Some(signer)
+    };
+
+    println!("\n== Release transition ==");
+    match previous {
+        Some(p) => println!("  v{} → {}", p.version, args.tag),
+        None => println!("  {} starts the chain", args.tag),
+    }
+    if transition.required_policy_sha256 == transition.installed_policy_sha256 {
+        println!("  Policy unchanged. No checkpoint required.");
+    } else {
+        println!("  Checkpoint required");
+        println!("  required policy:  {}", transition.required_policy_sha256);
+        println!("  installed policy: {}", transition.installed_policy_sha256);
+    }
+    println!("  statement sha256: {}\n", sha256_hex(&statement));
+    affirm(
+        args.dry_run,
+        "Type 'yes' to authorize this release transition",
+    )?;
+    if !args.dry_run {
+        let signer = signer.context("missing release signer")?;
+        let [bundle, signature] = resume::signature_names(&args.attestant_id);
+        let signature_path = tmp.path().join(bundle);
+        let ml_dsa_signature_path = tmp.path().join(signature);
+        sign_both(
+            &signer,
+            &statement,
+            eidola_attestation::attestant_keys::RELEASE_STATEMENT_CONTEXT,
+            &statement_path,
+            &signature_path,
+            &ml_dsa_signature_path,
+        )
+        .context("Release signing failed. The uploaded attestation can be reused with --resume.")?;
+        println!("\n== Uploading the release signatures ==");
+        let files = [signature_path.as_path(), ml_dsa_signature_path.as_path()];
+        if let Err(error) = github::upload_new(&args.repo, &args.tag, &files) {
+            return Err(save_upload(error, tmp));
+        }
+    }
+
+    if args.dry_run {
+        let mut out = args
+            .release_checkout
+            .join("target/attest-dry-run")
+            .join(&args.tag);
+        if args.resume {
+            out.push("resume");
+        }
+        fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
+        for entry in fs::read_dir(tmp.path())? {
+            let path = entry?.path();
+            if path.is_file() {
+                fs::copy(&path, out.join(path.file_name().unwrap()))
+                    .with_context(|| format!("copying {}", path.display()))?;
+            }
+        }
+        println!();
+        println!(
+            "Dry run of {} complete: nothing was signed or uploaded. What would have been \
+             signed is in {}.",
+            args.tag,
+            out.display()
+        );
+        return Ok(());
+    }
+
+    println!("\n✓ {} attested by {}.", args.tag, args.attestant_id);
+    println!(
+        "  Clients receive it after `release-tool publish {}` publishes release.json.",
+        args.tag
+    );
+    Ok(())
+}
+
+fn save_upload(error: anyhow::Error, tmp: tempfile::TempDir) -> anyhow::Error {
+    error.context(format!(
+        "Verified files kept in {}. Check which files uploaded before retrying.",
+        tmp.keep().display()
+    ))
+}
+
+struct Signer<'a> {
+    cosign_key: &'a str,
+    pin: Option<Zeroizing<String>>,
+    ml_dsa: crate::ml_dsa_key::MlDsaSigner,
+    attestant: eidola_attestation::attestant_keys::AttestantKeys,
+}
+
+fn open_signer(args: &Args) -> Result<Signer<'_>> {
+    require_tool("cosign")?;
+    let cosign_key = args
+        .cosign_key
+        .as_deref()
+        .context("signing requires --cosign-key or EIDOLA_ATTESTANT_COSIGN_KEY")?;
+    let ml_dsa_key = args
+        .ml_dsa_key
+        .as_deref()
+        .context("signing requires --ml-dsa-key or EIDOLA_ATTESTANT_ML_DSA_KEY")?;
+    if cosign_key.trim().is_empty() {
+        bail!("--cosign-key must not be empty (path to PEM, pkcs11: URI, or KMS URI)");
+    }
+    // Software-keyed cosign keys are passphrase-encrypted. PKCS#11 and
+    // KMS-backed keys don't use COSIGN_PASSWORD — the device prompts
+    // for its own PIN. We can't easily distinguish here, so we warn
+    // only when the path looks like a local file and the env var is
+    // unset.
+    if is_local_key_path(cosign_key) && std::env::var("COSIGN_PASSWORD").is_err() {
+        bail!(
+            "--cosign-key looks like a local file but COSIGN_PASSWORD is not set. \
+             Local cosign keys are passphrase-encrypted; export COSIGN_PASSWORD \
+             (or empty string for a passphrase-less key) and retry."
+        );
+    }
+    println!("\n== Signing keys ==");
+    // Keep prompted PINs out of the parent process environment and GitHub
+    // subprocesses. Each cosign operation opens its own token session.
+    let pin = if cosign_key.starts_with("pkcs11:")
+        && std::env::var_os("COSIGN_PKCS11_PIN").is_none()
+    {
+        let pin = Zeroizing::new(
+            rpassword::prompt_password("> PKCS#11 PIN (hidden): ")
+                .context("reading the PKCS#11 PIN")?,
+        );
+        if pin.is_empty() {
+            bail!(
+                "no PIN entered. Export COSIGN_PKCS11_PIN or enter it at the prompt, then retry."
+            );
+        }
+        Some(pin)
+    } else {
+        None
+    };
+    let spki_der = fetch_cosign_pubkey_spki_der(cosign_key, pin.as_deref().map(String::as_str))?;
     let key_fingerprint_sha256 = sha256_hex(&spki_der);
 
     // Pre-flight: cosign would sign with any key it can reach, so refuse
@@ -159,16 +324,15 @@ pub fn run(args: Args) -> Result<()> {
     // uses, before a release no client accepts can be published.
     let algorithm =
         eidola_app_core::updater::human_attestation::classify_attestant_spki_algorithm(&spki_der)
-            .with_context(|| format!("the public key for `--cosign-key {}`", args.cosign_key))?;
+            .with_context(|| format!("the public key for `--cosign-key {cosign_key}`"))?;
     if algorithm != eidola_app_core::updater::human_attestation::AttestantKeyAlgorithm::EcdsaP384 {
         bail!(
             "`--cosign-key {}` is {}, but the cosign-signed half of an attestant is ECDSA-P384",
-            args.cosign_key,
+            cosign_key,
             algorithm.name()
         );
     }
-    println!();
-    println!("  ECDSA-P384 attestant key, sha256 SPKI fingerprint: {key_fingerprint_sha256}");
+    println!("  ECDSA-P384 SPKI sha256: {key_fingerprint_sha256}");
 
     // Both keys must be one attestant the clients checking this release
     // hold, which are the attestants this build carries. An attestant a
@@ -185,28 +349,66 @@ pub fn run(args: Args) -> Result<()> {
                 crate::release::OWN_VERSION
             )
         })?;
-    let ml_dsa_file = fs::read_to_string(&args.ml_dsa_key)
-        .with_context(|| format!("reading {}", args.ml_dsa_key.display()))?;
+    let ml_dsa_file = signing::read_key_file(
+        ml_dsa_key,
+        args.dry_run,
+        &mut io::stdin().lock(),
+        &mut io::stderr(),
+    )?;
     if crate::ml_dsa_key::public_key(&ml_dsa_file)? != attestant.ml_dsa_87_spki_der() {
         bail!(
             "{} is not the ML-DSA-87 key pinned beside ECDSA-P384 key `{key_fingerprint_sha256}` \
              (pinned ML-DSA-87 fingerprint `{}`)",
-            args.ml_dsa_key.display(),
+            ml_dsa_key.display(),
             attestant.ml_dsa_87_fingerprint()
         );
     }
-    let ml_dsa = crate::ml_dsa_key::unseal_interactively(&args.ml_dsa_key)?;
+    let ml_dsa = crate::ml_dsa_key::unseal_interactively(ml_dsa_key, &ml_dsa_file)?;
     if ml_dsa.spki_der() != attestant.ml_dsa_87_spki_der() {
         bail!(
             "{} unsealed to a key other than the pinned one",
-            args.ml_dsa_key.display()
+            ml_dsa_key.display()
         );
     }
     println!(
-        "  ML-DSA-87 attestant key, sha256 SPKI fingerprint: {}",
+        "  ML-DSA-87 SPKI sha256: {}",
         attestant.ml_dsa_87_fingerprint()
     );
+    if !args.dry_run {
+        println!("  Key unlocked. You can remove the ML-DSA media if it is separate.");
+        println!("\n== Sigstore notice ==");
+        println!("  Cosign uses --yes. Signing accepts the Sigstore terms and logs the");
+        println!("  signature permanently in public Rekor. Submit only your own personal data.");
+        println!("  https://lfprojects.org/policies/hosted-project-tools-terms-of-use/");
+        println!("  https://lfprojects.org/policies/hosted-project-tools-immutable-records/");
+    }
 
+    Ok(Signer {
+        cosign_key,
+        pin,
+        ml_dsa,
+        attestant,
+    })
+}
+
+fn attest_claims(
+    args: &Args,
+    release: &crate::release::Release,
+    mut index: eidola_attestation::ReleaseIndex,
+    signer: &Signer<'_>,
+    dir: &Path,
+) -> Result<[PathBuf; 3]> {
+    let release_version = &index.version;
+    let git_commit = &release.git_commit;
+    let previous = &release.fields.previous_release;
+    let artifact_manifest_sha256 = &release.manifest_sha256;
+    let privacy_guarantees_doc_sha256 = &release.fields.privacy_guarantees_sha256;
+    let key_fingerprint_sha256 = signer.attestant.ecdsa_p384_fingerprint();
+    // The templates this build carries are the ones the clients checking
+    // this release embed: they re-render every claim from their own copy
+    // and reject any mismatch.
+    let templates = eidola_attestation::load_from_str(trust_root::ATTESTATION_TEMPLATES_JSON)
+        .context("loading the attestation templates this build carries")?;
     let attested_at = rfc3339_seconds_utc(time::OffsetDateTime::now_utc())?;
 
     // Build the bare attestation skeleton. We splice in attestant_statement
@@ -232,7 +434,7 @@ pub fn run(args: Args) -> Result<()> {
         },
         "attested_at": attested_at,
     });
-    if let Some(previous) = &previous {
+    if let Some(previous) = previous {
         attestation["previous_release_git_commit"] = previous.git_commit.clone().into();
     }
 
@@ -247,8 +449,7 @@ pub fn run(args: Args) -> Result<()> {
     )
     .context("rendering attestant_statement_template")?;
 
-    println!();
-    println!("=== Attestant statement ===");
+    println!("\n== Attestant statement ==");
     print_quoted(&preamble);
     println!();
     affirm(
@@ -261,8 +462,7 @@ pub fn run(args: Args) -> Result<()> {
         // The first release has no previous release, so it makes no claim
         // that speaks of one.
         if previous.is_none() && !eidola_attestation::made_by_first_release(claim_id)? {
-            println!();
-            println!("=== Claim: {claim_id} ===");
+            println!("\n== Claim: {claim_id} ==");
             println!("    (not made: {} has no previous release)", args.tag);
             continue;
         }
@@ -270,8 +470,7 @@ pub fn run(args: Args) -> Result<()> {
             eidola_attestation::render(&claim.template, &claim.sources, &roots)
                 .with_context(|| format!("rendering claim `{claim_id}`"))?;
 
-        println!();
-        println!("=== Claim: {claim_id} ===");
+        println!("\n== Claim: {claim_id} ==");
         print_quoted(&rendered);
         println!();
         affirm(args.dry_run, &format!("Type 'yes' to affirm `{claim_id}`"))?;
@@ -304,43 +503,17 @@ pub fn run(args: Args) -> Result<()> {
         .unwrap()
         .insert("claims".to_string(), serde_json::Value::Object(claims_json));
 
-    let attestation_filename = format!("attestation-{}.json", args.attestant_id);
-    let bundle_filename = format!("attestation-{}.bundle.json", args.attestant_id);
-    let attestation_ml_dsa_filename = format!("attestation-{}.ml-dsa-87.sig", args.attestant_id);
-
-    let tmp = tempfile::tempdir().context("creating tempdir")?;
-    let attestation_path = tmp.path().join(&attestation_filename);
-    let bundle_path = tmp.path().join(&bundle_filename);
-    let attestation_ml_dsa_path = tmp.path().join(&attestation_ml_dsa_filename);
+    let paths = resume::attestation_names(&args.attestant_id).map(|name| dir.join(name));
+    let [attestation_path, bundle_path, attestation_ml_dsa_path] = &paths;
 
     // Pretty-printed canonical form with a trailing newline. The signature
     // is over these exact bytes; the verifier downloads these bytes and
     // re-hashes them, so any drift breaks verification.
     let serialized = serde_json::to_string_pretty(&attestation)? + "\n";
-    fs::write(&attestation_path, serialized.as_bytes())
+    fs::write(attestation_path, serialized.as_bytes())
         .with_context(|| format!("writing {}", attestation_path.display()))?;
 
-    // Held to what the clients checking this release will hold it to before
-    // anything is signed. The release index carries what an attestation
-    // binds to; publish fills in the rest, which this check never reads.
-    let index = eidola_attestation::ReleaseIndex {
-        schema_version: eidola_attestation::update_policy::RELEASE_SCHEMA,
-        version: release_version.clone(),
-        git_commit: git_commit.clone(),
-        git_tag: args.tag.clone(),
-        released_at: attested_at.clone(),
-        previous_release: previous.clone(),
-        artifact_manifest: eidola_attestation::trust_shapes::ArtifactManifestRef {
-            url: String::new(),
-            sigstore_bundle_url: String::new(),
-        },
-        human_attestations: Vec::new(),
-        transition: Some(transition.clone()),
-        release_signatures: None,
-        artifacts: None,
-        apple_signature_bundle: None,
-        apple_shipped_artifact: None,
-    };
+    index.released_at = attested_at;
     eidola_app_core::updater::human_attestation::check_attestation_content(
         serialized.as_bytes(),
         &index,
@@ -352,125 +525,16 @@ pub fn run(args: Args) -> Result<()> {
     println!("  ✓ the attestation's content verifies as clients verify it");
 
     if !args.dry_run {
-        println!();
-        println!("=== Signing (ECDSA-P384 via cosign, logged in Rekor; ML-DSA-87) ===");
         sign_both(
-            &args.cosign_key,
-            &ml_dsa,
-            &attestant,
+            signer,
             serialized.as_bytes(),
             eidola_attestation::attestant_keys::ATTESTATION_CONTEXT,
-            &attestation_path,
-            &bundle_path,
-            &attestation_ml_dsa_path,
-        )?;
-
-        println!();
-        println!("=== Uploading the attestation and its signatures to the release ===");
-        crate::github::upload(
-            &args.repo,
-            &args.tag,
-            &[&attestation_path, &bundle_path, &attestation_ml_dsa_path],
+            attestation_path,
+            bundle_path,
+            attestation_ml_dsa_path,
         )?;
     }
-
-    // The statement every release signer signs, in the release schema the
-    // clients checking this release read.
-    if !trust_root::SUPPORTED_RELEASE_SCHEMA_VERSIONS
-        .contains(&eidola_attestation::update_policy::RELEASE_SCHEMA)
-    {
-        bail!(
-            "release schema {} is not one the clients checking {} accept",
-            eidola_attestation::update_policy::RELEASE_SCHEMA,
-            args.tag
-        );
-    }
-    let statement = eidola_attestation::update_policy::statement(
-        &eidola_attestation::update_policy::StatementFields {
-            schema_version: eidola_attestation::update_policy::RELEASE_SCHEMA,
-            version: &release_version,
-            git_tag: &args.tag,
-            git_commit: &git_commit,
-            previous_release: &previous,
-            transition: &transition,
-        },
-    )?;
-    let signature_name = format!("release-{}.bundle.json", args.attestant_id);
-    let ml_dsa_signature_name = format!("release-{}.ml-dsa-87.sig", args.attestant_id);
-    let statement_path = tmp.path().join("release-statement.json");
-    let signature_path = tmp.path().join(&signature_name);
-    let ml_dsa_signature_path = tmp.path().join(&ml_dsa_signature_name);
-    fs::write(&statement_path, &statement)?;
-    println!();
-    println!("=== Release transition ===");
-    match &previous {
-        Some(p) => println!("  predecessor: v{}", p.version),
-        None => println!("  predecessor: none"),
-    }
-    println!(
-        "  required update policy: {}",
-        transition.required_policy_sha256
-    );
-    println!(
-        "  installed update policy: {}",
-        transition.installed_policy_sha256
-    );
-    println!(
-        "  checkpoint: {}",
-        transition.required_policy_sha256 != transition.installed_policy_sha256
-    );
-    affirm(
-        args.dry_run,
-        "Type 'yes' to authorize this release transition",
-    )?;
-    if !args.dry_run {
-        sign_both(
-            &args.cosign_key,
-            &ml_dsa,
-            &attestant,
-            &statement,
-            eidola_attestation::attestant_keys::RELEASE_STATEMENT_CONTEXT,
-            &statement_path,
-            &signature_path,
-            &ml_dsa_signature_path,
-        )?;
-        crate::github::upload(
-            &args.repo,
-            &args.tag,
-            &[&signature_path, &ml_dsa_signature_path],
-        )?;
-    }
-
-    if args.dry_run {
-        let out = args
-            .release_checkout
-            .join("target/attest-dry-run")
-            .join(&args.tag);
-        fs::create_dir_all(&out).with_context(|| format!("creating {}", out.display()))?;
-        for entry in fs::read_dir(tmp.path())? {
-            let path = entry?.path();
-            if path.is_file() {
-                fs::copy(&path, out.join(path.file_name().unwrap()))
-                    .with_context(|| format!("copying {}", path.display()))?;
-            }
-        }
-        println!();
-        println!(
-            "Dry run of {} complete: nothing was signed or uploaded. What would have been \
-             signed is in {}.",
-            args.tag,
-            out.display()
-        );
-        return Ok(());
-    }
-
-    println!();
-    println!(
-        "{} attested by {}. It reaches clients once `release-tool publish {}` has collected \
-         enough attestations and published release.json.",
-        args.tag, args.attestant_id, args.tag
-    );
-    Ok(())
+    Ok(paths)
 }
 
 fn require_tool(name: &str) -> Result<()> {
@@ -509,11 +573,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Extract the public key for `cosign_key` via `cosign public-key
-/// --key <ref>` and return the PKIX SubjectPublicKeyInfo DER bytes, which
-/// callers classify and match against the pinned attestants.
-fn fetch_cosign_pubkey_spki_der(cosign_key: &str) -> Result<Vec<u8>> {
-    let out = Command::new("cosign")
+fn cosign_command(pin: Option<&str>) -> Command {
+    let mut cmd = Command::new("cosign");
+    if let Some(pin) = pin {
+        cmd.env("COSIGN_PKCS11_PIN", pin);
+    }
+    cmd
+}
+
+/// Return the PKIX SubjectPublicKeyInfo DER bytes for the configured key.
+fn fetch_cosign_pubkey_spki_der(cosign_key: &str, pin: Option<&str>) -> Result<Vec<u8>> {
+    let out = cosign_command(pin)
         .args(["public-key", "--key", cosign_key])
         .output()
         .context("running `cosign public-key --key <ref>`")?;
@@ -560,64 +630,20 @@ fn is_local_key_path(cosign_key: &str) -> bool {
     )
 }
 
-/// Run `cosign sign-blob` against `attestation_path`, writing the
-/// Sigstore Bundle v0.3 to `bundle_path`. cosign handles hashing the blob
-/// (SHA-384 for a P-384 key), the signature, Rekor upload, and bundle
-/// serialization in one shot. `--yes` skips the confirmation prompt; the engineer has
-/// already affirmed every claim before we get here.
-///
-/// For a `pkcs11:` key, `COSIGN_PKCS11_IGNORE_CERTIFICATE` keeps cosign from
-/// embedding the token's self-signed slot certificate: the verifier pins the
-/// attestant's public key and accepts only a bundle whose verification
-/// material is that key, not a certificate.
-fn cosign_sign_blob(cosign_key: &str, attestation_path: &Path, bundle_path: &Path) -> Result<()> {
-    let mut cosign = Command::new("cosign");
-    if cosign_key.starts_with("pkcs11:") {
-        cosign.env("COSIGN_PKCS11_IGNORE_CERTIFICATE", "1");
-    }
-    let status = cosign
-        .args([
-            "sign-blob",
-            "--yes",
-            "--key",
-            cosign_key,
-            "--bundle",
-            bundle_path.to_str().unwrap(),
-            attestation_path.to_str().unwrap(),
-        ])
-        .status()
-        .context("running `cosign sign-blob`")?;
-    if !status.success() {
-        bail!(
-            "`cosign sign-blob` failed; ensure the cosign key reference `{}` is reachable and \
-             COSIGN_PASSWORD / device PIN is correct",
-            cosign_key
-        );
-    }
-    Ok(())
-}
-
 /// Sign `statement` (already written at `statement_path`) with both of an
 /// attestant's keys, and verify the pair before it can be published exactly
 /// as every client will: the cosign bundle (P-384 over SHA-384 of exactly
 /// these bytes, logged in a Rekor the embedded trust root pins, in the shape
 /// the updater reads) and the ML-DSA-87 signature under `context`.
-#[allow(clippy::too_many_arguments)]
 fn sign_both(
-    cosign_key: &str,
-    ml_dsa: &crate::ml_dsa_key::MlDsaSigner,
-    attestant: &eidola_attestation::attestant_keys::AttestantKeys,
+    signer: &Signer<'_>,
     statement: &[u8],
     context: &[u8],
     statement_path: &Path,
     bundle_path: &Path,
     ml_dsa_path: &Path,
 ) -> Result<()> {
-    if fs::read(statement_path)? != statement {
-        bail!("{} changed before signing", statement_path.display());
-    }
-    cosign_sign_blob(cosign_key, statement_path, bundle_path)?;
-    let signature = ml_dsa.sign(statement, context)?;
+    let signature = signing::sign(signer, statement, context, statement_path, bundle_path)?;
     let bundle = fs::read(bundle_path)?;
     let trust = eidola_app_core::updater::trust::load()?;
     let (_, log_index) = eidola_app_core::updater::human_attestation::verify_signed_blob(
@@ -626,15 +652,14 @@ fn sign_both(
         &signature,
         context,
         &trust,
-        std::slice::from_ref(attestant),
+        std::slice::from_ref(&signer.attestant),
     )
     .context(
         "the new signatures do not verify as clients will verify them. cosign must sign a \
          P-384 key over SHA-384 (cosign v3 does; v2 signs SHA-256) and log a hashedrekord \
          0.0.1 entry with an inclusion promise",
     )?;
-    println!("  ✓ ECDSA-P384 signature, rekor log_index = {log_index}");
-    println!("      https://search.sigstore.dev/?logIndex={log_index}");
+    println!("  ✓ ECDSA-P384 · https://search.sigstore.dev/?logIndex={log_index}");
     fs::write(ml_dsa_path, &signature)
         .with_context(|| format!("writing {}", ml_dsa_path.display()))?;
     println!("  ✓ ML-DSA-87 signature ({} bytes)", signature.len());
@@ -657,7 +682,7 @@ fn affirm(dry_run: bool, prompt: &str) -> Result<()> {
 }
 
 fn affirm_or_abort(prompt: &str) -> Result<()> {
-    print!("{prompt}: ");
+    print!("> {prompt}: ");
     io::stdout().flush()?;
     let mut input = String::new();
     io::stdin()
@@ -667,10 +692,7 @@ fn affirm_or_abort(prompt: &str) -> Result<()> {
     if input.trim() == "yes" {
         Ok(())
     } else {
-        bail!(
-            "attestation aborted (got `{}`, expected `yes`)",
-            input.trim()
-        );
+        bail!("attestation aborted (expected `yes`)");
     }
 }
 
