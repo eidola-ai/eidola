@@ -1870,6 +1870,7 @@ fn agent_participant(id: &str, label: &str) -> eidola_app_core::ParticipantInfo 
         system_prompt: None,
         notify_policy: "human".into(),
         role: "member".into(),
+        seed: None,
         reference: None,
         reasoning_effort: None,
     }
@@ -1890,6 +1891,7 @@ fn inspector_participants() -> (String, Vec<eidola_app_core::ParticipantInfo>) {
         system_prompt: None,
         notify_policy: "explicit".into(),
         role: "member".into(),
+        seed: None,
         reference: None,
         reasoning_effort: None,
     };

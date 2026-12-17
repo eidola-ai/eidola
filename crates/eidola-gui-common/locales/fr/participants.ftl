@@ -25,3 +25,9 @@ participants-reasoning-low = Faible
 participants-reasoning-medium = Moyen
 participants-reasoning-high = Élevé
 participants-reasoning-extra-high = Très élevé
+
+participants-seed-label = Graine
+participants-seed-placeholder = Aléatoire
+participants-seed-help = Avec une graine, cet agent donne la même réponse à la même conversation avec le même modèle : régénérer la répète. Laissez le champ vide pour une nouvelle réponse à chaque fois.
+participants-seed-invalid = Une graine est un nombre entier de 0 à { $max }.
+participants-seed-shared = Tous les espaces où se trouve cet agent partagent sa graine : modifiez-la en modifiant le participant partagé.

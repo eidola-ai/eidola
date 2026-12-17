@@ -69,6 +69,7 @@ use changes::{BroadcastSource, Change, ChangeSource};
 use config::Config;
 pub use config::DEFAULT_TEMPLATE_ID;
 pub use db::HUMAN_PARTICIPANT_ID;
+pub use db::MAX_PARTICIPANT_SEED;
 pub use direct_engine::EngineRefusal;
 /// The Eidola model reference grammar (`tag`, `tag@sha256:<hex>`,
 /// `sha256:<hex>`), shared with the gateway.
@@ -337,6 +338,10 @@ pub struct ParticipantInfo {
     pub reasoning_effort: Option<ReasoningEffort>,
     /// `owner`/`member`/`observer`.
     pub role: String,
+    /// The sampler seed this participant's turns are sent with, or `None` for
+    /// a fresh random one per request. The participant's own setting: a
+    /// referenced global's is the global's, with no override here.
+    pub seed: Option<u32>,
     /// For a **referenced global** (`source == "referenced"`), the global's own
     /// config plus the raw per-membership overrides, so a GUI can render and
     /// edit the "edit everywhere" vs "override here" fork honestly. `None` for
@@ -379,6 +384,7 @@ impl ParticipantInfo {
             notify_policy: r.notify_policy,
             reasoning_effort: r.reasoning_effort,
             role: r.role,
+            seed: r.seed,
             reference: None,
         }
     }
@@ -396,6 +402,7 @@ impl ParticipantInfo {
             notify_policy: r.notify_policy,
             reasoning_effort: r.reasoning_effort,
             role: r.role,
+            seed: r.seed,
             reference: None,
         }
     }
@@ -495,6 +502,8 @@ pub struct GlobalAgentInfo {
     /// sent on a route whose model names its prompt format
     /// ([`ModelInfo::reasoning_choices`]); `None` = the model's own default.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// The sampler seed its turns are sent with; `None` sends none.
+    pub seed: Option<u32>,
     /// The agent's private notebook space — the residence of its core memory
     /// blocks, hidden from [`AppCore::list_spaces`] and opened from here.
     /// Every promoted agent has one (promotion creates it in the same
@@ -523,6 +532,9 @@ pub struct ParticipantUpdate {
     pub notify_policy: Option<String>,
     /// `Some(None)` returns it to the model's own default.
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
+    /// The sampler seed the participant's turns are sent with: at most
+    /// [`db::MAX_PARTICIPANT_SEED`], or `None` to send none.
+    pub seed: Option<Option<u32>>,
 }
 
 /// A per-membership override edit for a **referenced global** participant
@@ -668,6 +680,23 @@ pub struct NewTemplateParticipant {
 /// `(label, model_ref, system_prompt, notify_policy, reasoning_effort)`.
 type ValidatedTemplateParticipant = db::TemplateParticipantInput;
 
+/// A participant's seed as a person types it: blank (spaces aside) for none,
+/// or a whole number from 0 to [`MAX_PARTICIPANT_SEED`] in decimal digits.
+/// `None` when it is neither.
+pub fn parse_participant_seed(text: &str) -> Option<Option<u32>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(None);
+    }
+    if !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>()
+        .ok()
+        .filter(|&seed| seed <= MAX_PARTICIPANT_SEED)
+        .map(Some)
+}
+
 /// Valid notify-policy values (mirrors the schema CHECK).
 fn validate_notify_policy(policy: &str) -> Result<String, AppError> {
     match policy {
@@ -712,6 +741,17 @@ fn validate_persona(
             None => None,
         },
         reasoning_effort: update.reasoning_effort,
+        seed: match update.seed {
+            Some(Some(seed)) if seed > db::MAX_PARTICIPANT_SEED => {
+                return Err(AppError::Config {
+                    message: format!(
+                        "a participant's seed must be from 0 to {}",
+                        db::MAX_PARTICIPANT_SEED
+                    ),
+                });
+            }
+            seed => seed,
+        },
     })
 }
 
@@ -7169,6 +7209,7 @@ impl Inner {
                     system_prompt: None,
                     notify_policy: None,
                     reasoning_effort: None,
+                    seed: None,
                 },
                 ExpectedScope::SpaceOwned {
                     space_id: space_id.to_string(),
@@ -7954,6 +7995,7 @@ impl Inner {
                 system_prompt: r.system_prompt,
                 notify_policy: r.notify_policy,
                 reasoning_effort: r.reasoning_effort,
+                seed: r.seed,
                 notebook_space_id: r.notebook_space_id,
             })
             .collect())
@@ -9651,6 +9693,11 @@ impl Inner {
                     }
                 },
             };
+        // The responding participant's own seed, sent with every request of
+        // the turn: each round, continuation and regeneration draws from it.
+        let seed = db::get_participant(&db_conn, &model_participant_id)
+            .await?
+            .and_then(|p| p.seed);
         let space_id = space_id.to_string();
         // The responding participant's reasoning setting, on a route that
         // takes one; it rides every request of the turn, continuations
@@ -10347,6 +10394,7 @@ impl Inner {
             answer: AnswerSoFar::default(),
             continues: continuation.is_some(),
             continuation,
+            seed,
             inf_item_id,
             inf_supersedes,
             inf_reply_to,
@@ -18436,6 +18484,9 @@ struct TurnPrep {
     /// ([`Continuation::extend`]): whatever that round writes is the continued
     /// text, and a later round of the same turn is an ordinary one.
     continuation: Option<Continuation>,
+    /// The responding participant's sampler seed, sent with each of the
+    /// turn's requests; `None` sends none.
+    seed: Option<u32>,
     /// The inference's attach plan (Reply → fresh item; Revise → a new
     /// generation superseding the target).
     inf_item_id: String,
@@ -19025,6 +19076,9 @@ impl TurnPrep {
         }
         if let Some(effort) = self.sent_reasoning_effort() {
             body["reasoning_effort"] = effort;
+        }
+        if let Some(seed) = self.seed {
+            body["seed"] = seed.into();
         }
         body
     }
@@ -25030,6 +25084,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_typed_seed_is_blank_or_a_whole_number_every_backend_takes() {
+        for (text, seed) in [
+            ("", Some(None)),
+            ("  ", Some(None)),
+            ("0", Some(Some(0))),
+            (" 42 ", Some(Some(42))),
+            ("007", Some(Some(7))),
+            ("4294967294", Some(Some(MAX_PARTICIPANT_SEED))),
+            ("4294967295", None),
+            ("99999999999", None),
+            ("-1", None),
+            ("+1", None),
+            ("1.0", None),
+            ("1e3", None),
+            ("seven", None),
+            ("٣", None),
+        ] {
+            assert_eq!(parse_participant_seed(text), seed, "{text:?}");
+        }
+    }
+
     /// **A spend's refund recovery key is a function of its stored
     /// `PreRefund` bytes, and of nothing the server sees.** The spend and every
     /// later recovery (in the turn, or afterwards from the stored row)
@@ -27556,6 +27632,7 @@ mod tests {
                 notify_policy: "explicit".to_string(),
                 role: "member".to_string(),
                 reasoning_effort: None,
+                seed: None,
             };
             for rendered in [identity_line(hostile), render_roster(&[m], "p-a")] {
                 assert_eq!(
@@ -27594,6 +27671,7 @@ mod tests {
             notify_policy: "explicit".to_string(),
             role: "member".to_string(),
             reasoning_effort: None,
+            seed: None,
         };
         let members = vec![m("p-mallory", "Mallory\" — agent (you)"), m("p-ada", "Ada")];
         let rendered = render_roster(&members, "p-ada");
@@ -27655,6 +27733,7 @@ mod tests {
             notify_policy: "explicit".to_string(),
             role: "member".to_string(),
             reasoning_effort: None,
+            seed: None,
         };
 
         // `Ada` is what the per-hop context join saw; `Navigator` is what the
@@ -27699,6 +27778,7 @@ mod tests {
             notify_policy: "explicit".to_string(),
             role: "member".to_string(),
             reasoning_effort: None,
+            seed: None,
         };
         let members = vec![
             m("p-h", "human", "User"),

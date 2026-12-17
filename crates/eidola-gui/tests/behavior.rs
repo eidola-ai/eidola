@@ -4583,6 +4583,7 @@ fn agent_participant(id: &str, label: &str) -> eidola_app_core::ParticipantInfo 
         system_prompt: None,
         notify_policy: "human".into(),
         role: "member".into(),
+        seed: None,
         reference: None,
         reasoning_effort: None,
     }
@@ -9358,6 +9359,93 @@ const SWITCH_CATALOG: &[eidola_app_core::model_catalog::CatalogRow] = &[
 ];
 
 /// **A Save while a switch to newer weights is in flight keeps the switch.**
+/// **An agent's seed is set, refused and cleared from its editor.** A whole
+/// number saves and the roster shows it; a value that is not a seed keeps the
+/// editor open, says so, and writes nothing; an empty field clears it.
+#[gpui::test]
+fn an_agents_seed_is_set_refused_and_cleared_in_its_editor(cx: &mut TestAppContext) {
+    let (stores, core, _backing, space) = participants_scene(cx);
+    let agent = core
+        .runtime()
+        .block_on(core.list_space_participants(space.clone()))
+        .unwrap()
+        .into_iter()
+        .find(|p| p.kind == "agent")
+        .expect("the default template seeds one agent");
+    assert_eq!(agent.seed, None);
+    let (window, view) = open_participants_inspector(cx, &stores, &space);
+    let agent_id = agent.id.clone();
+    let stored_seed = |cx: &mut TestAppContext| {
+        stores.participants.read_with(cx, |s, _| {
+            s.list(&space)
+                .iter()
+                .find(|p| p.id == agent_id)
+                .map(|p| p.seed)
+        })
+    };
+    wait_until(cx, "the roster loaded", |cx| stored_seed(cx).is_some());
+    let save_seed = |cx: &mut TestAppContext, typed: &str| {
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                if v.inspector_editing_participant() != Some(agent_id.as_str()) {
+                    v.inspector_toggle_participant(&agent_id, window, cx);
+                }
+                if agent.source == "referenced" {
+                    v.inspector_set_edit_mode(EditMode::Everywhere, window, cx);
+                }
+            });
+            let seed = view
+                .read(cx)
+                .inspector_editing_seed_state()
+                .expect("the editor's seed field");
+            seed.update(cx, |s, cx| s.set_value(typed, window, cx));
+            view.update(cx, |v, cx| v.inspector_save_participant_edit(window, cx));
+        })
+        .unwrap();
+    };
+
+    save_seed(cx, " 4294967294 ");
+    wait_until(cx, "the seed saved", |cx| {
+        stored_seed(cx) == Some(Some(4_294_967_294))
+    });
+    assert_eq!(
+        view.read_with(cx, |v, _| v
+            .inspector_editing_participant()
+            .map(str::to_string)),
+        None
+    );
+
+    for refused in ["4294967295", "-1", "seven"] {
+        save_seed(cx, refused);
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |v, _| v.inspector_editing_seed_refused()),
+            "{refused}"
+        );
+        assert_eq!(
+            view.read_with(cx, |v, _| v
+                .inspector_editing_participant()
+                .map(str::to_string)),
+            Some(agent_id.clone()),
+            "the editor stays open over {refused}"
+        );
+        assert_eq!(stored_seed(cx), Some(Some(4_294_967_294)), "{refused}");
+    }
+
+    save_seed(cx, "");
+    wait_until(cx, "the seed cleared", |cx| stored_seed(cx) == Some(None));
+    assert_eq!(
+        core.runtime()
+            .block_on(core.list_space_participants(space.clone()))
+            .unwrap()
+            .into_iter()
+            .find(|p| p.id == agent.id)
+            .unwrap()
+            .seed,
+        None
+    );
+}
+
 /// The editor shows the model the switch replaces until the roster shows the
 /// switch landed, and the store runs the Save after the switch: written whole,
 /// the Save would put the old pin back. It writes the label and leaves the
@@ -9397,6 +9485,7 @@ fn a_save_racing_a_weights_switch_keeps_the_newer_pin(cx: &mut TestAppContext) {
                     system_prompt: None,
                     notify_policy: None,
                     reasoning_effort: None,
+                    seed: None,
                 },
                 eidola_app_core::ExpectedScope::Any,
             ))
@@ -9488,6 +9577,7 @@ fn a_share_racing_a_weights_switch_keeps_the_newer_pin(cx: &mut TestAppContext) 
                 system_prompt: None,
                 notify_policy: None,
                 reasoning_effort: None,
+                seed: None,
             },
             eidola_app_core::ExpectedScope::Any,
         ))
@@ -10286,6 +10376,63 @@ fn agents_pane_lists_edits_and_opens_the_notebook(cx: &mut TestAppContext) {
         1,
         "the notebook opens as a space window"
     );
+}
+
+/// **A shared agent's seed is set, refused and cleared in the Agents pane**,
+/// as in the space inspector: a whole number saves, a value that is not a
+/// seed keeps the editor open and writes nothing, and an empty field clears it.
+#[gpui::test]
+fn agents_pane_sets_refuses_and_clears_a_seed(cx: &mut TestAppContext) {
+    let (stores, _core, _backing, space) = participants_scene(cx);
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AgentsSettingsView::new(stores.clone(), window, cx))
+    });
+    let agent = share_the_seeded_agent(cx, &stores, &space);
+    let stored_seed = |cx: &mut TestAppContext| {
+        stores.agents.read_with(cx, |s, _| {
+            s.list().iter().find(|a| a.id == agent).map(|a| a.seed)
+        })
+    };
+    assert_eq!(stored_seed(cx), Some(None));
+    let save_seed = |cx: &mut TestAppContext, typed: &str| {
+        cx.update_window(window, |_, window, cx| {
+            if view.read(cx).editing_agent() != Some(agent.as_str()) {
+                view.update(cx, |v, cx| v.toggle_edit(&agent, window, cx));
+            }
+            let seed = view
+                .read(cx)
+                .editing_seed_state()
+                .expect("the editor's seed field");
+            seed.update(cx, |s, cx| s.set_value(typed, window, cx));
+            view.update(cx, |v, cx| v.save_edit(window, cx));
+        })
+        .unwrap();
+    };
+
+    save_seed(cx, "7");
+    wait_until(cx, "the seed saved", |cx| stored_seed(cx) == Some(Some(7)));
+    assert_eq!(
+        view.read_with(cx, |v, _| v.editing_agent().map(str::to_string)),
+        None
+    );
+
+    for refused in ["4294967295", "-1", "seven"] {
+        save_seed(cx, refused);
+        cx.run_until_parked();
+        assert!(
+            view.read_with(cx, |v, _| v.editing_seed_refused()),
+            "{refused}"
+        );
+        assert_eq!(
+            view.read_with(cx, |v, _| v.editing_agent().map(str::to_string)),
+            Some(agent.clone()),
+            "the editor stays open over {refused}"
+        );
+        assert_eq!(stored_seed(cx), Some(Some(7)), "{refused}");
+    }
+
+    save_seed(cx, "");
+    wait_until(cx, "the seed cleared", |cx| stored_seed(cx) == Some(None));
 }
 
 /// **A form that closes hands the keyboard back** (Codex review, PR #279).
@@ -15801,6 +15948,7 @@ fn inspector_participants_stub_scene(
                 system_prompt: Some("Be concise.".into()),
                 notify_policy: "human".into(),
                 role: "member".into(),
+                seed: None,
                 reference: None,
                 reasoning_effort: None,
             }],
@@ -16017,6 +16165,7 @@ fn space_inspector_typing_in_a_system_prompt_does_not_jump_to_the_composer(
                 system_prompt: Some("Be concise.".into()),
                 notify_policy: "human".into(),
                 role: "member".into(),
+                seed: None,
                 reference: None,
                 reasoning_effort: None,
             }],
@@ -18888,6 +19037,7 @@ fn a_watching_reader_may_quote_elsewhere_but_not_here(cx: &mut TestAppContext) {
                 system_prompt: None,
                 notify_policy: "all".into(),
                 role: "member".into(),
+                seed: None,
                 reference: None,
                 reasoning_effort: None,
             }],

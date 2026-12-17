@@ -1764,6 +1764,7 @@ mod driver {
                 notify_policy: "human".into(),
                 notebook_space_id: Some("nb-ada".into()),
                 reasoning_effort: None,
+                seed: None,
             },
             eidola_app_core::GlobalAgentInfo {
                 id: "agent-critic".into(),
@@ -1773,6 +1774,7 @@ mod driver {
                 notify_policy: "explicit".into(),
                 notebook_space_id: Some("nb-critic".into()),
                 reasoning_effort: None,
+                seed: None,
             },
         ]
     }
@@ -1793,6 +1795,7 @@ mod driver {
             system_prompt: None,
             notify_policy: "explicit".into(),
             role: "member".into(),
+            seed: None,
             reference: Some(ParticipantReference {
                 base_label: "User".into(),
                 base_model_ref: None,
@@ -1816,6 +1819,7 @@ mod driver {
             system_prompt: Some("Be concise and cite sources.".into()),
             notify_policy: "human".into(),
             role: "member".into(),
+            seed: None,
             reference: None,
             reasoning_effort: None,
         };
@@ -1830,6 +1834,7 @@ mod driver {
             system_prompt: Some("Challenge assumptions and find weak points.".into()),
             notify_policy: "all".into(),
             role: "member".into(),
+            seed: None,
             reference: None,
             reasoning_effort: None,
         };

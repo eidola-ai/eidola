@@ -936,3 +936,89 @@ async fn a_v0_1_1_profiles_agents_keep_their_models_reasoning() {
 
     initialize(&conn).await.unwrap();
 }
+
+/// **A profile as v0.1.1 left it opens with its wallet, and its
+/// participants unseeded.** Every existing participant reads with no seed
+/// (its turns draw a fresh one per request, as before); a seed can then
+/// be set and cleared, and the column refuses one no backend takes.
+#[tokio::test]
+async fn a_v0_1_1_profile_keeps_its_wallet_and_its_participants_unseeded() {
+    let db = Builder::new_local(":memory:").build().await.unwrap();
+    let conn = db.connect().unwrap();
+    conn.execute_batch(ANCHOR).await.unwrap();
+    set_user_version(&conn, ANCHOR_VERSION).await.unwrap();
+    conn.execute_batch(
+        "INSERT INTO backend (id, kind, display_name, base_url, role, created_at, updated_at)
+             VALUES ('eidola', 'eidola', 'Eidola', 'https://gateway.example', 'gateway', 1, 1);
+         INSERT INTO issuer_key (backend_id, id, params_hash, public_key_data, params_data,
+                                 spend_until, accept_until, created_at)
+             VALUES ('eidola', 'k1', 'h', x'01', x'02', 10, 20, 1);
+         INSERT INTO pre_credential (id, backend_id, type, issuer_key_id, data, credits,
+                                     idempotency_key, issuance_request, account_id, created_at)
+             VALUES ('pc', 'eidola', 'issuance', 'k1', x'03', 500, zeroblob(32), x'04', 'a', 1);
+         INSERT INTO credential (nonce, backend_id, pre_credential_id, issuer_key_id, data,
+                                 credits, created_at)
+             VALUES ('n1', 'eidola', 'pc', 'k1', x'05', 500, 2);
+         INSERT INTO participant (id, scope, kind, label, model_ref, system_prompt,
+                                  notify_policy, role, created_at)
+             VALUES ('agent', 'global', 'agent', 'Critic', 'm', 'Be terse.',
+                     'human', 'member', 3);",
+    )
+    .await
+    .unwrap();
+
+    let conn = connect(&db).await.unwrap();
+    initialize(&conn).await.unwrap();
+    assert_eq!(get_user_version(&conn).await.unwrap(), LATEST_VERSION);
+
+    let mut rows = conn
+        .query("SELECT nonce, credits, data FROM credential", ())
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().expect("the credential");
+    assert_eq!(row.get::<String>(0).unwrap(), "n1");
+    assert_eq!(row.get::<i64>(1).unwrap(), 500);
+    assert_eq!(row.get::<Vec<u8>>(2).unwrap(), vec![5]);
+    assert!(rows.next().await.unwrap().is_none());
+
+    let agent = get_participant(&conn, "agent").await.unwrap().unwrap();
+    assert_eq!(
+        (
+            agent.label.as_str(),
+            agent.system_prompt.as_deref(),
+            agent.seed
+        ),
+        ("Critic", Some("Be terse."), None)
+    );
+    let seed_write = |seed| PersonaWrite {
+        seed: Some(seed),
+        ..Default::default()
+    };
+    assert!(
+        seed_write(Some(MAX_PARTICIPANT_SEED))
+            .apply(&conn, "agent", 4)
+            .await
+            .unwrap()
+    );
+    let agent = get_participant(&conn, "agent").await.unwrap().unwrap();
+    assert_eq!(agent.seed, Some(MAX_PARTICIPANT_SEED));
+    assert!(seed_write(None).apply(&conn, "agent", 5).await.unwrap());
+    assert_eq!(
+        get_participant(&conn, "agent").await.unwrap().unwrap().seed,
+        None
+    );
+    for out_of_range in [-1, i64::from(u32::MAX)] {
+        assert!(
+            conn.execute(
+                "UPDATE participant SET seed = ?1 WHERE id = 'agent'",
+                (Value::Integer(out_of_range),),
+            )
+            .await
+            .is_err(),
+            "{out_of_range}"
+        );
+    }
+
+    // Reopening is an ordinary open of a current database.
+    initialize(&conn).await.unwrap();
+}

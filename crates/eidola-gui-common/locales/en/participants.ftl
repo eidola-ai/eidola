@@ -85,3 +85,19 @@ participants-reasoning-low = Low
 participants-reasoning-medium = Medium
 participants-reasoning-high = High
 participants-reasoning-extra-high = Extra high
+
+# An agent's sampler seed, in its editor. A seed fixes the random choices a
+# model makes while it writes, so the same conversation asked of the same
+# model gets the same answer. The field's accessible name and label.
+participants-seed-label = Seed
+# The empty field's placeholder: with no seed, each answer is drawn afresh.
+participants-seed-placeholder = Random
+# Beneath the field: what a seed does, including the consequence a reader will
+# notice first (regenerating repeats the answer).
+participants-seed-help = With a seed, this agent gives the same answer to the same conversation on the same model, so regenerating repeats it. Leave it empty for a new answer each time.
+# Save was pressed over a value that is not a seed. $max is the largest seed,
+# a plain number with no grouping.
+participants-seed-invalid = A seed is a whole number from 0 to { $max }.
+# A participant shared across spaces has one seed for all of them: this space
+# cannot override it.
+participants-seed-shared = Every space this agent is in shares its seed: change it by editing the shared participant.

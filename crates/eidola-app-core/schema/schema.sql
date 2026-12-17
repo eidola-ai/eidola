@@ -715,6 +715,11 @@ CREATE TABLE space_template (
 --                 NULL = the model's own default. Not overridden per
 --                 membership: a referenced global reasons as its own row
 --                 says, and every level renders on every such model
+--   seed          the sampler seed the agent's own turns are sent
+--                 with (NULL: none, a fresh random one per request);
+--                 a sampling setting of the row itself, with no
+--                 per-membership override, and not copied into or
+--                 out of a template
 --   role          membership role of an OWNED participant
 --                 (referenced globals carry their role on the
 --                 reference row instead)
@@ -744,6 +749,7 @@ CREATE TABLE participant (
     reasoning_effort  TEXT CHECK (reasoning_effort IN (
                           'none', 'minimal', 'low', 'medium', 'high', 'xhigh'
                       )),
+    seed              INTEGER CHECK (seed IS NULL OR seed BETWEEN 0 AND 4294967294),
 
     CHECK ((scope = 'global'   AND owner_space_id IS NULL     AND owner_template_id IS NULL)
         OR (scope = 'space'    AND owner_space_id IS NOT NULL AND owner_template_id IS NULL)
