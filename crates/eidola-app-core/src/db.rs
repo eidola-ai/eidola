@@ -31,6 +31,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0003_participant_reasoning_effort.sql"),
     include_str!("../schema/migrations/0004_drafts.sql"),
     include_str!("../schema/migrations/0005_open_windows.sql"),
+    include_str!("../schema/migrations/0006_post_edits.sql"),
 ];
 
 /// Current schema version: the anchor's with every migration applied, which a
@@ -3515,6 +3516,7 @@ async fn discard_space_if_pristine_body(
     scrub_cache_keys_where(conn, "space_id = ?1", (Value::Text(space_id.to_string()),)).await?;
     for stmt in [
         "DELETE FROM draft_reference WHERE draft_id IN (SELECT id FROM draft WHERE space_id = ?1)",
+        "DELETE FROM draft_removal WHERE draft_id IN (SELECT id FROM draft WHERE space_id = ?1)",
         "DELETE FROM draft WHERE space_id = ?1",
         "DELETE FROM open_window WHERE space_id = ?1",
         "DELETE FROM prefix_cache_key WHERE space_id = ?1",
@@ -7707,15 +7709,18 @@ pub(crate) struct EditPostPlan<'a> {
 /// commit order) is entitled to that state and can plan and bill against it.
 /// Nothing here spends or calls out; the caller validates before it opens
 /// this, so a refused edit still writes nothing and cannot half-write either.
+///
+/// The item's unsaved edits ([`crate::drafts`]) go with it. Returns whether
+/// there were any.
 pub(crate) async fn edit_post_tx(
     conn: &Connection,
     plan: &EditPostPlan<'_>,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     begin_write(conn).await?;
     match edit_post_tx_body(conn, plan).await {
-        Ok(()) => {
+        Ok(drafts) => {
             conn.execute("COMMIT", ()).await.map_err(AppError::db)?;
-            Ok(())
+            Ok(drafts)
         }
         Err(e) => {
             // Best-effort rollback; propagate the original error regardless.
@@ -7725,7 +7730,7 @@ pub(crate) async fn edit_post_tx(
     }
 }
 
-async fn edit_post_tx_body(conn: &Connection, plan: &EditPostPlan<'_>) -> Result<(), AppError> {
+async fn edit_post_tx_body(conn: &Connection, plan: &EditPostPlan<'_>) -> Result<bool, AppError> {
     insert_action(
         conn,
         &ActionEntry {
@@ -7772,7 +7777,7 @@ async fn edit_post_tx_body(conn: &Connection, plan: &EditPostPlan<'_>) -> Result
         )
         .await?;
     }
-    Ok(())
+    crate::drafts::delete_edits_of(conn, plan.space_id, plan.item_id).await
 }
 
 /// Record the weights hash the Eidola gateway answered `action_id` with

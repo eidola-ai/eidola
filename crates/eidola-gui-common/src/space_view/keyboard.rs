@@ -300,7 +300,7 @@ impl SpaceView {
         cx: &mut Context<Self>,
     ) -> bool {
         // A composing session owns the keyboard entirely.
-        if self.active_draft.is_some() || self.editing.is_some() {
+        if self.active_draft.is_some() || self.composing_edit().is_some() {
             return false;
         }
         // Transient overlays speak before the tree does; the context menu's
@@ -408,7 +408,7 @@ impl SpaceView {
     /// open: an inline edit session first (it retires any active draft, so the
     /// two cannot both be the reader's place), then the active draft.
     fn composing_focus(&self, cx: &App) -> Option<FocusHandle> {
-        if let Some(editing) = self.editing.as_ref()
+        if let Some(editing) = self.composing_edit()
             && let Some(editor) = self.bodies.get(&editing.node_id)
         {
             return Some(editor.read(cx).focus_handle(cx));
@@ -852,7 +852,7 @@ impl SpaceView {
         if self.editing.as_ref().map(|e| &e.node_id) == Some(&SharedString::from(node_id)) {
             return 2; // Save, Cancel
         }
-        if self.editing.is_some() {
+        if self.composing_edit().is_some() {
             return 0;
         }
         let Some(idx) = self.post_index(node_id) else {

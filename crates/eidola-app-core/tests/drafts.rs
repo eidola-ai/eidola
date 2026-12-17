@@ -2,7 +2,7 @@
 //! never does (hold an untouched space back, or come back after its post).
 
 use eidola_app_core::changes::{Change, ChangeEvent};
-use eidola_app_core::drafts::{DraftWrite, new_draft_id};
+use eidola_app_core::drafts::{DraftWrite, PostEdit, new_draft_id};
 use eidola_app_core::{AppCore, ReferenceSpec};
 
 fn make_core_in(dir: &std::path::Path) -> AppCore {
@@ -42,6 +42,7 @@ fn draft(space: &str, body: &str, revision: u64) -> DraftWrite {
         body: body.into(),
         references: Vec::new(),
         revision,
+        edits: None,
     }
 }
 
@@ -305,5 +306,51 @@ fn a_save_that_meets_a_refused_post_is_kept() {
             });
             assert!(bodies(&core, &space).contains(&format!("hello {round}")));
         }
+    });
+}
+
+/// An unsaved edit of a post is kept the same way, emptied or not, with the
+/// quotes it takes off. Saving the post ends it, in the same transaction, and
+/// nothing sent late brings it back.
+#[test]
+fn an_unsaved_edit_outlives_the_process_and_ends_with_the_next_generation() {
+    with_core(|core, dir| {
+        let space = space(&core);
+        let post = core
+            .runtime()
+            .block_on(core.post("The tide is late.".into(), Some(space.clone())))
+            .unwrap();
+        let edit = DraftWrite {
+            edits: Some(PostEdit {
+                action_id: post.action_id.clone(),
+                removed_references: vec![2, 5],
+            }),
+            ..draft(&space, "", 1)
+        };
+        save(&core, &edit);
+        drop(core);
+
+        let core = make_core_in(dir);
+        let stored = core
+            .runtime()
+            .block_on(core.space_drafts(space.clone()))
+            .unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].edits, edit.edits);
+        assert_eq!(stored[0].parent_action_id, None);
+
+        let mut rx = core.subscribe_changes();
+        core.runtime()
+            .block_on(core.edit_post(post.action_id.clone(), "The tide was late.".into()))
+            .unwrap();
+        assert!(drain(&mut rx).contains(&Change::Drafts(space.clone())));
+        assert!(bodies(&core, &space).is_empty());
+        let late = DraftWrite {
+            body: "Late".into(),
+            revision: 9,
+            ..edit
+        };
+        assert!(save(&core, &late));
+        assert!(bodies(&core, &space).is_empty());
     });
 }

@@ -32,18 +32,20 @@ impl Draft {
 /// What a reopened window had active when it went away.
 pub(crate) struct Resuming {
     /// The shared draft, if it was one with something in it.
-    draft: Option<String>,
+    pub(crate) draft: Option<String>,
 }
 
 impl SpaceView {
     /// The space's draft being written in this window, for the window to be
     /// reopened on — or the one it is about to take up again.
     pub fn active_shared_draft(&self) -> Option<String> {
-        match (&self.active_draft, &self.resuming) {
-            (Some(active), _) => self.draft(active)?.shared.as_ref().map(|s| s.id.clone()),
-            (None, Some(resuming)) => resuming.draft.clone(),
-            (None, None) => None,
-        }
+        let shared = match (&self.active_draft, self.composing_edit(), &self.resuming) {
+            (Some(active), _, _) => self.draft(active)?.shared.as_ref(),
+            (None, Some(edit), _) => edit.shared.as_ref(),
+            (None, None, Some(resuming)) => return resuming.draft.clone(),
+            (None, None, None) => None,
+        };
+        shared.map(|s| s.id.clone())
     }
 
     pub fn inspector_is_open(&self) -> bool {
@@ -81,7 +83,19 @@ impl SpaceView {
         let Some(resuming) = self.resuming.take() else {
             return;
         };
-        if self.active_draft.is_some() {
+        if self.active_draft.is_some() || self.composing_edit().is_some() {
+            return;
+        }
+        if resuming.draft.is_some()
+            && self
+                .editing
+                .as_ref()
+                .and_then(|e| e.shared.as_ref())
+                .map(|s| &s.id)
+                == resuming.draft.as_ref()
+        {
+            self.take_up_edit(window, cx);
+            self.notify_after_drawing(cx);
             return;
         }
         let node = match resuming.draft {
@@ -99,8 +113,12 @@ impl SpaceView {
         };
         self.activate_draft(id, cx);
         window.focus(&focus, cx);
-        // A notification made while drawing reaches no observer, and the host
-        // follows which draft is active.
+        self.notify_after_drawing(cx);
+    }
+
+    /// A notification made while drawing reaches no observer, and the host
+    /// follows which draft is active.
+    pub(crate) fn notify_after_drawing(&self, cx: &mut Context<Self>) {
         let view = cx.entity();
         cx.defer(move |cx| view.update(cx, |_, cx| cx.notify()));
     }
@@ -142,7 +160,7 @@ impl SpaceView {
         self.drafts[index].shared = published.map(|(id, revision)| SharedLink { id, revision });
     }
 
-    fn is_post(&self, action_id: &str) -> bool {
+    pub(crate) fn is_post(&self, action_id: &str) -> bool {
         self.posts
             .iter()
             .any(|p| p.action_id.as_deref() == Some(action_id))
@@ -175,7 +193,7 @@ impl SpaceView {
                     Some(_) => {}
                 }
             }
-            for s in shared {
+            for s in shared.iter().filter(|s| s.edits.is_none()) {
                 // One this window is sending comes back with its own editor
                 // (`settle_posted_draft`).
                 let sending = self
@@ -218,6 +236,7 @@ impl SpaceView {
         for shared in behind {
             self.take_shared_draft(shared, window, cx);
         }
+        self.sync_shared_edit(window, cx);
     }
 
     fn take_shared_draft(

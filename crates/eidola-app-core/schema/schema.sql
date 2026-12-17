@@ -1140,6 +1140,10 @@ CREATE INDEX idx_content_block_type
 -- `parent_action_id` is the post the draft replies to (NULL in a
 -- space with no posts). It names the generation that was current
 -- when the draft was saved; readers forward it to its item's tip.
+--
+-- `edits_action_id` is set instead on an unsaved edit of a post: the
+-- generation being revised. The transaction that writes the next
+-- generation deletes every edit of the item.
 -- ============================================================
 CREATE TABLE draft (
     id                TEXT PRIMARY KEY,        -- UUIDv7
@@ -1148,6 +1152,7 @@ CREATE TABLE draft (
     body              TEXT NOT NULL,
     created_at        INTEGER NOT NULL,
     updated_at        INTEGER NOT NULL,
+    edits_action_id   TEXT REFERENCES action(id),
     FOREIGN KEY (parent_action_id, space_id)
         REFERENCES action (id, space_id)
 );
@@ -1174,6 +1179,14 @@ CREATE TABLE draft_reference (
         (range_start IS NOT NULL AND range_end IS NOT NULL
          AND range_start >= 0 AND range_end > range_start)
     )
+);
+
+-- The quotes an unsaved edit takes off its post, by the ordinal they
+-- have in `action_antecedent`.
+CREATE TABLE draft_removal (
+    draft_id  TEXT NOT NULL REFERENCES draft(id),
+    ordinal   INTEGER NOT NULL CHECK (ordinal >= 1),
+    PRIMARY KEY (draft_id, ordinal)
 );
 
 -- ============================================================

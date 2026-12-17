@@ -1954,8 +1954,8 @@ impl Space {
         cx.notify();
     }
 
-    /// Identity of the latest accepted composer post. The sending view keeps
-    /// its original editor until the matching `PostSettled` result arrives.
+    /// Identity of the latest accepted post or edit. The sending view keeps
+    /// a post's original editor until the matching `PostSettled` result arrives.
     pub fn post_sequence(&self) -> u64 {
         self.post_sequence
     }
@@ -2258,14 +2258,20 @@ impl Space {
         }
         self.last_edit_removals = remove_references.clone();
         self.last_edit_text = new_prompt.clone();
+        self.post_sequence += 1;
+        let sequence = self.post_sequence;
         self.supersede_load_for_mutation();
         let Some(app_core) = self.app_core.clone() else {
+            self.settle_post(sequence, Ok(()), cx);
             return true; // stub: no backend
         };
         let wait = self.row_wait();
         self.post_runner = Some(cx.spawn(async move |this, cx| {
             if let Err(e) = Self::await_row(wait).await {
-                let _ = this.update(cx, |this, cx| this.fail_mutation(e, cx));
+                let _ = this.update(cx, |this, cx| {
+                    this.settle_post(sequence, Err(e.clone()), cx);
+                    this.fail_mutation(e, cx);
+                });
                 return;
             }
             let outcome =
@@ -2276,6 +2282,8 @@ impl Space {
                             message: "edit task cancelled".into(),
                         })
                     });
+            let result = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
+            let _ = this.update(cx, |this, cx| this.settle_post(sequence, result, cx));
             Self::finish_reload(this, cx, app_core, outcome.map(|r| r.space_id)).await;
         }));
         true

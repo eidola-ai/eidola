@@ -28723,3 +28723,215 @@ fn an_unsaved_draft_says_so_until_a_retry_succeeds(cx: &mut TestAppContext) {
     stores.drafts.update(cx, |d, cx| d.retry(&space, cx));
     wait_until(cx, "the retry reads them", |cx| standing(cx).is_none());
 }
+
+/// The space, with two posts by the person, open in two windows that have read
+/// it. The post answered is the first.
+#[allow(clippy::type_complexity)]
+fn edited_scene(
+    cx: &mut TestAppContext,
+) -> (
+    Stores,
+    std::sync::Arc<AppCore>,
+    Backing,
+    String,
+    String,
+    [(AnyWindowHandle, Entity<SpaceView>); 2],
+) {
+    let (stores, core, backing, space) = participants_scene(cx);
+    let post = core
+        .runtime()
+        .block_on(core.post("The tide is late.".into(), Some(space.clone())))
+        .unwrap()
+        .action_id;
+    core.runtime()
+        .block_on(core.post("So it is.".into(), Some(space.clone())))
+        .unwrap();
+    let windows = [(); 2].map(|()| open_space(cx, &stores, Some(space.clone())));
+    for (_, view) in &windows {
+        wait_until(cx, "the space is read", |cx| {
+            view.read_with(cx, |v, _| v.post_body_editor_for_test(&post).is_some())
+        });
+    }
+    (stores, core, backing, space, post, windows)
+}
+
+fn edit_text(
+    (window, view): &(AnyWindowHandle, Entity<SpaceView>),
+    post: &str,
+    text: &str,
+    cx: &mut TestAppContext,
+) {
+    cx.update_window(*window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.begin_edit(post.to_string().into(), window, cx);
+            let editor = v.post_body_editor_for_test(post).expect("body");
+            editor.update(cx, |e, cx| e.set_value(text, cx));
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn post_text(view: &Entity<SpaceView>, post: &str, cx: &mut TestAppContext) -> String {
+    view.read_with(cx, |v, cx| {
+        v.post_body_editor_for_test(post)
+            .map(|e| e.read(cx).value().to_string())
+            .unwrap_or_default()
+    })
+}
+
+/// An unsaved edit of a post is the space's, like a draft: shown in place in
+/// every window, and given up in every window. The one that only shows it keeps
+/// its own keyboard.
+#[gpui::test]
+fn an_unsaved_edit_is_the_same_edit_in_every_window(cx: &mut TestAppContext) {
+    let (_stores, core, _backing, space, post, windows) = edited_scene(cx);
+    let [one, two] = &windows;
+    edit_text(one, &post, "The tide was late.", cx);
+    assert_eq!(post_text(&two.1, &post, cx), "The tide was late.");
+    two.1.read_with(cx, |v, _| {
+        assert_eq!(v.editing_action_id_for_test().as_ref(), Some(&post));
+        assert!(!v.is_composing_edit_for_test(), "shown, not being written");
+    });
+    one.1
+        .read_with(cx, |v, _| assert!(v.is_composing_edit_for_test()));
+
+    // The second window goes on with it, and the first follows.
+    edit_text(two, &post, "The tide was very late.", cx);
+    assert_eq!(post_text(&one.1, &post, cx), "The tide was very late.");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    wait_until(cx, "it is saved", |_| {
+        stored_drafts(&core, &space) == ["The tide was very late."]
+    });
+
+    cx.update_window(one.0, |_, window, cx| {
+        one.1.update(cx, |v, cx| v.cancel_edit(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for (_, view) in &windows {
+        assert_eq!(post_text(view, &post, cx), "The tide is late.");
+        view.read_with(cx, |v, _| assert_eq!(v.editing_action_id_for_test(), None));
+    }
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    wait_until(cx, "nothing is kept of it", |_| {
+        stored_drafts(&core, &space).is_empty()
+    });
+}
+
+/// It is there when the space is opened again, and saving it ends it.
+#[gpui::test]
+fn an_unsaved_edit_survives_its_window_and_ends_when_saved(cx: &mut TestAppContext) {
+    let (stores, core, _backing, space, post, windows) = edited_scene(cx);
+    edit_text(&windows[0], &post, "The tide was late.", cx);
+    for (window, view) in windows {
+        close_space_window(cx, window, view);
+    }
+    wait_until(cx, "the close saves it", |_| {
+        stored_drafts(&core, &space) == ["The tide was late."]
+    });
+
+    let (window, view) = open_space(cx, &stores, Some(space.clone()));
+    let (_, other) = open_space(cx, &stores, Some(space.clone()));
+    for view in [&view, &other] {
+        wait_until(cx, "the edit is back in place", |cx| {
+            view.read_with(cx, |v, _| v.editing_action_id_for_test().is_some())
+                && post_text(view, &post, cx) == "The tide was late."
+        });
+    }
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.commit_edit(window, cx))
+    })
+    .unwrap();
+    for view in [&view, &other] {
+        wait_until(cx, "the post says it now", |cx| {
+            view.read_with(cx, |v, cx| {
+                v.editing_action_id_for_test().is_none()
+                    && v.space().read(cx).messages().iter().any(|m| {
+                        m.action_id.as_deref() != Some(post.as_str())
+                            && m.message.content == "The tide was late."
+                    })
+            })
+        });
+    }
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    cx.run_until_parked();
+    assert!(stored_drafts(&core, &space).is_empty());
+}
+
+/// An edit that could not be saved is still an edit, in every window.
+#[gpui::test]
+fn a_refused_edit_comes_back_in_every_window(cx: &mut TestAppContext) {
+    let (stores, _core, _backing, space, post, windows) = edited_scene(cx);
+    let [one, two] = &windows;
+    edit_text(one, &post, "The tide was late.", cx);
+    // What `commit_edit` does around a save the database then refuses.
+    let id = stores
+        .drafts
+        .read_with(cx, |d, _| d.edit_ids_for_test(&space)[0].clone());
+    stores
+        .drafts
+        .update(cx, |d, cx| d.settle_for_test(&space, &id, None, cx));
+    cx.run_until_parked();
+    for (_, view) in &windows {
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.editing_action_id_for_test(), None, "it is being saved")
+        });
+    }
+    stores
+        .drafts
+        .update(cx, |d, cx| d.settle_for_test(&space, &id, Some(false), cx));
+    cx.run_until_parked();
+    for (_, view) in [one, two] {
+        assert_eq!(post_text(view, &post, cx), "The tide was late.");
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.editing_action_id_for_test().as_ref(), Some(&post))
+        });
+    }
+}
+
+/// Escape in a window that only shows an edit is about that window. So is
+/// beginning another edit there, and the space then has both: each is kept, and
+/// the post whose edit is not on the page shows its own words.
+#[gpui::test]
+fn a_window_showing_an_edit_leaves_it_alone(cx: &mut TestAppContext) {
+    let (_stores, core, _backing, space, post, windows) = edited_scene(cx);
+    let [one, two] = &windows;
+    edit_text(one, &post, "The tide was late.", cx);
+
+    cx.update_window(two.0, |_, window, cx| {
+        let root = gpui::Focusable::focus_handle(two.1.read(cx), cx);
+        window.focus(&root, cx);
+    })
+    .unwrap();
+    cx.simulate_keystrokes(two.0, "up up up");
+    two.1.read_with(cx, |v, _| {
+        assert_eq!(v.tree_focus_for_test(), Some((post.clone(), None)))
+    });
+    cx.simulate_keystrokes(two.0, "escape escape");
+    cx.run_until_parked();
+    assert_eq!(post_text(&one.1, &post, cx), "The tide was late.");
+
+    let other = core
+        .runtime()
+        .block_on(core.get_space_tree(space.clone()))
+        .unwrap()[1]
+        .action_id
+        .clone();
+    edit_text(two, &other, "So it was.", cx);
+    assert_eq!(post_text(&two.1, &post, cx), "The tide is late.");
+    assert_eq!(post_text(&one.1, &post, cx), "The tide was late.");
+    assert_eq!(post_text(&one.1, &other, cx), "So it is.");
+
+    // The second one over, the first is back on the page.
+    cx.update_window(two.0, |_, window, cx| {
+        two.1.update(cx, |v, cx| v.cancel_edit(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(post_text(&two.1, &other, cx), "So it is.");
+    assert_eq!(post_text(&two.1, &post, cx), "The tide was late.");
+}
