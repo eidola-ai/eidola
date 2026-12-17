@@ -312,6 +312,36 @@ fn blocking_chat_persists_and_emits() {
         assert!(!headers.contains(&secret), "{headers}");
         assert!(!headers.contains("mock-secret"), "{headers}");
 
+        // Issuance keeps its shape and none of its secrets: the idempotency
+        // key, the authorization, the blinded request and the signed answer.
+        let json = |bytes: Option<Vec<u8>>| -> serde_json::Value {
+            serde_json::from_slice(&bytes.expect("a body")).expect("JSON")
+        };
+        let sent = json(detail.request_body);
+        let answered = json(detail.response_body);
+        for (body, member) in [
+            (&sent, "idempotency_key"),
+            (&sent, "issuance_request"),
+            (&answered, "authorization"),
+        ] {
+            assert_eq!(body[member], "<redacted>", "{member}: {body}");
+        }
+        assert!(answered["credits"].is_i64(), "{answered}");
+        let issued = requests
+            .iter()
+            .find(|r| r.path == "/v1/credentials/issue")
+            .expect("the issuance's row");
+        let detail = request_detail(&core, &issued.id);
+        let sent = json(detail.request_body);
+        let answered = json(detail.response_body);
+        for (body, member) in [
+            (&sent, "issuance_request"),
+            (&sent, "authorization"),
+            (&answered, "issuance_response"),
+        ] {
+            assert_eq!(body[member], "<redacted>", "{member}: {body}");
+        }
+
         // The inline refund recovered a successor credential — no recovery hit.
         assert_eq!(mock.refund_hits(), 0);
         assert_eq!(mock.chat_hits(), 1);
@@ -10720,6 +10750,20 @@ fn request_detail(core: &AppCore, id: &str) -> eidola_app_core::RequestDetail {
         .expect("a recorded row")
 }
 
+/// [`request_detail`] once the row is finished. A response this app stopped
+/// reading finishes its row when it is dropped, from a task of its own, so
+/// the turn can return before that write lands.
+fn finished_detail(core: &AppCore, id: &str) -> eidola_app_core::RequestDetail {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let detail = request_detail(core, id);
+        if detail.response_body.is_some() || std::time::Instant::now() > deadline {
+            return detail;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// REGRESSION: **a streamed turn settles from the refund its metadata event
 /// carried.**
 ///
@@ -11379,7 +11423,7 @@ fn a_blocking_answer_past_the_read_ceiling_is_refused_rather_than_parsed() {
             "{:?}",
             rows[0].error
         );
-        let recorded = request_detail(&core, &rows[0].id)
+        let recorded = finished_detail(&core, &rows[0].id)
             .response_body
             .expect("a recorded body");
         let text = String::from_utf8_lossy(&recorded);
@@ -13962,8 +14006,9 @@ fn a_refused_issuance_authorization_is_in_the_record() {
         let detail = request_detail(&core, &row.id);
         let body = String::from_utf8(detail.response_body.expect("the refusal's body")).unwrap();
         assert!(body.contains("issuance refused"), "{body}");
-        let sent = String::from_utf8(detail.request_body.expect("what was asked")).unwrap();
-        assert!(sent.contains("idempotency_key"), "{sent}");
+        let sent: serde_json::Value =
+            serde_json::from_slice(&detail.request_body.expect("what was asked")).unwrap();
+        assert_eq!(sent["idempotency_key"], "<redacted>", "{sent}");
         let headers = detail.request_headers.expect("its headers");
         assert!(headers.contains("Basic <redacted>"), "{headers}");
         assert!(!headers.contains("mock-secret"), "{headers}");

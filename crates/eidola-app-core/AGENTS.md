@@ -32,7 +32,7 @@ Shared Rust core for GUI, CLI, and wasm32 mobile (no FFI).
 - `SocksPool::digest` is in `client_identity` and cache trust domains; pool writes forget stale keys.
 - Reject VPN connected-server proxies (`10.64.0.1`, `10.1.0.1`, `socks5.gw.ivpn.net`) in any spelling.
 - On `transport::Error::never_left`, call `release_unsent_spend` instead of recovering (avoids fee).
-- Every client comes from a `Transport`, whose recorder writes each request to the Record (`transport::record`); tag with `record_backend`/`record_credential`, attach via `Response::record_id`. `off_record` is for loopback polling only.
+- Every client comes from a `Transport`, whose recorder writes each request to the Record (`transport::record`); tag with `record_backend`/`record_credential`, attach via `Response::record_id`. `off_record` is for loopback polling only. A new top-level JSON member carrying a secret, sent or received, goes in `recorded::SECRET_MEMBERS`.
 
 ## Turns, prefix cache, and direct engines
 

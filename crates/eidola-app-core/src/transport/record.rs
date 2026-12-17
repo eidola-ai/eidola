@@ -24,8 +24,10 @@
 //! (`db::note_request_error`).
 //!
 //! **Nothing secret is kept.** A header that carries a credential keeps its
-//! scheme and loses its value ([`headers_for_record`]), and a JSON body's
-//! prefix-cache key is withheld ([`crate::recorded::recorded_request`]). A
+//! scheme and loses its value ([`headers_for_record`]); a query parameter
+//! keeps its name and loses its value ([`path_for_record`]); a JSON body, sent
+//! or received, loses its spend credentials, its prefix-cache key and the
+//! values of its secret members ([`crate::recorded::SECRET_MEMBERS`]). A
 //! request body's trailing padding and a stream's padding events are counted
 //! and not kept, since they carry nothing a reader could use and would crowd
 //! what does out of the retention cap.
@@ -208,10 +210,7 @@ impl Draft {
         };
         let request_at = crate::now_ms();
         let origin = url.origin().ascii_serialization();
-        let path = match url.query() {
-            Some(query) => format!("{}?{query}", url.path()),
-            None => url.path().to_string(),
-        };
+        let path = path_for_record(url);
         let id = self.id;
         let row = crate::db::Request {
             id: id.clone(),
@@ -488,6 +487,24 @@ fn is_event_stream(headers: &HeaderMap) -> bool {
     headers.contains_key(http::header::CONTENT_TYPE) && crate::is_event_stream(headers)
 }
 
+/// A request's path as the Record keeps it: with the name of each query
+/// parameter and none of their values. A signed download URL carries its
+/// authorization in the query, and no request this app makes needs a value
+/// there to be understood.
+fn path_for_record(url: &url::Url) -> String {
+    if url.query().is_none() {
+        return url.path().to_string();
+    }
+    let names: Vec<String> = url
+        .query_pairs()
+        .map(|(name, value)| match value.is_empty() {
+            true => name.into_owned(),
+            false => format!("{name}={}", crate::recorded::WITHHELD_VALUE),
+        })
+        .collect();
+    format!("{}?{}", url.path(), names.join("&"))
+}
+
 /// What the Record shows of a header map: a JSON array of `[name, value]`
 /// pairs in their order, every name, and every value **except** a secret's —
 /// `Authorization` and `Proxy-Authorization` keep their scheme, and a cookie,
@@ -551,5 +568,19 @@ mod tests {
         frames.finish(&mut body);
         assert_eq!(body.kept, b"data: {\"a\":1}\n\ndata: [DONE]");
         assert_eq!(body.padding, 14);
+    }
+
+    #[test]
+    fn a_query_keeps_its_names_and_loses_its_values() {
+        let url = url::Url::parse(
+            "https://cdn.example/models/m.gguf?X-Amz-Signature=abc&X-Amz-Expires=60&download",
+        )
+        .unwrap();
+        assert_eq!(
+            path_for_record(&url),
+            "/models/m.gguf?X-Amz-Signature=<redacted>&X-Amz-Expires=<redacted>&download"
+        );
+        let plain = url::Url::parse("https://e.example/v1/models").unwrap();
+        assert_eq!(path_for_record(&plain), "/v1/models");
     }
 }

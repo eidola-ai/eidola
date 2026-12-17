@@ -82,15 +82,24 @@ impl RecordedBody {
     /// are not all of them, and nothing about how the response ended — that is
     /// the caller's ending to state (see the module doc).
     ///
+    /// A body kept whole has its [`SECRET_MEMBERS`] withheld. One the cap cut
+    /// cannot be parsed to find them, so it is withheld whole if it names any.
+    ///
     /// `read_to_end` is whether the read ran to the upstream's own end, because
     /// only then is `received` the response's size rather than how far this app
     /// got.
     pub(crate) fn seal_response(self, read_to_end: bool) -> Vec<u8> {
-        let mut out = seal_recorded_body(
-            self.kept,
-            self.received - self.padding,
-            RecordedSide::Response { read_to_end },
-        );
+        let received = self.received - self.padding;
+        let (kept, received) = if received == self.kept.len() {
+            let kept = withhold_from_body(self.kept);
+            let len = kept.len();
+            (kept, len)
+        } else if names_a_secret_member(&self.kept) {
+            (WITHHELD_BODY.as_bytes().to_vec(), WITHHELD_BODY.len())
+        } else {
+            (self.kept, received)
+        };
+        let mut out = seal_recorded_body(kept, received, RecordedSide::Response { read_to_end });
         if self.padding > 0 {
             out.extend_from_slice(
                 format!(
@@ -202,6 +211,7 @@ fn seal_recorded_body(mut kept: Vec<u8>, received: usize, side: RecordedSide) ->
 ///   row says a key was sent — its value replaced by [`WITHHELD_CACHE_KEY`],
 ///   which is a key's length, so withholding it changes no size — and never
 ///   which.
+/// - **Its other [`SECRET_MEMBERS`] are withheld**, as in a response.
 /// - **Its padding is not kept**: the trailing spaces an Eidola request is
 ///   padded with to its size bucket
 ///   (`eidola_common::stream_shape::pad_request_body`), which carry nothing.
@@ -214,22 +224,98 @@ pub(crate) fn recorded_request(sent: &[u8]) -> Vec<u8> {
     let unpadded = eidola_common::stream_shape::unpadded(sent);
     let mut kept = RecordedBody::default();
     match serde_json::from_slice::<Value>(unpadded) {
-        Ok(mut body)
-            if body.get("cache_key").is_some() || body.get(CREDENTIALS_MEMBER).is_some() =>
-        {
-            crate::prefix_cache::scrub_body_key(&mut body);
+        Ok(mut body) => {
+            let mut changed = withhold_secret_members(&mut body);
+            if body.get("cache_key").is_some() {
+                crate::prefix_cache::scrub_body_key(&mut body);
+                changed = true;
+            }
             if let Some(object) = body.as_object_mut() {
-                object.remove(CREDENTIALS_MEMBER);
+                changed |= object.remove(CREDENTIALS_MEMBER).is_some();
                 if let Some(key) = object.get_mut("cache_key") {
                     *key = Value::String(WITHHELD_CACHE_KEY.to_string());
                 }
             }
-            kept.push(body.to_string().as_bytes());
+            if changed {
+                kept.push(body.to_string().as_bytes());
+            } else {
+                kept.push(unpadded);
+            }
         }
-        Ok(_) => kept.push(unpadded),
         Err(_) => kept.push(sent),
     }
     kept.seal_request()
+}
+
+/// Top-level members of a JSON body, sent or received, whose value is a
+/// secret the Record never keeps: an account's secret, an issuance's
+/// idempotency key and authorization, and the blinded request and signed
+/// response that become credentials. A new member that carries one belongs
+/// here. Only the top level is read: a chat body's tools may name a property
+/// `secret`, and a continuation resends that body as the Record holds it.
+pub(crate) const SECRET_MEMBERS: &[&str] = &[
+    "secret",
+    "idempotency_key",
+    "authorization",
+    "issuance_request",
+    "issuance_response",
+];
+
+/// What the Record shows in place of a secret member's value.
+pub(crate) const WITHHELD_VALUE: &str = "<redacted>";
+
+/// What the Record shows in place of a body the cap cut that names a secret
+/// member: it cannot be parsed to withhold only the value.
+pub(crate) const WITHHELD_BODY: &str = "[eidola: this body was cut at the Record's cap and names a secret member, so none of it \
+     is kept.]";
+
+/// Replace the value of each of `body`'s top-level [`SECRET_MEMBERS`] with
+/// [`WITHHELD_VALUE`]. Returns whether there was one.
+fn withhold_secret_members(body: &mut Value) -> bool {
+    let Some(object) = body.as_object_mut() else {
+        return false;
+    };
+    let mut withheld = false;
+    for member in SECRET_MEMBERS {
+        if let Some(value) = object.get_mut(*member) {
+            *value = Value::String(WITHHELD_VALUE.to_string());
+            withheld = true;
+        }
+    }
+    withheld
+}
+
+/// A whole received body with its [`SECRET_MEMBERS`] withheld, or as it
+/// came when it is not JSON, or names none, unless it names one where it
+/// cannot be parsed (a stream's events, say), when none of it is kept.
+fn withhold_from_body(kept: Vec<u8>) -> Vec<u8> {
+    match serde_json::from_slice::<Value>(&kept) {
+        Ok(mut body) => match withhold_secret_members(&mut body) {
+            true => body.to_string().into_bytes(),
+            false => kept,
+        },
+        Err(_) if names_a_secret_member(&kept) => WITHHELD_BODY.as_bytes().to_vec(),
+        Err(_) => kept,
+    }
+}
+
+/// Whether `bytes` hold one of [`SECRET_MEMBERS`] as a JSON member name:
+/// quoted and followed by a colon. A model's text quoting the word is
+/// escaped inside its string, so it is not one.
+fn names_a_secret_member(bytes: &[u8]) -> bool {
+    SECRET_MEMBERS.iter().any(|member| {
+        let name = format!("\"{member}\"");
+        bytes
+            .windows(name.len())
+            .enumerate()
+            .filter(|(_, window)| *window == name.as_bytes())
+            .any(|(at, _)| {
+                bytes[at + name.len()..]
+                    .iter()
+                    .find(|b| !b.is_ascii_whitespace())
+                    == Some(&b':')
+            })
+    })
 }
 
 /// What the Record shows in place of a request's prefix-cache key — exactly
@@ -455,5 +541,66 @@ mod tests {
         assert!(padded.len() > spent.to_string().len());
         let kept = recorded_request(&padded);
         assert_eq!(serde_json::from_slice::<Value>(&kept).unwrap(), body);
+    }
+
+    #[test]
+    fn a_bodys_secret_members_keep_their_names_and_lose_their_values() {
+        let sent = serde_json::json!({
+            "issuance_request": "blinded",
+            "credits": 5,
+            "idempotency_key": "ab12",
+        });
+        let kept: Value =
+            serde_json::from_slice(&recorded_request(sent.to_string().as_bytes())).unwrap();
+        assert_eq!(
+            kept,
+            serde_json::json!({
+                "issuance_request": WITHHELD_VALUE,
+                "credits": 5,
+                "idempotency_key": WITHHELD_VALUE,
+            })
+        );
+
+        let mut answer = RecordedBody::default();
+        answer.push(br#"{"account_id":"a","secret":"s3cret"}"#);
+        let kept: Value = serde_json::from_slice(&answer.seal_response(true)).unwrap();
+        assert_eq!(
+            kept,
+            serde_json::json!({ "account_id": "a", "secret": WITHHELD_VALUE })
+        );
+    }
+
+    /// Only the top level is read: a tool's schema may name a property
+    /// `secret`, and a continuation resends the body as the Record holds it.
+    #[test]
+    fn a_secret_member_below_the_top_level_is_kept() {
+        let sent = serde_json::json!({
+            "tools": [{ "parameters": { "properties": { "secret": { "type": "string" } } } }],
+        });
+        let kept: Value =
+            serde_json::from_slice(&recorded_request(sent.to_string().as_bytes())).unwrap();
+        assert_eq!(kept, sent);
+    }
+
+    /// A stream is not one JSON document, so it is searched for a secret
+    /// member's name instead. A model's text quoting the word is not one.
+    #[test]
+    fn a_body_that_cannot_be_parsed_is_withheld_only_if_it_names_a_secret() {
+        let quoted = b"data: {\"choices\":[{\"delta\":{\"content\":\"secret\"}}]}\n\n";
+        let mut stream = RecordedBody::default();
+        stream.push(quoted);
+        assert_eq!(stream.seal_response(true), quoted.to_vec());
+
+        let mut named = RecordedBody::default();
+        named.push(b"data: {\"secret\" : \"s3cret\"}\n\n");
+        assert_eq!(named.seal_response(true), WITHHELD_BODY.as_bytes());
+
+        // Cut at the cap, a document cannot be parsed either.
+        let mut cut = RecordedBody::default();
+        cut.push(br#"{"secret":"s3cret","pad":""#);
+        cut.push(&vec![b'x'; RECORD_BODY_MAX_BYTES]);
+        let sealed = cut.seal_response(true);
+        assert!(sealed.starts_with(WITHHELD_BODY.as_bytes()));
+        assert!(!sealed.windows(6).any(|w| w == b"s3cret"));
     }
 }
