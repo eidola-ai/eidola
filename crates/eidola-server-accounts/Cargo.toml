@@ -47,11 +47,12 @@ eidola-tls = { path = "../eidola-tls" }
 
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-# OTLP metrics and logs (`telemetry`); the exporters and providers are built
-# by `eidola-telemetry`.
+# OTLP metrics, logs and client-directed traces (`telemetry`); the exporters
+# and providers are built by `eidola-telemetry`.
 eidola-telemetry = { path = "../eidola-telemetry" }
 opentelemetry = "0.33"
 opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
+tracing-opentelemetry = "0.34"
 opentelemetry-appender-tracing = "0.33"
 
 [dev-dependencies]
@@ -59,3 +60,6 @@ eidola-schema = { path = "../eidola-schema" }
 tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json"] }
 hmac = "0.13"
+# `InMemorySpanExporter` and `InMemoryLogExporter` for the tests pinning which
+# spans and log records reach the exporters.
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }

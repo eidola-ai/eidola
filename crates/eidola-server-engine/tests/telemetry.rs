@@ -76,10 +76,10 @@ async fn a_fresh_node_observes_every_series_at_zero_and_names_its_instance() {
         }
     }
     // The MiMo-V2.6 dev model's KV groups (global, sliding, and its MTP layer's), each a
-    // pool of KV_BLOCKS less the null block, all free, with no host tier.
-    let pools = pools(&node);
-    assert!(!pools.is_empty());
-    for pool in &pools {
+    // pool of KV_BLOCKS less the null block, all free, with no host tier. The engine
+    // thread first counts them just after it reports the node started.
+    observe_until(&node, |node| !pools(node).is_empty()).await;
+    for pool in &pools(&node) {
         assert_eq!(
             *pool,
             PoolOccupancy {

@@ -12,9 +12,10 @@
 //!   export timeouts, in milliseconds
 //!
 //! Everything else the SDK would read from the environment by itself is set
-//! explicitly ([`OtlpConfig`]). What a server records — its instruments, its
-//! sampler, which signals it exports — stays with that server; this crate
-//! only builds the exporters and providers.
+//! explicitly ([`OtlpConfig`]). What a server records — its instruments and
+//! which signals it exports — stays with that server; this crate builds the
+//! exporters and providers, and holds the one rule by which any server
+//! exports a trace ([`trace`]).
 
 mod deployment;
 
@@ -27,6 +28,8 @@ use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
+
+pub mod trace;
 
 /// How often metrics are exported: each export covers this interval, so it is the
 /// finest time resolution any exported metric has.
@@ -43,6 +46,20 @@ pub fn log_filter(rust_log: &str, directives: &[&str]) -> EnvFilter {
             .parse_lossy(rust_log),
         |filter, directive| filter.add_directive(directive.parse().expect("a valid log directive")),
     )
+}
+
+/// The per-layer filter for an OTLP log bridge: events from Eidola's own
+/// crates at whatever level the process filter enables, and from any other
+/// crate only at `warn` and above, whatever `RUST_LOG` says.
+///
+/// Raising `RUST_LOG` is a debugging step, and a dependency's debug output is
+/// not written to be exported: `tokio-postgres` logs every statement's bound
+/// parameters at `debug`, account ids among them. Stderr still shows all the
+/// process filter enables; only the vendor's log stream is held back.
+pub fn otlp_log_targets() -> tracing_subscriber::filter::Targets {
+    tracing_subscriber::filter::Targets::new()
+        .with_default(LevelFilter::WARN)
+        .with_target("eidola", LevelFilter::TRACE)
 }
 
 /// Everything the OTLP exporters, the SDK's processors and the resource are
@@ -324,6 +341,17 @@ fn otlp_timeout(signal_var: &str, lookup: impl Fn(&str) -> Option<String>) -> Du
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_otlp_log_bridge_holds_dependencies_at_warn() {
+        use tracing::Level;
+        let targets = otlp_log_targets();
+        assert!(!targets.would_enable("tokio_postgres::query", &Level::DEBUG));
+        assert!(!targets.would_enable("hyper_util::client", &Level::INFO));
+        assert!(targets.would_enable("tokio_postgres::query", &Level::WARN));
+        assert!(targets.would_enable("eidola_server_accounts::db", &Level::DEBUG));
+        assert!(targets.would_enable("eidola_billing", &Level::TRACE));
+    }
     use super::*;
 
     /// The supplied OTLP clients carry the timeout the exporter would have

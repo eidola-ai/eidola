@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
-use axum::http::{Method, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -23,7 +23,11 @@ use eidola_billing::runtime::DatabaseHealth;
 use eidola_billing::store::Store;
 use eidola_billing::stripe::StripeClient;
 use eidola_common::issuance_authorization::AuthorizationKey;
+use eidola_telemetry::trace::Traceparent;
+use opentelemetry::trace::{SpanContext, TraceContextExt};
 use tokio::net::TcpListener;
+use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
 use utoipa::OpenApi;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -205,7 +209,8 @@ async fn readiness(state: &AppState) -> StatusCode {
 }
 
 /// Time each routed request under its matched route template, which is fixed
-/// in code.
+/// in code, inside an `http.request` span that is exported only when the
+/// request carries a sampled `traceparent` (`telemetry`).
 async fn measure(request: Request, next: Next) -> Response {
     let method = match *request.method() {
         Method::GET => "GET",
@@ -217,10 +222,49 @@ async fn measure(request: Request, next: Next) -> Response {
         .get::<MatchedPath>()
         .map(|path| path.as_str().to_string())
         .unwrap_or_else(|| "unmatched".to_string());
-    let started = std::time::Instant::now();
-    let response = next.run(request).await;
-    telemetry::metrics::http_request(method, route, response.status().as_u16(), started.elapsed());
-    response
+
+    let span = tracing::info_span!(
+        "http.request",
+        otel.kind = "server",
+        http.request.method = method,
+        http.route = %route,
+        http.response.status_code = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    // Before the handler runs: the first child span started under this one
+    // causes it to be built, fixing its sampled flag.
+    if let Some(parent) = requested_trace_parent(request.headers()) {
+        // Fails only when no OpenTelemetry layer is installed, when nothing
+        // is exported anyway.
+        let _ = span.set_parent(opentelemetry::Context::new().with_remote_span_context(parent));
+    }
+
+    async move {
+        let started = std::time::Instant::now();
+        let response = next.run(request).await;
+        let status = response.status().as_u16();
+        let span = tracing::Span::current();
+        span.record("http.response.status_code", status);
+        // A server error fails the span (OpenTelemetry's HTTP conventions),
+        // without the ERROR event that would otherwise be the way to say so.
+        if response.status().is_server_error() {
+            span.record("otel.status_code", "error");
+        }
+        telemetry::metrics::http_request(method, route, status, started.elapsed());
+        response
+    }
+    .instrument(span)
+    .await
+}
+
+/// The sampled remote parent a request asked to be traced under, or `None`
+/// (`eidola_telemetry::trace::Traceparent` decides), counting every
+/// `traceparent` received.
+fn requested_trace_parent(headers: &HeaderMap) -> Option<SpanContext> {
+    let lines = headers.get_all("traceparent");
+    let read = Traceparent::read(lines.iter().map(|line| line.as_bytes()))?;
+    telemetry::metrics::traceparent_received(read.outcome());
+    read.sampled_parent()
 }
 
 /// Check the database admits this build, then serve until `shutdown`,

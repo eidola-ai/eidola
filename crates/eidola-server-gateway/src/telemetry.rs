@@ -38,57 +38,15 @@ use std::time::Duration;
 
 use eidola_common::env::Env;
 use eidola_telemetry::OtlpConfig;
+use eidola_telemetry::trace::ClientDirectedSampler;
 use opentelemetry::KeyValue;
-use opentelemetry::trace::{Link, SpanKind, TraceContextExt, TraceId, TracerProvider as _};
+use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::trace::{SamplingDecision, SamplingResult, ShouldSample, SpanProcessor};
+use opentelemetry_sdk::trace::SpanProcessor;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-
-/// Sampler that records every span in process and exports only those whose
-/// trace was explicitly requested.
-///
-/// - `RecordOnly` for a trace with no sampled parent. The span is built and
-///   run through the processors, so the aggregator sees it, but its sampled
-///   flag stays clear and the exporting processor drops it. This is *not*
-///   `Drop`, which produces a non-recording span: `on_end` would never fire
-///   and every aggregate would read zero.
-/// - `RecordAndSample` when the parent context is already sampled. Middleware
-///   installs a sampled remote parent for a request carrying a `traceparent`
-///   that asks to be sampled; every child span then inherits it, so such a
-///   request exports its whole tree rather than a disconnected fragment.
-///
-/// The sampler never promotes a trace on its own — it propagates the decision
-/// middleware made, which keeps that decision in one place.
-#[derive(Debug, Clone)]
-pub struct ClientDirectedSampler;
-
-impl ShouldSample for ClientDirectedSampler {
-    fn should_sample(
-        &self,
-        parent_context: Option<&opentelemetry::Context>,
-        _trace_id: TraceId,
-        _name: &str,
-        _span_kind: &SpanKind,
-        _attributes: &[KeyValue],
-        _links: &[Link],
-    ) -> SamplingResult {
-        let parent_sampled = parent_context
-            .map(|cx| cx.span().span_context().is_sampled())
-            .unwrap_or(false);
-
-        SamplingResult {
-            decision: if parent_sampled {
-                SamplingDecision::RecordAndSample
-            } else {
-                SamplingDecision::RecordOnly
-            },
-            attributes: Vec::new(),
-            trace_state: Default::default(),
-        }
-    }
-}
 
 /// Span processor that converts finished spans into metrics and discards them.
 ///
@@ -193,10 +151,10 @@ pub fn init(env: &Env) -> Option<OtelGuard> {
         Some(guard) => {
             let trace_layer =
                 otel_trace_layer(guard.tracer_provider.tracer("eidola-server-gateway"));
-            let log_layer = opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
-                &guard.logger_provider,
-            );
-            (Some(trace_layer), Some(log_layer))
+            (
+                Some(trace_layer),
+                Some(otel_log_layer(&guard.logger_provider)),
+            )
         }
         None => (None, None),
     };
@@ -227,18 +185,32 @@ fn log_filter(rust_log: &str) -> EnvFilter {
 /// by which to group them back into a request" that privacy-guarantees.md
 /// §3.3 rules out. Nothing in this server consumes the ambient context
 /// (no propagator, no OTel-API spans), so activation buys nothing and
-/// stays off. The `exported_logs_carry_no_trace_context` test builds its
-/// stack through this same function, so the configuration under test is
-/// the configuration deployed.
-fn otel_trace_layer<S>(
-    tracer: opentelemetry_sdk::trace::SdkTracer,
-) -> tracing_opentelemetry::OpenTelemetryLayer<S, opentelemetry_sdk::trace::SdkTracer>
+/// stays off. Events stay out of the layer too
+/// (`eidola_telemetry::trace::spans_only`), so a client-directed trace
+/// carries no log line as a span event. The `exported_logs_carry_no_trace_context`
+/// test builds its stack through this same function, so the configuration
+/// under test is the configuration deployed.
+fn otel_trace_layer<S>(tracer: opentelemetry_sdk::trace::SdkTracer) -> impl Layer<S>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
 {
     tracing_opentelemetry::layer()
         .with_tracer(tracer)
         .with_context_activation(false)
+        .with_filter(eidola_telemetry::trace::spans_only())
+}
+
+/// The OTLP log bridge exactly as production runs it: dependencies' events
+/// only at `warn` and above (`eidola_telemetry::otlp_log_targets`), so a
+/// raised `RUST_LOG` never exports `tokio-postgres`'s bound parameters.
+fn otel_log_layer<S>(
+    provider: &opentelemetry_sdk::logs::SdkLoggerProvider,
+) -> impl Layer<S> + use<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(provider)
+        .with_filter(eidola_telemetry::otlp_log_targets())
 }
 
 /// Create OTel providers for traces, metrics, and logs via OTLP/HTTP.
@@ -806,8 +778,11 @@ pub(crate) mod capture {
     use opentelemetry_sdk::trace::SpanProcessor;
     use tracing_subscriber::layer::SubscriberExt;
 
+    /// A finished span: its name, aggregated `outcome` and event count.
+    type Finished = (String, &'static str, usize);
+
     #[derive(Debug, Default, Clone)]
-    struct Spans(Arc<Mutex<Vec<(String, &'static str)>>>);
+    struct Spans(Arc<Mutex<Vec<Finished>>>);
 
     impl SpanProcessor for Spans {
         fn on_start(
@@ -818,10 +793,11 @@ pub(crate) mod capture {
         }
 
         fn on_end(&self, span: opentelemetry_sdk::trace::SpanData) {
-            self.0
-                .lock()
-                .unwrap()
-                .push((span.name.to_string(), super::span_outcome(&span.status)));
+            self.0.lock().unwrap().push((
+                span.name.to_string(),
+                super::span_outcome(&span.status),
+                span.events.len(),
+            ));
         }
 
         fn force_flush(&self) -> OTelSdkResult {
@@ -837,6 +813,8 @@ pub(crate) mod capture {
     pub(crate) struct Captured {
         /// Each finished span: its name and aggregated `outcome`.
         pub spans: Vec<(String, &'static str)>,
+        /// How many span events the finished spans carried in all.
+        pub span_events: usize,
         /// How many log records were emitted past the filter.
         pub logs: usize,
     }
@@ -857,15 +835,18 @@ pub(crate) mod capture {
             .with(super::otel_trace_layer(
                 tracer_provider.tracer("eidola-server-gateway"),
             ))
-            .with(
-                opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
-                    &logger_provider,
-                ),
-            );
+            .with(super::otel_log_layer(&logger_provider));
         tracing::subscriber::with_default(subscriber, run);
         let logs = logs.get_emitted_logs().expect("reading emitted logs").len();
-        let spans = spans.0.lock().unwrap().clone();
-        Captured { spans, logs }
+        let finished = spans.0.lock().unwrap().clone();
+        Captured {
+            span_events: finished.iter().map(|(_, _, events)| events).sum(),
+            spans: finished
+                .into_iter()
+                .map(|(name, outcome, _)| (name, outcome))
+                .collect(),
+            logs,
+        }
     }
 }
 
@@ -901,6 +882,20 @@ mod tests {
             ]
         );
         assert_eq!(captured.logs, 0, "a failed call wrote a log record");
+    }
+
+    /// A log line inside a span is a log record and nothing else: the trace
+    /// layer takes no events, so a client-directed trace never carries one
+    /// as a span event.
+    #[test]
+    fn a_log_line_is_not_a_span_event() {
+        let captured = capture::capture(|| {
+            let span = tracing::info_span!("db.get_issuer_key");
+            let _entered = span.enter();
+            tracing::error!(detail = "a field", "an incident inside a span");
+        });
+        assert_eq!(captured.logs, 1);
+        assert_eq!(captured.span_events, 0);
     }
 
     /// Every span this crate opens is tracked by the aggregator or
@@ -974,25 +969,6 @@ mod tests {
         }
     }
 
-    /// With no parent — the shape of every ordinary request — the decision
-    /// must be `RecordOnly`. That is load-bearing and easy to break by
-    /// reaching for the more obvious `AlwaysOff`, which yields `Drop`: spans
-    /// become non-recording, `on_end` never fires, and every aggregate
-    /// silently reads zero. It would look like "tracing is off" rather than
-    /// "the metrics are broken".
-    #[test]
-    fn unauthorized_requests_record_without_sampling() {
-        let result = ClientDirectedSampler.should_sample(
-            None,
-            TraceId::from_bytes([1; 16]),
-            "http.request",
-            &SpanKind::Server,
-            &[],
-            &[],
-        );
-        assert_eq!(result.decision, SamplingDecision::RecordOnly);
-    }
-
     /// An unknown span name must land on a shared bucket, never mint a label
     /// of its own — that is what bounds the cardinality of `SPAN_DURATION`.
     #[test]
@@ -1027,7 +1003,9 @@ mod tests {
     /// ambient context again.
     #[test]
     fn exported_logs_carry_no_trace_context() {
-        use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceState};
+        use opentelemetry::trace::{
+            SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState,
+        };
         use opentelemetry_sdk::logs::InMemoryLogExporter;
         use tracing_opentelemetry::OpenTelemetrySpanExt;
 
@@ -1044,11 +1022,7 @@ mod tests {
             .with(otel_trace_layer(
                 tracer_provider.tracer("eidola-server-gateway"),
             ))
-            .with(
-                opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(
-                    &logger_provider,
-                ),
-            );
+            .with(otel_log_layer(&logger_provider));
 
         tracing::subscriber::with_default(subscriber, || {
             // An ordinary request: a recorded, unsampled (`RecordOnly`) span.

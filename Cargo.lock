@@ -3584,6 +3584,7 @@ dependencies = [
  "tokio-postgres",
  "tower",
  "tracing",
+ "tracing-opentelemetry",
  "tracing-subscriber",
  "utoipa",
  "utoipa-axum",
@@ -3689,6 +3690,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "tempfile",
+ "tracing",
  "tracing-subscriber",
 ]
 
