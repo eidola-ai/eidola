@@ -88,7 +88,8 @@ pub async fn observe(matched_path: Option<MatchedPath>, request: Request, next: 
 /// links them itself, which is why the app's proxy mints a fresh one per
 /// attempt.
 fn requested_trace_parent(headers: &HeaderMap) -> Option<SpanContext> {
-    let read = Traceparent::read(headers.get("traceparent")?.as_bytes());
+    let lines = headers.get_all("traceparent");
+    let read = Traceparent::read(lines.iter().map(|line| line.as_bytes()))?;
     metrics::TRACEPARENT_RECEIVED.add(1, &[KeyValue::new("outcome", read.outcome())]);
     read.sampled_parent()
 }
@@ -117,6 +118,14 @@ mod tests {
     #[test]
     fn an_unsampled_traceparent_yields_no_parent() {
         assert!(requested_trace_parent(&headers("00")).is_none());
+    }
+
+    /// Every field line is read, not only the first.
+    #[test]
+    fn a_repeated_traceparent_yields_no_parent() {
+        let mut repeated = headers("01");
+        repeated.append("traceparent", headers("00")["traceparent"].clone());
+        assert!(requested_trace_parent(&repeated).is_none());
     }
 
     /// A request answered with a server error ends its span failed; any

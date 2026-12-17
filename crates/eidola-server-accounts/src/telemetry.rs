@@ -382,10 +382,14 @@ mod tests {
         crate::app(crate::AppState::new(pool, None, None, None).unwrap())
     }
 
-    async fn live(traceparent: Option<String>) {
+    /// Ask for `/health/live` with one `traceparent` line per flags value.
+    async fn live(flags: &[&str]) {
         let mut request = Request::get("/health/live");
-        if let Some(traceparent) = traceparent {
-            request = request.header("traceparent", traceparent);
+        for flags in flags {
+            request = request.header(
+                "traceparent",
+                format!("00-{TRACE_ID}-00f067aa0ba902b7-{flags}"),
+            );
         }
         let response = app()
             .oneshot(request.body(Body::empty()).unwrap())
@@ -395,8 +399,8 @@ mod tests {
     }
 
     /// A request carrying a sampled `traceparent` exports its request span
-    /// under the caller's trace id; one carrying none, an unsampled one or a
-    /// malformed one exports nothing.
+    /// under the caller's trace id; one carrying none, an unsampled one, a
+    /// malformed one or more than one exports nothing.
     #[tokio::test(flavor = "current_thread")]
     async fn only_a_requested_trace_is_exported() {
         let spans = InMemorySpanExporter::default();
@@ -404,15 +408,16 @@ mod tests {
         let (subscriber, _providers) = stack("", &spans, &logs);
         let _default = tracing::subscriber::set_default(subscriber);
 
-        live(None).await;
-        live(Some(format!("00-{TRACE_ID}-00f067aa0ba902b7-00"))).await;
-        live(Some(format!("00-{TRACE_ID}-00f067aa0ba902b7"))).await;
+        live(&[]).await;
+        live(&["00"]).await;
+        live(&["zz"]).await;
+        live(&["01", "00"]).await;
         assert!(
             spans.get_finished_spans().unwrap().is_empty(),
             "an unrequested trace was exported"
         );
 
-        live(Some(format!("00-{TRACE_ID}-00f067aa0ba902b7-01"))).await;
+        live(&["01"]).await;
         let exported = spans.get_finished_spans().unwrap();
         assert_eq!(exported.len(), 1, "{exported:?}");
         let span = &exported[0];

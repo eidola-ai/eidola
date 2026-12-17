@@ -90,13 +90,29 @@ pub enum Traceparent {
     /// A well-formed header with its sampled flag clear: the request is
     /// treated as untraced.
     NotSampled,
-    /// Anything else, including a value that is not visible ASCII.
+    /// Anything else, including a value that is not visible ASCII and a header
+    /// sent more than once.
     Malformed,
 }
 
 impl Traceparent {
-    /// Read a `traceparent` header's raw value.
-    pub fn read(value: &[u8]) -> Self {
+    /// Read a request's `traceparent` from the raw values of every field line
+    /// it arrived in, or `None` if there were none.
+    ///
+    /// More than one line is malformed, whatever the lines hold. HTTP lets an
+    /// intermediary combine them into one comma-separated value, which is not
+    /// a `traceparent`, so reading only the first would make the decision
+    /// depend on the path the request took.
+    pub fn read<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Option<Self> {
+        let mut values = values.into_iter();
+        let value = values.next()?;
+        Some(match values.next() {
+            None => Self::read_one(value),
+            Some(_) => Self::Malformed,
+        })
+    }
+
+    fn read_one(value: &[u8]) -> Self {
         let Some(parent) = std::str::from_utf8(value).ok().and_then(parse) else {
             return Self::Malformed;
         };
@@ -183,9 +199,38 @@ mod tests {
         format!("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-{flags}").into_bytes()
     }
 
+    /// A request carrying `value` in a single `traceparent` line.
+    fn read(value: &[u8]) -> Traceparent {
+        Traceparent::read([value]).expect("one line")
+    }
+
+    #[test]
+    fn no_lines_are_no_traceparent() {
+        assert_eq!(Traceparent::read([]), None);
+    }
+
+    /// A repeated header reads as its lines combined into one would: malformed,
+    /// even when every line is well formed and asks to be sampled.
+    #[test]
+    fn a_repeated_traceparent_is_malformed() {
+        let (sampled, unsampled) = (header("01"), header("00"));
+        for lines in [
+            [&sampled, &unsampled],
+            [&unsampled, &sampled],
+            [&sampled, &sampled],
+        ] {
+            let read = Traceparent::read(lines.map(Vec::as_slice));
+            assert_eq!(read, Some(Traceparent::Malformed), "{lines:?}");
+            assert_eq!(
+                Traceparent::read([lines.map(Vec::as_slice).join(&b", "[..]).as_slice()]),
+                read
+            );
+        }
+    }
+
     #[test]
     fn a_sampled_traceparent_yields_a_remote_sampled_parent() {
-        let read = Traceparent::read(&header("01"));
+        let read = read(&header("01"));
         assert_eq!(read.outcome(), "sampled");
         let parent = read.sampled_parent().expect("sampled");
         assert!(parent.is_sampled());
@@ -196,17 +241,15 @@ mod tests {
     /// survive.
     #[test]
     fn only_the_sampled_flag_is_carried() {
-        let parent = Traceparent::read(&header("03"))
-            .sampled_parent()
-            .expect("sampled");
+        let parent = read(&header("03")).sampled_parent().expect("sampled");
         assert_eq!(parent.trace_flags(), TraceFlags::SAMPLED);
-        assert_eq!(Traceparent::read(&header("02")), Traceparent::NotSampled);
+        assert_eq!(read(&header("02")), Traceparent::NotSampled);
     }
 
     /// A clear sampled bit is carried through, so the request is not exported.
     #[test]
     fn an_unsampled_traceparent_yields_no_parent() {
-        let read = Traceparent::read(&header("00"));
+        let read = read(&header("00"));
         assert_eq!(read, Traceparent::NotSampled);
         assert_eq!(read.outcome(), "not_sampled");
         assert!(read.sampled_parent().is_none());
@@ -234,7 +277,7 @@ mod tests {
             "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01",
             "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-0F",
         ] {
-            let read = Traceparent::read(bad.as_bytes());
+            let read = read(bad.as_bytes());
             assert_eq!(read, Traceparent::Malformed, "should have rejected {bad:?}");
             assert_eq!(read.outcome(), "malformed");
         }
@@ -246,7 +289,7 @@ mod tests {
     fn a_non_utf8_value_is_malformed() {
         let mut value = header("01");
         value[3] = 0xff;
-        assert_eq!(Traceparent::read(&value), Traceparent::Malformed);
+        assert_eq!(read(&value), Traceparent::Malformed);
     }
 
     /// With no parent — the shape of every ordinary request — the decision
@@ -269,9 +312,7 @@ mod tests {
 
     #[test]
     fn a_sampled_parent_is_followed() {
-        let parent = Traceparent::read(&header("01"))
-            .sampled_parent()
-            .expect("sampled");
+        let parent = read(&header("01")).sampled_parent().expect("sampled");
         let cx = opentelemetry::Context::new().with_remote_span_context(parent.clone());
         let result = ClientDirectedSampler.should_sample(
             Some(&cx),

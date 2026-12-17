@@ -261,7 +261,8 @@ async fn measure(request: Request, next: Next) -> Response {
 /// (`eidola_telemetry::trace::Traceparent` decides), counting every
 /// `traceparent` received.
 fn requested_trace_parent(headers: &HeaderMap) -> Option<SpanContext> {
-    let read = Traceparent::read(headers.get("traceparent")?.as_bytes());
+    let lines = headers.get_all("traceparent");
+    let read = Traceparent::read(lines.iter().map(|line| line.as_bytes()))?;
     telemetry::metrics::traceparent_received(read.outcome());
     read.sampled_parent()
 }
