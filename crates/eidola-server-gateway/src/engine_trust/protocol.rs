@@ -108,6 +108,11 @@ impl ValidatedRequest {
         &self.raw
     }
 
+    /// The strict parse, to lend its members ([`crate::engine_router::subset::check_prompt`]).
+    pub(crate) fn request_mut(&mut self) -> &mut ChatCompletionRequest {
+        &mut self.parsed
+    }
+
     /// Name the model by the weights hash its reference resolved to
     /// (`Catalog::resolve`): from here on the request, and the body the node
     /// receives ([`engine_request_body`]), carry the hash and never the
@@ -810,7 +815,7 @@ mod tests {
         let raw = r#"{"model":"m","messages":[
             {"role":"user","content":"\u0068i"},
             {"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function",
-              "function":{"name":"f","arguments":"{}"},"x":1.0000000000000000000001,"x":2E+0}]},
+              "function":{"name":"f","arguments":{"x":1.0000000000000000000001,"x":2E+0}}}]},
             {"role":"tool","tool_call_id":"c","content":"4"}],
           "tools":[{"type":"function","function":{"name":"f","parameters":{
             "properties":{"b":{"maximum":1.0000000000000000000001e0},"a":{"minimum":-0.0}}}}}]}"#;

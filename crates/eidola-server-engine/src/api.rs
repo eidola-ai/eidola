@@ -1,33 +1,28 @@
 //! The wire contract: the strict request the gateway forwards, and the response shapes.
 //!
-//! The request is the gateway's strict chat-completions subset (`eidola-server-gateway`'s
-//! `types.rs`: the same fields, nullability and `deny_unknown_fields`), plus one field the
-//! gateway adds, `cache_key`. Every request asks for a stream with
-//! `stream_options.include_usage`, the only answer this node gives. Anything else is
-//! refused, so the engine's own parameter
-//! surface is not reachable from outside. A continuation (`continue_final_message`, with
-//! `add_generation_prompt: false`) is part of the subset: its prompt ends inside the
-//! final assistant message, at the field it continues.
+//! The request is `eidola_common::chat_request::ChatCompletionRequest`, the one type the
+//! gateway reads its clients' requests with: unknown members are refused at every depth,
+//! and the rules over a parsed request (`check_subset`) are the ones the gateway refuses
+//! by before it verifies a spend. A node adds its own: every request asks for a stream with
+//! `stream_options.include_usage`, the only answer this node gives, and carries no
+//! `credentials` (the gateway's, never forwarded). Anything else is refused, so the
+//! engine's own parameter surface is not reachable from outside. A continuation
+//! (`continue_final_message`, with `add_generation_prompt: false`) is part of the subset:
+//! its prompt ends inside the final assistant message, at the field it continues.
 //!
-//! The strict types only *validate* `messages` and `tools`. The prompt is rendered from
+//! The strict type only *validates* `messages` and `tools`. The prompt is rendered from
 //! the same body parsed again by the chat crate's order-preserving JSON parser, because
 //! `serde_json::Value` sorts object keys and rounds large integers, and the template
 //! prints both (`eidola-engine-chat/AGENTS.md`).
 
-use base64::Engine as _;
-use eidola_common::engine_protocol::{
-    CACHE_KEY_BYTES, CACHE_KEY_TEXT_LEN, CachedPrefix, ContinueField, FinalContent, FinalMessage,
-    SubsetError, ToolChoice, check_cached_prefix, check_continuation, check_max_completion_tokens,
-    check_stop, check_tool_call_arguments, check_tool_choice,
-};
+pub use eidola_common::chat_request::ChatCompletionRequest;
+use eidola_common::chat_request::check_subset;
+use eidola_common::engine_protocol::{CachedPrefix, ContinueField, ToolChoice};
 use eidola_engine::secret::CacheKey;
 use eidola_engine_chat::json::{self as chat_json, Json};
-use serde::Deserialize;
 use zeroize::Zeroize;
 
 use crate::error::ApiError;
-
-mod untagged;
 
 /// Most stop sequences a request may carry, and the longest one in UTF-8 bytes. Stop
 /// sequences are delimiters (`"\n\n"`, `"Observation:"`, an end marker); Eidola's own
@@ -45,164 +40,6 @@ const _: () = assert!(
     chat_json::MAX_DEPTH == eidola_common::engine_protocol::MAX_ENCODED_JSON_DEPTH,
     "the shared depth bound of decoded arguments is the chat parser's"
 );
-
-/// A chat completion request, as the gateway forwards it.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChatCompletionRequest {
-    pub model: String,
-    pub messages: Vec<Message>,
-    #[serde(default)]
-    pub max_completion_tokens: Option<u32>,
-    #[serde(default)]
-    pub temperature: Option<f32>,
-    #[serde(default)]
-    pub top_p: Option<f32>,
-    #[serde(default)]
-    pub stream: bool,
-    #[serde(default)]
-    pub stream_options: Option<StreamOptions>,
-    #[serde(default)]
-    pub stop: Option<StopSequence>,
-    #[serde(default)]
-    pub tools: Option<Vec<serde_json::Value>>,
-    #[serde(default)]
-    pub tool_choice: Option<serde_json::Value>,
-    /// Whether the prompt ends with a new assistant turn; with a continuation it may only
-    /// be `false` (`eidola_common::engine_protocol::check_continuation`).
-    #[serde(default)]
-    pub add_generation_prompt: Option<bool>,
-    /// Continue the final assistant message rather than answer it: `true` (its content)
-    /// or the name of the field to continue. Read by `check_continuation`.
-    #[serde(default)]
-    pub continue_final_message: Option<serde_json::Value>,
-    /// The client's prefix-cache key: 32 bytes, base64url without padding. Content-class:
-    /// never logged, and turned into the engine's lineage as soon as it is decoded. Its text is
-    /// scrubbed whenever it is dropped, including when a later field fails to parse and
-    /// serde drops the partly built request.
-    #[serde(default)]
-    pub cache_key: Option<CacheKeyText>,
-    /// The declared cached prefix, `{"cached_tokens", "new_tokens"}` exactly
-    /// (`eidola_common::engine_protocol::CachedPrefix`): the request is served only if
-    /// the prefix cache holds that many of its prompt's leading tokens under its key and
-    /// the prompt has at most that many more.
-    #[serde(default)]
-    pub cached_prefix: Option<serde_json::Value>,
-}
-
-/// The cache key's JSON text, zeroed when dropped. Deserialized straight from a string, so
-/// the text is never held by an unscrubbed owner.
-pub struct CacheKeyText(String);
-
-impl CacheKeyText {
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Drop for CacheKeyText {
-    fn drop(&mut self) {
-        self.0.zeroize();
-        #[cfg(test)]
-        tests::record_scrub(&self.0);
-    }
-}
-
-impl std::fmt::Debug for CacheKeyText {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CacheKeyText(<redacted>)")
-    }
-}
-
-impl<'de> Deserialize<'de> for CacheKeyText {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        String::deserialize(d).map(CacheKeyText)
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StreamOptions {
-    #[serde(default)]
-    pub include_usage: bool,
-}
-
-/// `stop`: one sequence or a list. Deserialized as `#[serde(untagged)]` would be
-/// (`untagged`).
-#[derive(Debug)]
-pub enum StopSequence {
-    Single(String),
-    Multiple(Vec<String>),
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Message {
-    pub role: Role,
-    #[serde(default)]
-    pub content: Option<MessageContent>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub tool_calls: Option<Vec<serde_json::Value>>,
-    #[serde(default)]
-    pub tool_call_id: Option<String>,
-    /// An assistant message's reasoning, which the template renders before its content.
-    #[serde(default)]
-    pub reasoning_content: Option<String>,
-}
-
-impl Message {
-    /// This message as the continuation rule reads a final message.
-    fn as_final(&self) -> FinalMessage<'_> {
-        FinalMessage {
-            is_assistant: self.role == Role::Assistant,
-            content: match &self.content {
-                None => FinalContent::Absent,
-                Some(MessageContent::Text(text)) => FinalContent::Text(text),
-                Some(MessageContent::Parts(_)) => FinalContent::Parts,
-            },
-            has_tool_calls: self.tool_calls.as_ref().is_some_and(|c| !c.is_empty()),
-            reasoning_content: self.reasoning_content.as_deref(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Role {
-    System,
-    User,
-    Assistant,
-    Tool,
-}
-
-/// A message's `content`: text, or a list of parts. Deserialized as `#[serde(untagged)]`
-/// would be (`untagged`).
-#[derive(Debug)]
-pub enum MessageContent {
-    Text(String),
-    Parts(Vec<ContentPart>),
-}
-
-/// A content part, tagged by its `type` member. Every variant denies unknown fields: the
-/// template renders the parts from the raw body, and it treats an `image_url`, `image`,
-/// `audio` or `video` key on a part as multimodal content, so a key this type does not
-/// name must never get through. Deserialized as
-/// `#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]` would be,
-/// within [`MessageContent`] (`untagged`).
-#[derive(Debug)]
-pub enum ContentPart {
-    Text { text: String },
-    ImageUrl { image_url: ImageUrl },
-}
-
-/// An image part's `image_url`, denying unknown fields (`untagged`).
-#[derive(Debug)]
-pub struct ImageUrl {
-    pub url: String,
-    pub detail: Option<String>,
-}
 
 /// A request that passed every check that needs no model: what the pipeline runs.
 pub struct ValidRequest {
@@ -241,9 +78,6 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
         .map_err(|e| ApiError::invalid(e.to_string()))?;
     let mut req: ChatCompletionRequest =
         serde_json::from_slice(body).map_err(ApiError::from_serde)?;
-    // Decode (and scrub) the key first, so no early return leaves it in memory.
-    let cache_key = req.cache_key.take().map(decode_cache_key).transpose()?;
-
     if req.model != model_id {
         return Err(ApiError::ModelNotFound);
     }
@@ -253,53 +87,27 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
     if !req.stream || !req.stream_options.as_ref().is_some_and(|o| o.include_usage) {
         return Err(ApiError::invalid(STREAM_REQUIRED));
     }
-    // The subset's rules, by the functions the gateway refuses with before routing.
-    let invalid = |e: SubsetError| ApiError::invalid(e.to_string());
-    if req.messages.is_empty() {
-        return Err(invalid(SubsetError::EmptyMessages));
+    // The spends paid the gateway; one that reaches a node was not sent by it.
+    if req.credentials.is_some() {
+        return Err(ApiError::invalid(NO_CREDENTIALS));
     }
-    for m in &req.messages {
-        if let Some(MessageContent::Parts(parts)) = &m.content
-            && parts
-                .iter()
-                .any(|p| matches!(p, ContentPart::ImageUrl { .. }))
-        {
-            return Err(invalid(SubsetError::ImageContent));
-        }
-    }
-    check_max_completion_tokens(req.max_completion_tokens).map_err(invalid)?;
-    let stop = match req.stop.take() {
-        None => Vec::new(),
-        Some(StopSequence::Single(s)) => vec![s],
-        Some(StopSequence::Multiple(v)) => v,
-    };
-    check_stop(&stop).map_err(invalid)?;
+    // The subset's rules, by the function the gateway refuses with before any spend.
+    let subset = check_subset(&req, shape.values)
+        .map_err(|refusal| ApiError::invalid(refusal.error.to_string()))?;
+    // The shared key type scrubs itself whenever it is dropped, an early return
+    // included; its bytes become the engine's own scrubbed key here.
+    let cache_key = req.cache_key.take().map(|key| {
+        let mut bytes = *key.as_bytes();
+        CacheKey::from_buffer(&mut bytes)
+    });
     let tools_given = req.tools.as_ref().is_some_and(|t| !t.is_empty());
-    let tool_choice = check_tool_choice(req.tool_choice.as_ref()).map_err(invalid)?;
     // "none" is honoured by not showing the model any tools (below), so there is
     // nothing to parse either.
-    let parse_tools = tool_choice == ToolChoice::Auto && tools_given;
-    let continuation = check_continuation(
-        req.continue_final_message.as_ref(),
-        req.add_generation_prompt,
-        req.messages.last().map(Message::as_final),
-    )
-    .map_err(invalid)?;
-    let cached_prefix = req
-        .cached_prefix
-        .as_ref()
-        .map(|v| CachedPrefix::from_value(v).ok_or_else(|| ApiError::invalid(CACHED_PREFIX_SHAPE)))
-        .transpose()?;
-    check_cached_prefix(cached_prefix, cache_key.is_some()).map_err(invalid)?;
-    // The chat formats decode string tool-call arguments into the tree the prompt is
-    // rendered from, so the values those strings hold count toward the same cap.
-    check_tool_call_arguments(
-        shape.values,
-        req.messages
-            .iter()
-            .flat_map(|m| m.tool_calls.iter().flatten()),
-    )
-    .map_err(invalid)?;
+    let parse_tools = subset.tool_choice == ToolChoice::Auto && tools_given;
+    let tool_choice = subset.tool_choice;
+    let continuation = subset.continuation;
+    let cached_prefix: Option<CachedPrefix> = req.cached_prefix.map(|p| p.0);
+    let stop = req.stop.take().map(|s| s.into_vec()).unwrap_or_default();
     // The strict tree has said all it can: it is dropped before the second parse, so the
     // two trees are never held at once.
     let (max_completion_tokens, temperature, top_p) =
@@ -345,73 +153,27 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
     })
 }
 
-/// Decodes the key into a fixed stack buffer (no heap copy, no by-value array), hands it
-/// to [`CacheKey::from_buffer`], which scrubs it, and scrubs the text (dropping it) and the
-/// buffer's slack. Copies outside this crate's reach remain: the request body's bytes in the HTTP
-/// stack's shared read buffers, and serde_json's scratch buffer when the key's JSON string
-/// uses escapes.
-fn decode_cache_key(text: CacheKeyText) -> Result<CacheKey, ApiError> {
-    // Room for any 43-character input; a longer one is refused before decoding.
-    let mut buf = [0u8; 48];
-    let decoded = if text.as_str().len() == CACHE_KEY_TEXT_LEN {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode_slice(text.as_str().as_bytes(), &mut buf)
-    } else {
-        Ok(0)
-    };
-    drop(text);
-    let result = match decoded {
-        Ok(CACHE_KEY_BYTES) => {
-            let key: &mut [u8; 32] = (&mut buf[..32]).try_into().expect("32 bytes");
-            Ok(CacheKey::from_buffer(key))
-        }
-        _ => Err(ApiError::invalid(CACHE_KEY_SHAPE)),
-    };
-    buf.zeroize();
-    result
-}
-
 const STREAM_REQUIRED: &str =
     "this node answers only a stream: stream must be true, with stream_options.include_usage";
 
-const CACHE_KEY_SHAPE: &str = "cache_key must be 32 bytes, base64url without padding";
-
-const CACHED_PREFIX_SHAPE: &str =
-    "cached_prefix must be {\"cached_tokens\": <u32>, \"new_tokens\": <u32>} and nothing else";
+const NO_CREDENTIALS: &str = "a node takes no credentials: they pay the gateway";
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
-
-    thread_local! {
-        /// Per dropped `CacheKeyText` on this thread: its capacity, and whether every byte
-        /// of it read zero after the scrub.
-        static SCRUBS: RefCell<Vec<(usize, bool)>> = const { RefCell::new(Vec::new()) };
-    }
-
-    /// Called by `CacheKeyText::drop` after zeroing, before the buffer is freed.
-    pub(super) fn record_scrub(s: &String) {
-        let cap = s.capacity();
-        // SAFETY: the allocation is live (the `String` has not been dropped yet), `cap`
-        // bytes long, and every byte of it was just written by `zeroize`, which zeroes
-        // the whole capacity.
-        let bytes = unsafe { std::slice::from_raw_parts(s.as_ptr(), cap) };
-        let zero = bytes.iter().all(|b| *b == 0);
-        SCRUBS.with(|v| v.borrow_mut().push((cap, zero)));
-    }
-
-    fn take_scrubs() -> Vec<(usize, bool)> {
-        SCRUBS.with(|v| std::mem::take(&mut *v.borrow_mut()))
-    }
 
     const KEY: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-    /// A field after `cache_key` failing to parse drops the partly built request: the key
-    /// text is scrubbed then too, and the request is refused as invalid.
+    fn body(extra: &str) -> String {
+        format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"stream":true,"stream_options":{{"include_usage":true}}{extra}}}"#
+        )
+    }
+
+    /// A field after `cache_key` failing to parse refuses the request as invalid (the
+    /// shared key type scrubs its text and bytes whenever it is dropped).
     #[test]
-    fn a_failure_after_the_cache_key_scrubs_it() {
-        take_scrubs();
+    fn a_failure_after_the_cache_key_is_invalid() {
         for body in [
             format!(r#"{{"cache_key":"{KEY}","model":5}}"#),
             format!(r#"{{"cache_key":"{KEY}","unknown":1}}"#),
@@ -420,38 +182,71 @@ mod tests {
         ] {
             let e = parse_request(body.as_bytes(), "m").unwrap_err();
             assert!(matches!(e, ApiError::InvalidRequest(_)), "{body}: {e}");
-            let scrubs = take_scrubs();
-            assert!(!scrubs.is_empty(), "{body}: the key text was not dropped");
-            assert!(
-                scrubs.iter().all(|&(cap, zero)| cap >= KEY.len() && zero),
-                "{body}: {scrubs:?}"
-            );
         }
     }
 
-    /// A body that is not JSON is refused by the shape scan before anything is parsed,
-    /// so no key text is ever allocated.
     #[test]
-    fn a_malformed_body_never_holds_the_key() {
-        take_scrubs();
-        let body = format!(r#"{{"cache_key":"{KEY}","#);
-        let e = parse_request(body.as_bytes(), "m").unwrap_err();
-        assert!(matches!(e, ApiError::InvalidRequest(_)), "{e}");
-        assert!(take_scrubs().is_empty());
+    fn a_decoded_cache_key_reaches_the_request() {
+        let req = parse_request(body(&format!(r#","cache_key":"{KEY}""#)).as_bytes(), "m").unwrap();
+        assert!(req.cache_key.is_some());
+        for bad in ["AAAA", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"] {
+            let e = parse_request(body(&format!(r#","cache_key":"{bad}""#)).as_bytes(), "m");
+            assert!(matches!(e, Err(ApiError::InvalidRequest(_))), "{bad}");
+        }
     }
 
-    /// The accepted path scrubs it too.
+    /// The gateway never forwards the spends that paid it, so a node refuses a request
+    /// that carries any, and every member at any depth the shared type does not name.
     #[test]
-    fn a_decoded_cache_key_is_scrubbed() {
-        take_scrubs();
-        let body = format!(
-            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"stream":true,"stream_options":{{"include_usage":true}},"cache_key":"{KEY}"}}"#
+    fn credentials_and_unknown_members_are_refused() {
+        let refund_key = "ab".repeat(32);
+        for extra in [
+            format!(r#","credentials":[{{"token":"AAAA","refund_key":"{refund_key}"}}]"#),
+            r#","credentials":[]"#.to_string(),
+            r#","seed":1"#.to_string(),
+            r#","tools":[{"type":"function","function":{"name":"f"},"x":1}]"#.to_string(),
+            r#","tools":[{"type":"function","function":{"name":"f","strict":true}}]"#.to_string(),
+            r#","stream_options":{"include_usage":true,"x":1}"#.to_string(),
+        ] {
+            let e = parse_request(body(&extra).as_bytes(), "m");
+            assert!(matches!(e, Err(ApiError::InvalidRequest(_))), "{extra}");
+        }
+        let call = r#"{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","index":0,"function":{"name":"f","arguments":"{}"}}]}"#;
+        let text = body("").replace(
+            r#"{"role":"user","content":"hi"}"#,
+            &format!(r#"{{"role":"user","content":"hi"}},{call}"#),
         );
-        let req = parse_request(body.as_bytes(), "m").unwrap();
-        assert!(req.cache_key.is_some());
-        let scrubs = take_scrubs();
-        assert_eq!(scrubs.len(), 1, "{scrubs:?}");
-        assert!(scrubs[0].1);
+        assert!(parse_request(text.as_bytes(), "m").is_err());
+    }
+
+    /// The shared sampling rule, which the gateway refuses by before any
+    /// spend, refuses exactly what the engine's own sampler would.
+    #[test]
+    fn the_shared_sampling_rule_is_the_samplers() {
+        let values = [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            0.5,
+            1.0,
+            1.0 + f32::EPSILON,
+            2.0,
+        ];
+        for temperature in values {
+            for top_p in values {
+                let shared =
+                    eidola_common::engine_protocol::check_sampling(Some(temperature), Some(top_p))
+                        .is_ok();
+                let sampler =
+                    eidola_engine::sampling::SamplingParams::new(temperature, 0, top_p, 0.0, 0)
+                        .is_ok();
+                assert_eq!(shared, sampler, "temperature {temperature}, top_p {top_p}");
+            }
+        }
     }
 
     /// A body the gateway padded to its size bucket (`engine_wire_body`; trailing
@@ -475,41 +270,5 @@ mod tests {
         assert_eq!(read.tools, plain.tools);
         assert_eq!(read.max_completion_tokens, plain.max_completion_tokens);
         assert_eq!(read.cache_key.is_some(), plain.cache_key.is_some());
-    }
-
-    /// The decoder accepts exactly the texts the shared shape rule
-    /// (`eidola_common::engine_protocol::is_cache_key_text`) accepts, which is
-    /// what the gateway checks before a request is paid for: every final
-    /// character after a valid prefix, and lengths, alphabets and padding
-    /// around it.
-    #[test]
-    fn the_decoder_agrees_with_the_shared_shape_rule() {
-        let prefix = &KEY[..42];
-        let mut texts: Vec<String> = (0u8..=255)
-            .filter_map(|b| char::from_u32(b.into()))
-            .map(|c| format!("{prefix}{c}"))
-            .collect();
-        texts.extend([
-            String::new(),
-            prefix.to_string(),
-            format!("{KEY}A"),
-            format!("{prefix}="),
-            format!("+{}", &KEY[1..]),
-            format!("/{}", &KEY[1..]),
-            "_-0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJK".to_string(),
-            "_-0123456789abcdefghijklmnopqrstuvwxyzABCDE".to_string(),
-            "_-0123456789abcdefghijklmnopqrstuvwxyzABCDF".to_string(),
-            "_-0123456789abcdefghijklmnopqrstuvwxyzABCDA".to_string(),
-        ]);
-        let mut accepted = 0;
-        for text in texts {
-            let shared = eidola_common::engine_protocol::is_cache_key_text(&text);
-            let decoded = decode_cache_key(CacheKeyText(text.clone())).is_ok();
-            assert_eq!(decoded, shared, "{text:?}");
-            accepted += usize::from(decoded);
-        }
-        // Sixteen canonical final characters after the zero prefix, and the
-        // two mixed-alphabet keys ending in `E` and `A`.
-        assert_eq!(accepted, 18);
     }
 }

@@ -160,7 +160,7 @@
             }
           },
           "400": {
-            "description": "Invalid request; a request that does not set `stream` to true (every chat answer is a stream), a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a completion ceiling past the model's `max_output_tokens`, a `cached_prefix` without a `cache_key` or with no cached token, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window",
+            "description": "Invalid request; a member the request type does not name, at any depth; a request outside what a node serves (an image part, a `tool_choice` other than `auto` or `none`, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a request that does not set `stream` to true (every chat answer is a stream), a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a completion ceiling past the model's `max_output_tokens`, a `cached_prefix` without a `cache_key` or with no cached token, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window",
             "content": {
               "application/json": {
                 "schema": {
@@ -585,7 +585,7 @@
       },
       "CachedPrefix": {
         "type": "object",
-        "description": "A request's declared cached prefix (the member [`CachedPrefixMember`]\nreads): exactly these two members.",
+        "description": "A request's declared cached prefix, as documented: exactly these two\nmembers.",
         "required": [
           "cached_tokens",
           "new_tokens"
@@ -687,7 +687,7 @@
               "string",
               "null"
             ],
-            "description": "The client's prefix-cache key: 32 bytes, base64url without padding\n(`eidola_common::engine_protocol`). The engine scopes prefix-cache\nreuse to requests carrying the same key; without one, nothing a\nrequest computes is reused by any other.\n\n**Secret, and never serialized.** It is held decoded in a\nscrubbed-on-drop buffer, prints redacted, and `Serialize` skips it, so\nno re-serialization of a request (the pricing walk's, say) can carry\nit anywhere. The one writer is\n`engine_trust::protocol::engine_request_body`.",
+            "description": "The client's prefix-cache key: 32 bytes, base64url without padding\n([`protocol`]). The engine scopes prefix-cache reuse to requests\ncarrying the same key; without one, nothing a request computes is\nreused by any other. Secret, and never serialized.",
             "maxLength": 43,
             "minLength": 43,
             "pattern": "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"
@@ -696,7 +696,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/CachedPrefix",
-                "description": "The prompt's declared cached prefix (`eidola_common::engine_protocol::\nCachedPrefix`): its first `cached_tokens` tokens are in the engine's\nprefix cache under this request's `cache_key`, and it has at most\n`new_tokens` after them. The cached part is priced by this declaration;\nnew tokens are held at the budget and charged at reported usage within\nit. Tier selection uses the reported total capped at cached plus new.\nThe engine refuses it before computing anything unless both hold (`409`,\n`cached_prefix_missing` or `prompt_budget_exceeded`). It needs a\n`cache_key`, at least one cached token, and a model that sells a\ncached rate."
+                "description": "The prompt's declared cached prefix ([`CachedPrefix`]): its first\n`cached_tokens` tokens are in the engine's prefix cache under this\nrequest's `cache_key`, and it has at most `new_tokens` after them."
               },
               {
                 "type": "null"
@@ -707,7 +707,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ContinueFinalMessage",
-                "description": "Continue the final assistant message instead of answering it: the\nprompt ends inside that message, so the model resumes exactly where it\nstopped. `true` (or `\"content\"`) continues its `content`;\n`\"reasoning_content\"` continues its `reasoning_content`, for a message\nthat stopped before any answer. The members and their meaning are\nvLLM's and SGLang's, and the field name is `transformers`'\n`apply_chat_template` argument; the rules are\n`eidola_common::engine_protocol::check_continuation`."
+                "description": "Continue the final assistant message instead of answering it: `true`\n(or `\"content\"`) continues its `content`, `\"reasoning_content\"` its\nreasoning ([`protocol::check_continuation`])."
               },
               {
                 "type": "null"
@@ -719,7 +719,7 @@
             "items": {
               "$ref": "#/components/schemas/SpendCredential"
             },
-            "description": "The anonymous credits paying for this request: one element per spend\n(one, or two: a drain and a fill), each an ACT Token and its refund\nrecovery key (`eidola_common::spend_credentials`), in the order the\ncharge is consumed from them. Required; a request without it is\nrefused before anything is recorded, as is one that carries a\ncredential in a header instead.\n\n**Secret, and never serialized**, like `cache_key`: it prints\nredacted, `Serialize` skips it, and the body forwarded to an engine\nleaves it out (`engine_trust::protocol::engine_request_body`).",
+            "description": "The anonymous credits paying for this request: one element per spend\n(one, or two: a drain and a fill), each an ACT Token and its refund\nrecovery key ([`crate::spend_credentials`]), in the order the charge is\nconsumed from them. The gateway requires it; it never reaches a node.\nSecret, and never serialized.",
             "maxItems": 2,
             "minItems": 1
           },
@@ -729,7 +729,7 @@
               "null"
             ],
             "format": "int32",
-            "description": "The maximum number of completion tokens to generate.",
+            "description": "The most tokens to generate.",
             "minimum": 0
           },
           "messages": {
@@ -737,17 +737,17 @@
             "items": {
               "$ref": "#/components/schemas/Message"
             },
-            "description": "A list of messages comprising the conversation."
+            "description": "The conversation."
           },
           "model": {
             "type": "string",
-            "description": "ID of the model to use."
+            "description": "The model: `tag`, `tag@sha256:<hex>` or `sha256:<hex>`."
           },
           "stop": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/StopSequence",
-                "description": "Up to 4 sequences where the API will stop generating."
+                "description": "Up to four sequences that end the answer."
               },
               {
                 "type": "null"
@@ -756,13 +756,13 @@
           },
           "stream": {
             "type": "boolean",
-            "description": "Whether to stream the response. Must be `true`: every chat answer is\na stream, and a request without it is refused before anything is\nspent. A client that reads one whole answer assembles it from the\nstream."
+            "description": "Whether to stream the answer. The gateway serves chat only as a\nstream, and refuses a request without `\"stream\": true` before\nanything is spent."
           },
           "stream_options": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/StreamOptions",
-                "description": "Streaming options. The OpenAI-compatible field; we accept it for\nAPI parity with clients that already set it (e.g. an SDK setting\n`include_usage: true` to capture token counts in the final chunk).\nNote: the server sets `include_usage` to `true` before forwarding\nupstream, and the final usage chunk reaches the client whatever it\nasked: usage is required for accurate per-token refunds and isn't a\nclient choice."
+                "description": "Streaming options. The gateway asks its engine for usage whatever a\nclient sends here, and the final usage chunk reaches the client."
               },
               {
                 "type": "null"
@@ -775,18 +775,28 @@
               "null"
             ],
             "format": "float",
-            "description": "Sampling temperature between 0 and 2."
+            "description": "Sampling temperature: finite and at least 0."
           },
           "tool_choice": {
-            "description": "How the model should choose among `tools` (`\"none\"` / `\"auto\"` /\n`\"required\"`, or a `{\"type\":\"function\", …}` object). Opaque\npass-through for the same reason as [`Self::tools`]."
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ToolChoice",
+                "description": "How the model chooses among `tools`: `\"auto\"` (also the meaning of\nnone given) or `\"none\"`, which withholds them from the prompt."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "tools": {
             "type": [
               "array",
               "null"
             ],
-            "items": {},
-            "description": "Tool (function) definitions the model may call.\n\n**Opaque pass-through.** Each entry is forwarded upstream verbatim:\nthe server never executes a tool and has no reason to understand the\nJSON Schema inside `function.parameters`, while modelling it would\nmean rejecting (via this struct's `deny_unknown_fields`) every\nprovider extension a client legitimately sends. Keeping the entries\nas raw `Value`s is also what lets the pricing contract measure\nexactly the bytes that go on the wire — see\n`handlers::chargeable_prompt_tokens_for`."
+            "items": {
+              "$ref": "#/components/schemas/Tool"
+            },
+            "description": "Function tools the model may call."
           },
           "top_p": {
             "type": [
@@ -794,7 +804,7 @@
               "null"
             ],
             "format": "float",
-            "description": "Nucleus sampling parameter."
+            "description": "Nucleus sampling: greater than 0 and at most 1."
           }
         },
         "additionalProperties": false
@@ -884,7 +894,6 @@
         "oneOf": [
           {
             "type": "object",
-            "description": "Text content.",
             "required": [
               "text",
               "type"
@@ -903,7 +912,6 @@
           },
           {
             "type": "object",
-            "description": "Image content via URL.",
             "required": [
               "image_url",
               "type"
@@ -921,7 +929,7 @@
             }
           }
         ],
-        "description": "A content part within a multimodal message."
+        "description": "A content part, tagged by its `type`, with exactly its variant's members.\nA node serves text only, so an image part is refused by\n[`check_subset`] with that reason rather than as a shape."
       },
       "ContinueFinalMessage": {
         "oneOf": [
@@ -1066,9 +1074,117 @@
           "tool_calls"
         ]
       },
+      "FunctionCall": {
+        "type": "object",
+        "description": "A replayed tool call's function.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "arguments": {
+            "description": "The arguments, as the model wrote them: usually a string encoding an\nobject. Which forms a model reads is its format's\n([`crate::prompt_rules`])."
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "FunctionDefinition": {
+        "type": "object",
+        "description": "A function tool's function.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "parameters": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The JSON Schema of the function's arguments, shown to the model as\ngiven."
+          },
+          "strict": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Structured outputs: only `false` (or none) is served, since a node\nhas no constrained decoding ([`check_subset`])."
+          }
+        },
+        "additionalProperties": false
+      },
+      "FunctionKind": {
+        "type": "string",
+        "description": "The one kind of tool and tool call: `\"function\"`.",
+        "enum": [
+          "function"
+        ]
+      },
+      "FunctionTool": {
+        "type": "object",
+        "description": "A tool definition's strict shape: what a [`Tool`] must be.",
+        "required": [
+          "type",
+          "function"
+        ],
+        "properties": {
+          "function": {
+            "$ref": "#/components/schemas/FunctionDefinition"
+          },
+          "namespace": {
+            "description": "The tool's namespace, as DeepSeek's prompt format reads it: a string,\nor an object with a `name` and a `description`\n([`crate::prompt_rules`] holds it to that)."
+          },
+          "type": {
+            "$ref": "#/components/schemas/FunctionKind"
+          }
+        },
+        "additionalProperties": false
+      },
+      "FunctionToolCall": {
+        "type": "object",
+        "description": "A replayed tool call's strict shape: what a [`ToolCall`] must be.",
+        "required": [
+          "function"
+        ],
+        "properties": {
+          "function": {
+            "$ref": "#/components/schemas/FunctionCall"
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "namespace": {
+            "description": "The call's namespace, as DeepSeek's prompt format reads it."
+          },
+          "type": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FunctionKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
       "ImageUrl": {
         "type": "object",
-        "description": "An image URL reference.",
+        "description": "An image URL.",
         "required": [
           "url"
         ],
@@ -1077,15 +1193,12 @@
             "type": [
               "string",
               "null"
-            ],
-            "description": "Optional detail level for the image."
+            ]
           },
           "url": {
-            "type": "string",
-            "description": "The URL of the image, or a base64-encoded data URI."
+            "type": "string"
           }
-        },
-        "additionalProperties": false
+        }
       },
       "IssueCredentialsRequest": {
         "type": "object",
@@ -1222,7 +1335,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/MessageContent",
-                "description": "The content of the message.\n\nNullable since tool calling: an assistant message that only called\ntools carries `\"content\": null`. The key is deliberately **always\nserialized** (no `skip_serializing_if`) — several chat templates\nrequire it to exist, and clients send the explicit `null` for that\nreason, so dropping it on the way upstream would change the request."
+                "description": "The message's content. Nullable: an assistant message that only\ncalled tools carries `\"content\": null`. Always serialized (several\nchat templates require the key, and clients send the `null`)."
               },
               {
                 "type": "null"
@@ -1234,33 +1347,35 @@
               "string",
               "null"
             ],
-            "description": "An optional name for the participant."
+            "description": "A name for the participant."
           },
           "reasoning_content": {
             "type": [
               "string",
               "null"
             ],
-            "description": "An assistant message's reasoning, which the model's chat template\nrenders before its content: what a continuation of a message that\nstopped mid-reasoning carries, and charged as prompt text\n(`eidola_common::prompt_charge`)."
+            "description": "An assistant message's reasoning, rendered before its content: what a\ncontinuation of a message that stopped mid-reasoning carries, and\ncharged as prompt text ([`crate::prompt_charge`])."
           },
           "role": {
             "$ref": "#/components/schemas/Role",
-            "description": "The role of the message author."
+            "description": "The author's role."
           },
           "tool_call_id": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The id of the tool call this message answers (`role: \"tool\"` only)."
+            "description": "The id of the tool call this message answers (`role: \"tool\"`)."
           },
           "tool_calls": {
             "type": [
               "array",
               "null"
             ],
-            "items": {},
-            "description": "Tool calls the assistant made, replayed by the client verbatim on the\nfollow-up request.\n\n**Opaque pass-through**, like [`ChatCompletionRequest::tools`]: the\nclient is required to replay the call objects it received\nunchanged (ids and any provider extension fields intact), so the\nserver must not normalize them through a narrower struct."
+            "items": {
+              "$ref": "#/components/schemas/ToolCall"
+            },
+            "description": "The tool calls an assistant made, replayed as they were received."
           }
         },
         "additionalProperties": false
@@ -1277,7 +1392,7 @@
             }
           }
         ],
-        "description": "Message content can be a simple string or array of content parts (for multimodal)."
+        "description": "A message's content: a string, or a list of parts."
       },
       "Modality": {
         "type": "string",
@@ -1718,7 +1833,7 @@
       },
       "Role": {
         "type": "string",
-        "description": "The role of a message author.",
+        "description": "A message author's role. A role outside these four (`developer`\nincluded) is refused: the formats place a system message differently, so\nno renaming of one means the same thing on every model.",
         "enum": [
           "system",
           "user",
@@ -1748,7 +1863,7 @@
       },
       "SpendCredential": {
         "type": "object",
-        "description": "One element of a request body's `credentials` member, as documented.",
+        "description": "One element of a request's `credentials` member, as documented.",
         "required": [
           "token",
           "refund_key"
@@ -1780,18 +1895,30 @@
             }
           }
         ],
-        "description": "Stop sequence can be a single string or array of strings."
+        "description": "`stop`: one sequence, or a list of them."
       },
       "StreamOptions": {
         "type": "object",
-        "description": "OpenAI-compatible streaming options.",
+        "description": "Streaming options.",
         "properties": {
           "include_usage": {
             "type": "boolean",
-            "description": "Include token-usage statistics in the final stream chunk. The\nserver forces this on for upstream calls so it can compute\naccurate refunds; the field exists here only to round-trip\nhonest clients."
+            "description": "Include token usage in the final chunk."
           }
         },
         "additionalProperties": false
+      },
+      "Tool": {
+        "$ref": "#/components/schemas/FunctionTool",
+        "description": "A tool definition: a [`FunctionTool`], kept as the JSON it arrived as."
+      },
+      "ToolCall": {
+        "$ref": "#/components/schemas/FunctionToolCall",
+        "description": "A replayed tool call: a [`FunctionToolCall`], kept as the JSON it\narrived as."
+      },
+      "ToolChoice": {
+        "type": "object",
+        "description": "`tool_choice`: a string, or a [`NamedToolChoice`], kept as the JSON it\narrived as. Which values a node serves is [`check_subset`]'s."
       },
       "TransportInfo": {
         "type": "object",

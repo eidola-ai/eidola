@@ -300,7 +300,7 @@ fn the_densest_bodies_stay_within_the_read_and_admission_budgets() {
             at_cap(&|n| {
                 as_messages(&format!(
                     r#"{{"role":"assistant","tool_calls":[{}]}}"#,
-                    repeated("{}", n)
+                    repeated(r#"{"function":{"name":""}}"#, n)
                 ))
             }),
         ),

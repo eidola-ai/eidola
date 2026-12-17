@@ -1968,7 +1968,7 @@ async fn hold_issuing_key(
 #[serde(deny_unknown_fields)]
 pub struct RefundRecoveryRequest {
     /// Exactly one spend: its Token and its refund recovery key.
-    #[schema(value_type = Vec<crate::types::SpendCredential>, min_items = 1, max_items = 1)]
+    #[schema(value_type = Vec<eidola_common::chat_request::SpendCredential>, min_items = 1, max_items = 1)]
     pub credentials: crate::types::Credentials,
 }
 

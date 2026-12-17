@@ -867,6 +867,13 @@ pub enum SubsetError {
     /// A tool call's string `arguments` nesting JSON deeper than
     /// [`MAX_ENCODED_JSON_DEPTH`].
     ArgumentsTooDeep,
+    /// A temperature that is not finite and at least 0.
+    Temperature,
+    /// A `top_p` outside (0, 1].
+    TopP,
+    /// A tool asking for structured outputs (`strict: true`): a node has no
+    /// constrained decoding.
+    StrictTool,
 }
 
 impl core::fmt::Display for SubsetError {
@@ -916,6 +923,11 @@ impl core::fmt::Display for SubsetError {
                 "a tool call's string arguments nest JSON deeper than {MAX_ENCODED_JSON_DEPTH} \
                  levels"
             ),
+            SubsetError::Temperature => f.write_str("temperature must be finite and at least 0"),
+            SubsetError::TopP => f.write_str("top_p must be greater than 0 and at most 1"),
+            SubsetError::StrictTool => f.write_str(
+                "this model has no structured outputs: a tool's strict may only be false",
+            ),
         }
     }
 }
@@ -943,6 +955,23 @@ pub fn check_stop<S: AsRef<str>>(stops: &[S]) -> Result<(), SubsetError> {
     }
     if stops.iter().any(|s| s.as_ref().len() > MAX_STOP_BYTES) {
         return Err(SubsetError::StopTooLong);
+    }
+    Ok(())
+}
+
+/// The node's sampling ranges (`eidola_engine::sampling::SamplingParams::new`):
+/// a temperature finite and at least 0, a `top_p` in (0, 1]. A JSON number too
+/// large for an `f32` parses to infinity, which is refused.
+pub fn check_sampling(temperature: Option<f32>, top_p: Option<f32>) -> Result<(), SubsetError> {
+    if let Some(t) = temperature
+        && !(t.is_finite() && t >= 0.0)
+    {
+        return Err(SubsetError::Temperature);
+    }
+    if let Some(p) = top_p
+        && !(p > 0.0 && p <= 1.0)
+    {
+        return Err(SubsetError::TopP);
     }
     Ok(())
 }

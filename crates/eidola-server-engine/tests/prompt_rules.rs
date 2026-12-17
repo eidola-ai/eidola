@@ -537,12 +537,20 @@ fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
         failure_persistence: None,
         ..Config::default()
     });
-    // A text the wire subset refuses (nested past its bound) never reaches a format.
-    let mut judged = 0;
+    // A call in a shape the request type does not name (`custom`, or the call
+    // itself) never reaches a format, nor does a text the wire subset refuses
+    // (nested past its bound); of the `function`-shaped calls, most are judged.
+    let (mut judged, mut typed) = (0, 0);
     for body in edges() {
+        let function_shaped = body.contains(r#""function":"#);
+        typed += usize::from(function_shaped);
         let Some((rules, rendered)) = verdicts(&model, &salts, &body) else {
             continue;
         };
+        assert!(
+            function_shaped,
+            "{format:?}: read outside the type's shape\n{body}"
+        );
         judged += 1;
         assert_eq!(
             rules.is_ok(),
@@ -552,7 +560,7 @@ fn holds(model: Arc<LoadedModel>, format: PromptFormat) {
             rendered.err(),
         );
     }
-    assert!(judged > edges().len() / 2, "{judged} edge bodies judged");
+    assert!(judged > typed / 2, "{judged} of {typed} edge bodies judged");
     let (subset, accepted) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let outcome = runner.run(&request(), |body| {
         let Some((rules, rendered)) = verdicts(&model, &salts, &body) else {
