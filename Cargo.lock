@@ -5052,6 +5052,7 @@ dependencies = [
  "ratex-layout",
  "ratex-parser",
  "ratex-types",
+ "rustix 1.1.6",
  "smallvec",
  "unicode-segmentation",
 ]

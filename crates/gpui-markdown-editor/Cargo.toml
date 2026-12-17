@@ -54,6 +54,9 @@ gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] 
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["test-support", "font-kit"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+rustix = { version = "1", features = ["time"] }
+
 [[test]]
 name = "visual"
 path = "tests/visual.rs"
