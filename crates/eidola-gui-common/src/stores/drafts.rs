@@ -146,6 +146,8 @@ pub enum DraftsFailure {
 struct SpaceDrafts {
     /// How many views show this space.
     views: usize,
+    /// The last view went with the app's windows, and is to come back.
+    set_aside: bool,
     drafts: Vec<SharedDraft>,
     /// Drafts that ended here, so a read that started earlier cannot bring one
     /// back. `Some` while storage has still to be told.
@@ -163,6 +165,11 @@ struct SpaceDrafts {
 }
 
 impl SpaceDrafts {
+    /// Whether the space is on screen, or will be again.
+    fn is_wanted(&self) -> bool {
+        self.views > 0 || self.set_aside
+    }
+
     /// Everything storage does not hold yet.
     fn unsaved(&self, space_id: &str) -> Vec<DraftWrite> {
         self.drafts
@@ -231,14 +238,18 @@ impl DraftsStore {
 
     /// A view opened on the space: read its stored drafts.
     pub fn acquire(&mut self, space_id: &str, cx: &mut Context<Self>) {
-        self.spaces.entry(space_id.to_string()).or_default().views += 1;
+        let space = self.spaces.entry(space_id.to_string()).or_default();
+        space.views += 1;
+        space.set_aside = false;
         self.retry(space_id, cx);
     }
 
     /// A view on the space closed. The last one out saves what is unsaved and
     /// forgets the rest; a draft that cannot be saved is kept for the next
-    /// window that opens here.
+    /// window that opens here. A space the app means to show again may still be
+    /// waiting for its row, so its drafts go on being saved.
     pub fn release(&mut self, space_id: &str, cx: &mut Context<Self>) {
+        let set_aside = crate::host::keeps_space(cx, space_id);
         let Some(space) = self.spaces.get_mut(space_id) else {
             return;
         };
@@ -246,6 +257,8 @@ impl DraftsStore {
         if space.views > 0 {
             return;
         }
+        space.set_aside = set_aside;
+        space.missing_tries = 0;
         let writes = space.unsaved(space_id);
         // Whether a post in flight lands is the database's to say from here:
         // nothing that could settle it is left.
@@ -257,23 +270,69 @@ impl DraftsStore {
                 return;
             }
         };
-        let saves = bridge::save_drafts(core, writes);
+        let mut saves = bridge::save_drafts(core, writes);
         let key = space_id.to_string();
         space.closing = Some(cx.spawn(async move |this, cx| {
-            let saved = saves.await;
-            let _ = this.update(cx, |this, cx| {
-                this.saved(&key, saved, cx);
-                let Some(space) = this.spaces.get_mut(&key) else {
+            loop {
+                let saved = saves.await;
+                let Ok(true) = this.update(cx, |this, cx| this.closed(&key, saved, cx)) else {
                     return;
                 };
-                space.closing = None;
-                if space.views > 0 {
-                    this.refresh(&key, cx);
-                } else if space.failure.is_none() {
-                    this.spaces.remove(&key);
+                cx.background_executor().timer(SAVE_PAUSE).await;
+                match this.update(cx, |this, _| this.save_closed(&key)) {
+                    Ok(Some(again)) => saves = again,
+                    _ => return,
                 }
-            });
+            }
         }));
+    }
+
+    /// Note what a closed space's save did. `true` when it is worth another.
+    fn closed(
+        &mut self,
+        space_id: &str,
+        saved: Result<Result<Saved, AppError>, tokio::sync::oneshot::error::RecvError>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.saved(space_id, saved, cx);
+        let Some(space) = self.spaces.get_mut(space_id) else {
+            return false;
+        };
+        if space.views == 0
+            && space.set_aside
+            && space.failure.is_none()
+            && !space.unsaved(space_id).is_empty()
+        {
+            return true;
+        }
+        space.closing = None;
+        if space.views > 0 {
+            self.refresh(space_id, cx);
+        } else if space.failure.is_none() {
+            self.spaces.remove(space_id);
+        }
+        false
+    }
+
+    /// Save a closed space again, unless a window has opened on it or nothing
+    /// is left to save.
+    fn save_closed(
+        &mut self,
+        space_id: &str,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<Saved, AppError>>> {
+        let space = self.spaces.get_mut(space_id)?;
+        if space.views > 0 {
+            space.closing = None;
+            return None;
+        }
+        let writes = space.unsaved(space_id);
+        match self.app_core.clone() {
+            Some(core) if !writes.is_empty() => Some(bridge::save_drafts(core, writes)),
+            _ => {
+                self.spaces.remove(space_id);
+                None
+            }
+        }
     }
 
     /// Read again, and save again, whatever failed.
@@ -417,8 +476,8 @@ impl DraftsStore {
     /// went. The saves are on their way when this returns: a caller that is
     /// quitting waits on the answer for as long as it can afford.
     ///
-    /// Text on screen whose space still has no row when the tries run out is an
-    /// error: the screen holds the only copy.
+    /// Text whose space still has no row when the tries run out is an error:
+    /// this process holds the only copy.
     pub fn save_all(
         &self,
         cx: &gpui::App,
@@ -429,11 +488,12 @@ impl DraftsStore {
             .flat_map(|(id, space)| space.unsaved(id))
             .collect();
         // A deletion has nothing to delete in a space that is not there, and
-        // with no window left such a space took its drafts with it.
+        // with no window left or to come back such a space took its drafts with
+        // it.
         let needed: Vec<String> = self
             .spaces
             .values()
-            .filter(|space| space.views > 0)
+            .filter(|space| space.is_wanted())
             .flat_map(|space| space.drafts.iter().map(|d| d.id.clone()))
             .collect();
         let core = self.app_core.clone().filter(|_| !writes.is_empty())?;
@@ -553,9 +613,9 @@ impl DraftsStore {
                 }
             }
         }
-        // With no window left, a space that is not there took its drafts with
-        // it. With one, its row may still be on its way.
-        if missing && space.views > 0 {
+        // With no window left or to come back, a space that is not there took
+        // its drafts with it. Otherwise its row may still be on its way.
+        if missing && space.is_wanted() {
             space.missing_tries += 1;
             if space.missing_tries < MISSING_SPACE_TRIES {
                 let now = cx.background_executor().now();

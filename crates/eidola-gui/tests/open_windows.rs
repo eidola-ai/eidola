@@ -441,6 +441,53 @@ fn text_whose_space_is_not_stored_is_not_called_saved(cx: &mut TestAppContext) {
     assert!(answer(cx).is_ok());
 }
 
+/// ⌘Q can come before a new space's own row does. Its text is held until there
+/// is a space to save it in.
+#[gpui::test]
+fn a_draft_set_aside_before_its_space_is_stored_is_kept(cx: &mut TestAppContext) {
+    let scene = scene(cx);
+    let space = "01900000-0000-7000-8000-000000000001".to_string();
+    scene.install(
+        vec![OpenWindow {
+            kind: WindowContent::Space(space.clone()),
+            display: None,
+            frame: WindowFrame {
+                x: 0.,
+                y: 0.,
+                width: 640.,
+                height: 480.,
+            },
+            state: WindowState::Windowed,
+            active_draft_id: None,
+            inspector_open: false,
+        }],
+        cx,
+    );
+    let drafts = scene.stores.drafts.clone();
+    drafts.update(cx, |d, cx| {
+        d.acquire(&space, cx);
+        d.write_for_test(&space, None, "The tide", cx);
+        d.release(&space, cx);
+    });
+    let pending = |cx: &mut TestAppContext| cx.update(|cx| drafts.read(cx).save_all(cx).is_some());
+    for _ in 0..3 {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    cx.run_until_parked();
+    assert!(pending(cx), "the text is still held");
+    scene
+        .core
+        .runtime()
+        .block_on(scene.core.create_space_with_id(space.clone(), None))
+        .unwrap();
+    wait_until(cx, "the text is saved, and let go", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(600));
+        scene.drafts(&space) == ["The tide"] && !pending(cx)
+    });
+}
+
 fn futures_ready<T: 'static>(task: &mut std::pin::Pin<Box<gpui::Task<T>>>) -> Option<T> {
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     match task.as_mut().poll(&mut cx) {
