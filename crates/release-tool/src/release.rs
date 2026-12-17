@@ -78,23 +78,21 @@ pub fn identify(repo: &str, tag: &str, reproduced_manifest: Option<&Path>) -> Re
     }
 
     let manifest_sha256 = crate::sha256_hex(&manifest_bytes);
-    println!("== release identified ==");
+    println!("\n== Release commits ==");
     println!("  this:     {tag}  →  {git_commit}");
     match &fields.previous_release {
         Some(p) => println!("  previous: v{}  →  {}", p.version, p.git_commit),
         None => println!("  previous: none ({tag} is the first release of its chain)"),
     }
     println!("  manifest: sha256 {manifest_sha256}");
-    println!(
-        "  update policy: {} → {}{}",
-        trust_root::UPDATE_POLICY_SHA256,
-        fields.update_policy_sha256,
-        if fields.update_policy_sha256 == trust_root::UPDATE_POLICY_SHA256 {
-            " (unchanged)"
-        } else {
-            " (a checkpoint: clients install this release before any later one)"
-        }
-    );
+    let policy = &fields.update_policy_sha256;
+    if policy == trust_root::UPDATE_POLICY_SHA256 {
+        println!("  update policy (unchanged): {policy}");
+    } else {
+        println!("  required policy:  {}", trust_root::UPDATE_POLICY_SHA256);
+        println!("  installed policy: {policy}");
+        println!("  Checkpoint required. Clients install this release before any later one.");
+    }
     Ok(Release {
         tag: tag.to_string(),
         git_commit,
