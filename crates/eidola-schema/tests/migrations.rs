@@ -7,8 +7,10 @@
 //! `BILLING_TEST_DATABASE_URL`, and `DATABASE_SSL_CERT` for a root outside the
 //! WebPKI): the anchor with every numbered migration applied has the catalog a
 //! fresh `schema.sql` has, and every deferred step applies to a fresh
-//! `schema.sql`. The database tests create and drop databases of their own, so
-//! the role needs `CREATEDB`.
+//! `schema.sql`, and a populated database comes through both with its rows.
+//! The database tests create and drop databases of their own, so the role
+//! needs `CREATEDB`. Each database's objects belong to `pg_database_owner`,
+//! as the live database's do.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +35,13 @@ const ANCHOR: &str = "0000_v0.1.0.sql";
 /// would make `schema.sql` and the replay agree while the live database never
 /// changes.
 const ANCHOR_SHA256: &str = "4c8ba6db1f15538c4aecc78c0a6535e78e21fc946cc03939940e5ddadc3278db";
+
+/// A database at the anchor's schema, with rows in every table.
+const FIXTURE: &str = include_str!("fixtures/0000_v0.1.0.sql");
+
+/// The migration that makes `schema_migration`. It and every later one set
+/// the owning role and record themselves.
+const FIRST_RECORDED: usize = 3;
 
 fn migrations_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations")
@@ -227,15 +236,96 @@ fn check_header(path: &str, m: &Migration, deferred: bool) {
     }
 }
 
+/// The statement by which the migration of this number and name records
+/// itself. One that runs in a transaction fails when run again, or before the
+/// migration it follows; one that does not is finished by running it again.
+fn record_statement(number: usize, name: &str, transaction: bool) -> String {
+    let name = name.strip_suffix(".sql").unwrap();
+    let (column, previous) = if number == FIRST_RECORDED {
+        ("", String::new())
+    } else {
+        (", previous", format!(", {}", number - 1))
+    };
+    let again = if transaction {
+        ""
+    } else {
+        " ON CONFLICT (number) DO NOTHING"
+    };
+    format!(
+        "INSERT INTO schema_migration (number, name{column}) VALUES ({number}, '{name}'{previous}){again}"
+    )
+}
+
+/// Checks that a migration runs as the role that owns the schema, whoever
+/// applies it, and that it records itself: last, so that a
+/// `Transaction: none` one is recorded only once all of it ran. A deferred
+/// step (`number` is `None`) has no number to record yet.
+fn check_role_and_record(path: &str, m: &Migration, number: Option<usize>) {
+    let transaction = m.runs() == 1;
+    let statements: Vec<String> = split_statements(&m.sql)
+        .unwrap()
+        .iter()
+        .map(|s| s.sql.split_whitespace().collect::<Vec<_>>().join(" "))
+        .map(|s| s.trim_end_matches(';').to_string())
+        .collect();
+    let (role, role_at, last) = if transaction {
+        ("SET LOCAL ROLE pg_database_owner", 1, statements.len() - 2)
+    } else {
+        ("SET ROLE pg_database_owner", 0, statements.len() - 1)
+    };
+    assert!(
+        statements[role_at].ends_with(role),
+        "{path}: start with `{role};`, so the schema's owner owns what it makes"
+    );
+    let records = statements
+        .iter()
+        .filter(|s| s.contains("INTO schema_migration"))
+        .count();
+    let Some(number) = number else {
+        assert_eq!(
+            records, 0,
+            "{path}: a deferred step is recorded once it has a number"
+        );
+        return;
+    };
+    let record = record_statement(number, &m.name, transaction);
+    assert!(
+        records == 1 && statements[last].ends_with(&record),
+        "{path}: end with `{record};`"
+    );
+}
+
 #[test]
 fn migration_files_follow_the_layout() {
     let numbered = numbered();
-    for m in &numbered[1..] {
-        check_header(&format!("migrations/{}", m.name), m, false);
+    for (number, m) in numbered.iter().enumerate().skip(1) {
+        let path = format!("migrations/{}", m.name);
+        check_header(&path, m, false);
+        if number >= FIRST_RECORDED {
+            check_role_and_record(&path, m, Some(number));
+        }
     }
     for m in &deferred() {
-        check_header(&format!("migrations/deferred/{}", m.name), m, true);
+        let path = format!("migrations/deferred/{}", m.name);
+        check_header(&path, m, true);
+        check_role_and_record(&path, m, None);
     }
+    // A fresh database is recorded at the newest migration, and only there.
+    let newest = numbered.last().unwrap().name.strip_suffix(".sql").unwrap();
+    let fresh = format!(
+        "INSERT INTO schema_migration (number, name) VALUES ({}, '{newest}');",
+        numbered.len() - 1
+    );
+    assert_eq!(
+        eidola_schema::SCHEMA
+            .matches("INTO schema_migration")
+            .count(),
+        1
+    );
+    assert!(
+        eidola_schema::SCHEMA.contains(&fresh),
+        "schema.sql: record the newest migration with `{fresh}`"
+    );
     for m in &numbered {
         split_statements(&m.sql).unwrap();
     }
@@ -711,7 +801,38 @@ impl Scratch {
             .batch_execute(&format!("CREATE DATABASE {name} TEMPLATE template0"))
             .await
             .unwrap();
-        Scratch { name, config, tls }
+        let scratch = Scratch { name, config, tls };
+        // Making an extension takes a privilege on the database, which its
+        // owner has and `pg_database_owner` has not.
+        scratch
+            .connect()
+            .await
+            .batch_execute("CREATE EXTENSION pgcrypto")
+            .await
+            .unwrap();
+        scratch
+    }
+
+    /// A session as the schema's owner.
+    async fn connect_as_owner(&self) -> Client {
+        let client = self.connect().await;
+        client
+            .batch_execute("SET ROLE pg_database_owner")
+            .await
+            .unwrap();
+        client
+    }
+
+    /// Applies numbered migration `number` in a session of its own, as each
+    /// `psql -f` runs: as the schema's owner for a file that does not set the
+    /// role itself.
+    async fn migrate(&self, number: usize, m: &Migration) {
+        let session = if number < FIRST_RECORDED {
+            self.connect_as_owner().await
+        } else {
+            self.connect().await
+        };
+        apply(&session, &format!("migrations/{}", m.name), &m.sql).await;
     }
 
     async fn connect(&self) -> Client {
@@ -794,11 +915,21 @@ async fn apply(client: &Client, file: &str, sql: &str) {
     }
 }
 
+/// The newest migration recorded.
+async fn recorded(client: &Client) -> i64 {
+    client
+        .query_one("SELECT max(number) FROM schema_migration", &[])
+        .await
+        .unwrap()
+        .get(0)
+}
+
 /// What a schema is, as the catalog of `public` states it: every relation,
 /// column, constraint, index, function, view, rule, trigger, type, sequence,
 /// policy and comment, and the rows of every table and populated materialized
 /// view; and which schemas and extensions the database has. Objects an
-/// extension owns are left out. Grants and owners are not the schema's (they
+/// extension owns are left out, and so are `schema_migration`'s rows, which
+/// say how a database came to its schema ([`recorded`]). Grants and owners are not the schema's (they
 /// are set per deployment), so they are left out too.
 async fn catalog(client: &Client) -> BTreeMap<&'static str, Vec<String>> {
     const NOT_EXTENSION: &str = "NOT EXISTS (SELECT 1 FROM pg_depend d \
@@ -961,7 +1092,7 @@ async fn catalog(client: &Client) -> BTreeMap<&'static str, Vec<String>> {
         .query(
             "SELECT quote_ident(c.relname) FROM pg_class c \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE n.nspname = 'public' \
+             WHERE n.nspname = 'public' AND c.relname <> 'schema_migration' \
              AND (c.relkind IN ('r', 'p') OR c.relkind = 'm' AND c.relispopulated) ORDER BY 1",
             &[],
         )
@@ -1031,24 +1162,43 @@ async fn the_migrations_reproduce_the_schema() {
     let migrations = numbered();
     let fresh = Scratch::new("fresh").await;
     let migrated = Scratch::new("migrated").await;
-    apply(&fresh.connect().await, "schema.sql", eidola_schema::SCHEMA).await;
-    // Each file in a session of its own, as each `psql -f` runs, and each
-    // side read from a fresh session, so no file's session settings shape
-    // what the comparison sees. A second
-    // run of a `Transaction: none` migration must change nothing.
-    for m in &migrations {
-        let file = format!("migrations/{}", m.name);
-        apply(&migrated.connect().await, &file, &m.sql).await;
+    let session = fresh.connect_as_owner().await;
+    apply(&session, "schema.sql", eidola_schema::SCHEMA).await;
+    // Each side is read from a fresh session, so no file's session settings
+    // shape what the comparison sees. A second run of a `Transaction: none`
+    // migration must change nothing.
+    for (number, m) in migrations.iter().enumerate() {
+        migrated.migrate(number, m).await;
         if m.runs() == 2 {
             let once = catalog(&migrated.connect().await).await;
-            apply(&migrated.connect().await, &file, &m.sql).await;
+            migrated.migrate(number, m).await;
             let twice = catalog(&migrated.connect().await).await;
             if let Some(report) = difference(("after one run", &once), ("after two", &twice)) {
-                panic!("{file} changes the database when run again:\n{report}");
+                panic!("{} changes the database when run again:\n{report}", m.name);
             }
         }
     }
     let migrated_client = migrated.connect().await;
+    let newest = (migrations.len() - 1) as i64;
+    assert_eq!(recorded(&migrated_client).await, newest);
+    assert_eq!(recorded(&fresh.connect().await).await, newest);
+    let strays: Vec<String> = migrated_client
+        .query(
+            "SELECT c.relname::TEXT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = 'public' AND c.relowner <> 'pg_database_owner'::regrole \
+             UNION ALL \
+             SELECT p.proname::TEXT FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = 'public' AND p.proowner <> 'pg_database_owner'::regrole \
+             AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass \
+             AND d.objid = p.oid AND d.deptype = 'e')",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(strays, [""; 0], "not owned by pg_database_owner");
     let (want, got) = (
         catalog(&fresh.connect().await).await,
         catalog(&migrated_client).await,
@@ -1079,7 +1229,8 @@ async fn the_migrations_reproduce_the_schema() {
 async fn deferred_steps_apply_to_the_current_schema() {
     for (n, step) in deferred().iter().enumerate() {
         let db = Scratch::new(&format!("deferred{n}")).await;
-        apply(&db.connect().await, "schema.sql", eidola_schema::SCHEMA).await;
+        let session = db.connect_as_owner().await;
+        apply(&session, "schema.sql", eidola_schema::SCHEMA).await;
         for _ in 0..step.runs() {
             let session = db.connect().await;
             apply(
@@ -1090,4 +1241,178 @@ async fn deferred_steps_apply_to_the_current_schema() {
             .await;
         }
     }
+}
+
+/// Each table's name and columns.
+async fn columns(client: &Client) -> BTreeMap<String, Vec<String>> {
+    let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for row in client
+        .query(
+            "SELECT table_name::TEXT, column_name::TEXT FROM information_schema.columns \
+             JOIN information_schema.tables USING (table_schema, table_name) \
+             WHERE table_schema = 'public' AND table_type = 'BASE TABLE' \
+             ORDER BY table_name, ordinal_position",
+            &[],
+        )
+        .await
+        .unwrap()
+    {
+        tables.entry(row.get(0)).or_default().push(row.get(1));
+    }
+    tables
+}
+
+/// A table's rows, sorted, with the named columns as text.
+async fn rows(client: &Client, table: &str, columns: &[String]) -> Vec<Vec<Option<String>>> {
+    let list: Vec<String> = columns.iter().map(|c| format!("\"{c}\"::TEXT")).collect();
+    let mut rows: Vec<Vec<Option<String>>> = client
+        .query(&format!("SELECT {} FROM {table}", list.join(", ")), &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (0..columns.len()).map(|i| row.get(i)).collect())
+        .collect();
+    rows.sort();
+    rows
+}
+
+/// **A populated database comes through the migrations.** The fixture has a
+/// row in every table of the anchor. After every numbered migration, and then
+/// after every deferred step, each table still has the same rows, with the
+/// same values in every column that is still there.
+#[tokio::test]
+#[ignore]
+async fn a_populated_database_is_carried_through() {
+    let db = Scratch::new("populated").await;
+    let migrations = numbered();
+    db.migrate(0, &migrations[0]).await;
+    apply(&db.connect_as_owner().await, "the fixture", FIXTURE).await;
+    let reader = db.connect().await;
+    let tables = columns(&reader).await;
+    let mut before = BTreeMap::new();
+    for (table, columns) in &tables {
+        let found = rows(&reader, table, columns).await;
+        assert!(!found.is_empty(), "the fixture has no row in {table}");
+        before.insert(table, found);
+    }
+
+    for (number, m) in migrations.iter().enumerate().skip(1) {
+        db.migrate(number, m).await;
+    }
+    let steps = deferred();
+    for step in std::iter::once(None).chain(steps.iter().map(Some)) {
+        let when = step.map_or("the numbered migrations", |s| s.name.as_str());
+        if let Some(step) = step {
+            apply(&db.connect().await, when, &step.sql).await;
+        }
+        let reader = db.connect().await;
+        let now = columns(&reader).await;
+        for (table, was) in &tables {
+            let Some(now) = now.get(table) else {
+                continue;
+            };
+            let kept: Vec<usize> = (0..was.len()).filter(|&i| now.contains(&was[i])).collect();
+            let mut want: Vec<Vec<Option<String>>> = before[table]
+                .iter()
+                .map(|row| kept.iter().map(|&i| row[i].clone()).collect())
+                .collect();
+            want.sort();
+            let kept: Vec<String> = kept.iter().map(|&i| was[i].clone()).collect();
+            assert_eq!(
+                rows(&reader, table, &kept).await,
+                want,
+                "{table}, after {when}"
+            );
+        }
+    }
+}
+
+/// A migration that records itself refuses to run again, or before the one it
+/// follows, and 0003 refuses a database that has not had 0001 and 0002, or
+/// whose objects are not the migrating role's to change.
+#[tokio::test]
+#[ignore]
+async fn a_migration_out_of_turn_is_refused() {
+    let migrations = numbered();
+    let first = &migrations[FIRST_RECORDED];
+    let db = Scratch::new("order").await;
+    let refusal = async |sql: &str| {
+        let session = db.connect().await;
+        let mut refused = None;
+        for statement in split_statements(sql).unwrap() {
+            if let Err(e) = session.batch_execute(&statement.sql).await {
+                refused = Some(e.as_db_error().unwrap().message().to_string());
+                break;
+            }
+        }
+        refused.expect("refused")
+    };
+    for (number, m) in migrations.iter().enumerate().take(FIRST_RECORDED) {
+        if number > 0 {
+            let why = refusal(&first.sql).await;
+            assert!(why.contains(&format!("migration {number:04}")), "{why}");
+        }
+        db.migrate(number, m).await;
+    }
+    // Nor can it, or any later one, change what another role owns.
+    let admin = db.connect().await;
+    admin
+        .batch_execute("ALTER TABLE nullifier OWNER TO CURRENT_USER")
+        .await
+        .unwrap();
+    let why = refusal(&first.sql).await;
+    assert_eq!(why, "not owned by pg_database_owner: nullifier");
+    admin
+        .batch_execute("ALTER TABLE nullifier OWNER TO pg_database_owner")
+        .await
+        .unwrap();
+    db.migrate(FIRST_RECORDED, first).await;
+    let later = |number: usize| {
+        format!(
+            "BEGIN; {}; COMMIT;",
+            record_statement(number, &format!("{number:04}_later.sql"), true)
+        )
+    };
+    let why = refusal(&first.sql).await;
+    assert!(why.contains("already exists"), "{why}");
+    let why = refusal(&later(5)).await;
+    assert!(why.contains("foreign key"), "{why}");
+    let session = db.connect().await;
+    session.batch_execute(&later(4)).await.unwrap();
+    let why = refusal(&later(4)).await;
+    assert!(why.contains("duplicate key"), "{why}");
+    assert_eq!(recorded(&session).await, 4);
+}
+
+/// The layout test refuses a file that forgets its role or its record.
+#[test]
+fn a_migration_must_set_its_role_and_record_itself() {
+    let check = |sql: &str, number: Option<usize>| {
+        let m = Migration {
+            name: "0007_example.sql".into(),
+            sql: sql.into(),
+        };
+        std::panic::catch_unwind(|| check_role_and_record("example", &m, number)).is_ok()
+    };
+    let record =
+        "INSERT INTO schema_migration (number, name, previous)\n    VALUES (7, '0007_example', 6)";
+    let role = "SET LOCAL ROLE pg_database_owner;";
+    assert!(check(
+        &format!("BEGIN; {role} SELECT 1; {record}; COMMIT;"),
+        Some(7)
+    ));
+    assert!(!check(
+        &format!("BEGIN; SELECT 1; {record}; COMMIT;"),
+        Some(7)
+    ));
+    assert!(!check(&format!("BEGIN; {role} SELECT 1; COMMIT;"), Some(7)));
+    assert!(!check(&format!("BEGIN; {role} {record}; COMMIT;"), Some(8)));
+    assert!(!check(&format!("BEGIN; {role} {record}; COMMIT;"), None));
+    let none = "-- Transaction: none\nSET ROLE pg_database_owner; SELECT 1;";
+    assert!(check(
+        &format!("{none} {record} ON CONFLICT (number) DO NOTHING;"),
+        Some(7)
+    ));
+    assert!(!check(&format!("{none} {record};"), Some(7)));
+    assert!(check(none, None));
 }

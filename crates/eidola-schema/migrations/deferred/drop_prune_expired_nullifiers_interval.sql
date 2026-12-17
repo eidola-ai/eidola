@@ -5,6 +5,7 @@
 -- Drops the single-statement pruning function. Promote it with the same
 -- change in schema.sql: remove the function, its comment and the note above it.
 BEGIN;
+SET LOCAL ROLE pg_database_owner;
 SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '1min';
 -- squawk-ignore ban-drop-function -- no running gateway calls it (Requires)

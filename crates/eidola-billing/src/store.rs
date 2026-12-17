@@ -18,6 +18,11 @@ pub const INGRESS_PROTOCOL_VERSION: i32 = 1;
 /// Billing semantics admitted by this worker / private CLI implementation.
 pub const EXECUTION_PROTOCOL_VERSION: i32 = 1;
 
+/// The newest schema migration the billing library, the account service and
+/// the worker need (`crates/eidola-schema/migrations`). Raise it with the
+/// first query that needs a later one.
+pub const SCHEMA_MIGRATION: i64 = 3;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Purchase {
     pub id: String,
@@ -768,6 +773,42 @@ impl Store {
             async {
                 let client = self.client().await?;
                 check_protocol(&client, true).await
+            },
+        )
+        .await
+    }
+    /// Whether the database has had [`SCHEMA_MIGRATION`], or a later one. One
+    /// that has no record of migrations, or whose record this role may not
+    /// read, is taken not to have ([`BillingError::schema_behind`]).
+    pub async fn check_schema(&self) -> Result<(), BillingError> {
+        use tokio_postgres::error::SqlState;
+
+        crate::metrics::in_span(
+            tracing::info_span!("db.check_schema", otel.status_code = tracing::field::Empty),
+            async {
+                let newest = self
+                    .client()
+                    .await?
+                    .query_one("SELECT max(number) FROM schema_migration", &[])
+                    .await;
+                let newest: Option<i64> = match newest {
+                    Ok(row) => row.get(0),
+                    Err(e)
+                        if matches!(
+                            e.code(),
+                            Some(&SqlState::UNDEFINED_TABLE | &SqlState::INSUFFICIENT_PRIVILEGE)
+                        ) =>
+                    {
+                        None
+                    }
+                    Err(e) => return Err(db(e)),
+                };
+                if newest >= Some(SCHEMA_MIGRATION) {
+                    return Ok(());
+                }
+                Err(BillingError::ServiceUnavailable(
+                    crate::error::SCHEMA_BEHIND.into(),
+                ))
             },
         )
         .await

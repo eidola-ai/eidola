@@ -99,6 +99,9 @@ pub struct AppStateInner {
     pub live_spends: Arc<credentials::LiveSpends>,
     /// Where and how many spend proofs are verified at once.
     pub proof_verifier: verification::ProofVerifier,
+    /// Whether the last readiness check found the database's schema older than
+    /// this build needs, so the log says so once ([`AppState::schema_seen`]).
+    schema_behind: std::sync::atomic::AtomicBool,
 }
 
 impl AppState {
@@ -122,8 +125,32 @@ impl AppState {
                 issuance_keys,
                 live_spends: Arc::default(),
                 proof_verifier: verification::ProofVerifier::default(),
+                schema_behind: Default::default(),
             }),
         }
+    }
+
+    /// Note whether the database has had the migration this build needs,
+    /// logging when that changes. Returns whether it logged.
+    pub(crate) fn schema_seen(&self, current: bool) -> bool {
+        let was_behind = self
+            .inner
+            .schema_behind
+            .swap(!current, std::sync::atomic::Ordering::Relaxed);
+        if was_behind != current {
+            return false;
+        }
+        if current {
+            tracing::info!("the database has had the schema migration this build needs");
+        } else {
+            tracing::error!(
+                "not ready: the database has not had schema migration {:04}, which this build \
+                 needs, or this role may not read schema_migration: apply the migrations \
+                 (crates/eidola-schema/README.md), then the grants",
+                db::SCHEMA_MIGRATION
+            );
+        }
+        true
     }
 
     /// This state, verifying proofs with `verifier`. Called before the state

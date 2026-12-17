@@ -155,7 +155,8 @@ async fn live() -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-store")], "ok")
 }
 
-/// The database answers and admits this build's billing ingress protocol.
+/// The database answers, admits this build's billing ingress protocol, and
+/// has had the schema migration this build needs.
 /// Stripe is optional and is never contacted by a health check.
 #[utoipa::path(
     get,
@@ -196,7 +197,11 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
 async fn readiness(state: &AppState) -> StatusCode {
     // Bound the complete check, including waiting for a connection.
     let store = Store::new(state.db_pool.clone());
-    let result = tokio::time::timeout(Duration::from_secs(2), store.check_ingress_protocol())
+    let check = async {
+        store.check_ingress_protocol().await?;
+        store.check_schema().await
+    };
+    let result = tokio::time::timeout(Duration::from_secs(2), check)
         .await
         .unwrap_or_else(|_| Err(BillingError::Database("readiness check timed out".into())));
     state

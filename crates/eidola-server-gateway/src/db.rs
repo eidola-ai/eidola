@@ -66,6 +66,37 @@ pub(crate) fn build_pool(
         .map_err(|e| format!("failed to build connection pool: {}", e))
 }
 
+/// The newest schema migration this gateway's queries need
+/// (`crates/eidola-schema/migrations`). Raise it with the first query that
+/// needs a later one. The gateway is not ready on a database without it.
+pub const SCHEMA_MIGRATION: i64 = 3;
+
+/// Whether the database has had migration `number`, or a later one. One that
+/// has no record of migrations, or whose record this role may not read, is
+/// taken not to have.
+pub async fn has_migration(
+    client: &tokio_postgres::Client,
+    number: i64,
+) -> Result<bool, tokio_postgres::Error> {
+    use tokio_postgres::error::SqlState;
+
+    let newest = client
+        .query_one("SELECT max(number) FROM schema_migration", &[])
+        .await;
+    match newest {
+        Ok(row) => Ok(row.get::<_, Option<i64>>(0) >= Some(number)),
+        Err(e)
+            if matches!(
+                e.code(),
+                Some(&SqlState::UNDEFINED_TABLE | &SqlState::INSUFFICIENT_PRIVILEGE)
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Check a connection out of `pool`, recording how long that took
 /// (`db.pool.checkout.duration`): the wait for a free slot, plus a new
 /// connection's handshake or a pooled one's recycling check.

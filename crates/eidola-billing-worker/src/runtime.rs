@@ -35,6 +35,17 @@ pub async fn work(
         () = &mut shutdown => return Ok(()),
         result = service.store().check_protocol() => result?,
     }
+    // The worker answers no health check, so it says this in its log and works
+    // on: what needs the missing migration fails on its own.
+    tokio::select! {
+        biased;
+        () = &mut shutdown => return Ok(()),
+        result = service.store().check_schema() => {
+            if let Err(error) = result {
+                DatabaseHealth::new().observe("worker", Err(&error));
+            }
+        }
+    }
     let backlog = tokio::spawn(report_backlog(service.store().clone()));
     let database = DatabaseHealth::new();
     work_loop(

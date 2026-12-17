@@ -70,7 +70,7 @@
         "tags": [
           "Public"
         ],
-        "summary": "The gateway has started and can reach PostgreSQL.\nEngine availability is tracked separately for each model.",
+        "summary": "The gateway has started, and can reach PostgreSQL, which has had the\nschema migration this build needs.\nEngine availability is tracked separately for each model.",
         "operationId": "ready",
         "responses": {
           "200": {
