@@ -27,7 +27,7 @@ Eidola is an installed application on hardware you control. Your conversations, 
 Every trust decision happens on your device, against values compiled into the app before it shipped:
 
 - **One client pairs with one exact server build.** Your app doesn't just check a domain name or a TLS certificate; on every new connection, it verifies a hardware proof that the server is running the exact measured build paired with the release installed on your machine — and that server, in turn, verifies the exact inference engines it talks to.
-- **Updates require you.** Neither the client nor the server changes underneath you. A new server build reaches you only when you review and install a new client release that pins it.
+- **Updates require your authorization.** A new server build reaches you only when you authorize installation of a client release that pins it.
 - **Failure is refusal.** If anything in the verification chain cannot be confirmed, the app refuses to connect. There is no degraded mode and no "proceed anyway" button.
 
 ### 2. Structure over promises
@@ -37,7 +37,7 @@ Privacy claims are easy to write and hard to audit. In Eidola, the guarantees th
 - **Public source and reproducible builds.** Anyone can read the code, rebuild the released binaries from source, and verify that they get the same bytes.
 - **Verified confidential compute.** Both the gateway and the inference engines run inside hardware-attested confidential enclaves, with TLS terminated inside each enclave. No hosting provider, network observer, or Eidola operator can read your prompts in transit or in memory, and nothing writes them to storage or logs.
 - **Payment separated from use.** Buying credits touches a payment processor; spending them uses anonymous cryptographic tokens that cannot be linked back to your account or to each other — even with full access to our database.
-- **Accountable human attestations.** Every release requires signed attestations from named humans — using hardware-held keys and recorded on a public transparency log — affirming that they reproduced the build, reviewed the diff against our [privacy guarantees](privacy-guarantees.md), and are signing freely, without coercion.
+- **Accountable human attestations.** Every self-update requires signed attestations from named humans — using hardware-held keys and recorded on a public transparency log — affirming that they reproduced the build, reviewed changes since the previous release in light of our [privacy guarantees](privacy-guarantees.md), and are signing freely, without coercion.
 
 No single person can audit every line of code, every cryptographic detail, and every build pipeline on their own — and we don't expect you to. Making the entire chain verifiable means *anyone* you choose to trust — a technical friend, an independent researcher, a security auditor — can inspect it on your behalf, rather than forcing you to take our word for it.
 

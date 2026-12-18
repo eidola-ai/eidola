@@ -46,7 +46,7 @@ When you send a prompt to a hosted model, Eidola quietly runs a few checks befor
 
 ## Keeping Eidola up to date
 
-Because your app checks that Eidola's servers match the exact version pinned inside it, updates matter — and Eidola never installs one silently.
+Because your app checks that Eidola's servers match the exact version pinned inside it, updates matter. Eidola asks for your approval before installing a verified update.
 
 When a new release is available, your app downloads the release's signed manifest and **verifies it locally on your device**: confirming that named humans signed off on the release with physical hardware keys, that the signatures were recorded on a public transparency log, and that the release follows cleanly from the version you already have. Only after every check passes does Eidola show you the verified summary and offer the update.
 

@@ -12,23 +12,23 @@
     "jurisdiction": "the State of California, United States"
   },
   "attested_at": "2026-05-31T00:00:00Z",
-  "attestant_statement": "I, Ada Lovelace, holder of the private key with fingerprint sha256:579b5ebe6cab42779fa288c2a1dd8afdd7a0082c28ba45b91aaea5be7a075183, affirm under penalty of perjury under the laws of the jurisdiction of the State of California, United States that the following claims are true and correct to the best of my knowledge.",
+  "attestant_statement": "I, Ada Lovelace, holder of the private key with fingerprint sha256:579b5ebe6cab42779fa288c2a1dd8afdd7a0082c28ba45b91aaea5be7a075183, affirm under penalty of perjury under the laws of the jurisdiction of the State of California, United States that the claims I make in this attestation are true and correct to the best of my knowledge.",
   "claims": {
     "code_delivers_guarantees": {
-      "statement": "Based on the review described above, I am not aware of any change in this release that causes the code to fail to deliver the privacy and security guarantees stated in docs/privacy-guarantees.md (sha256 2222222222222222222222222222222222222222222222222222222222222222).",
+      "statement": "Based on my review of the changes in this release, I am not aware of any change in this release that causes the code to fail to deliver the privacy and security guarantees stated in docs/privacy-guarantees.md (sha256 2222222222222222222222222222222222222222222222222222222222222222).",
       "fields": {
         "privacy_guarantees_doc_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
       }
     },
     "diff_reviewed": {
-      "statement": "I have personally inspected the source-level diff between git commit 9c3a000000000000000000000000000000000000 (the prior release) and git commit 9c3a000000000000000000000000000000000001 (this release).",
+      "statement": "I have reviewed the changes from git commit 9c3a000000000000000000000000000000000000 to git commit 9c3a000000000000000000000000000000000001 in sufficient detail to support the claims I make in this attestation.",
       "fields": {
         "git_commit": "9c3a000000000000000000000000000000000001",
         "previous_release_git_commit": "9c3a000000000000000000000000000000000000"
       }
     },
     "manifest_reproduced": {
-      "statement": "I have personally reproduced artifact-manifest.json (sha256 1111111111111111111111111111111111111111111111111111111111111111) from git commit 9c3a000000000000000000000000000000000001 on hardware under my exclusive physical control, and confirmed bit-for-bit equality with the CI-produced manifest.",
+      "statement": "I have personally reproduced artifact-manifest.json (sha256 1111111111111111111111111111111111111111111111111111111111111111) from git commit 9c3a000000000000000000000000000000000001 on hardware under my exclusive physical control, and confirmed bit-for-bit equality with the published manifest.",
       "fields": {
         "artifact_manifest_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
         "git_commit": "9c3a000000000000000000000000000000000001"
@@ -44,7 +44,7 @@
       "statement": "I am not currently subject to any gag order, nondisclosure obligation, or other restriction that prevents me from truthfully making any claim in this attestation."
     },
     "no_known_backdoor": {
-      "statement": "Based on the review described above, I am not aware of any backdoor, covert surveillance mechanism, or data path in this release that transmits user data to any party in a manner not described in docs/privacy-guarantees.md or the user-facing documentation it references."
+      "statement": "Based on my review of the changes in this release, I am not aware of any backdoor, covert surveillance mechanism, or data path in this release that transmits user data to any party in a manner not described in docs/privacy-guarantees.md or the user-facing documentation it references."
     },
     "privacy_guarantees_not_weakened": {
       "statement": "docs/privacy-guarantees.md (sha256 2222222222222222222222222222222222222222222222222222222222222222) at the time of this release does not weaken, narrow, or remove any privacy or security guarantee that was stated in the version of docs/privacy-guarantees.md in effect at the prior release.",

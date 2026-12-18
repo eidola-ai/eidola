@@ -212,7 +212,7 @@ export EIDOLA_ATTESTANT_JURISDICTION='the State of California, United States'
 For a release tag that CI has already built and signed, check out the tag, regenerate its manifest (`just update-manifest`, which must leave the tree clean), then:
 
 ```bash
-just release-verify vX.Y.Z   # check CI's signed manifest against the regenerated one; show the diff to review
+just release-verify vX.Y.Z   # compare the reproduced manifest with the signed one and check the commit range
 just release-attest vX.Y.Z   # render claims, prompt to affirm each, sign with both keys
 just release-attest vX.Y.Z-rc.N --dry-run   # rehearse on a release candidate: no affirmation, signature or upload
 ```
