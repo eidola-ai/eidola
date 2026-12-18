@@ -219,11 +219,16 @@
             # eidola-attestation's `include_str!` of the templates), with the
             # directories that hold them: the gateway's trust root, and the
             # engine pins a direct engine is verified against.
+            # Also keep the installed privacy baseline. No other docs are
+            # inputs to the client binaries.
             appCoreTrustInputs = [
+              "/docs"
+              "/docs/privacy-guarantees.md"
               "/releases"
               "/releases/trust"
               "/releases/trust/server-enclave.json"
               "/releases/trust/trust-constants.json"
+              "/releases/trust/attestant-labels.json"
               "/releases/trust/sigstore-trusted-root.json"
               "/releases/trust/engine-enclaves.json"
               "/releases/schema"

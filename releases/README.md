@@ -12,6 +12,7 @@ This file is for contributors who need to *modify* something here.
 | --- | --- | --- |
 | `schema/attestation-templates.json` | Pinned claim templates for human release attestations. The verifier re-renders each claim from these templates and rejects attestations whose claim text does not match; `schema_version` (inside the file) tracks the file format, pinned by `SUPPORTED_SCHEMA_VERSION` in `crates/eidola-attestation` | `crates/eidola-app-core/build.rs`, `release-tool attest` (compiled into the tool built from the previous release) |
 | `trust/trust-constants.json` | Non-derivable trust values: pinned attestant key pairs, CI identity pattern, minimum-attestation count, supported schema versions, update-discovery URL, and the macOS signature policy (`apple_signature_policy`, below) | `crates/eidola-app-core/build.rs` |
+| `trust/attestant-labels.json` | Installed display names keyed by the SHA-256 fingerprint of each pinned P-384 SPKI. A label grants no signing authority. | `crates/eidola-app-core/build.rs` |
 | `trust/sigstore-trusted-root.json` | Snapshot of the upstream Sigstore `TrustedRoot` (Fulcio CAs, Rekor public keys, CT log keys, TSAs) | `crates/eidola-app-core/build.rs` (updater); `crates/eidola-server-gateway/build.rs` and `measure-enclave` (platform endorsements) |
 | `trust/platform-endorsements/<tag>/` | One release of the platform provider's Sigstore-signed platform endorsements (`platform-vX.Y.Z` of `tinfoilsh/cvmimage`), vendored verbatim: `platform-endorsements.json` and its attestation bundle `attestation.sigstore.json`. An engine deployment's `deployment.json` names a release, the file's hash and one policy, and its pin's TDX machine policy and PPID allowlist are derived from it, verified offline. Written only by `just engine-platform-endorsements <tag>` | `crates/eidola-server-gateway/build.rs`, `measure-enclave` |
 | `trust/cvm-releases/v<tag>/` | The platform provider's release manifest for each image a committed engine config's `cvm-version` pins (`tinfoil-inference-v<version>-manifest.json`, a `tinfoilsh/cvmimage` release asset), vendored verbatim. The config pins its hash, so it needs no signature; each engine pin's launch measurement (MRTD, or the SEV-SNP launch digest) must be the one it states for its TEE's image | `crates/eidola-server-gateway/build.rs`, `measure-enclave` |
@@ -89,13 +90,15 @@ Each entry in `trusted_attestants` (`trust/trust-constants.json`) pins a pair of
 
 Every attestation and release signature carries both signatures over the same bytes and counts only when both verify under one pinned entry. No key may be pinned twice, and the build fails on malformed keys or a non-empty `trusted_attestants` smaller than `min_human_attestations` (an empty list builds with a warning into clients that verify no release).
 
+The client embeds a display name for each pinned key, so a signer can be identified even when a release has no attestation from them. [The label roster](trust/attestant-labels.json) must contain exactly one entry per pinned P-384 key. Use the lowercase SHA-256 of the key’s DER SubjectPublicKeyInfo. The client also hashes the exact bytes of [its own privacy guarantees](../docs/privacy-guarantees.md) for comparison with a new release. Changes to either input invalidate cached update details without changing the update policy hash.
+
 ### Rotating an attestant key
 
 A rotation replaces an attestant's whole pair in one release. Old and new pairs are never pinned together: a client verifies each release only under the keys its installed version pins, so leaving a retired pair pinned would only let it keep signing.
 
 1. Generate the new pair: the P-384 key in hardware (for a YubiKey, see [`docs/contributing/release-attestant-yubikey.md`](../docs/contributing/release-attestant-yubikey.md)) and the ML-DSA-87 key with `cargo run -p release-tool -- ml-dsa keygen --out <file>`.
 2. Read the public keys: `cargo run -p release-tool -- pkcs11 list` prints a YubiKey's `spki` (for other stores, take the single-line base64 body of `cosign public-key --key <key-ref>`); `cargo run -p release-tool -- ml-dsa public-key <file>` prints `ml_dsa_87_spki`.
-3. In a release PR, replace the old entry in `trusted_attestants` with the new pair and update the [provenance bundle](trust/attestant-provenance/README.md) in place.
+3. In a release PR, replace the old entry in `trusted_attestants` with the new pair, update its fingerprint in `trust/attestant-labels.json` and update the [provenance bundle](trust/attestant-provenance/README.md) in place.
 4. Attest that release with the old pair. Clients install it as a checkpoint; every later release must carry the new pair's signatures.
 5. Once the release is published, destroy the old keys.
 
