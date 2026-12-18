@@ -100,7 +100,7 @@ pub fn run(args: Args) -> Result<()> {
     // clients embed, as its manifest records it.
     let transition = eidola_attestation::trust_shapes::ReleaseTransition {
         artifact_manifest_sha256: artifact_manifest_sha256.clone(),
-        required_policy_sha256: trust_root::UPDATE_POLICY_SHA256.to_string(),
+        required_policy_sha256: release.fields.required_policy_sha256().to_string(),
         installed_policy_sha256: release.fields.update_policy_sha256.clone(),
     };
 

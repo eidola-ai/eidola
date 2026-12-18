@@ -1,9 +1,9 @@
 name: Prepare the publishing tools
-description: Cache the pinned just and the previous release's verifier for manual publishing.
+description: Cache the pinned just and the selected release verifier for manual publishing.
 outputs:
   release-tool:
     description: Executable to pass to just release-publish
-    value: ${{ github.workspace }}/target/publish-tools/release-tool
+    value: ${{ github.workspace }}/target/publish-tools/${{ steps.source.outputs.commit }}/release-tool
 runs:
   using: composite
   steps:
@@ -37,6 +37,13 @@ runs:
           commit=$(git rev-parse --verify "refs/tags/v$version^{commit}")
           [[ "$commit" == "$(jq -er '.previous_release.git_commit' artifact-manifest.json)" ]] || {
             echo "::error::previous release tag does not match the manifest"; exit 1; }
+          # The only incompatible successor still signs its predecessor.
+          # Both a final tag and its rehearsals use the candidate's tool.
+          if [[ "$version" == "0.1.1" ]]; then
+            [[ "$commit" == "e46bd4e59988d5891222513bff465f05159a19b8" ]] || {
+              echo "::error::v0.1.1 does not name the pinned predecessor commit"; exit 1; }
+            commit=$(git rev-parse HEAD)
+          fi
         fi
         echo "commit=$commit" >> "$GITHUB_OUTPUT"
 
@@ -44,8 +51,8 @@ runs:
       id: tool
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
-        path: target/publish-tools/release-tool
-        key: publish-release-tool-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.commit }}
+        path: target/publish-tools/${{ steps.source.outputs.commit }}/release-tool
+        key: publish-release-tool-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.source.outputs.commit }}
 
     - name: Build the release tool from its own checkout
       if: steps.tool.outputs.cache-hit != 'true'
@@ -57,5 +64,5 @@ runs:
         dir="$RUNNER_TEMP/release-tool-source"
         git worktree add --detach "$dir" "$COMMIT"
         (cd "$dir" && cargo build --locked -q -p release-tool)
-        mkdir -p target/publish-tools
-        install -m755 "$dir/target/debug/release-tool" target/publish-tools/release-tool
+        mkdir -p "target/publish-tools/$COMMIT"
+        install -m755 "$dir/target/debug/release-tool" "target/publish-tools/$COMMIT/release-tool"
