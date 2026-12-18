@@ -1,0 +1,7 @@
+Fresh installation required for anyone running Eidola v0.1.1. That version will reject this release during self-update. Read the changes below before deciding whether to install it.
+
+We weakened our review guarantee. An attestant no longer promises to have personally inspected the full source diff. Each person decides how much review is sufficient to support their signed claims, may draw on others and on AI tools, and remains personally accountable. Personal reproduction on hardware under the attestant's exclusive physical control is still required for a complete attestation.
+
+We also removed the promise that the approval screen lists every skipped release. Eidola still verifies each transition. A user can authorize a specific update or explicitly choose an update policy.
+
+The new updater checks the source commit and signing environment in GitHub's manifest signature. It shows signed release notes, privacy document changes, and individual claims. A signed objection requires extra confirmation even when enough other people have affirmed every claim. Without enough complete attestations, self-update is blocked.

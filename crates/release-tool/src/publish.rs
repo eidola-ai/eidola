@@ -133,7 +133,7 @@ pub fn run(args: Args) -> Result<()> {
     );
 
     // ── release.json ────────────────────────────────────────────────────
-    let notes = crate::github::release_notes(&args.repo, &args.tag)?;
+    let notes = crate::github::release_notes(&args.repo, &args.tag, release.fields.is_bootstrap())?;
     let mut contents = eidola_attestation::trust_shapes::ReleaseContents::new(&notes)?;
     for id in &signers.attestations {
         let document = fs::read(downloads.path().join(format!("attestation-{id}.json")))?;
@@ -204,7 +204,7 @@ pub fn run(args: Args) -> Result<()> {
             &pins,
         ))
         .map_err(|e| anyhow::anyhow!("{e}"))
-        .context("the release does not verify as an installed client verifies it")?;
+        .context("release evidence failed authentication for publication")?;
     let complete = verified
         .attestations
         .iter()
@@ -214,6 +214,7 @@ pub fn run(args: Args) -> Result<()> {
         eprintln!("WARNING — {complete} complete attestations. Publishing will BLOCK self-update.");
     }
     for att in &verified.attestations {
+        crate::attest::check_bootstrap_answer(release.fields.is_bootstrap(), att)?;
         for claim in &att.withheld {
             eprintln!(
                 "  WARNING — key {} withheld {}. {}",

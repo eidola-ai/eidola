@@ -423,6 +423,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signed_evidence_survives_an_installation_refusal() {
+        use eidola_app_core::{
+            updater::{VerifiedAttestation, WithheldClaim},
+            updates::ManifestSignature,
+        };
+        let key = trust_root::trusted_attestants()[0].ecdsa_p384_fingerprint();
+        let name = trust_root::attestant_label(&key).unwrap();
+        let review = ReleaseReview {
+            required: 1,
+            eligible: vec![key.clone()],
+            release_signers: vec![key.clone()],
+            notes: "Review rules changed.".into(),
+            digest: "a".repeat(64),
+            previous_commit: Some("b".repeat(40)),
+            privacy_sha256: trust_root::PRIVACY_GUARANTEES_SHA256.into(),
+            ci: ManifestSignature {
+                identity: "workflow".into(),
+                issuer: "issuer".into(),
+                source_commit: "c".repeat(40),
+                environment: "github-hosted".into(),
+                invocation: Some("run 34".into()),
+                rekor_log_index: 20,
+                manifest_sha256: "d".repeat(64),
+            },
+            attestations: vec![VerifiedAttestation {
+                attestant_id: "test".into(),
+                attestant_name: "Untrusted display name".into(),
+                jurisdiction: "Test".into(),
+                artifact_manifest_sha256: "d".repeat(64),
+                fingerprint_hex: key,
+                rekor_log_index: 21,
+                attested_at: String::new(),
+                attestant_statement: "My statement".into(),
+                claims: vec![],
+                privacy_guarantees_doc_sha256: trust_root::PRIVACY_GUARANTEES_SHA256.into(),
+                withheld: vec![WithheldClaim {
+                    claim_id: "privacy_guarantees_not_weakened".into(),
+                    statement: "Claim".into(),
+                    explanation: "My concern".into(),
+                }],
+            }],
+        };
+        let details = UpdateDetails::from_review(&review);
+        assert_eq!(details.privacy_changed, Some(false));
+        assert_eq!(details.complete(), 0);
+        assert!(details.reservations()[0].starts_with(name));
+        assert!(details.reservations()[0].contains("My concern"));
+        let sections = details.sections(None);
+        assert!(sections.iter().all(|s| s.links.is_empty()));
+        let ci = sections
+            .iter()
+            .find(|s| s.id == "ci")
+            .unwrap()
+            .rows
+            .join("\n");
+        for fact in ["workflow", "issuer", "github-hosted", "run 34", "Rekor #20"] {
+            assert!(ci.contains(fact));
+        }
+    }
+
+    #[test]
     fn reservations_are_visible_even_when_enough_others_signed() {
         let eligible = ["alice".to_owned(), "bob".to_owned(), "carol".to_owned()];
         let signers = ["bob".to_owned()];

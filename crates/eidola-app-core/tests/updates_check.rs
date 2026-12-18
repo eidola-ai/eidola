@@ -442,6 +442,13 @@ async fn separate_complete_quorum_requires_consent_bound_to_exact_objection() {
     let review = release.review.as_ref().unwrap();
     assert_eq!(review.complete(), 1);
     assert_eq!(review.eligible.len(), 2);
+    assert_eq!(review.ci.source_commit, FIXTURE_COMMIT);
+    assert_eq!(review.ci.environment, "github-hosted");
+    assert_eq!(review.ci.manifest_sha256, release.manifest_sha256);
+    assert_eq!(
+        review.previous_commit.as_deref(),
+        Some(FIXTURE_PREVIOUS_COMMIT)
+    );
     assert_ne!(release.manifest_sha256, release.approval_digest());
     let accepted = AcceptedClaims {
         version: release.version.clone(),

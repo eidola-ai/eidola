@@ -108,7 +108,7 @@ pub struct UpdateStore {
     /// The verified release the display offers; only [`Self::approve`]
     /// takes it.
     pending: Option<PendingBundleUpdate>,
-    /// The reader accepted a release whose claims changed (by manifest hash).
+    /// The reader accepted a release whose claims changed (by signed statement digest, or legacy manifest hash).
     claims_accepted: Option<String>,
     check_task: Option<Task<()>>,
     install_task: Option<Task<()>>,

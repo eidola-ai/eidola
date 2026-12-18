@@ -99,7 +99,7 @@ pub fn run(args: Args) -> Result<()> {
 
     // From the policy those clients hold to the one this release's own
     // clients embed, as its manifest records it.
-    let notes = crate::github::release_notes(&args.repo, &args.tag)?;
+    let notes = crate::github::release_notes(&args.repo, &args.tag, release.fields.is_bootstrap())?;
     println!("\n== Release notes ==\n");
     print_quoted(&notes);
     let mut contents = eidola_attestation::trust_shapes::ReleaseContents::new(&notes)?;
@@ -170,6 +170,7 @@ pub fn run(args: Args) -> Result<()> {
             {
                 bail!("the existing attestation from {id} differs from this release");
             }
+            check_bootstrap_answer(release.fields.is_bootstrap(), &att)?;
             if !seen.insert(att.fingerprint_hex.clone()) {
                 bail!("multiple submissions use the same signing key");
             }
@@ -253,7 +254,11 @@ pub fn run(args: Args) -> Result<()> {
         Some(p) => println!("  v{} → {}", p.version, args.tag),
         None => println!("  {} starts the chain", args.tag),
     }
-    if transition.required_policy_sha256 == transition.installed_policy_sha256 {
+    if release.fields.is_bootstrap() {
+        println!(
+            "  Fresh installation required. Clients on v0.1.1 cannot self-update across this break."
+        );
+    } else if transition.required_policy_sha256 == transition.installed_policy_sha256 {
         println!("  Policy unchanged. No checkpoint required.");
     } else {
         println!("  Checkpoint required");
@@ -453,6 +458,28 @@ fn open_signer(args: &Args) -> Result<Signer<'_>> {
     })
 }
 
+const NON_WEAKENING: &str = "privacy_guarantees_not_weakened";
+
+/// A previously uploaded document must be held to the same decision as
+/// the prompt. Otherwise resumption or direct publication could bypass it.
+pub(crate) fn check_bootstrap_answer(
+    bootstrap: bool,
+    att: &eidola_app_core::updater::VerifiedAttestation,
+) -> Result<()> {
+    if bootstrap
+        && !att
+            .withheld
+            .iter()
+            .any(|answer| answer.claim_id == NON_WEAKENING)
+    {
+        bail!(
+            "{} must withhold {NON_WEAKENING} for the deliberate break after v0.1.1",
+            att.attestant_id
+        );
+    }
+    Ok(())
+}
+
 fn attest_claims(
     args: &Args,
     release: &crate::release::Release,
@@ -542,7 +569,21 @@ fn attest_claims(
             claim_id.as_str(),
             "code_delivers_guarantees" | "no_known_backdoor"
         );
-        let explanation = if review_withheld && depends_on_review {
+        let explanation = if release.fields.is_bootstrap() && claim_id == NON_WEAKENING {
+            println!(
+                "The review and disclosure guarantees are weaker than in v0.1.1. Withhold this claim and explain why, or abort."
+            );
+            if args.dry_run {
+                Some(
+                    "Rehearsal only. The review and disclosure guarantees changed after v0.1.1."
+                        .to_string(),
+                )
+            } else {
+                Some(ask_claim(&mut io::stdin().lock(), claim_id)?.context(
+                    "cannot affirm unchanged guarantees for this transition. Use 'skip' and supply your explanation",
+                )?)
+            }
+        } else if review_withheld && depends_on_review {
             println!("This claim also requires the withheld review. Recording it as withheld.");
             Some("I have withheld the review on which this claim depends.".to_string())
         } else if args.dry_run {
@@ -584,7 +625,8 @@ fn attest_claims(
             println!("Withheld {id}");
             print_quoted(reason);
         }
-        affirm_or_abort(
+        affirm(
+            args.dry_run,
             "Type 'yes' to sign and publish these reservations with your remaining claims",
         )?;
     }
@@ -841,6 +883,34 @@ pub(crate) fn rfc3339_seconds_utc(t: time::OffsetDateTime) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bootstrap_requires_a_specific_signed_reservation() {
+        use eidola_app_core::updater::{VerifiedAttestation, WithheldClaim};
+        let mut att = VerifiedAttestation {
+            attestant_id: "test".into(),
+            attestant_name: "Test".into(),
+            jurisdiction: "Test".into(),
+            artifact_manifest_sha256: "a".repeat(64),
+            fingerprint_hex: "b".repeat(64),
+            rekor_log_index: 1,
+            attested_at: String::new(),
+            attestant_statement: String::new(),
+            claims: vec![],
+            privacy_guarantees_doc_sha256: "c".repeat(64),
+            withheld: vec![],
+        };
+        assert!(super::check_bootstrap_answer(false, &att).is_ok());
+        assert!(super::check_bootstrap_answer(true, &att).is_err());
+        att.withheld.push(WithheldClaim {
+            claim_id: "diff_reviewed".into(),
+            statement: "Claim".into(),
+            explanation: "Reason".into(),
+        });
+        assert!(super::check_bootstrap_answer(true, &att).is_err());
+        att.withheld[0].claim_id = super::NON_WEAKENING.into();
+        assert!(super::check_bootstrap_answer(true, &att).is_ok());
+    }
+
     #[test]
     fn every_claim_is_classified_for_the_first_release_once() {
         let templates = eidola_attestation::load_from_str(
