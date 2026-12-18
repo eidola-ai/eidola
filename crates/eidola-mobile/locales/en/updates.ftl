@@ -13,7 +13,9 @@ updates-unbundled-note = This app stays on its version until a release carries o
 updates-available = Eidola v{ $version } is available.
 updates-verified = Verified against this app’s embedded trust root.
 # $names lists who attested the release; $logs their transparency-log entries.
-updates-attested-by = Attested by { $names } · built and signed by the release workflow · Rekor { $logs }
+updates-attested-by = Attested by { $names } · Manifest signed by the release workflow · Rekor { $logs }
+updates-withheld = { $name } withheld a required claim.
+updates-insufficient = Self-update blocked. Too few complete attestations. { $reason }
 updates-attested-by-none = Attested by no one this app trusts by name.
 updates-released = Released
 # The digest the shell's own sheet will show once the update runs.
@@ -27,7 +29,7 @@ updates-restarting = Restarting into v{ $version }…
 updates-install-failed = The update to v{ $version } was not installed: { $reason }. Nothing changed.
 updates-claims-changed = Release v{ $version } verified — but its claims changed.
 updates-claims-changed-note = The release is authentically signed, but what it attests differs from what this app expects. It is not treated as an update unless you accept the change.
-updates-claims-matching = { $matching } of { $total } expected claims match.
+updates-claims-matching = { $matching } of { $total } expected manifest claims match.
 updates-claim-expected = Expected: { $value }
 updates-claim-attested = Attested: { $value }
 updates-claim-absent = absent

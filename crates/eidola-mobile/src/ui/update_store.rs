@@ -53,6 +53,10 @@ pub enum UpdateDisplay {
     Unverifiable {
         reason: String,
     },
+    /// Signed statements verified but too few attestants affirmed every claim.
+    Insufficient {
+        reason: String,
+    },
     /// The check could not reach the release feed. Not a security signal.
     CheckFailed {
         reason: String,
@@ -92,6 +96,10 @@ impl Offer {
             bundle_digest: pending.bundle_digest().to_owned(),
             version_name: pending.version_name().to_owned(),
         }
+    }
+
+    pub fn approval_digest(&self) -> &str {
+        self.summary.approval_digest(&self.manifest_sha256)
     }
 
     /// Its claims differ from this build's expectations: authentic, but the
@@ -184,18 +192,18 @@ impl UpdateStore {
     /// The reader's explicit choice to treat a release whose claims changed
     /// as an update (the desktop's "Treat as Update").
     pub fn claims_accepted_for(&self, offer: &Offer) -> bool {
-        self.claims_accepted.as_deref()
-            == Some(offer.summary.approval_digest(&offer.manifest_sha256))
+        self.claims_accepted.as_deref() == Some(offer.approval_digest())
+    }
+
+    pub fn still_showing(&self, shown: &str) -> bool {
+        self.can_approve()
+            && matches!(&self.display,
+            UpdateDisplay::Available(offer) if offer.approval_digest() == shown)
     }
 
     pub fn accept_claims(&mut self, cx: &mut Context<Self>) {
         if let UpdateDisplay::Available(offer) = &self.display {
-            self.claims_accepted = Some(
-                offer
-                    .summary
-                    .approval_digest(&offer.manifest_sha256)
-                    .to_owned(),
-            );
+            self.claims_accepted = Some(offer.approval_digest().to_owned());
             cx.notify();
         }
     }
@@ -266,10 +274,10 @@ impl UpdateStore {
                 self.pending = Some(*pending);
                 UpdateDisplay::Available(offer)
             }
-            Err(
-                ReleaseCheckError::Rejected(reason)
-                | ReleaseCheckError::Insufficient { reason, .. },
-            ) => UpdateDisplay::Unverifiable { reason },
+            Err(ReleaseCheckError::Rejected(reason)) => UpdateDisplay::Unverifiable { reason },
+            Err(ReleaseCheckError::Insufficient { reason, .. }) => {
+                UpdateDisplay::Insufficient { reason }
+            }
             Err(ReleaseCheckError::Unreachable(reason)) => UpdateDisplay::CheckFailed { reason },
         };
     }

@@ -57,7 +57,11 @@ fn attested_by(offer: &Offer, cx: &gpui::App) -> SharedString {
         .summary
         .attestations
         .iter()
-        .map(|a| a.attestant_name.as_str())
+        .filter(|a| a.withheld.is_empty())
+        .map(|a| {
+            eidola_app_core::trust_root::attestant_label(&a.fingerprint_hex)
+                .unwrap_or(&a.attestant_name)
+        })
         .collect();
     if names.is_empty() {
         return msg::updates_attested_by_none(cx);
@@ -66,6 +70,7 @@ fn attested_by(offer: &Offer, cx: &gpui::App) -> SharedString {
         .summary
         .attestations
         .iter()
+        .filter(|a| a.withheld.is_empty())
         .map(|a| format!("#{}", a.rekor_log_index))
         .collect();
     msg::updates_attested_by(cx, names.join(", "), logs.join(", "))
@@ -113,12 +118,38 @@ impl UpdatesView {
                     .child(note(text, cx)),
             );
         }
+        // Keep each reservation visible even after the user accepts it.
+        let mut warnings = Vec::new();
+        for att in &offer.summary.attestations {
+            let name = eidola_app_core::trust_root::attestant_label(&att.fingerprint_hex)
+                .unwrap_or(&att.attestant_name);
+            for claim in &att.withheld {
+                let title = msg::updates_withheld(cx, name.to_owned());
+                warnings.push(format!(
+                    "{title}\n{} · Rekor #{}\n{}\n\n{}",
+                    claim.claim_id, att.rekor_log_index, claim.statement, claim.explanation
+                ));
+            }
+        }
+        if !warnings.is_empty() {
+            col = col.child(error_note(
+                "updates/reservations",
+                warnings.join("\n\n").into(),
+                cx,
+            ));
+        }
+        let shown = offer.approval_digest().to_owned();
         if offer.claims_changed() && !accepted {
+            let structural = offer
+                .claims
+                .deltas
+                .iter()
+                .filter(|d| !d.key.starts_with("withheld/"));
             let matching = offer
                 .claims
                 .expected
                 .len()
-                .saturating_sub(offer.claims.deltas.len());
+                .saturating_sub(structural.clone().filter(|d| d.expected.is_some()).count());
             col = col
                 .child(status(
                     "updates/claims-changed",
@@ -135,7 +166,7 @@ impl UpdatesView {
                     cx,
                 ));
             let theme = cx.theme().clone();
-            for (ix, delta) in offer.claims.deltas.iter().enumerate() {
+            for (ix, delta) in structural.enumerate() {
                 let expected = delta
                     .expected
                     .clone()
@@ -181,9 +212,13 @@ impl UpdatesView {
                     "updates/accept-claims",
                     msg::updates_accept_claims(cx),
                     Pill::Secondary,
-                    true,
-                    Box::new(cx.listener(|this, _, _, cx| {
-                        this.stores.updates.update(cx, |u, cx| u.accept_claims(cx))
+                    self.stores.updates.read(cx).can_approve(),
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.stores.updates.update(cx, |u, cx| {
+                            if u.still_showing(&shown) {
+                                u.accept_claims(cx)
+                            }
+                        })
                     })),
                     cx,
                 )))
@@ -228,8 +263,12 @@ impl UpdatesView {
                 // answer could replace this offer.
                 !installing && self.stores.updates.read(cx).can_approve(),
                 // The approval: the one call that stages anything.
-                Box::new(cx.listener(|this, _, _, cx| {
-                    this.stores.updates.update(cx, |u, cx| u.approve(cx))
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.stores.updates.update(cx, |u, cx| {
+                        if u.still_showing(&shown) {
+                            u.approve(cx)
+                        }
+                    })
                 })),
                 cx,
             )));
@@ -291,6 +330,13 @@ impl Render for UpdatesView {
                         offer.summary.version.clone(),
                         error.to_string(),
                     ),
+                    cx,
+                ))
+                .into_any_element(),
+            UpdateDisplay::Insufficient { reason } => div()
+                .child(error_note(
+                    "updates/insufficient",
+                    msg::updates_insufficient(cx, reason.clone()),
                     cx,
                 ))
                 .into_any_element(),
