@@ -2873,6 +2873,64 @@ fn upstream_context_expands_embed_markers_into_quotes() {
     });
 }
 
+/// Drafts are the person's alone until they post one: a turn sends nothing of
+/// the drafts saved beside it, including the one its own post came from.
+#[test]
+fn a_turn_sends_nothing_of_the_drafts_in_its_space() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let first = core
+            .runtime()
+            .block_on(core.post("How do tides work?".into(), None))
+            .expect("post");
+        let draft = |body: &str, revision| eidola_app_core::drafts::DraftWrite {
+            id: eidola_app_core::drafts::new_draft_id(),
+            space_id: first.space_id.clone(),
+            parent_action_id: Some(first.action_id.clone()),
+            body: body.into(),
+            references: Vec::new(),
+            revision,
+        };
+        let sent = draft("And an unsent wording of the next one", 1);
+        for saved in [&sent, &draft("A half-formed doubt", 2)] {
+            core.runtime()
+                .block_on(core.save_draft(saved.clone()))
+                .expect("save");
+        }
+        let posted = core
+            .runtime()
+            .block_on(core.post_draft(
+                sent.id,
+                "And the spring ones?".into(),
+                first.space_id.clone(),
+                Some(first.action_id.clone()),
+                Vec::new(),
+            ))
+            .expect("post from a draft");
+
+        let (tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+        core.runtime()
+            .block_on(async {
+                let collector = async { while events_rx.recv().await.is_some() {} };
+                let respond =
+                    core.respond_stream(posted.space_id, MODEL.into(), posted.action_id, tx);
+                tokio::join!(respond, collector).0
+            })
+            .expect("respond_stream should succeed");
+
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 1);
+        let sent = bodies[0]["messages"].to_string();
+        assert!(sent.contains("And the spring ones?"), "{sent}");
+        assert!(!sent.contains("unsent wording"), "{sent}");
+        assert!(!sent.contains("half-formed"), "{sent}");
+    });
+}
+
 /// The second route to a marker-less reference (the first is a draft whose
 /// marker was deleted): `edit_post` replicates every surviving reference edge
 /// onto the new generation without consulting the new body. The human keeps

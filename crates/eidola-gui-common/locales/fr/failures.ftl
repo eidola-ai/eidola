@@ -16,6 +16,11 @@ space-transcript-retry = Réessayer
 space-transcript-stale-retry = Actualisation impossible — réessayer
 space-transcript-stale-retry-label = Réessayer le chargement de cette conversation
 
+space-drafts-unsaved-retry = Enregistrement du brouillon impossible — réessayer
+space-drafts-unsaved-retry-label = Réessayer d'enregistrer votre brouillon
+space-drafts-unread-retry = Chargement des brouillons impossible — réessayer
+space-drafts-unread-retry-label = Réessayer de charger vos brouillons
+
 startup-title-already-open = Eidola est déjà ouvert
 startup-title-failed = Eidola ne peut pas démarrer
 startup-quit = Quitter

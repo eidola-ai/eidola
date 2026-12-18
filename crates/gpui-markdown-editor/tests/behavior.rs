@@ -9678,6 +9678,78 @@ fn selection_only_change_records_no_undo_step(cx: &mut TestAppContext) {
     });
 }
 
+/// Text changed in another editor lands without moving this one's caret off
+/// the words it was on, and without reporting an edit made here.
+#[gpui::test]
+fn sync_value_keeps_the_caret_on_its_words_and_reports_no_edit(cx: &mut TestAppContext) {
+    let before = "The tide is late.\n\nSee you — soon.";
+    let caret = before.find("soon").unwrap();
+    let (_window, editor) = open_editor(
+        cx,
+        EditorState {
+            selection: Selection::cursor(caret),
+            ..EditorState::with_markdown(before)
+        },
+    );
+    let edits = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _sub = cx.update(|cx| {
+        let edits = edits.clone();
+        cx.subscribe(&editor, move |_, event, _| {
+            if matches!(event, MarkdownEditorEvent::Change) {
+                edits.set(edits.get() + 1);
+            }
+        })
+    });
+
+    // Before the caret: it moves with its word.
+    let after = "The évening tide is late.\n\nSee you — soon.";
+    editor.update(cx, |e, cx| e.sync_value(after, cx));
+    editor.read_with(cx, |e, _| {
+        assert_eq!(e.value(), after);
+        assert_eq!(
+            e.selection(),
+            Selection::cursor(after.find("soon").unwrap())
+        );
+    });
+
+    // After it: it stays.
+    let caret = after.find("soon").unwrap();
+    editor.update(cx, |e, cx| {
+        e.sync_value(format!("{after} Bring a coat."), cx)
+    });
+    editor.read_with(cx, |e, _| {
+        assert_eq!(e.selection(), Selection::cursor(caret))
+    });
+
+    // Around it: the end of what replaced its words.
+    editor.update(cx, |e, cx| e.sync_value("The tide.", cx));
+    editor.read_with(cx, |e, _| {
+        assert_eq!(e.value(), "The tide.");
+        assert!(e.selection().head() <= e.value().len());
+    });
+
+    cx.run_until_parked();
+    assert_eq!(edits.get(), 0, "nothing was edited here");
+}
+
+/// Undo never takes back words written in another editor.
+#[gpui::test]
+fn sync_value_is_an_undo_boundary(cx: &mut TestAppContext) {
+    let (window, editor) = open_editor(cx, EditorState::with_markdown(""));
+    cx.update_window(window, |_, window, cx| {
+        let focus = editor.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+    })
+    .unwrap();
+    editor.update(cx, |e, cx| e.insert_embed_marker(1, cx));
+    let here = editor.read_with(cx, |e, _| e.value().to_string());
+    editor.update(cx, |e, cx| e.sync_value(format!("{here} and there"), cx));
+    cx.dispatch_action(window, Undo);
+    editor.read_with(cx, |e, _| {
+        assert_eq!(e.value(), format!("{here} and there"))
+    });
+}
+
 #[gpui::test]
 fn set_value_clears_history(cx: &mut TestAppContext) {
     let initial = EditorState {

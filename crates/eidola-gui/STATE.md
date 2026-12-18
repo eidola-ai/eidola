@@ -64,9 +64,10 @@ pub fn refresh_balances(&mut self, cx: &mut Context<Self>) {
 ## Global stores vs window readers
 
 - **App-global stores (`Stores` in `AppGlobal`):** Own `Loadable` snapshots, tasks, bus subscriptions, and mutations across all domains (Account/Wallet keyed per gateway).
-- **Shared `Space` entity:** Registried by `SpacesStore` (`WeakEntity<Space>`). Shared across windows; drafts stay window-local. New spaces mint IDs on open, order writes behind background insert, and dispose on last close only if untouched and quiet.
+- **Shared `Space` entity:** Registried by `SpacesStore` (`WeakEntity<Space>`). Shared across windows. New spaces mint IDs on open, order writes behind background insert, and dispose on last close only if untouched and quiet.
+- **Shared drafts (`DraftsStore`):** A draft's text, parent and quotes are one value per space, mirrored into each window's own editor (`space_view::shared_drafts`); the store, not the window, owns the debounced save. Publish every composer edit through `publish_draft`. An empty composer is not a draft. A draft never counts as a use of its space, and its save is never asked about before a disposal.
 - **Window-scoped readers:** Record listings/details own snapshots, cursors, and fetch tasks; die with the window and mark `stale` without shifting scroll.
-- **Window-local UI & `WindowInput`:** Drafts, scroll, pickers, `⌥` state. Register `on_modifiers_changed` only on the window root (gpui dispatches along focused ancestors only).
+- **Window-local UI & `WindowInput`:** Composer editors (caret, undo, which draft is active), scroll, pickers, `⌥` state. Register `on_modifiers_changed` only on the window root (gpui dispatches along focused ancestors only).
 - **Bus & lists:** `AppCore` emits `Change` behind `ChangeSource` (v2: Turso CDC). Virtualize unbounded lists (`uniform_list`); never reload terminal-negative cells.
 
 ## Testing doctrine

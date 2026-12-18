@@ -34,6 +34,13 @@ space-transcript-retry = Retry
 space-transcript-stale-retry = Couldn't refresh — retry
 space-transcript-stale-retry-label = Retry loading this conversation
 
+# A draft is on screen but not stored, or the stored ones could not be read.
+# The same quiet line, in the same place.
+space-drafts-unsaved-retry = Couldn't save your draft — retry
+space-drafts-unsaved-retry-label = Retry saving your draft
+space-drafts-unread-retry = Couldn't load your drafts — retry
+space-drafts-unread-retry-label = Retry loading your drafts
+
 # The startup-failure alert, raised before there is a window. The *body* is the
 # typed error's own text and is deliberately not here: app-core stays
 # locale-free, so what it reports arrives already worded.

@@ -40,7 +40,10 @@ pub mod model;
 pub mod nav;
 pub mod post;
 pub mod references;
+pub mod shared_drafts;
 pub mod traces;
+
+pub(crate) use crate::stores::drafts::PendingReference;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -243,38 +246,13 @@ pub(crate) fn fmt_clock(ms: i64) -> String {
     format!("{h}:{m:02} {}", if am { "AM" } else { "PM" })
 }
 
-/// A quoted reference the user has attached to a draft but not yet posted —
-/// the window-local, pre-durable twin of `eidola_app_core::PostReference`.
-///
-/// **The ordinal is the shared key** (see the workspace `AGENTS.md`, "Quoted
-/// references — the ordinal seam"): it addresses this reference in the draft
-/// body's `{{ embed N }}` marker, in the editor's embed map (so the marker
-/// renders as a real quote block while composing), in the footnote rail, and —
-/// once posted — in the `action_antecedent` row app-core writes. Ordinals run
-/// `1..` in add order and **never renumber**: removing one leaves a gap, which
-/// is correct, because the embed map is a map and the surviving markers must
-/// keep addressing the same references.
-#[derive(Clone, Debug)]
-pub(crate) struct PendingReference {
-    /// This reference's ordinal within the draft (`1..`; 0 is app-core's
-    /// reserved `reply` edge and is never minted here).
-    pub(crate) ordinal: u64,
-    /// The write-side spec handed to app-core at post time. Names the
-    /// **concrete generation** quoted — references never remap to an item's
-    /// current tip.
-    pub(crate) spec: eidola_app_core::ReferenceSpec,
-    /// The quoted post's byline ("You", an agent's label) — the footnote row's
-    /// attribution.
-    pub(crate) byline: SharedString,
-    /// The quoted markdown itself — the embed map's value (what the marker
-    /// renders as) and the footnote row's snippet.
-    pub(crate) snippet: SharedString,
-}
-
 /// An unsent draft reply — a local UI node with its own editor. It renders
 /// inline like any post (a "Draft" byline + an editable body) when inactive,
 /// and floats as the composer when it is the [`SpaceView::active_draft`].
 /// Persists when deselected; a blank one is deleted on retire.
+///
+/// The node and its editor are this window's; what is written in it is the
+/// space's, and every window on the space shows it (see [`shared_drafts`]).
 pub(crate) struct Draft {
     /// Unique, stable across frames (`draft-{seq}`) — the node id, editor key,
     /// and horizontal-scroll key.
@@ -289,9 +267,18 @@ pub(crate) struct Draft {
     /// app-core as `Vec<ReferenceSpec>` when the draft is posted; a **rejected**
     /// post leaves them (and the draft) exactly as they were.
     pub(crate) references: Vec<PendingReference>,
+    /// The space's draft this node shows; `None` while nothing is written.
+    pub(crate) shared: Option<SharedLink>,
     /// Focus → activate; `PressEnter` → submit/post-only. Held so it outlives
     /// the closure and is dropped with the draft.
     pub(crate) _sub: Subscription,
+}
+
+/// Which of the space's drafts a node shows, and the revision it shows.
+#[derive(Clone, Debug)]
+pub(crate) struct SharedLink {
+    pub(crate) id: String,
+    pub(crate) revision: u64,
 }
 
 impl Draft {
@@ -394,7 +381,7 @@ pub(crate) struct HighlightPicker {
 
 /// An in-progress inline edit of a persisted post: the post's own body editor
 /// is enabled in place, `⌘↩` commits a new generation via [`Space::edit`],
-/// Escape restores the original text. Window-local, like a draft.
+/// Escape restores the original text. Window-local.
 pub(crate) struct EditingPost {
     /// The persisted action being edited (the commit target).
     pub(crate) action_id: SharedString,
@@ -505,6 +492,8 @@ pub struct SpaceView {
     /// [`SpaceView::retry_transcript_load`] asks containment of *before* it
     /// acts — the same shape the bottom bands take.
     pub(crate) transcript_retry_focus: FocusHandle,
+    /// The same, for the line that says the drafts are not saved.
+    pub(crate) drafts_retry_focus: FocusHandle,
     /// The inspector panel's own handle — where the keyboard goes when the
     /// panel opens in its **overlay** form over a surface that was holding it
     /// (see [`SpaceView::set_inspector_open`]). It carries the panel's own tab
@@ -1009,10 +998,7 @@ impl SpaceView {
             || self.inspector_participant_edit.is_some()
             || self.error.is_some()
             || self.cascade_notice.is_some()
-            || self
-                .drafts
-                .iter()
-                .any(|draft| !draft.editor.read(cx).is_empty() || !draft.references.is_empty())
+            || self.drafts.iter().any(|draft| !draft.is_blank(cx))
     }
 
     fn content_size(&self, window: &Window) -> gpui::Size<Pixels> {
@@ -1089,6 +1075,10 @@ impl SpaceView {
                         space.is_busy(),
                     )
                 });
+                // Saving the drafts and discarding an untouched space may run
+                // in either order: a draft never holds the space back, and one
+                // saved after the space is gone writes nothing.
+                stores.drafts.update(cx, |d, cx| d.release(&id, cx));
                 if !alone {
                     return;
                 }
@@ -1112,6 +1102,7 @@ impl SpaceView {
                 cx.notify();
             }),
             cx.subscribe_in(&space, window, Self::on_space_event),
+            cx.subscribe_in(&stores.drafts, window, Self::on_drafts_changed),
             cx.observe(&window_input, |_, _, cx| cx.notify()),
             cx.observe(&stores.config, |_, _, cx| cx.notify()),
             // The space index carries the title — the window's name (see
@@ -1186,6 +1177,7 @@ impl SpaceView {
             quote_destination_scroll: gpui::UniformListScrollHandle::new(),
             band_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
             transcript_retry_focus: cx.focus_handle(),
+            drafts_retry_focus: cx.focus_handle(),
             inspector_focus: cx
                 .focus_handle()
                 .tab_index(crate::focus::region::AUX)
@@ -1286,6 +1278,8 @@ impl SpaceView {
         };
         this.rebuild(cx);
         this.ensure_participants(cx);
+        let id = this.space.read(cx).id().to_string();
+        this.stores.drafts.update(cx, |d, cx| d.acquire(&id, cx));
         // Name the window before its first frame; the observer keeps it current.
         this.sync_window_title(window, cx);
         if opens_composing {
@@ -1355,6 +1349,12 @@ impl SpaceView {
             .iter()
             .find(|d| d.parent.as_deref() == Some(parent))
             .map(|d| d.editor.clone())
+    }
+
+    /// The editor of the draft at `index`, in this window's order.
+    #[doc(hidden)]
+    pub fn draft_editor_at_for_test(&self, index: usize) -> Option<Entity<MarkdownEditorState>> {
+        self.drafts.get(index).map(|d| d.editor.clone())
     }
 
     /// Leave the composing session (the Escape gesture), so a test can reach
@@ -2310,7 +2310,7 @@ impl SpaceView {
             })
             .collect();
         self.ensure_viewer_gate(cx);
-        self.rethread_drafts(&posts);
+        let forwarded = self.rethread_drafts(&posts);
         self.retarget_tree_focus(&posts);
         self.prune_post_marks(&posts);
         // **The generation moves only when the *text* did.** `rebuild` runs on
@@ -2323,6 +2323,9 @@ impl SpaceView {
             self.posts_generation = self.posts_generation.wrapping_add(1);
         }
         self.posts = posts;
+        for id in forwarded {
+            self.publish_draft(&id, cx);
+        }
     }
 
     /// Drop every session-scoped post mark whose **generation** has left the
@@ -2412,9 +2415,12 @@ impl SpaceView {
     /// whose parent actually vanished are touched (the common case does no
     /// work), and an id that resolves to nothing is left alone — an honestly
     /// orphaned draft, exactly as before.
-    fn rethread_drafts(&mut self, next: &[PostData]) {
+    ///
+    /// Returns the nodes forwarded; the caller shares them once `next` is the
+    /// snapshot.
+    fn rethread_drafts(&mut self, next: &[PostData]) -> Vec<SharedString> {
         if self.drafts.is_empty() {
-            return;
+            return Vec::new();
         }
         let live: HashSet<&str> = next.iter().filter_map(|p| p.action_id.as_deref()).collect();
         let stale: Vec<SharedString> = self
@@ -2424,8 +2430,9 @@ impl SpaceView {
             .filter(|p| !live.contains(p.as_ref()))
             .collect();
         if stale.is_empty() {
-            return;
+            return Vec::new();
         }
+        let mut forwarded = Vec::new();
         for parent in stale {
             // The superseded generation's item, from the snapshot it was last
             // seen in, then that item's current tip in the fresh one.
@@ -2447,9 +2454,11 @@ impl SpaceView {
             for draft in &mut self.drafts {
                 if draft.parent.as_deref() == Some(parent.as_ref()) {
                     draft.parent = Some(tip.clone());
+                    forwarded.push(draft.id.clone());
                 }
             }
         }
+        forwarded
     }
 
     /// Split a model selection id into its human display pair: the model's
@@ -3139,6 +3148,9 @@ impl Render for SpaceView {
         self.sync_traces(cx);
         // Keep a docked tail draft at the end of every branch (the always-present
         // composer that replaces the leaf "+").
+        // The space's drafts first: one begun in another window, or saved
+        // before this one opened, is already that branch's composer.
+        self.sync_shared_drafts(window, cx);
         self.sync_tail_drafts(window, cx);
         // A quote another window sent this space (task 37): take it and attach
         // it to a draft. **After** `sync_tail_drafts`, so it lands in the
@@ -3417,7 +3429,7 @@ impl Render for SpaceView {
             // over the page, so it is on screen at every scroll offset (the
             // reader is usually at the tail). After the scroll subtree, so its
             // hitbox wins over the posts passing beneath it.
-            .children(self.render_transcript_refresh_failure(cx))
+            .children(self.render_standing_failures(cx))
             .child(self.render_active_draft(&tree, page_width, window_h, window, cx))
             // The compact bottom action bar for a docked, *inactive* tail
             // draft — the active composer renders its own; this one fades in
@@ -4128,6 +4140,28 @@ impl SpaceView {
         )
     }
 
+    /// The lines that say something about this page is not as it looks: the
+    /// posts are as of an earlier read, or the drafts are not saved. Each ends
+    /// when a retry succeeds; with neither, nothing is painted.
+    fn render_standing_failures(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let lines: Vec<AnyElement> = self
+            .render_transcript_refresh_failure(cx)
+            .into_iter()
+            .chain(self.render_drafts_failure(cx))
+            .collect();
+        (!lines.is_empty()).then(|| {
+            v_flex()
+                .absolute()
+                .top(px(self.doc_reserve()))
+                .left_0()
+                .right_0()
+                .items_center()
+                .gap_1()
+                .children(lines)
+                .into_any_element()
+        })
+    }
+
     /// The other half of the same doctrine: a **refresh** that failed over posts
     /// this window still holds keeps every one of them and adds the Library's
     /// quiet "Couldn't refresh — retry" strip — same wording, same register, one
@@ -4175,12 +4209,6 @@ impl SpaceView {
         let theme = cx.theme();
         Some(
             div()
-                .absolute()
-                .top(px(self.doc_reserve()))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
                 // The strip's own half of the handback contract, exactly as
                 // the panel's: this is the surface the press unmounts.
                 .track_focus(&self.transcript_retry_focus)

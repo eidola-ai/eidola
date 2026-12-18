@@ -82,6 +82,11 @@ pub enum Change {
     SpaceIndex,
     /// Actions or messages within a specific space changed.
     Space(SpaceId),
+    /// The unsent drafts saved in a space changed: one was saved, emptied, or
+    /// posted. Separate from [`Change::Space`] because nothing a conversation
+    /// shows or sends moves with a draft, and one is saved every few moments
+    /// while somebody types.
+    Drafts(SpaceId),
     /// The attestation / request / spend-trail record was appended to.
     Record,
     /// The update-check state was written (last result, accepted claims).

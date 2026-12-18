@@ -982,6 +982,7 @@ impl SpaceView {
             spec,
             byline,
             snippet,
+            author: None,
         });
         let embeds = draft.embed_map();
         let editor = draft.editor.clone();
@@ -989,6 +990,8 @@ impl SpaceView {
             e.set_embeds(embeds, cx);
             e.insert_embed_marker(ordinal, cx);
         });
+        // Replacing a marker with the same marker leaves the text unmoved.
+        self.publish_draft(draft_id, cx);
         // The quote has left the source post; drop the selection so a second
         // Quote can't silently re-attach the same passage.
         self.post_selection = None;
@@ -1781,6 +1784,8 @@ impl SpaceView {
             e.remove_embed_marker(ordinal, cx);
             e.set_embeds(embeds, cx);
         });
+        // A quote whose marker was already deleted leaves the text unmoved.
+        self.publish_draft(draft_id, cx);
         cx.notify();
     }
 
@@ -2227,18 +2232,31 @@ impl SpaceView {
         reference: &eidola_app_core::PostReference,
         cx: &gpui::App,
     ) -> SharedString {
+        self.author_byline(
+            &reference.antecedent_action_id,
+            &reference.antecedent_author_kind,
+            &reference.antecedent_author_label,
+            cx,
+        )
+    }
+
+    /// [`Self::reference_byline`] for a quote that is not a posted reference
+    /// yet: a saved draft's.
+    pub(crate) fn author_byline(
+        &self,
+        action_id: &str,
+        kind: &str,
+        label: &str,
+        cx: &gpui::App,
+    ) -> SharedString {
         self.posts
             .iter()
-            .find(|p| p.action_id.as_deref() == Some(reference.antecedent_action_id.as_str()))
+            .find(|p| p.action_id.as_deref() == Some(action_id))
             .map(|p| p.byline.clone())
             .filter(|byline| !byline.trim().is_empty())
             .or_else(|| {
-                crate::space::byline_for_participant(
-                    &reference.antecedent_author_kind,
-                    &reference.antecedent_author_label,
-                )
-                .map(|byline| {
-                    if reference.antecedent_author_kind == "agent" {
+                crate::space::byline_for_participant(kind, label).map(|byline| {
+                    if kind == "agent" {
                         self.model_display(&byline, cx).0
                     } else {
                         SharedString::from(byline)

@@ -4125,10 +4125,11 @@ fn space_post_only_appends_user_without_streaming(cx: &mut TestAppContext) {
 }
 
 /// The durable write can refuse a gesture the view accepted. Its receipt
-/// returns the same editor and uncompacted reference ordinals only to the
-/// sending window; the other lens must never gain a copy of private words.
+/// returns the same editor and uncompacted reference ordinals to the sending
+/// window, and the draft to every other window on the space — where it is
+/// there to read, not a composing session the reader did not start.
 #[gpui::test]
-fn space_post_persistence_refusal_restores_only_the_sending_editor(cx: &mut TestAppContext) {
+fn space_post_persistence_refusal_restores_the_draft_in_every_window(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
     let dir = tempfile::tempdir().unwrap();
@@ -4176,10 +4177,8 @@ fn space_post_persistence_refusal_restores_only_the_sending_editor(cx: &mut Test
             v.composer_state_for_test().is_none(),
             "another window did not submit this draft"
         );
-        assert!(
-            v.tail_draft_state_for_test()
-                .is_none_or(|editor| editor.read(cx).is_empty())
-        );
+        let drafts = drafts_in(v, cx);
+        assert_eq!(drafts, vec!["Keep my words {{ embed 7 }}"]);
     });
 }
 
@@ -17052,8 +17051,8 @@ fn space_a_quote_lands_in_a_conversation_whose_refresh_failed(cx: &mut TestAppCo
 
 #[gpui::test]
 fn space_a_quote_from_another_window_lands_in_this_ones_draft(cx: &mut TestAppContext) {
-    // The receiving half. A draft is window-local, so the shared `Space`
-    // entity is the courier: the window the offer names takes it and attaches
+    // The receiving half. Which draft a quote belongs in is the receiving
+    // window's to decide, so the shared `Space` entity is only the courier: the window the offer names takes it and attaches
     // it exactly as `Edit > Quote` would — ordinal 1, a footnote row, a marker
     // in the body, and nothing durable until it posts.
     let stores = stub_stores_with_config(cx);
@@ -18101,7 +18100,13 @@ fn a_conversation_someone_wrote_in_survives_its_window(cx: &mut TestAppContext) 
     let entity = view.read_with(cx, |v, _| v.space().clone());
     let space = entity.read_with(cx, |s, _| s.id().to_string());
     assert!(entity.update(cx, |s, cx| {
-        s.submit("The tide is the moon's doing.".into(), None, Vec::new(), cx)
+        s.submit(
+            "The tide is the moon's doing.".into(),
+            None,
+            Vec::new(),
+            None,
+            cx,
+        )
     }));
     wait_until(cx, "the post lands durably", |_| {
         core.runtime()
@@ -21364,12 +21369,19 @@ fn space_a_reply_waits_for_the_answer_it_names_but_a_post_does_not(cx: &mut Test
                 "about that answer".into(),
                 Some("a2".into()),
                 Vec::new(),
+                None,
                 cx
             ),
             "a reply to the answer being replaced is refused"
         );
         assert!(
-            s.submit("a fresh question".into(), Some("a1".into()), Vec::new(), cx),
+            s.submit(
+                "a fresh question".into(),
+                Some("a1".into()),
+                Vec::new(),
+                None,
+                cx
+            ),
             "a reply to anything else is ordinary — posting supersedes nothing"
         );
     });
@@ -28461,4 +28473,253 @@ fn a_write_to_one_backend_asks_no_other_backend_anything(cx: &mut TestAppContext
         at_launch_b,
         "server-b was asked for server-a's move"
     );
+}
+
+// -- Shared, saved drafts ----------------------------------------------------
+
+/// The text of every draft this window shows, leaving out empty composers.
+fn drafts_in(view: &SpaceView, cx: &gpui::App) -> Vec<String> {
+    (0..view.draft_count_for_test())
+        .filter_map(|i| view.draft_editor_at_for_test(i))
+        .map(|editor| editor.read(cx).value().to_string())
+        .filter(|text| !text.is_empty())
+        .collect()
+}
+
+fn shown(view: &Entity<SpaceView>, cx: &mut TestAppContext) -> Vec<String> {
+    view.read_with(cx, drafts_in)
+}
+
+fn stored_drafts(core: &std::sync::Arc<AppCore>, space: &str) -> Vec<String> {
+    core.runtime()
+        .block_on(core.space_drafts(space.into()))
+        .expect("read drafts")
+        .into_iter()
+        .map(|d| d.body)
+        .collect()
+}
+
+/// Start (or go on with) the root draft of an empty conversation.
+fn write_root_draft(
+    view: &Entity<SpaceView>,
+    window: AnyWindowHandle,
+    cx: &mut TestAppContext,
+    text: &str,
+) {
+    if !view.read_with(cx, |v, _| v.has_active_draft_for_test()) {
+        cx.update_window(window, |_, _, cx| {
+            view.update(cx, |v, cx| v.activate_draft_for_test(0, cx))
+        })
+        .unwrap();
+    }
+    set_space_composer_text(view, window, cx, text);
+    cx.run_until_parked();
+}
+
+/// What one window writes, the other shows — in the empty composer it already
+/// had, with its own caret — and emptying it empties both.
+#[gpui::test]
+fn a_draft_is_the_same_draft_in_every_window_on_its_space(cx: &mut TestAppContext) {
+    let stores = stub_stores_with_config(cx);
+    let (first, one) = open_space(cx, &stores, None);
+    let space = one.read_with(cx, |v, cx| v.space().read(cx).id().to_string());
+    let (second, two) = open_space(cx, &stores, Some(space.clone()));
+
+    write_root_draft(&one, first, cx, "The tide is late.");
+    assert_eq!(shown(&two, cx), vec!["The tide is late."]);
+    two.read_with(cx, |v, _| {
+        assert_eq!(v.draft_count_for_test(), 1, "no second composer beside it");
+        assert!(!v.has_active_draft_for_test(), "and nobody is writing here");
+    });
+
+    // The second window goes on with it, its caret at the end…
+    cx.update_window(second, |_, _, cx| {
+        two.update(cx, |v, cx| v.activate_draft_for_test(0, cx))
+    })
+    .unwrap();
+    let editor = two.read_with(cx, |v, _| v.composer_state_for_test().unwrap());
+    cx.update_window(second, |_, window, cx| {
+        let focus = editor.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.dispatch_action(second, gpui_markdown_editor::editor::DocumentEnd);
+    // …and the first window writing before it leaves that caret on its word.
+    write_root_draft(&one, first, cx, "Tonight, the tide is late.");
+    editor.read_with(cx, |e, _| {
+        assert_eq!(e.value(), "Tonight, the tide is late.");
+        assert_eq!(e.selection().head(), e.value().len());
+    });
+
+    write_root_draft(&two, second, cx, "");
+    assert!(shown(&one, cx).is_empty());
+    assert!(
+        stores
+            .drafts
+            .read_with(cx, |d, _| d.drafts_for_test(&space))
+            .is_empty()
+    );
+    one.read_with(cx, |v, _| {
+        assert_eq!(v.draft_count_for_test(), 1, "the empty composer stays")
+    });
+}
+
+/// Sending is one act for the space: the draft leaves every window as it goes,
+/// and does not come back when the post is saved.
+#[gpui::test]
+fn a_posted_draft_leaves_every_window(cx: &mut TestAppContext) {
+    let (stores, core, _backing, space) = participants_scene(cx);
+    let (first, one) = open_space(cx, &stores, Some(space.clone()));
+    let (_second, two) = open_space(cx, &stores, Some(space.clone()));
+    wait_until(cx, "both windows have read the space", |cx| {
+        [&one, &two]
+            .iter()
+            .all(|v| v.read_with(cx, |v, _| v.draft_count_for_test() == 1))
+    });
+    write_root_draft(&one, first, cx, "Already on its way");
+    assert_eq!(shown(&two, cx), vec!["Already on its way"]);
+
+    dispatch_space_action(&one, first, cx, PostOnly);
+    assert!(shown(&two, cx).is_empty(), "it is a post now");
+    wait_until(cx, "the post is saved", |_| {
+        let tree = core
+            .runtime()
+            .block_on(core.get_space_tree(space.clone()))
+            .expect("read the space");
+        tree.len() == 1
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    cx.run_until_parked();
+    assert!(shown(&one, cx).is_empty());
+    assert!(shown(&two, cx).is_empty());
+    assert!(stored_drafts(&core, &space).is_empty());
+}
+
+/// Saved once typing pauses, or after two seconds of typing that does not.
+#[gpui::test]
+fn a_draft_is_saved_while_it_is_written(cx: &mut TestAppContext) {
+    let (stores, core, _backing, space) = participants_scene(cx);
+    let (window, view) = open_space(cx, &stores, Some(space.clone()));
+    wait_until(cx, "the space is read", |cx| {
+        view.read_with(cx, |v, _| v.draft_count_for_test() == 1)
+    });
+
+    write_root_draft(&view, window, cx, "The tide");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(400));
+    cx.run_until_parked();
+    assert!(stored_drafts(&core, &space).is_empty(), "still typing");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    wait_until(cx, "the pause saves it", |_| {
+        stored_drafts(&core, &space) == ["The tide"]
+    });
+
+    let mut text = String::from("The tide");
+    for _ in 0..6 {
+        text.push('!');
+        write_root_draft(&view, window, cx, &text);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(400));
+        cx.run_until_parked();
+    }
+    wait_until(cx, "typing without a pause is saved too", |_| {
+        stored_drafts(&core, &space)[0].starts_with("The tide!")
+    });
+}
+
+/// Closing the window saves what the pause had not, and opening it again brings
+/// the draft back to the composer — not as a composing session.
+#[gpui::test]
+fn a_saved_spaces_draft_survives_its_window(cx: &mut TestAppContext) {
+    let (stores, core, _backing, space) = participants_scene(cx);
+    let post = core
+        .runtime()
+        .block_on(core.post("The tide is late.".into(), Some(space.clone())))
+        .unwrap();
+    let (window, view) = open_space(cx, &stores, Some(space.clone()));
+    wait_until(cx, "the space is read", |cx| {
+        view.read_with(cx, |v, _| v.draft_count_for_test() == 1)
+    });
+    write_root_draft(&view, window, cx, "So it is.");
+    close_space_window(cx, window, view);
+    wait_until(cx, "the close saves it", |_| {
+        stored_drafts(&core, &space) == ["So it is."]
+    });
+
+    let (_window, view) = open_space(cx, &stores, Some(space.clone()));
+    wait_until(cx, "the draft is back", |cx| {
+        shown(&view, cx) == ["So it is."]
+    });
+    view.read_with(cx, |v, _| {
+        assert_eq!(
+            v.draft_parents_for_test(),
+            vec![Some(post.action_id.clone())],
+            "in the branch's own composer"
+        );
+        assert!(!v.has_active_draft_for_test());
+    });
+}
+
+/// A draft is not a use of the space: one nobody posted in goes with its last
+/// window, and the draft's own save cannot bring either back.
+#[gpui::test]
+fn an_unposted_space_goes_with_its_window_and_takes_its_draft(cx: &mut TestAppContext) {
+    let (stores, core, backing, _seeded) = participants_scene(cx);
+    let (window, view) = open_space(cx, &stores, None);
+    let space = view.read_with(cx, |v, cx| v.space().read(cx).id().to_string());
+    wait_until(cx, "the space's row commits", |_| {
+        space_exists(&core, &space)
+    });
+    write_root_draft(&view, window, cx, "An abandoned thought");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    wait_until(cx, "the draft is saved", |_| {
+        stored_drafts(&core, &space).len() == 1
+    });
+    write_root_draft(&view, window, cx, "An abandoned thought, unfinished");
+
+    close_space_window(cx, window, view);
+    wait_until(cx, "the space is disposed of", |_| {
+        !space_exists(&core, &space)
+    });
+    backing.settle();
+    assert!(stored_drafts(&core, &space).is_empty());
+}
+
+/// Quitting does not wait for a pause in typing.
+#[gpui::test]
+fn quitting_saves_what_is_unsaved(cx: &mut TestAppContext) {
+    let (stores, core, _backing, space) = participants_scene(cx);
+    let (window, view) = open_space(cx, &stores, Some(space.clone()));
+    wait_until(cx, "the space is read", |cx| {
+        view.read_with(cx, |v, _| v.draft_count_for_test() == 1)
+    });
+    write_root_draft(&view, window, cx, "Half a tho");
+    let saves = stores
+        .drafts
+        .read_with(cx, |d, _| d.save_all())
+        .expect("there is something to save");
+    core.runtime().block_on(saves).expect("saved");
+    assert_eq!(stored_drafts(&core, &space), ["Half a tho"]);
+}
+
+/// Drafts that are not safely stored say so, with the way out beside it.
+#[gpui::test]
+fn an_unsaved_draft_says_so_until_a_retry_succeeds(cx: &mut TestAppContext) {
+    let (stores, _core, _backing, space) = participants_scene(cx);
+    let (_window, view) = open_space(cx, &stores, Some(space.clone()));
+    wait_until(cx, "the space is read", |cx| {
+        view.read_with(cx, |v, _| v.draft_count_for_test() == 1)
+    });
+    let standing = |cx: &mut TestAppContext| stores.drafts.read_with(cx, |d, _| d.failure(&space));
+    stores.drafts.update(cx, |d, cx| {
+        d.fail_for_test(&space, eidola_gui::stores::DraftsFailure::Load, cx)
+    });
+    cx.run_until_parked();
+    assert!(standing(cx).is_some());
+    stores.drafts.update(cx, |d, cx| d.retry(&space, cx));
+    wait_until(cx, "the retry reads them", |cx| standing(cx).is_none());
 }

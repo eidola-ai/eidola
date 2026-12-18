@@ -119,7 +119,7 @@ impl SpaceView {
     /// on focus and submit on the Enter chords, pushed into `drafts`. Returns its
     /// id. Shared by the focused-fork path ([`Self::create_draft`]) and the
     /// auto-ensured docked tail drafts ([`Self::sync_tail_drafts`]).
-    fn create_draft_node(
+    pub(crate) fn create_draft_node(
         &mut self,
         parent: Option<gpui::SharedString>,
         window: &mut Window,
@@ -133,52 +133,55 @@ impl SpaceView {
         // (`PressEnter`): focusing it makes it the active draft; the modified
         // Enter chords route to the save-vs-ask gestures.
         let sub_id = id.clone();
-        let sub =
-            cx.subscribe_in(
-                &editor,
-                window,
-                move |this, _editor, event, window, cx| match event {
-                    MarkdownEditorEvent::Focus
-                        if this.active_draft.as_ref() != Some(&sub_id)
-                            && this.drafts.iter().any(|draft| draft.id == sub_id) =>
-                    {
-                        this.activate_draft(sub_id.clone(), cx);
+        let sub = cx.subscribe_in(&editor, window, move |this, _editor, event, window, cx| {
+            // Whichever draft it is, what was written belongs to the
+            // space.
+            if matches!(event, MarkdownEditorEvent::Change) {
+                this.publish_draft(&sub_id, cx);
+            }
+            match event {
+                MarkdownEditorEvent::Focus
+                    if this.active_draft.as_ref() != Some(&sub_id)
+                        && this.drafts.iter().any(|draft| draft.id == sub_id) =>
+                {
+                    this.activate_draft(sub_id.clone(), cx);
+                }
+                // A buffer edit in the active draft: arm the caret
+                // scroll-into-view (consumed by the composer body's
+                // `caret_into_view` canvas next paint, once the post-edit
+                // layout is fresh). Only the active draft renders as the
+                // scrollable composer, so ignore Changes from any other.
+                MarkdownEditorEvent::Change if this.active_draft.as_ref() == Some(&sub_id) => {
+                    this.arm_composer_caret_scroll(cx);
+                }
+                // Keyboard caret movement with no buffer change (arrows,
+                // Home/End, word moves) must scroll the caret into view too —
+                // same arming as an edit, same active-draft guard.
+                MarkdownEditorEvent::SelectionChanged
+                    if this.active_draft.as_ref() == Some(&sub_id) =>
+                {
+                    this.arm_composer_caret_scroll(cx);
+                }
+                MarkdownEditorEvent::PressEnter {
+                    secondary: true,
+                    shift,
+                } if this.active_draft.as_ref() == Some(&sub_id) => {
+                    if *shift {
+                        this.post_only(&PostOnly, window, cx);
+                    } else {
+                        this.submit(&Send, window, cx);
                     }
-                    // A buffer edit in the active draft: arm the caret
-                    // scroll-into-view (consumed by the composer body's
-                    // `caret_into_view` canvas next paint, once the post-edit
-                    // layout is fresh). Only the active draft renders as the
-                    // scrollable composer, so ignore Changes from any other.
-                    MarkdownEditorEvent::Change if this.active_draft.as_ref() == Some(&sub_id) => {
-                        this.arm_composer_caret_scroll(cx);
-                    }
-                    // Keyboard caret movement with no buffer change (arrows,
-                    // Home/End, word moves) must scroll the caret into view too —
-                    // same arming as an edit, same active-draft guard.
-                    MarkdownEditorEvent::SelectionChanged
-                        if this.active_draft.as_ref() == Some(&sub_id) =>
-                    {
-                        this.arm_composer_caret_scroll(cx);
-                    }
-                    MarkdownEditorEvent::PressEnter {
-                        secondary: true,
-                        shift,
-                    } if this.active_draft.as_ref() == Some(&sub_id) => {
-                        if *shift {
-                            this.post_only(&PostOnly, window, cx);
-                        } else {
-                            this.submit(&Send, window, cx);
-                        }
-                    }
-                    _ => {}
-                },
-            );
+                }
+                _ => {}
+            }
+        });
 
         self.drafts.push(Draft {
             id: id.clone(),
             parent,
             editor,
             references: Vec::new(),
+            shared: None,
             _sub: sub,
         });
         id
@@ -221,6 +224,7 @@ impl SpaceView {
                 },
                 byline: byline.into(),
                 snippet: snippet.into(),
+                author: None,
             });
         }
         let embeds = draft.embed_map();
@@ -300,7 +304,7 @@ impl SpaceView {
                     None => want_root,
                     Some(p) => leaf_set.contains(p),
                 };
-                Some(&d.id) != active.as_ref() && !is_tail && d.editor.read(cx).is_empty()
+                Some(&d.id) != active.as_ref() && !is_tail && d.is_blank(cx)
             })
             .map(|d| d.id.clone())
             .collect();
@@ -384,10 +388,13 @@ impl SpaceView {
         // reverts the sizing to the resting Max.
         self.band_menu = None;
         self.reset_composer_sizing();
+        // An edit made a moment ago may not have been shared yet, and a node
+        // deleted while the space still has its draft would come straight back.
+        self.publish_draft(&id, cx);
         let Some(draft) = self.drafts.iter().find(|d| d.id == id) else {
             return;
         };
-        let empty = draft.editor.read(cx).is_empty();
+        let empty = draft.is_blank(cx);
         let parent = draft.parent.clone();
         if empty && !self.is_tail_parent(parent.as_deref()) {
             self.delete_draft(&id);
@@ -397,7 +404,7 @@ impl SpaceView {
     /// Remove a draft from the tree and forget its editor/state. The parent
     /// scroller re-clamps onto a still-valid branch at render time
     /// (`active_child_index` clamps to the new child count).
-    fn delete_draft(&mut self, id: &str) {
+    pub(crate) fn delete_draft(&mut self, id: &str) {
         self.drafts.retain(|d| d.id != id);
         self.layout.retain(&|live| live != id);
     }
@@ -425,9 +432,11 @@ impl SpaceView {
         let Some(active) = self.active_draft.clone() else {
             return;
         };
+        self.publish_draft(&active, cx);
         let Some(draft) = self.drafts.iter().find(|d| d.id == active) else {
             return;
         };
+        let shared = draft.shared.as_ref().map(|s| s.id.clone());
         let editor = draft.editor.clone();
         let parent = draft.parent.clone();
         let mut pending = draft.references.clone();
@@ -472,9 +481,9 @@ impl SpaceView {
         // written back), so nothing about the quote is lost.
         let (accepted, sequence) = self.space.update(cx, |s, cx| {
             let accepted = if quiet {
-                s.post_only(prompt, reply_to, references, cx)
+                s.post_only(prompt, reply_to, references, shared.clone(), cx)
             } else {
-                s.submit(prompt, reply_to, references, cx)
+                s.submit(prompt, reply_to, references, shared.clone(), cx)
             };
             (accepted, s.post_sequence())
         });
@@ -496,6 +505,12 @@ impl SpaceView {
         let draft = self.drafts.remove(index);
         self.layout.retain(&|live| live != active.as_ref());
         self.posting_drafts.insert(sequence, draft);
+        if let Some(shared) = shared {
+            let space_id = self.space.read(cx).id().to_string();
+            self.stores.drafts.update(cx, |drafts, cx| {
+                drafts.begin_post(&space_id, &shared, sequence, cx)
+            });
+        }
         self.error = None;
         self.band_menu = None;
         self.cascade_notice = None;
@@ -504,14 +519,20 @@ impl SpaceView {
         cx.notify();
     }
 
-    /// Handle only this view's receipt. Other windows share the Space but
-    /// never acquire a copy of the submitting window's private draft.
+    /// The send `sequence` has its receipt. Every view passes it to the shared
+    /// drafts, so the draft is settled even when the window that sent it has
+    /// closed; only the sender holds the editor it was written in, and takes it
+    /// back if the post was refused.
     pub(crate) fn settle_posted_draft(
         &mut self,
         sequence: u64,
         saved: bool,
         cx: &mut Context<Self>,
     ) {
+        let space_id = self.space.read(cx).id().to_string();
+        self.stores.drafts.update(cx, |drafts, cx| {
+            drafts.settle_post(&space_id, sequence, saved, cx)
+        });
         let Some(draft) = self.posting_drafts.remove(&sequence) else {
             return;
         };
@@ -521,11 +542,7 @@ impl SpaceView {
             let placeholders: Vec<_> = self
                 .drafts
                 .iter()
-                .filter(|other| {
-                    other.parent == draft.parent
-                        && other.editor.read(cx).is_empty()
-                        && other.references.is_empty()
-                })
+                .filter(|other| other.parent == draft.parent && other.is_blank(cx))
                 .map(|other| other.id.clone())
                 .collect();
             for id in placeholders {
@@ -623,10 +640,7 @@ impl SpaceView {
         let empty_draft = self
             .drafts
             .iter()
-            .find(|d| {
-                d.parent.as_deref() == Some(target_action_id.as_str())
-                    && d.editor.read(cx).is_empty()
-            })
+            .find(|d| d.parent.as_deref() == Some(target_action_id.as_str()) && d.is_blank(cx))
             .map(|d| d.id.clone());
         if let Some(id) = empty_draft {
             if self.active_draft.as_ref() == Some(&id) {

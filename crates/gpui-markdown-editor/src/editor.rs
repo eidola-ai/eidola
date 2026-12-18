@@ -736,6 +736,80 @@ impl MarkdownEditorState {
         cx.notify();
     }
 
+    /// Take the document as it was changed **somewhere else** — another editor
+    /// over the same text — keeping this one's caret and selection on the words
+    /// they were on.
+    ///
+    /// Only the span that differs is treated as replaced: an offset before it
+    /// stays, one after it moves with the text, and one inside it goes to the
+    /// replacement's end. The undo history is cleared, as by
+    /// [`Self::set_value`]: its snapshots are of whole documents, so undoing
+    /// across this would take back the other editor's words.
+    ///
+    /// **Emits no [`MarkdownEditorEvent::Change`]**: that event reports an edit
+    /// made here, and a host that mirrors edits between editors would send this
+    /// one back to where it came from. A no-op when the text is the same.
+    pub fn sync_value(&mut self, markdown: impl Into<String>, cx: &mut Context<Self>) {
+        let markdown = markdown.into();
+        let old = &self.state.markdown;
+        if *old == markdown {
+            return;
+        }
+        let shared = |a: &mut dyn Iterator<Item = (char, char)>| {
+            a.take_while(|(x, y)| x == y)
+                .map(|(x, _)| x.len_utf8())
+                .sum::<usize>()
+        };
+        let prefix = shared(&mut old.chars().zip(markdown.chars()));
+        let suffix = shared(
+            &mut old[prefix..]
+                .chars()
+                .rev()
+                .zip(markdown[prefix..].chars().rev()),
+        );
+        let (old_end, new_end) = (old.len() - suffix, markdown.len() - suffix);
+        let moved = |offset: usize| match offset {
+            o if o <= prefix => o,
+            o if o >= old_end => o - old_end + new_end,
+            _ => new_end,
+        };
+        let selection = match self.state.selection {
+            Selection::Cursor(p) => Selection::Cursor(moved(p)),
+            Selection::Range { anchor, head } => Selection::Range {
+                anchor: moved(anchor),
+                head: moved(head),
+            },
+        };
+        self.marked_range = None;
+        self.state.markdown = markdown;
+        self.state.selection = self.snapped(selection);
+        self.intended_x = None;
+        self.wrap_affinity = WrapAffinity::Downstream;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.coalesce_anchor = None;
+        cx.notify();
+    }
+
+    /// `selection` moved off any position the current document and embed map
+    /// forbid the caret.
+    fn snapped(&self, selection: Selection) -> Selection {
+        let snap = |offset| {
+            crate::analysis::nearest_allowed_position_with(
+                &self.state.markdown,
+                &self.state.embeds,
+                offset,
+            )
+        };
+        match selection {
+            Selection::Cursor(p) => Selection::Cursor(snap(p)),
+            Selection::Range { anchor, head } => match (snap(anchor), snap(head)) {
+                (a, h) if a == h => Selection::Cursor(h),
+                (anchor, head) => Selection::Range { anchor, head },
+            },
+        }
+    }
+
     /// Set the directory a relative image destination (`![](fig.png)`)
     /// resolves against — a host editing a file on disk passes the file's
     /// parent so images beside the document load. Render-time state: the
@@ -775,22 +849,7 @@ impl MarkdownEditorState {
         // interior. Re-snap the selection against the new map immediately —
         // otherwise the next insertion would splice into the hidden marker
         // bytes of a block that renders as an embed.
-        let md = &self.state.markdown;
-        let em = &self.state.embeds;
-        self.state.selection = match self.state.selection {
-            Selection::Cursor(p) => {
-                Selection::Cursor(crate::analysis::nearest_allowed_position_with(md, em, p))
-            }
-            Selection::Range { anchor, head } => {
-                let a = crate::analysis::nearest_allowed_position_with(md, em, anchor);
-                let h = crate::analysis::nearest_allowed_position_with(md, em, head);
-                if a == h {
-                    Selection::Cursor(h)
-                } else {
-                    Selection::Range { anchor: a, head: h }
-                }
-            }
-        };
+        self.state.selection = self.snapped(self.state.selection);
         cx.notify();
     }
 

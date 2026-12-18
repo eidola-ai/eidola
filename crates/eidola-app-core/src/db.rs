@@ -27,6 +27,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0001_record_every_request.sql"),
     include_str!("../schema/migrations/0002_proxy_key_strict_fields.sql"),
     include_str!("../schema/migrations/0003_participant_reasoning_effort.sql"),
+    include_str!("../schema/migrations/0004_drafts.sql"),
 ];
 
 /// Current schema version: the anchor's with every migration applied, which a
@@ -3572,10 +3573,13 @@ pub async fn space_footprint_counts(
 ///    the predicate have authored nothing and own no memory anywhere;
 /// 3. the `space` row.
 ///
+/// Its unsent drafts go first: a draft is not a use of the space (see the
+/// `draft` table), so one never holds the space back.
+///
 /// Nothing shared is reachable from there. The full inbound-edge graph of
 /// `space(id)` is `space.parent_space_id`, `participant.owner_space_id`,
-/// `space_participant.space_id`, `action.space_id`, `memory_block.space_id`
-/// and `space_capability.space_id` — `action`/`memory_block` are empty by the
+/// `space_participant.space_id`, `action.space_id`, `memory_block.space_id`,
+/// `draft.space_id` and `space_capability.space_id` — `action`/`memory_block` are empty by the
 /// predicate's first leg, `parent_space_id` is checked explicitly, and the
 /// membership and owned-participant rows are what this deletes.
 /// **`space_capability` is empty for anything reapable and is deliberately not
@@ -3632,6 +3636,8 @@ async fn discard_space_if_pristine_body(
     // statement of that, and it is scrubbed first like every other.
     scrub_cache_keys_where(conn, "space_id = ?1", (Value::Text(space_id.to_string()),)).await?;
     for stmt in [
+        "DELETE FROM draft_reference WHERE draft_id IN (SELECT id FROM draft WHERE space_id = ?1)",
+        "DELETE FROM draft WHERE space_id = ?1",
         "DELETE FROM prefix_cache_key WHERE space_id = ?1",
         "DELETE FROM model_update_ack WHERE space_id = ?1",
         "DELETE FROM space_participant WHERE space_id = ?1",
@@ -7659,6 +7665,9 @@ pub(crate) struct PostPlan<'a> {
     /// roster omits is a lie about the room, and any gap between the two
     /// writes is a window in which a turn can be planned over exactly that.
     pub join_author: bool,
+    /// The saved draft this post was written from, deleted with the write that
+    /// makes it a post.
+    pub draft: Option<&'a str>,
     pub created_at: i64,
 }
 
@@ -7778,6 +7787,9 @@ async fn post_tx_body(conn: &Connection, plan: &PostPlan<'_>) -> Result<PostOutc
             spec.annotation.as_deref(),
         )
         .await?;
+    }
+    if let Some(draft) = plan.draft {
+        crate::drafts::delete(conn, draft).await?;
     }
     Ok(PostOutcome {
         auto_titled,
@@ -8214,10 +8226,10 @@ impl ReferenceEdgeRow {
 /// filter** — who wrote a post goes on being named after they retire, which is
 /// exactly the record retirement promises to leave alone. Expects the author's
 /// action to be in scope as `ant`, and binds `p` / `sp`.
-const POST_AUTHOR_LABEL_SQL: &str = "COALESCE(sp.override_label, p.label)";
+pub(crate) const POST_AUTHOR_LABEL_SQL: &str = "COALESCE(sp.override_label, p.label)";
 
 /// The joins [`POST_AUTHOR_LABEL_SQL`] reads from.
-const POST_AUTHOR_JOIN_SQL: &str = "JOIN participant p ON p.id = ant.participant_id \
+pub(crate) const POST_AUTHOR_JOIN_SQL: &str = "JOIN participant p ON p.id = ant.participant_id \
      LEFT JOIN space_participant sp \
        ON sp.space_id = ant.space_id AND sp.participant_id = ant.participant_id";
 
@@ -12983,6 +12995,7 @@ mod tests {
                     annotation: None,
                 }],
                 join_author: false,
+                draft: None,
                 created_at: 3_000,
             },
         )
@@ -13024,6 +13037,7 @@ mod tests {
                     reply_to: Some(&first),
                     references: &[],
                     join_author: false,
+                    draft: None,
                     created_at: 4_000,
                 },
             )
