@@ -148,12 +148,37 @@ expect pass "a release candidate is checked by the last final release" \
 expect fail "not by its own pins" \
   "$old@refs/tags/v1.0.0-rc.1" v1.0.0-rc.1
 git -C "$repo" tag v1.0.0-rc.1
+(
+  cd "$repo"
+  python3 -I "$root/scripts/review-promotion.py" --prompt-only \
+    --expect-range "$(commit_of v0.1.10)..$(git rev-parse HEAD)" > "$work/candidate"
+  grep -Fq "v0.1.10" "$work/candidate"
+)
 tree 1.0.0 "$old@refs/tags/v*"
 expect pass "a release candidate's pin binds nothing" \
   "$new@refs/tags/v1.0.0" v1.0.0
 expect fail "the previous final release's pin still does" \
   "$old@refs/tags/v1.0.0" v1.0.0
 git -C "$repo" tag v1.0.0
+
+# A promotion can precede the version bump. The advisory review should
+# cover changes since the latest final release, even when that final has
+# the same workspace version. The signing guard's rule stays unchanged.
+tree 1.0.0 "$old@refs/tags/v*"
+(
+  cd "$repo"
+  review="$root/scripts/review-promotion.py"
+  prior="$(commit_of v1.0.0)"
+  current="$(git rev-parse HEAD)"
+  python3 -I "$review" --summary > "$work/summary"
+  grep -Fq -- "--expect-range $prior..$current" "$work/summary"
+  python3 -I "$review" --prompt-only --expect-range "$prior..$current" > "$work/prompt"
+  grep -Fq "git diff $prior $current" "$work/prompt"
+  if python3 -I "$review" --prompt-only --expect-range "$prior..$prior" >/dev/null 2>&1; then
+    echo "FAIL: promotion review accepted a stale candidate" >&2
+    exit 1
+  fi
+)
 
 # Tags that are not releases are not previous releases, wherever they sit.
 tree 1.0.1 "$new@refs/tags/v*"

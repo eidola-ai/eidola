@@ -22,6 +22,17 @@ Before opening a pull request:
 - **Local checks:** Run `just check` (clippy, rustfmt, markdown linting, `cargo-deny`, and manifest-determinism checks) and `just test` before requesting review.
 - **Privacy review:** Read [`docs/privacy-guarantees.md`](../privacy-guarantees.md) before changing anything on the client, gateway, or engine paths, and call out any change that touches an invariant in your PR description.
 
+## Promotion review and release notes
+
+The **Prepare promotion review** job on a `next` → `main` PR lists the exact release comparison and a command for the maintainer. It is advisory. The existing Codex GitHub reviewer gets promotion-specific guidance for its usual PR review. The workflow itself runs no model and needs no AI credential.
+
+Use a clean checkout of the PR **head**, with full history and release tags. The review starts at the previous final release, including changes that may already be on `main`. Before a version bump, a final tag matching the current version on an earlier commit is the baseline. Release candidates never count.
+
+- Run the summary's `just review-promotion --expect-range <base>..<head>` command to check both commit IDs before invoking your configured Codex CLI in read-only mode. The CLI can send source to its configured provider. Use a checkout you trust.
+- For another reviewer, copy the prompt from the summary or run `just review-promotion --prompt-only`. This only prints the prompt.
+
+Investigate the findings and any gaps in coverage. Edit the optional plain-text notes for users and submit them through a PR into `next` before tagging, for example in `releases/notes/0.1.2.txt`. Recheck the final head after changes. Only the human attestants can decide whether the review is sufficient to sign.
+
 ## Related contributor docs across the repository
 
 - **[`CONTRIBUTING.md`](../../CONTRIBUTING.md)** — CLA signing, per-component licensing, and Git history permanence.

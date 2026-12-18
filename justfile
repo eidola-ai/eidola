@@ -521,6 +521,11 @@ release-sign-macos tag *args:
 
 # --- CI / Release ---
 
+# Review a promotion and draft release notes with your Codex CLI (or --prompt-only)
+[positional-arguments]
+review-promotion *args:
+    @python3 -I scripts/review-promotion.py "$@"
+
 # Assert no key-dependent value can reach artifact-manifest.json: the
 # per-type field allow-list, the signing-material key deny-list, and the
 # job-graph rule that keeps signing out of the manifest's inputs. Runs the
