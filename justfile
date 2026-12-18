@@ -372,6 +372,7 @@ check:
     python3 -I scripts/test-manifest-client-jobs.py
     ./scripts/test-check-signing-identity.sh
     ./scripts/test-weights-hash.sh
+    python3 -I scripts/test-monitor-rekor.py
     ./scripts/test-platform-endorsements-drift.sh
 
 # Apply auto-fixable markdown formatting via rumdl

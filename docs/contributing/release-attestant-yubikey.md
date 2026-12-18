@@ -7,6 +7,8 @@ For how human attestations fit into Eidola's trust root, see [`docs/releases.md`
 > [!IMPORTANT]
 > **This is the human-presence key and must require physical touch.** Never weaken its PIN or touch policy, and never connect it to an unattended machine.
 
+Once the public key is pinned, [monitor Rekor for unexplained uses](monitor-rekor.md).
+
 ## Why a YubiKey, and the four key decisions
 
 The attestant key authorizes software updates for every client. Generating it on a purpose-built hardware token — where the private key is non-exportable and requires both a PIN and a physical touch for every signature — is materially stronger than a software key derived on a general-purpose computer, where the private key sits in RAM or on disk and can be exfiltrated if the machine is compromised.
