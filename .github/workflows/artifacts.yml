@@ -1900,7 +1900,9 @@ jobs:
   linux-deb-arm64:
     name: Linux arm64 .deb build
     needs: oci
-    runs-on: ubuntu-24.04-arm
+    # Use a dedicated native ARM profile so memory can be tuned for the
+    # cold link. Nix needs a privileged runner to create its build sandbox.
+    runs-on: namespace-profile-eidola-bench-arm-8x16;container.privileged=true
     # Longer than the amd64 job's 120: the project cache starts with no
     # aarch64-linux paths at all, so the first runs compile the whole gpui
     # tree and the static sidecar from source. Warm runs finish in minutes.
