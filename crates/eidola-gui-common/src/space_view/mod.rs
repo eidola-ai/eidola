@@ -41,6 +41,7 @@ pub mod nav;
 pub mod post;
 pub mod references;
 pub mod shared_drafts;
+mod shared_edits;
 pub mod traces;
 
 pub(crate) use crate::stores::drafts::PendingReference;
@@ -390,6 +391,12 @@ pub(crate) struct EditingPost {
     pub(crate) node_id: SharedString,
     /// The pre-edit markdown, restored on Escape.
     pub(crate) original: String,
+    /// The space's copy of this edit, once something is changed.
+    pub(crate) shared: Option<SharedLink>,
+    /// Whether the reader is editing in **this** window: they began it here, or
+    /// put the caret in it. One begun in another window, or left behind by an
+    /// earlier one, is shown in place but is not their composing session.
+    pub(crate) here: bool,
     /// Reference **ordinals** the user has marked for removal in this session
     /// (the footnote rail's chips). Handed to `edit_post_with_removals` on
     /// commit: the new generation drops them, the prior generation keeps them
@@ -1961,6 +1968,12 @@ impl SpaceView {
     #[doc(hidden)]
     pub fn editing_action_id_for_test(&self) -> Option<String> {
         self.editing.as_ref().map(|e| e.action_id.to_string())
+    }
+
+    /// Whether the edit on the page is being written in this window.
+    #[doc(hidden)]
+    pub fn is_composing_edit_for_test(&self) -> bool {
+        self.composing_edit().is_some()
     }
 
     /// A persisted post's body editor, by node (action) id.

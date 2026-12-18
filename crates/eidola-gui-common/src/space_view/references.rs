@@ -1808,6 +1808,7 @@ impl SpaceView {
         } else {
             editing.removed_references.push(ordinal);
         }
+        self.publish_edit(cx);
         cx.notify();
     }
 

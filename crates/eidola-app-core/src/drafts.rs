@@ -1,4 +1,4 @@
-//! Unsent replies, saved with their space.
+//! Unsent replies, and unsaved edits of posts, saved with their space.
 //!
 //! A draft is outside the conversation until it is posted: it is no `action`,
 //! so no tree, model context or search reads one, and it does not count as a
@@ -9,7 +9,8 @@
 //! way. Each save carries a revision the client only ever raises, so a late one
 //! never overwrites a newer one. Saves, reads and posts of drafts take turns: a
 //! save that meets a post waits to hear how it went, and then either applies or
-//! finds the draft gone.
+//! finds the draft gone. An edit needs no such care: one that names a
+//! superseded generation is over, so a save of it stores nothing.
 
 use std::collections::HashMap;
 
@@ -25,6 +26,15 @@ pub fn new_draft_id() -> String {
     Uuid::now_v7().to_string()
 }
 
+/// What an unsaved edit changes: which generation of which post, and which of
+/// its quotes it takes off. The new text is the draft's body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostEdit {
+    pub action_id: String,
+    /// By their ordinals on the post.
+    pub removed_references: Vec<i64>,
+}
+
 /// A draft as a client saves it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DraftWrite {
@@ -35,14 +45,17 @@ pub struct DraftWrite {
     pub body: String,
     /// Quoted passages by the ordinal the body's `{{ embed N }}` names.
     pub references: Vec<(i64, ReferenceSpec)>,
+    /// Set when this is an edit of a post rather than a reply to one.
+    pub edits: Option<PostEdit>,
     /// Larger than that of every earlier save of this draft.
     pub revision: u64,
 }
 
 impl DraftWrite {
     /// Nothing written and nothing quoted: saving it removes the stored draft.
+    /// An edit that empties its post is still an edit.
     fn is_blank(&self) -> bool {
-        self.body.trim().is_empty() && self.references.is_empty()
+        self.edits.is_none() && self.body.trim().is_empty() && self.references.is_empty()
     }
 }
 
@@ -54,6 +67,8 @@ pub struct SpaceDraft {
     pub parent_action_id: Option<String>,
     pub body: String,
     pub references: Vec<DraftReference>,
+    /// Set when this is an edit of a post rather than a reply to one.
+    pub edits: Option<PostEdit>,
 }
 
 /// One passage a stored draft quotes, with what its footnote row shows.
@@ -87,6 +102,7 @@ pub(crate) struct DraftMarks(tokio::sync::Mutex<HashMap<String, DraftMark>>);
 pub(crate) async fn delete(conn: &Connection, id: &str) -> Result<(), AppError> {
     for stmt in [
         "DELETE FROM draft_reference WHERE draft_id = ?1",
+        "DELETE FROM draft_removal WHERE draft_id = ?1",
         "DELETE FROM draft WHERE id = ?1",
     ] {
         conn.execute(stmt, (Value::Text(id.to_string()),))
@@ -94,6 +110,48 @@ pub(crate) async fn delete(conn: &Connection, id: &str) -> Result<(), AppError> 
             .map_err(AppError::db)?;
     }
     Ok(())
+}
+
+/// Delete every unsaved edit of a post. Runs in the caller's transaction.
+/// Returns whether there was one.
+pub(crate) async fn delete_edits_of(
+    conn: &Connection,
+    space_id: &str,
+    item_id: &str,
+) -> Result<bool, AppError> {
+    let mut rows = conn
+        .query(
+            "SELECT d.id FROM draft d \
+             JOIN action a ON a.id = d.edits_action_id \
+             WHERE a.space_id = ?1 AND a.item_id = ?2",
+            (
+                Value::Text(space_id.to_string()),
+                Value::Text(item_id.to_string()),
+            ),
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await.map_err(AppError::db)? {
+        ids.push(row.get::<String>(0).map_err(AppError::db)?);
+    }
+    drop(rows);
+    for id in &ids {
+        delete(conn, id).await?;
+    }
+    Ok(!ids.is_empty())
+}
+
+/// Whether `action_id` is its item's current generation.
+async fn is_current(conn: &Connection, action_id: &str) -> Result<bool, AppError> {
+    let mut rows = conn
+        .query(
+            "SELECT 1 FROM item_current WHERE current_action_id = ?1",
+            (Value::Text(action_id.to_string()),),
+        )
+        .await
+        .map_err(AppError::db)?;
+    Ok(rows.next().await.map_err(AppError::db)?.is_some())
 }
 
 fn text(v: Option<&str>) -> Value {
@@ -110,33 +168,50 @@ async fn save_body(conn: &Connection, draft: &DraftWrite, now: i64) -> Result<bo
     if db::get_space(conn, &draft.space_id).await?.is_none() {
         return Ok(false);
     }
-    if draft.is_blank() {
+    let over = match &draft.edits {
+        Some(edit) => !is_current(conn, &edit.action_id).await?,
+        None => draft.is_blank(),
+    };
+    if over {
         delete(conn, &draft.id).await?;
         return Ok(true);
     }
     conn.execute(
-        "INSERT INTO draft (id, space_id, parent_action_id, body, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5) \
+        "INSERT INTO draft \
+         (id, space_id, parent_action_id, body, created_at, updated_at, edits_action_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6) \
          ON CONFLICT (id) DO UPDATE SET \
              parent_action_id = excluded.parent_action_id, \
              body = excluded.body, \
-             updated_at = excluded.updated_at",
+             updated_at = excluded.updated_at, \
+             edits_action_id = excluded.edits_action_id",
         (
             Value::Text(draft.id.clone()),
             Value::Text(draft.space_id.clone()),
             text(draft.parent_action_id.as_deref()),
             Value::Text(draft.body.clone()),
             Value::Integer(now),
+            text(draft.edits.as_ref().map(|e| e.action_id.as_str())),
         ),
     )
     .await
     .map_err(AppError::db)?;
-    conn.execute(
+    for stmt in [
         "DELETE FROM draft_reference WHERE draft_id = ?1",
-        (Value::Text(draft.id.clone()),),
-    )
-    .await
-    .map_err(AppError::db)?;
+        "DELETE FROM draft_removal WHERE draft_id = ?1",
+    ] {
+        conn.execute(stmt, (Value::Text(draft.id.clone()),))
+            .await
+            .map_err(AppError::db)?;
+    }
+    for ordinal in draft.edits.iter().flat_map(|e| &e.removed_references) {
+        conn.execute(
+            "INSERT INTO draft_removal (draft_id, ordinal) VALUES (?1, ?2)",
+            (Value::Text(draft.id.clone()), Value::Integer(*ordinal)),
+        )
+        .await
+        .map_err(AppError::db)?;
+    }
     for (ordinal, spec) in &draft.references {
         conn.execute(
             "INSERT INTO draft_reference \
@@ -209,10 +284,26 @@ async fn references(conn: &Connection, draft_id: &str) -> Result<Vec<DraftRefere
     Ok(out)
 }
 
+async fn removals(conn: &Connection, draft_id: &str) -> Result<Vec<i64>, AppError> {
+    let mut rows = conn
+        .query(
+            "SELECT ordinal FROM draft_removal WHERE draft_id = ?1 ORDER BY ordinal ASC",
+            (Value::Text(draft_id.to_string()),),
+        )
+        .await
+        .map_err(AppError::db)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(AppError::db)? {
+        out.push(row.get::<i64>(0).map_err(AppError::db)?);
+    }
+    Ok(out)
+}
+
 async fn list(conn: &Connection, space_id: &str) -> Result<Vec<SpaceDraft>, AppError> {
     let mut rows = conn
         .query(
-            "SELECT d.id, COALESCE(tip.current_action_id, d.parent_action_id), d.body \
+            "SELECT d.id, COALESCE(tip.current_action_id, d.parent_action_id), d.body, \
+                    d.edits_action_id \
              FROM draft d \
              LEFT JOIN action parent ON parent.id = d.parent_action_id \
              LEFT JOIN item_current tip \
@@ -230,10 +321,20 @@ async fn list(conn: &Connection, space_id: &str) -> Result<Vec<SpaceDraft>, AppE
             parent_action_id: row.get::<Option<String>>(1).map_err(AppError::db)?,
             body: row.get::<String>(2).map_err(AppError::db)?,
             references: Vec::new(),
+            edits: row
+                .get::<Option<String>>(3)
+                .map_err(AppError::db)?
+                .map(|action_id| PostEdit {
+                    action_id,
+                    removed_references: Vec::new(),
+                }),
         });
     }
     for draft in &mut out {
         draft.references = references(conn, &draft.id).await?;
+        if let Some(edit) = &mut draft.edits {
+            edit.removed_references = removals(conn, &draft.id).await?;
+        }
     }
     Ok(out)
 }

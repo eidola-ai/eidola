@@ -1,10 +1,11 @@
-//! `DraftsStore` — the unsent drafts of every space a window has open, shared
-//! by those windows and saved as they are written.
+//! `DraftsStore` — the unsent drafts and unsaved post edits of every space a
+//! window has open, shared by those windows and saved as they are written.
 //!
 //! **What is shared is the draft, not the composer.** The text, the post it
 //! replies to and its quotes are one value here; each window keeps its own
 //! editor over it, with its own caret, scroll and choice of active draft (see
-//! `space_view::shared_drafts`). A composer nobody has typed in is not a draft
+//! `space_view::shared_drafts`, and `space_view::shared_edits` for the drafts
+//! that revise a post). A composer nobody has typed in is not a draft
 //! yet and never reaches this store.
 //!
 //! **This entity owns the save**, so a save outlives the window that asked for
@@ -30,7 +31,7 @@ use std::time::Instant;
 use web_time::Instant;
 
 use eidola_app_core::AppCore;
-use eidola_app_core::drafts::{DraftWrite, SpaceDraft};
+use eidola_app_core::drafts::{DraftWrite, PostEdit, SpaceDraft};
 use eidola_app_core::error::AppError;
 use gpui::{Context, EventEmitter, SharedString, Task};
 
@@ -87,6 +88,8 @@ pub(crate) struct SharedDraft {
     pub(crate) parent: Option<SharedString>,
     pub(crate) body: String,
     pub(crate) references: Vec<PendingReference>,
+    /// Set when this is an edit of a post rather than a reply to one.
+    pub(crate) edits: Option<PostEdit>,
     /// Moves with every change; what a window compares to know it is behind.
     pub(crate) revision: u64,
     /// The newest revision known to be stored.
@@ -108,6 +111,7 @@ impl SharedDraft {
                 .iter()
                 .map(|r| (r.ordinal as i64, r.spec.clone()))
                 .collect(),
+            edits: self.edits.clone(),
             revision: self.revision,
         }
     }
@@ -117,21 +121,25 @@ impl SharedDraft {
         self.saved == self.revision && self.posting.is_none()
     }
 
-    fn same_content(
-        &self,
-        parent: Option<&SharedString>,
-        body: &str,
-        references: &[PendingReference],
-    ) -> bool {
-        self.parent.as_ref() == parent
-            && self.body == body
-            && self.references.len() == references.len()
+    fn holds(&self, content: &DraftContent) -> bool {
+        self.parent == content.parent
+            && self.body == content.body
+            && self.edits == content.edits
+            && self.references.len() == content.references.len()
             && self
                 .references
                 .iter()
-                .zip(references)
+                .zip(&content.references)
                 .all(|(a, b)| a.ordinal == b.ordinal && a.spec == b.spec)
     }
+}
+
+/// What a window has written, as the store takes it.
+struct DraftContent {
+    parent: Option<SharedString>,
+    body: String,
+    references: Vec<PendingReference>,
+    edits: Option<PostEdit>,
 }
 
 /// What a window reports while its space's drafts are not safely stored, or
@@ -365,45 +373,92 @@ impl DraftsStore {
         references: &[PendingReference],
         cx: &mut Context<Self>,
     ) -> Option<(String, u64)> {
-        let empty = body.trim().is_empty() && references.is_empty();
         let known = id.and_then(|id| self.drafts(space_id).iter().position(|d| d.id == id));
-        if known.is_none() && empty {
-            return None;
-        }
-        if let Some(i) = known {
-            let draft = &self.drafts(space_id)[i];
-            if draft.same_content(parent.as_ref(), body, references) {
-                return Some((draft.id.clone(), draft.revision));
+        let written = !(body.trim().is_empty() && references.is_empty());
+        let content = written.then(|| DraftContent {
+            parent,
+            body: body.to_string(),
+            references: references.to_vec(),
+            edits: None,
+        });
+        self.write(space_id, known, content, cx)
+    }
+
+    /// Take a window's edit of a post as it now stands; `body` is `None` when
+    /// the edit is given up. There is one edit of a post, whichever window
+    /// writes it.
+    pub(crate) fn publish_edit(
+        &mut self,
+        space_id: &str,
+        edit: PostEdit,
+        body: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, u64)> {
+        let known = self.drafts(space_id).iter().position(|d| {
+            d.posting.is_none()
+                && d.edits
+                    .as_ref()
+                    .is_some_and(|e| e.action_id == edit.action_id)
+        });
+        let content = body.map(|body| DraftContent {
+            parent: None,
+            body,
+            references: Vec::new(),
+            edits: Some(edit),
+        });
+        self.write(space_id, known, content, cx)
+    }
+
+    /// Replace the draft at `known`, or begin one; `None` ends it.
+    fn write(
+        &mut self,
+        space_id: &str,
+        known: Option<usize>,
+        content: Option<DraftContent>,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, u64)> {
+        match (known, &content) {
+            (None, None) => return None,
+            (Some(i), Some(content)) => {
+                let draft = &self.drafts(space_id)[i];
+                if draft.holds(content) {
+                    return Some((draft.id.clone(), draft.revision));
+                }
             }
+            _ => {}
         }
         let revision = self.next_revision();
         let space = self.spaces.entry(space_id.to_string()).or_default();
-        let published = match known {
-            Some(i) if empty => {
+        let published = match (known, content) {
+            (None, None) => None,
+            (Some(i), None) => {
                 let mut draft = space.drafts.remove(i);
                 draft.body.clear();
                 draft.references.clear();
+                draft.edits = None;
                 draft.revision = revision;
                 space
                     .ended
                     .insert(draft.id.clone(), Some(draft.write(space_id)));
                 None
             }
-            Some(i) => {
+            (Some(i), Some(content)) => {
                 let draft = &mut space.drafts[i];
-                draft.parent = parent;
-                draft.body = body.to_string();
-                draft.references = references.to_vec();
+                draft.parent = content.parent;
+                draft.body = content.body;
+                draft.references = content.references;
+                draft.edits = content.edits;
                 draft.revision = revision;
                 Some((draft.id.clone(), revision))
             }
-            None => {
+            (None, Some(content)) => {
                 let id = eidola_app_core::drafts::new_draft_id();
                 space.drafts.push(SharedDraft {
                     id: id.clone(),
-                    parent,
-                    body: body.to_string(),
-                    references: references.to_vec(),
+                    parent: content.parent,
+                    body: content.body,
+                    references: content.references,
+                    edits: content.edits,
                     revision,
                     saved: 0,
                     posting: None,
@@ -690,6 +745,7 @@ impl DraftsStore {
         space.loading = None;
         // Announced even when it found nothing: a window may be waiting to know.
         let mut changed = !std::mem::replace(&mut space.read, true);
+        let mut unsaved = false;
         match read {
             Err(_) => {
                 changed |= space.failure.is_none();
@@ -710,6 +766,27 @@ impl DraftsStore {
                 });
                 changed |= space.drafts.len() != before;
                 for draft in read {
+                    // A post has one edit. Words written before this read
+                    // answered are the newer ones, and the stored row goes.
+                    let overtaken = draft.edits.as_ref().is_some_and(|edit| {
+                        space.drafts.iter().any(|d| {
+                            d.id != draft.id
+                                && d.edits
+                                    .as_ref()
+                                    .is_some_and(|e| e.action_id == edit.action_id)
+                        })
+                    });
+                    if overtaken && !space.ended.contains_key(&draft.id) {
+                        revision += 1;
+                        let mut gone = from_storage(draft, revision);
+                        gone.body.clear();
+                        gone.edits = None;
+                        space
+                            .ended
+                            .insert(gone.id.clone(), Some(gone.write(space_id)));
+                        unsaved = true;
+                        continue;
+                    }
                     if space.ended.contains_key(&draft.id)
                         || space.drafts.iter().any(|d| d.id == draft.id)
                     {
@@ -723,6 +800,9 @@ impl DraftsStore {
         }
         let again = std::mem::take(&mut space.reload);
         self.revision = revision;
+        if unsaved {
+            self.save_soon(space_id, cx);
+        }
         if changed {
             cx.emit(DraftsChanged(space_id.to_string()));
         }
@@ -737,7 +817,7 @@ impl DraftsStore {
     pub fn drafts_for_test(&self, space_id: &str) -> Vec<(Option<String>, String)> {
         self.drafts(space_id)
             .iter()
-            .filter(|d| d.posting.is_none())
+            .filter(|d| d.posting.is_none() && d.edits.is_none())
             .map(|d| (d.parent.as_ref().map(|p| p.to_string()), d.body.clone()))
             .collect()
     }
@@ -754,6 +834,31 @@ impl DraftsStore {
     ) -> Option<String> {
         self.publish(space_id, id, None, body, &[], cx)
             .map(|(id, _)| id)
+    }
+
+    /// Test seam: the ids of the space's unsaved edits.
+    #[doc(hidden)]
+    pub fn edit_ids_for_test(&self, space_id: &str) -> Vec<String> {
+        self.drafts(space_id)
+            .iter()
+            .filter(|d| d.edits.is_some())
+            .map(|d| d.id.clone())
+            .collect()
+    }
+
+    /// Test seam: a draft's save begins (`None`), or ends as `saved` says.
+    #[doc(hidden)]
+    pub fn settle_for_test(
+        &mut self,
+        space_id: &str,
+        id: &str,
+        saved: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        match saved {
+            None => self.begin_post(space_id, id, u64::MAX, cx),
+            Some(saved) => self.settle_post(space_id, u64::MAX, saved, cx),
+        }
     }
 
     /// Test seam: stand the space's failure line up without a failing disk.
@@ -795,6 +900,7 @@ fn from_storage(draft: SpaceDraft, revision: u64) -> SharedDraft {
                 author: Some((r.author_kind, r.author_label)),
             })
             .collect(),
+        edits: draft.edits,
         revision,
         saved: revision,
         posting: None,
@@ -883,5 +989,35 @@ mod tests {
         let draft = write(&store, None, "a", cx).expect("a draft");
         assert_eq!(write(&store, Some(&draft.0), " ", cx), None);
         store.read_with(cx, |s, _| assert!(s.drafts(SPACE).is_empty()));
+    }
+
+    /// The person edits a post before its stored edit has been read. Theirs is
+    /// the post's one edit, and the stored one is deleted.
+    #[gpui::test]
+    fn a_post_has_one_edit(cx: &mut TestAppContext) {
+        let store = store(cx);
+        let edit = || PostEdit {
+            action_id: "post".into(),
+            removed_references: Vec::new(),
+        };
+        store.update(cx, |s, cx| {
+            s.publish_edit(SPACE, edit(), Some("newer".into()), cx);
+            let stored = SpaceDraft {
+                id: "stored".into(),
+                parent_action_id: None,
+                body: "older".into(),
+                references: Vec::new(),
+                edits: Some(edit()),
+            };
+            s.loaded(SPACE, Vec::new(), Ok(vec![stored]), cx);
+            let bodies: Vec<_> = s.drafts(SPACE).iter().map(|d| d.body.as_str()).collect();
+            assert_eq!(bodies, ["newer"]);
+            let gone: Vec<_> = s.spaces[SPACE]
+                .unsaved(SPACE)
+                .into_iter()
+                .filter(|w| w.id == "stored")
+                .collect();
+            assert!(matches!(&gone[..], [w] if w.body.is_empty() && w.edits.is_none()));
+        });
     }
 }

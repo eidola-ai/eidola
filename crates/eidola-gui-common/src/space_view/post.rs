@@ -294,7 +294,7 @@ impl SpaceView {
             node.id.clone(),
             cx.entity().downgrade(),
         ));
-        if editing_this {
+        if self.composing_edit().is_some_and(|e| e.node_id == node.id) {
             // Escape restores the pre-edit text and exits the session. The
             // row (an ancestor of the focused editor) sees the key first —
             // which is exactly why it must yield to an open context menu
@@ -627,7 +627,7 @@ impl SpaceView {
         // suppresses hover entirely while the input modality is keyboard, so a
         // hover-only gate would hide these verbs from exactly the user the
         // keyboard model exists for.
-        if !self.post_affordances_revealed(&node.id) || self.editing.is_some() {
+        if !self.post_affordances_revealed(&node.id) || self.composing_edit().is_some() {
             return action_gutter(page_layout, true).gap_0p5();
         }
 
@@ -814,9 +814,8 @@ impl SpaceView {
 
     /// Begin editing a persisted user post in place: retire any active draft,
     /// enable the post's own body editor, and route its `⌘↩` to
-    /// [`Self::commit_edit`]. The editor already holds the post's content
-    /// (`sync_bodies`), which becomes the edit buffer; the pre-edit text is
-    /// stashed for Escape.
+    /// [`Self::commit_edit`]. An edit of another post that is on the page only
+    /// because it was begun elsewhere makes way, and stays the space's.
     pub fn begin_edit(
         &mut self,
         node_id: SharedString,
@@ -826,33 +825,63 @@ impl SpaceView {
         if !self.space.read(cx).accepts_mutation() {
             return;
         }
-        let Some(post) = self
+        if self.editing.as_ref().map(|e| &e.node_id) != Some(&node_id) {
+            if self.editable_post(&node_id).is_none() {
+                return;
+            }
+            self.close_edit(true, window, cx);
+            self.open_edit(&node_id, window, cx);
+            // The space may hold an edit of this post that was not on the page.
+            self.sync_shared_edit(window, cx);
+        }
+        self.take_up_edit(window, cx);
+    }
+
+    /// The post's action, words and body editor, if it is the reader's own and
+    /// on the page.
+    fn editable_post(
+        &self,
+        node_id: &SharedString,
+    ) -> Option<(
+        SharedString,
+        String,
+        gpui::Entity<gpui_markdown_editor::MarkdownEditorState>,
+    )> {
+        let post = self
             .posts
             .iter()
-            .position(|p| p.action_id.as_deref() == Some(node_id.as_ref()))
-            .map(|i| &self.posts[i])
-        else {
-            return;
-        };
-        if post.role.as_ref() != "user" {
-            return;
-        }
-        let Some(action_id) = post.action_id.clone() else {
-            return;
-        };
-        let Some(editor) = self.bodies.get(&node_id).cloned() else {
-            return;
-        };
+            .find(|p| p.action_id.as_deref() == Some(node_id.as_ref()))
+            .filter(|p| p.role.as_ref() == "user")?;
+        Some((
+            post.action_id.clone()?,
+            post.content.to_string(),
+            self.bodies.get(node_id).cloned()?,
+        ))
+    }
 
-        self.deactivate_active_draft(cx);
-        self.band_menu = None;
-
-        let original = editor.read(cx).value().to_string();
+    /// Put an edit of the post on the page, over the post's own words: the body
+    /// editor (`sync_bodies`) becomes the edit buffer, and the pre-edit text is
+    /// stashed for Escape. `false` when there is no such post of the reader's
+    /// here.
+    pub(crate) fn open_edit(
+        &mut self,
+        node_id: &SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((action_id, original, editor)) = self.editable_post(node_id) else {
+            return false;
+        };
         let sub = cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
             match event {
                 gpui_markdown_editor::MarkdownEditorEvent::PressEnter {
                     secondary: true, ..
                 } => this.commit_edit(window, cx),
+                gpui_markdown_editor::MarkdownEditorEvent::Focus
+                    if this.composing_edit().is_none() =>
+                {
+                    this.take_up_edit(window, cx)
+                }
                 // **Editing a post is the reader acting, so it takes the page.**
                 // The composer reaches this through `arm_composer_caret_scroll`;
                 // an inline edit has no caret-into-view of its own to arm, but
@@ -872,6 +901,9 @@ impl SpaceView {
                 // this subscription has to arrange.
                 gpui_markdown_editor::MarkdownEditorEvent::Change
                 | gpui_markdown_editor::MarkdownEditorEvent::SelectionChanged => {
+                    if matches!(event, gpui_markdown_editor::MarkdownEditorEvent::Change) {
+                        this.publish_edit(cx);
+                    }
                     this.cancel_page_glide();
                     this.demote_tail_pin_for_reader();
                 }
@@ -880,14 +912,14 @@ impl SpaceView {
         });
         self.editing = Some(super::EditingPost {
             action_id,
-            node_id,
+            node_id: node_id.clone(),
             original,
+            shared: None,
+            here: false,
             removed_references: Vec::new(),
             _sub: sub,
         });
-        let focus = editor.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
-        cx.notify();
+        true
     }
 
     /// Commit the in-progress edit as a new generation via [`Space::edit`]
@@ -895,6 +927,8 @@ impl SpaceView {
     /// A no-op on an empty buffer (nothing to commit — the session stays
     /// open) or when the entity refuses (mid-stream).
     pub fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The editor reports its last change only once this handler is done.
+        self.publish_edit(cx);
         let Some(ed) = self.editing.as_ref() else {
             return;
         };
@@ -920,27 +954,41 @@ impl SpaceView {
         if value.is_empty() {
             return;
         }
-        let accepted = self
-            .space
-            .update(cx, |s, cx| s.edit(action_id, value, removals, cx));
+        let shared = ed.shared.as_ref().map(|s| s.id.clone());
+        let (accepted, sequence) = self.space.update(cx, |s, cx| {
+            let accepted = s.edit(action_id, value, removals, cx);
+            (accepted, s.post_sequence())
+        });
         if accepted {
+            // The shared edit stands behind the save until it settles: kept, it
+            // is gone; refused, it is back in every window.
+            if let Some(shared) = shared {
+                let space_id = self.space.read(cx).id().to_string();
+                self.stores.drafts.update(cx, |drafts, cx| {
+                    drafts.begin_post(&space_id, &shared, sequence, cx)
+                });
+            }
             self.editing = None;
-            window.focus(&self.focus_handle, cx);
-            cx.notify();
+            self.leave_edit(window, cx);
         }
     }
 
-    /// Abandon the edit: restore the pre-edit text into the post's editor and
-    /// return focus to the view root.
+    /// Abandon the edit, in every window: restore the pre-edit text into the
+    /// post's editor and return focus to the view root.
     pub fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ed) = self.editing.take() else {
+        let Some(ed) = self.close_edit(true, window, cx) else {
             return;
         };
-        if let Some(editor) = self.bodies.get(&ed.node_id) {
-            let original = ed.original.clone();
-            editor.update(cx, |e, cx| e.set_value(original, cx));
+        self.withdraw_edit(&ed, cx);
+        self.leave_edit(window, cx);
+    }
+
+    /// The edit is over: the keyboard goes back to the conversation, unless a
+    /// draft has it.
+    fn leave_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_draft.is_none() {
+            window.focus(&self.focus_handle, cx);
         }
-        window.focus(&self.focus_handle, cx);
         cx.notify();
     }
 

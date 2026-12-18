@@ -8823,7 +8823,7 @@ impl Inner {
         // the moment its row lands, so written piecewise the item's current
         // generation would say nothing until the tail of writes caught up.
         let new_action_id = Uuid::now_v7().to_string();
-        db::edit_post_tx(
+        let had_drafts = db::edit_post_tx(
             &db_conn,
             &db::EditPostPlan {
                 space_id: &space_id,
@@ -8845,6 +8845,9 @@ impl Inner {
         // current generations, and an edit replaces one, it doesn't add an item.
         self.bus.emit(Change::Space(space_id.clone()));
         self.bus.emit(Change::SpaceIndex);
+        if had_drafts {
+            self.bus.emit(Change::Drafts(space_id.clone()));
+        }
         // An edit is a new generation, so it moves its branch's summary cache
         // key exactly as an appended post does — schedule the refresh behind
         // the commit, or the branch keeps a summary of text nobody wrote.

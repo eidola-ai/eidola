@@ -2894,6 +2894,7 @@ fn a_turn_sends_nothing_of_the_drafts_in_its_space() {
             body: body.into(),
             references: Vec::new(),
             revision,
+            edits: None,
         };
         let sent = draft("And an unsent wording of the next one", 1);
         for saved in [&sent, &draft("A half-formed doubt", 2)] {
