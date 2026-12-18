@@ -17,8 +17,8 @@
 //! Before any claim is shown, both keys must be the two halves of one
 //! attestant the clients checking this release pin, and the ML-DSA key
 //! must unseal. Every signature is checked against the pinned keys before
-//! anything is uploaded, so a release cannot be published in a shape every
-//! client would refuse.
+//! anything is uploaded. A reservation can leave a genuine release below
+//! the threshold required for self-update.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -53,6 +53,7 @@ pub struct Args {
     pub attestant_name: String,
     pub jurisdiction: String,
     pub resume: bool,
+    pub claims_only: bool,
     /// Stop short of every act with an effect outside this machine:
     /// affirming, signing and uploading. What would have been signed is
     /// written under `target/attest-dry-run/<tag>/` instead.
@@ -98,11 +99,10 @@ pub fn run(args: Args) -> Result<()> {
 
     // From the policy those clients hold to the one this release's own
     // clients embed, as its manifest records it.
-    let transition = eidola_attestation::trust_shapes::ReleaseTransition {
-        artifact_manifest_sha256: artifact_manifest_sha256.clone(),
-        required_policy_sha256: trust_root::UPDATE_POLICY_SHA256.to_string(),
-        installed_policy_sha256: release.fields.update_policy_sha256.clone(),
-    };
+    let notes = crate::github::release_notes(&args.repo, &args.tag, release.fields.is_bootstrap())?;
+    println!("\n== Release notes ==\n");
+    print_quoted(&notes);
+    let mut contents = eidola_attestation::trust_shapes::ReleaseContents::new(&notes)?;
 
     // The statement every release signer signs, in the release schema the
     // clients checking this release read.
@@ -115,66 +115,103 @@ pub fn run(args: Args) -> Result<()> {
             args.tag
         );
     }
-    let statement = eidola_attestation::update_policy::statement(
-        &eidola_attestation::update_policy::StatementFields {
-            schema_version: eidola_attestation::update_policy::RELEASE_SCHEMA,
-            version: &release_version.to_string(),
-            git_tag: &args.tag,
-            git_commit,
-            previous_release: previous,
-            transition: &transition,
-        },
-    )?;
     let tmp = tempfile::tempdir().context("creating tempdir")?;
-    let statement_path = tmp.path().join("release-statement.json");
-    fs::write(&statement_path, &statement)?;
 
     // Both paths check the same release fields as the updater. Only publish
     // can fill in the timestamp and asset references.
-    let index = eidola_attestation::ReleaseIndex {
+    let mut index = eidola_attestation::ReleaseIndex {
         schema_version: eidola_attestation::update_policy::RELEASE_SCHEMA,
         version: release_version.to_string(),
         git_commit: git_commit.clone(),
         git_tag: args.tag.clone(),
         released_at: String::new(),
+        release_notes: Some(notes),
         previous_release: previous.clone(),
         artifact_manifest: eidola_attestation::trust_shapes::ArtifactManifestRef {
             url: String::new(),
             sigstore_bundle_url: String::new(),
         },
         human_attestations: Vec::new(),
-        transition: Some(transition.clone()),
+        transition: None,
         release_signatures: None,
         artifacts: None,
         apple_signature_bundle: None,
         apple_shipped_artifact: None,
     };
-    let prior_fingerprint = if args.resume {
-        match resume::check(&args, &release, &index, &statement)? {
-            resume::State::Complete => return Ok(()),
-            resume::State::Pending(fingerprint) => Some(fingerprint),
+    let assets = github::list_assets(&args.repo, &args.tag)?;
+    let signers = crate::publish::Signers::discover(&assets)?;
+    if !args.resume && !args.dry_run {
+        resume::require_fresh(&assets, &args.attestant_id)?;
+        if !signers.release_signatures.is_empty() {
+            bail!(
+                "the attestation inventory has already been signed. Collect all claims before signing the release transition"
+            );
         }
-    } else {
-        if !args.dry_run {
-            resume::require_fresh(
-                &github::list_assets(&args.repo, &args.tag)?,
-                &args.attestant_id,
-            )?;
+    }
+    let mut prior_fingerprint = None;
+    let mut seen = std::collections::HashSet::new();
+    if args.resume || !args.dry_run {
+        let trust = eidola_app_core::updater::trust::load()?;
+        for id in &signers.attestations {
+            let [doc, bundle, signature] = resume::attestation_names(id);
+            let fetch = |name: &str| github::fetch_asset(&args.repo, &args.tag, name);
+            let bytes = fetch(&doc)?;
+            let att = eidola_app_core::updater::human_attestation::verify_human_attestation(
+                &bytes,
+                &fetch(&bundle)?,
+                &fetch(&signature)?,
+                &index,
+                &trust,
+            )
+            .with_context(|| format!("verifying the existing attestation from {id}"))?;
+            if att.attestant_id != *id
+                || att.artifact_manifest_sha256 != *artifact_manifest_sha256
+                || att.privacy_guarantees_doc_sha256 != release.fields.privacy_guarantees_sha256
+            {
+                bail!("the existing attestation from {id} differs from this release");
+            }
+            check_bootstrap_answer(release.fields.is_bootstrap(), &att)?;
+            if !seen.insert(att.fingerprint_hex.clone()) {
+                bail!("multiple submissions use the same signing key");
+            }
+            if id == &args.attestant_id {
+                if att.attestant_name != args.attestant_name
+                    || att.jurisdiction != args.jurisdiction
+                {
+                    bail!("the signed attestant identity differs from the requested one");
+                }
+                prior_fingerprint = Some(att.fingerprint_hex.clone());
+            }
+            println!("Verified {id} (Rekor {})", att.rekor_log_index);
+            for withheld in &att.withheld {
+                println!("  WARNING: {id} withheld {}", withheld.claim_id);
+                print_quoted(&withheld.explanation);
+            }
+            contents.record(id, &bytes)?;
         }
-        None
-    };
+    }
+    if args.resume && prior_fingerprint.is_none() {
+        bail!(
+            "cannot resume without the existing attestation for {}",
+            args.attestant_id
+        );
+    }
 
     // A resumed dry run must work without a token or access to either key.
     let signer = if args.resume && args.dry_run {
         None
     } else {
         let signer = open_signer(&args)?;
-        if let Some(fingerprint) = prior_fingerprint {
+        if let Some(fingerprint) = prior_fingerprint.as_deref() {
             if fingerprint != signer.attestant.ecdsa_p384_fingerprint() {
                 bail!("the uploaded attestation belongs to a different signing pair");
             }
         } else {
-            let paths = attest_claims(&args, &release, index, &signer, tmp.path())?;
+            if seen.contains(&signer.attestant.ecdsa_p384_fingerprint()) {
+                bail!("this key already attested under a different id");
+            }
+            let paths = attest_claims(&args, &release, index.clone(), &signer, tmp.path())?;
+            contents.record(&args.attestant_id, &fs::read(&paths[0])?)?;
             if !args.dry_run {
                 println!("\n== Uploading the attestation and signatures ==");
                 let files = paths.each_ref().map(|p| p.as_path());
@@ -186,12 +223,42 @@ pub fn run(args: Args) -> Result<()> {
         Some(signer)
     };
 
+    if args.claims_only {
+        println!(
+            "Claims uploaded. Once all attestants have uploaded their claims, sign the transition with --resume."
+        );
+        return Ok(());
+    }
+
+    println!("\n== Signed inventory ==");
+    for (id, digest) in &contents.attestations {
+        println!("  {id}   {digest}");
+    }
+    index.transition = Some(eidola_attestation::trust_shapes::ReleaseTransition {
+        artifact_manifest_sha256: artifact_manifest_sha256.clone(),
+        required_policy_sha256: release.fields.required_policy_sha256().to_string(),
+        installed_policy_sha256: release.fields.update_policy_sha256.clone(),
+        contents: Some(contents),
+    });
+    let transition = index.transition.as_ref().context("missing transition")?;
+    let statement = eidola_attestation::update_policy::release_statement(&index)?;
+    if let Some(fingerprint) = prior_fingerprint.as_deref()
+        && resume::already_signed(&args, &assets, fingerprint, &statement)?
+    {
+        return Ok(());
+    }
+    let statement_path = tmp.path().join("release-statement.json");
+    fs::write(&statement_path, &statement)?;
     println!("\n== Release transition ==");
     match previous {
         Some(p) => println!("  v{} → {}", p.version, args.tag),
         None => println!("  {} starts the chain", args.tag),
     }
-    if transition.required_policy_sha256 == transition.installed_policy_sha256 {
+    if release.fields.is_bootstrap() {
+        println!(
+            "  Fresh installation required. Clients on v0.1.1 cannot self-update across this break."
+        );
+    } else if transition.required_policy_sha256 == transition.installed_policy_sha256 {
         println!("  Policy unchanged. No checkpoint required.");
     } else {
         println!("  Checkpoint required");
@@ -252,7 +319,7 @@ pub fn run(args: Args) -> Result<()> {
 
     println!("\n✓ {} attested by {}.", args.tag, args.attestant_id);
     println!(
-        "  Clients receive it after `release-tool publish {}` publishes release.json.",
+        "  Run `release-tool publish {}` after all signatures are ready. Self-update requires enough complete attestations.",
         args.tag
     );
     Ok(())
@@ -391,6 +458,28 @@ fn open_signer(args: &Args) -> Result<Signer<'_>> {
     })
 }
 
+const NON_WEAKENING: &str = "privacy_guarantees_not_weakened";
+
+/// A previously uploaded document must be held to the same decision as
+/// the prompt. Otherwise resumption or direct publication could bypass it.
+pub(crate) fn check_bootstrap_answer(
+    bootstrap: bool,
+    att: &eidola_app_core::updater::VerifiedAttestation,
+) -> Result<()> {
+    if bootstrap
+        && !att
+            .withheld
+            .iter()
+            .any(|answer| answer.claim_id == NON_WEAKENING)
+    {
+        bail!(
+            "{} must withhold {NON_WEAKENING} for the deliberate break after v0.1.1",
+            att.attestant_id
+        );
+    }
+    Ok(())
+}
+
 fn attest_claims(
     args: &Args,
     release: &crate::release::Release,
@@ -413,7 +502,7 @@ fn attest_claims(
 
     // Build the bare attestation skeleton. We splice in attestant_statement
     // + claims after the engineer affirms them.
-    const ATTESTATION_SCHEMA: u32 = 1;
+    use eidola_attestation::update_policy::ATTESTATION_SCHEMA;
     if !trust_root::SUPPORTED_ATTESTATION_SCHEMA_VERSIONS.contains(&ATTESTATION_SCHEMA) {
         bail!(
             "attestation schema {ATTESTATION_SCHEMA} is not one the clients checking {} accept",
@@ -458,7 +547,10 @@ fn attest_claims(
     )?;
 
     let mut claims_json = serde_json::Map::new();
-    for (claim_id, claim) in &templates.claims {
+    let mut claims = templates.claims.iter().collect::<Vec<_>>();
+    claims.sort_by_key(|(id, _)| id.as_str() != "diff_reviewed");
+    let mut review_withheld = false;
+    for (claim_id, claim) in claims {
         // The first release has no previous release, so it makes no claim
         // that speaks of one.
         if previous.is_none() && !eidola_attestation::made_by_first_release(claim_id)? {
@@ -473,7 +565,40 @@ fn attest_claims(
         println!("\n== Claim: {claim_id} ==");
         print_quoted(&rendered);
         println!();
-        affirm(args.dry_run, &format!("Type 'yes' to affirm `{claim_id}`"))?;
+        let depends_on_review = matches!(
+            claim_id.as_str(),
+            "code_delivers_guarantees" | "no_known_backdoor"
+        );
+        let explanation = if release.fields.is_bootstrap() && claim_id == NON_WEAKENING {
+            println!(
+                "The review and disclosure guarantees are weaker than in v0.1.1. Withhold this claim and explain why, or abort."
+            );
+            if args.dry_run {
+                Some(
+                    "Rehearsal only. The review and disclosure guarantees changed after v0.1.1."
+                        .to_string(),
+                )
+            } else {
+                Some(ask_claim(&mut io::stdin().lock(), claim_id)?.context(
+                    "cannot affirm unchanged guarantees for this transition. Use 'skip' and supply your explanation",
+                )?)
+            }
+        } else if review_withheld && depends_on_review {
+            println!("This claim also requires the withheld review. Recording it as withheld.");
+            Some("I have withheld the review on which this claim depends.".to_string())
+        } else if args.dry_run {
+            None
+        } else {
+            ask_claim(&mut io::stdin().lock(), claim_id)?
+        };
+        if let Some(explanation) = explanation {
+            review_withheld |= claim_id == "diff_reviewed";
+            claims_json.insert(
+                claim_id.clone(),
+                serde_json::json!({"explanation":explanation}),
+            );
+            continue;
+        }
 
         let mut claim_obj = serde_json::Map::new();
         claim_obj.insert("statement".to_string(), serde_json::Value::String(rendered));
@@ -490,6 +615,21 @@ fn attest_claims(
         claims_json.insert(claim_id.clone(), serde_json::Value::Object(claim_obj));
     }
 
+    let exceptions: Vec<_> = claims_json
+        .iter()
+        .filter_map(|(id, claim)| Some((id, claim.get("explanation")?.as_str()?)))
+        .collect();
+    if !exceptions.is_empty() {
+        println!("\nWARNING: this attestation will not count toward the required approvals.");
+        for (id, reason) in exceptions {
+            println!("Withheld {id}");
+            print_quoted(reason);
+        }
+        affirm(
+            args.dry_run,
+            "Type 'yes' to sign and publish these reservations with your remaining claims",
+        )?;
+    }
     if claims_json.is_empty() {
         bail!("templates file contains no claims — refusing to sign an empty attestation");
     }
@@ -673,6 +813,44 @@ fn print_quoted(s: &str) {
 }
 
 /// Ask for affirmation, or in a dry run only say what would be asked.
+/// A bare return, a negative answer or EOF always aborts. Only an explicit
+/// skip followed by a signed explanation can create a reservation.
+fn ask_claim(reader: &mut impl BufRead, id: &str) -> Result<Option<String>> {
+    print!("> Affirm `{id}`? Type 'yes', 'skip' to withhold, or 'abort': ");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    reader.read_line(&mut input)?;
+    match input.trim() {
+        "yes" => Ok(None),
+        "skip" => {
+            print!(
+                "> Why are you withholding this claim? This explanation will be public and signed: "
+            );
+            io::stdout().flush()?;
+            input.clear();
+            reader.read_line(&mut input)?;
+            let reason = input.trim();
+            eidola_attestation::update_policy::check_text(reason, 2048)?;
+            Ok(Some(reason.into()))
+        }
+        _ => bail!("attestation aborted"),
+    }
+}
+
+#[test]
+fn withholding_requires_explicit_consent_and_a_reason() {
+    for input in ["", "no", "abort", "skip\n", "skip\n  \n"] {
+        assert!(ask_claim(&mut input.as_bytes(), "test").is_err());
+    }
+    assert_eq!(ask_claim(&mut &b"yes\n"[..], "test").unwrap(), None);
+    assert_eq!(
+        ask_claim(&mut &b"skip\nReason\n"[..], "test")
+            .unwrap()
+            .as_deref(),
+        Some("Reason")
+    );
+}
+
 fn affirm(dry_run: bool, prompt: &str) -> Result<()> {
     if dry_run {
         println!("(dry run: not asked) {prompt}");
@@ -705,6 +883,34 @@ pub(crate) fn rfc3339_seconds_utc(t: time::OffsetDateTime) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bootstrap_requires_a_specific_signed_reservation() {
+        use eidola_app_core::updater::{VerifiedAttestation, WithheldClaim};
+        let mut att = VerifiedAttestation {
+            attestant_id: "test".into(),
+            attestant_name: "Test".into(),
+            jurisdiction: "Test".into(),
+            artifact_manifest_sha256: "a".repeat(64),
+            fingerprint_hex: "b".repeat(64),
+            rekor_log_index: 1,
+            attested_at: String::new(),
+            attestant_statement: String::new(),
+            claims: vec![],
+            privacy_guarantees_doc_sha256: "c".repeat(64),
+            withheld: vec![],
+        };
+        assert!(super::check_bootstrap_answer(false, &att).is_ok());
+        assert!(super::check_bootstrap_answer(true, &att).is_err());
+        att.withheld.push(WithheldClaim {
+            claim_id: "diff_reviewed".into(),
+            statement: "Claim".into(),
+            explanation: "Reason".into(),
+        });
+        assert!(super::check_bootstrap_answer(true, &att).is_err());
+        att.withheld[0].claim_id = super::NON_WEAKENING.into();
+        assert!(super::check_bootstrap_answer(true, &att).is_ok());
+    }
+
     #[test]
     fn every_claim_is_classified_for_the_first_release_once() {
         let templates = eidola_attestation::load_from_str(

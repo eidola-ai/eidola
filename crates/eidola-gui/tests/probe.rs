@@ -993,8 +993,13 @@ fn a_verified_update_offers_to_install_and_restart(cx: &mut TestAppContext) {
                     published_at: None,
                     ci_identity: "ci".into(),
                     rekor_log_index: 1,
-                    attestants: Vec::new(),
+                    attestants: vec![eidola_app_core::updates::ReleaseAttestant {
+                        name: "Ada".into(),
+                        jurisdiction: "California".into(),
+                        rekor_log_index: 2,
+                    }],
                     manifest_sha256: "ab".repeat(32),
+                    review: None,
                     claims_accepted: false,
                 },
             },
@@ -1017,6 +1022,132 @@ fn a_verified_update_offers_to_install_and_restart(cx: &mut TestAppContext) {
         "View Release…",
     );
 
+    assert_probe(
+        &entries,
+        "updates/attestations",
+        gpui::Role::Button,
+        "Attestation details",
+    );
+    assert_probe(
+        &entries,
+        "updates/ci",
+        gpui::Role::Button,
+        "GitHub Actions signature",
+    );
+    assert!(!entries.iter().any(|(id, _)| id.starts_with("updates/ci/")));
+
+    click_probe(cx, window, "updates/ci");
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "updates/ci/0",
+        gpui::Role::Label,
+        "Details",
+        "Manifest signed by\nci",
+    );
+    assert_probe_value(
+        &entries,
+        "updates/ci/1",
+        gpui::Role::Label,
+        "Details",
+        "Rekor #1",
+    );
+    assert_probe_value(
+        &entries,
+        "updates/ci/2",
+        gpui::Role::Label,
+        "Details",
+        &format!("Artifact manifest SHA-256\n{}", "ab".repeat(32)),
+    );
+    click_probe(cx, window, "updates/ci");
+    click_probe(cx, window, "updates/attestations");
+    let entries = fresh_entries(cx, window);
+    assert!(!entries.iter().any(|(id, _)| id.starts_with("updates/ci/")));
+    assert_probe_value(
+        &entries,
+        "updates/attestations/1",
+        gpui::Role::Label,
+        "Details",
+        "Ada · California\nRekor #2",
+    );
+
+    click_probe(cx, window, "updates/source");
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "updates/source/link/0",
+        gpui::Role::Button,
+        "View source",
+    );
+    // Several sections can remain open while comparing the evidence.
+    assert!(entries.iter().any(|(id, _)| id == "updates/attestations/1"));
+    probe::set_probes_enabled(false);
+}
+
+#[gpui::test]
+fn a_rejected_update_never_links_or_installs_and_its_reason_is_selectable(cx: &mut TestAppContext) {
+    use eidola_app_core::updates::{UpdateCheckResult, UpdateCheckSnapshot};
+    use eidola_gui::updates::UpdatesView;
+    use gpui::{Modifiers, MouseButton, VisualTestContext, point, px};
+
+    let _guard = probes_on();
+    let reason = "Untrusted [release](https://example.invalid)";
+    let stores = stub_stores(cx, |c| {
+        c.update_check = Some(UpdateCheckSnapshot {
+            checked_at_ms: eidola_app_core::now_ms(),
+            result: UpdateCheckResult::Unverifiable {
+                review: None,
+                version: "0.2.0".into(),
+                tag: "v0.2.0".into(),
+                reason: reason.into(),
+            },
+        });
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| UpdatesView::new(stores, window, cx))
+    });
+    let entries = fresh_entries(cx, window);
+    assert!(
+        entries
+            .iter()
+            .any(|(id, entry)| id == "updates/security-warning" && entry.role == gpui::Role::Alert)
+    );
+    click_probe(cx, window, "updates/diagnostic");
+    let entries = fresh_entries(cx, window);
+    assert_probe_value(
+        &entries,
+        "updates/diagnostic/0",
+        gpui::Role::Label,
+        "Details",
+        reason,
+    );
+    assert!(!entries.iter().any(|(id, _)| matches!(
+        id.as_str(),
+        "updates/install" | "updates/view-release" | "updates/accept-claims"
+    ) || id.contains("/link/")));
+
+    // Ordinary selection exposes the original plain text to the window's
+    // copy handler. A Markdown renderer would lose the link destination.
+    let bounds = entries
+        .iter()
+        .find(|(id, _)| id == "updates/diagnostic/0")
+        .unwrap()
+        .1
+        .bounds;
+    let from = point(bounds.left() + px(1.), bounds.center().y);
+    let to = point(bounds.right() - px(1.), bounds.center().y);
+    let mut vcx = VisualTestContext::from_window(window, cx);
+    vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    vcx.run_until_parked();
+    draw(cx, window);
+    let selection = cx
+        .update_window(window, |_, window, cx| {
+            gpui_base::TextSelection::selected_text(window, cx)
+        })
+        .unwrap();
+    assert_eq!(selection, reason);
     probe::set_probes_enabled(false);
 }
 

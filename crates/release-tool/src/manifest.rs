@@ -1,4 +1,4 @@
-//! Fetch and check a release's CI-built `artifact-manifest.json`.
+//! Fetch and check a release's published `artifact-manifest.json`.
 //!
 //! `attest` signs the sha256 of what this returns, and clients reject the
 //! release unless the asset they fetch hashes to that value, so the bytes
@@ -10,8 +10,6 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-
-use eidola_app_core::trust_root;
 
 /// Download `tag`'s `artifact-manifest.json` and its Sigstore bundle,
 /// verify CI's signature as the clients this tool speaks for verify it,
@@ -25,6 +23,7 @@ use eidola_app_core::trust_root;
 pub fn fetch_verified_manifest(
     repo: &str,
     tag: &str,
+    git_commit: &str,
     reproduced: Option<&Path>,
 ) -> Result<Vec<u8>> {
     println!("== Verifying {tag} artifact-manifest.json ==");
@@ -33,12 +32,11 @@ pub fn fetch_verified_manifest(
 
     let trust = eidola_app_core::updater::trust::load()
         .map_err(|e| anyhow::anyhow!("loading sigstore trust root: {e}"))?;
-    let verified = eidola_app_core::updater::ci_sigstore::verify_ci_signature_with(
+    let verified = eidola_app_core::updater::ci_sigstore::verify_ci_signature(
         &manifest_bytes,
         &bundle_bytes,
         &trust,
-        trust_root::EXPECTED_CI_IDENTITY_PATTERN,
-        trust_root::EXPECTED_CI_ISSUER,
+        git_commit,
     )
     .map_err(|e| anyhow::anyhow!("verifying CI signature: {e}"))?;
     // Clients also require the identity to name this release's own tag,
@@ -52,6 +50,8 @@ pub fn fetch_verified_manifest(
     println!("  ✓ CI signature verified");
     println!("      identity: {}", verified.ci_identity);
     println!("      issuer:   {}", verified.ci_issuer);
+    println!("      commit:   {}", verified.source_repository_digest);
+    println!("      signer:   {}", verified.runner_environment);
     println!(
         "      Rekor:    https://search.sigstore.dev/?logIndex={}",
         verified.rekor_log_index
@@ -73,7 +73,7 @@ pub fn fetch_verified_manifest(
              tag was pushed, or the build does not reproduce on this hardware"
         };
         bail!(
-            "the CI-built artifact-manifest.json differs byte for byte from {}: {kind}",
+            "the published artifact-manifest.json differs byte for byte from {}: {kind}",
             reproduced.display()
         );
     }

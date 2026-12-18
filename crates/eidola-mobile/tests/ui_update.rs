@@ -57,6 +57,7 @@ fn pending() -> PendingBundleUpdate {
     .unwrap();
     let evidence = ReleaseEvidence {
         summary: ReleaseSummary {
+            review: None,
             skipped_versions: (1..=6).map(|n| format!("0.0.{n}")).collect(),
             checkpoint: true,
             version: index.version.clone(),
@@ -242,6 +243,11 @@ fn nothing_is_installed_until_the_approval(cx: &mut TestAppContext) {
         ["0.0.1", "0.0.2", "0.0.3", "0.0.4", "0.0.5", "0.0.6"]
     );
     assert!(offer.summary.checkpoint);
+    assert!(
+        f.store
+            .read_with(cx, |s, _| s.still_showing(offer.approval_digest()))
+    );
+    assert!(!f.store.read_with(cx, |s, _| s.still_showing("stale offer")));
 
     // The fixture's manifest attests none of the claims this build expects:
     // the approval waits for the reader's acceptance of the change.

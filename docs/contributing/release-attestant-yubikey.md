@@ -181,6 +181,8 @@ Keep the key file — and any backup of it — only on devices under your exclus
 
 Add an entry to `trusted_attestants` in `releases/trust/trust-constants.json` with the `spki` from Step 4 as `ecdsa_p384_spki` and the `ml_dsa_87_spki` from Step 5. `crates/eidola-app-core/build.rs` embeds that file at compile time, and clients reject any attestation not signed by both keys of one pinned entry.
 
+Add your display name and the lowercase SHA-256 fingerprint of your P-384 public key’s DER SubjectPublicKeyInfo to [the attestant roster](../../releases/trust/attestant-labels.json). A key rotation also requires updating this fingerprint.
+
 - **Rotating a key:** Replace your entry's pair in the same release (see [`releases/README.md`](../../releases/README.md#rotating-an-attestant-key)). For a new attestant, append an entry.
 
 If you kept `attestant-pub.pem` from Step 2, you can double-check `ecdsa_p384_spki` offline without touching the device: it is the PEM file's base64 body joined onto one line.
@@ -212,7 +214,7 @@ export EIDOLA_ATTESTANT_JURISDICTION='the State of California, United States'
 For a release tag that CI has already built and signed, check out the tag, regenerate its manifest (`just update-manifest`, which must leave the tree clean), then:
 
 ```bash
-just release-verify vX.Y.Z   # check CI's signed manifest against the regenerated one; show the diff to review
+just release-verify vX.Y.Z   # compare the reproduced manifest with the signed one and check the commit range
 just release-attest vX.Y.Z   # render claims, prompt to affirm each, sign with both keys
 just release-attest vX.Y.Z-rc.N --dry-run   # rehearse on a release candidate: no affirmation, signature or upload
 ```

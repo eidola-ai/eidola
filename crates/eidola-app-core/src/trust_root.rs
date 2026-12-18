@@ -2,9 +2,9 @@
 //! enclave.
 //!
 //! The constants below are generated at build time by `build.rs` from
-//! the JSON files under `releases/trust/` + `releases/schema/` at the
-//! workspace root (notably `server-enclave.json` for the paired-server
-//! measurement). The generated source is at `$OUT_DIR/trust_root.gen.rs`.
+//! the JSON files under `releases/trust/` and `releases/schema/`, plus
+//! the installed privacy baseline from `docs/privacy-guarantees.md`.
+//! The generated source is at `$OUT_DIR/trust_root.gen.rs`.
 //!
 //! This is the *default* trust root for the binary. `Config` overrides
 //! (`base_url`, `trusted_measurements`) take precedence at runtime so
@@ -31,6 +31,15 @@ pub fn server_pin() -> AllowedMeasurement {
     }
 }
 
+/// Installed display label for a pinned key's lowercase P-384 SPKI SHA-256
+/// fingerprint. This identifies an eligible signer even when a release omits
+/// their attestation. The label carries no signing authority.
+pub fn attestant_label(fingerprint: &str) -> Option<&'static str> {
+    ATTESTANT_LABELS
+        .iter()
+        .find_map(|&(key, label)| (key == fingerprint).then_some(label))
+}
+
 /// The attestants this build pins: each an ECDSA P-384 and an ML-DSA-87
 /// key, both of which must sign anything an attestant signs.
 pub fn trusted_attestants() -> Vec<eidola_attestation::attestant_keys::AttestantKeys> {
@@ -51,6 +60,38 @@ pub fn trusted_attestants() -> Vec<eidola_attestation::attestant_keys::Attestant
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn privacy_baseline_hashes_the_document_bytes_without_normalization() {
+        use sha2::{Digest, Sha256};
+        let document = include_bytes!("../../../docs/privacy-guarantees.md");
+        assert_eq!(
+            PRIVACY_GUARANTEES_SHA256,
+            hex::encode(Sha256::digest(document))
+        );
+    }
+
+    #[test]
+    fn only_installed_attestant_fingerprints_have_labels() {
+        let roster: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../releases/trust/attestant-labels.json"
+        ))
+        .unwrap();
+        let keys = trusted_attestants();
+        assert_eq!(roster.as_array().unwrap().len(), keys.len());
+        for key in keys {
+            let fingerprint = key.ecdsa_p384_fingerprint();
+            let entry = roster
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["fingerprint"] == fingerprint)
+                .expect("each pinned key has its own label");
+            assert_eq!(attestant_label(&fingerprint), entry["label"].as_str());
+            assert!(attestant_label(&key.ml_dsa_87_fingerprint()).is_none());
+        }
+        assert_eq!(attestant_label(""), None);
+    }
 
     /// The compiled-in pin is one the attesting client's pin compiler accepts,
     /// on the TEE the release names, and its launch measurement and config

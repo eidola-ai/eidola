@@ -874,7 +874,8 @@ fn verified_release(claims_accepted: bool) -> VerifiedRelease {
             rekor_log_index: 168_338_904,
         }],
         manifest_sha256: "ab".repeat(32),
-        claims_accepted,
+        review: None,
+            claims_accepted,
     }
 }
 
@@ -1043,6 +1044,7 @@ fn updates_view_unverifiable_state(cx: &mut TestAppContext) {
     // exact failure reason and no release link.
     let stores = stub_stores(cx, |c| {
         c.update_check = Some(snapshot(UpdateCheckResult::Unverifiable {
+            review: None,
             version: "0.2.0".into(),
             tag: "v0.2.0".into(),
             reason: "signature is not from the pinned release identity".into(),

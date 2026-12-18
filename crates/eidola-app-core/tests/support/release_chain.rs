@@ -72,7 +72,11 @@ fn b64(bytes: impl AsRef<[u8]>) -> String {
 
 /// The throwaway attestant's pinned keys.
 pub fn attestant() -> AttestantKeys {
-    AttestantKeys::from_spki_der(&ecdsa_p384_spki(ATTESTANT), &ml_dsa_spki(ATTESTANT)).unwrap()
+    keys(ATTESTANT)
+}
+
+pub fn keys(who: u8) -> AttestantKeys {
+    AttestantKeys::from_spki_der(&ecdsa_p384_spki(who), &ml_dsa_spki(who)).unwrap()
 }
 
 /// `sha256(SPKI DER)` of the throwaway attestant's P-384 key: what its
@@ -99,7 +103,8 @@ pub fn upgrade(
     ml_dsa_signature_url: String,
 ) {
     let policy = ReleasePins::embedded().update_policy_sha256;
-    index["schema_version"] = eidola_attestation::update_policy::RELEASE_SCHEMA.into();
+    // These fixtures predate the signed notes and inventory.
+    index["schema_version"] = 5.into();
     index["artifacts"] = json!({});
     index["transition"] = json!({
         "artifact_manifest_sha256": hex::encode(Sha256::digest(manifest)),
@@ -300,16 +305,29 @@ pub fn fulcio_root_der() -> Vec<u8> {
     )
 }
 
+/// Signing context for the captured v0.0.8 manifest used by update tests.
+pub const CI_COMMIT: &str = "bb7773fafbaa90d40e7c7634ff7f690b54dd9be9";
+pub const RUNNER: const_oid::ObjectIdentifier =
+    const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.57264.1.11");
+pub const SOURCE: const_oid::ObjectIdentifier =
+    const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.57264.1.13");
+const CI_CONTEXT: &[(const_oid::ObjectIdentifier, &str)] =
+    &[(RUNNER, "github-hosted"), (SOURCE, CI_COMMIT)];
+
 /// A Fulcio leaf for `identity` over `leaf_spki`, valid around
 /// [`INTEGRATED_TIME`].
-pub fn fulcio_leaf_der(identity: &str, leaf_spki: &[u8]) -> Vec<u8> {
+fn fulcio_leaf_der(
+    identity: &str,
+    leaf_spki: &[u8],
+    context: &[(const_oid::ObjectIdentifier, &str)],
+) -> Vec<u8> {
     use der::Encode;
     let san = x509_cert::ext::pkix::SubjectAltName(vec![
         x509_cert::ext::pkix::name::GeneralName::UniformResourceIdentifier(
             der::asn1::Ia5String::new(identity).unwrap(),
         ),
     ]);
-    let extensions = vec![
+    let mut extensions = vec![
         x509_cert::ext::Extension {
             extn_id: const_oid::db::rfc5280::ID_CE_SUBJECT_ALT_NAME,
             critical: true,
@@ -322,6 +340,17 @@ pub fn fulcio_leaf_der(identity: &str, leaf_spki: &[u8]) -> Vec<u8> {
             extn_value: der::asn1::OctetString::new(CI_ISSUER.as_bytes()).unwrap(),
         },
     ];
+    for &(extn_id, value) in context {
+        let der = der::asn1::Utf8StringRef::new(value)
+            .unwrap()
+            .to_der()
+            .unwrap();
+        extensions.push(x509_cert::ext::Extension {
+            extn_id,
+            critical: false,
+            extn_value: der::asn1::OctetString::new(der).unwrap(),
+        });
+    }
     certificate(
         "CN=sigstore",
         leaf_spki,
@@ -334,10 +363,19 @@ pub fn fulcio_leaf_der(identity: &str, leaf_spki: &[u8]) -> Vec<u8> {
 /// The CI workflow's bundle for `manifest` under `tag`: a P-384 leaf, its
 /// signature over SHA-384, logged.
 pub fn ci_sign(manifest: &[u8], tag: &str) -> Vec<u8> {
+    ci_sign_with(manifest, tag, CI_CONTEXT)
+}
+
+/// Vary the source and runner on an otherwise valid, signed and logged leaf.
+pub fn ci_sign_with(
+    manifest: &[u8],
+    tag: &str,
+    context: &[(const_oid::ObjectIdentifier, &str)],
+) -> Vec<u8> {
     let leaf_key = ecdsa_p384(43);
     let digest = Sha384::digest(manifest);
     ci_bundle(
-        &fulcio_leaf_der(&ci_identity(tag), &p384_spki(&leaf_key)),
+        &fulcio_leaf_der(&ci_identity(tag), &p384_spki(&leaf_key), context),
         "sha384",
         "SHA2_384",
         &digest,
@@ -401,7 +439,7 @@ pub fn ci_sign_p256(manifest: &[u8], tag: &str) -> Vec<u8> {
     let digest = Sha384::digest(manifest);
     let sig: p256::ecdsa::Signature = key.sign_prehash(&digest).unwrap();
     ci_bundle(
-        &fulcio_leaf_der(&ci_identity(tag), spki.as_bytes()),
+        &fulcio_leaf_der(&ci_identity(tag), spki.as_bytes(), CI_CONTEXT),
         "sha384",
         "SHA2_384",
         &digest,
@@ -415,7 +453,7 @@ pub fn ci_sign_p256(manifest: &[u8], tag: &str) -> Vec<u8> {
 pub fn ci_sign_p384_over_sha256(manifest: &[u8], tag: &str) -> Vec<u8> {
     let leaf_key = ecdsa_p384(43);
     ci_bundle(
-        &fulcio_leaf_der(&ci_identity(tag), &p384_spki(&leaf_key)),
+        &fulcio_leaf_der(&ci_identity(tag), &p384_spki(&leaf_key), CI_CONTEXT),
         "sha384",
         "SHA2_384",
         &Sha384::digest(manifest),

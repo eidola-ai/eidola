@@ -2811,14 +2811,19 @@ fn print_update_check(
                      to treat it as an update)"
                 );
             }
+            if let Some(review) = &release.review {
+                print_release_review(review);
+            }
             for attestant in &release.attestants {
                 println!(
-                    "  attested by: {} ({}) — https://search.sigstore.dev/?logIndex={}",
-                    attestant.name, attestant.jurisdiction, attestant.rekor_log_index
+                    "  statement from {} ({}) — https://search.sigstore.dev/?logIndex={}",
+                    terminal::out(&attestant.name),
+                    terminal::out(&attestant.jurisdiction),
+                    attestant.rekor_log_index
                 );
             }
             println!(
-                "  built by:    {} — https://search.sigstore.dev/?logIndex={}",
+                "  manifest signed by {} — https://search.sigstore.dev/?logIndex={}",
                 release.ci_identity, release.rekor_log_index
             );
             if let Some(url) = &release.release_url {
@@ -2829,7 +2834,18 @@ fn print_update_check(
             version,
             tag,
             reason,
+            review,
         } => {
+            if review.is_some() {
+                eprintln!(
+                    "SELF-UPDATE BLOCKED — signed objections leave v{} below quorum.",
+                    terminal::err(version)
+                );
+                for line in reason.lines() {
+                    eprintln!("  {}", terminal::err(line));
+                }
+                return;
+            }
             eprintln!(
                 "SECURITY WARNING: release v{} ({}) could not be verified.",
                 terminal::err(version),
@@ -2855,25 +2871,34 @@ fn print_update_check(
                 release.version
             );
             println!();
-            println!("  {:<40} {:<44} attested", "claim", "expected");
-            for delta in &comparison.deltas {
+            if let Some(review) = &release.review {
+                print_release_review(review);
+            }
+            let structural = comparison
+                .deltas
+                .iter()
+                .filter(|d| !d.key.starts_with("withheld/"));
+            if structural.clone().next().is_some() {
+                println!("  {:<40} {:<44} attested", "claim", "expected");
+            }
+            for delta in structural {
                 println!(
                     "  {:<40} {:<44} {}",
-                    delta.key,
-                    delta.expected.as_deref().unwrap_or("—"),
-                    delta.attested.as_deref().unwrap_or("—"),
+                    terminal::out(&delta.key),
+                    terminal::out(delta.expected.as_deref().unwrap_or("—")),
+                    terminal::out(delta.attested.as_deref().unwrap_or("—")),
                 );
             }
             println!();
             println!(
-                "{} of {} expected claims match. This release is NOT treated as an update \
+                "{} of {} expected manifest claims match. This release is NOT treated as an update \
                  until you explicitly accept the change in the app's Updates window \
                  (Eidola menu → Check for Updates…).",
                 comparison.expected.len().saturating_sub(
                     comparison
                         .deltas
                         .iter()
-                        .filter(|d| d.expected.is_some())
+                        .filter(|d| d.expected.is_some() && !d.key.starts_with("withheld/"))
                         .count()
                 ),
                 comparison.expected.len(),
@@ -2895,10 +2920,38 @@ fn print_skipped_versions(versions: &[String], checkpoint: bool) {
     }
 }
 
+fn print_release_review(review: &eidola_app_core::updates::ReleaseReview) {
+    println!(
+        "  {} complete attestations ({} required), {} transition signatures.",
+        review.complete(),
+        review.required,
+        review.release_signers.len()
+    );
+    for att in &review.attestations {
+        for claim in &att.withheld {
+            println!(
+                "  WARNING — key {} withheld {}",
+                att.fingerprint_hex,
+                terminal::out(&claim.claim_id)
+            );
+            for line in claim.explanation.lines() {
+                println!("      {}", terminal::out(line));
+            }
+        }
+    }
+    println!("  Signed release notes");
+    for line in review.notes.lines() {
+        println!("    {}", terminal::out(line));
+    }
+}
+
 fn print_release_summary(s: &eidola_app_core::updater::ReleaseSummary) {
     print_skipped_versions(&s.skipped_versions, s.checkpoint);
     println!("=== New release available ===");
     println!();
+    if let Some(review) = &s.review {
+        print_release_review(review);
+    }
     println!("  version:    {}", s.version);
     println!("  tag:        {}", s.git_tag);
     println!("  git_commit: {}", s.git_commit);

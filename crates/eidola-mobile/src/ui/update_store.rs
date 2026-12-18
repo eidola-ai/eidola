@@ -53,6 +53,10 @@ pub enum UpdateDisplay {
     Unverifiable {
         reason: String,
     },
+    /// Signed statements verified but too few attestants affirmed every claim.
+    Insufficient {
+        reason: String,
+    },
     /// The check could not reach the release feed. Not a security signal.
     CheckFailed {
         reason: String,
@@ -94,6 +98,10 @@ impl Offer {
         }
     }
 
+    pub fn approval_digest(&self) -> &str {
+        self.summary.approval_digest(&self.manifest_sha256)
+    }
+
     /// Its claims differ from this build's expectations: authentic, but the
     /// threat model moved. Default not trusted.
     pub fn claims_changed(&self) -> bool {
@@ -108,7 +116,7 @@ pub struct UpdateStore {
     /// The verified release the display offers; only [`Self::approve`]
     /// takes it.
     pending: Option<PendingBundleUpdate>,
-    /// The reader accepted a release whose claims changed (by manifest hash).
+    /// The reader accepted a release whose claims changed (by signed statement digest, or legacy manifest hash).
     claims_accepted: Option<String>,
     check_task: Option<Task<()>>,
     install_task: Option<Task<()>>,
@@ -184,12 +192,18 @@ impl UpdateStore {
     /// The reader's explicit choice to treat a release whose claims changed
     /// as an update (the desktop's "Treat as Update").
     pub fn claims_accepted_for(&self, offer: &Offer) -> bool {
-        self.claims_accepted.as_deref() == Some(offer.manifest_sha256.as_str())
+        self.claims_accepted.as_deref() == Some(offer.approval_digest())
+    }
+
+    pub fn still_showing(&self, shown: &str) -> bool {
+        self.can_approve()
+            && matches!(&self.display,
+            UpdateDisplay::Available(offer) if offer.approval_digest() == shown)
     }
 
     pub fn accept_claims(&mut self, cx: &mut Context<Self>) {
         if let UpdateDisplay::Available(offer) = &self.display {
-            self.claims_accepted = Some(offer.manifest_sha256.clone());
+            self.claims_accepted = Some(offer.approval_digest().to_owned());
             cx.notify();
         }
     }
@@ -261,6 +275,9 @@ impl UpdateStore {
                 UpdateDisplay::Available(offer)
             }
             Err(ReleaseCheckError::Rejected(reason)) => UpdateDisplay::Unverifiable { reason },
+            Err(ReleaseCheckError::Insufficient { reason, .. }) => {
+                UpdateDisplay::Insufficient { reason }
+            }
             Err(ReleaseCheckError::Unreachable(reason)) => UpdateDisplay::CheckFailed { reason },
         };
     }

@@ -2,7 +2,7 @@
 
 Even a perfectly audited app today can be undone tomorrow by a silent update. If a company's build server is breached, if a malicious or coerced engineer slips a backdoor into the next version, or if the company's commitments change under new leadership or priorities — an ordinary auto-updater will quietly deliver compromised software to every user overnight.
 
-In Eidola, a **release** is the complete unit of trust: every client app, the paired gateway, the inference engines that gateway accepts, the reproducible build hashes, and the cryptographic signatures vouching for them. Nothing updates silently, and no single compromised machine or account can authorize a release on its own.
+In Eidola, a **release** is the complete unit of trust: every client app, the paired gateway, the inference engines that gateway accepts, the reproducible build hashes, and the cryptographic signatures vouching for them. Self-update requires your authorization. No single compromised machine or account can authorize a release on its own.
 
 Each layer below solves a problem that the layer before it leaves open.
 
@@ -22,10 +22,10 @@ Crucially, **everything in the manifest is a deterministic function of the repos
 
 **How Eidola solves it.** Eidola uses **Sigstore** and its public, append-only transparency log (**Rekor**), operated independently by the Linux Foundation and mirrored and checkpointed by outside witnesses (independence we would not get by hosting a log ourselves):
 
-- **CI provenance as defense in depth.** When a release tag is cut, our automated GitHub release workflow signs `artifact-manifest.json` using Sigstore's keyless OIDC identity and logs it to Rekor — adding a signal that the manifest came from the official workflow running on that tag. Because some release steps use self-hosted runners, CI provenance is a relatively weak signal on its own, much like WebPKI beneath hardware attestation — useful as an extra layer, never sufficient by itself.
+- **CI provenance as defense in depth.** The [signing workflow](https://github.com/eidola-ai/eidola/blob/main/.github/workflows/sign-release.yml) checks out the release tag on a GitHub-hosted runner, signs the committed `artifact-manifest.json` with Cosign and logs the signature in Rekor. The [Fulcio certificate](https://github.com/sigstore/fulcio/blob/main/docs/oid-info.md) identifies the workflow, tag, source commit and signing environment. The build jobs run separately and may use other infrastructure. The signature alone cannot establish whether those jobs successfully reproduced the manifest.
 - **An independent public record.** Both CI's manifest signature and every human attestation (below) are recorded in Rekor, producing tamper-evident proof that a given release was signed.
 
-**What this still leaves open.** First, anyone who compromises GitHub, the workflow, or a build runner can forge a CI signature — which is why your app never accepts a release signed only by CI. Second, the public Rekor log has a practical limit today: because it does not make it trivial to query *"show every release Eidola has ever signed,"* it does not yet provide a live canary that automatically alerts the world if a hidden release appears. Instead, it serves primarily as **post-hoc evidence**: if a targeted, compromised release ever surfaces, its logged signature is permanent, undeniable proof.
+**What this still leaves open.** A compromise of GitHub, the signing workflow or its runner could yield a valid CI signature. Your app also requires the human signatures described below. Rekor preserves a public record of signing, but Eidola does not yet monitor it for unexpected signatures. A hidden release could go unnoticed until someone finds it and checks the log.
 
 ## Human attestations
 
@@ -35,15 +35,25 @@ Crucially, **everything in the manifest is a deterministic function of the repos
 
 ### What an attestant affirms
 
-Each human attestation is a structured document containing specific, positive claims rendered from [pinned templates](https://github.com/eidola-ai/eidola/blob/main/releases/schema/attestation-templates.json). When your app verifies an update, it re-renders every claim from its own compiled-in templates and rejects any attestation that differs by a single character. The claims cover three areas:
+Each human attestation is a structured document containing specific, positive claims rendered from [pinned templates](https://github.com/eidola-ai/eidola/blob/main/releases/schema/attestation-templates.json). Your app re-renders each required claim from its own compiled-in templates and checks it word for word. Only an attestation that affirms every required claim counts toward the minimum. An initial release without a predecessor omits the comparison with a previous release and the claims based on that review.
 
-- **Build and code integrity.** The attestant personally reproduced `artifact-manifest.json` from the release commit on hardware under their exclusive physical control and personally inspected the full source diff since the previous release.
-- **Privacy commitments.** Based on that diff review, the release delivers the commitments in [Privacy guarantees](privacy-guarantees.md), does not weaken, narrow, or remove any guarantee that was in effect in the previous release, and contains no known backdoor, covert surveillance mechanism, or undisclosed data path.
-- **Freedom from compulsion.** The attestant is signing freely and of their own volition with keys held only on devices under their exclusive physical control — not under coercion, a gag order, or legal compulsion to weaken the release or misrepresent its properties.
+- **Build and code integrity.** The attestant personally reproduced `artifact-manifest.json` from the release commit on hardware under their exclusive physical control and matched the published manifest byte for byte. Where a previous release exists, they reviewed the changes between the two release commits in sufficient detail to support the claims they make.
+- **Privacy commitments.** Based on that review, the attestant knows of no backdoor, covert surveillance mechanism, undisclosed data path or change that prevents the code from delivering the [privacy guarantees](privacy-guarantees.md). They affirm that the document preserves every guarantee in effect at the previous release.
+- **Freedom from compulsion.** The attestant affirms they are signing freely with keys held only on devices under their exclusive physical control. They are free of coercion, gag orders preventing truthful attestation and legal compulsion to weaken the release or misrepresent its properties.
 
 Attestations cover what anyone can rebuild from source. Platform signatures added on top, such as Apple's on the macOS app, change no code; your app checks them separately before installing ([Apps & platform verification](apps.md#macos-and-apple-signing)).
 
-If a release ever needed to weaken a guarantee, an honest attestant could not sign truthfully; verification would break loudly and surface the discrepancy rather than slipping through silently.
+A signer who cannot affirm a claim must withhold it. A signed reservation is different from a signature that never arrived. If your app receives such a reservation from a trusted attestant, installation requires a prominent warning and separate confirmation, even if enough other people have signed complete attestations. You cannot override a shortfall in the required number of complete attestations.
+
+If a release [weakens a guarantee](privacy-guarantees.md#how-this-document-evolves), the attestant must withhold the claim that every previous guarantee was preserved. The release notes must explain what changed. Moving to such a release requires a separate installation outside self-update.
+
+### What constitutes human review?
+
+Each attestant exercises their own judgment about how to review a release. Review may take place incrementally during development or when preparing a release. Attestants may draw on the work of other reviewers, subject-matter experts, automated analysis, and AI agents.
+
+Each attestant is personally responsible for determining whether that review is sufficient, understanding the implications of the changes for Eidola's guarantees, and investigating concerns to their satisfaction before signing.
+
+Different attestants bring different expertise, methods, and sources of trust. We consider this diversity valuable. An attestation records the considered judgment of a particular person about a particular release.
 
 **What a human attestation does not promise.** A signed attestation is not a guarantee that a release is free of security bugs, that every consequence of a change was anticipated, or that the signer audited every upstream dependency and compiler down to machine code — no human reviewer can do that. Mistakes, oversights, and vulnerabilities will happen, which is precisely why Eidola's source code and reproducible builds are public. Human attestation serves a narrower, still vital purpose: holding named people accountable for their own intent, review, and claims, and making silent release-pipeline compromise vastly harder.
 
@@ -67,9 +77,9 @@ If a release ever needed to weaken a guarantee, an honest attestant could not si
 **How Eidola solves it.** Whenever Eidola checks for updates — and again before installing one — the entire verification runs locally on your device in five steps:
 
 1. **Follow the release chain.** Your app traces predecessors back to its running version, then verifies each transition in order. Each signed release statement binds its version, commit, predecessor, artifact manifest, and update policies.
-2. **Verify CI's manifest signature.** Your app checks CI's Sigstore bundle against the compiled-in workflow identity, release tag, and Rekor inclusion proof.
+2. **Verify CI's manifest signature.** At every transition your app checks the Sigstore bundle offline against the pinned workflow identity and issuer, exact release tag and Rekor inclusion proof. The signing certificate must identify a `github-hosted` runner and the same source commit the human attestants sign.
 3. **Verify the human signatures.** It checks each attestant's classical and post-quantum signatures on the attestations and release statement against its pinned keys and signer threshold, verifies the Rekor entries, and re-renders every claim against its embedded templates.
 4. **Stop at policy changes.** Versions using the same update policy and verifier can be checked without installing each one. A release that changes them must be installed before continuing. Changed claims also stop the chain for review. The app never adopts downloaded verification policy while checking a chain.
-5. **Ask for approval.** The app shows the verified update and every version being skipped. A failed verification offers no override. Download locations and the “latest” marker remain untrusted; a mirror can withhold a newer release, but cannot invent a valid transition.
+5. **Ask for approval.** Today's app asks you to approve each verified update and shows any versions it would skip. Your authorization under [§6.7](privacy-guarantees.md#6-release-integrity) cannot override failed verification. Unfamiliar manifest claims still require explicit acceptance under §6.8. Download locations and the “latest” marker remain untrusted. A mirror can withhold a newer release, but cannot invent a valid transition.
 
 How those verified release hashes map onto the actual file or app running on your specific operating system — macOS, Linux, Android, or iOS — is covered in [Apps & platform verification](apps.md).

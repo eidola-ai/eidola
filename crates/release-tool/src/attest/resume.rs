@@ -6,12 +6,7 @@ use eidola_app_core::updater::{human_attestation, trust};
 use eidola_attestation::attestant_keys::RELEASE_STATEMENT_CONTEXT;
 
 use super::Args;
-use crate::{github, release::Release};
-
-pub(super) enum State {
-    Pending(String),
-    Complete,
-}
+use crate::github;
 
 pub(super) fn attestation_names(id: &str) -> [String; 3] {
     [
@@ -52,59 +47,19 @@ fn signatures_present(assets: &[github::GhAsset], id: &str) -> Result<bool> {
     }
 }
 
-pub(super) fn check(
+pub(super) fn already_signed(
     args: &Args,
-    release: &Release,
-    index: &eidola_attestation::ReleaseIndex,
+    assets: &[github::GhAsset],
+    fingerprint: &str,
     statement: &[u8],
-) -> Result<State> {
+) -> Result<bool> {
     let id = &args.attestant_id;
-    let assets = github::list_assets(&args.repo, &args.tag)?;
-    let complete = signatures_present(&assets, id)?;
-    let tmp = tempfile::tempdir()?;
-    let fetch = |name: &str| -> Result<Vec<u8>> {
-        github::asset_url(&assets, name)
-            .with_context(|| format!("cannot resume without {name}"))?;
-        let dest = tmp.path().join(name);
-        github::download_asset(&args.repo, &args.tag, name, &dest)?;
-        Ok(std::fs::read(dest)?)
-    };
-
+    if !signatures_present(assets, id)? {
+        println!("Only the release signatures are missing.");
+        return Ok(false);
+    }
     let trust = trust::load()?;
-    let [json, bundle, signature] = attestation_names(id);
-    let document = fetch(&json)?;
-    let verified = human_attestation::verify_human_attestation(
-        &document,
-        &fetch(&bundle)?,
-        &fetch(&signature)?,
-        index,
-        &trust,
-    )
-    .context("the existing attestation failed client verification")?;
-    if verified.attestant_id != *id
-        || verified.attestant_name != args.attestant_name
-        || verified.jurisdiction != args.jurisdiction
-    {
-        bail!("the signed attestant identity differs from the requested one");
-    }
-    let signed: serde_json::Value = serde_json::from_slice(&document)?;
-    if verified.artifact_manifest_sha256 != release.manifest_sha256
-        || signed["privacy_guarantees_doc_sha256"] != release.fields.privacy_guarantees_sha256
-    {
-        bail!("the signed attestation does not match the verified manifest and privacy guarantees");
-    }
-    println!("\n== Resume ==");
-    println!(
-        "  ✓ Verified the existing attestation by {id} from {} ({} claims, Rekor {}).",
-        verified.attested_at,
-        verified.claims.len(),
-        verified.rekor_log_index,
-    );
-    if !complete {
-        println!("  Only the two release signatures are missing.");
-        return Ok(State::Pending(verified.fingerprint_hex));
-    }
-
+    let fetch = |name: &str| github::fetch_asset(&args.repo, &args.tag, name);
     let [bundle, signature] = signature_names(id);
     let attestants = eidola_app_core::trust_root::trusted_attestants();
     let (signer, _) = human_attestation::verify_signed_blob(
@@ -116,11 +71,11 @@ pub(super) fn check(
         &attestants,
     )
     .context("the existing release signature pair failed verification")?;
-    if signer.ecdsa_p384_fingerprint() != verified.fingerprint_hex {
+    if signer.ecdsa_p384_fingerprint() != fingerprint {
         bail!("the release and attestation signatures belong to different attestants");
     }
     println!("  ✓ Both release signatures already verify. Nothing to sign or upload.");
-    Ok(State::Complete)
+    Ok(true)
 }
 
 #[cfg(test)]

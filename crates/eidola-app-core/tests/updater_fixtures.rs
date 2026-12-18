@@ -40,7 +40,7 @@ fn write_minimal_fixture(dir: &Path) {
         }]
     }"#;
     let mut index: serde_json::Value = serde_json::from_str(release_json).unwrap();
-    index["schema_version"] = eidola_attestation::update_policy::RELEASE_SCHEMA.into();
+    index["schema_version"] = 5.into();
     index["human_attestations"][0]["ml_dsa_87_signature_url"] =
         "https://example.com/v9.9.9/attestation-test-attestant.ml-dsa-87.sig".into();
     index["artifacts"] = serde_json::json!({});

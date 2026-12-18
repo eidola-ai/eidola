@@ -150,6 +150,11 @@ enum Command {
         #[arg(long)]
         resume: bool,
 
+        /// Upload only the signed claims. For several attestants, collect
+        /// everyone's statements first, then use --resume to sign the same inventory.
+        #[arg(long, conflicts_with_all = ["resume", "dry_run"])]
+        claims_only: bool,
+
         /// Do everything but affirm, sign and upload: verify the manifest,
         /// compute the transition, render every claim (without asking for
         /// affirmation) and write the attestation and release statement it
@@ -417,6 +422,7 @@ fn main() -> Result<()> {
             attestant_name,
             jurisdiction,
             resume,
+            claims_only,
             dry_run,
         } => attest::run(attest::Args {
             release_checkout: cli
@@ -430,6 +436,7 @@ fn main() -> Result<()> {
             attestant_name,
             jurisdiction,
             resume,
+            claims_only,
             dry_run,
         }),
         Command::Publish { tag, rehearse, out } => publish::run(publish::Args {
