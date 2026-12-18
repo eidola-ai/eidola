@@ -25,6 +25,7 @@ pub mod login_item;
 pub use eidola_gui_common::network_copy;
 pub mod network_settings;
 pub mod onboarding;
+pub mod open_windows;
 pub use eidola_gui_common::overlay;
 pub use eidola_gui_common::participants;
 mod plans;
@@ -57,6 +58,8 @@ use gpui::{
 use gpui_component::Root;
 use gpui_kit_assets::Assets;
 use gpui_markdown_editor::secondary_key_binding;
+
+use eidola_app_core::open_windows::{OpenWindow, WindowContent};
 
 use crate::about::AboutView;
 use crate::actions::{
@@ -111,6 +114,31 @@ struct AppGlobal {
 
 impl gpui::Global for AppGlobal {}
 
+impl AppGlobal {
+    fn new(stores: Stores) -> Self {
+        Self {
+            stores,
+            about_window: None,
+            settings_window: None,
+            library_window: None,
+            updates_window: None,
+            record_window: None,
+            record_view: None,
+            onboarding_window: None,
+        }
+    }
+}
+
+/// Test seam: what [`run_with`] installs for its windows and the actions that
+/// open them, with the list the last run left.
+#[doc(hidden)]
+pub fn install_windows_for_test(stores: &Stores, saved: Vec<OpenWindow>, cx: &mut App) {
+    install_host_services(cx);
+    cx.set_global(AppGlobal::new(stores.clone()));
+    install_action_handlers(cx);
+    open_windows::install(stores, saved, cx);
+}
+
 /// Run the GUI application with default (windowed) launch options.
 pub fn run() {
     run_with(LaunchOptions::default());
@@ -135,6 +163,15 @@ pub fn run_with(opts: LaunchOptions) {
         .unwrap_or_else(|e| startup::report_and_exit(startup::locale(None), &e));
     let app_core = stores::open_app_core(&dirs)
         .unwrap_or_else(|e| startup::report_and_exit(startup::locale(Some(&dirs.config)), &e));
+    // The windows the last run went away with. Read before the first window
+    // opens, because they are the first windows.
+    let saved_windows = app_core
+        .runtime()
+        .block_on(app_core.open_windows())
+        .unwrap_or_else(|e| {
+            eprintln!("eidola-gui: the windows to reopen could not be read: {e}");
+            Vec::new()
+        });
     let relaunch_args = opts.relaunch_args(dirs.root);
 
     let application = gpui_platform::application()
@@ -214,16 +251,7 @@ pub fn run_with(opts: LaunchOptions) {
             s.refresh(eidola_app_core::EIDOLA_BACKEND_ID, cx)
         });
 
-        cx.set_global(AppGlobal {
-            stores: stores.clone(),
-            about_window: None,
-            settings_window: None,
-            library_window: None,
-            updates_window: None,
-            record_window: None,
-            record_view: None,
-            onboarding_window: None,
-        });
+        cx.set_global(AppGlobal::new(stores.clone()));
 
         // Verified update-notification polling: one check at launch, then
         // every ~6h while running (tokio task on the core's runtime). A
@@ -322,6 +350,10 @@ pub fn run_with(opts: LaunchOptions) {
         // macOS launch gets one too — that is exactly the toolbar-app shape.
         status_item::install(&stores, &opts, cx);
 
+        // Before any window opens, and before the windowless return: a process
+        // that shows none keeps the list for the next that does.
+        open_windows::install(&stores, saved_windows, cx);
+
         // Windowless: the process *is* the app — no window at launch, no
         // foreground activation, and (per `lifecycle::quit_mode`) nothing
         // that closes later can stop it. Everything above still runs: the
@@ -340,6 +372,10 @@ pub fn run_with(opts: LaunchOptions) {
         // / key-equivalent dispatch is fully wired before the user
         // interacts with anything.
         cx.activate(true);
+
+        // What was open last time, if anything was. Otherwise — and for a
+        // person with no account, as well — the first window is decided below.
+        let restored = open_windows::restore(cx);
 
         // First-run onboarding: with no account configured, open the "Get
         // Started" window *instead of* a blank space — onboarding is the
@@ -381,7 +417,7 @@ pub fn run_with(opts: LaunchOptions) {
                         }
                         if eidola_enabled {
                             open_onboarding_window(cx);
-                        } else {
+                        } else if !restored {
                             open_main_window(cx);
                         }
                     });
@@ -391,22 +427,29 @@ pub fn run_with(opts: LaunchOptions) {
                 // stores::install_bus_bridge).
                 task.detach();
             }
+            None if restored => {}
             None => open_main_window(cx),
         }
     });
 }
 
-/// The app's door back in when it has been running without a face: focus a
-/// window, or open the Library when there is none.
+/// The app's door back in when it has been running without a face: bring back
+/// the windows it went away with, else focus a window, or open the Library when
+/// there is none.
 ///
 /// Shared by `Application::on_reopen` (Dock click, Spotlight, a second
 /// `open -a Eidola`) and the status menu's "Open Eidola" — one behaviour, so
 /// the two can never drift.
-pub(crate) fn reactivate_app(cx: &mut App) {
+pub fn reactivate_app(cx: &mut App) {
+    if open_windows::restore(cx) {
+        // Stacked as they were; the last one opened is in front.
+        cx.activate(true);
+        return;
+    }
     lifecycle::reactivate(cx, |cx| {
         // A reopen can in principle arrive before launch finishes.
         if cx.has_global::<AppGlobal>() {
-            open_library_window(cx);
+            open_library_window(cx, None);
         }
     });
 }
@@ -656,9 +699,7 @@ fn install_action_handlers(cx: &mut App) {
     // the status menu's "Quit Eidola" raises.
     cx.on_action(|_: &Quit, cx: &mut App| status_item::quit_or_retire(cx));
 
-    cx.on_action(|_: &QuitApp, cx: &mut App| {
-        cx.quit();
-    });
+    cx.on_action(|_: &QuitApp, cx: &mut App| lifecycle::save_and_quit(cx));
 
     cx.on_action(|_: &About, cx: &mut App| {
         // Singleton: raise the existing About window if alive.
@@ -678,7 +719,7 @@ fn install_action_handlers(cx: &mut App) {
         if try_focus_existing_settings(cx) {
             return;
         }
-        open_settings_window(cx);
+        open_settings_window(cx, None);
     });
 
     cx.on_action(|_: &CheckForUpdates, cx: &mut App| {
@@ -732,7 +773,7 @@ fn install_action_handlers(cx: &mut App) {
         if try_focus_existing_library(cx) {
             return;
         }
-        open_library_window(cx);
+        open_library_window(cx, None);
     });
 
     // Start/Stop Proxy. **A toggle over stored intent, never over the socket.**
@@ -758,7 +799,7 @@ fn install_action_handlers(cx: &mut App) {
         if try_focus_existing_record(cx) {
             return;
         }
-        open_record_window(cx);
+        open_record_window(cx, None);
     });
 
     // View → type size. Global handlers that write the `font_scale` config
@@ -854,6 +895,9 @@ fn try_focus_existing_singleton(
     cx: &mut App,
     slot: impl Fn(&mut AppGlobal) -> &mut Option<WindowHandle<Root>>,
 ) -> bool {
+    // Coming back from the background brings every window back, and the one
+    // asked for may be among them.
+    open_windows::restore(cx);
     let Some(handle) = *slot(cx.global_mut::<AppGlobal>()) else {
         return false;
     };
@@ -1027,7 +1071,18 @@ fn open_main_window(cx: &mut App) {
 /// `AppGlobal`) so view code and tests can call it without the global
 /// installed.
 pub fn open_space_window(cx: &mut App, stores: Stores, space_id: String) {
-    open_chat_window(cx, stores, Some(space_id));
+    open_chat_window(cx, stores, Some(space_id), None);
+}
+
+/// Open a window on a space where `saved` left one, with the draft being
+/// written and the inspector as they were.
+pub(crate) fn reopen_space_window(
+    cx: &mut App,
+    stores: Stores,
+    space_id: String,
+    saved: &OpenWindow,
+) {
+    open_chat_window(cx, stores, Some(space_id), Some(saved));
 }
 
 /// Bring an already-open space window to the front. Returns whether it was
@@ -1055,7 +1110,7 @@ pub fn raise_space_window(cx: &mut App, handle: gpui::AnyWindowHandle) -> bool {
 /// [`open_space_window`] does: onboarding opens one on its way out, and its
 /// stub-store tests run without `AppGlobal` installed.
 pub fn open_new_space_window(cx: &mut App, stores: Stores) {
-    open_chat_window(cx, stores, None);
+    open_chat_window(cx, stores, None, None);
 }
 
 /// The default size of the "writing surface" windows — the space (chat) window
@@ -1089,16 +1144,31 @@ pub fn writing_surface_size(cx: &mut App) -> (f32, f32) {
     }
 }
 
-fn open_chat_window(cx: &mut App, stores: Stores, space_id: Option<String>) {
+fn open_chat_window(
+    cx: &mut App,
+    stores: Stores,
+    space_id: Option<String>,
+    saved: Option<&OpenWindow>,
+) {
+    open_windows::restore(cx);
     // A sheet of paper at its full measure, not a wide chat pane.
     let (w, h) = writing_surface_size(cx);
     let bounds = centered_window_bounds(cx, w, h);
     let opts = base_window_options(cx, bounds, 480., 360.);
+    let opts = open_windows::placed(opts, saved, cx);
 
     let _ = cx.open_window(opts, |window, cx| {
         theme::observe_window_appearance(window);
         let wi = WindowInput::new(cx);
         let view = cx.new(|cx| SpaceView::new(stores.clone(), space_id.clone(), wi, window, cx));
+        if let Some(saved) = saved {
+            view.update(cx, |view, cx| {
+                let draft = saved.active_draft_id.clone();
+                view.resume(draft, saved.inspector_open, window, cx);
+            });
+        }
+        let id = view.read(cx).space().read(cx).id().to_string();
+        open_windows::track(WindowContent::Space(id), Some(&view), window, cx);
         let view = chrome::ChromeRoot::wrap(view.into(), cx);
         cx.new(|cx| chrome::themed_root(view, window, cx))
     });
@@ -1113,13 +1183,15 @@ fn open_chat_window(cx: &mut App, stores: Stores, space_id: Option<String>) {
 
 /// Open the Library window — a singleton like Settings. Sized as a tall,
 /// narrow page: a table of contents, not a browser.
-fn open_library_window(cx: &mut App) {
+fn open_library_window(cx: &mut App, saved: Option<&OpenWindow>) {
     let stores = cx.global::<AppGlobal>().stores.clone();
     let bounds = centered_window_bounds(cx, 520., 620.);
     let opts = base_window_options(cx, bounds, 380., 320.);
+    let opts = open_windows::placed(opts, saved, cx);
 
     let handle = cx.open_window(opts, |window, cx| {
         theme::observe_window_appearance(window);
+        open_windows::track(WindowContent::Library, None, window, cx);
         window.set_window_title("Library");
         let view = cx.new(|cx| LibraryView::new(stores.clone(), window, cx));
         let view = chrome::ChromeRoot::wrap(view.into(), cx);
@@ -1156,10 +1228,11 @@ fn open_updates_window(cx: &mut App) {
 /// Open the Record window — the trust door's raw local trail (attestations,
 /// requests, spending). Singleton like Settings/Library; sized wide because
 /// its rows are mono request lines, not prose.
-fn open_record_window(cx: &mut App) {
+fn open_record_window(cx: &mut App, saved: Option<&OpenWindow>) {
     let stores = cx.global::<AppGlobal>().stores.clone();
     let bounds = centered_window_bounds(cx, 860., 640.);
     let opts = base_window_options(cx, bounds, 560., 400.);
+    let opts = open_windows::placed(opts, saved, cx);
 
     // The view is minted inside the window builder; capture it on the way out
     // so a deep link can reach it later (see `AppGlobal::record_view`).
@@ -1168,6 +1241,7 @@ fn open_record_window(cx: &mut App) {
     let sink = captured.clone();
     let handle = cx.open_window(opts, |window, cx| {
         theme::observe_window_appearance(window);
+        open_windows::track(WindowContent::Record, None, window, cx);
         window.set_window_title("The Record");
         let view = cx.new(|cx| RecordView::new(stores.clone(), window, cx));
         *sink.borrow_mut() = Some(view.downgrade());
@@ -1195,7 +1269,7 @@ pub fn open_record_request(cx: &mut App, request_id: String) {
         return;
     }
     if !try_focus_existing_record(cx) {
-        open_record_window(cx);
+        open_record_window(cx, None);
     }
     let view = cx
         .global::<AppGlobal>()
@@ -1230,13 +1304,15 @@ fn open_onboarding_window(cx: &mut App) {
     cx.activate(true);
 }
 
-fn open_settings_window(cx: &mut App) {
+fn open_settings_window(cx: &mut App, saved: Option<&OpenWindow>) {
     let stores = cx.global::<AppGlobal>().stores.clone();
     let bounds = centered_window_bounds(cx, 620., 520.);
     let opts = base_window_options(cx, bounds, 420., 320.);
+    let opts = open_windows::placed(opts, saved, cx);
 
     let handle = cx.open_window(opts, |window, cx| {
         theme::observe_window_appearance(window);
+        open_windows::track(WindowContent::Settings, None, window, cx);
         window.set_window_title("Settings");
         let view = cx.new(|cx| SettingsView::new(stores.clone(), window, cx));
         let view = chrome::ChromeRoot::wrap(view.into(), cx);
@@ -1260,5 +1336,7 @@ fn install_host_services_with_args(cx: &mut App, relaunch_args: Vec<String>) {
         open_record: std::rc::Rc::new(open_record_request),
         open_url: std::rc::Rc::new(|cx, url| cx.open_url(&url)),
         relaunch_args: std::rc::Rc::new(move || relaunch_args.clone()),
+        keeps_space: std::rc::Rc::new(open_windows::keeps_space),
+        save_all: std::rc::Rc::new(lifecycle::save_all),
     });
 }

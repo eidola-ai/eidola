@@ -28700,7 +28700,7 @@ fn quitting_saves_what_is_unsaved(cx: &mut TestAppContext) {
     write_root_draft(&view, window, cx, "Half a tho");
     let saves = stores
         .drafts
-        .read_with(cx, |d, _| d.save_all())
+        .read_with(cx, |d, cx| d.save_all(cx))
         .expect("there is something to save");
     core.runtime().block_on(saves).expect("saved");
     assert_eq!(stored_drafts(&core, &space), ["Half a tho"]);

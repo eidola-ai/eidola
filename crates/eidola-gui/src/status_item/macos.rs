@@ -264,7 +264,7 @@ pub fn quit_or_retire(cx: &mut App) {
         .try_global::<StatusItemGlobal>()
         .is_some_and(|g| g.applied == ActivationPolicy::Accessory);
     match quit_intent(present, retired) {
-        QuitIntent::FullShutdown => cx.quit(),
+        QuitIntent::FullShutdown => crate::lifecycle::save_and_quit(cx),
         // **Deferred, and that is load-bearing.** ⌘Q arrives with a window
         // key, and `App::dispatch_action` routes an action through the active
         // window — so this handler runs *inside* that window's
@@ -283,6 +283,7 @@ pub fn quit_or_retire(cx: &mut App) {
             // windows that already exist.
             crate::lifecycle::abandon_pending_opens(cx);
             cx.defer(|cx| {
+                crate::open_windows::set_aside(cx);
                 crate::lifecycle::close_all_windows(cx);
                 apply(ActivationPolicy::Accessory, cx);
             });

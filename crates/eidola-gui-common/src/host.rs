@@ -63,6 +63,11 @@ type OpenSpace = Rc<dyn Fn(&mut App, Stores, String)>;
 type RaiseSpace = Rc<dyn Fn(&mut App, AnyWindowHandle) -> bool>;
 type OpenRecord = Rc<dyn Fn(&mut App, String)>;
 type OpenUrl = Rc<dyn Fn(&mut App, String)>;
+type KeepsSpace = Rc<dyn Fn(&App, &str) -> bool>;
+/// Saves under way, and how they ended.
+pub type Saving =
+    std::pin::Pin<Box<dyn Future<Output = Result<(), eidola_app_core::error::AppError>>>>;
+type SaveAll = Rc<dyn Fn(&mut App) -> Saving>;
 
 /// App-specific destinations for actions emitted by shared views. Desktop opens
 /// windows; mobile changes its navigation stack. Install once before opening views.
@@ -73,6 +78,10 @@ pub struct HostServices {
     pub open_record: OpenRecord,
     pub open_url: OpenUrl,
     pub relaunch_args: Rc<dyn Fn() -> Vec<String>>,
+    /// Whether the host means to show this space again though no window does.
+    pub keeps_space: KeepsSpace,
+    /// Save everything a person would miss if the process ended here.
+    pub save_all: SaveAll,
 }
 impl gpui::Global for HostServices {}
 impl Default for HostServices {
@@ -83,6 +92,8 @@ impl Default for HostServices {
             open_record: Rc::new(|_, _| {}),
             open_url: Rc::new(|cx, url| cx.open_url(&url)),
             relaunch_args: Rc::new(Vec::new),
+            keeps_space: Rc::new(|_, _| false),
+            save_all: Rc::new(|_| Box::pin(async { Ok(()) })),
         }
     }
 }
@@ -105,6 +116,18 @@ pub fn open_record(cx: &mut App, id: String) {
 pub fn relaunch_args(cx: &App) -> Vec<String> {
     cx.try_global::<HostServices>()
         .map_or_else(Vec::new, |host| (host.relaunch_args)())
+}
+
+pub fn keeps_space(cx: &App, space_id: &str) -> bool {
+    cx.try_global::<HostServices>()
+        .is_some_and(|host| (host.keeps_space)(cx, space_id))
+}
+/// Start saving everything a person would miss if the process ended here.
+pub fn save_all(cx: &mut App) -> Saving {
+    match cx.try_global::<HostServices>().cloned() {
+        Some(host) => (host.save_all)(cx),
+        None => Box::pin(async { Ok(()) }),
+    }
 }
 
 /// Open a link using the embedding host's browser handoff.

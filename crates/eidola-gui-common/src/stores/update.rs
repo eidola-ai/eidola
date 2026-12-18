@@ -23,9 +23,11 @@ pub struct UpdateStore {
     install_status: InstallStatus,
     /// The install the user asked for, while it runs.
     install_task: Option<Task<()>>,
-    /// Set once this process has handed off to the updated app, so a
+    /// Set once this process has begun handing off to the updated app, so a
     /// second notice cannot start it twice.
     relaunching: bool,
+    /// The save that comes before the hand-off.
+    restart_task: Option<Task<()>>,
 }
 
 impl UpdateStore {
@@ -38,6 +40,7 @@ impl UpdateStore {
             install_status: InstallStatus::Idle,
             install_task: None,
             relaunching: false,
+            restart_task: None,
         }
     }
 
@@ -51,6 +54,7 @@ impl UpdateStore {
             install_status: InstallStatus::Idle,
             install_task: None,
             relaunching: false,
+            restart_task: None,
         }
     }
 
@@ -86,8 +90,20 @@ impl UpdateStore {
         cx.notify();
     }
 
-    /// Hand off to the installed app: start it once this process exits, and
-    /// quit.
+    /// Test seam: the install has finished, and this window asked for it.
+    #[doc(hidden)]
+    pub fn installed_for_test(&mut self, cx: &mut Context<Self>) {
+        self.install_status = InstallStatus::Installed {
+            version: "9.9.9".into(),
+            restart: true,
+        };
+        self.restart_if_installed(cx);
+        cx.notify();
+    }
+
+    /// Save what is unsaved, then hand off to the installed app: start it once
+    /// this process exits, and quit. If the save fails this process stays, and
+    /// says why: what is on screen is then the only copy.
     fn restart_if_installed(&mut self, cx: &mut Context<Self>) {
         if self.relaunching {
             return;
@@ -95,23 +111,29 @@ impl UpdateStore {
         let InstallStatus::Installed { restart: true, .. } = self.install_status else {
             return;
         };
-        let Some(core) = self.app_core.as_ref() else {
+        let Some(core) = self.app_core.clone() else {
             return;
         };
+        self.relaunching = true;
         // The new process starts in the mode this one was launched in.
         let args = crate::host::relaunch_args(cx);
-        match core.update_relaunch(&args) {
-            Ok(()) => {
-                self.relaunching = true;
-                cx.quit();
-            }
-            Err(e) => {
-                self.install_status = InstallStatus::Failed {
-                    version: None,
-                    message: e.to_string(),
-                };
-            }
-        }
+        let saving = crate::host::save_all(cx);
+        self.restart_task = Some(cx.spawn(async move |this, cx| {
+            let saved = saving.await;
+            let _ = this.update(cx, |this, cx| {
+                match saved.and_then(|()| core.update_relaunch(&args)) {
+                    Ok(()) => cx.quit(),
+                    Err(e) => {
+                        this.relaunching = false;
+                        this.install_status = InstallStatus::Failed {
+                            version: None,
+                            message: e.to_string(),
+                        };
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 
     pub fn snapshot(&self) -> Option<&UpdateCheckSnapshot> {
