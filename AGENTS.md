@@ -25,6 +25,10 @@ Eidola is a privacy-preserving AI chat system: an OpenAI-compatible gateway and 
 
 `next` is the integration trunk; `main` is verified and promotion-only. **Never commit directly to `main`** — target all PRs at `next`. Maintainers promote via `/promote` on the `next` → `main` PR once `Build & Verify Artifacts` passes (fast-forward only).
 
+## Code Review Rules
+
+On `next` → `main` promotion PRs, check the combined effect of changes across PRs against the previous final release's `docs/privacy-guarantees.md`. Flag regressions and weakened promises with the affected guarantee and source location.
+
 ## Essential commands
 
 Prerequisites: `rustup`, `direnv`, `docker`. Run `just` (`just --list`) for all recipes (`just`, `rumdl`, and `cargo-deny` are pinned in `crates/devtools/` via `.envrc`).
