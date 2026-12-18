@@ -596,20 +596,19 @@ release-provenance-check *args:
     cargo run -q -p release-tool -- provenance check {{ args }}
 
 # The release tool that attests and publishes `tag`, built from the release
-# its manifest names as `previous_release`, or from `tag` itself when it
-# names none (releases/README.md, "Who attests a release"). First asserts this
-# checkout is the tag GitHub has, with a clean tree, so the manifest
-# regenerated here is the tagged one. Builds in a detached worktree under
-# target/release-tool/ and prints the binary's path. EIDOLA_RELEASE_TOOL
-# names a build to use instead (a fix built from a branch off that tag);
-# the tool still refuses a build carrying another policy.
+# its manifest names as `previous_release`. The first release and the
+# pinned break after v0.1.1 use `tag` itself (releases/README.md).
+# First confirms this clean checkout is the tag GitHub has. Builds in
+# a detached worktree under target/release-tool/ and prints the binary's
+# path. For ordinary releases EIDOLA_RELEASE_TOOL can name a fixed build
+# from a branch off the previous tag carrying the same policy.
 [private]
 release-tool-for tag:
     #!/usr/bin/env bash
     set -euo pipefail
     tag='{{ tag }}'
     root="$(git rev-parse --show-toplevel)"
-    commit="$(git rev-parse "$tag^{commit}")"
+    commit="$(git rev-parse --verify "refs/tags/$tag^{commit}")"
     remote="$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | sort -k2 | tail -n1 | cut -f1)"
     if [ "$remote" != "$commit" ]; then
       echo "error: tag $tag is ${remote:-missing} on origin but $commit here; fetch the pushed tag (git fetch origin --tags --force)" >&2
@@ -623,21 +622,32 @@ release-tool-for tag:
       echo "error: the working tree has changes; the regenerated manifest must be the tagged one (git status)" >&2
       exit 1
     fi
+    previous="$(git show "$commit:artifact-manifest.json" | python3 -I -c '
+    import json, sys
+    previous = json.load(sys.stdin)["previous_release"]
+    if previous and previous["version"] == "0.1.1" and previous["git_commit"] != "e46bd4e59988d5891222513bff465f05159a19b8":
+        sys.exit("error: v0.1.1 does not name the pinned predecessor commit")
+    print("" if previous is None else "v" + previous["version"])
+    ')"
+    source="${previous:-$tag}"
+    if [ "$previous" = v0.1.1 ]; then
+      source="$tag"
+      # A stale override from the v0.1.1 recovery would select the old
+      # verifier. Only the publisher's cache for this exact tag is valid.
+      if [ -n "${EIDOLA_RELEASE_TOOL:-}" ] && [ "$EIDOLA_RELEASE_TOOL" != "$root/target/publish-tools/$commit/release-tool" ]; then
+        echo "error: unset EIDOLA_RELEASE_TOOL to build the required tool from $tag" >&2
+        exit 1
+      fi
+    fi
     if [ -n "${EIDOLA_RELEASE_TOOL:-}" ]; then
       echo "$EIDOLA_RELEASE_TOOL"
       exit 0
     fi
-    previous="$(git show "$tag:artifact-manifest.json" | python3 -I -c '
-    import json, sys
-    previous = json.load(sys.stdin)["previous_release"]
-    print("" if previous is None else "v" + previous["version"])
-    ')"
-    source="${previous:-$tag}"
     dir="$root/target/release-tool/$source"
     if [ ! -e "$dir/.git" ]; then
-      git worktree add --detach "$dir" "$source" >&2
+      git worktree add --detach "$dir" "refs/tags/$source" >&2
     fi
-    if [ "$(git -C "$dir" rev-parse HEAD)" != "$(git rev-parse "$source^{commit}")" ] \
+    if [ "$(git -C "$dir" rev-parse HEAD)" != "$(git rev-parse --verify "refs/tags/$source^{commit}")" ] \
       || [ -n "$(git -C "$dir" status --porcelain)" ]; then
       echo "error: $dir is not a clean checkout of $source; remove it (git worktree remove --force $dir) and retry" >&2
       exit 1

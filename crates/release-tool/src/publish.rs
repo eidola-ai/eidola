@@ -142,7 +142,7 @@ pub fn run(args: Args) -> Result<()> {
     let transition = eidola_attestation::trust_shapes::ReleaseTransition {
         contents: Some(contents),
         artifact_manifest_sha256: release.manifest_sha256.clone(),
-        required_policy_sha256: trust_root::UPDATE_POLICY_SHA256.to_string(),
+        required_policy_sha256: release.fields.required_policy_sha256().to_string(),
         installed_policy_sha256: release.fields.update_policy_sha256.clone(),
     };
     let url = |name: &str| crate::github::asset_url(&assets, name);

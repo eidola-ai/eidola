@@ -1,20 +1,14 @@
 //! Which release this build attests, and why this build is the one to
 //! attest it.
 //!
-//! A release is checked by the clients of the release before it, so it is
-//! attested by the release tool built from that release: the trust
-//! constants, templates, Sigstore roots and CI pin compiled into this tool
-//! are the ones those clients embed, and everything it emits is in the
-//! formats they accept. Nothing here reads another release's source.
-//! Everything the tool learns about the release it attests comes from that
-//! release's CI-signed `artifact-manifest.json`, checked against this
-//! build's CI pin, and from GitHub.
+//! The clients installed from the previous release check the next one,
+//! so its tool normally supplies their templates, keys and CI pins.
+//! The first release uses its own tool. So does the single incompatible
+//! transition after v0.1.1, which requires a fresh installation. For that
+//! transition the predecessor and its policy remain signed history.
 //!
-//! The manifest names the release it follows (`previous_release`), so the
-//! tool to use is a fact of the signed source rather than an argument:
-//! this build attests exactly the releases whose `previous_release` is its
-//! own version. A release naming none is the first of its chain and is
-//! attested by the tool built from itself.
+//! The tool learns about the release from its CI-signed manifest and
+//! from GitHub. Neither can elect to bootstrap an arbitrary transition.
 
 use std::path::Path;
 
@@ -27,6 +21,13 @@ use eidola_app_core::trust_root;
 /// for.
 pub const OWN_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+// The existing v0.1.1 clients cannot accept the changed claims. Pin the
+// entire predecessor so this exception cannot move with a tag or an asset.
+const BOOTSTRAP_VERSION: &str = "0.1.1";
+const BOOTSTRAP_COMMIT: &str = "e46bd4e59988d5891222513bff465f05159a19b8";
+const BOOTSTRAP_MANIFEST: &str = "b43fdbbd48d5a4f2ff735fa2da3556f850d6c83059ccea8fa47fa6d7e0ff9a97";
+const BOOTSTRAP_POLICY: &str = "7f4281584fea491f769b1b8d4c3affc8f42e4364dc28a625fd8e25029ff2a2a8";
+
 /// The release fields of `artifact-manifest.json`. All three are derived
 /// from the release's source and covered by CI's signature over the
 /// manifest.
@@ -37,6 +38,26 @@ pub struct ManifestRelease {
     pub update_policy_sha256: String,
     /// sha256 of the release's `docs/privacy-guarantees.md`.
     pub privacy_guarantees_sha256: String,
+}
+
+impl ManifestRelease {
+    /// The special transition with a signed predecessor, distinct from the
+    /// first release of a chain (which has no predecessor).
+    pub fn is_bootstrap(&self) -> bool {
+        self.previous_release
+            .as_ref()
+            .is_some_and(|p| p.version == BOOTSTRAP_VERSION && p.git_commit == BOOTSTRAP_COMMIT)
+    }
+
+    /// The policy the predecessor embeds. Only on the v0.1.1 break does
+    /// this tool speak for the new release while signing the old policy.
+    pub fn required_policy_sha256(&self) -> &'static str {
+        if self.is_bootstrap() {
+            BOOTSTRAP_POLICY
+        } else {
+            trust_root::UPDATE_POLICY_SHA256
+        }
+    }
 }
 
 /// What `attest` signs about and `publish` publishes, established by
@@ -76,9 +97,7 @@ pub fn identify(repo: &str, tag: &str, reproduced_manifest: Option<&Path>) -> Re
         &fields,
     )?;
 
-    if let Some(previous) = &fields.previous_release {
-        check_predecessor(repo, previous)?;
-    }
+    check_predecessor(repo, &fields)?;
 
     let manifest_sha256 = crate::sha256_hex(&manifest_bytes);
     println!("\n== Release commits ==");
@@ -89,10 +108,15 @@ pub fn identify(repo: &str, tag: &str, reproduced_manifest: Option<&Path>) -> Re
     }
     println!("  manifest: sha256 {manifest_sha256}");
     let policy = &fields.update_policy_sha256;
-    if policy == trust_root::UPDATE_POLICY_SHA256 {
+    let required = fields.required_policy_sha256();
+    if fields.is_bootstrap() {
+        println!("  required policy:  {required}");
+        println!("  installed policy: {policy}");
+        println!("  Fresh installation required. v0.1.1 cannot accept the new claims.");
+    } else if policy == required {
         println!("  update policy (unchanged): {policy}");
     } else {
-        println!("  required policy:  {}", trust_root::UPDATE_POLICY_SHA256);
+        println!("  required policy:  {required}");
         println!("  installed policy: {policy}");
         println!("  Checkpoint required. Clients install this release before any later one.");
     }
@@ -174,28 +198,23 @@ fn check_lineage(
     version: &semver::Version,
     fields: &ManifestRelease,
 ) -> Result<()> {
-    match &fields.previous_release {
-        None => {
-            // The first release is checked by nobody before it, so it is
-            // attested by its own build: same version, same policy.
-            let core = semver::Version::new(version.major, version.minor, version.patch);
-            if core.to_string() != own_version {
-                bail!(
-                    "{tag} names no previous release, so it is the first of its chain and is \
-                     attested by the release tool built from {tag} itself. This release tool \
-                     was built at {own_version}."
-                );
-            }
-            if fields.update_policy_sha256 != own_policy {
-                bail!(
-                    "{tag} is attested by the release tool built from its own source, but its \
-                     manifest records update policy {} and this build carries {own_policy}. \
-                     Build the release tool from {tag}.",
-                    fields.update_policy_sha256
-                );
-            }
+    if let Some(previous) = &fields.previous_release {
+        let previous_version = semver::Version::parse(&previous.version)
+            .with_context(|| format!("previous release version `{}`", previous.version))?;
+        if !previous_version.pre.is_empty()
+            || !previous_version.build.is_empty()
+            || previous_version >= *version
+        {
+            bail!(
+                "{tag} names v{} as its previous release. A previous release must be an \
+                 older final release.",
+                previous.version
+            );
         }
-        Some(previous) => {
+        if previous.version == BOOTSTRAP_VERSION && !fields.is_bootstrap() {
+            bail!("the predecessor v{BOOTSTRAP_VERSION} must name {BOOTSTRAP_COMMIT}");
+        }
+        if !fields.is_bootstrap() {
             if previous.version != own_version {
                 bail!(
                     "{tag} follows v{}, so it is attested by the release tool built from v{}: \
@@ -205,29 +224,34 @@ fn check_lineage(
                     previous.version
                 );
             }
-            let previous_version = semver::Version::parse(&previous.version)
-                .with_context(|| format!("previous release version `{}`", previous.version))?;
-            if !previous_version.pre.is_empty() || previous_version >= *version {
-                bail!(
-                    "{tag} names v{} as its previous release; a previous release is a final \
-                     release older than the one following it",
-                    previous.version
-                );
-            }
+            return Ok(());
         }
+    }
+
+    // First release or the pinned break. RC tags build the final version.
+    let core = semver::Version::new(version.major, version.minor, version.patch);
+    if core.to_string() != own_version {
+        bail!(
+            "{tag} must be attested by the release tool built from {tag} itself. \
+             This release tool was built at {own_version}."
+        );
+    }
+    if fields.update_policy_sha256 != own_policy {
+        bail!(
+            "{tag} records update policy {} and this build carries {own_policy}. \
+             Build the release tool from {tag}.",
+            fields.update_policy_sha256
+        );
     }
     Ok(())
 }
 
-/// The release this tool was built from, as published: the tag names the
-/// commit the manifest says, its manifest records the policy compiled into
-/// this tool, and it was published (its `release.json` is on the release).
-///
-/// These catch a release tool built from the wrong source, and a release
-/// attested before the one it follows. They do not need to resist GitHub:
-/// a client checks every hop itself, so a mistake here yields a release
-/// clients refuse, never one they wrongly accept.
-fn check_predecessor(repo: &str, previous: &eidola_attestation::PreviousRelease) -> Result<()> {
+/// Require a published predecessor at its recorded commit and policy,
+/// including on the fresh-install transition.
+fn check_predecessor(repo: &str, fields: &ManifestRelease) -> Result<()> {
+    let Some(previous) = &fields.previous_release else {
+        return Ok(());
+    };
     let previous_tag = format!("v{}", previous.version);
     let commit = crate::github::tag_commit(repo, &previous_tag)?;
     if !commit.eq_ignore_ascii_case(&previous.git_commit) {
@@ -237,16 +261,7 @@ fn check_predecessor(repo: &str, previous: &eidola_attestation::PreviousRelease)
         );
     }
     let manifest = crate::github::fetch_asset(repo, &previous_tag, "artifact-manifest.json")?;
-    let policy = read_fields(&manifest)
-        .with_context(|| format!("reading {previous_tag}'s artifact-manifest.json"))?
-        .update_policy_sha256;
-    if policy != trust_root::UPDATE_POLICY_SHA256 {
-        bail!(
-            "{previous_tag}'s manifest records update policy {policy}, but this build carries {}. \
-             Build the release tool from {previous_tag}.",
-            trust_root::UPDATE_POLICY_SHA256
-        );
-    }
+    check_predecessor_manifest(fields, &previous_tag, &manifest)?;
     let index =
         crate::github::fetch_asset(repo, &previous_tag, "release.json").with_context(|| {
             format!("{previous_tag} has no release.json: publish it before the release after it")
@@ -259,6 +274,24 @@ fn check_predecessor(repo: &str, previous: &eidola_attestation::PreviousRelease)
             .is_some_and(|c| c.eq_ignore_ascii_case(&previous.git_commit))
     {
         bail!("{previous_tag}'s release.json does not name {previous_tag} at its commit");
+    }
+    Ok(())
+}
+
+fn check_predecessor_manifest(
+    fields: &ManifestRelease,
+    previous_tag: &str,
+    manifest: &[u8],
+) -> Result<()> {
+    if fields.is_bootstrap() && crate::sha256_hex(manifest) != BOOTSTRAP_MANIFEST {
+        bail!("{previous_tag}'s manifest does not match its pinned SHA-256 {BOOTSTRAP_MANIFEST}");
+    }
+    let policy = read_fields(manifest)
+        .with_context(|| format!("reading {previous_tag}'s artifact-manifest.json"))?
+        .update_policy_sha256;
+    let required = fields.required_policy_sha256();
+    if policy != required {
+        bail!("{previous_tag}'s manifest records update policy {policy}, expected {required}.");
     }
     Ok(())
 }
@@ -306,6 +339,81 @@ mod tests {
                 .contains("Build the release tool from v0.1.0"),
             "{err}"
         );
+    }
+
+    fn bootstrap() -> ManifestRelease {
+        let mut f = fields(Some("0.1.1"), POLICY);
+        f.previous_release.as_mut().unwrap().git_commit = BOOTSTRAP_COMMIT.into();
+        f
+    }
+
+    #[test]
+    fn the_pinned_break_requires_the_candidate_tool_but_signs_the_old_policy() {
+        let f = bootstrap();
+        assert!(f.is_bootstrap());
+        assert_eq!(f.required_policy_sha256(), BOOTSTRAP_POLICY);
+        assert_ne!(f.update_policy_sha256, f.required_policy_sha256());
+        for tag in ["v0.1.2-rc.1", "v0.1.2"] {
+            check("0.1.2", tag, &f).unwrap();
+            assert!(check("0.1.1", tag, &f).is_err());
+            assert!(check("0.1.3", tag, &f).is_err());
+            assert!(
+                check_lineage(
+                    "0.1.2",
+                    BOOTSTRAP_POLICY,
+                    tag,
+                    &tag_version(tag).unwrap(),
+                    &f
+                )
+                .is_err()
+            );
+        }
+        assert!(check("0.1.1", "v0.1.1", &f).is_err());
+        assert!(check("0.1.1", "v0.1.1-rc.1", &f).is_err());
+    }
+
+    #[test]
+    fn the_exception_cannot_move_with_a_tag_or_a_manifest() {
+        let wrong_commit = fields(Some("0.1.1"), POLICY);
+        assert!(!wrong_commit.is_bootstrap());
+        for tool in ["0.1.1", "0.1.2"] {
+            assert!(check(tool, "v0.1.2", &wrong_commit).is_err());
+        }
+        let mut other = bootstrap();
+        other.previous_release.as_mut().unwrap().version = "0.1.2".into();
+        assert!(!other.is_bootstrap());
+        assert_eq!(
+            other.required_policy_sha256(),
+            trust_root::UPDATE_POLICY_SHA256
+        );
+        assert!(check("0.1.3", "v0.1.3", &other).is_err());
+        check("0.1.2", "v0.1.3", &other).unwrap();
+        assert!(!fields(None, POLICY).is_bootstrap());
+
+        let replacement = serde_json::to_vec(&json!({
+            "previous_release": null,
+            "update_policy_sha256": BOOTSTRAP_POLICY,
+            "privacy_guarantees_sha256": "a".repeat(64),
+        }))
+        .unwrap();
+        let err = check_predecessor_manifest(&bootstrap(), "v0.1.1", &replacement).unwrap_err();
+        assert!(err.to_string().contains(BOOTSTRAP_MANIFEST), "{err}");
+    }
+
+    #[test]
+    fn an_ordinary_predecessor_must_still_carry_this_tools_policy() {
+        let f = fields(Some("0.1.2"), POLICY);
+        let manifest = |policy: &str| {
+            serde_json::to_vec(&json!({
+                "previous_release": null,
+                "update_policy_sha256": policy,
+                "privacy_guarantees_sha256": "a".repeat(64),
+            }))
+            .unwrap()
+        };
+        check_predecessor_manifest(&f, "v0.1.2", &manifest(trust_root::UPDATE_POLICY_SHA256))
+            .unwrap();
+        assert!(check_predecessor_manifest(&f, "v0.1.2", &manifest(POLICY)).is_err());
     }
 
     #[test]
