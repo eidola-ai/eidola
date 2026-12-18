@@ -43,6 +43,9 @@ gpui = { package = "gpui-pre", version = "=0.3.15", features = ["inspector"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["font-kit", "runtime_shaders", "wayland"] }
 gpui-component = { version = "=0.12.0", features = ["inspector"] }
 gpui-kit-assets = "=0.12.0"
+# SelectableText for plain release evidence, TextSelection for the Record perf harness.
+# Keep the exact same pin as gpui-component.
+gpui-base = "=0.12.0"
 
 eidola-app-core = { path = "../eidola-app-core" }
 gpui-markdown-editor = { path = "../gpui-markdown-editor" }
@@ -110,10 +113,6 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features =
 # proving they agree lives here.
 eidola-common = { path = "../eidola-common" }
 image = { version = "0.25", default-features = false, features = ["png"] }
-# `TextSelection::selected_text` for the Record perf harness's selection
-# fingerprints; gpui-component does not re-export it. Same exact pin as
-# gpui-component's own dependency on it.
-gpui-base = "=0.12.0"
 # Store-level tests (tests/stores.rs) build a real `AppCore` over tempdirs and
 # install the crypto provider (mirrors app-core's own test setup).
 tempfile = "3"

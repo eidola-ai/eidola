@@ -1,9 +1,9 @@
-//! Updates window — a small singleton (≈480×360, Eidola menu → "Check for
+//! Updates window — a singleton (≈520×520, Eidola menu → "Check for
 //! Updates…") that renders the live update-check state machine from
 //! `eidola_app_core::updates`:
 //!
 //! checking / up-to-date (with last-checked time) / verified-update /
-//! security-warning / claims-changed (side-by-side expected vs attested).
+//! security-warning / claims-changed (expected and attested values).
 //!
 //! The view reads `Core.update_check` + `Core.update_checking` reactively;
 //! a background-poll result that landed while the window was closed is
@@ -13,6 +13,11 @@
 //! claims-changed state defaults to NOT trusted — "Treat as Update" is the
 //! explicit recorded choice.
 
+mod details;
+
+use std::collections::BTreeSet;
+
+use details::{Section, UpdateDetails, selectable};
 use eidola_app_core::updates::{
     ClaimsComparison, InstallStatus, UpdateCheckResult, VerifiedRelease,
 };
@@ -74,6 +79,7 @@ pub struct UpdatesView {
     /// Tracks the body scroll so the right-edge overlay indicator can bind to
     /// it (shown only while scrolling).
     body_scroll: ScrollHandle,
+    expanded: BTreeSet<&'static str>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -83,7 +89,18 @@ impl UpdatesView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        let _subscriptions = vec![cx.observe(&update, |_, _, cx| cx.notify())];
+        // Keep an existing result readable through an in-flight refresh.
+        // A newly completed check must put any new warnings back in view.
+        let mut last_check = update.read(cx).snapshot().map(|s| s.checked_at_ms);
+        let _subscriptions = vec![cx.observe(&update, move |this, store, cx| {
+            let checked = store.read(cx).snapshot().map(|s| s.checked_at_ms);
+            if checked != last_check {
+                last_check = checked;
+                this.expanded.clear();
+                this.body_scroll.set_offset(Default::default());
+            }
+            cx.notify();
+        })];
 
         // Reflect any background-poll result that landed while no window
         // was open, then run a fresh check — opening this window *is* the
@@ -97,6 +114,7 @@ impl UpdatesView {
             update,
             focus_handle,
             body_scroll: ScrollHandle::new(),
+            expanded: BTreeSet::new(),
             _subscriptions,
         }
     }
@@ -160,8 +178,17 @@ impl UpdatesView {
         let UpdatesDisplay::ClaimsChanged { release, .. } = self.display(cx) else {
             return;
         };
-        self.update.update(cx, |s, cx| {
-            s.accept_changed_claims(release.version.clone(), release.manifest_sha256.clone(), cx)
+        self.approve(&approval_for(&release), cx);
+    }
+
+    fn approve(&mut self, shown: &(String, String), cx: &mut Context<Self>) {
+        self.update.update(cx, |store, cx| {
+            if let Some(UpdateCheckResult::ClaimsChanged { release, .. }) =
+                store.snapshot().map(|s| &s.result)
+                && approval_for(release) == *shown
+            {
+                store.accept_changed_claims(shown.0.clone(), shown.1.clone(), cx);
+            }
         });
     }
 
@@ -206,7 +233,7 @@ impl Render for UpdatesView {
             }
             UpdatesDisplay::Unverifiable {
                 version, reason, ..
-            } => render_unverifiable(version, reason, cx).into_any_element(),
+            } => render_unverifiable(version, reason, None, self, cx).into_any_element(),
             UpdatesDisplay::ClaimsChanged {
                 release,
                 comparison,
@@ -401,29 +428,26 @@ fn render_update_available(
     cx: &Context<UpdatesView>,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let mut col = centered_col()
+    let details = UpdateDetails::from_release(release);
+    let mut col = v_flex()
+        .w_full()
+        .px_5()
+        .py_4()
+        .gap_3()
         .child(div().font_semibold().child(SharedString::from(format!(
-            "Eidola v{} is available.",
+            "Eidola v{} is available",
             release.version
-        ))))
-        .child(
+        ))));
+    col = col.children(render_reservations(&details, cx));
+    if release.claims_accepted {
+        col = col.child(
             div()
                 .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("Verified against this build's embedded trust root."),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(attested_by_line(release))),
+                .text_color(theme.danger)
+                .child("You accepted this release’s changes after reviewing the warning."),
         );
-    col = col.child(render_chain(release, cx));
-    if release.claims_accepted {
-        col = col.child(div().text_xs().text_color(theme.muted_foreground).child(
-            "Its claims differ from this build's expectations; you chose to treat it as an update.",
-        ));
     }
+
     let status = view.update.read(cx).install_status().clone();
     let (install_label, install_enabled, note): (&str, bool, Option<String>) = match &status {
         InstallStatus::Idle => ("Install and Restart", true, None),
@@ -438,7 +462,6 @@ fn render_update_available(
         ),
         InstallStatus::NotInstallable { reason } => ("", false, Some(reason.clone())),
     };
-    col = col.child(div().h_2());
     if let Some(note) = note {
         col = col.child(
             div()
@@ -446,7 +469,7 @@ fn render_update_available(
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .probe("updates/install-note", gpui::Role::Label, note.clone())
-                .child(SharedString::from(note)),
+                .child(selectable("install-error".into(), note)),
         );
     }
     let mut buttons = h_flex().gap_3();
@@ -462,6 +485,8 @@ fn render_update_available(
             wrap = wrap.on_click(cx.listener(|this, _, _, cx| {
                 this.update.update(cx, |store, cx| store.install(cx));
             }));
+        } else {
+            wrap = wrap.tab_stop(false);
         }
         buttons = buttons.child(
             wrap.child(
@@ -474,36 +499,87 @@ fn render_update_available(
             ),
         );
     }
-    buttons = buttons.child(
-        // Probed wrapper for the a11y role/label — shrink-wraps the button so
-        // its bounds are an honest click target.
-        div()
-            .id("open-release-wrap")
-            .probe("updates/view-release", gpui::Role::Button, "View Release…")
-            .on_click(cx.listener(|this, _, _, cx| this.open_release_page(cx)))
-            .child(
-                Button::new("open-release")
-                    .role(RoleOverride::Presentational)
-                    .child(crate::theme::button_label("View Release…"))
-                    .tab_stop(false),
-            ),
-    );
+    if release.release_url.is_some() {
+        buttons = buttons.child(
+            // Probed wrapper for the a11y role/label — shrink-wraps the button so
+            // its bounds are an honest click target.
+            div()
+                .id("open-release-wrap")
+                .probe("updates/view-release", gpui::Role::Button, "View Release…")
+                .on_click(cx.listener(|this, _, _, cx| this.open_release_page(cx)))
+                .child(
+                    Button::new("open-release")
+                        .role(RoleOverride::Presentational)
+                        .child(crate::theme::button_label("View Release…"))
+                        .tab_stop(false),
+                ),
+        );
+    }
+    let summary = format!("Verified · {}", details.summary());
     col.child(buttons)
+        .child(
+            div()
+                .id("update-summary")
+                .probe("updates/verification", gpui::Role::Label, summary.clone())
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(summary)),
+        )
+        .child(render_chain(release, cx))
+        .child(render_sections(&details, Some(release), view, cx))
 }
 
-/// Who vouched for a verified release, in the order it lists them, and the
-/// workflow that built it. A release with no attestation never reaches this
-/// view, because it does not verify.
-fn attested_by_line(release: &VerifiedRelease) -> String {
-    let names: Vec<&str> = release.attestants.iter().map(|a| a.name.as_str()).collect();
-    format!(
-        "Attested by {} · built and signed by the release workflow · Rekor #{}",
-        names.join(", "),
-        release.rekor_log_index
+fn render_sections(
+    details: &UpdateDetails<'_>,
+    release: Option<&VerifiedRelease>,
+    view: &UpdatesView,
+    cx: &Context<UpdatesView>,
+) -> impl IntoElement {
+    v_flex().w_full().flex_none().children(
+        details
+            .sections(release)
+            .into_iter()
+            .map(|section| section.render(view, cx)),
     )
 }
 
-fn render_unverifiable(version: &str, reason: &str, cx: &gpui::App) -> impl IntoElement {
+fn render_reservations(details: &UpdateDetails<'_>, cx: &gpui::App) -> Option<impl IntoElement> {
+    let reservations = details.reservations();
+    if reservations.is_empty() {
+        return None;
+    }
+    let title = "An attestant withheld a claim";
+    Some(
+        v_flex()
+            .id("update-reservations")
+            .probe("updates/reservations", gpui::Role::Alert, title)
+            .w_full()
+            .gap_3()
+            .p_3()
+            .rounded_md()
+            .bg(cx.theme().danger.opacity(0.08))
+            .child(
+                div()
+                    .font_semibold()
+                    .text_color(cx.theme().danger)
+                    .child(title),
+            )
+            .children(
+                reservations
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, text)| selectable(format!("reservation/{i}"), text)),
+            ),
+    )
+}
+
+fn render_unverifiable(
+    version: &str,
+    reason: &str,
+    details: Option<&UpdateDetails<'_>>,
+    view: &UpdatesView,
+    cx: &Context<UpdatesView>,
+) -> impl IntoElement {
     // Hard, visible security state. Never silent, never a link to the
     // artifact.
     let theme = cx.theme();
@@ -543,68 +619,42 @@ fn render_unverifiable(version: &str, reason: &str, cx: &gpui::App) -> impl Into
                             "The release marked latest (v{version}) could not be verified."
                         ))),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.danger)
-                        .child(SharedString::from(reason.to_string())),
-                ),
         )
-        .child(div().text_sm().text_color(theme.muted_foreground).child(
-            "This may be a fake release or a compromised update channel. Eidola will \
-                     not link to it. This warning stays until a check finds a release that \
-                     verifies.",
+        .child(div().text_sm().child(
+            "Eidola has blocked this update. The release could be unsafe. Check the verification details before taking further action.",
         ))
+        .children(details.and_then(|d| render_reservations(d, cx)))
+        .child(Section::new("diagnostic", "Verification failure").row(reason).render(view, cx))
+        .children(details.map(|d| render_sections(d, None, view, cx)))
+}
+
+/// A refresh can replace the offered release between rendering and a
+/// click. Key both the control and its action to the evidence on screen.
+fn approval_for(release: &VerifiedRelease) -> (String, String) {
+    (release.version.clone(), release.manifest_sha256.clone())
 }
 
 fn render_claims_changed(
     release: &VerifiedRelease,
     comparison: &ClaimsComparison,
-    _view: &UpdatesView,
+    view: &UpdatesView,
     cx: &Context<UpdatesView>,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let matching = comparison.expected.len().saturating_sub(
-        comparison
-            .deltas
-            .iter()
-            .filter(|d| d.expected.is_some())
-            .count(),
-    );
-
-    let mut table = v_flex().w_full().text_xs().child(
-        h_flex()
-            .w_full()
-            .gap_2()
-            .pb_1()
-            .border_b_1()
-            .border_color(theme.border)
-            .text_color(theme.muted_foreground)
-            .child(div().flex_1().child("Claim"))
-            .child(div().flex_1().child("Expected"))
-            .child(div().flex_1().child("Attested")),
-    );
-    for delta in &comparison.deltas {
-        table = table.child(
-            h_flex()
-                .w_full()
-                .gap_2()
-                .py_1()
-                .border_b_1()
-                .border_color(theme.border)
-                .child(div().flex_1().child(SharedString::from(delta.key.clone())))
-                .child(div().flex_1().child(SharedString::from(
-                    delta.expected.clone().unwrap_or_else(|| "—".into()),
-                )))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_color(theme.danger)
-                        .child(SharedString::from(
-                            delta.attested.clone().unwrap_or_else(|| "absent".into()),
-                        )),
-                ),
+    let details = UpdateDetails::from_release(release);
+    let shown = approval_for(release);
+    let mut table = v_flex().w_full().gap_2().text_sm();
+    for (i, delta) in comparison.deltas.iter().enumerate() {
+        if details.explains(delta) {
+            continue;
+        }
+        let text = format!(
+            "{}\nExpected    {}\nAttested    {}",
+            delta.key,
+            delta.expected.as_deref().unwrap_or("absent"),
+            delta.attested.as_deref().unwrap_or("absent"),
         );
+        table = table.child(selectable(format!("difference/{i}"), text));
     }
 
     v_flex()
@@ -612,38 +662,29 @@ fn render_claims_changed(
         .py_4()
         .gap_3()
         .w_full()
-        .child(div().font_semibold().child(SharedString::from(format!(
-            "Release v{} verified — but its claims changed.",
-            release.version
-        ))))
-        .child(div().text_sm().text_color(theme.muted_foreground).child(
-            "The release is authentically signed, but what it attests differs from \
-                     what this build expects. Review the differences; nothing is treated as \
-                     an update unless you explicitly accept the change.",
+        .child(div().id("update-warning")
+            .probe("updates/review-warning", gpui::Role::Alert, "Review required")
+            .font_semibold().text_color(theme.danger)
+            .child(SharedString::from(format!("Review required for Eidola v{}", release.version))))
+        .child(div().text_sm().child(
+            "The signatures verified. Review the differences before allowing this update. Installation requires a separate action.",
         ))
+        .children(render_reservations(&details, cx))
         .child(render_chain(release, cx))
         .child(table)
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(format!(
-                    "{matching} of {} expected claims match.",
-                    comparison.expected.len()
-                ))),
-        )
+        .child(render_sections(&details, Some(release), view, cx))
         .child(
             h_flex().w_full().gap_2().child(
                 // Probed wrapper for the a11y role/label — shrink-wraps the
                 // button so its bounds are an honest click target.
                 div()
-                    .id("treat-as-update-wrap")
+                    .id(SharedString::from(format!("approve-{}-{}", shown.0, shown.1)))
                     .probe(
                         "updates/accept-claims",
                         gpui::Role::Button,
                         "Treat as Update",
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.accept_claims(cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.approve(&shown, cx)))
                     .child(
                         Button::new("treat-as-update")
                             .role(RoleOverride::Presentational)
