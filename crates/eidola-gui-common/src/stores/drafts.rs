@@ -861,6 +861,14 @@ impl DraftsStore {
         }
     }
 
+    /// Test seam: a read has returned and no refresh is still in flight.
+    #[doc(hidden)]
+    pub fn read_settled_for_test(&self, space_id: &str) -> bool {
+        self.spaces
+            .get(space_id)
+            .is_some_and(|s| s.read && s.loading.is_none())
+    }
+
     /// Test seam: stand the space's failure line up without a failing disk.
     #[doc(hidden)]
     pub fn fail_for_test(

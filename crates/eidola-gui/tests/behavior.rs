@@ -28713,8 +28713,15 @@ fn quitting_saves_what_is_unsaved(cx: &mut TestAppContext) {
 fn an_unsaved_draft_says_so_until_a_retry_succeeds(cx: &mut TestAppContext) {
     let (stores, _core, _backing, space) = participants_scene(cx);
     let (_window, view) = open_space(cx, &stores, Some(space.clone()));
-    wait_until(cx, "the space is read", |cx| {
-        view.read_with(cx, |v, _| v.draft_count_for_test() == 1)
+    // The empty composer can appear before the initial draft read returns.
+    // A late successful read would clear the failure we are about to inject.
+    let settled = |cx: &mut TestAppContext| {
+        stores
+            .drafts
+            .read_with(cx, |d, _| d.read_settled_for_test(&space))
+    };
+    wait_until(cx, "the space and its drafts are read", |cx| {
+        view.read_with(cx, |v, _| v.draft_count_for_test() == 1) && settled(cx)
     });
     let standing = |cx: &mut TestAppContext| stores.drafts.read_with(cx, |d, _| d.failure(&space));
     stores.drafts.update(cx, |d, cx| {
@@ -28722,8 +28729,13 @@ fn an_unsaved_draft_says_so_until_a_retry_succeeds(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(standing(cx).is_some());
-    stores.drafts.update(cx, |d, cx| d.retry(&space, cx));
-    wait_until(cx, "the retry reads them", |cx| standing(cx).is_none());
+    stores.drafts.update(cx, |d, cx| {
+        d.retry(&space, cx);
+        assert!(!d.read_settled_for_test(&space), "retry starts a read");
+    });
+    // retry clears the error immediately. Check again after the read returns.
+    wait_until(cx, "the retry reads them", settled);
+    assert!(standing(cx).is_none());
 }
 
 /// The space, with two posts by the person, open in two windows that have read
