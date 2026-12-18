@@ -61,7 +61,11 @@ pub struct Release {
 /// those who made it.
 pub fn identify(repo: &str, tag: &str, reproduced_manifest: Option<&Path>) -> Result<Release> {
     let version = tag_version(tag)?;
-    let manifest_bytes = crate::manifest::fetch_verified_manifest(repo, tag, reproduced_manifest)?;
+    // Resolve once. Check the certificate against the same commit that
+    // attestants sign and publication records in the release index.
+    let git_commit = crate::github::tag_commit(repo, tag)?;
+    let manifest_bytes =
+        crate::manifest::fetch_verified_manifest(repo, tag, &git_commit, reproduced_manifest)?;
     let fields = read_fields(&manifest_bytes)
         .with_context(|| format!("reading the release fields of {tag}'s artifact-manifest.json"))?;
     check_lineage(
@@ -71,7 +75,6 @@ pub fn identify(repo: &str, tag: &str, reproduced_manifest: Option<&Path>) -> Re
         &version,
         &fields,
     )?;
-    let git_commit = crate::github::tag_commit(repo, tag)?;
 
     if let Some(previous) = &fields.previous_release {
         check_predecessor(repo, previous)?;

@@ -568,7 +568,8 @@ pub struct AcceptedClaims {
 // Rule 3 refuses a release that names a pre-release version.
 // Rule 4 requires CI's signature to be a P-384 Fulcio leaf over SHA-384.
 // Rule 5 counts an attestant signature only as a P-384 + ML-DSA-87 pair.
-pub const VERDICT_RULES: u32 = 5;
+// Rule 6 requires a GitHub-hosted manifest signer at the release commit.
+pub const VERDICT_RULES: u32 = 6;
 
 /// Where installing the offered update stands, in this process.
 ///

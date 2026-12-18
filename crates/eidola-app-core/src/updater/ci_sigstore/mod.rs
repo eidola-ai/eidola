@@ -7,9 +7,10 @@
 //! - A Fulcio leaf certificate (Fulcio keyless, OIDC-bound) for an ECDSA
 //!   P-384 key; a leaf on any other curve is refused. The cert's SAN
 //!   extension records the GitHub Actions workflow URL + tag ref; the
-//!   issuer extension records the OIDC issuer. The verifier pins both.
-//! - The Fulcio chain (intermediate, root) so the leaf can be walked back
-//!   to Sigstore's pinned Fulcio CAs.
+//!   issuer extension records the OIDC issuer. The verifier pins both and
+//!   requires the signing job to run on GitHub-hosted infrastructure at
+//!   the commit named in the release. This says nothing about build jobs.
+//!   The issuer chain comes from the embedded trust root.
 //! - The raw ECDSA signature (over `sha384(manifest_bytes)`).
 //! - The matching Rekor `hashedrekord` entry — `canonicalizedBody` plus
 //!   `inclusionProof` and `inclusionPromise.signedEntryTimestamp` (the
@@ -49,8 +50,7 @@ mod rekor;
 /// Facts the verifier proves and the rest of the pipeline consumes.
 #[derive(Debug, Clone)]
 pub struct VerifiedCiSignature {
-    /// Sha256 of the manifest bytes — proved equal to what the bundle
-    /// claims and what the cert+signature commit to.
+    /// SHA-256 of the same manifest bytes whose SHA-384 signature verified.
     pub manifest_sha256: [u8; 32],
     /// The Fulcio cert's SAN URI — must match
     /// [`trust_root::EXPECTED_CI_IDENTITY_PATTERN`] (glob-matched).
@@ -58,6 +58,12 @@ pub struct VerifiedCiSignature {
     /// The OIDC issuer extension — must equal
     /// [`trust_root::EXPECTED_CI_ISSUER`].
     pub ci_issuer: String,
+    /// Source commit certified for the signing workflow.
+    pub source_repository_digest: String,
+    /// Environment of the manifest signing job, independent of the builders.
+    pub runner_environment: String,
+    /// Optional signing run URI from the certificate, for display only.
+    pub run_invocation_uri: Option<String>,
     /// Rekor log index for the verified entry. Surfaced to the UI so the
     /// user can independently look up the entry on rekor.sigstore.dev.
     pub rekor_log_index: u64,
@@ -71,6 +77,7 @@ pub fn verify_ci_signature(
     manifest_bytes: &[u8],
     bundle_bytes: &[u8],
     trust: &TrustedRoot,
+    expected_commit: &str,
 ) -> Result<VerifiedCiSignature, AppError> {
     verify_ci_signature_with(
         manifest_bytes,
@@ -78,12 +85,13 @@ pub fn verify_ci_signature(
         trust,
         trust_root::EXPECTED_CI_IDENTITY_PATTERN,
         trust_root::EXPECTED_CI_ISSUER,
+        expected_commit,
     )
 }
 
 /// Like [`verify_ci_signature`] but with an explicit identity pattern +
-/// issuer. Production callers pass the embedded pins (via
-/// [`verify_ci_signature`]); tests pass divergent pins to exercise the
+/// issuer. The expected commit comes from the release index or the tag
+/// resolved by the release tool. Tests pass divergent pins to exercise the
 /// wrong-identity rejection path against real signed fixtures. Every
 /// cryptographic stage (Fulcio chain, signature, Rekor SET + inclusion
 /// proof) runs identically in both cases.
@@ -93,6 +101,7 @@ pub fn verify_ci_signature_with(
     trust: &TrustedRoot,
     expected_identity_pattern: &str,
     expected_issuer: &str,
+    expected_commit: &str,
 ) -> Result<VerifiedCiSignature, AppError> {
     use sha2::{Digest, Sha256, Sha384};
 
@@ -297,6 +306,28 @@ pub fn verify_ci_signature_with(
         });
     }
 
+    // The tag can move. Require Fulcio's source commit to be the full git
+    // object ID the humans sign, even when two commits share a manifest.
+    let digest = &leaf_info.source_repository_digest;
+    if digest.len() != 40
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || !digest.eq_ignore_ascii_case(expected_commit)
+    {
+        return Err(AppError::Update {
+            message: format!(
+                "Fulcio Source Repository Digest `{digest}` does not match release commit `{expected_commit}`"
+            ),
+        });
+    }
+    if leaf_info.runner_environment != "github-hosted" {
+        return Err(AppError::Update {
+            message: format!(
+                "Fulcio Runner Environment `{}` is not `github-hosted` for the manifest signing job",
+                leaf_info.runner_environment
+            ),
+        });
+    }
+
     // 4 (signature over manifest hash).
     cert::verify_blob_signature(&leaf_info.spki_der, &manifest_sha384, &signature_bytes)?;
 
@@ -339,6 +370,9 @@ pub fn verify_ci_signature_with(
         manifest_sha256,
         ci_identity: leaf_info.san_uri,
         ci_issuer: leaf_info.oidc_issuer,
+        source_repository_digest: leaf_info.source_repository_digest,
+        runner_environment: leaf_info.runner_environment,
+        run_invocation_uri: leaf_info.run_invocation_uri,
         rekor_log_index: verified_rekor.log_index,
     })
 }
@@ -355,6 +389,8 @@ fn base64_std_decode(s: &str, field: &str) -> Result<Vec<u8>, AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const COMMIT: &str = "1234567890abcdef1234567890abcdef12345678";
 
     fn minimal_bundle(manifest_digest_b64: &str) -> Vec<u8> {
         format!(
@@ -405,9 +441,8 @@ mod tests {
         // verification, which then fails because our minimal_bundle has a
         // placeholder `AAA=` cert that isn't a valid Fulcio leaf. The
         // *useful* unit-testable structural-fail branches are covered by
-        // the rejects_* tests below; a full happy-path verification needs
-        // a real CI-signed fixture and lives in integration tests once we
-        // have a real `v*` tag.
+        // the rejects_* tests below. The real v0.1.1 release is covered by
+        // tests/ci_sigstore_fixture.rs.
         use base64::Engine;
         use sha2::{Digest, Sha384};
 
@@ -416,7 +451,7 @@ mod tests {
         let digest_b64 = base64::engine::general_purpose::STANDARD.encode(digest);
         let bundle = minimal_bundle(&digest_b64);
 
-        let err = verify_ci_signature(manifest, &bundle, &fake_trust()).unwrap_err();
+        let err = verify_ci_signature(manifest, &bundle, &fake_trust(), COMMIT).unwrap_err();
         // The error must be from the *crypto* layer (cert parse / chain
         // walk), not from the earlier structural checks — that proves the
         // pipeline got past structural validation.
@@ -430,8 +465,8 @@ mod tests {
     #[test]
     fn rejects_digest_mismatch() {
         let bundle = minimal_bundle(&"A".repeat(64));
-        let err =
-            verify_ci_signature(b"different manifest bytes", &bundle, &fake_trust()).unwrap_err();
+        let err = verify_ci_signature(b"different manifest bytes", &bundle, &fake_trust(), COMMIT)
+            .unwrap_err();
         assert!(format!("{err}").contains("does not match"), "got: {err}");
     }
 
@@ -444,7 +479,8 @@ mod tests {
         let bundle = String::from_utf8(minimal_bundle(&digest))
             .unwrap()
             .replace("SHA2_384", "SHA2_256");
-        let err = verify_ci_signature(manifest, bundle.as_bytes(), &fake_trust()).unwrap_err();
+        let err =
+            verify_ci_signature(manifest, bundle.as_bytes(), &fake_trust(), COMMIT).unwrap_err();
         assert!(
             format!("{err}").contains("expected `SHA2_384`"),
             "got: {err}"
@@ -458,7 +494,7 @@ mod tests {
             "verificationMaterial": { "tlogEntries": [] },
             "messageSignature": { "messageDigest": { "algorithm": "SHA2_256", "digest": "AAA=" }, "signature": "AAA=" }
         }"#.to_vec();
-        let err = verify_ci_signature(b"x", &bundle, &fake_trust()).unwrap_err();
+        let err = verify_ci_signature(b"x", &bundle, &fake_trust(), COMMIT).unwrap_err();
         assert!(format!("{err}").contains("mediaType"), "got: {err}");
     }
 
@@ -469,7 +505,7 @@ mod tests {
             "verificationMaterial": { "tlogEntries": [] }
         }"#
         .to_vec();
-        let err = verify_ci_signature(b"x", &bundle, &fake_trust()).unwrap_err();
+        let err = verify_ci_signature(b"x", &bundle, &fake_trust(), COMMIT).unwrap_err();
         assert!(format!("{err}").contains("messageSignature"), "got: {err}");
     }
 
@@ -500,7 +536,7 @@ mod tests {
         let digest = Sha384::digest(mfst);
         let b64 = base64::engine::general_purpose::STANDARD.encode(digest);
         let updated = bundle_str.replace("uoBfsmA2ZAchAYDOtCQpYJ70eRtX1upI6F1XHKgM4mE=", &b64);
-        let err = verify_ci_signature(mfst, updated.as_bytes(), &fake_trust()).unwrap_err();
+        let err = verify_ci_signature(mfst, updated.as_bytes(), &fake_trust(), COMMIT).unwrap_err();
         assert!(format!("{err}").contains("tlog entries"), "got: {err}");
     }
 }

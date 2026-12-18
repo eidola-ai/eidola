@@ -66,7 +66,7 @@ const FIXTURE_CI_IDENTITY_PATTERN: &str =
 const FIXTURE_TAG: &str = "v0.0.8";
 /// The commit v0.0.8 was released from, and the one before it, as the
 /// release and its attestation name them.
-const FIXTURE_COMMIT: &str = "bb7773fafbaa90d40e7c7634ff7f690b54dd9be9";
+const FIXTURE_COMMIT: &str = release_chain::CI_COMMIT;
 const FIXTURE_PREVIOUS_COMMIT: &str = "7ba323817820a04948ffc70e78955201c96c733f";
 /// The installed version: the release v0.0.8 follows, so the fixture
 /// release is the next one along its history.
@@ -670,6 +670,31 @@ async fn wrong_issuer_is_unverifiable() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_valid_manifest_signature_from_the_wrong_commit_or_signing_runner_is_unverifiable() {
+    use release_chain::{RUNNER, SOURCE};
+    for (commit, runner, reason) in [
+        (
+            "0000000000000000000000000000000000000000",
+            "github-hosted",
+            "Source Repository Digest",
+        ),
+        (FIXTURE_COMMIT, "self-hosted", "Runner Environment"),
+    ] {
+        let bundle = release_chain::ci_sign_with(
+            FIXTURE_MANIFEST,
+            FIXTURE_TAG,
+            &[(RUNNER, runner), (SOURCE, commit)],
+        );
+        let result = check_files(Files {
+            bundle: Some(bundle),
+            ..Files::genuine()
+        })
+        .await;
+        assert_unverifiable(&result, reason);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn authentic_manifest_under_wrong_tag_is_unverifiable() {
     // Replay attack: serve the genuine v0.0.8 manifest+bundle under a
     // v9.9.9 release. Signature verifies (it's authentic) but the Fulcio
@@ -747,8 +772,22 @@ async fn an_attestation_of_another_commit_is_unverifiable() {
     // genuine; what the attestant vouched for is not what this index claims.
     let server = MockServer::start().await;
     let mut index = release_json(&server.uri(), FIXTURE_TAG);
-    index["git_commit"] = "0".repeat(40).into();
-    mount_release_with(&server, FIXTURE_TAG, index, Files::genuine(), None).await;
+    let other = "0".repeat(40);
+    index["git_commit"] = other.clone().into();
+    // CI agrees with the index, so this exercises the independent human check.
+    let bundle = release_chain::ci_sign_with(
+        FIXTURE_MANIFEST,
+        FIXTURE_TAG,
+        &[
+            (release_chain::RUNNER, "github-hosted"),
+            (release_chain::SOURCE, &other),
+        ],
+    );
+    let files = Files {
+        bundle: Some(bundle),
+        ..Files::genuine()
+    };
+    mount_release_with(&server, FIXTURE_TAG, index, files, None).await;
 
     assert_unverifiable(&check(&server).await, "≠ release.git_commit");
 }
