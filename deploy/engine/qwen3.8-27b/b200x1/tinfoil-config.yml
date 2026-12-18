@@ -31,11 +31,11 @@
 # beside the guest's own (its kernel, the bounce buffers the GPU's copies
 # pass through, the driver).
 #
-# Platform release 0.15.9+gpu was rebuilt from source on 2026-12-16 and every
+# Platform release 0.15.10+gpu was rebuilt from source on 2026-12-18 and every
 # published file was byte-identical (docs/contributing/
 # rebuilding-platform-images.md). Rebuild again, and update this note, when
 # the version below changes.
-cvm-version: 0.15.9+gpu@sha256:f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c
+cvm-version: 0.15.10+gpu@sha256:4b6b1a48e8e73df360118e160909fc6388cbba2da6fc70e34af73aa0bf814bfb
 cpus: 24
 memory: 196608
 gpus: 1
