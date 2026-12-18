@@ -1,5 +1,9 @@
 # Migration SQL is compared byte for byte (the anchor by its digest)
 crates/eidola-schema/migrations/**/*.sql text eol=lf
 
+# The client embeds digests of these exact bytes.
+docs/privacy-guarantees.md text eol=lf
+releases/trust/attestant-labels.json text eol=lf
+
 # Server OpenAPI spec
 crates/eidola-server-gateway/openapi.json linguist-generated=true

@@ -255,6 +255,7 @@ ARG CARGO_PROFILE=release
 
 COPY crates/ ./crates/
 COPY releases/ ./releases/
+COPY --parents docs/privacy-guarantees.md ./
 COPY --parents models* ./
 
 RUN find crates/ -name '*.rs' -exec touch {} +

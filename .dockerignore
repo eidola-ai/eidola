@@ -6,11 +6,12 @@
 .dev-certs
 result
 result-*
-docs/
+docs/*
 target/
 **/target/
-# Markdown at any depth: no image build reads it.
+# Only the client builds need the exact privacy document they hash.
 **/*.md
+!docs/privacy-guarantees.md
 .buildx-cache
 
 # Local worktrees, checkpoints and host-only environment are not build inputs.

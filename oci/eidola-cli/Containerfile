@@ -72,6 +72,7 @@ COPY crates/ ./crates/
 # image's digest. The fetch stage doesn't need these (build scripts aren't
 # compiled with stub sources), so they're only required here at the real
 # build.
+COPY --parents docs/privacy-guarantees.md releases/trust/attestant-labels.json ./
 COPY --parents releases/trust/server-enclave.json releases/trust/trust-constants.json releases/trust/sigstore-trusted-root.json releases/trust/engine-enclaves.json releases/schema/attestation-templates.json ./
 # The model catalog, which `eidola-app-core/build.rs` also compiles in (the
 # same files the gateway serves from). A glob, so a tree without the

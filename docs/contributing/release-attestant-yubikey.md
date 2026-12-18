@@ -181,6 +181,8 @@ Keep the key file — and any backup of it — only on devices under your exclus
 
 Add an entry to `trusted_attestants` in `releases/trust/trust-constants.json` with the `spki` from Step 4 as `ecdsa_p384_spki` and the `ml_dsa_87_spki` from Step 5. `crates/eidola-app-core/build.rs` embeds that file at compile time, and clients reject any attestation not signed by both keys of one pinned entry.
 
+Add your display name and the lowercase SHA-256 fingerprint of your P-384 public key’s DER SubjectPublicKeyInfo to [the attestant roster](../../releases/trust/attestant-labels.json). A key rotation also requires updating this fingerprint.
+
 - **Rotating a key:** Replace your entry's pair in the same release (see [`releases/README.md`](../../releases/README.md#rotating-an-attestant-key)). For a new attestant, append an entry.
 
 If you kept `attestant-pub.pem` from Step 2, you can double-check `ecdsa_p384_spki` offline without touching the device: it is the PEM file's base64 body joined onto one line.
