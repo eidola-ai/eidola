@@ -1,0 +1,120 @@
+name: Review promotion
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize]
+
+concurrency:
+  group: promotion-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  review:
+    name: Review changes since GA
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'next'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      report: ${{ steps.codex.outputs.final-message }}
+    steps:
+      - name: Check OpenAI workload identity configuration
+        env:
+          PROVIDER: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          ACCOUNT: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
+        run: |
+          if [[ -z "$PROVIDER" || -z "$ACCOUNT" ]]; then
+            echo "::error::Configure OpenAI federation as described in docs/contributing/promotion-review.md"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the previous final release and upcoming notes
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 -I .github/scripts/promotion-review.py prepare > "$RUNNER_TEMP/promotion.md"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      # Run last. Only this job can exchange a GitHub identity for model access.
+      - name: Read-only promotion review
+        id: codex
+        uses: openai/codex-action@72a8252ca7bc8723ad872daa57b92783c378dc11 # v1.16
+        with:
+          github-oidc: 'true'
+          identity-provider-id: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}
+          service-account-id: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}
+          codex-version: '0.179.0'
+          permission-profile: ':read-only'
+          safety-strategy: drop-sudo
+          effort: high
+          prompt-file: ${{ runner.temp }}/promotion.md
+          output-schema-file: .github/reviews/promotion.schema.json
+
+  render:
+    name: Validate promotion report
+    needs: review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      payload: ${{ steps.render.outputs.payload }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - id: render
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPORT: ${{ needs.review.outputs.report }}
+        run: python3 -I .github/scripts/promotion-review.py render >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publish promotion review
+    needs: [review, render]
+    if: >-
+      always() && github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'next'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      # No checkout, credentials for the model, or evaluation of report text.
+      - name: Publish a new comment on this exact candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REVIEW: ${{ needs.review.result }}
+          RENDER: ${{ needs.render.result }}
+          PAYLOAD: ${{ needs.render.outputs.payload }}
+        run: |
+          set -euo pipefail
+          [[ "$REVIEW" == success && "$RENDER" == success && -n "$PAYLOAD" ]] || {
+            echo "::error::A complete promotion report is required."
+            exit 1
+          }
+          # Re-running just a failed publisher must not reuse a previous attempt's receipt.
+          jq -e --arg key "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" '.body | startswith("<!-- eidola-review " + $key + " ")' <<< "$PAYLOAD" >/dev/null || {
+            echo "::error::Re-run all jobs to publish this attempt."
+            exit 1
+          }
+          current=$(gh api "repos/$REPO/pulls/$PR" --jq 'select(.state == "open" and .base.ref == "main" and .head.ref == "next" and .head.repo.id == .base.repo.id) | .head.sha')
+          [[ "$current" == "$HEAD_SHA" ]] || { echo "::error::Promotion head changed"; exit 1; }
+          gh api --method POST "repos/$REPO/issues/$PR/comments" --input - --jq .html_url <<< "$PAYLOAD"
