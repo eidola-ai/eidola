@@ -46,6 +46,13 @@ mod oid {
     /// Fulcio's OIDC issuer extension (v2) — value is a DER Utf8String.
     pub const FULCIO_OIDC_ISSUER_V2: ObjectIdentifier =
         ObjectIdentifier::new_unwrap("1.3.6.1.4.1.57264.1.8");
+    // Fulcio's DER UTF8String extensions (sigstore/fulcio docs/oid-info.md).
+    pub const RUNNER_ENVIRONMENT: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.3.6.1.4.1.57264.1.11");
+    pub const SOURCE_REPOSITORY_DIGEST: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.3.6.1.4.1.57264.1.13");
+    pub const RUN_INVOCATION_URI: ObjectIdentifier =
+        ObjectIdentifier::new_unwrap("1.3.6.1.4.1.57264.1.21");
 }
 
 /// Information the rest of the pipeline needs from the leaf cert after a
@@ -59,6 +66,9 @@ pub struct LeafCertInfo {
     pub san_uri: String,
     /// OIDC issuer — exact-matched against `EXPECTED_CI_ISSUER`.
     pub oidc_issuer: String,
+    pub source_repository_digest: String,
+    pub runner_environment: String,
+    pub run_invocation_uri: Option<String>,
     /// Cert validity window — passed downstream so Rekor's `integratedTime`
     /// can be checked against it.
     pub not_before: u64,
@@ -132,6 +142,14 @@ pub fn verify_chain_and_extract(
         spki_der,
         san_uri,
         oidc_issuer,
+        source_repository_digest: fulcio_text(
+            &leaf,
+            oid::SOURCE_REPOSITORY_DIGEST,
+            "Source Repository Digest",
+        )?,
+        runner_environment: fulcio_text(&leaf, oid::RUNNER_ENVIRONMENT, "Runner Environment")?,
+        // Optional display evidence. Ignore absent, repeated or undecodable extensions.
+        run_invocation_uri: fulcio_text(&leaf, oid::RUN_INVOCATION_URI, "Run Invocation URI").ok(),
         not_before,
         not_after,
     })
@@ -297,6 +315,31 @@ fn extract_san_uri(cert: &Certificate) -> Result<String, AppError> {
     Err(AppError::Update {
         message: "leaf cert has no SubjectAltName extension".into(),
     })
+}
+
+/// Read exactly one DER UTF8String for the requested Fulcio OID. In particular
+/// the workflow digest and legacy GitHub SHA cannot stand in for the source.
+fn fulcio_text(cert: &Certificate, oid: ObjectIdentifier, label: &str) -> Result<String, AppError> {
+    let mut matching = cert
+        .tbs_certificate
+        .extensions
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .filter(|ext| ext.extn_id == oid);
+    let ext = matching.next().ok_or_else(|| AppError::Update {
+        message: format!("leaf cert has no Fulcio {label} extension ({oid})"),
+    })?;
+    if matching.next().is_some() {
+        return Err(AppError::Update {
+            message: format!("leaf cert repeats Fulcio {label} extension ({oid})"),
+        });
+    }
+    Utf8StringRef::from_der(ext.extn_value.as_bytes())
+        .map(|s| s.as_str().to_owned())
+        .map_err(|e| AppError::Update {
+            message: format!("parsing Fulcio {label} extension: {e}"),
+        })
 }
 
 fn extract_oidc_issuer(cert: &Certificate) -> Result<String, AppError> {

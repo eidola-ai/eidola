@@ -5,6 +5,7 @@
 //! - v0.0.8's captured bundle, from the public Fulcio and Rekor: a P-256
 //!   leaf signing SHA-256, which this build refuses, at its digest and (with
 //!   the digest relabelled) at its curve, after the real Fulcio chain walk.
+//! - v0.1.1's public bundle including the signing run, source and runner.
 //! - A synthetic bundle in the shape the signing workflow now asks cosign
 //!   for (P-384 leaf, SHA-384) from a local CA and log, which verifies.
 //!
@@ -32,6 +33,7 @@ fn the_v0_0_8_bundle_is_refused_for_signing_sha256() {
         &trust,
         V0_0_8_IDENTITY_PATTERN,
         "https://token.actions.githubusercontent.com",
+        release_chain::CI_COMMIT,
     )
     .expect_err("a SHA-256 CI signature must be refused");
     assert!(err.to_string().contains("expected `SHA2_384`"), "{err}");
@@ -56,12 +58,75 @@ fn a_real_p256_fulcio_leaf_is_refused_for_its_curve() {
         &trust,
         V0_0_8_IDENTITY_PATTERN,
         "https://token.actions.githubusercontent.com",
+        release_chain::CI_COMMIT,
     )
     .expect_err("a P-256 leaf must be refused");
     assert!(
         err.to_string().contains("leaf cert key is ECDSA P-256"),
         "{err}"
     );
+}
+
+/// Release assets captured from github.com/eidola-ai/eidola/releases/tag/v0.1.1.
+#[test]
+fn published_manifest_has_the_certified_commit_and_signing_run() {
+    let manifest = include_bytes!("fixtures/v0.1.1/artifact-manifest.json");
+    let bundle = include_bytes!("fixtures/v0.1.1/artifact-manifest.json.sigstore");
+    let commit = "e46bd4e59988d5891222513bff465f05159a19b8";
+    let trust = trust::load().unwrap();
+    let verified = ci_sigstore::verify_ci_signature(manifest, bundle, &trust, commit).unwrap();
+    assert_eq!(verified.source_repository_digest, commit);
+    assert_eq!(verified.runner_environment, "github-hosted");
+    assert_eq!(
+        verified.run_invocation_uri.as_deref(),
+        Some("https://github.com/eidola-ai/eidola/actions/runs/49702617402/attempts/1")
+    );
+    let err = ci_sigstore::verify_ci_signature(manifest, bundle, &trust, release_chain::CI_COMMIT)
+        .expect_err("the same signed manifest must not authenticate another commit");
+    assert!(
+        err.to_string().contains("Source Repository Digest"),
+        "{err}"
+    );
+}
+
+#[test]
+fn signing_context_must_be_complete_and_unambiguous() {
+    use release_chain::{CI_COMMIT, RUNNER, SOURCE};
+    let source = (SOURCE, CI_COMMIT);
+    let hosted = (RUNNER, "github-hosted");
+    // A workflow SHA is a different claim, even when it happens to match.
+    let workflow = (
+        const_oid::ObjectIdentifier::new_unwrap("1.3.6.1.4.1.57264.1.10"),
+        CI_COMMIT,
+    );
+    for (context, reason) in [
+        (vec![hosted, workflow], "no Fulcio Source Repository Digest"),
+        (vec![source], "no Fulcio Runner Environment"),
+        (
+            vec![hosted, source, source],
+            "repeats Fulcio Source Repository Digest",
+        ),
+        (
+            vec![source, hosted, (RUNNER, "self-hosted")],
+            "repeats Fulcio Runner Environment",
+        ),
+        (
+            vec![source, (RUNNER, "GitHub-hosted")],
+            "is not `github-hosted`",
+        ),
+    ] {
+        let bundle = release_chain::ci_sign_with(MANIFEST, "v0.0.8", &context);
+        let err = ci_sigstore::verify_ci_signature_with(
+            MANIFEST,
+            &bundle,
+            &local_trust(),
+            V0_0_8_IDENTITY_PATTERN,
+            release_chain::CI_ISSUER,
+            CI_COMMIT,
+        )
+        .expect_err("refuse a missing, ambiguous or mismatched signing context");
+        assert!(err.to_string().contains(reason), "{err}");
+    }
 }
 
 /// The embedded trust root with the local Fulcio CA and log added.
@@ -104,9 +169,12 @@ fn a_p384_leaf_signing_sha384_verifies() {
         &local_trust(),
         V0_0_8_IDENTITY_PATTERN,
         "https://token.actions.githubusercontent.com",
+        release_chain::CI_COMMIT,
     )
     .expect("a P-384/SHA-384 CI signature verifies");
     assert_eq!(verified.ci_identity, release_chain::ci_identity("v0.0.8"));
+    // A run link is display evidence, never a requirement for acceptance.
+    assert!(verified.run_invocation_uri.is_none());
     assert_eq!(
         verified.manifest_sha256,
         <[u8; 32]>::from(<sha2::Sha256 as sha2::Digest>::digest(MANIFEST))
@@ -114,8 +182,13 @@ fn a_p384_leaf_signing_sha384_verifies() {
 
     // The embedded pin names the dedicated signing workflow, so the same
     // signature under the retired workflow's identity does not satisfy it.
-    let err = ci_sigstore::verify_ci_signature(MANIFEST, &bundle, &local_trust())
-        .expect_err("a tinfoil-build.yml signature must not satisfy the embedded pin");
+    let err = ci_sigstore::verify_ci_signature(
+        MANIFEST,
+        &bundle,
+        &local_trust(),
+        release_chain::CI_COMMIT,
+    )
+    .expect_err("a tinfoil-build.yml signature must not satisfy the embedded pin");
     assert!(
         err.to_string()
             .contains("not from the pinned release identity"),

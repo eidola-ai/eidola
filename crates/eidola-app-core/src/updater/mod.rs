@@ -1097,6 +1097,7 @@ async fn authenticate_release(
         &trust,
         &pins.ci_identity_pattern,
         &pins.ci_issuer,
+        &release.git_commit,
     )?;
 
     // The Fulcio SAN ends in `@refs/tags/<tag>`. Requiring that tag to be
