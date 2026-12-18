@@ -24,11 +24,12 @@ pub fn run(args: Args) -> Result<()> {
     println!();
     match &release.fields.previous_release {
         Some(previous) => println!(
-            "Review the source diff these commits bound, then attest:\n  git diff {}..{}",
+            "Before signing, make sure your review of the changes supports the claims you make.\n\
+             To inspect the changes between releases, run this command.\n  git diff {}..{}",
             previous.git_commit, release.git_commit
         ),
         None => println!(
-            "{} has no previous release; review its source, then attest.",
+            "{} has no previous release. Review its source before signing.",
             release.tag
         ),
     }

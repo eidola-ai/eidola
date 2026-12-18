@@ -60,8 +60,7 @@ pub const STANDALONE_CLAIMS: &[&str] = &[
     "signing_freely",
 ];
 
-/// Claims that speak of the previous release, or rest on the review of the
-/// diff from it ("based on the review described above").
+/// Claims that refer to the previous release or rely on reviewing the changes since it.
 pub const PREVIOUS_RELEASE_CLAIMS: &[&str] = &[
     "code_delivers_guarantees",
     "diff_reviewed",
@@ -215,6 +214,33 @@ mod tests {
         let mut m = BTreeMap::new();
         m.insert("attestation", attestation);
         m
+    }
+
+    /// The review is about exactly the two commits identified by the release.
+    /// A template edit must preserve both substitutions and both checks.
+    #[test]
+    fn review_binds_both_release_commits() {
+        let templates = load_from_str(include_str!(
+            "../../../releases/schema/attestation-templates.json"
+        ))
+        .unwrap();
+        let claim = &templates.claims["diff_reviewed"];
+        let attestation = json!({
+            "previous_release_git_commit": "earlier",
+            "git_commit": "later",
+        });
+        let (prose, _) = render(
+            &claim.template,
+            &claim.sources,
+            &BTreeMap::from([("attestation", &attestation)]),
+        )
+        .unwrap();
+        assert!(prose.contains("from git commit earlier to git commit later"));
+        assert_eq!(
+            claim.cross_checks["previous_release_git_commit"],
+            "release.previous_release.git_commit"
+        );
+        assert_eq!(claim.cross_checks["git_commit"], "release.git_commit");
     }
 
     #[test]

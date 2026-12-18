@@ -130,6 +130,9 @@ The pin today is `https://github.com/eidola-ai/eidola/.github/workflows/sign-rel
 
 ### Changing attestation templates
 
+> [!IMPORTANT]
+> The move from v0.1.1's personal inspection of the full diff and item-by-item review to [attestant-directed review](../docs/releases.md#what-constitutes-human-review) weakens a procedural guarantee. The new rules count only complete attestations toward the threshold and allow other signers to withhold claims. §6.7 allows prior user authorization and drops the promise to list every skipped version on the approval screen. The ordinary rotation below cannot authorize this transition. Disclose these changes in the release notes and withhold `privacy_guarantees_not_weakened`. The v0.1.1 tool requires that claim and cannot publish this transition as a normal update. Users must opt in with a fresh installation.
+
 Templates are pinned by embedding: each installed client re-renders every claim from *its own* copy of `schema/attestation-templates.json` and rejects any character mismatch, so the copy that matters for release N is the one committed at release N−1, which is the one compiled into the release tool that attests N:
 
 1. Edit `schema/attestation-templates.json` — claim prose, adding or removing claims. `schema_version` stays put; it versions the file *format*, not the claim text.

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "attestant_statement_template": {
-    "template": "I, {name}, holder of the private key with fingerprint sha256:{key_fingerprint_sha256}, affirm under penalty of perjury under the laws of the jurisdiction of {jurisdiction} that the following claims are true and correct to the best of my knowledge.",
+    "template": "I, {name}, holder of the private key with fingerprint sha256:{key_fingerprint_sha256}, affirm under penalty of perjury under the laws of the jurisdiction of {jurisdiction} that the claims I make in this attestation are true and correct to the best of my knowledge.",
     "sources": {
       "name": "attestation.attestant.name",
       "key_fingerprint_sha256": "attestation.attestant.key_fingerprint_sha256",
@@ -30,7 +30,7 @@
       "cross_checks": {}
     },
     "manifest_reproduced": {
-      "template": "I have personally reproduced artifact-manifest.json (sha256 {artifact_manifest_sha256}) from git commit {git_commit} on hardware under my exclusive physical control, and confirmed bit-for-bit equality with the CI-produced manifest.",
+      "template": "I have personally reproduced artifact-manifest.json (sha256 {artifact_manifest_sha256}) from git commit {git_commit} on hardware under my exclusive physical control, and confirmed bit-for-bit equality with the published manifest.",
       "sources": {
         "artifact_manifest_sha256": "attestation.artifact_manifest_sha256",
         "git_commit": "attestation.git_commit"
@@ -40,7 +40,7 @@
       }
     },
     "diff_reviewed": {
-      "template": "I have personally inspected the source-level diff between git commit {previous_release_git_commit} (the prior release) and git commit {git_commit} (this release).",
+      "template": "I have reviewed the changes from git commit {previous_release_git_commit} to git commit {git_commit} in sufficient detail to support the claims I make in this attestation.",
       "sources": {
         "previous_release_git_commit": "attestation.previous_release_git_commit",
         "git_commit": "attestation.git_commit"
@@ -58,14 +58,14 @@
       "cross_checks": {}
     },
     "code_delivers_guarantees": {
-      "template": "Based on the review described above, I am not aware of any change in this release that causes the code to fail to deliver the privacy and security guarantees stated in docs/privacy-guarantees.md (sha256 {privacy_guarantees_doc_sha256}).",
+      "template": "Based on my review of the changes in this release, I am not aware of any change in this release that causes the code to fail to deliver the privacy and security guarantees stated in docs/privacy-guarantees.md (sha256 {privacy_guarantees_doc_sha256}).",
       "sources": {
         "privacy_guarantees_doc_sha256": "attestation.privacy_guarantees_doc_sha256"
       },
       "cross_checks": {}
     },
     "no_known_backdoor": {
-      "template": "Based on the review described above, I am not aware of any backdoor, covert surveillance mechanism, or data path in this release that transmits user data to any party in a manner not described in docs/privacy-guarantees.md or the user-facing documentation it references.",
+      "template": "Based on my review of the changes in this release, I am not aware of any backdoor, covert surveillance mechanism, or data path in this release that transmits user data to any party in a manner not described in docs/privacy-guarantees.md or the user-facing documentation it references.",
       "sources": {},
       "cross_checks": {}
     }
