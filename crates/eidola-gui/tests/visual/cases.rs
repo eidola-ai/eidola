@@ -650,7 +650,7 @@ fn register_updates(s: &mut Snapshots) {
         }
     }
 
-    let sz = size(px(480.), px(360.));
+    let sz = size(px(520.), px(520.));
 
     s.add("updates_checking", sz, |window, cx| {
         let core = updates_stores(cx, |c| c.update_checking = true);
@@ -700,7 +700,7 @@ fn register_updates(s: &mut Snapshots) {
 
     s.add(
         "updates_claims_changed",
-        size(px(480.), px(440.)),
+        size(px(520.), px(520.)),
         move |window, cx| {
             let core = updates_stores(cx, |c| {
                 c.update_check = Some(snapshot(UpdateCheckResult::ClaimsChanged {

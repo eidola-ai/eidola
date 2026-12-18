@@ -1208,7 +1208,7 @@ fn open_library_window(cx: &mut App, saved: Option<&OpenWindow>) {
 /// Updates…", standard macOS placement under "About Eidola").
 fn open_updates_window(cx: &mut App) {
     let stores = cx.global::<AppGlobal>().stores.clone();
-    let bounds = centered_window_bounds(cx, 480., 360.);
+    let bounds = centered_window_bounds(cx, 520., 520.);
     let opts = base_window_options(cx, bounds, 420., 300.);
 
     let handle = cx.open_window(opts, |window, cx| {

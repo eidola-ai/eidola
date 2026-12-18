@@ -507,6 +507,7 @@ impl VerifiedRelease {
 /// also returns this on insufficient complete claims, without an install path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseReview {
+    pub ci: ManifestSignature,
     pub attestations: Vec<crate::updater::VerifiedAttestation>,
     pub required: u32,
     pub eligible: Vec<String>,
@@ -516,6 +517,19 @@ pub struct ReleaseReview {
     pub previous_commit: Option<String>,
     /// SHA-256 of the exact signed release statement including the inventory.
     pub digest: String,
+}
+
+/// Verified signing context. A manifest signature says nothing about
+/// which machine built the artifacts or whether CI reproduced them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestSignature {
+    pub identity: String,
+    pub issuer: String,
+    pub source_commit: String,
+    pub environment: String,
+    pub invocation: Option<String>,
+    pub rekor_log_index: u64,
+    pub manifest_sha256: String,
 }
 
 impl ReleaseReview {
@@ -624,7 +638,8 @@ pub struct AcceptedClaims {
 // Rule 4 requires CI's signature to be a P-384 Fulcio leaf over SHA-384.
 // Rule 5 counts an attestant signature only as a P-384 + ML-DSA-87 pair.
 // Rule 6 requires a GitHub-hosted manifest signer at the release commit.
-pub const VERDICT_RULES: u32 = 6;
+// Rule 7 authenticates the inventory and binds consent to its statement.
+pub const VERDICT_RULES: u32 = 7;
 
 /// Where installing the offered update stands, in this process.
 ///

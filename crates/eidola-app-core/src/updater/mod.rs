@@ -1330,6 +1330,15 @@ async fn authenticate_release(
             let mut release_signers: Vec<_> = signers.into_iter().collect();
             release_signers.sort();
             review = Some(Box::new(crate::updates::ReleaseReview {
+                ci: crate::updates::ManifestSignature {
+                    identity: verified_ci.ci_identity.clone(),
+                    issuer: verified_ci.ci_issuer,
+                    source_commit: verified_ci.source_repository_digest,
+                    environment: verified_ci.runner_environment,
+                    invocation: verified_ci.run_invocation_uri,
+                    rekor_log_index: verified_ci.rekor_log_index,
+                    manifest_sha256: manifest_sha256_hex.clone(),
+                },
                 attestations: verified_attestations.clone(),
                 eligible: pins
                     .trusted_attestants
