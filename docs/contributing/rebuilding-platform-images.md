@@ -19,6 +19,7 @@ Every `cvmimage` release rebuilt so far, with the SHA-256 of its CPU release man
 
 | Release | Rebuilt | CPU manifest SHA-256 | GPU manifest SHA-256 | Result |
 | --- | --- | --- | --- | --- |
+| v0.15.10 | 2026-12-18 | `ececdb1489253d0142cc7719f6efa7d5498df10c25dc829f526e2fb409bf410a` | `4b6b1a48e8e73df360118e160909fc6388cbba2da6fc70e34af73aa0bf814bfb` | every file byte-identical |
 | v0.15.9 | 2026-12-16 | `fd61671855b4ef092e30ed08f80e6e9a6eb91cf9366f12613d58a5392290c164` | `f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c` | every file byte-identical |
 | v0.15.8 | 2026-12-13 | `d1855b33bd0c386abe61693a579f19ecdbada2f052bfa9ebc0cd116b5005f9f4` | `5f328fdbb69cb1430e15bcc0f4ca11ecffd9afd85301fe27691a147b81511883` | every file byte-identical |
 | v0.15.6 | 2026-12-04 | `4cd5668429c44a411c7d5386f3ab02da41c058254c45565421328cb19cbaa72d` | `7fa7abc415cfddbeb6b88a9f9746212fc97cb6d091bc492b00f2e996e5382c11` | every file byte-identical |
@@ -84,30 +85,30 @@ The updater checks the comparison again, vendors both manifests, appends the fou
 
 **Checked separately:** Sigstore build-provenance attestations on the release files are verified by `scripts/artifact-manifest.sh --verify-attestations`, and `measure-enclave`'s known-answer tests verify that Eidola's independent measurement calculation reproduces all four launch digests from the IGVM images.
 
-## Last rebuild log for v0.15.9 (2026-12-16)
+## Last rebuild log for v0.15.10 (2026-12-18)
 
 All 17 published files and the checksum file itself reproduced byte for byte.
 
-- [Source commit `b795b9b3579bee3b85eb0ea6d3ae31506c0a6b9a`](https://github.com/tinfoilsh/cvmimage/commit/b795b9b3579bee3b85eb0ea6d3ae31506c0a6b9a)
-- [Release checksums](https://github.com/tinfoilsh/cvmimage/releases/download/v0.15.9/tinfoil-inference-v0.15.9-checksums.sha256) with SHA-256 `1d31f5da00b40bc05a42235ea7661872eaeb5a17130a06f1d9e099163d8ade75`
-- [GitHub Actions rebuild](https://github.com/eidola-ai/eidola/actions/runs/49884674166/attempts/1) on Linux x86-64
+- [Source commit `c76a36d71ada2b8cb68d599998e600aaea731bde`](https://github.com/tinfoilsh/cvmimage/commit/c76a36d71ada2b8cb68d599998e600aaea731bde)
+- [Release checksums](https://github.com/tinfoilsh/cvmimage/releases/download/v0.15.10/tinfoil-inference-v0.15.10-checksums.sha256) with SHA-256 `7be8767f2665a086a24107cebd33db57ecce06a8024f0167c1f39f700a6a376e`
+- [GitHub Actions rebuild](https://github.com/eidola-ai/eidola/actions/runs/50330271339/attempts/1) on Linux x86-64
 
 | Artifact | SHA-256 (published and rebuilt) |
 | --- | --- |
-| `cvmc-v0.15.9` | `c4d5f08db18d1e3a8bd897c9ea01e4bfbb2808cb550c435ac88e70658265f95c` |
-| `tinfoil-inference-v0.15.9+gpu-manifest.json` | `f027ce7ed11fab97a5ca7bb58ed1398f8b02f519f02af03d92dd2f0e45c0943c` |
-| `tinfoil-inference-v0.15.9+gpu.initrd` | `a911d202298dea84397bfa45846cf55bf38fe426df784ec9f252380a4f284c7e` |
-| `tinfoil-inference-v0.15.9+gpu.raw` | `4b951d00510c8db198c6243d9571649c9fded426637ba6c6bfa5afd95b3be558` |
-| `tinfoil-inference-v0.15.9+gpu.vmlinuz` | `5c7a6d22ef0dd00fe550b5974aef136a0ab78836b6dbb884a724470b1ce3b53d` |
-| `tinfoil-inference-v0.15.9-manifest.json` | `fd61671855b4ef092e30ed08f80e6e9a6eb91cf9366f12613d58a5392290c164` |
-| `tinfoil-inference-v0.15.9.initrd` | `a911d202298dea84397bfa45846cf55bf38fe426df784ec9f252380a4f284c7e` |
-| `tinfoil-inference-v0.15.9.raw` | `0d485fcf59f51778893a60210f947eaf7e5da9fba536dd827d2fd02ebd8ba66f` |
-| `tinfoil-inference-v0.15.9.vmlinuz` | `0832496525e20437be2d02674af3720f1cf14299f04a920e28c489f00fbca3a7` |
-| `tinfoil-snp-v0.15.9+gpu.igvm` | `e933f36b8f5d29828965d3ada32c82cccdf070339d090cf03074c655d4ececf1` |
-| `tinfoil-snp-v0.15.9+gpu.igvm.manifest.json` | `5541b7d5bd0fd53f151a3238ef59920a26e5f599a1cfe0b102a0f9bd0894f4c8` |
-| `tinfoil-snp-v0.15.9.igvm` | `9e41ae3ad62a84d8a9332954fe3d82dc6178d2cbb06aeb7b585f8cae1b9355ac` |
-| `tinfoil-snp-v0.15.9.igvm.manifest.json` | `cc8dc6bc373942e6c59437a3fc02e302d3e679c909d0f9020364e7dae15b634b` |
-| `tinfoil-tdx-v0.15.9+gpu.igvm` | `b0a8126a4f6bdacf367aba7c5706f305e5f1e1b7c38c9fde8c1bfd8fa3a856c1` |
-| `tinfoil-tdx-v0.15.9+gpu.igvm.manifest.json` | `80b5097cdf54a22ef8ef04075d724f33e24438688fb36fb6408ef7251b645581` |
-| `tinfoil-tdx-v0.15.9.igvm` | `a2e7fb24d48076b78a29f582bd9d7a876c7d518173c5fe50a42ca12abacfa3cf` |
-| `tinfoil-tdx-v0.15.9.igvm.manifest.json` | `0d774b24762783d6933afd792458771089e43c7d587719411ae85912a667632c` |
+| `cvmc-v0.15.10` | `c4d5f08db18d1e3a8bd897c9ea01e4bfbb2808cb550c435ac88e70658265f95c` |
+| `tinfoil-inference-v0.15.10+gpu-manifest.json` | `4b6b1a48e8e73df360118e160909fc6388cbba2da6fc70e34af73aa0bf814bfb` |
+| `tinfoil-inference-v0.15.10+gpu.initrd` | `a911d202298dea84397bfa45846cf55bf38fe426df784ec9f252380a4f284c7e` |
+| `tinfoil-inference-v0.15.10+gpu.raw` | `00af679b84e788a14f437b1909df348fe07420bb166917bed9ae516d167455fc` |
+| `tinfoil-inference-v0.15.10+gpu.vmlinuz` | `5c7a6d22ef0dd00fe550b5974aef136a0ab78836b6dbb884a724470b1ce3b53d` |
+| `tinfoil-inference-v0.15.10-manifest.json` | `ececdb1489253d0142cc7719f6efa7d5498df10c25dc829f526e2fb409bf410a` |
+| `tinfoil-inference-v0.15.10.initrd` | `a911d202298dea84397bfa45846cf55bf38fe426df784ec9f252380a4f284c7e` |
+| `tinfoil-inference-v0.15.10.raw` | `48b99a5befa812fec0a1a54a2466f61d0554fc5f07d5758aeb900d9ac1a3112b` |
+| `tinfoil-inference-v0.15.10.vmlinuz` | `0832496525e20437be2d02674af3720f1cf14299f04a920e28c489f00fbca3a7` |
+| `tinfoil-snp-v0.15.10+gpu.igvm` | `611ea1356eee69f39c173f8c6ef333164e3997fcc11822bca3e74b8fdf327a9c` |
+| `tinfoil-snp-v0.15.10+gpu.igvm.manifest.json` | `f0eff35ac2a56f4212112310342d7caa9b509068ee2b157934cc4a54d68655b2` |
+| `tinfoil-snp-v0.15.10.igvm` | `e65247acd0f06e21b050a2ba01e7f1a191715a558e579e08850679fa12d4032b` |
+| `tinfoil-snp-v0.15.10.igvm.manifest.json` | `ff7f444f3968648531e7ea0127b4a9650401bcfd82cf80fbc798a1f91d1d136a` |
+| `tinfoil-tdx-v0.15.10+gpu.igvm` | `ecfa764cafdf406293d4dce3a869c244c16cf6d93d196f893599a492b75bf8ed` |
+| `tinfoil-tdx-v0.15.10+gpu.igvm.manifest.json` | `532f9beb008f0ea7b564d7502270324a8c255612c54a52358ac1d6370a2b5bcd` |
+| `tinfoil-tdx-v0.15.10.igvm` | `b953c0c592add8fdd2fffedac653c1b4a2ab01188b98230c744e09db5eb6e297` |
+| `tinfoil-tdx-v0.15.10.igvm.manifest.json` | `ae87d03e9beec6ea18b061c2bec99102603ac84fef67113620cff00425dd2960` |
