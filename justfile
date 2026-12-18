@@ -367,6 +367,7 @@ check:
     ./scripts/test-require-needs-success.sh
     ./scripts/artifact-manifest.sh check-complete
     ./scripts/test-release-assets.sh
+    python3 -I scripts/test-release-notes.py
     ./scripts/test-manifest-schema-flip.sh
     python3 -I scripts/test-manifest-client-jobs.py
     ./scripts/test-check-signing-identity.sh
