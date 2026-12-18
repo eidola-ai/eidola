@@ -455,7 +455,7 @@ fn verify_attestation_content(
             message: format!("parsing attestation JSON: {e}"),
         })?;
     let prose: AttestationProse =
-        serde_json::from_value(attestation.clone()).map_err(|e| AppError::Update {
+        serde_json::from_slice(attestation_bytes).map_err(|e| AppError::Update {
             message: format!("attestation JSON does not match schema: {e}"),
         })?;
 
@@ -563,6 +563,7 @@ fn verify_attestation_content(
     // predecessor before verifying it (`check_continuity`), so only
     // `release-tool publish` reaches the first-release case.
     let first_release = release.previous_release.is_none();
+    let mut withheld = Vec::new();
     let mut verified_claims: Vec<VerifiedClaim> = Vec::with_capacity(templates.claims.len());
     for (claim_id, claim_template) in &templates.claims {
         if first_release {
@@ -595,6 +596,31 @@ fn verify_attestation_content(
                 message: format!("rendering claim `{claim_id}`: {e}"),
             })?;
 
+        let signed_claim = match signed_claim {
+            SignedClaim::Affirmed(affirmed) => affirmed,
+            SignedClaim::Withheld { explanation } => {
+                if prose.schema_version != eidola_attestation::update_policy::ATTESTATION_SCHEMA
+                    || release.schema_version != eidola_attestation::update_policy::RELEASE_SCHEMA
+                {
+                    return Err(AppError::Update {
+                        message: format!(
+                            "withheld claim `{claim_id}` requires the signed inventory schema"
+                        ),
+                    });
+                }
+                eidola_attestation::update_policy::check_text(explanation, 2048).map_err(|e| {
+                    AppError::Update {
+                        message: format!("invalid explanation for `{claim_id}`: {e}"),
+                    }
+                })?;
+                withheld.push(super::WithheldClaim {
+                    claim_id: claim_id.clone(),
+                    statement: rendered,
+                    explanation: explanation.clone(),
+                });
+                continue;
+            }
+        };
         if rendered != signed_claim.statement {
             return Err(AppError::Update {
                 message: format!("signed claim `{claim_id}` does not equal its rendered template"),
@@ -664,6 +690,23 @@ fn verify_attestation_content(
         });
     }
 
+    if verified_claims.is_empty() {
+        return Err(AppError::Update {
+            message: "attestation affirms no claims".into(),
+        });
+    }
+    if withheld.iter().any(|c| c.claim_id == "diff_reviewed")
+        && verified_claims.iter().any(|c| {
+            matches!(
+                c.claim_id.as_str(),
+                "code_delivers_guarantees" | "no_known_backdoor"
+            )
+        })
+    {
+        return Err(AppError::Update {
+            message: "claims based on a withheld review cannot be affirmed".into(),
+        });
+    }
     // Sanity: attestation can't carry extra claims the template doesn't
     // know about — that's a coerced-extra-claim attack surface.
     for claim_id in prose.claims.keys() {
@@ -687,6 +730,8 @@ fn verify_attestation_content(
         attested_at: prose.attested_at,
         attestant_statement: prose.attestant_statement,
         claims: verified_claims,
+        withheld,
+        privacy_guarantees_doc_sha256: prose.privacy_guarantees_doc_sha256,
     })
 }
 
@@ -705,17 +750,40 @@ struct AttestationProse {
     /// Surfaced on [`VerifiedAttestation`] so the updater can bind the
     /// attested hash to the manifest it actually fetched.
     artifact_manifest_sha256: String,
-    /// Consumed by template rendering through the raw JSON roots rather
-    /// than through this struct; modeled here so `deny_unknown_fields`
-    /// accepts the documents release-tool emits. Not re-derivable by the
-    /// client (the doc lives at the release commit, which the updater
-    /// does not fetch).
-    #[allow(dead_code)]
+    /// Compared with the digest in the verified artifact manifest.
     privacy_guarantees_doc_sha256: String,
     attestant: AttestantBlock,
     attested_at: String,
     attestant_statement: String,
+    #[serde(deserialize_with = "unique_answers")]
     claims: std::collections::BTreeMap<String, SignedClaim>,
+}
+
+// A second answer must never overwrite a reservation. Deserialize from the
+// original signed bytes, before a JSON Value can collapse duplicate keys.
+fn unique_answers<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<std::collections::BTreeMap<String, SignedClaim>, D::Error> {
+    struct Answers;
+    impl<'de> serde::de::Visitor<'de> for Answers {
+        type Value = std::collections::BTreeMap<String, SignedClaim>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("one answer per claim")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut answers = Self::Value::new();
+            while let Some((id, answer)) = map.next_entry()? {
+                if answers.insert(id, answer).is_some() {
+                    return Err(serde::de::Error::custom("duplicate claim"));
+                }
+            }
+            Ok(answers)
+        }
+    }
+    deserializer.deserialize_map(Answers)
 }
 
 #[derive(Deserialize)]
@@ -729,7 +797,15 @@ struct AttestantBlock {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SignedClaim {
+#[serde(untagged)]
+enum SignedClaim {
+    Affirmed(AffirmedClaim),
+    Withheld { explanation: String },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AffirmedClaim {
     statement: String,
     #[serde(default)]
     fields: Option<std::collections::BTreeMap<String, String>>,
@@ -1059,6 +1135,48 @@ mod tests {
                 .map(String::as_str)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn reservations_are_explicit_signed_answers_and_require_the_new_schemas() {
+        let mut doc = fixture();
+        let mut release = fixture_release();
+        release.schema_version = 6;
+        let verify = |doc: &serde_json::Value| {
+            verify_attestation_content(
+                &serde_json::to_vec(doc).unwrap(),
+                &release,
+                doc["attestant"]["key_fingerprint_sha256"].as_str().unwrap(),
+                1,
+                &[1, 2],
+            )
+        };
+        let key = "privacy_guarantees_not_weakened";
+        doc["claims"][key] = serde_json::json!({"explanation":"The review obligation changed."});
+        assert!(verify(&doc).is_err());
+        doc["schema_version"] = 2.into();
+        let evidence = verify(&doc).unwrap();
+        assert_eq!(evidence.withheld[0].claim_id, key);
+        assert!(!evidence.claims.iter().any(|c| c.claim_id == key));
+        let repeated = doc.to_string().replacen(
+            r#""claims":{"#,
+            r#""claims":{"privacy_guarantees_not_weakened":{"statement":"also affirmative"},"#,
+            1,
+        );
+        assert!(serde_json::from_str::<AttestationProse>(&repeated).is_err());
+        let mut ambiguous = doc.clone();
+        ambiguous["claims"][key]["statement"] = "also affirmative".into();
+        assert!(verify(&ambiguous).is_err());
+        for bad in ["", "   ", "\u{1b}[0m", "\u{202e}abc"] {
+            doc["claims"][key] = serde_json::json!({"explanation":bad});
+            assert!(verify(&doc).is_err());
+        }
+        doc["claims"].as_object_mut().unwrap().remove(key);
+        assert!(verify(&doc).is_err());
+        let mut doc = fixture();
+        doc["schema_version"] = 2.into();
+        doc["claims"]["diff_reviewed"] = serde_json::json!({"explanation":"Unable to review."});
+        assert!(verify(&doc).is_err());
     }
 
     /// The schema gate: a document of a schema this client does not accept

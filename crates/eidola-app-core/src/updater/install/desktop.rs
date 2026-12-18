@@ -725,7 +725,7 @@ mod tests {
     fn release(signed: bool) -> (ReleaseIndex, ReleaseEvidence) {
         let base = "https://example.invalid/download/v0.1.1";
         let mut index = serde_json::json!({
-            "schema_version": eidola_attestation::update_policy::RELEASE_SCHEMA,
+            "schema_version": 5,
             "version": "0.1.1",
             "git_commit": "c".repeat(40),
             "git_tag": "v0.1.1",
@@ -763,9 +763,12 @@ mod tests {
             attested_at: String::new(),
             attestant_statement: String::new(),
             claims: vec![],
+            withheld: vec![],
+            privacy_guarantees_doc_sha256: String::new(),
         }];
         let evidence = ReleaseEvidence {
             summary: ReleaseSummary {
+                review: None,
                 version: "0.1.1".into(),
                 git_commit: "c".repeat(40),
                 git_tag: "v0.1.1".into(),

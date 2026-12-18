@@ -433,17 +433,21 @@ pub enum UpdateCheckResult {
     /// passed against the embedded trust root. The one action is opening
     /// `release.release_url` in the browser.
     UpdateAvailable { release: VerifiedRelease },
-    /// A newer `latest` release exists but could **not** be
-    /// cryptographically verified — possible fake or channel compromise.
+    /// A newer release failed verification or lacks complete quorum.
+    /// Only an authenticated reservation can carry a signed review.
     /// `reason` states exactly what failed. The UI must surface this
     /// loudly and must never link to the artifact.
     Unverifiable {
         version: String,
         tag: String,
         reason: String,
+        /// Only present for an authenticated release with a signed reservation
+        /// leaving fewer complete attestations than the installed policy requires.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        review: Option<Box<ReleaseReview>>,
     },
-    /// The release verified cryptographically, but its attested claims
-    /// differ structurally from what this build expects. The user makes
+    /// The release has complete quorum but includes a signed reservation
+    /// or differs structurally from this build's expectations. The user makes
     /// the trust call from the side-by-side; default is NOT trusted.
     ClaimsChanged {
         release: VerifiedRelease,
@@ -459,6 +463,8 @@ pub enum UpdateCheckResult {
 /// embedded policy requires.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VerifiedRelease {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<Box<ReleaseReview>>,
     /// Semver, without the leading `v`.
     pub version: String,
     /// The git tag (e.g. `v0.0.9`), cross-checked against the Fulcio
@@ -478,17 +484,65 @@ pub struct VerifiedRelease {
     /// Every human attestation that verified, in the order the release
     /// lists them.
     pub attestants: Vec<ReleaseAttestant>,
-    /// Hex sha256 of the verified manifest bytes — the durable handle an
-    /// accepted claims-change is recorded against.
+    /// Hex SHA-256 of the verified manifest bytes.
     pub manifest_sha256: String,
-    /// True when this release's claims differed from the expected set but
-    /// the user explicitly chose "treat as update" for this exact
-    /// manifest (matched by version + manifest hash).
+    /// True after explicit acceptance of this exact release statement
+    /// (or manifest for releases before authenticated inventories).
     pub claims_accepted: bool,
     #[serde(default)]
     pub skipped_versions: Vec<String>,
     #[serde(default)]
     pub checkpoint: bool,
+}
+
+impl VerifiedRelease {
+    pub fn approval_digest(&self) -> &str {
+        self.review
+            .as_ref()
+            .map_or(&self.manifest_sha256, |r| &r.digest)
+    }
+}
+
+/// Display data for a fully authenticated release inventory. The verifier
+/// also returns this on insufficient complete claims, without an install path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseReview {
+    pub attestations: Vec<crate::updater::VerifiedAttestation>,
+    pub required: u32,
+    pub eligible: Vec<String>,
+    pub release_signers: Vec<String>,
+    pub notes: String,
+    pub privacy_sha256: String,
+    pub previous_commit: Option<String>,
+    /// SHA-256 of the exact signed release statement including the inventory.
+    pub digest: String,
+}
+
+impl ReleaseReview {
+    pub fn complete(&self) -> usize {
+        self.attestations
+            .iter()
+            .filter(|a| a.withheld.is_empty())
+            .count()
+    }
+
+    pub(crate) fn blocked_reason(&self) -> String {
+        let mut message = format!(
+            "Self-update blocked. Only {} of {} required complete attestations.\n{}",
+            self.complete(),
+            self.required,
+            self.notes
+        );
+        for att in &self.attestations {
+            for claim in &att.withheld {
+                message.push_str(&format!(
+                    "\nKey {} withheld {}. {}",
+                    att.fingerprint_hex, claim.claim_id, claim.explanation
+                ));
+            }
+        }
+        message
+    }
 }
 
 /// Who attested a release, as their verified attestation states it.
@@ -538,7 +592,8 @@ pub struct UpdateCheckSnapshot {
     pub result: UpdateCheckResult,
 }
 
-/// The user's recorded "treat as update" decision for one exact manifest.
+/// The user's recorded decision for one exact offer. The historical
+/// manifest_sha256 field holds the statement digest for schema 6.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptedClaims {
     pub version: String,
@@ -771,7 +826,7 @@ pub fn classify(outcome: CheckOutcome, accepted: Option<&AcceptedClaims>) -> Upd
         && accepted.is_some_and(|a| {
             a.version == release.version
                 && a.manifest_sha256
-                    .eq_ignore_ascii_case(&release.manifest_sha256)
+                    .eq_ignore_ascii_case(release.approval_digest())
         });
     if comparison.deltas.is_empty() || release.claims_accepted {
         UpdateCheckResult::UpdateAvailable { release }
@@ -860,6 +915,22 @@ pub async fn check_outcome(client: &crate::transport::Client, ctx: &CheckContext
             });
         }
         Err(updater::DiscoveryError {
+            newer_version: Some(_),
+            error:
+                updater::ReleaseCheckError::Insufficient {
+                    version,
+                    reason,
+                    review,
+                },
+        }) => {
+            return settled(UpdateCheckResult::Unverifiable {
+                tag: format!("v{version}"),
+                version,
+                reason,
+                review: Some(review),
+            });
+        }
+        Err(updater::DiscoveryError {
             newer_version: Some(version),
             error: updater::ReleaseCheckError::Rejected(reason),
         }) => {
@@ -867,6 +938,7 @@ pub async fn check_outcome(client: &crate::transport::Client, ctx: &CheckContext
                 tag: format!("v{version}"),
                 version,
                 reason,
+                review: None,
             });
         }
     };
@@ -875,10 +947,12 @@ pub async fn check_outcome(client: &crate::transport::Client, ctx: &CheckContext
     let manifest_value: serde_json::Value =
         serde_json::from_slice(&evidence.manifest_bytes).unwrap_or(serde_json::Value::Null);
     let attested = attested_claims(&manifest_value);
-    let deltas = compare_claims(&ctx.expected_claims, &attested);
+    let mut deltas = compare_claims(&ctx.expected_claims, &attested);
+    deltas.extend(evidence.summary.reservation_deltas());
 
     let summary = evidence.summary;
     let release = VerifiedRelease {
+        review: summary.review,
         release_url: Some(updater::release_page_url(
             &ctx.releases_url,
             &summary.git_tag,
@@ -3097,6 +3171,7 @@ mod tests {
     /// it — the state that can promote itself to an available update.
     fn state_with_accepted_claims_change() -> UpdateState {
         let release = VerifiedRelease {
+            review: None,
             skipped_versions: Vec::new(),
             checkpoint: false,
             version: "9.9.9".into(),
@@ -3208,6 +3283,7 @@ mod tests {
         let alert = UpdateCheckSnapshot {
             checked_at_ms: 1,
             result: UpdateCheckResult::Unverifiable {
+                review: None,
                 version: "9.9.9".into(),
                 tag: "v9.9.9".into(),
                 reason: "signature not from the pinned release identity".into(),
@@ -3241,6 +3317,7 @@ mod tests {
     fn check_failed_does_not_clear_standing_claims_changed() {
         let mut state = UpdateState::default();
         let release = VerifiedRelease {
+            review: None,
             skipped_versions: Vec::new(),
             checkpoint: false,
             version: "9.9.9".into(),
@@ -3301,6 +3378,7 @@ mod tests {
     #[test]
     fn result_serde_round_trip() {
         let result = UpdateCheckResult::Unverifiable {
+            review: None,
             version: "1.2.3".into(),
             tag: "v1.2.3".into(),
             reason: "bad".into(),

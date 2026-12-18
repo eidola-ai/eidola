@@ -3106,7 +3106,7 @@ fn download_still_offered(
 ) -> bool {
     match (ready_offer, offered) {
         (Some((version, manifest)), Some(release)) => {
-            *version == release.version && manifest.eq_ignore_ascii_case(&release.manifest_sha256)
+            *version == release.version && manifest.eq_ignore_ascii_case(release.approval_digest())
         }
         _ => false,
     }
@@ -3129,6 +3129,7 @@ mod download_offer_tests {
             rekor_log_index: 1,
             attestants: Vec::new(),
             manifest_sha256: manifest.into(),
+            review: None,
             claims_accepted: false,
         }
     }
@@ -3400,6 +3401,8 @@ impl Inner {
                 || !pending
                     .manifest_sha256()
                     .eq_ignore_ascii_case(&offered.manifest_sha256)
+                || pending.summary().approval_digest(pending.manifest_sha256())
+                    != offered.approval_digest()
             {
                 return Err(format!(
                     "the release found now ({}) is not the one the last check offered ({}); \
@@ -3414,7 +3417,10 @@ impl Inner {
             let _ = std::fs::remove_dir_all(&updates_dir);
             let offer = (
                 pending.version().to_string(),
-                pending.manifest_sha256().to_string(),
+                pending
+                    .summary()
+                    .approval_digest(pending.manifest_sha256())
+                    .to_owned(),
             );
             let ready = pending
                 .download(&fetcher, &updates_dir)
@@ -3552,7 +3558,7 @@ impl Inner {
                 && let updates::UpdateCheckResult::ClaimsChanged { release, .. } = &snapshot.result
                 && release.version == version
                 && release
-                    .manifest_sha256
+                    .approval_digest()
                     .eq_ignore_ascii_case(&manifest_sha256)
             {
                 let mut release = release.clone();

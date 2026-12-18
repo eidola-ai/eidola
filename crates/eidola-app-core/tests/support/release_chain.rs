@@ -72,7 +72,11 @@ fn b64(bytes: impl AsRef<[u8]>) -> String {
 
 /// The throwaway attestant's pinned keys.
 pub fn attestant() -> AttestantKeys {
-    AttestantKeys::from_spki_der(&ecdsa_p384_spki(ATTESTANT), &ml_dsa_spki(ATTESTANT)).unwrap()
+    keys(ATTESTANT)
+}
+
+pub fn keys(who: u8) -> AttestantKeys {
+    AttestantKeys::from_spki_der(&ecdsa_p384_spki(who), &ml_dsa_spki(who)).unwrap()
 }
 
 /// `sha256(SPKI DER)` of the throwaway attestant's P-384 key: what its
@@ -99,7 +103,8 @@ pub fn upgrade(
     ml_dsa_signature_url: String,
 ) {
     let policy = ReleasePins::embedded().update_policy_sha256;
-    index["schema_version"] = eidola_attestation::update_policy::RELEASE_SCHEMA.into();
+    // These fixtures predate the signed notes and inventory.
+    index["schema_version"] = 5.into();
     index["artifacts"] = json!({});
     index["transition"] = json!({
         "artifact_manifest_sha256": hex::encode(Sha256::digest(manifest)),

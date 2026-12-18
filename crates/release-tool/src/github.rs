@@ -82,6 +82,13 @@ pub fn fetch_asset(repo: &str, tag: &str, name: &str) -> Result<Vec<u8>> {
     std::fs::read(&dest).with_context(|| format!("reading the downloaded {name}"))
 }
 
+/// Read the same reviewed plain text for signing and publication.
+pub fn release_notes(repo: &str, tag: &str) -> Result<String> {
+    let text = String::from_utf8(fetch_asset(repo, tag, "release-notes.txt")?)?;
+    eidola_attestation::update_policy::check_text(&text, 8192)?;
+    Ok(text)
+}
+
 /// One asset published on a release.
 #[derive(Debug, Clone, Deserialize)]
 pub struct GhAsset {

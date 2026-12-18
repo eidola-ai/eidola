@@ -273,6 +273,220 @@ async fn check(server: &MockServer) -> UpdateCheckResult {
 // Row: ok — a real, verified update
 // ---------------------------------------------------------------------------
 
+/// A schema-6 release signed by the same local CA, log and test keys as
+/// the historical fixture. Tamper only after signing the transition.
+async fn signed_inventory(
+    server: &MockServer,
+    also_complete: bool,
+    explanation: &str,
+    tamper: impl FnOnce(&mut serde_json::Value),
+) -> CheckContext {
+    use eidola_attestation::{attestant_keys::ATTESTATION_CONTEXT, trust_shapes::ReleaseContents};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
+    let mut ctx = ctx(server, OLD_INSTALLED);
+    let mut manifest: Value = serde_json::from_slice(FIXTURE_MANIFEST).unwrap();
+    let original: Value = serde_json::from_slice(FIXTURE_ATTESTATION).unwrap();
+    manifest["privacy_guarantees_sha256"] = original["privacy_guarantees_doc_sha256"].clone();
+    ctx.expected_claims = attested_claims(&manifest);
+    let manifest = serde_json::to_vec(&manifest).unwrap();
+    let hash = hex::encode(Sha256::digest(&manifest));
+    let mut index = release_json(&server.uri(), FIXTURE_TAG);
+    let notes = "Review obligations changed.\n";
+    index["schema_version"] = 6.into();
+    index["release_notes"] = notes.into();
+    index["transition"]["artifact_manifest_sha256"] = hash.clone().into();
+    index["human_attestations"] = json!([]);
+    let mut contents = ReleaseContents::new(notes).unwrap();
+    let mut assets = vec![
+        (
+            "artifact-manifest.json.sigstore".to_string(),
+            release_chain::ci_sign(&manifest, FIXTURE_TAG),
+        ),
+        ("artifact-manifest.json".to_string(), manifest),
+    ];
+    for (who, id) in [
+        (release_chain::ATTESTANT, "throwaway"),
+        (release_chain::OTHER, "second"),
+    ] {
+        let keys = release_chain::keys(who);
+        if who == release_chain::OTHER {
+            if !also_complete {
+                break;
+            }
+            ctx.pins.trusted_attestants.push(keys.clone());
+        }
+        let mut document: Value = serde_json::from_str(
+            &original
+                .to_string()
+                .replace(
+                    original["artifact_manifest_sha256"].as_str().unwrap(),
+                    &hash,
+                )
+                .replace(
+                    &release_chain::fingerprint(),
+                    &keys.ecdsa_p384_fingerprint(),
+                ),
+        )
+        .unwrap();
+        document["schema_version"] = 2.into();
+        document["attestant"]["id"] = id.into();
+        if who == release_chain::ATTESTANT {
+            document["claims"]["privacy_guarantees_not_weakened"] =
+                json!({"explanation":explanation});
+        }
+        let document = serde_json::to_vec(&document).unwrap();
+        let signed = release_chain::signed_blob(who, &document, ATTESTATION_CONTEXT);
+        contents.record(id, &document).unwrap();
+        let base = format!("{}/download/{FIXTURE_TAG}/{id}", server.uri());
+        index["human_attestations"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "attestant_id": id,
+                "url": format!("{base}.json"),
+                "bundle_url": format!("{base}.bundle.json"),
+                "ml_dsa_87_signature_url": format!("{base}.ml-dsa-87.sig")
+            }));
+        assets.extend([
+            (format!("{id}.json"), document),
+            (format!("{id}.bundle.json"), signed.bundle),
+            (format!("{id}.ml-dsa-87.sig"), signed.ml_dsa),
+        ]);
+    }
+    index["transition"]["contents"] = serde_json::to_value(contents).unwrap();
+    let signed = release_chain::sign(&index);
+    assets.extend([
+        ("release.bundle.json".to_string(), signed.bundle),
+        ("release.ml-dsa-87.sig".to_string(), signed.ml_dsa),
+    ]);
+    // Publication authenticates the inventory and transition even if no
+    // combination of these documents suffices for self-update.
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in &assets {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    let draft = serde_json::from_value(index.clone()).unwrap();
+    let fetcher = eidola_app_core::updater::Fetcher::fixtures(dir.path());
+    let summary = eidola_app_core::updater::verify_for_publication(&fetcher, &draft, &ctx.pins)
+        .await
+        .unwrap();
+    assert!(summary.has_reservations());
+    let mut higher_threshold = ctx.pins.clone();
+    higher_threshold.min_human_attestations = 2;
+    assert!(
+        eidola_app_core::updater::verify_for_publication(&fetcher, &draft, &higher_threshold)
+            .await
+            .is_err()
+    );
+    tamper(&mut index);
+    Mock::given(method("GET"))
+        .and(path(LATEST))
+        .respond_with(ResponseTemplate::new(200).set_body_json(index))
+        .mount(server)
+        .await;
+    for (name, bytes) in assets {
+        Mock::given(method("GET"))
+            .and(path(format!("/download/{FIXTURE_TAG}/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(bytes))
+            .mount(server)
+            .await;
+    }
+    ctx
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_reservation_is_visible_but_cannot_substitute_for_quorum() {
+    let server = MockServer::start().await;
+    let ctx = signed_inventory(&server, false, "The review obligation changed.", |_| {}).await;
+    let result = check_for_update(&http_client(), &ctx, None).await;
+    let UpdateCheckResult::Unverifiable {
+        reason,
+        review: Some(review),
+        ..
+    } = &result
+    else {
+        panic!("expected signed refusal: {result:#?}");
+    };
+    assert_eq!(review.complete(), 0);
+    assert!(reason.contains("The review obligation changed."));
+    assert_eq!(review.release_signers, [release_chain::fingerprint()]);
+    let accepted = AcceptedClaims {
+        version: "0.0.8".into(),
+        manifest_sha256: review.digest.clone(),
+        accepted_at_ms: 1,
+    };
+    assert_eq!(
+        check_for_update(&http_client(), &ctx, Some(&accepted)).await,
+        result
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn separate_complete_quorum_requires_consent_bound_to_exact_objection() {
+    let server = MockServer::start().await;
+    let ctx = signed_inventory(&server, true, "First reservation.", |_| {}).await;
+    let result = check_for_update(&http_client(), &ctx, None).await;
+    let UpdateCheckResult::ClaimsChanged {
+        release,
+        comparison,
+    } = &result
+    else {
+        panic!("expected a consent gate: {result:#?}");
+    };
+    assert_eq!(comparison.deltas.len(), 1);
+    assert_eq!(
+        comparison.deltas[0].attested.as_deref(),
+        Some("First reservation.")
+    );
+    let review = release.review.as_ref().unwrap();
+    assert_eq!(review.complete(), 1);
+    assert_eq!(review.eligible.len(), 2);
+    assert_ne!(release.manifest_sha256, release.approval_digest());
+    let accepted = AcceptedClaims {
+        version: release.version.clone(),
+        manifest_sha256: release.approval_digest().into(),
+        accepted_at_ms: 1,
+    };
+    assert!(matches!(
+        check_for_update(&http_client(), &ctx, Some(&accepted)).await,
+        UpdateCheckResult::UpdateAvailable { .. }
+    ));
+    let changed = MockServer::start().await;
+    let ctx = signed_inventory(&changed, true, "A different reason.", |_| {}).await;
+    assert!(matches!(
+        check_for_update(&http_client(), &ctx, Some(&accepted)).await,
+        UpdateCheckResult::ClaimsChanged { .. }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_distributor_cannot_strip_dissent_or_substitute_notes() {
+    for strip in [true, false] {
+        let server = MockServer::start().await;
+        let ctx = signed_inventory(&server, true, "I object.", |index| {
+            if strip {
+                index["human_attestations"]
+                    .as_array_mut()
+                    .unwrap()
+                    .remove(0);
+            } else {
+                index["release_notes"] = "No changes.".into();
+            }
+        })
+        .await;
+        let result = check_for_update(&http_client(), &ctx, None).await;
+        assert_unverifiable(
+            &result,
+            if strip {
+                "signed inventory"
+            } else {
+                "release notes"
+            },
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn verified_update_available() {
     let server = MockServer::start().await;
@@ -474,6 +688,7 @@ fn assert_unverifiable(result: &UpdateCheckResult, reason_contains: &str) {
         version,
         tag,
         reason,
+        ..
     } = result
     else {
         panic!("expected Unverifiable, got: {result:#?}");
@@ -1611,6 +1826,7 @@ fn assert_unverifiable_naming(result: &UpdateCheckResult, version: &str, reason_
         version: named,
         tag,
         reason,
+        ..
     } = result
     else {
         panic!("expected Unverifiable, got: {result:#?}");

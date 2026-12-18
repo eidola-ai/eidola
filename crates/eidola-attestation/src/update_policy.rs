@@ -13,7 +13,41 @@ use crate::{
 };
 
 /// The `release.json` schema this build writes.
-pub const RELEASE_SCHEMA: u32 = 5;
+pub const RELEASE_SCHEMA: u32 = 6;
+pub const ATTESTATION_SCHEMA: u32 = 2;
+
+/// Plain text shown in a terminal, desktop, and mobile. Keep notes and
+/// explanations bounded, without embedded terminal or bidi control codes.
+pub fn check_text(text: &str, max_bytes: usize) -> Result<()> {
+    if text.trim().is_empty() || text.len() > max_bytes || text.chars().any(|c| {
+        (c.is_control() && c != '\n')
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}' | '\u{feff}')
+    }) {
+        bail!("expected nonempty plain text of at most {max_bytes} bytes without control characters");
+    }
+    Ok(())
+}
+
+impl crate::trust_shapes::ReleaseContents {
+    pub fn new(notes: &str) -> Result<Self> {
+        check_text(notes, 8192)?;
+        Ok(Self {
+            notes_sha256: hex_digest(notes.as_bytes()),
+            attestations: Default::default(),
+        })
+    }
+
+    pub fn record(&mut self, id: &str, document: &[u8]) -> Result<()> {
+        if self
+            .attestations
+            .insert(id.to_string(), hex_digest(document))
+            .is_some()
+        {
+            bail!("duplicate attestation for {id}");
+        }
+        Ok(())
+    }
+}
 
 /// The fields of `trust-constants.json` that update policy covers, and
 /// nothing else.
@@ -88,6 +122,16 @@ pub fn release_statement(release: &ReleaseIndex) -> Result<Vec<u8>> {
         .transition
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("release has no authenticated transition"))?;
+    match (&transition.contents, &release.release_notes) {
+        (None, None) if matches!(release.schema_version, 3..=5) => (),
+        (Some(contents), Some(notes)) if release.schema_version == RELEASE_SCHEMA => {
+            check_text(notes, 8192)?;
+            if contents.notes_sha256 != hex_digest(notes.as_bytes()) {
+                bail!("release notes differ from the signed digest");
+            }
+        }
+        _ => bail!("release notes and inventory do not match the release schema"),
+    }
     statement(&StatementFields {
         schema_version: release.schema_version,
         version: &release.version,
@@ -114,11 +158,24 @@ pub struct StatementFields<'a> {
 /// fields.
 pub fn statement(fields: &StatementFields<'_>) -> Result<Vec<u8>> {
     let transition = fields.transition;
+    if !matches!(
+        (fields.schema_version, &transition.contents),
+        (3..=5, None) | (RELEASE_SCHEMA, Some(_))
+    ) {
+        bail!("release inventory does not match the release schema");
+    }
     for hash in [
         &transition.artifact_manifest_sha256,
         &transition.required_policy_sha256,
         &transition.installed_policy_sha256,
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        transition
+            .contents
+            .iter()
+            .flat_map(|c| std::iter::once(&c.notes_sha256).chain(c.attestations.values())),
+    ) {
         if hash.len() != 64
             || !hash
                 .bytes()
@@ -249,7 +306,6 @@ mod tests {
             )
         );
         for pointer in [
-            "/schema_version",
             "/version",
             "/git_tag",
             "/git_commit",
@@ -260,9 +316,7 @@ mod tests {
             "/transition/installed_policy_sha256",
         ] {
             let mut changed = value.clone();
-            *changed.pointer_mut(pointer).unwrap() = if pointer == "/schema_version" {
-                json!(6)
-            } else if pointer.starts_with("/transition/") {
+            *changed.pointer_mut(pointer).unwrap() = if pointer.starts_with("/transition/") {
                 json!("f".repeat(64))
             } else {
                 json!("changed")
@@ -274,6 +328,30 @@ mod tests {
         changed["release_signatures"] = json!([]);
         changed["released_at"] = json!("tomorrow");
         assert_eq!(statement(changed), base);
+        let mut with_notes: ReleaseIndex = serde_json::from_value(value.clone()).unwrap();
+        with_notes.schema_version = RELEASE_SCHEMA;
+        assert!(release_statement(&with_notes).is_err());
+        let mut contents = crate::trust_shapes::ReleaseContents::new("Approved notes").unwrap();
+        contents.record("bob", b"reservation").unwrap();
+        contents.record("alice", b"approval").unwrap();
+        with_notes.transition.as_mut().unwrap().contents = Some(contents);
+        with_notes.release_notes = Some("Approved notes".into());
+        let frozen = release_statement(&with_notes).unwrap();
+        assert_ne!(frozen, base);
+        with_notes
+            .transition
+            .as_mut()
+            .unwrap()
+            .contents
+            .as_mut()
+            .unwrap()
+            .attestations
+            .remove("bob");
+        assert_ne!(release_statement(&with_notes).unwrap(), frozen);
+        with_notes.release_notes = Some("Substitution".into());
+        assert!(release_statement(&with_notes).is_err());
+        assert!(check_text(" \n", 1024).is_err());
+        assert!(check_text("\x1b[2J", 1024).is_err());
         let mut invalid: ReleaseIndex = serde_json::from_value(value).unwrap();
         invalid.transition.as_mut().unwrap().installed_policy_sha256 = "E".repeat(64);
         assert!(release_statement(&invalid).is_err());

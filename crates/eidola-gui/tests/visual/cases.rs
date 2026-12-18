@@ -645,6 +645,7 @@ fn register_updates(s: &mut Snapshots) {
                 rekor_log_index: 168_338_904,
             }],
             manifest_sha256: "ab".repeat(32),
+            review: None,
             claims_accepted,
         }
     }
@@ -686,6 +687,7 @@ fn register_updates(s: &mut Snapshots) {
     s.add("updates_unverifiable", sz, move |window, cx| {
         let core = updates_stores(cx, |c| {
             c.update_check = Some(snapshot(UpdateCheckResult::Unverifiable {
+                review: None,
                 version: "0.2.0".into(),
                 tag: "v0.2.0".into(),
                 reason: "signature is not from the pinned release identity: leaf cert SAN URI \

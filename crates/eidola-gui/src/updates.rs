@@ -124,6 +124,7 @@ impl UpdatesView {
                 version,
                 tag,
                 reason,
+                ..
             } => UpdatesDisplay::Unverifiable {
                 version: version.clone(),
                 tag: tag.clone(),
@@ -161,7 +162,11 @@ impl UpdatesView {
             return;
         };
         self.update.update(cx, |s, cx| {
-            s.accept_changed_claims(release.version.clone(), release.manifest_sha256.clone(), cx)
+            s.accept_changed_claims(
+                release.version.clone(),
+                release.approval_digest().to_owned(),
+                cx,
+            )
         });
     }
 

@@ -7,7 +7,7 @@ const POLICY: &str = "1111111111111111111111111111111111111111111111111111111111
 
 fn index(n: u32) -> Value {
     json!({
-        "schema_version": eidola_attestation::update_policy::RELEASE_SCHEMA, "version": format!("1.0.{n}"),
+        "schema_version": 5, "version": format!("1.0.{n}"),
         "git_tag": format!("v1.0.{n}"), "git_commit": format!("{n:040x}"),
         "released_at": "2026-11-30T00:00:00Z",
         "previous_release": {"version": format!("1.0.{}", n-1), "git_commit": format!("{:040x}", n-1)},
@@ -30,6 +30,7 @@ fn bytes(history: Vec<Value>) -> Vec<Vec<u8>> {
 fn evidence(release: &ReleaseIndex) -> ReleaseEvidence {
     ReleaseEvidence {
         summary: ReleaseSummary {
+            review: None,
             version: release.version.clone(),
             git_tag: release.git_tag.clone(),
             git_commit: release.git_commit.clone(),
@@ -66,6 +67,43 @@ async fn verifies_every_hop_and_lists_all_skipped_versions() {
     assert_eq!(result.summary.version, "1.0.6");
     assert_eq!(result.summary.skipped_versions, versions[..5]);
     assert!(!result.summary.checkpoint);
+}
+
+#[tokio::test]
+async fn never_skip_a_quorate_release_with_a_signed_reservation() {
+    let (_, result) = verify_chain(
+        bytes(history(4)),
+        "1.0.0",
+        POLICY,
+        &expected(),
+        |release| async move {
+            let mut result = evidence(&release);
+            if release.version == "1.0.2" {
+                result.summary.attestations.push(VerifiedAttestation {
+                    attestant_id: "second".into(),
+                    attestant_name: "Second".into(),
+                    jurisdiction: "Test".into(),
+                    artifact_manifest_sha256: "a".repeat(64),
+                    fingerprint_hex: "b".repeat(64),
+                    rekor_log_index: 1,
+                    attested_at: String::new(),
+                    attestant_statement: String::new(),
+                    claims: vec![],
+                    privacy_guarantees_doc_sha256: "c".repeat(64),
+                    withheld: vec![WithheldClaim {
+                        claim_id: "privacy_guarantees_not_weakened".into(),
+                        statement: "Claim".into(),
+                        explanation: "Explanation".into(),
+                    }],
+                });
+            }
+            Ok(result)
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.summary.version, "1.0.2");
+    assert_eq!(result.summary.skipped_versions, ["1.0.1"]);
 }
 
 #[tokio::test]

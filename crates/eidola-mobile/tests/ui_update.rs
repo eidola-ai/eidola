@@ -57,6 +57,7 @@ fn pending() -> PendingBundleUpdate {
     .unwrap();
     let evidence = ReleaseEvidence {
         summary: ReleaseSummary {
+            review: None,
             skipped_versions: (1..=6).map(|n| format!("0.0.{n}")).collect(),
             checkpoint: true,
             version: index.version.clone(),

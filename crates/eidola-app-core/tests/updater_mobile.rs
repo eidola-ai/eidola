@@ -412,6 +412,7 @@ fn release(server: &MockServer, indexed: bool) -> ReleaseIndex {
 fn evidence(manifest_bytes: Vec<u8>) -> ReleaseEvidence {
     ReleaseEvidence {
         summary: ReleaseSummary {
+            review: None,
             skipped_versions: Vec::new(),
             checkpoint: false,
             version: TAG.trim_start_matches('v').into(),

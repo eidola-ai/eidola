@@ -147,6 +147,7 @@ async fn release(
     .unwrap();
     let evidence = ReleaseEvidence {
         summary: ReleaseSummary {
+            review: None,
             skipped_versions: Vec::new(),
             checkpoint: false,
             version: "0.0.9".into(),

@@ -223,12 +223,21 @@ pub enum ReleaseCheckError {
     /// The bytes were fetched, or were missing where the release said they
     /// would be, and the release does not verify.
     Rejected(String),
+    /// All evidence authenticated, but there are too few complete attestations.
+    /// Keep the signers' reasons available without returning installable evidence.
+    Insufficient {
+        version: String,
+        reason: String,
+        review: Box<crate::updates::ReleaseReview>,
+    },
 }
 
 impl ReleaseCheckError {
     pub fn message(&self) -> &str {
         match self {
-            ReleaseCheckError::Unreachable(m) | ReleaseCheckError::Rejected(m) => m,
+            ReleaseCheckError::Unreachable(m)
+            | ReleaseCheckError::Rejected(m)
+            | Self::Insufficient { reason: m, .. } => m,
         }
     }
 }
@@ -427,6 +436,7 @@ impl Tracer {
 /// before invoking install.
 #[derive(Debug, Clone)]
 pub struct ReleaseSummary {
+    pub review: Option<Box<crate::updates::ReleaseReview>>,
     pub version: String,
     pub git_commit: String,
     pub git_tag: String,
@@ -437,6 +447,28 @@ pub struct ReleaseSummary {
     pub skipped_versions: Vec<String>,
     /// This release must run before verification can continue to the latest.
     pub checkpoint: bool,
+}
+
+impl ReleaseSummary {
+    pub fn has_reservations(&self) -> bool {
+        self.attestations.iter().any(|a| !a.withheld.is_empty())
+    }
+
+    pub fn approval_digest<'a>(&'a self, manifest: &'a str) -> &'a str {
+        self.review.as_ref().map_or(manifest, |r| &r.digest)
+    }
+
+    pub fn reservation_deltas(&self) -> impl Iterator<Item = crate::updates::ClaimDelta> + '_ {
+        self.attestations.iter().flat_map(|att| {
+            att.withheld
+                .iter()
+                .map(move |claim| crate::updates::ClaimDelta {
+                    key: format!("withheld/{}/{}", att.fingerprint_hex, claim.claim_id),
+                    expected: Some(claim.statement.clone()),
+                    attested: Some(claim.explanation.clone()),
+                })
+        })
+    }
 }
 
 /// One verified human attestation, ready to render. The verifier guarantees:
@@ -456,7 +488,7 @@ pub struct ReleaseSummary {
 ///   the rendered output of its pinned template, with every declared
 ///   `cross_check` field also equal to the corresponding `release.x.y`
 ///   path.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VerifiedAttestation {
     pub attestant_id: String,
     pub attestant_name: String,
@@ -471,9 +503,18 @@ pub struct VerifiedAttestation {
     pub attested_at: String,
     pub attestant_statement: String,
     pub claims: Vec<VerifiedClaim>,
+    pub withheld: Vec<WithheldClaim>,
+    pub privacy_guarantees_doc_sha256: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WithheldClaim {
+    pub claim_id: String,
+    pub statement: String,
+    pub explanation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VerifiedClaim {
     pub claim_id: String,
     pub statement: String,
@@ -814,6 +855,7 @@ async fn verify_chain<
     let refuse = ReleaseCheckError::Rejected;
     let mut previous_version = installed_version.to_string();
     let mut previous_commit: Option<String> = None;
+    let mut installed_commit = None;
     let mut skipped_versions = Vec::new();
     let mut remaining = chain.into_iter().rev().peekable();
     while let Some(bytes) = remaining.next() {
@@ -855,7 +897,20 @@ async fn verify_chain<
             expected_claims,
             &crate::updates::attested_claims(&manifest),
         );
-        if checkpoint || !changes.is_empty() || remaining.peek().is_none() {
+        if installed_commit.is_none() {
+            installed_commit = release
+                .previous_release
+                .as_ref()
+                .map(|p| p.git_commit.clone());
+        }
+        if checkpoint
+            || !changes.is_empty()
+            || evidence.summary.has_reservations()
+            || remaining.peek().is_none()
+        {
+            if let Some(review) = &mut evidence.summary.review {
+                review.previous_commit = installed_commit;
+            }
             evidence.summary.skipped_versions = skipped_versions;
             evidence.summary.checkpoint = checkpoint;
             return Ok((release, evidence));
@@ -926,10 +981,46 @@ pub async fn verify_release(
     release: &ReleaseIndex,
     pins: &ReleasePins,
 ) -> Result<ReleaseEvidence, ReleaseCheckError> {
+    check_schema_shape(release)?;
     verify_release_traced(fetcher, release, pins, &Tracer::new(false)).await
 }
 
+/// Check publication authority and every supplied document. A signed
+/// reservation may make a release publishable yet ineligible for self-update.
+/// Deliberately return only the display summary, never installable evidence.
+pub async fn verify_for_publication(
+    fetcher: &Fetcher,
+    release: &ReleaseIndex,
+    pins: &ReleasePins,
+) -> Result<ReleaseSummary, ReleaseCheckError> {
+    check_schema_shape(release)?;
+    Ok(
+        authenticate_release(fetcher, release, pins, &Tracer::new(false))
+            .await?
+            .summary,
+    )
+}
+
 async fn verify_release_traced(
+    fetcher: &Fetcher,
+    release: &ReleaseIndex,
+    pins: &ReleasePins,
+    tracer: &Tracer,
+) -> Result<ReleaseEvidence, ReleaseCheckError> {
+    let evidence = authenticate_release(fetcher, release, pins, tracer).await?;
+    if let Some(review) = &evidence.summary.review
+        && review.complete() < review.required as usize
+    {
+        return Err(ReleaseCheckError::Insufficient {
+            version: release.version.clone(),
+            reason: review.blocked_reason(),
+            review: review.clone(),
+        });
+    }
+    Ok(evidence)
+}
+
+async fn authenticate_release(
     fetcher: &Fetcher,
     release: &ReleaseIndex,
     pins: &ReleasePins,
@@ -1041,6 +1132,12 @@ async fn verify_release_traced(
     // ── verify each human attestation (signature + content) ─────────────
     let mut verified_attestations: Vec<VerifiedAttestation> =
         Vec::with_capacity(release.human_attestations.len());
+    let mut inventory = release
+        .release_notes
+        .as_deref()
+        .map(eidola_attestation::trust_shapes::ReleaseContents::new)
+        .transpose()
+        .map_err(|e| ReleaseCheckError::Rejected(e.to_string()))?;
     for human in &release.human_attestations {
         let att_label = format!("attestation-{}.json", human.attestant_id);
         tracer.log("fetch", format!("{att_label} <- {}", human.url));
@@ -1116,6 +1213,11 @@ async fn verify_release_traced(
                 verified.attestant_id, verified.fingerprint_hex, verified.rekor_log_index
             ),
         );
+        if let Some(contents) = &mut inventory {
+            contents
+                .record(&human.attestant_id, &attestation_bytes)
+                .map_err(|e| ReleaseCheckError::Rejected(e.to_string()))?;
+        }
         verified_attestations.push(verified);
     }
 
@@ -1155,7 +1257,13 @@ async fn verify_release_traced(
         ),
     );
 
+    let mut review = None;
     if let Some(transition) = &release.transition {
+        if inventory != transition.contents {
+            return Err(ReleaseCheckError::Rejected(
+                "attestation set differs from the signed inventory".into(),
+            ));
+        }
         if transition.artifact_manifest_sha256 != manifest_sha256_hex {
             return Err(ReleaseCheckError::Rejected(
                 "release transition names another artifact manifest".into(),
@@ -1198,6 +1306,46 @@ async fn verify_release_traced(
                 "release signatures do not meet the installed threshold".into(),
             ));
         }
+        if let Some(notes) = &release.release_notes {
+            let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes)
+                .map_err(|e| ReleaseCheckError::Rejected(format!("invalid manifest: {e}")))?;
+            let privacy_sha256 = manifest
+                .get("privacy_guarantees_sha256")
+                .and_then(|v| v.as_str())
+                .filter(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| {
+                    ReleaseCheckError::Rejected(
+                        "manifest has no valid privacy document digest".into(),
+                    )
+                })?;
+            if verified_attestations
+                .iter()
+                .any(|a| a.privacy_guarantees_doc_sha256 != privacy_sha256)
+            {
+                return Err(ReleaseCheckError::Rejected(
+                    "privacy document digest differs from the manifest".into(),
+                ));
+            }
+            let mut release_signers: Vec<_> = signers.into_iter().collect();
+            release_signers.sort();
+            review = Some(Box::new(crate::updates::ReleaseReview {
+                attestations: verified_attestations.clone(),
+                eligible: pins
+                    .trusted_attestants
+                    .iter()
+                    .map(AttestantKeys::ecdsa_p384_fingerprint)
+                    .collect(),
+                required: pins.min_human_attestations,
+                release_signers,
+                notes: notes.clone(),
+                privacy_sha256: privacy_sha256.to_string(),
+                previous_commit: release
+                    .previous_release
+                    .as_ref()
+                    .map(|p| p.git_commit.clone()),
+                digest: human_attestation::hex_encode(&sha2::Sha256::digest(&statement)),
+            }));
+        }
     }
 
     // Turning "manifest authentic" into "downloaded bytes authentic" is
@@ -1209,6 +1357,7 @@ async fn verify_release_traced(
 
     Ok(ReleaseEvidence {
         summary: ReleaseSummary {
+            review,
             skipped_versions: Vec::new(),
             checkpoint: false,
             version: release.version.clone(),
@@ -1606,7 +1755,7 @@ mod tests {
             }
             None => String::new(),
         };
-        let schema = eidola_attestation::update_policy::RELEASE_SCHEMA;
+        let schema = 5;
         let hash = "a".repeat(64);
         format!(
             r#"{{
@@ -1660,7 +1809,7 @@ mod tests {
     /// much as a newer one's.
     #[test]
     fn a_release_of_another_schema_is_refused_by_its_declared_schema() {
-        for schema in [4, 6] {
+        for schema in [4, 7] {
             let mut value: serde_json::Value = serde_json::from_slice(&release_json(
                 "1.1.0",
                 Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
@@ -2100,10 +2249,7 @@ mod tests {
     fn release_index_deserializes_minimal_form() {
         let bytes = release_json("0.5.0", None);
         let parsed: ReleaseIndex = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            parsed.schema_version,
-            eidola_attestation::update_policy::RELEASE_SCHEMA
-        );
+        assert_eq!(parsed.schema_version, 5);
         assert_eq!(parsed.version, "0.5.0");
         assert!(parsed.previous_release.is_none());
         assert_eq!(parsed.human_attestations.len(), 1);

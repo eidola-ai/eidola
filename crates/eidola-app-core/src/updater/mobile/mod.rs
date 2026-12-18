@@ -239,7 +239,8 @@ impl PendingBundleUpdate {
 
         let attested = updates::attested_claims(&manifest);
         let expected = updates::expected_claims();
-        let deltas = updates::compare_claims(&expected, &attested);
+        let mut deltas = updates::compare_claims(&expected, &attested);
+        deltas.extend(evidence.summary.reservation_deltas());
 
         Ok(BundleUpdate::Available(Box::new(Self {
             summary: evidence.summary,

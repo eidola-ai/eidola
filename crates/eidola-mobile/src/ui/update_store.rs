@@ -184,12 +184,18 @@ impl UpdateStore {
     /// The reader's explicit choice to treat a release whose claims changed
     /// as an update (the desktop's "Treat as Update").
     pub fn claims_accepted_for(&self, offer: &Offer) -> bool {
-        self.claims_accepted.as_deref() == Some(offer.manifest_sha256.as_str())
+        self.claims_accepted.as_deref()
+            == Some(offer.summary.approval_digest(&offer.manifest_sha256))
     }
 
     pub fn accept_claims(&mut self, cx: &mut Context<Self>) {
         if let UpdateDisplay::Available(offer) = &self.display {
-            self.claims_accepted = Some(offer.manifest_sha256.clone());
+            self.claims_accepted = Some(
+                offer
+                    .summary
+                    .approval_digest(&offer.manifest_sha256)
+                    .to_owned(),
+            );
             cx.notify();
         }
     }
@@ -260,7 +266,10 @@ impl UpdateStore {
                 self.pending = Some(*pending);
                 UpdateDisplay::Available(offer)
             }
-            Err(ReleaseCheckError::Rejected(reason)) => UpdateDisplay::Unverifiable { reason },
+            Err(
+                ReleaseCheckError::Rejected(reason)
+                | ReleaseCheckError::Insufficient { reason, .. },
+            ) => UpdateDisplay::Unverifiable { reason },
             Err(ReleaseCheckError::Unreachable(reason)) => UpdateDisplay::CheckFailed { reason },
         };
     }

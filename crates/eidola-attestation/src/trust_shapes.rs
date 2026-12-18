@@ -128,6 +128,9 @@ pub struct ReleaseIndex {
     pub git_commit: String,
     pub git_tag: String,
     pub released_at: String,
+    /// UTF-8 text, authenticated by the digest in the signed transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_notes: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_release: Option<PreviousRelease>,
     pub artifact_manifest: ArtifactManifestRef,
@@ -169,6 +172,19 @@ pub struct ReleaseTransition {
     pub artifact_manifest_sha256: String,
     pub required_policy_sha256: String,
     pub installed_policy_sha256: String,
+    /// Mandatory from schema 6. Omitted in schema 5 to preserve the signed bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contents: Option<ReleaseContents>,
+}
+
+/// The inventory is finalized before the transition is signed. A mirror may
+/// move the files, but cannot add, replace or hide a signed reservation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseContents {
+    pub notes_sha256: String,
+    /// Attestant id to SHA-256 of the exact signed JSON, sorted by id.
+    pub attestations: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

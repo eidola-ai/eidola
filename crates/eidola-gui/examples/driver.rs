@@ -1656,7 +1656,8 @@ mod driver {
                                     rekor_log_index: 168_338_904,
                                 }],
                                 manifest_sha256: "ab".repeat(32),
-                                claims_accepted: false,
+                                review: None,
+                    claims_accepted: false,
                             },
                         },
                     });

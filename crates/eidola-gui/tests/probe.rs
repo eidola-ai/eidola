@@ -995,6 +995,7 @@ fn a_verified_update_offers_to_install_and_restart(cx: &mut TestAppContext) {
                     rekor_log_index: 1,
                     attestants: Vec::new(),
                     manifest_sha256: "ab".repeat(32),
+                    review: None,
                     claims_accepted: false,
                 },
             },

@@ -9,9 +9,9 @@
 //!
 //! - CI's signature over the manifest, bound to the tag. The manifest is
 //!   not reproduced here; the attestations are the statements that it was.
-//! - Every attestation and release signature, through the updater's own
-//!   [`verify_release`](eidola_app_core::updater::verify_release), which
-//!   requires the pinned number of distinct trusted attestants for both.
+//! - Every attestation and transition signature, through the updater's
+//!   [publication checks](eidola_app_core::updater::verify_for_publication).
+//!   Publishing a signed reservation never grants installation authority.
 //! - The signed macOS app: the unsigned build the manifest measured, plus
 //!   the published signature material, must reconstruct the published
 //!   signed zip, and the reconstruction must carry the signature the
@@ -133,7 +133,14 @@ pub fn run(args: Args) -> Result<()> {
     );
 
     // ── release.json ────────────────────────────────────────────────────
+    let notes = crate::github::release_notes(&args.repo, &args.tag)?;
+    let mut contents = eidola_attestation::trust_shapes::ReleaseContents::new(&notes)?;
+    for id in &signers.attestations {
+        let document = fs::read(downloads.path().join(format!("attestation-{id}.json")))?;
+        contents.record(id, &document)?;
+    }
     let transition = eidola_attestation::trust_shapes::ReleaseTransition {
+        contents: Some(contents),
         artifact_manifest_sha256: release.manifest_sha256.clone(),
         required_policy_sha256: trust_root::UPDATE_POLICY_SHA256.to_string(),
         installed_policy_sha256: release.fields.update_policy_sha256.clone(),
@@ -158,6 +165,7 @@ pub fn run(args: Args) -> Result<()> {
             }))
         }).collect::<Result<Vec<_>>>()?,
         "transition": transition,
+        "release_notes": notes,
         "release_signatures": signers.release_signatures.iter().map(|id| -> Result<_> {
             Ok(serde_json::json!({
                 "url": url(&format!("release-{id}.bundle.json"))?,
@@ -189,22 +197,37 @@ pub fn run(args: Args) -> Result<()> {
         .enable_all()
         .build()
         .context("starting a runtime for the updater's verifier")?;
-    let evidence = runtime
-        .block_on(eidola_app_core::updater::verify_release(
+    let verified = runtime
+        .block_on(eidola_app_core::updater::verify_for_publication(
             &Fetcher::fixtures(downloads.path()),
             &index,
             &pins,
         ))
         .map_err(|e| anyhow::anyhow!("{e}"))
         .context("the release does not verify as an installed client verifies it")?;
-    let attested: Vec<String> = evidence
-        .summary
+    let complete = verified
+        .attestations
+        .iter()
+        .filter(|a| a.withheld.is_empty())
+        .count();
+    if complete < pins.min_human_attestations as usize {
+        eprintln!("WARNING — {complete} complete attestations. Publishing will BLOCK self-update.");
+    }
+    for att in &verified.attestations {
+        for claim in &att.withheld {
+            eprintln!(
+                "  WARNING — key {} withheld {}. {}",
+                att.fingerprint_hex, claim.claim_id, claim.explanation
+            );
+        }
+    }
+    let attested: Vec<String> = verified
         .attestations
         .iter()
         .map(|a| format!("{} (sha256:{})", a.attestant_id, a.fingerprint_hex))
         .collect();
     println!(
-        "  ✓ verified as clients verify it: {} attestation(s), {} release signature(s); \
+        "  ✓ authenticated for publication: {} attestation(s), {} release signature(s); \
          clients require {} distinct attestant(s)",
         attested.len(),
         signers.release_signatures.len(),
@@ -292,13 +315,13 @@ fn gate(
 /// the asset names `release-tool attest` uploads. Each attestation and each
 /// release signature must arrive with both of its signatures.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Signers {
-    attestations: Vec<String>,
-    release_signatures: Vec<String>,
+pub(crate) struct Signers {
+    pub(crate) attestations: Vec<String>,
+    pub(crate) release_signatures: Vec<String>,
 }
 
 impl Signers {
-    fn discover(assets: &[GhAsset]) -> Result<Self> {
+    pub(crate) fn discover(assets: &[GhAsset]) -> Result<Self> {
         let names: std::collections::BTreeSet<&str> =
             assets.iter().map(|a| a.name.as_str()).collect();
         // Attestant ids hold no `.`, so `attestation-<id>.bundle.json` is
