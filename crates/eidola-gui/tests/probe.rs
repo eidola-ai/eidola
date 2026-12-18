@@ -1096,6 +1096,7 @@ fn a_rejected_update_never_links_or_installs_and_its_reason_is_selectable(cx: &m
         c.update_check = Some(UpdateCheckSnapshot {
             checked_at_ms: eidola_app_core::now_ms(),
             result: UpdateCheckResult::Unverifiable {
+                review: None,
                 version: "0.2.0".into(),
                 tag: "v0.2.0".into(),
                 reason: reason.into(),
