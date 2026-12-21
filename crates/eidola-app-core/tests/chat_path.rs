@@ -9806,6 +9806,124 @@ fn a_failed_continuation_does_not_withdraw_tools() {
     });
 }
 
+/// REGRESSION: **`remember` at capacity under a name held by a block about
+/// another conversation is refused without a trace.** The refusal neither
+/// confirms the hidden name nor offers it for revision, the hidden block keeps
+/// its text, no `memory` action is written anywhere, and the turn emits for its
+/// own space exactly what a turn whose tool writes nothing does — nothing for
+/// the space or notebook the hidden block lives in.
+#[test]
+fn remember_at_capacity_under_a_hidden_name_is_refused_without_a_trace() {
+    use eidola_app_core::memory::MAX_MEMORY_BLOCKS;
+    run(|| {
+        let script = chat_harness::tool_script();
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ToolScript,
+            tool_script: script.clone(),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.set_memory_enabled(true);
+
+        *script.lock().unwrap() = (0..MAX_MEMORY_BLOCKS)
+            .map(|i| {
+                let args = serde_json::json!({ "block": format!("hidden_{i}"), "text": "private" });
+                ("remember".to_string(), args.to_string())
+            })
+            .collect();
+        let home = turn(&core, "Take notes.", None, None).space_id;
+        let agent = core
+            .runtime()
+            .block_on(core.list_space_participants(home.clone()))
+            .expect("participants")
+            .into_iter()
+            .find(|p| p.kind == "agent")
+            .expect("the answering agent")
+            .id;
+        let notebook = core
+            .runtime()
+            .block_on(core.promote_participant(agent.clone(), None, None))
+            .expect("share the agent")
+            .notebook_space_id;
+        let elsewhere = core
+            .runtime()
+            .block_on(core.create_space(Some("Elsewhere".into())))
+            .expect("a second space")
+            .id;
+        core.runtime()
+            .block_on(core.add_global_participant(elsewhere.clone(), agent.clone(), None))
+            .expect("the shared agent joins");
+
+        let memory_actions = || {
+            [&home, &notebook, &elsewhere]
+                .into_iter()
+                .flat_map(|s| {
+                    core.runtime()
+                        .block_on(core.test_space_actions(s.clone()))
+                        .expect("actions")
+                })
+                .filter(|a| a.action_type == "memory")
+                .count()
+        };
+        let held = memory_actions();
+        assert_eq!(held, MAX_MEMORY_BLOCKS);
+        let space_emissions = |changes: &[Change], space: &str| {
+            changes
+                .iter()
+                .filter(|c| matches!(c, Change::Space(s) if s == space))
+                .count()
+        };
+        let mut rx = core.subscribe_changes();
+
+        // Control: a tool round that writes nothing durable of its own.
+        *script.lock().unwrap() = vec![("nope".into(), "{}".into())];
+        turn(&core, "Anything?", Some(elsewhere.clone()), None);
+        let control = drain(&mut rx);
+
+        *script.lock().unwrap() = vec![(
+            "remember".into(),
+            serde_json::json!({ "block": "hidden_0", "text": "Overwrite probe." }).to_string(),
+        )];
+        turn(&core, "Remember this.", Some(elsewhere.clone()), None);
+        let probe = drain(&mut rx);
+
+        let refusal = flat_messages(mock.chat_bodies().last().expect("the follow-up"))
+            .into_iter()
+            .rfind(|(role, _)| role == "tool")
+            .expect("the refusal")
+            .1;
+        assert_eq!(
+            refusal,
+            format!(
+                "error: you already hold the maximum of {MAX_MEMORY_BLOCKS} memory blocks, all of \
+                 them notes about other conversations that are not shown here — nothing was \
+                 written. None of them can be revised from this conversation, so continue \
+                 without saving a new block here"
+            )
+        );
+        assert_eq!(memory_actions(), held, "no memory action anywhere");
+        let probed = core
+            .runtime()
+            .block_on(core.memory_blocks(agent.clone()))
+            .expect("blocks");
+        assert_eq!(probed.len(), MAX_MEMORY_BLOCKS);
+        assert!(
+            probed
+                .iter()
+                .all(|b| b.text == "private" && b.revisions.len() == 1),
+            "every hidden block is untouched"
+        );
+        for space in [&home, &notebook] {
+            assert_eq!(space_emissions(&probe, space), 0, "nothing about {space}");
+        }
+        assert_eq!(
+            space_emissions(&probe, &elsewhere),
+            space_emissions(&control, &elsewhere),
+            "the refusal adds no emission to the turn's own: {probe:?}"
+        );
+    });
+}
+
 /// REGRESSION: **a continuation that never left changes nothing about what the
 /// answer cost**, on both transports. Its hold is released at no cost, which
 /// took the turn's spend with it — and the answer written as it stood then
