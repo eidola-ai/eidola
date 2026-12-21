@@ -19879,7 +19879,7 @@ impl TurnPrep {
         outcomes: &[ToolOutcome],
     ) {
         let mut assistant =
-            assistant_tool_call_message(calls.iter().map(|c| c.raw.clone()).collect(), narration);
+            narrated_tool_call_message(calls.iter().map(|c| c.raw.clone()).collect(), narration);
         if !self.plain_route {
             let _ = eidola_common::chat_request::prune_message(
                 &mut assistant,
@@ -22950,22 +22950,21 @@ fn render_messages(
     messages
 }
 
-/// One tool round's `assistant` message: its calls, and its narration — the
-/// round's persisted `text` block — as `content`, or the `content: null` some
-/// templates require ("said nothing, called tools") when it said nothing.
-/// Never its reasoning. The live loop and the replay both build it here from
-/// the same persisted text, so their bytes — key order included — cannot
-/// drift.
-fn assistant_tool_call_message(
-    calls: Vec<serde_json::Value>,
-    narration: &str,
-) -> serde_json::Value {
+/// The base message for a tool round. Some templates require explicit
+/// null content when the model only called tools.
+fn assistant_tool_call_message(calls: Vec<serde_json::Value>) -> serde_json::Value {
     let mut assistant = serde_json::json!({"role": "assistant", "tool_calls": calls});
-    assistant["content"] = if narration.is_empty() {
-        serde_json::Value::Null
-    } else {
-        serde_json::Value::String(narration.to_string())
-    };
+    assistant["content"] = serde_json::Value::Null;
+    assistant
+}
+
+/// Both live and replayed rounds add the persisted public text in the same
+/// position. Private reasoning never enters this message.
+fn narrated_tool_call_message(calls: Vec<serde_json::Value>, narration: &str) -> serde_json::Value {
+    let mut assistant = assistant_tool_call_message(calls);
+    if !narration.is_empty() {
+        assistant["content"] = serde_json::Value::String(narration.to_owned());
+    }
     assistant
 }
 
@@ -23048,7 +23047,7 @@ fn trace_messages(
                     .filter(|b| b.block_type == "text")
                     .filter_map(|b| b.text_content.as_deref())
                     .collect();
-                messages.push(assistant_tool_call_message(calls, &narration));
+                messages.push(narrated_tool_call_message(calls, &narration));
             }
             "tool_result" => {
                 for b in group.iter().filter(|b| b.block_type == "tool_result") {
