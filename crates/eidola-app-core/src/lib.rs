@@ -11717,8 +11717,8 @@ impl Inner {
     /// Tool-call shape: `delta.tool_calls` arrives in pieces (id and function
     /// name in the first delta for an index, the `arguments` string across as
     /// many later deltas as the provider likes), so each round assembles them
-    /// per index and only decides whether it was a tool round once the stream
-    /// closes — see [`accumulate_tool_call_deltas`].
+    /// per call and only decides whether it was a tool round once the stream
+    /// closes — see [`ToolCallAssembler`].
     ///
     /// **Tool rounds are invisible pauses in the stream** (v1 decision): no new
     /// [`ChatStreamEvent`] variants, no round markers. Content deltas are still
@@ -11989,8 +11989,7 @@ impl Inner {
             LeadingHeaderFilter::default()
         };
         let mut full_reasoning = String::new();
-        let mut tool_call_acc: std::collections::BTreeMap<u64, StreamingToolCall> =
-            std::collections::BTreeMap::new();
+        let mut tool_call_acc = ToolCallAssembler::default();
         // A structurally unusable `delta.tool_calls` (present, non-null, not an
         // array) is stashed rather than raised inline: the SSE pump must still
         // drain so the raw exchange is recorded on the same exit path as a
@@ -12078,7 +12077,7 @@ impl Inner {
                 }
 
                 // Tool calls stream in pieces; fold each delta into the
-                // per-index accumulator (nothing is forwarded to the caller —
+                // round's assembler (nothing is forwarded to the caller —
                 // tool rounds are invisible pauses in v1). Absent/null is "no
                 // calls in this chunk"; anything non-array is structurally
                 // unusable and fails the turn (see `read_tool_calls`), never
@@ -12089,9 +12088,9 @@ impl Inner {
                     None | Some(serde_json::Value::Null) => {}
                     Some(serde_json::Value::Array(deltas)) => {
                         if tool_call_shape_error.is_none() {
-                            accumulate_tool_call_deltas(&mut tool_call_acc, deltas);
+                            tool_call_acc.push(deltas);
                             if tool_call_acc.len() > tools::MAX_CALLS_PER_ROUND {
-                                tool_call_acc.clear();
+                                tool_call_acc = ToolCallAssembler::default();
                                 tool_call_shape_error = Some(too_many_tool_calls());
                             }
                         }
@@ -12204,7 +12203,7 @@ impl Inner {
 
         let assembled = match tool_call_shape_error {
             Some(e) => Err(e),
-            None => finish_streaming_tool_calls(tool_call_acc),
+            None => tool_call_acc.finish(),
         };
         let tool_calls = match assembled {
             Ok(calls) => calls,
@@ -19590,8 +19589,8 @@ impl TurnPrep {
     ///
     /// Content blocks, in reading order: the round's `thinking` and `text`
     /// output when the model produced any alongside its calls, then one
-    /// `tool_use` block per call (`tool_name` + `tool_call_id` + the raw
-    /// arguments string in `data`).
+    /// `tool_use` block per call (`tool_name` + `tool_call_id` + the call's
+    /// arguments text in `data`, [`canonical_arguments`]).
     /// One transaction, like every other multi-statement action writer (the
     /// `persist_turn` rationale): the intermediate states are then not
     /// something any reader — or a crash — can keep.
@@ -19858,15 +19857,15 @@ impl TurnPrep {
     }
 
     /// Grow the in-flight messages array by one completed tool round: the
-    /// assistant message carrying the model's `tool_calls` **verbatim**,
+    /// assistant message carrying the model's calls with canonical arguments,
     /// followed by one `tool` message per result.
     ///
     /// The tool messages are deliberately **raw** — no `#<handle> · <label>`
     /// header. Headers identify *posts* by their author; a tool result is
     /// neither a post nor authored by a participant, and a fake header would
-    /// invite the model to address it as one. The assistant message keeps its
-    /// own content verbatim too, because the follow-up request must present
-    /// the exact call objects the model emitted — on an Eidola route, as far
+    /// invite the model to address it as one. The assistant message preserves
+    /// the provider's extra fields on plain routes. On an Eidola route,
+    /// the gateway accepts the call's fields only insofar
     /// as its request type names them: the gateway refuses a member it does
     /// not, so any other is dropped before the request is priced.
     fn append_tool_round_messages(&mut self, calls: &[ParsedToolCall], outcomes: &[ToolOutcome]) {
@@ -20491,14 +20490,16 @@ struct ParsedToolCall {
     id: String,
     /// The tool name the registry resolves.
     name: String,
-    /// The raw arguments **string** exactly as the model produced it. Parsed
-    /// as JSON at execution time; a parse failure is reported back to the
-    /// model as a tool error, not raised as a turn failure.
+    /// The call's arguments as one text ([`canonical_arguments`]): what is
+    /// executed, persisted in the `tool_use` block and replayed, live or from
+    /// history. A text that does not encode an object is never executed: the
+    /// model is told why as the call's tool error.
     arguments: String,
-    /// The verbatim tool-call object, replayed unchanged in the follow-up
-    /// request's assistant message. Preserving it byte-for-byte (rather than
-    /// re-serializing our parse) is what keeps provider-specific fields and
-    /// id formats intact across the round boundary.
+    /// The call object replayed in the follow-up request's assistant message:
+    /// the model's own object, its provider fields intact, with
+    /// `function.arguments` set to [`Self::arguments`], `type` defaulted to
+    /// `function` and no `index` framing key. A reopened history rebuilds the
+    /// same canonical members from the `tool_use` block ([`trace_messages`]).
     raw: serde_json::Value,
 }
 
@@ -20517,9 +20518,10 @@ struct ToolOutcome {
 /// `id` and `function.name` are required: without them there is nothing to
 /// execute and nothing to persist (the schema's `tool_use` block requires both
 /// a `tool_name` and a `tool_call_id`), so a malformed object is a turn
-/// failure rather than something to paper over. `function.arguments` defaults
-/// to `""` — an argument-less call is legitimate, and *invalid* argument JSON
-/// is a model mistake handled at execution time.
+/// failure rather than something to paper over. `function.arguments` is read
+/// into its canonical text ([`canonical_arguments`]); whether that text can be
+/// executed is decided at execution, where a model mistake is the call's tool
+/// error rather than a turn failure.
 fn parse_tool_call(value: &serde_json::Value) -> Result<ParsedToolCall, AppError> {
     let id = value
         .get("id")
@@ -20536,18 +20538,76 @@ fn parse_tool_call(value: &serde_json::Value) -> Result<ParsedToolCall, AppError
         .ok_or_else(|| AppError::ToolLoop {
             message: format!("the model returned a tool call (`{id}`) with no function name"),
         })?;
-    let arguments = value
-        .get("function")
-        .and_then(|f| f.get("arguments"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
+    let arguments = canonical_arguments(value.get("function").and_then(|f| f.get("arguments")));
+
+    // `id` and `function.name` are strings, so both levels are objects.
+    let mut replay = value.clone();
+    if let Some(call) = replay.as_object_mut() {
+        call.remove("index");
+        if call.get("type").is_none_or(serde_json::Value::is_null) {
+            call.insert("type".into(), "function".into());
+        }
+        if let Some(function) = call.get_mut("function").and_then(|f| f.as_object_mut()) {
+            function.insert(
+                "arguments".into(),
+                serde_json::Value::String(arguments.clone()),
+            );
+        }
+    }
     Ok(ParsedToolCall {
         id: id.to_string(),
         name: name.to_string(),
         arguments,
-        raw: value.clone(),
+        raw: replay,
     })
+}
+
+/// The arguments text a call is executed, persisted and replayed with.
+///
+/// * **Absent, `null`, or a string of JSON whitespace** is an argument-less
+///   call, spelled `{}`: it carries no value a default could stand in for,
+///   and an empty string is not a text every model's prompt format replays.
+/// * **Any other string** is kept byte for byte, whatever it holds: valid
+///   JSON or not, it is what the model wrote.
+/// * **An object** is its JSON text, so a call that sent its arguments
+///   unencoded runs with them rather than without them.
+/// * **Anything else** (a number, a boolean, an array) is its JSON text too,
+///   which encodes no object and so is refused at execution, never run as an
+///   argument-less call.
+fn canonical_arguments(value: Option<&serde_json::Value>) -> String {
+    match value {
+        None | Some(serde_json::Value::Null) => EMPTY_ARGUMENTS.to_string(),
+        Some(serde_json::Value::String(text)) => canonical_argument_text(text),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// [`canonical_arguments`] for a text: blank (JSON whitespace only) is `{}`,
+/// anything else is itself. A persisted `tool_use` block's arguments are
+/// replayed through it too, so a block written blank replays as it ran.
+fn canonical_argument_text(text: &str) -> String {
+    if text.trim_matches([' ', '\t', '\n', '\r']).is_empty() {
+        EMPTY_ARGUMENTS.to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// The arguments of a call that has none.
+const EMPTY_ARGUMENTS: &str = "{}";
+
+/// The object a call's canonical arguments text encodes, or the tool error
+/// that says why there is none. Nothing is defaulted: a text that is not JSON,
+/// or JSON that is not an object, is refused.
+fn tool_input(arguments: &str) -> Result<serde_json::Value, String> {
+    match serde_json::from_str::<serde_json::Value>(arguments) {
+        Err(e) => Err(format!("error: arguments are not valid JSON: {e}")),
+        Ok(value @ serde_json::Value::Object(_)) => Ok(value),
+        Ok(other) => Err(format!(
+            "error: arguments must be a JSON object; got {}",
+            json_type_name(&other)
+        )),
+    }
 }
 
 /// Read a `tool_calls` value into calls, distinguishing the three shapes that
@@ -20624,23 +20684,92 @@ const TOOL_CALL_FUNCTION_CANONICAL_KEYS: [&str; 2] = ["name", "arguments"];
 /// `index`, `id`, `type` and function `name`, and every later delta at the same
 /// index carries another slice of the `arguments` string. Nothing is
 /// guaranteed to arrive whole, so each canonical field is concatenated rather
-/// than assigned.
+/// than assigned — except that a delta restating a call's whole `id`, `type`
+/// or `name` so far is a restatement, not another fragment
+/// ([`push_invariant`]): some providers repeat that metadata on every chunk.
 ///
 /// **Provider fields are preserved too.** The blocking path replays a call
-/// object verbatim (`ParsedToolCall::raw`), so a streamed call must reach the
-/// follow-up request just as complete — otherwise a backend whose extension
-/// metadata is load-bearing works when blocking and breaks when streaming.
-/// `extra` / `function_extra` collect every non-canonical key at their level.
+/// object as the model sent it (`ParsedToolCall::raw`), so a streamed call
+/// must reach the follow-up request just as complete — otherwise a backend
+/// whose extension metadata is load-bearing works when blocking and breaks
+/// when streaming. `extra` / `function_extra` collect every non-canonical key
+/// at their level.
 #[derive(Default, Clone, Debug)]
 struct StreamingToolCall {
     id: String,
     name: String,
-    arguments: String,
+    arguments: StreamedArguments,
     call_type: String,
     /// Non-canonical keys seen at the tool-call level.
     extra: serde_json::Map<String, serde_json::Value>,
     /// Non-canonical keys seen inside `function`.
     function_extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A streamed call's `arguments` as they arrive: string fragments joined in
+/// order, or one JSON value a provider sent whole (an object, as some send a
+/// call's arguments unencoded). The two never mix: a call whose arguments
+/// arrive in both forms, or as two different whole values, has no one reading
+/// and fails the round ([`ToolCallAssembler::push`]).
+#[derive(Clone, Debug)]
+enum StreamedArguments {
+    Text(String),
+    Whole(serde_json::Value),
+}
+
+impl Default for StreamedArguments {
+    fn default() -> Self {
+        StreamedArguments::Text(String::new())
+    }
+}
+
+impl StreamedArguments {
+    /// Take one delta's `function.arguments`; `Err` when it contradicts what
+    /// came before. A `null` or empty fragment adds nothing.
+    fn push(&mut self, delta: &serde_json::Value) -> Result<(), &'static str> {
+        match (delta, &mut *self) {
+            (serde_json::Value::Null, _) => Ok(()),
+            (serde_json::Value::String(s), _) if s.is_empty() => Ok(()),
+            (serde_json::Value::String(s), StreamedArguments::Text(text)) => {
+                text.push_str(s);
+                Ok(())
+            }
+            (serde_json::Value::String(_), StreamedArguments::Whole(_)) => {
+                Err("both as text and as a JSON value")
+            }
+            (whole, StreamedArguments::Text(text)) if text.is_empty() => {
+                *self = StreamedArguments::Whole(whole.clone());
+                Ok(())
+            }
+            (_, StreamedArguments::Text(_)) => Err("both as text and as a JSON value"),
+            (whole, StreamedArguments::Whole(seen)) if whole == seen => Ok(()),
+            (_, StreamedArguments::Whole(_)) => Err("as two different JSON values"),
+        }
+    }
+
+    fn into_value(self) -> serde_json::Value {
+        match self {
+            StreamedArguments::Text(text) => serde_json::Value::String(text),
+            StreamedArguments::Whole(value) => value,
+        }
+    }
+}
+
+/// Append one fragment of a call's `id`, `type` or function `name`.
+///
+/// A fragment equal to the **whole** value so far is a restatement, not more
+/// of it: providers that repeat a call's metadata on every chunk send it whole
+/// each time. Every other fragment is appended, so a value split anywhere
+/// (`call_` + `1`, `ec` + `ho`, `a` + `a` after `call_`) assembles intact. The
+/// one split the rule cannot tell from a restatement is a value made of two
+/// equal halves sent as exactly those halves, which it reads as the
+/// restatement: no fragmentation contract distinguishes them, and a provider
+/// that restates is far likelier than an id or tool name that doubles itself.
+fn push_invariant(into: &mut String, fragment: &str) {
+    if fragment.is_empty() || (!into.is_empty() && into == fragment) {
+        return;
+    }
+    into.push_str(fragment);
 }
 
 /// Merge a delta's non-canonical keys into an accumulator.
@@ -20674,94 +20803,231 @@ fn merge_extra_fields(
     }
 }
 
-/// Fold one streamed `delta.tool_calls` array into the per-index accumulator.
+/// The tool calls of one streamed choice, assembled from its
+/// `delta.tool_calls` arrays as they arrive.
 ///
-/// Entries without an explicit `index` fall back to their position in the
-/// array — some providers omit it when only one call is in flight.
-fn accumulate_tool_call_deltas(
-    acc: &mut std::collections::BTreeMap<u64, StreamingToolCall>,
-    deltas: &[serde_json::Value],
-) {
-    for (pos, d) in deltas.iter().enumerate() {
-        let index = d
-            .get("index")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(pos as u64);
-        let entry = acc.entry(index).or_default();
-        if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
-            entry.id.push_str(id);
-        }
-        if let Some(t) = d.get("type").and_then(|v| v.as_str()) {
-            entry.call_type.push_str(t);
-        }
-        merge_extra_fields(&mut entry.extra, Some(d), &TOOL_CALL_CANONICAL_KEYS);
-        if let Some(f) = d.get("function") {
-            if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
-                entry.name.push_str(name);
-            }
-            if let Some(args) = f.get("arguments").and_then(|v| v.as_str()) {
-                entry.arguments.push_str(args);
-            }
-            merge_extra_fields(
-                &mut entry.function_extra,
-                Some(f),
-                &TOOL_CALL_FUNCTION_CANONICAL_KEYS,
-            );
-        }
-    }
+/// **Which call an entry belongs to.** An entry naming its `index` (a
+/// non-negative integer) belongs to that call. An entry with none — some
+/// providers omit it — belongs to a call by what it carries: one restating a
+/// call's whole `id` continues that call, one carrying a new `id` while the
+/// call in progress already has one opens the next call, and one carrying no
+/// `id` continues the sole call in progress (or opens the first). Whatever cannot
+/// be read that way fails the round rather than guessing, so no call is
+/// assembled from another's fragments and run:
+///
+/// * an `index` that is neither absent, `null` nor a non-negative integer;
+/// * a call opened without an `index` in a stream whose calls name theirs, or
+///   an `index` named after a call was opened without one — the two
+///   numberings cannot be told apart;
+/// * two entries without an `index` in one array that land on the same call
+///   (a provider streaming parallel calls positionally);
+/// * a call's `arguments` arriving in contradicting forms
+///   ([`StreamedArguments`]).
+///
+/// The first failure is kept and the stream still drains, so the exchange is
+/// recorded on the same exit as any unusable round.
+#[derive(Default, Clone, Debug)]
+pub(crate) struct ToolCallAssembler {
+    calls: std::collections::BTreeMap<u64, StreamingToolCall>,
+    /// The call the last entry went to: where an entry with no `index` and no
+    /// new `id` continues.
+    current: Option<u64>,
+    /// Whether an entry named its `index`.
+    indexed: bool,
+    /// Whether a call was opened by an entry without one.
+    unindexed: bool,
+    /// Whole ids supplied on unindexed calls. In this mode a new id opens
+    /// a new call, so these keys never change as arguments arrive.
+    by_id: std::collections::HashMap<String, u64>,
+    failure: Option<String>,
 }
 
-/// Finalize the streamed accumulator into [`ParsedToolCall`]s, in index order.
-///
-/// The rebuilt object carries the accumulated provider fields alongside the
-/// canonical ones, so the follow-up request replays a streamed call as
-/// completely as the blocking path replays a whole one. `index` is
-/// deliberately *not* replayed: it is the SSE fragment key, not part of the
-/// call — a non-streaming `tool_calls` entry has no such field.
-fn finish_streaming_tool_calls(
-    acc: std::collections::BTreeMap<u64, StreamingToolCall>,
-) -> Result<Vec<ParsedToolCall>, AppError> {
-    if acc.len() > tools::MAX_CALLS_PER_ROUND {
-        return Err(too_many_tool_calls());
+impl ToolCallAssembler {
+    /// Fold one `delta.tool_calls` array in.
+    pub(crate) fn push(&mut self, deltas: &[serde_json::Value]) {
+        if self.failure.is_some() {
+            return;
+        }
+        if let Err(reason) = self.fold(deltas) {
+            self.calls.clear();
+            self.by_id.clear();
+            self.failure = Some(reason);
+        }
     }
-    streamed_tool_call_objects(acc)
-        .iter()
-        .map(parse_tool_call)
-        .collect()
-}
 
-/// The streamed accumulator as the tool-call objects it assembled, in index
-/// order: what a blocking `message.tool_calls` holds.
-fn streamed_tool_call_objects(
-    acc: std::collections::BTreeMap<u64, StreamingToolCall>,
-) -> Vec<serde_json::Value> {
-    acc.into_values()
-        .map(|c| {
-            let call_type = if c.call_type.is_empty() {
-                serde_json::Value::String("function".to_string())
-            } else {
-                serde_json::Value::String(c.call_type)
+    fn fold(&mut self, deltas: &[serde_json::Value]) -> Result<(), String> {
+        // The calls this array's index-less entries went to.
+        let mut positional = std::collections::HashSet::new();
+        for d in deltas {
+            let slot = match d.get("index").filter(|i| !i.is_null()) {
+                Some(index) => {
+                    let index = index.as_u64().ok_or_else(|| {
+                        format!(
+                            "the model streamed a tool call whose `index` is not a \
+                             non-negative integer ({})",
+                            json_type_name(index)
+                        )
+                    })?;
+                    if self.unindexed {
+                        return Err(MIXED_INDICES.to_string());
+                    }
+                    self.indexed = true;
+                    index
+                }
+                None => {
+                    let slot = self.unindexed_slot(d)?;
+                    if !positional.insert(slot) {
+                        return Err("the model streamed two tool-call entries with no `index` \
+                                    in one delta, and they cannot be told apart"
+                            .to_string());
+                    }
+                    slot
+                }
             };
-            // Provider fields first, canonical fields last: the canonical keys
-            // are excluded from `extra` by construction, but writing them last
-            // makes the precedence explicit rather than incidental.
-            let mut function = c.function_extra;
-            function.insert("name".into(), serde_json::Value::String(c.name));
-            function.insert("arguments".into(), serde_json::Value::String(c.arguments));
+            self.current = Some(slot);
+            let entry = self.calls.entry(slot).or_default();
+            if let Some(id) = d.get("id").and_then(|v| v.as_str()) {
+                if self.unindexed && entry.id.is_empty() && !id.is_empty() {
+                    self.by_id.insert(id.to_owned(), slot);
+                }
+                push_invariant(&mut entry.id, id);
+            }
+            if let Some(t) = d.get("type").and_then(|v| v.as_str()) {
+                push_invariant(&mut entry.call_type, t);
+            }
+            merge_extra_fields(&mut entry.extra, Some(d), &TOOL_CALL_CANONICAL_KEYS);
+            if let Some(f) = d.get("function") {
+                if let Some(name) = f.get("name").and_then(|v| v.as_str()) {
+                    push_invariant(&mut entry.name, name);
+                }
+                if let Some(args) = f.get("arguments") {
+                    entry.arguments.push(args).map_err(|how| {
+                        format!("the model streamed a tool call's arguments {how}")
+                    })?;
+                }
+                merge_extra_fields(
+                    &mut entry.function_extra,
+                    Some(f),
+                    &TOOL_CALL_FUNCTION_CANONICAL_KEYS,
+                );
+            }
+        }
+        Ok(())
+    }
 
-            let mut object = c.extra;
-            object.insert("id".into(), serde_json::Value::String(c.id));
-            object.insert("type".into(), call_type);
-            object.insert("function".into(), serde_json::Value::Object(function));
-            serde_json::Value::Object(object)
-        })
-        .collect()
+    /// The call an entry with no `index` belongs to (see the type's docs).
+    fn unindexed_slot(&mut self, d: &serde_json::Value) -> Result<u64, String> {
+        let id = d
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        if let Some(id) = id {
+            if let Some(&slot) = self.by_id.get(id) {
+                return Ok(slot);
+            }
+            if self.indexed {
+                // A partial id on an indexed call may still be growing. Do
+                // not treat a shared prefix as a unique whole id.
+                let mut matches = self.calls.iter().filter(|(_, c)| c.id == id);
+                if let Some((&slot, _)) = matches.next() {
+                    if matches.next().is_some() {
+                        return Err(MIXED_INDICES.to_string());
+                    }
+                    return Ok(slot);
+                }
+            }
+        }
+        if id.is_none() && self.calls.len() > 1 {
+            return Err("a streamed tool-call fragment has neither index nor id and could belong to several calls".into());
+        }
+        let opens = match self.current {
+            None => true,
+            Some(current) => id.is_some() && !self.calls[&current].id.is_empty(),
+        };
+        if !opens {
+            return Ok(self.current.unwrap_or_default());
+        }
+        if self.indexed {
+            return Err(MIXED_INDICES.to_string());
+        }
+        self.unindexed = true;
+        Ok(self.calls.len() as u64)
+    }
+
+    /// The number of calls opened so far.
+    pub(crate) fn len(&self) -> usize {
+        self.calls.len()
+    }
+
+    /// Whether no call was opened.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.calls.is_empty()
+    }
+
+    /// The assembly's failure, if it failed ([`AppError::ToolLoop`]).
+    pub(crate) fn failure(&self) -> Option<AppError> {
+        self.failure
+            .clone()
+            .map(|message| AppError::ToolLoop { message })
+    }
+
+    /// The tool-call objects assembled, in call order: what a blocking
+    /// `message.tool_calls` holds. Empty when the assembly failed.
+    ///
+    /// The rebuilt object carries the accumulated provider fields alongside
+    /// the canonical ones, so the follow-up request replays a streamed call as
+    /// completely as the blocking path replays a whole one. `index` is
+    /// deliberately *not* replayed: it is the SSE fragment key, not part of
+    /// the call — a non-streaming `tool_calls` entry has no such field.
+    pub(crate) fn objects(self) -> Vec<serde_json::Value> {
+        self.calls
+            .into_values()
+            .map(|c| {
+                let call_type = if c.call_type.is_empty() {
+                    serde_json::Value::String("function".to_string())
+                } else {
+                    serde_json::Value::String(c.call_type)
+                };
+                // Provider fields first, canonical fields last: the canonical
+                // keys are excluded from `extra` by construction, but writing
+                // them last makes the precedence explicit rather than
+                // incidental.
+                let mut function = c.function_extra;
+                function.insert("name".into(), serde_json::Value::String(c.name));
+                function.insert("arguments".into(), c.arguments.into_value());
+
+                let mut object = c.extra;
+                object.insert("id".into(), serde_json::Value::String(c.id));
+                object.insert("type".into(), call_type);
+                object.insert("function".into(), serde_json::Value::Object(function));
+                serde_json::Value::Object(object)
+            })
+            .collect()
+    }
+
+    /// Finalize into [`ParsedToolCall`]s, in call order: the assembly's
+    /// failure, a round past [`tools::MAX_CALLS_PER_ROUND`], or the calls read
+    /// as a blocking answer's are ([`parse_tool_call`]).
+    fn finish(self) -> Result<Vec<ParsedToolCall>, AppError> {
+        if let Some(e) = self.failure() {
+            return Err(e);
+        }
+        if self.len() > tools::MAX_CALLS_PER_ROUND {
+            return Err(too_many_tool_calls());
+        }
+        self.objects().iter().map(parse_tool_call).collect()
+    }
 }
+
+/// The refusal of a stream that numbers its calls both ways.
+const MIXED_INDICES: &str = "the model streamed tool calls both with and without an `index`, \
+                             and they cannot be told apart";
 
 /// Execute a round's tool calls, in order, against the turn's registry.
 ///
-/// Never fails: an unknown tool, unparseable arguments, or a tool's own error
-/// all become an honest error *result* the model reads on the next round.
+/// Never fails: an unknown tool, arguments that do not encode an object
+/// ([`tool_input`]), or a tool's own error all become an honest error
+/// *result* the model reads on the next round.
 /// That is the agent-harness contract (the same one a file-reading tool gives
 /// a model), and it is why a mistaken tool name doesn't burn a turn.
 ///
@@ -20793,20 +21059,13 @@ async fn execute_tool_calls(
                 ),
                 false,
             ),
-            Some(tool) => {
-                let args: Result<serde_json::Value, _> = if call.arguments.trim().is_empty() {
-                    Ok(serde_json::json!({}))
-                } else {
-                    serde_json::from_str(&call.arguments)
-                };
-                match args {
-                    Err(e) => (format!("error: arguments are not valid JSON: {e}"), false),
-                    Ok(args) => match tool.call(args).await {
-                        Ok(result) => (result, true),
-                        Err(e) => (format!("error: {e}"), false),
-                    },
-                }
-            }
+            Some(tool) => match tool_input(&call.arguments) {
+                Err(refusal) => (refusal, false),
+                Ok(args) => match tool.call(args).await {
+                    Ok(result) => (result, true),
+                    Err(e) => (format!("error: {e}"), false),
+                },
+            },
         };
         out.push(ToolOutcome {
             call_id: call.id.clone(),
@@ -22972,10 +23231,12 @@ fn tool_result_message(call_id: &str, content: &str) -> serde_json::Value {
 /// ever replayed; the caller supplies exactly its own spine inferences' blocks
 /// (see [`db::assembly_trace_blocks`]).
 ///
-/// One fidelity note: the live round replays the model's call objects
-/// *verbatim*, extension fields intact, because it still holds them. Across
-/// turns only the persisted `(id, name, arguments)` survive, so a replayed call
-/// is reconstructed in the canonical OpenAI shape. Provider extension fields on
+/// One fidelity note: the live round replays the model's call objects with
+/// their extension fields intact, because it still holds them. Across turns
+/// only the persisted `(id, name, arguments)` survive, so a replayed call is
+/// reconstructed in the canonical OpenAI shape, its arguments the canonical
+/// text the live round replayed ([`canonical_argument_text`], which also
+/// replays a block written blank as the argument-less call it ran as). Provider extension fields on
 /// a call do not outlive their turn — which also means a round whose provider
 /// sent extra keys reads back a few bytes different from the request that
 /// carried it live. That is a **one-time** difference at the boundary of that
@@ -23017,7 +23278,9 @@ fn trace_messages(
                             "type": "function",
                             "function": {
                                 "name": b.tool_name.clone().unwrap_or_default(),
-                                "arguments": b.data.clone().unwrap_or_default(),
+                                "arguments": canonical_argument_text(
+                                    b.data.as_deref().unwrap_or_default(),
+                                ),
                             },
                         })
                     })
@@ -27900,15 +28163,8 @@ mod tests {
             .expect_err("one call past the cap");
         assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
 
-        let mut acc = std::collections::BTreeMap::new();
-        accumulate_tool_call_deltas(&mut acc, &at_cap);
-        assert_eq!(
-            finish_streaming_tool_calls(acc).unwrap().len(),
-            at_cap.len()
-        );
-        let mut acc = std::collections::BTreeMap::new();
-        accumulate_tool_call_deltas(&mut acc, &past_cap);
-        let err = finish_streaming_tool_calls(acc).expect_err("one call past the cap");
+        assert_eq!(assemble(&[&at_cap]).unwrap().len(), at_cap.len());
+        let err = assemble(&[&past_cap]).expect_err("one call past the cap");
         assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
     }
 
@@ -27951,7 +28207,7 @@ mod tests {
             .map(|i| ParsedToolCall {
                 id: format!("call_{i}"),
                 name: "flood".into(),
-                arguments: String::new(),
+                arguments: EMPTY_ARGUMENTS.into(),
                 raw: serde_json::Value::Null,
             })
             .collect();
@@ -28011,24 +28267,19 @@ mod tests {
     /// blocking and break when streaming.
     #[test]
     fn streamed_tool_calls_carry_provider_fields_through_reassembly() {
-        let mut acc = std::collections::BTreeMap::new();
-        accumulate_tool_call_deltas(
-            &mut acc,
+        let calls = assemble(&[
             &[serde_json::json!({
                 "index": 0, "id": "call_", "type": "func",
                 "provider_tag": "alpha", "trace": { "span": "s1" },
                 "function": { "name": "ec", "cache_key": "k1" }
             })],
-        );
-        accumulate_tool_call_deltas(
-            &mut acc,
             &[serde_json::json!({
                 "index": 0, "id": "1", "type": "tion",
                 "provider_tag": "beta",
                 "function": { "name": "ho", "arguments": "{}", "cache_key": "k2" }
             })],
-        );
-        let calls = finish_streaming_tool_calls(acc).expect("assembles");
+        ])
+        .expect("assembles");
         assert_eq!(calls.len(), 1);
         let raw = &calls[0].raw;
 
@@ -28053,20 +28304,411 @@ mod tests {
 
     #[test]
     fn a_null_provider_field_never_erases_an_earlier_value() {
-        let mut acc = std::collections::BTreeMap::new();
-        accumulate_tool_call_deltas(
-            &mut acc,
+        let calls = assemble(&[
             &[serde_json::json!({
                 "index": 0, "id": "c1", "provider_tag": "alpha",
                 "function": { "name": "echo", "arguments": "{}" }
             })],
-        );
-        accumulate_tool_call_deltas(
-            &mut acc,
             &[serde_json::json!({ "index": 0, "provider_tag": null })],
-        );
-        let calls = finish_streaming_tool_calls(acc).expect("assembles");
+        ])
+        .expect("assembles");
         assert_eq!(calls[0].raw["provider_tag"], "alpha");
+    }
+
+    /// Fold each `delta.tool_calls` array in, in order, and finish.
+    fn assemble(chunks: &[&[serde_json::Value]]) -> Result<Vec<ParsedToolCall>, AppError> {
+        let mut acc = ToolCallAssembler::default();
+        for chunk in chunks {
+            acc.push(chunk);
+        }
+        acc.finish()
+    }
+
+    fn blocking_call(arguments: Option<serde_json::Value>) -> serde_json::Value {
+        let mut call = serde_json::json!({
+            "id": "call_1", "type": "function", "function": { "name": "echo" }
+        });
+        if let Some(arguments) = arguments {
+            call["function"]["arguments"] = arguments;
+        }
+        call
+    }
+
+    /// A tool counting its runs and keeping the arguments it ran with.
+    #[derive(Default)]
+    struct Recorder {
+        runs: std::sync::Mutex<Vec<serde_json::Value>>,
+    }
+
+    impl tools::Tool for Recorder {
+        fn name(&self) -> &str {
+            "echo"
+        }
+        fn description(&self) -> &str {
+            "record"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn call<'a>(&'a self, arguments: serde_json::Value) -> tools::ToolFuture<'a> {
+            self.runs.lock().unwrap().push(arguments);
+            Box::pin(async { Ok("ran".to_string()) })
+        }
+    }
+
+    /// Every form `function.arguments` can take reads into one text that is
+    /// executed, persisted and replayed alike: an object runs with its
+    /// members (never as an argument-less call), a value carrying nothing is
+    /// the argument-less `{}`, and a text or value encoding no object is never
+    /// run.
+    #[tokio::test]
+    async fn every_arguments_form_reads_into_the_text_it_runs_and_replays_with() {
+        let forms: [(Option<serde_json::Value>, &str, Option<serde_json::Value>); 12] = [
+            (
+                Some(serde_json::json!({"limit": 5})),
+                r#"{"limit":5}"#,
+                Some(serde_json::json!({"limit": 5})),
+            ),
+            (
+                Some(serde_json::json!(r#"{"limit": 5}"#)),
+                r#"{"limit": 5}"#,
+                Some(serde_json::json!({"limit": 5})),
+            ),
+            (
+                Some(serde_json::json!(" {\"limit\":5}\n")),
+                " {\"limit\":5}\n",
+                Some(serde_json::json!({"limit": 5})),
+            ),
+            (None, "{}", Some(serde_json::json!({}))),
+            (
+                Some(serde_json::Value::Null),
+                "{}",
+                Some(serde_json::json!({})),
+            ),
+            (
+                Some(serde_json::json!("")),
+                "{}",
+                Some(serde_json::json!({})),
+            ),
+            (
+                Some(serde_json::json!(" \t\r\n")),
+                "{}",
+                Some(serde_json::json!({})),
+            ),
+            (Some(serde_json::json!("{not json")), "{not json", None),
+            (Some(serde_json::json!("[1]")), "[1]", None),
+            (Some(serde_json::json!(5)), "5", None),
+            (
+                Some(serde_json::json!([{"limit": 5}])),
+                r#"[{"limit":5}]"#,
+                None,
+            ),
+            (Some(serde_json::json!(true)), "true", None),
+        ];
+        for (form, text, input) in forms {
+            let call = parse_tool_call(&blocking_call(form.clone())).expect("parses");
+            assert_eq!(call.arguments, text, "{form:?}");
+            assert_eq!(
+                call.raw["function"]["arguments"],
+                serde_json::Value::String(text.into()),
+                "the replay carries the same text: {form:?}"
+            );
+
+            let recorder = std::sync::Arc::new(Recorder::default());
+            let mut registry = tools::ToolRegistry::new();
+            registry.register(recorder.clone());
+            let outcomes = execute_tool_calls(&registry, std::slice::from_ref(&call)).await;
+            let runs = recorder.runs.lock().unwrap().clone();
+            match input {
+                Some(input) => {
+                    assert!(outcomes[0].ok, "{form:?}: {}", outcomes[0].content);
+                    assert_eq!(runs, vec![input], "{form:?}");
+                }
+                None => {
+                    assert!(runs.is_empty(), "{form:?} must not run, ran with {runs:?}");
+                    assert!(!outcomes[0].ok);
+                    assert!(
+                        outcomes[0].content.starts_with("error: arguments "),
+                        "{form:?}: {}",
+                        outcomes[0].content
+                    );
+                }
+            }
+        }
+    }
+
+    /// Strict native formats replay exactly the canonical text: Qwen3.5
+    /// refuses an empty string and a non-object, and accepts what a call
+    /// carrying nothing is replayed as.
+    #[test]
+    fn a_replayed_argument_less_call_is_one_qwen35_renders() {
+        use eidola_common::prompt_rules::{Conversation, PromptFormat, check};
+        let verdict = |call: &serde_json::Value| {
+            let messages = [
+                serde_json::json!({"role": "user", "content": "hi"}),
+                assistant_tool_call_message(vec![call.clone()]),
+            ];
+            check(
+                PromptFormat::Qwen35,
+                &Conversation {
+                    messages: &messages,
+                    tools: None,
+                    stop: false,
+                    continuation: None,
+                },
+            )
+        };
+        assert!(verdict(&blocking_call(Some(serde_json::json!("")))).is_err());
+        for form in [
+            None,
+            Some(serde_json::Value::Null),
+            Some(serde_json::json!("")),
+            Some(serde_json::json!({"limit": 5})),
+        ] {
+            let call = parse_tool_call(&blocking_call(form.clone())).unwrap();
+            assert_eq!(verdict(&call.raw), Ok(()), "{form:?}");
+        }
+    }
+
+    /// The replay object keeps a call's provider fields, defaults its `type`
+    /// and drops the `index` framing key, as a streamed call's does.
+    #[test]
+    fn a_blocking_call_replays_as_its_streamed_twin_does() {
+        let whole = serde_json::json!({
+            "index": 0, "id": "call_1", "provider_tag": "alpha",
+            "function": { "name": "echo", "arguments": {"text": "x"}, "cache_key": "k" }
+        });
+        let blocking = parse_tool_call(&whole).unwrap();
+        let streamed = assemble(&[
+            &[serde_json::json!({
+                "index": 0, "id": "call_", "provider_tag": "alpha",
+                "function": { "name": "ec", "cache_key": "k" }
+            })],
+            &[serde_json::json!({
+                "index": 0, "id": "1",
+                "function": { "name": "ho", "arguments": {"text": "x"} }
+            })],
+        ])
+        .unwrap();
+        assert_eq!(streamed.len(), 1);
+        assert_eq!(streamed[0].raw, blocking.raw);
+        assert_eq!(streamed[0].arguments, blocking.arguments);
+        assert_eq!(
+            blocking.raw,
+            serde_json::json!({
+                "id": "call_1", "type": "function", "provider_tag": "alpha",
+                "function": { "name": "echo", "arguments": r#"{"text":"x"}"#, "cache_key": "k" }
+            })
+        );
+    }
+
+    /// A provider restating a call's metadata on every chunk assembles the
+    /// call its blocking answer holds, while metadata split into fragments —
+    /// including fragments that repeat one another — and every arguments
+    /// fragment are still joined.
+    #[test]
+    fn restated_metadata_is_read_once_and_fragments_are_still_joined() {
+        let restated = assemble(&[
+            &[serde_json::json!({
+                "index": 0, "id": "call_1", "type": "function",
+                "function": { "name": "echo", "arguments": "" }
+            })],
+            &[serde_json::json!({
+                "index": 0, "id": "call_1", "type": "function",
+                "function": { "name": "echo", "arguments": "{\"text\":\"1" }
+            })],
+            &[serde_json::json!({
+                "index": 0, "id": "call_1", "type": "function",
+                "function": { "name": "echo", "arguments": "1\"}" }
+            })],
+        ])
+        .unwrap();
+        assert_eq!(restated.len(), 1);
+        assert_eq!(restated[0].id, "call_1");
+        assert_eq!(restated[0].name, "echo");
+        assert_eq!(restated[0].raw["type"], "function");
+        assert_eq!(restated[0].arguments, r#"{"text":"11"}"#);
+
+        let fragmented = assemble(&[
+            &[serde_json::json!({"index": 0, "id": "call_", "function": {"name": "e"}})],
+            &[serde_json::json!({"index": 0, "id": "a", "function": {"name": "c"}})],
+            &[serde_json::json!({"index": 0, "id": "a", "function": {"name": "ho"}})],
+            &[serde_json::json!({"index": 0, "function": {"arguments": "{}"}})],
+        ])
+        .unwrap();
+        assert_eq!(fragmented[0].id, "call_aa");
+        assert_eq!(fragmented[0].name, "echo");
+        assert_eq!(fragmented[0].arguments, "{}");
+
+        // Arguments are never read as restatements.
+        let repeated = assemble(&[
+            &[serde_json::json!({"index": 0, "id": "c", "function": {"name": "echo", "arguments": "{}"}})],
+            &[serde_json::json!({"index": 0, "function": {"arguments": "{}"}})],
+        ])
+        .unwrap();
+        assert_eq!(repeated[0].arguments, "{}{}");
+    }
+
+    /// Arguments a provider streams as one JSON value are taken whole, a
+    /// restatement of that value is one value, and arguments arriving in
+    /// contradicting forms fail the round rather than run either reading.
+    #[test]
+    fn streamed_whole_arguments_are_taken_whole_or_refused_when_they_contradict() {
+        let opening = serde_json::json!({"index": 0, "id": "c", "function": {"name": "echo"}});
+        let whole = |arguments: serde_json::Value| serde_json::json!({"index": 0, "function": {"arguments": arguments}});
+        let calls = assemble(&[
+            std::slice::from_ref(&opening),
+            &[whole(serde_json::json!({"limit": 5}))],
+            &[whole(serde_json::json!({"limit": 5}))],
+            &[whole(serde_json::json!(""))],
+            &[whole(serde_json::Value::Null)],
+        ])
+        .unwrap();
+        assert_eq!(calls[0].arguments, r#"{"limit":5}"#);
+
+        for contradiction in [
+            [
+                whole(serde_json::json!("{\"limit\":")),
+                whole(serde_json::json!({"limit": 5})),
+            ],
+            [
+                whole(serde_json::json!({"limit": 5})),
+                whole(serde_json::json!("}")),
+            ],
+            [
+                whole(serde_json::json!({"limit": 5})),
+                whole(serde_json::json!({"limit": 6})),
+            ],
+        ] {
+            let err = assemble(&[
+                std::slice::from_ref(&opening),
+                std::slice::from_ref(&contradiction[0]),
+                std::slice::from_ref(&contradiction[1]),
+            ])
+            .expect_err("contradicting arguments");
+            assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
+        }
+    }
+
+    /// Calls streamed without an `index` are told apart by what they carry,
+    /// and a stream whose entries cannot be told apart fails the round.
+    #[test]
+    fn calls_streamed_without_an_index_are_told_apart_or_refused() {
+        let call = |id: &str, name: &str, arguments: &str| serde_json::json!({"id": id, "function": {"name": name, "arguments": arguments}});
+        // One call in flight, continued by entries that carry no id.
+        let one = assemble(&[
+            &[serde_json::json!({"id": "c1", "function": {"name": "echo"}})],
+            &[serde_json::json!({"function": {"arguments": "{\"text\":"}})],
+            &[serde_json::json!({"index": null, "function": {"arguments": "\"x\"}"}})],
+        ])
+        .unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].arguments, r#"{"text":"x"}"#);
+
+        // Whole calls, one per chunk or several in one array, each its own.
+        for chunks in [
+            vec![
+                vec![call("c1", "echo", "{}")],
+                vec![call("c2", "count", "{}")],
+            ],
+            vec![vec![call("c1", "echo", "{}"), call("c2", "count", "{}")]],
+        ] {
+            let chunks: Vec<&[serde_json::Value]> = chunks.iter().map(Vec::as_slice).collect();
+            let calls = assemble(&chunks).unwrap();
+            let ids: Vec<(&str, &str)> = calls
+                .iter()
+                .map(|c| (c.id.as_str(), c.name.as_str()))
+                .collect();
+            assert_eq!(ids, [("c1", "echo"), ("c2", "count")]);
+        }
+
+        // A restating provider without indices continues the call it names.
+        let restated = assemble(&[
+            &[call("c1", "echo", "{\"text\":")],
+            &[call("c2", "count", "{}")],
+            &[call("c1", "echo", "\"x\"}")],
+        ])
+        .unwrap();
+        assert_eq!(restated[0].arguments, r#"{"text":"x"}"#);
+        assert_eq!(restated[1].arguments, "{}");
+
+        let ambiguous: [&[&[serde_json::Value]]; 7] = [
+            &[
+                &[
+                    serde_json::json!({"index":0,"id":"call_","function":{"name":"echo"}}),
+                    serde_json::json!({"index":1,"id":"call_","function":{"name":"count"}}),
+                ],
+                &[call("call_", "echo", "{}")],
+            ],
+            // Never append an anonymous fragment to the most recent of
+            // several calls. The provider could be interleaving them.
+            &[
+                &[call("c1", "echo", ""), call("c2", "count", "")],
+                &[serde_json::json!({"function":{"arguments":"{}"}})],
+            ],
+            &[
+                &[
+                    serde_json::json!({"index":0,"id":"c1","function":{"name":"echo"}}),
+                    serde_json::json!({"index":1,"id":"c2","function":{"name":"count"}}),
+                ],
+                &[serde_json::json!({"function":{"arguments":"{}"}})],
+            ],
+            // Two index-less entries in one array, both continuing one call.
+            &[
+                &[serde_json::json!({"id": "c1", "function": {"name": "echo"}})],
+                &[
+                    serde_json::json!({"function": {"arguments": "{}"}}),
+                    serde_json::json!({"function": {"arguments": "{}"}}),
+                ],
+            ],
+            // A call opened without an index in a stream that numbers them.
+            &[
+                &[serde_json::json!({"index": 0, "id": "c1", "function": {"name": "echo"}})],
+                &[call("c2", "echo", "{}")],
+            ],
+            // An index named after a call was opened without one.
+            &[
+                &[call("c1", "echo", "{}")],
+                &[serde_json::json!({"index": 1, "id": "c2", "function": {"name": "echo"}})],
+            ],
+            // An index that is not a non-negative integer.
+            &[&[serde_json::json!({"index": "0", "id": "c1", "function": {"name": "echo"}})]],
+        ];
+        for chunks in ambiguous {
+            let err = assemble(chunks).expect_err("entries that cannot be told apart");
+            assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
+        }
+    }
+
+    /// A reopened history replays a `tool_use` block's arguments as the live
+    /// round did: verbatim, and a blank block as the argument-less `{}`.
+    #[test]
+    fn a_reopened_round_replays_its_arguments_as_the_live_round_did() {
+        let block = |id: &str, data: Option<&str>| db::TraceBlockRow {
+            action_id: "a1".into(),
+            action_type: "tool_call".into(),
+            block_type: "tool_use".into(),
+            tool_name: Some("echo".into()),
+            tool_call_id: Some(id.into()),
+            text_content: None,
+            data: data.map(str::to_string),
+        };
+        let (messages, _) = trace_messages(
+            &[
+                block("c1", Some(r#"{"limit": 5}"#)),
+                block("c2", Some("")),
+                block("c3", None),
+                block("c4", Some("{not json")),
+            ],
+            &mut std::collections::HashSet::new(),
+        );
+        let arguments: Vec<&str> = messages[0]["tool_calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["function"]["arguments"].as_str().unwrap())
+            .collect();
+        assert_eq!(arguments, [r#"{"limit": 5}"#, "{}", "{}", "{not json"]);
     }
 
     // --- Trace assembly (task 34) -------------------------------------

@@ -8976,9 +8976,8 @@ pub async fn insert_text_content_block(
 /// Insert a `tool_use` content block — one tool call the model requested.
 ///
 /// The schema requires both `tool_name` and `tool_call_id` on this block type
-/// (and forbids `media_data`); the raw argument string is stored verbatim in
-/// `data`, so the Record shows exactly what the model asked for, valid JSON or
-/// not.
+/// (and forbids `media_data`); the call's arguments text is stored verbatim in
+/// `data` — the text the call ran and is replayed with, valid JSON or not.
 pub async fn insert_tool_use_content_block(
     conn: &Connection,
     id: &str,
@@ -9408,7 +9407,7 @@ pub struct TraceBlockRow {
     pub tool_call_id: Option<String>,
     /// A `tool_result` block's text — what the model was shown.
     pub text_content: Option<String>,
-    /// A `tool_use` block's raw arguments string.
+    /// A `tool_use` block's arguments text.
     pub data: Option<String>,
 }
 

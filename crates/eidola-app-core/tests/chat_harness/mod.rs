@@ -106,6 +106,37 @@ pub fn strict_gateway_read(body: &[u8]) -> Result<(), String> {
         .map_err(|r| format!("{}: {}", r.param, r.error))
 }
 
+/// The form [`ChatBehavior::ToolCallArguments`] gives a call's
+/// `function.arguments`.
+#[derive(Clone, Copy, Debug)]
+pub enum ArgumentsForm {
+    /// Round 1's arguments as a JSON object rather than a string encoding one.
+    Object,
+    /// No `arguments` member at all.
+    Missing,
+    /// `arguments: null`.
+    Null,
+    /// `arguments: ""`.
+    Empty,
+    /// A number: JSON that encodes no object.
+    Number,
+}
+
+/// What [`ChatBehavior::ToolCallStreamed`] streams.
+#[derive(Clone, Copy, Debug)]
+pub enum StreamScript {
+    /// One call whose id, type and name are restated on every chunk, its
+    /// arguments string split across them.
+    RestatedMetadata,
+    /// One call whose arguments arrive as one JSON object.
+    ObjectArguments,
+    /// Two whole calls, one per chunk, neither naming an `index`.
+    Unindexed,
+    /// One call opened without an `index`, then two index-less entries in one
+    /// array that cannot be told apart.
+    AmbiguousIndices,
+}
+
 /// How the mock should respond to `POST /v1/chat/completions`. Selected per
 /// test; each maps to a row in the `tests/bus.rs` exit-point table.
 #[derive(Clone, Copy, Debug)]
@@ -370,6 +401,13 @@ pub enum ChatBehavior {
     /// The bad arguments are a *model* mistake, so the loop reports them back
     /// as a tool error and carries on.
     ToolCallBadArguments,
+    /// Blocking: the first request answers with one call to [`TOOL_NAME`]
+    /// whose `function.arguments` takes the given form; later requests answer
+    /// normally.
+    ToolCallArguments(ArgumentsForm),
+    /// SSE: the first request streams one round of calls as the script says;
+    /// later requests answer normally, in the transport they asked for.
+    ToolCallStreamed(StreamScript),
     /// Blocking: `tool_calls` is present and non-null but **not an array** (an
     /// object here). Structurally unusable — there is no call to execute and
     /// none to persist — so it must fail the turn, not read as "no tools".
@@ -3587,6 +3625,64 @@ async fn handle_chat(
             write_json(stream, 200, &body.to_string()).await
         }
         ChatBehavior::ToolCallsNotAnArrayStreaming => write_sse_bad_tool_calls_stream(stream).await,
+        ChatBehavior::ToolCallArguments(form) => {
+            let mut body = if hit == 1 {
+                let mut call = tool_call_object(1, &tool_arguments(1));
+                let function = call["function"].as_object_mut().expect("function");
+                match form {
+                    ArgumentsForm::Object => {
+                        function.insert(
+                            "arguments".into(),
+                            serde_json::from_str(&tool_arguments(1)).expect("an object"),
+                        );
+                    }
+                    ArgumentsForm::Missing => {
+                        function.remove("arguments");
+                    }
+                    ArgumentsForm::Null => {
+                        function.insert("arguments".into(), serde_json::Value::Null);
+                    }
+                    ArgumentsForm::Empty => {
+                        function.insert("arguments".into(), "".into());
+                    }
+                    ArgumentsForm::Number => {
+                        function.insert("arguments".into(), 5.into());
+                    }
+                }
+                tool_call_body(&call)
+            } else {
+                serde_json::json!({
+                    "choices": [{ "message": {
+                        "role": "assistant",
+                        "content": TOOL_FINAL_CONTENT,
+                    } }],
+                    "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
+                })
+            };
+            if let Some(refund) = inline_refund {
+                body["refunds"] = refund;
+            }
+            write_json(stream, 200, &body.to_string()).await
+        }
+        ChatBehavior::ToolCallStreamed(script) => {
+            if hit == 1 {
+                write_sse_tool_script(stream, script).await
+            } else if request.get("stream").and_then(|s| s.as_bool()) == Some(true) {
+                write_sse_stream(stream, true, &[TOOL_FINAL_CONTENT]).await
+            } else {
+                let mut body = serde_json::json!({
+                    "choices": [{ "message": {
+                        "role": "assistant",
+                        "content": TOOL_FINAL_CONTENT,
+                    } }],
+                    "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
+                });
+                if let Some(refund) = inline_refund {
+                    body["refunds"] = refund;
+                }
+                write_json(stream, 200, &body.to_string()).await
+            }
+        }
         ChatBehavior::DeclineBlocking => {
             let mut body = tool_call_body(&decline_call_object());
             if let Some(refund) = inline_refund {
@@ -4124,6 +4220,67 @@ async fn write_sse_tool_stream(
     for d in deltas {
         stream.write_all(&sse_event(&d.to_string())).await?;
     }
+    stream.write_all(&sse_event("[DONE]")).await?;
+    stream.write_all(b"0\r\n\r\n").await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+/// The SSE stream a [`StreamScript`] names: its `delta.tool_calls` arrays, one
+/// per chunk, then usage and `[DONE]`. Round 1's call carries
+/// [`tool_arguments`]`(1)`; [`StreamScript::Unindexed`]'s second call is
+/// round 2's.
+async fn write_sse_tool_script(
+    stream: &mut TcpStream,
+    script: StreamScript,
+) -> std::io::Result<()> {
+    stream.write_all(sse_head().as_bytes()).await?;
+    stream.flush().await?;
+    let args = tool_arguments(1);
+    let (args_a, args_b) = args.split_at(args.len() / 2);
+    let id = tool_call_id(1);
+    let chunks: Vec<serde_json::Value> = match script {
+        StreamScript::RestatedMetadata => [args_a, args_b]
+            .iter()
+            .map(|part| {
+                serde_json::json!([{
+                    "index": 0, "id": id, "type": "function",
+                    "function": { "name": TOOL_NAME, "arguments": part }
+                }])
+            })
+            .collect(),
+        StreamScript::ObjectArguments => vec![
+            serde_json::json!([{
+                "index": 0, "id": id, "type": "function", "function": { "name": TOOL_NAME }
+            }]),
+            serde_json::json!([{
+                "index": 0,
+                "function": { "arguments": serde_json::from_str::<serde_json::Value>(&args)
+                    .expect("an object") }
+            }]),
+        ],
+        StreamScript::Unindexed => (1..=2)
+            .map(|round| {
+                serde_json::json!([{
+                    "id": tool_call_id(round), "type": "function",
+                    "function": { "name": TOOL_NAME, "arguments": tool_arguments(round) }
+                }])
+            })
+            .collect(),
+        StreamScript::AmbiguousIndices => vec![
+            serde_json::json!([{ "id": id, "function": { "name": TOOL_NAME } }]),
+            serde_json::json!([
+                { "function": { "arguments": args_a } },
+                { "function": { "arguments": args_b } },
+            ]),
+        ],
+    };
+    for calls in chunks {
+        let event = serde_json::json!({"choices":[{"delta":{"tool_calls": calls}}]});
+        stream.write_all(&sse_event(&event.to_string())).await?;
+    }
+    let usage = serde_json::json!({"choices":[],"usage":{"prompt_tokens":reported_prompt_tokens(),"completion_tokens":reported_completion_tokens(5)}});
+    stream.write_all(&sse_event(&usage.to_string())).await?;
     stream.write_all(&sse_event("[DONE]")).await?;
     stream.write_all(b"0\r\n\r\n").await?;
     stream.flush().await?;

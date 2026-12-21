@@ -7974,6 +7974,330 @@ fn an_eidola_route_replays_a_call_as_its_request_type_names_it() {
     });
 }
 
+/// The replayed tool calls of one request body: every `tool_calls` entry of
+/// its assistant messages, in order.
+fn replayed_calls(body: &serde_json::Value) -> Vec<serde_json::Value> {
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter_map(|m| m.get("tool_calls").and_then(|c| c.as_array()))
+        .flatten()
+        .cloned()
+        .collect()
+}
+
+/// Whether Qwen3.5's prompt format, the strictest about a replayed call's
+/// arguments, renders a request body's messages.
+fn qwen35_renders(body: &serde_json::Value) -> Result<(), String> {
+    use eidola_common::prompt_rules::{Conversation, PromptFormat, check};
+    let messages = body["messages"].as_array().expect("messages");
+    check(
+        PromptFormat::Qwen35,
+        &Conversation {
+            messages,
+            tools: None,
+            stop: false,
+            continuation: None,
+        },
+    )
+    .map_err(|r| format!("{}: {}", r.param, r.reason))
+}
+
+/// The `(tool_call_id, data)` of a space's `tool_use` blocks and the text of
+/// its `tool_result` blocks, in order.
+fn tool_blocks(core: &AppCore, space_id: &str) -> (Vec<(String, String)>, Vec<String>) {
+    let actions = core
+        .runtime()
+        .block_on(core.test_space_actions(space_id.to_string()))
+        .expect("raw actions");
+    let blocks = |kind: &str| {
+        actions
+            .iter()
+            .flat_map(|a| a.blocks.iter())
+            .filter(|b| b.block_type == kind)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let uses = blocks("tool_use")
+        .into_iter()
+        .map(|b| {
+            (
+                b.tool_call_id.unwrap_or_default(),
+                b.data.unwrap_or_default(),
+            )
+        })
+        .collect();
+    let results = blocks("tool_result")
+        .into_iter()
+        .map(|b| b.text_content.unwrap_or_default())
+        .collect();
+    (uses, results)
+}
+
+/// **A call's arguments sent as an object run with their members**, on either
+/// transport: the tool receives them (rather than running as an argument-less
+/// call), the `tool_use` block and the follow-up request carry them as the one
+/// JSON text, and a later turn replays that round from history byte for byte
+/// as the live round did — in a request Qwen3.5's prompt format renders.
+#[test]
+fn object_arguments_run_with_their_members_live_and_from_history() {
+    for streaming in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: if streaming {
+                    ChatBehavior::ToolCallStreamed(chat_harness::StreamScript::ObjectArguments)
+                } else {
+                    ChatBehavior::ToolCallArguments(chat_harness::ArgumentsForm::Object)
+                },
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            with_echo_tool(&core);
+
+            let first =
+                ask(&core, "use the tool", MODEL, None, streaming).expect("the tool turn succeeds");
+            assert_eq!(first.content, TOOL_FINAL_CONTENT);
+            let (uses, results) = tool_blocks(&core, &first.space_id);
+            assert_eq!(
+                uses,
+                vec![(tool_call_id(1), chat_harness::tool_arguments(1))],
+                "streaming={streaming}"
+            );
+            assert_eq!(
+                results,
+                vec![tool_result_text(1)],
+                "streaming={streaming}: the tool ran with the object's members"
+            );
+
+            ask(
+                &core,
+                "and now?",
+                MODEL,
+                Some(first.space_id.clone()),
+                streaming,
+            )
+            .expect("the second turn succeeds");
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 3, "streaming={streaming}");
+            let live = replayed_calls(&bodies[1]);
+            assert_eq!(
+                live,
+                vec![serde_json::json!({
+                    "id": tool_call_id(1),
+                    "type": "function",
+                    "function": {"name": TOOL_NAME, "arguments": chat_harness::tool_arguments(1)},
+                })],
+                "streaming={streaming}"
+            );
+            assert_eq!(
+                replayed_calls(&bodies[2]),
+                live,
+                "streaming={streaming}: history replays the round as it ran"
+            );
+            for body in &bodies[1..] {
+                assert_eq!(qwen35_renders(body), Ok(()), "streaming={streaming}");
+            }
+        });
+    }
+}
+
+/// **A call carrying no arguments is the argument-less `{}` everywhere**:
+/// absent, `null` and `""` run as `{}`, are persisted and replayed as `{}`,
+/// live and from history, so the follow-up is one a strict prompt format
+/// renders. A **number** encodes no object: the tool is never run, the model
+/// is told why, and the call is still persisted and replayed as what it sent.
+#[test]
+fn argument_less_and_non_object_arguments_are_read_intentionally() {
+    use chat_harness::ArgumentsForm;
+    for (form, text, ran) in [
+        (ArgumentsForm::Missing, "{}", true),
+        (ArgumentsForm::Null, "{}", true),
+        (ArgumentsForm::Empty, "{}", true),
+        (ArgumentsForm::Number, "5", false),
+    ] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::ToolCallArguments(form),
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            core.register_tool(std::sync::Arc::new(RenamedCounter(runs.clone())))
+                .expect("registers");
+
+            let first =
+                ask(&core, "use the tool", MODEL, None, false).expect("the turn survives the call");
+            assert_eq!(first.content, TOOL_FINAL_CONTENT);
+            assert_eq!(
+                runs.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(ran),
+                "{form:?}"
+            );
+            let (uses, results) = tool_blocks(&core, &first.space_id);
+            assert_eq!(uses, vec![(tool_call_id(1), text.to_string())], "{form:?}");
+            if ran {
+                assert_eq!(results, vec!["counted".to_string()], "{form:?}");
+            } else {
+                assert_eq!(
+                    results,
+                    vec!["error: arguments must be a JSON object; got number".to_string()],
+                    "{form:?}"
+                );
+            }
+
+            ask(
+                &core,
+                "and now?",
+                MODEL,
+                Some(first.space_id.clone()),
+                false,
+            )
+            .expect("the second turn succeeds");
+            let bodies = mock.chat_bodies();
+            let live = replayed_calls(&bodies[1]);
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0]["function"]["arguments"], text, "{form:?}");
+            assert_eq!(replayed_calls(&bodies[2]), live, "{form:?}");
+            if ran {
+                assert_eq!(qwen35_renders(&bodies[1]), Ok(()), "{form:?}");
+                assert_eq!(qwen35_renders(&bodies[2]), Ok(()), "{form:?}");
+            }
+        });
+    }
+}
+
+/// [`CountingTool`] under the harness's tool name, which the scripted calls
+/// name.
+struct RenamedCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl eidola_app_core::tools::Tool for RenamedCounter {
+    fn name(&self) -> &str {
+        TOOL_NAME
+    }
+    fn description(&self) -> &str {
+        "Count a call."
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+    fn call<'a>(&'a self, arguments: serde_json::Value) -> eidola_app_core::tools::ToolFuture<'a> {
+        assert!(
+            arguments.is_object(),
+            "run only with an object: {arguments}"
+        );
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Ok("counted".to_string()) })
+    }
+}
+
+/// **A provider restating a call's metadata on every chunk** streams the call
+/// its blocking answer holds: one id, one name, one `function` type, the
+/// arguments joined — not `call_1call_1` running `echoecho`.
+#[test]
+fn a_streamed_call_whose_metadata_is_restated_runs_once_as_sent() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ToolCallStreamed(chat_harness::StreamScript::RestatedMetadata),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        with_echo_tool(&core);
+
+        let result = ask(&core, "use the tool", MODEL, None, true).expect("the tool turn succeeds");
+        assert_eq!(result.content, TOOL_FINAL_CONTENT);
+        let (uses, results) = tool_blocks(&core, &result.space_id);
+        assert_eq!(
+            uses,
+            vec![(tool_call_id(1), chat_harness::tool_arguments(1))]
+        );
+        assert_eq!(results, vec![tool_result_text(1)]);
+        assert_eq!(
+            replayed_calls(&mock.chat_bodies()[1]),
+            vec![serde_json::json!({
+                "id": tool_call_id(1),
+                "type": "function",
+                "function": {"name": TOOL_NAME, "arguments": chat_harness::tool_arguments(1)},
+            })]
+        );
+    });
+}
+
+/// **Calls streamed without an `index`** are told apart by their ids: two
+/// whole calls, one per chunk, run as two calls in order — not one call
+/// assembled from both.
+#[test]
+fn calls_streamed_without_an_index_run_as_the_calls_they_are() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ToolCallStreamed(chat_harness::StreamScript::Unindexed),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        with_echo_tool(&core);
+
+        let result = ask(&core, "use the tool", MODEL, None, true).expect("the tool turn succeeds");
+        assert_eq!(result.content, TOOL_FINAL_CONTENT);
+        let (uses, results) = tool_blocks(&core, &result.space_id);
+        assert_eq!(
+            uses,
+            vec![
+                (tool_call_id(1), chat_harness::tool_arguments(1)),
+                (tool_call_id(2), chat_harness::tool_arguments(2)),
+            ]
+        );
+        assert_eq!(results, vec![tool_result_text(1), tool_result_text(2)]);
+        assert_eq!(replayed_calls(&mock.chat_bodies()[1]).len(), 2);
+    });
+}
+
+/// **Streamed entries that cannot be told apart fail the turn** before any
+/// call runs: two index-less entries in one array continuing one call. The
+/// turn ends as a structurally unusable round does — `ToolLoop`, nothing
+/// written but the post, the exchange in the Record, `Space` + `Record`.
+#[test]
+fn streamed_entries_that_cannot_be_told_apart_fail_before_any_call_runs() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ToolCallStreamed(chat_harness::StreamScript::AmbiguousIndices),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        core.register_tool(std::sync::Arc::new(RenamedCounter(runs.clone())))
+            .expect("registers");
+        let mut rx = core.subscribe_changes();
+
+        let err = ask(&core, "use the tool", MODEL, None, true)
+            .expect_err("an ambiguous round must fail the turn");
+        assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
+        assert_eq!(mock.chat_hits(), 1);
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let space_id = only_space(&core);
+        let actions = core
+            .runtime()
+            .block_on(core.test_space_actions(space_id.clone()))
+            .expect("raw actions");
+        let kinds: Vec<&str> = actions.iter().map(|a| a.action_type.as_str()).collect();
+        assert_eq!(kinds, vec!["user_input"]);
+        let requests = core
+            .runtime()
+            .block_on(core.list_requests(10, 0))
+            .expect("requests");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|r| r.path == "/v1/chat/completions")
+                .count(),
+            1
+        );
+        let changes = drain(&mut rx);
+        assert!(changes.contains(&Change::Space(space_id)), "{changes:?}");
+        assert!(changes.contains(&Change::Record), "{changes:?}");
+    });
+}
+
 // ===========================================================================
 // Trace visibility (task 34) — the parallel read behind the space UI's
 // disclosure. These exercise the real SQL end to end; the grouping rules
