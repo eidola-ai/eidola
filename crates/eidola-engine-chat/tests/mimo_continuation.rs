@@ -359,3 +359,244 @@ fn a_cut_that_says_it_continues_exactly_resumes_into_the_uninterrupted_parse() {
     assert!(continuable > 50, "only {continuable} continuable cuts");
     assert!(inside > 10, "only {inside} cuts inside a delimiter");
 }
+
+/// Continuation cuts at the exact continued field rather than any later user
+/// data that happens to spell `CONTINUE_FINAL_MESSAGE_TAG` (or private-use
+/// characters), and refuses when the continued field is not rendered.
+#[test]
+fn continuing_field_cannot_be_hijacked_by_later_user_data() {
+    let template = template();
+    let tokenizer = tokenizer();
+
+    // Positive pinned-fixture controls from `template_cases.json`.
+    let cases: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(fixtures().join("template_cases.json")).unwrap(),
+    )
+    .unwrap();
+    for (name, field) in [
+        ("continue/sentinel_text", "content"),
+        ("continue/reasoning/thinking=None", "reasoning_content"),
+    ] {
+        let case = cases["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"].as_str() == Some(name))
+            .unwrap();
+        let input =
+            ChatInput::from_json(case["messages"].as_str().unwrap(), case["tools"].as_str())
+                .unwrap();
+        let prompt = template
+            .render_prompt(
+                &input,
+                RenderOptions {
+                    add_generation_prompt: case["add_generation_prompt"].as_bool().unwrap(),
+                    enable_thinking: case["enable_thinking"].as_bool(),
+                    continue_final_message: Some(field),
+                },
+            )
+            .unwrap();
+        assert_eq!(prompt.text(), case["expected"].as_str().unwrap(), "{name}");
+    }
+
+    // Positive control: continuing reasoning with empty content.
+    let (control, _) = continued(&template, "q", "r", "");
+    let control_ids = tokenizer.encode_prompt(&control).unwrap();
+    assert_eq!(
+        control.text(),
+        "<|im_start|>user\nq<|im_end|><|im_start|>assistant\n<think>r"
+    );
+    let control_spans: Vec<&str> = control
+        .data_spans()
+        .iter()
+        .map(|s| &control.text()[s.clone()])
+        .collect();
+    assert_eq!(control_spans, ["user", "q", "r"]);
+
+    // Counterexamples: continuing `reasoning_content` when later `content`
+    // spells `CONTINUE_FINAL_MESSAGE_TAG` (with or without trailing space, and
+    // with private-use characters also present).
+    for content in [
+        "a CONTINUE_FINAL_MESSAGE_TAG rest",
+        "a CONTINUE_FINAL_MESSAGE_TAG ",
+        "a \u{E000}\u{E001}\u{E002} CONTINUE_FINAL_MESSAGE_TAG rest",
+    ] {
+        let messages = serde_json::json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "reasoning_content": "r", "content": content},
+        ]);
+        let input = ChatInput::from_json(&messages.to_string(), None).unwrap();
+        let prompt = template
+            .render_prompt(
+                &input,
+                RenderOptions {
+                    continue_final_message: Some("reasoning_content"),
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(prompt.text(), control.text(), "{content:?}");
+        assert_eq!(prompt.data_spans(), control.data_spans(), "{content:?}");
+        assert_eq!(
+            tokenizer.encode_prompt(&prompt).unwrap(),
+            control_ids,
+            "{content:?}"
+        );
+    }
+
+    // Empty `reasoning_content` with `CONTINUE_FINAL_MESSAGE_TAG` in `content`.
+    let empty_reasoning = ChatInput::from_json(
+        &serde_json::json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "reasoning_content": "", "content": "a CONTINUE_FINAL_MESSAGE_TAG rest"},
+        ])
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    let prompt = template
+        .render_prompt(
+            &empty_reasoning,
+            RenderOptions {
+                continue_final_message: Some("reasoning_content"),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        prompt.text(),
+        "<|im_start|>user\nq<|im_end|><|im_start|>assistant\n<think>"
+    );
+    let spans: Vec<&str> = prompt
+        .data_spans()
+        .iter()
+        .map(|s| &prompt.text()[s.clone()])
+        .collect();
+    assert_eq!(spans, ["user", "q"]);
+
+    // Continuing `content` when later `tool_calls`, a later string part, or
+    // `message.tools` spells `CONTINUE_FINAL_MESSAGE_TAG`.
+    let with_later_tool_call = ChatInput::from_json(
+        &serde_json::json!([
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "reasoning_content": "r",
+                "content": "partial",
+                "tool_calls": [{
+                    "type": "function",
+                    "function": {"name": "f", "arguments": {"x": "CONTINUE_FINAL_MESSAGE_TAG rest"}}
+                }]
+            },
+        ])
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    let prompt = template
+        .render_prompt(
+            &with_later_tool_call,
+            RenderOptions {
+                continue_final_message: Some("content"),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        prompt.text(),
+        "<|im_start|>user\nq<|im_end|><|im_start|>assistant\n<think>r</think>partial"
+    );
+
+    let with_later_string_part = ChatInput::from_json(
+        &serde_json::json!([
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "part"},
+                    "CONTINUE_FINAL_MESSAGE_TAG rest"
+                ]
+            },
+        ])
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    let prompt = template
+        .render_prompt(
+            &with_later_string_part,
+            RenderOptions {
+                continue_final_message: Some("content"),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        prompt.text(),
+        "<|im_start|>user\nq<|im_end|><|im_start|>assistant\n<think></think>part"
+    );
+
+    let with_message_tools = ChatInput::from_json(
+        &serde_json::json!([
+            {
+                "role": "user",
+                "content": "partial",
+                "tools": [{"type": "function", "function": {"name": "CONTINUE_FINAL_MESSAGE_TAG"}}]
+            },
+        ])
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    let prompt = template
+        .render_prompt(
+            &with_message_tools,
+            RenderOptions {
+                continue_final_message: Some("content"),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(prompt.text(), "<|im_start|>user\npartial");
+
+    // Continuing a field the template does not render must be refused even when
+    // another field spells `CONTINUE_FINAL_MESSAGE_TAG`.
+    let unrendered_reasoning = ChatInput::from_json(
+        &serde_json::json!([
+            {"role": "user", "reasoning_content": "a", "content": "a CONTINUE_FINAL_MESSAGE_TAG rest"},
+        ])
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        template.render_prompt(
+            &unrendered_reasoning,
+            RenderOptions {
+                continue_final_message: Some("reasoning_content"),
+                ..RenderOptions::default()
+            },
+        ),
+        Err(eidola_engine_chat::ChatError::InvalidInput(_))
+    ));
+
+    let unrendered_image_text = ChatInput::from_json(
+        &serde_json::json!([
+            {"role": "user", "content": "x CONTINUE_FINAL_MESSAGE_TAG"},
+            {"role": "user", "content": [{"type": "image", "text": "x"}]},
+        ])
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        template.render_prompt(
+            &unrendered_image_text,
+            RenderOptions {
+                continue_final_message: Some("content"),
+                ..RenderOptions::default()
+            },
+        ),
+        Err(eidola_engine_chat::ChatError::InvalidInput(_))
+    ));
+}

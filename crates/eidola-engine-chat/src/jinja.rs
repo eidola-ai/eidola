@@ -57,14 +57,21 @@ pub(crate) fn transformers_environment() -> Result<Environment<'static>, ChatErr
 /// Renders a prompt and finds its request data: `render(None)` is the text,
 /// and `render(Some(marks))` must render the same conversation with every
 /// string the template prints from the request between the marks (two
-/// characters the text does not contain). The marked render with its marks
-/// removed must be the text itself, or the prompt is refused, so marking can
-/// never change what the prompt says.
+/// private-use characters absent from `source_jsons`, `source_texts`, and the
+/// rendered text). The marked render with its marks removed must be the text
+/// itself, or the prompt is refused, so marking can never change what the
+/// prompt says.
 pub(crate) fn render_prompt(
+    source_jsons: &[&Json],
+    source_texts: &[&str],
     render: impl Fn(Option<(char, char)>) -> Result<String, ChatError>,
 ) -> Result<Prompt, ChatError> {
     let text = render(None)?;
-    let marks = unused_marks(&text)?;
+    let mut texts = Vec::with_capacity(source_texts.len() + 1);
+    texts.extend_from_slice(source_texts);
+    texts.push(&text);
+    let [open, close] = unused_private_use_chars(source_jsons, &texts)?;
+    let marks = (open, close);
     let marked = render(Some(marks))?;
     match strip_marks(&marked, marks) {
         Some((stripped, data)) if stripped == text => Ok(Prompt::from_parts(text, data)),
@@ -74,19 +81,54 @@ pub(crate) fn render_prompt(
     }
 }
 
-/// Two private-use characters `text` does not contain.
-fn unused_marks(text: &str) -> Result<(char, char), ChatError> {
-    let private_use = |c: &char| matches!(*c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD);
-    let used: std::collections::HashSet<char> = text.chars().filter(private_use).collect();
+fn is_private_use(c: char) -> bool {
+    matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD)
+}
+
+fn collect_private_use_str(text: &str, used: &mut std::collections::HashSet<char>) {
+    used.extend(text.chars().filter(|&c| is_private_use(c)));
+}
+
+fn collect_private_use_json(root: &Json, used: &mut std::collections::HashSet<char>) {
+    let mut stack = vec![root];
+    while let Some(value) = stack.pop() {
+        match value {
+            Json::Str(s) => collect_private_use_str(s, used),
+            Json::Array(items) => stack.extend(items.iter()),
+            Json::Object(members) => {
+                for (key, member) in members {
+                    collect_private_use_str(key, used);
+                    stack.push(member);
+                }
+            }
+            Json::Null | Json::Bool(_) | Json::Int(_) | Json::Float(_) => {}
+        }
+    }
+}
+
+/// `N` distinct private-use characters absent from every string and object key
+/// in `jsons` and from every string in `texts`.
+pub(crate) fn unused_private_use_chars<const N: usize>(
+    jsons: &[&Json],
+    texts: &[&str],
+) -> Result<[char; N], ChatError> {
+    let mut used = std::collections::HashSet::new();
+    for json in jsons {
+        collect_private_use_json(json, &mut used);
+    }
+    for text in texts {
+        collect_private_use_str(text, &mut used);
+    }
     let mut free = ('\u{E000}'..='\u{F8FF}')
         .chain('\u{F0000}'..='\u{FFFFD}')
         .filter(|c| !used.contains(c));
-    match (free.next(), free.next()) {
-        (Some(open), Some(close)) => Ok((open, close)),
-        _ => Err(ChatError::InvalidInput(
-            "the conversation uses every private-use character".into(),
-        )),
+    let mut out = ['\0'; N];
+    for slot in &mut out {
+        *slot = free.next().ok_or_else(|| {
+            ChatError::InvalidInput("the conversation uses every private-use character".into())
+        })?;
     }
+    Ok(out)
 }
 
 /// `text` between the marks, or unchanged when empty (an empty string must stay
@@ -301,4 +343,48 @@ fn is_iterable(value: &Value) -> bool {
 
 fn raise_exception(message: String) -> Result<Value, JinjaError> {
     Err(JinjaError::new(ErrorKind::InvalidOperation, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unused_private_use_chars_skips_source_json_and_texts() {
+        let messages = json::parse(
+            r#"[{"role": "user", "content": "ok", "hidden": "\uE000", "\uE001": ["\uE002"]}]"#,
+        )
+        .unwrap();
+        let tools = json::parse(r#"[{"name": "t", "desc": "\uE003"}]"#).unwrap();
+        let [a, b] =
+            unused_private_use_chars(&[&messages, &tools], &["plain \u{E004} text"]).unwrap();
+        assert_eq!((a, b), ('\u{E005}', '\u{E006}'));
+    }
+
+    #[test]
+    fn render_prompt_avoids_private_use_chars_from_suppressed_source() {
+        let suppressed = json::parse(r#"{"suppressed": "before\uE000\uE001"}"#).unwrap();
+        let prompt = render_prompt(&[&suppressed], &["\u{E002}"], |marks| match marks {
+            None => Ok("hello".to_string()),
+            Some((open, close)) => {
+                assert!(!['\u{E000}', '\u{E001}', '\u{E002}'].contains(&open));
+                assert!(!['\u{E000}', '\u{E001}', '\u{E002}'].contains(&close));
+                assert_ne!(open, close);
+                Ok(mark("hello", (open, close)))
+            }
+        })
+        .unwrap();
+        assert_eq!(prompt.text(), "hello");
+        assert_eq!(prompt.data_spans(), std::slice::from_ref(&(0..5)));
+    }
+
+    #[test]
+    fn unused_private_use_chars_refuses_when_exhausted_by_source() {
+        let all_pua: String = ('\u{E000}'..='\u{F8FF}')
+            .chain('\u{F0000}'..='\u{FFFFD}')
+            .collect();
+        let source = Json::Str(all_pua);
+        let err = unused_private_use_chars::<2>(&[&source], &[""]).unwrap_err();
+        assert!(matches!(err, ChatError::InvalidInput(_)));
+    }
 }
