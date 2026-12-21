@@ -216,7 +216,13 @@
 //! an Eidola route a round's replayed calls keep only the members the
 //! gateway's request type names, dropped before the next round is priced; that
 //! adds no write, emission or exit (`chat_path.rs`,
-//! `an_eidola_route_replays_a_call_as_its_request_type_names_it`).
+//! `an_eidola_route_replays_a_call_as_its_request_type_names_it`). A round's
+//! narration — its `tool_call` action's persisted `text` block, never its
+//! `thinking` — rides the replayed `assistant` message as `content`, live and
+//! on the responder's own later replay; that too adds no write, emission or
+//! exit (`chat_path.rs`, `a_tool_rounds_narration_is_replayed_with_its_calls`;
+//! `participants_orchestration.rs`,
+//! `another_participants_narration_never_reaches_this_turn`).
 //!
 //! Revision numbering is derived from the supersedes chain, including after
 //! clock rollback; it adds no write or emission. `regenerate_replaces_answer_with_a_new_generation`

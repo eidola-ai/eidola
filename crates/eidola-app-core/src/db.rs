@@ -9394,7 +9394,7 @@ pub async fn space_trace_rows(
     Ok(out)
 }
 
-/// One tool-payload content block of a **trace** action recorded in some
+/// One replayable content block of a **trace** action recorded in some
 /// inference's context assembly — the rows a later turn of the same
 /// participant replays as its own first-person memory (task 33).
 pub struct TraceBlockRow {
@@ -9402,11 +9402,11 @@ pub struct TraceBlockRow {
     pub action_id: String,
     /// `tool_call` | `tool_result`.
     pub action_type: String,
-    /// `tool_use` | `tool_result`.
+    /// `text` (a `tool_call`'s narration) | `tool_use` | `tool_result`.
     pub block_type: String,
     pub tool_name: Option<String>,
     pub tool_call_id: Option<String>,
-    /// A `tool_result` block's text — what the model was shown.
+    /// Public narration or tool result text.
     pub text_content: Option<String>,
     /// A `tool_use` block's raw arguments string.
     pub data: Option<String>,
@@ -9424,10 +9424,8 @@ pub struct TraceBlockRow {
 /// regeneration-correct and abandoned-chain-correct by construction: you see
 /// the traces of the turns whose posts you can see.
 ///
-/// Only the tool payload blocks come back. A round's `thinking` and `text`
-/// blocks are deliberately excluded — the live loop replays a round as an
-/// assistant message with `content: null` and its calls, so replaying anything
-/// more would be a shape the model never produced.
+/// Return the calls, results and public narration attached to tool calls.
+/// Exclude private reasoning from the rows available for replay.
 pub async fn assembly_trace_blocks(
     conn: &Connection,
     inference_action_id: &str,
@@ -9442,7 +9440,8 @@ pub async fn assembly_trace_blocks(
              JOIN content_block cb ON cb.action_id = a.id \
              WHERE ca.action_id = ?1 \
                AND a.action_type IN ('tool_call', 'tool_result') \
-               AND cb.block_type IN ('tool_use', 'tool_result') \
+               AND (cb.block_type IN ('tool_use', 'tool_result') \
+                    OR (a.action_type = 'tool_call' AND cb.block_type = 'text')) \
              ORDER BY caa.position ASC, cb.ordinal ASC",
         )
         .await

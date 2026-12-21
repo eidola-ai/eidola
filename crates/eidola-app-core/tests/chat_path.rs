@@ -7710,6 +7710,106 @@ fn a_participants_trunk_is_append_only_across_turns() {
     });
 }
 
+/// **A round's narration goes back with its calls**, on both transports: the
+/// text the model wrote beside a tool call — as persisted, so a mimicked
+/// header line is already gone — is the `content` of the round's `assistant`
+/// message in the follow-up request, and the same bytes come back when a later
+/// turn replays the round, so the trunk stays append-only. Its reasoning is
+/// persisted as `thinking` and is sent nowhere.
+#[test]
+fn a_tool_rounds_narration_is_replayed_with_its_calls() {
+    use chat_harness::{MIMICKED_HEADER, NARRATION, NARRATION_REASONING};
+    for streaming in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::NarratedToolRound,
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            with_echo_tool(&core);
+            let ask = |prompt: &str, space: Option<String>| {
+                if streaming {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                    core.runtime().block_on(async {
+                        let drain = async { while rx.recv().await.is_some() {} };
+                        let (result, ()) = tokio::join!(
+                            core.chat_stream(prompt.into(), MODEL.into(), space, tx),
+                            drain,
+                        );
+                        result
+                    })
+                } else {
+                    core.runtime()
+                        .block_on(core.chat(prompt.into(), MODEL.into(), space))
+                }
+            };
+            let first = ask("use the tool", None).expect("the tool turn");
+            assert_eq!(first.content, TOOL_FINAL_CONTENT);
+            ask("and now?", Some(first.space_id.clone())).expect("the next turn");
+
+            // Persisted: reasoning as `thinking`, the stripped narration as
+            // `text`, then the call.
+            let actions = core
+                .runtime()
+                .block_on(core.test_space_actions(first.space_id.clone()))
+                .expect("raw actions");
+            let call = actions
+                .iter()
+                .find(|a| a.action_type == "tool_call")
+                .expect("the round");
+            let blocks: Vec<(&str, Option<&str>)> = call
+                .blocks
+                .iter()
+                .map(|b| (b.block_type.as_str(), b.text_content.as_deref()))
+                .collect();
+            assert_eq!(
+                blocks,
+                vec![
+                    ("thinking", Some(NARRATION_REASONING)),
+                    ("text", Some(NARRATION)),
+                    ("tool_use", None),
+                ],
+                "streaming: {streaming}"
+            );
+
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 3, "the round, its follow-up, the next turn");
+            let messages = |i: usize| bodies[i]["messages"].as_array().unwrap().clone();
+
+            // Live: the follow-up carries the narration beside the call.
+            let follow_up = messages(1);
+            let round = &follow_up[follow_up.len() - 2];
+            assert_eq!(round["role"], "assistant");
+            assert_eq!(round["content"], NARRATION, "streaming: {streaming}");
+            assert_eq!(round["tool_calls"][0]["id"], tool_call_id(1));
+            let keys: Vec<&str> = round
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys.len(), 3, "role, content and tool_calls only: {round}");
+
+            // Replay: the same bytes, in place — every earlier request is a
+            // literal prefix of the next turn's.
+            let next = messages(2);
+            assert!(next.len() > follow_up.len());
+            assert_eq!(
+                &next[..follow_up.len()],
+                follow_up.as_slice(),
+                "streaming: {streaming}"
+            );
+
+            // Reasoning and the mimicked header never leave the profile.
+            for body in &bodies[1..] {
+                let text = body.to_string();
+                assert!(!text.contains(NARRATION_REASONING), "{text}");
+                assert!(!text.contains(MIMICKED_HEADER), "{text}");
+            }
+        });
+    }
+}
+
 /// A turn that ended on a trace (the round cap) leaves a `tool_result` as the
 /// literal newest action in the space. The next post must still continue the
 /// **thread**, not hang off that trace — `db::last_action_in_space` returns the
@@ -9064,6 +9164,11 @@ fn a_continuation_that_calls_a_tool_continues_as_a_tool_round() {
         assert!(
             messages[sent.len()].get("reasoning_content").is_none(),
             "the partial message is gone"
+        );
+        assert_eq!(
+            messages[sent.len()]["content"],
+            serde_json::Value::Null,
+            "reasoning is never narration"
         );
         assert_eq!(messages[sent.len() + 1]["role"], "tool");
 

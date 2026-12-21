@@ -367,6 +367,60 @@ fn another_participants_traces_never_reach_this_turn() {
     });
 }
 
+/// The same rule for a round's **narration**: Ada's words beside her call come
+/// back to Ada with the call, and reach Bo neither as narration nor any other
+/// way — he reads her post. Her reasoning reaches nobody.
+#[test]
+fn another_participants_narration_never_reaches_this_turn() {
+    use chat_harness::{NARRATION, NARRATION_REASONING};
+    run(|| {
+        let (mock, core, _dir) = chat_harness::core_for(MockConfig {
+            chat: ChatBehavior::NarratedToolRound,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.register_tool(std::sync::Arc::new(EchoTool))
+            .expect("echo is not a reserved name");
+        let space = core
+            .runtime()
+            .block_on(core.create_space(None))
+            .expect("space")
+            .id;
+        add_agent(&core, &space, "Ada", MODEL, "explicit", Some("I am Ada."));
+        add_agent(&core, &space, "Bo", MODEL, "explicit", Some("I am Bo."));
+        let ada = agent_id(&core, &space, "Ada");
+        let bo = agent_id(&core, &space, "Bo");
+
+        let posted = core
+            .runtime()
+            .block_on(core.post("what say you both?".into(), Some(space.clone())))
+            .expect("post");
+        let ada_post = drive_as(&core, &space, &ada, &posted.action_id)
+            .expect("ada turn")
+            .response_action_id
+            .expect("ada's post");
+        let bo_post = drive_as(&core, &space, &bo, &ada_post)
+            .expect("bo turn")
+            .response_action_id
+            .expect("bo's post");
+        drive_as(&core, &space, &ada, &bo_post).expect("ada's second turn");
+
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 4, "ada (2 rounds), bo, ada");
+        assert!(
+            !bodies[2].to_string().contains(NARRATION),
+            "Bo reads no narration: {}",
+            bodies[2]
+        );
+        assert_eq!(bodies[3]["messages"][2]["role"], "assistant");
+        assert_eq!(bodies[3]["messages"][2]["content"], NARRATION);
+        assert!(bodies[3]["messages"][2].get("tool_calls").is_some());
+        for body in &bodies[1..] {
+            assert!(!body.to_string().contains(NARRATION_REASONING), "{body}");
+        }
+    });
+}
+
 /// The role split, on the case it exists for: in a multi-agent space, the
 /// *other* agent's post reaches the responder as `user` — with a header naming
 /// its author — while only the responder's own prior post is `assistant`.
