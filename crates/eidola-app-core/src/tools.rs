@@ -394,6 +394,22 @@ fn handle_arg(arguments: &serde_json::Value) -> Result<String, ToolError> {
     }
 }
 
+/// Read `read_post`'s optional `quote` number. Absent or `null` reads the post
+/// itself; anything else must be an integer. A quote asked for in another
+/// shape — `"2"`, `2.5`, `true` — is refused rather than read as no quote at
+/// all, which would answer a different question than the one asked.
+fn quote_arg(arguments: &serde_json::Value) -> Result<Option<i64>, ToolError> {
+    match arguments.get("quote") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_i64().map(Some).ok_or_else(|| {
+            ToolError::new(
+                "`quote` must be the integer number shown beside a quote, e.g. 1; omit it to \
+                 read the post itself",
+            )
+        }),
+    }
+}
+
 /// Read an optional non-negative integer argument.
 fn usize_arg(arguments: &serde_json::Value, name: &str, default: usize) -> usize {
     arguments
@@ -688,7 +704,7 @@ impl Tool for ReadPostTool {
     fn call<'a>(&'a self, arguments: serde_json::Value) -> ToolFuture<'a> {
         Box::pin(async move {
             let handle = handle_arg(&arguments)?;
-            match arguments.get("quote").and_then(|v| v.as_i64()) {
+            match quote_arg(&arguments)? {
                 Some(ordinal) => Ok(self.follow(&handle, ordinal).await),
                 None => Ok(self.snapshot.render_post(&handle)),
             }
@@ -758,6 +774,35 @@ mod tests {
             serde_json::json!({"handle": 7}),
         ] {
             assert!(handle_arg(&bad).is_err(), "{bad} should be rejected");
+        }
+    }
+
+    #[test]
+    fn a_quote_number_is_an_integer_or_absent() {
+        assert_eq!(quote_arg(&serde_json::json!({})).unwrap(), None);
+        assert_eq!(
+            quote_arg(&serde_json::json!({"quote": null})).unwrap(),
+            None
+        );
+        assert_eq!(
+            quote_arg(&serde_json::json!({"quote": 2})).unwrap(),
+            Some(2)
+        );
+        // Out of range is the follow's to answer ("has no quote 0"), not a
+        // type error.
+        assert_eq!(
+            quote_arg(&serde_json::json!({"quote": 0})).unwrap(),
+            Some(0)
+        );
+        for bad in [
+            serde_json::json!({"quote": "2"}),
+            serde_json::json!({"quote": 2.5}),
+            serde_json::json!({"quote": true}),
+            serde_json::json!({"quote": [1]}),
+            serde_json::json!({"quote": {"n": 1}}),
+        ] {
+            let err = quote_arg(&bad).expect_err("a quote in the wrong shape is refused");
+            assert!(err.message.contains("`quote`"), "{bad}: {err}");
         }
     }
 

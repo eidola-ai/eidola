@@ -4557,11 +4557,18 @@ fn a_rejected_tools_field_on_a_spending_backend_settles_both_holds() {
             "the retry withdraws them: {}",
             bodies[3]
         );
+        // The conversation, map included, is the same bytes; the system
+        // message loses only the note describing the withdrawn tools.
+        let (probe, retry) = (flat_messages(&bodies[2]), flat_messages(&bodies[3]));
+        assert_eq!(probe[1..], retry[1..], "the conversation is unchanged");
         assert_eq!(
-            flat_messages(&bodies[2]),
-            flat_messages(&bodies[3]),
-            "only the tools field is withdrawn — the messages, map included, are the same bytes"
+            probe[0]
+                .1
+                .replace(&format!("\n\n{THREAD_MAP_TOOLS_NOTE}"), ""),
+            retry[0].1,
+            "the system message loses the navigation note and nothing else"
         );
+        assert!(probe[0].1.contains(THREAD_MAP_TOOLS_NOTE));
 
         // Each attempt presented its own ACT token: a hold is bound to one
         // request, so reusing the rejected one would have been the bug.
@@ -5073,10 +5080,250 @@ fn one_models_tool_rejection_leaves_its_siblings_armed() {
     });
 }
 
+/// **A failure that does not name the tools leaves them armed.**
+///
+/// llama.cpp refuses a `tools` field with a `500`, so the status cannot tell
+/// that refusal from an upstream that is merely failing. Read as one, a
+/// transient failure would be retried without the turn's tools, and — the
+/// retry answered — the model would lose them for the rest of the process.
+/// Neither may happen: a learned endpoint's failure that does not say the
+/// tools were refused is the turn's failure, reported as it is, and the next
+/// turn offers the tools again. Both transports; a `500` worded as no
+/// refusal of tools, and a `503`, which no refusal is.
+#[test]
+fn a_failure_that_does_not_name_the_tools_leaves_them_armed() {
+    for streaming in [false, true] {
+        run(move || {
+            let config = MockConfig::default();
+            let fail = config.fail_next_chat.clone();
+            let (mock, core, _dir) = setup(config);
+            with_account(&core);
+            let space = branched_eidola_space(&core);
+
+            for status in [500u16, 503] {
+                let before = mock.chat_bodies().len();
+                let mut rx = core.subscribe_changes();
+                *fail.lock().unwrap() = Some(status);
+                let err = ask(
+                    &core,
+                    "Tell me more.",
+                    MODEL,
+                    Some(space.clone()),
+                    streaming,
+                )
+                .expect_err("the upstream's failure is the turn's");
+                assert!(
+                    matches!(err, AppError::Server { status: s, .. } if s == status),
+                    "reported as it is, not as a capability verdict: {err:?}"
+                );
+                let bodies = mock.chat_bodies();
+                assert_eq!(
+                    bodies.len() - before,
+                    1,
+                    "no toolless retry for a {status} (streaming: {streaming})"
+                );
+                assert!(bodies[before].get("tools").is_some(), "{}", bodies[before]);
+                let changes = drain(&mut rx);
+                assert!(
+                    changes.contains(&Change::Space(space.clone())),
+                    "{changes:?}"
+                );
+                assert!(changes.contains(&Change::Record), "{changes:?}");
+                let lifecycle = core
+                    .runtime()
+                    .block_on(core.wallet_lifecycle("eidola"))
+                    .expect("lifecycle");
+                assert!(
+                    lifecycle.iter().all(|c| c.state != "spending"),
+                    "the failed round's hold settled; got {lifecycle:?}"
+                );
+
+                ask(&core, "And more.", MODEL, Some(space.clone()), streaming)
+                    .expect("the next turn is answered");
+                let bodies = mock.chat_bodies();
+                assert_eq!(bodies.len() - before, 2, "one request for the next turn");
+                assert_eq!(
+                    bodies[before + 1].get("tools"),
+                    bodies[before].get("tools"),
+                    "the failure cost the model nothing: its tools are offered again"
+                );
+                assert!(
+                    flat_messages(&bodies[before + 1])[0]
+                        .1
+                        .contains(THREAD_MAP_TOOLS_NOTE),
+                    "and described again"
+                );
+            }
+        });
+    }
+}
+
+/// **A withdrawal takes the notes describing what it withdrew.**
+///
+/// The system message describes each tool a turn attaches. A retry that
+/// withdraws them but kept those notes would tell the model to call tools the
+/// request no longer offers; it is sent instead with the system message a
+/// turn that knows the endpoint refuses them composes — the next turn's —
+/// and the rest of the conversation unchanged. Both transports, with the
+/// navigation tools and `remember` attached.
+#[test]
+fn withdrawn_tools_take_their_notes_with_them() {
+    use eidola_app_core::memory::MEMORY_NOTE;
+    for streaming in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::RejectToolsUnparseable,
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            // The fork first: a linear turn with `remember` attached would be
+            // refused and remembered before the branch exists.
+            let space = branched_eidola_space(&core);
+            core.set_memory_enabled(true);
+            let before = mock.chat_bodies().len();
+
+            ask(
+                &core,
+                "Tell me more.",
+                MODEL,
+                Some(space.clone()),
+                streaming,
+            )
+            .expect("the degrade recovers the turn");
+            ask(&core, "And more.", MODEL, Some(space.clone()), streaming)
+                .expect("the next turn is answered toolless");
+
+            let bodies = mock.chat_bodies();
+            assert_eq!(
+                bodies.len() - before,
+                3,
+                "probe, retry, then one request for the next turn"
+            );
+            assert!(bodies[before].get("tools").is_some(), "{}", bodies[before]);
+            for body in &bodies[before + 1..] {
+                assert!(body.get("tools").is_none(), "{body}");
+            }
+            let probe = flat_messages(&bodies[before]);
+            let retry = flat_messages(&bodies[before + 1]);
+            let next = flat_messages(&bodies[before + 2]);
+            for note in [THREAD_MAP_TOOLS_NOTE, MEMORY_NOTE] {
+                assert!(probe[0].1.contains(note), "the probe describes its tools");
+                assert!(
+                    !retry[0].1.contains(note),
+                    "the retry does not describe what it withdrew: {}",
+                    retry[0].1
+                );
+            }
+            assert!(
+                retry[0].1.contains(THREAD_MAP_NOTE),
+                "the map's own note stays with the map"
+            );
+            assert_eq!(probe[1..], retry[1..], "the conversation is unchanged");
+            assert_eq!(
+                retry[0], next[0],
+                "the retry's system message is the one the next turn composes"
+            );
+        });
+    }
+}
+
+/// **The round before the last says it is.** A model still calling tools
+/// when the turn's rounds run out ends the turn with nothing written; told in
+/// its last round's input that its next reply is the turn's last, it can
+/// answer instead. The notice rides the last result of the round before the
+/// last — no request of its own, no tool run past the cap, and no message
+/// already sent changed: every request still begins with the one before it.
+/// Both transports.
+#[test]
+fn the_round_before_the_last_says_it_is() {
+    let cap = eidola_app_core::MAX_TURN_ROUNDS;
+    for streaming in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: if streaming {
+                    ChatBehavior::ToolRoundsStreaming(u64::MAX)
+                } else {
+                    ChatBehavior::ToolRoundsBlocking(u64::MAX)
+                },
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            with_echo_tool(&core);
+
+            let err = ask(&core, "loop forever", MODEL, None, streaming)
+                .expect_err("a model that never stops still meets the cap");
+            assert!(matches!(err, AppError::ToolLoop { .. }), "{err:?}");
+            assert_eq!(mock.chat_hits(), cap as u64, "no request of its own");
+
+            let space_id = only_space(&core);
+            let actions = core
+                .runtime()
+                .block_on(core.test_space_actions(space_id))
+                .expect("raw actions");
+            let results: Vec<_> = actions
+                .iter()
+                .filter(|a| a.action_type == "tool_result")
+                .collect();
+            assert_eq!(results.len(), cap - 1, "no tool ran past the cap");
+            // Persisted as sent, so a later turn replays the same bytes.
+            for (i, result) in results.iter().enumerate() {
+                let text = result
+                    .blocks
+                    .last()
+                    .and_then(|b| b.text_content.as_deref())
+                    .unwrap_or_default();
+                assert_eq!(
+                    text.contains("one model round left"),
+                    i + 2 == cap,
+                    "round {}'s results: {text}",
+                    i + 1
+                );
+            }
+
+            let bodies = mock.chat_bodies();
+            let messages: Vec<&Vec<serde_json::Value>> = bodies
+                .iter()
+                .map(|b| b["messages"].as_array().expect("messages"))
+                .collect();
+            for (i, pair) in messages.windows(2).enumerate() {
+                assert_eq!(
+                    pair[1][..pair[0].len()],
+                    pair[0][..],
+                    "request {} begins with request {}",
+                    i + 2,
+                    i + 1
+                );
+            }
+            let noticed: Vec<usize> = messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m.iter().any(|m| {
+                        m["role"] == "tool"
+                            && m["content"]
+                                .as_str()
+                                .is_some_and(|c| c.contains("one model round left"))
+                    })
+                })
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(noticed, [cap - 1], "only the last request carries it");
+            let last = messages[cap - 1].last().expect("a message");
+            assert_eq!(last["role"], "tool", "{last}");
+            assert!(
+                last["content"]
+                    .as_str()
+                    .is_some_and(|c| c.ends_with("answer now from what you have.]")),
+                "on the round's last result: {last}"
+            );
+        });
+    }
+}
+
 /// A failure that is *not* attributable to the tools field must not silently
-/// downgrade the backend forever. The memo records only when the toolless
-/// retry actually succeeds — which is the evidence that the field was the
-/// cause.
+/// downgrade the backend. A `500` whose message does not say the tools were
+/// refused is no evidence against them, so the turn is not even retried
+/// without them: it fails as the upstream failed, having asked once.
 #[test]
 fn a_rejection_unrelated_to_tools_does_not_downgrade_the_backend() {
     run(|| {
@@ -5109,7 +5356,7 @@ fn a_rejection_unrelated_to_tools_does_not_downgrade_the_backend() {
             .expect("second branch post");
 
         // The space forks, so the turn attaches tools; the endpoint 500s for
-        // an unrelated reason, so the toolless retry fails too.
+        // an unrelated reason, which names no tool.
         let err = core
             .runtime()
             .block_on(core.chat(
@@ -5124,9 +5371,20 @@ fn a_rejection_unrelated_to_tools_does_not_downgrade_the_backend() {
         );
 
         let bodies = mock.chat_bodies();
-        assert_eq!(bodies.len(), 2, "the try and the one toolless retry");
+        assert_eq!(bodies.len(), 1, "the try alone: no toolless retry");
         assert!(bodies[0].get("tools").is_some());
-        assert!(bodies[1].get("tools").is_none());
+
+        // And the next turn offers them again.
+        core.runtime()
+            .block_on(core.chat(
+                "And more.".into(),
+                "qwen3-8b@ext".into(),
+                Some(space.clone()),
+            ))
+            .expect_err("the endpoint is still failing");
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[1].get("tools").is_some(), "{}", bodies[1]);
     });
 }
 
@@ -7421,6 +7679,12 @@ fn structurally_malformed_tool_call_fails_the_turn_honestly() {
             "the unusable round's raw exchange is recorded (attached to no action, \
              since only the post exists)"
         );
+        let rows = completion_rows(&core);
+        assert_eq!(
+            rows[0].error.as_deref(),
+            Some(err.to_string().as_str()),
+            "with why it was refused: the upstream's `200` does not say"
+        );
 
         let changes = drain(&mut rx);
         assert!(
@@ -7522,6 +7786,11 @@ fn a_round_past_the_tool_call_cap_runs_and_persists_nothing() {
                             .count(),
                         1,
                         "streaming={streaming}: the refused round's exchange is recorded"
+                    );
+                    assert_eq!(
+                        completion_rows(&core)[0].error.as_deref(),
+                        Some(err.to_string().as_str()),
+                        "streaming={streaming}: with the refusal as its error"
                     );
                     let changes = drain(&mut rx);
                     assert!(changes.contains(&Change::Space(space_id)), "{changes:?}");
@@ -8115,6 +8384,10 @@ fn non_array_streamed_tool_calls_fails_the_turn() {
             "expected a typed ToolLoop error, got {err:?}"
         );
         assert_eq!(mock.chat_hits(), 1);
+        // The stream's row says why it was refused, as the blocking twin's does.
+        let rows = completion_rows(&core);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].error.as_deref(), Some(err.to_string().as_str()));
 
         let actions = core
             .runtime()
@@ -11592,7 +11865,16 @@ fn a_stream_that_never_says_it_finished_writes_no_answer() {
         assert_eq!(messages[0].role, "user");
 
         // The exchange is still forensically kept, attached to no action — the
-        // same shape every other "ran, wrote nothing" exit takes.
+        // same shape every other "ran, wrote nothing" exit takes — and its row
+        // says why it is no answer: the upstream's `200` does not.
+        let rows = completion_rows(&core);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].response_status, Some(200));
+        assert_eq!(
+            rows[0].error.as_deref(),
+            Some(err.to_string().as_str()),
+            "the row states the ending"
+        );
         let changes = drain(&mut rx);
         assert!(changes.contains(&Change::Record), "got {changes:?}");
         assert!(
