@@ -183,6 +183,14 @@ impl WholeAnswer {
                 refund: read.refund,
             }));
         }
+        // Tool calls the stream named in a way that cannot be read are no
+        // answer: refused here, with why, as the streaming turn refuses them.
+        if let Some(error) = assembler.tool_call_failure() {
+            return Err(Box::new(AnswerFailure {
+                error,
+                refund: read.refund,
+            }));
+        }
         let body = assembler.finish(read.refund);
         Ok(Answer {
             body: BoundedBody {
@@ -540,9 +548,9 @@ struct ChoiceParts {
     content: String,
     reasoning_content: Option<String>,
     reasoning: Option<String>,
-    /// Each tool call by its `index`, assembled by the streaming turn's rule
-    /// ([`crate::accumulate_tool_call_deltas`]).
-    tool_calls: BTreeMap<u64, crate::StreamingToolCall>,
+    /// The tool calls, assembled by the streaming turn's rule
+    /// ([`crate::ToolCallAssembler`]).
+    tool_calls: crate::ToolCallAssembler,
     /// A `tool_calls` delta that is present, not null and not an array: kept
     /// as it came, so the blocking reader refuses it as it refuses such a
     /// body.
@@ -678,7 +686,7 @@ impl Assembler {
                 match delta.get("tool_calls") {
                     None | Some(Value::Null) => {}
                     Some(Value::Array(calls)) => {
-                        crate::accumulate_tool_call_deltas(&mut parts.tool_calls, calls);
+                        parts.tool_calls.push(calls);
                     }
                     Some(other) => {
                         parts
@@ -694,6 +702,12 @@ impl Assembler {
                 parts.continuable = Some(continuable);
             }
         }
+    }
+
+    /// The first choice's tool-call assembly failure, if any
+    /// ([`crate::ToolCallAssembler`]).
+    fn tool_call_failure(&self) -> Option<AppError> {
+        self.choices.values().find_map(|c| c.tool_calls.failure())
     }
 
     /// Whether any choice named a finish reason: a stream that said it was
@@ -729,7 +743,7 @@ impl Assembler {
                 } else if !parts.tool_calls.is_empty() {
                     message.insert(
                         "tool_calls".into(),
-                        Value::Array(crate::streamed_tool_call_objects(parts.tool_calls)),
+                        Value::Array(parts.tool_calls.objects()),
                     );
                 }
                 let mut choice = serde_json::Map::new();

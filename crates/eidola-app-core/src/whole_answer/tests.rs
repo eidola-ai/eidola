@@ -260,6 +260,42 @@ fn a_tool_call_in_fragments_is_joined_by_its_index() {
     );
 }
 
+/// **Tool calls a stream names in a way that cannot be read are no answer**:
+/// two index-less entries in one array continuing one call fail the read as
+/// the streaming turn fails, with the refunds the stream delivered.
+#[tokio::test]
+async fn tool_calls_that_cannot_be_told_apart_are_a_failure_carrying_its_refunds() {
+    let mut metadata = metadata_members();
+    metadata["object"] = METADATA_OBJECT.into();
+    let chunk = |delta: Value, finish: Value| {
+        serde_json::json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+            .to_string()
+    };
+    let events = vec![
+        chunk(
+            serde_json::json!({"tool_calls": [{"id": "c1", "function": {"name": "f"}}]}),
+            Value::Null,
+        ),
+        chunk(
+            serde_json::json!({"tool_calls": [
+                {"function": {"arguments": "{"}},
+                {"function": {"arguments": "}"}},
+            ]}),
+            "tool_calls".into(),
+        ),
+        metadata.to_string(),
+    ];
+    let Err(failure) = assembled(&events).await else {
+        panic!("calls that cannot be told apart are not an answer");
+    };
+    assert!(
+        matches!(failure.error, AppError::ToolLoop { .. }),
+        "{}",
+        failure.error
+    );
+    assert_eq!(failure.refund, Some(metadata_members()["refunds"].clone()));
+}
+
 /// The content of the stream the gateway cut short.
 fn cut_stream() -> Vec<String> {
     let mut metadata = metadata_members();
