@@ -17,12 +17,16 @@ use eidola_engine_chat::{
 };
 use proptest::prelude::*;
 
-const TOOLS: &str = r#"[
+const TOOLS: &str = r##"[
     {"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}},
     {"type": "function", "function": {"name": "typed", "parameters": {"type": "object", "properties": {
         "s": {"type": "string"}, "i": {"type": "integer"}, "n": {"type": "number"},
-        "b": {"type": "boolean"}, "o": {"type": "object"}, "a": {"type": "array"}}}}}
-]"#;
+        "b": {"type": "boolean"}, "o": {"type": "object"}, "a": {"type": "array"},
+        "ni": {"anyOf": [{"type": "integer"}, {"type": "null"}]}, "nn": {"type": ["number", "null"]},
+        "nb": {"anyOf": [{"$ref": "#/$defs/Flag"}, {"type": "null"}]}},
+        "allOf": [{"properties": {"c": {"type": "integer"}}}],
+        "$defs": {"Flag": {"type": "boolean"}}}}}
+]"##;
 
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen")
@@ -511,8 +515,17 @@ fn typed_arguments() -> impl Strategy<Value = Json> {
         }),
         proptest::collection::vec(json_value(), 0..3)
             .prop_map(|a| ("a".to_string(), Json::Array(a))),
+        proptest::option::of(any::<i64>()).prop_map(|i| (
+            "ni".to_string(),
+            i.map_or(Json::Null, |i| json::parse(&i.to_string()).unwrap())
+        )),
+        proptest::option::of(-1e9f64..1e9)
+            .prop_map(|f| ("nn".to_string(), f.map_or(Json::Null, Json::Float))),
+        proptest::option::of(any::<bool>())
+            .prop_map(|b| ("nb".to_string(), b.map_or(Json::Null, Json::Bool))),
+        any::<i64>().prop_map(|i| ("c".to_string(), json::parse(&i.to_string()).unwrap())),
     ];
-    proptest::collection::vec(member, 0..6).prop_map(|members| {
+    proptest::collection::vec(member, 0..8).prop_map(|members| {
         let mut seen = std::collections::HashSet::new();
         Json::Object(
             members
@@ -541,7 +554,7 @@ proptest! {
     }
 
     /// The same for Qwen3.5's template, which thinks only when asked and
-    /// writes a boolean or a number argument with Python's `str()`.
+    /// writes a boolean, a number or a null argument with Python's `str()`.
     #[test]
     fn parsing_inverts_the_qwen35_template(
         reasoning in prose(),
