@@ -2524,6 +2524,66 @@ impl ToolPolicy {
     }
 }
 
+/// Does this failure say the endpoint refused the request **because of its
+/// tools** — the positive evidence a learned endpoint must give before a turn
+/// withdraws the tools it attached?
+///
+/// Both halves are required. The status is one a refusal of the request's
+/// shape is answered with (`400`, `422`, or llama.cpp's `500`/`501`), never
+/// one a transient condition is (a timeout, rate limit, gateway or upstream
+/// outage), nor an authorization or payment answer. The message names what
+/// was refused: the `tools` field itself (an axum `unknown field \`tools\``,
+/// llama.cpp's `tools param requires --jinja flag`) or the chat template that
+/// could not render them (llama.cpp with `--jinja`). An upstream that failed
+/// for any other reason fails the turn as it is, and leaves the model armed.
+fn rejects_tools_field(err: &AppError) -> bool {
+    let AppError::Server { status, message } = err else {
+        return false;
+    };
+    if !matches!(status, 400 | 422 | 500 | 501) {
+        return false;
+    }
+    let message = message.to_ascii_lowercase();
+    // A transient error can mention tools too. Match the rejected
+    // parameter itself, not e.g. the list of allowed fields after it.
+    let reason = message.split(", expected").next().unwrap_or_default();
+    let mentions_tools = reason
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| matches!(word, "tools" | "tool" | "tool_choice" | "tool_calling"));
+    let unsupported = [
+        "unknown field",
+        "unrecognized request argument",
+        "unrecognized field",
+        "not supported",
+        "unsupported",
+        "does not support",
+        "doesn't support",
+        "not implemented",
+        "not permitted",
+        "not allowed",
+        "requires --jinja",
+    ]
+    .iter()
+    .any(|phrase| reason.contains(phrase));
+    (mentions_tools && unsupported)
+        || (reason.contains("template")
+            && (reason.contains("unknown filter")
+                || reason.contains("no filter named")
+                || reason.contains("unknown function")))
+}
+
+/// Did the endpoint answer the toolless retry? Only an answer — a final
+/// one, a tool round, or a ceiling that is being continued — is evidence the
+/// withdrawn tools were what it refused. A failure says nothing, and neither
+/// does a refused cached-prefix declaration, which the engine answers before
+/// it reads the request's tools at all.
+fn retry_was_answered(outcome: &Result<RoundOutcome, AppError>) -> bool {
+    matches!(
+        outcome,
+        Ok(RoundOutcome::Final(_) | RoundOutcome::ToolRound | RoundOutcome::Continued)
+    )
+}
+
 /// One async gate per backend id, made on first use: a critical section per
 /// Eidola backend, so work at two gateways never waits on the other.
 #[derive(Default)]
@@ -10032,6 +10092,10 @@ impl Inner {
         if has_map {
             notes.push(THREAD_MAP_NOTE);
         }
+        // Every note from here on describes a tool this turn attaches, so a
+        // turn that withdraws them (`TurnPrep::withdraw_auto_tools`) drops
+        // exactly these and keeps the rest.
+        let toolless_notes = notes.len();
         if nav_tools {
             notes.push(THREAD_MAP_TOOLS_NOTE);
         }
@@ -10054,29 +10118,39 @@ impl Inner {
         if delegate_tool {
             notes.push(subspaces::DELEGATE_NOTE);
         }
-        let mut system_content = match system_prompt
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(sp) => {
-                let mut s = sp.to_string();
-                for note in &notes {
-                    s.push_str("\n\n");
-                    s.push_str(note);
+        let compose_system = |notes: &[&str]| {
+            let mut content = match system_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(sp) => {
+                    let mut s = sp.to_string();
+                    for note in notes {
+                        s.push_str("\n\n");
+                        s.push_str(note);
+                    }
+                    s
                 }
-                s
+                None => notes.join("\n\n"),
+            };
+            // Memory goes **last** in the system message. It is at the head of
+            // the prompt (identity governs what follows), and putting it after
+            // the static charter + notes keeps that prefix byte-stable, so a
+            // revision invalidates as little of the cache as the loading rule
+            // allows.
+            if !memory_entries.is_empty() {
+                content.push_str("\n\n");
+                content.push_str(&memory::render_memory(&memory_entries));
             }
-            None => notes.join("\n\n"),
+            content
         };
-        // Memory goes **last** in the system message. It is at the head of the
-        // prompt (identity governs what follows), and putting it after the
-        // static charter + notes keeps that prefix byte-stable, so a revision
-        // invalidates as little of the cache as the loading rule allows.
-        if !memory_entries.is_empty() {
-            system_content.push_str("\n\n");
-            system_content.push_str(&memory::render_memory(&memory_entries));
-        }
+        let system_content = compose_system(&notes);
+        // The system message this turn sends if it withdraws its own tools:
+        // the one a turn whose endpoint is known to refuse them composes, so
+        // the retry promises nothing it no longer offers.
+        let toolless_system =
+            (notes.len() > toolless_notes).then(|| compose_system(&notes[..toolless_notes]));
         // The OpenAI messages array — built *before* the charge estimate so
         // both the estimate and the wire request read one array. Rounds 2+ of
         // a tool loop append to exactly this vector, which is what keeps their
@@ -10361,6 +10435,7 @@ impl Inner {
             tool_schemas,
             consumer_tools,
             auto_tools,
+            toolless_system,
             tool_policy,
             cache_scope,
             cache_clock: self.cache_clock.clone(),
@@ -10750,11 +10825,13 @@ impl Inner {
     /// untouched — a multi-model host is exactly where one model's answer must
     /// not speak for the rest.
     ///
-    /// Called **only when the toolless retry succeeded** — that is the evidence
-    /// the `tools` field was the cause. A round that fails both with and
-    /// without tools was failing for some other reason (an overloaded model, a
-    /// bad key), and must not silently cost the model its tool support for the
-    /// rest of the process.
+    /// Called **only when the toolless retry was answered** after a refusal
+    /// that named the tools ([`rejects_tools_field`], [`retry_was_answered`])
+    /// — the two together are the evidence the `tools` field was the cause. A
+    /// round that fails both with and without tools, or whose refusal named
+    /// something else (an overloaded model, a bad key, a refused cached
+    /// prefix), was failing for another reason and must not silently cost the
+    /// model its tool support for the rest of the process.
     fn remember_tool_incapable(&self, backend_id: &str, wire_model: &str) {
         self.tool_incapable_models
             .write()
@@ -10769,11 +10846,13 @@ impl Inner {
     /// `tool` entries that cannot be replayed to an endpoint without a `tools`
     /// field, and a round past the first proves the endpoint accepted one.
     /// `auto_tools` only: a consumer's registrations are an explicit opt-in and
-    /// stay, failing honestly as task 20 decided. Any upstream status counts —
-    /// llama.cpp answers 500 for both of its tool-rejection shapes, so keying
-    /// on 4xx alone would miss the common case; the cost of guessing wrong is
-    /// one extra request, and `remember_tool_incapable` is not reached unless
-    /// the retry actually succeeds.
+    /// stay, failing honestly as task 20 decided. **Only a refusal that names
+    /// the tools counts** ([`rejects_tools_field`]): llama.cpp answers `500`
+    /// for both of its tool-rejection shapes, so the status alone cannot
+    /// separate them from an upstream that is merely failing, and reading a
+    /// transient failure as a capability verdict costs a learned model its
+    /// tools for this turn, and — should the retry be answered — for the rest
+    /// of the process.
     ///
     /// **Learned policies only.** Where the endpoint declared its answer the
     /// probe has nothing left to discover, and running it anyway is actively
@@ -10792,7 +10871,7 @@ impl Inner {
             && !prep.continues
             && prep.auto_tools
             && prep.tool_policy.probes_on_failure()
-            && matches!(err, AppError::Server { .. })
+            && rejects_tools_field(err)
     }
 
     /// `Reply` → a new child item replying to the target; `Revise` → a new
@@ -10860,6 +10939,9 @@ impl Inner {
         // extend, bounded by the model's declared output limit rather than
         // by `MAX_TURN_ROUNDS`.
         let mut round = 1;
+        // Set while the round is being retried without the tools its endpoint
+        // refused, until the retry's outcome is known.
+        let mut withdrawn = false;
         loop {
             let mut outcome = Box::pin(self.run_turn_round(&mut prep, round)).await;
             // A refused declaration is sent once more, undeclared.
@@ -10884,7 +10966,9 @@ impl Inner {
             // Degrade-on-rejection: a backend that refuses the `tools` field
             // gets one toolless retry of this round rather than turning "the
             // user branched their conversation" into a broken turn. The map is
-            // untouched — it rides the messages array.
+            // untouched — it rides the messages array. The retry is the same
+            // round sent again, so a declaration it makes is refused and
+            // resent above exactly as the first attempt's would be.
             if let Err(e) = &outcome
                 && self.should_degrade_tools(&prep, round, e)
             {
@@ -10896,10 +10980,11 @@ impl Inner {
                 // replace a hold the rejected attempt failed to settle; a
                 // no-op on the non-spend backends.
                 self.begin_next_round(&mut prep).await?;
-                outcome = Box::pin(self.run_turn_round(&mut prep, round)).await;
-                if outcome.is_ok() {
-                    self.remember_tool_incapable(&prep.backend_id, &prep.wire_model);
-                }
+                withdrawn = true;
+                continue;
+            }
+            if std::mem::take(&mut withdrawn) && retry_was_answered(&outcome) {
+                self.remember_tool_incapable(&prep.backend_id, &prep.wire_model);
             }
             match outcome? {
                 RoundOutcome::Final(result) => return self.finish_turn(result).await,
@@ -11211,8 +11296,10 @@ impl Inner {
                     // Structurally unusable tool calls: nothing to execute,
                     // nothing that can be written as a `tool_use` block.
                     // Record the raw exchange (no action to attach it to)
-                    // so the Record still shows what came back, then fail
-                    // the turn honestly.
+                    // so the Record still shows what came back, with why it
+                    // was refused, then fail the turn honestly.
+                    prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
+                        .await;
                     self.bus.emit(Change::Space(prep.space_id.clone()));
                     self.bus.emit(Change::Record);
                     return Err(e);
@@ -11258,7 +11345,8 @@ impl Inner {
                 });
             }
 
-            let outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
+            let mut outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
+            note_last_tool_round(&mut outcomes, round);
             prep.persist_tool_result_action(&outcomes).await?;
             prep.append_tool_round_messages(&tool_calls, &outcomes);
 
@@ -11785,6 +11873,7 @@ impl Inner {
         // A round is one answer, its continuations included (see the
         // blocking twin).
         let mut round = 1;
+        let mut withdrawn = false;
         loop {
             let mut outcome = Box::pin(self.run_turn_stream_round(&mut prep, round, &sender)).await;
             // A refused declaration is sent once more, undeclared — answered
@@ -11816,10 +11905,11 @@ impl Inner {
             {
                 prep.withdraw_auto_tools();
                 self.begin_next_round(&mut prep).await?;
-                outcome = Box::pin(self.run_turn_stream_round(&mut prep, round, &sender)).await;
-                if outcome.is_ok() {
-                    self.remember_tool_incapable(&prep.backend_id, &prep.wire_model);
-                }
+                withdrawn = true;
+                continue;
+            }
+            if std::mem::take(&mut withdrawn) && retry_was_answered(&outcome) {
+                self.remember_tool_incapable(&prep.backend_id, &prep.wire_model);
             }
             match outcome? {
                 RoundOutcome::Final(result) => return self.finish_turn(result).await,
@@ -12196,10 +12286,17 @@ impl Inner {
         // `finish_reason` is checked beside `[DONE]` so a provider that ends a
         // stream without the sentinel — the spec does not require it — is not
         // punished for saying it was done in the other place.
+        //
+        // The upstream's `200` does not describe either ending below, so the
+        // Record's row says what this app made of it, as every other refused
+        // exchange's does.
         if !finished && finish_reason.is_none() {
+            let e = whole_answer::stream_ended_unfinished();
+            prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
+                .await;
             self.bus.emit(Change::Space(prep.space_id.clone()));
             self.bus.emit(Change::Record);
-            return Err(whole_answer::stream_ended_unfinished());
+            return Err(e);
         }
 
         let assembled = match tool_call_shape_error {
@@ -12209,6 +12306,8 @@ impl Inner {
         let tool_calls = match assembled {
             Ok(calls) => calls,
             Err(e) => {
+                prep.note_exchange(record_id.as_deref(), Some(e.to_string()))
+                    .await;
                 self.bus.emit(Change::Space(prep.space_id.clone()));
                 self.bus.emit(Change::Record);
                 return Err(e);
@@ -12246,7 +12345,8 @@ impl Inner {
                 });
             }
 
-            let outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
+            let mut outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
+            note_last_tool_round(&mut outcomes, round);
             prep.persist_tool_result_action(&outcomes).await?;
             prep.append_tool_round_messages(&tool_calls, &outcomes);
 
@@ -18495,6 +18595,10 @@ struct TurnPrep {
     /// an explicit opt-in whose wire compatibility is the consumer's call, so
     /// they are never silently dropped.
     auto_tools: bool,
+    /// The system message without the notes describing the tools this turn
+    /// attached, for `withdraw_auto_tools` to send in place of the one that
+    /// describes them. `None` when no such note was sent.
+    toolless_system: Option<String>,
     /// On whose authority this turn decided its endpoint could carry a
     /// `tools` field. Read by [`Inner::should_degrade_tools`]: only a policy
     /// that was never declared may be probed.
@@ -18981,6 +19085,12 @@ impl TurnPrep {
     /// Withdraw the navigation tools this turn attached, falling back to the
     /// registry the consumer configured. Idempotent, and a no-op for a turn
     /// that attached none — a consumer's own tools are never dropped.
+    ///
+    /// Only ever on round 1, before any answer: the system message is the
+    /// only one that describes the withdrawn tools, and it is sent as a turn
+    /// that never had them would send it, so the retry neither promises a
+    /// tool it no longer offers nor differs from the request the next turn,
+    /// knowing the endpoint refuses them, will send.
     fn withdraw_auto_tools(&mut self) {
         if self.auto_tools {
             self.tools = self.consumer_tools.clone();
@@ -18989,6 +19099,12 @@ impl TurnPrep {
             // registry — or the "toolless" retry would still advertise (and
             // hold for) the tools the backend just refused.
             self.tool_schemas = self.tools.schemas();
+            if let Some(system) = self.toolless_system.take()
+                && let Some(first) = self.messages.first_mut()
+                && first.get("role").and_then(|r| r.as_str()) == Some("system")
+            {
+                first["content"] = serde_json::Value::String(system);
+            }
             self.auto_tools = false;
         }
     }
@@ -20439,7 +20555,8 @@ pub(crate) fn inline_refund(body: &serde_json::Value) -> Option<&serde_json::Val
 /// for the multi-hop navigation task 21 has in mind. Reaching it with the model
 /// still asking for tools ends the turn with [`AppError::ToolLoop`] — the
 /// rounds that did happen stay persisted, and no half-finished round is passed
-/// off as an answer.
+/// off as an answer. The round before the last says so in its results
+/// ([`LAST_TOOL_ROUND_NOTICE`]).
 ///
 /// **One request a turn may issue is not a round: the tool-capability probe.**
 /// A turn whose endpoint rejects the `tools` field retries that same round
@@ -20447,8 +20564,9 @@ pub(crate) fn inline_refund(body: &serde_json::Value) -> Option<&serde_json::Val
 /// `MAX_TURN_ROUNDS` rounds **plus one** rejected attempt. It is one and not
 /// more, structurally: the degrade fires only on round 1 with the turn's own
 /// tools attached, and withdrawing them clears that latch. It is not counted
-/// against the cap because it is not a round — no model output, same messages,
-/// and the spend this constant bounds is unaffected: the endpoint rejected the
+/// against the cap because it is not a round — no model output, the same
+/// conversation (its system message less the notes describing the withdrawn
+/// tools), and the spend this constant bounds is unaffected: the endpoint rejected the
 /// request before doing any work, so its hold refunds in full. Pinned by
 /// `a_degraded_turn_costs_one_extra_request_and_no_more`.
 ///
@@ -20815,6 +20933,37 @@ async fn execute_tool_calls(
         });
     }
     out
+}
+
+/// What the results of the round before the last end with: the model is
+/// told, in the one place it reads after its calls, that the round its next
+/// reply is answered in is the turn's last, so it answers rather than spend
+/// that round on calls [`MAX_TURN_ROUNDS`] will not run.
+const LAST_TOOL_ROUND_NOTICE: &str = "\n\n[This turn has one model round left. Tools you call \
+     in your next reply will not be run, so answer now from what you have.]";
+
+/// Append [`LAST_TOOL_ROUND_NOTICE`] to the last result of `round` when the
+/// next round is the turn's last.
+///
+/// It rides a result rather than a message of its own because a message after
+/// the round's results would change how the messages before it render (a
+/// chat template finds the latest user query to decide which earlier
+/// assistant turns keep their reasoning), and it is part of the result as
+/// persisted, so the trace replays the bytes that were sent. It asks for no
+/// request, runs no tool, and moves nothing already sent; the next round's
+/// hold covers its bytes as it covers every result's.
+fn note_last_tool_round(outcomes: &mut [ToolOutcome], round: usize) {
+    if round + 1 != MAX_TURN_ROUNDS {
+        return;
+    }
+    // Keep the tool's complete result ahead of the optional reminder.
+    let used: usize = outcomes.iter().map(|o| o.content.len()).sum();
+    if used + LAST_TOOL_ROUND_NOTICE.len() <= tools::ROUND_RESULT_BUDGET_BYTES
+        && let Some(last) = outcomes.last_mut()
+        && last.content.len() + LAST_TOOL_ROUND_NOTICE.len() <= tools::RESULT_MAX_BYTES
+    {
+        last.content.push_str(LAST_TOOL_ROUND_NOTICE);
+    }
 }
 
 /// One model's catalog pricing, as a hold computation reads it.
@@ -25698,6 +25847,149 @@ mod tests {
             ToolPolicy::Learned.probes_on_failure(),
             "discovery is the only path that may pay for a probe"
         );
+    }
+
+    fn server(status: u16, message: &str) -> AppError {
+        AppError::Server {
+            status,
+            message: message.to_string(),
+        }
+    }
+
+    /// Only a refusal that names the tools, at a status a refusal of the
+    /// request's shape is answered with, is evidence against them.
+    #[test]
+    fn only_a_refusal_naming_the_tools_is_evidence_against_them() {
+        for (status, message) in [
+            // llama.cpp without `--jinja`.
+            (500, "tools param requires --jinja flag"),
+            // llama.cpp with `--jinja`, on a template that cannot render them.
+            (500, "Error rendering chat template: unknown filter"),
+            // An Eidola server too old to know the field (axum's 422).
+            (
+                422,
+                "Failed to deserialize the JSON body into the target type: unknown field \
+                 `tools`, expected one of `model`, `messages`",
+            ),
+            (400, "Unrecognized request argument supplied: tool_choice"),
+            (501, "Tool calling is not implemented"),
+        ] {
+            assert!(
+                rejects_tools_field(&server(status, message)),
+                "{status} {message:?}"
+            );
+        }
+        for err in [
+            // The status alone says nothing: an upstream that is failing.
+            server(500, "tools temporarily unavailable"),
+            server(500, "template rendering timed out"),
+            server(400, "toolkit unsupported"),
+            server(422, "unknown field `foo`, expected `tools`"),
+            server(500, "upstream model error"),
+            server(500, "unknown error"),
+            server(400, "messages must not be empty"),
+            // Transient, however worded.
+            server(429, "too many tool requests"),
+            server(502, "bad gateway while rendering tools"),
+            server(503, "tools temporarily unavailable"),
+            server(504, "template timeout"),
+            server(408, "tool request timed out"),
+            // Authorization, payment, a refused declaration.
+            server(401, "tools require a key"),
+            server(402, "insufficient credits for tools"),
+            server(403, "tools forbidden"),
+            server(409, "cached_prefix_missing: tool prefix"),
+            // Not a server answer at all.
+            AppError::Network {
+                message: "tools: connection reset".into(),
+            },
+            AppError::ToolLoop {
+                message: "the model streamed a `tool_calls` delta that is not an array".into(),
+            },
+        ] {
+            assert!(!rejects_tools_field(&err), "{err:?}");
+        }
+    }
+
+    /// The memo is written only for a retry the endpoint answered: never for
+    /// a refused cached-prefix declaration, which the engine answers before
+    /// it reads any tool, nor for a retry that failed too.
+    #[test]
+    fn only_an_answered_retry_is_evidence_the_tools_were_the_cause() {
+        assert!(retry_was_answered(&Ok(RoundOutcome::ToolRound)));
+        assert!(retry_was_answered(&Ok(RoundOutcome::Continued)));
+        assert!(!retry_was_answered(&Ok(RoundOutcome::PrefixRefused(
+            server(409, "cached_prefix_missing")
+        ))));
+        assert!(!retry_was_answered(&Err(server(
+            500,
+            "tools param requires --jinja flag"
+        ))));
+        assert!(!retry_was_answered(&Err(server(
+            503,
+            "upstream model error"
+        ))));
+    }
+
+    /// The notice rides the last result of the round before the last, and no
+    /// other round's.
+    #[test]
+    fn the_round_before_the_last_says_so_in_its_last_result() {
+        let outcomes = || {
+            vec![
+                ToolOutcome {
+                    call_id: "a".into(),
+                    content: "first".into(),
+                    ok: true,
+                },
+                ToolOutcome {
+                    call_id: "b".into(),
+                    content: "second".into(),
+                    ok: false,
+                },
+            ]
+        };
+        for round in 1..=MAX_TURN_ROUNDS {
+            let mut got = outcomes();
+            note_last_tool_round(&mut got, round);
+            assert_eq!(got[0].content, "first", "round {round}");
+            if round + 1 == MAX_TURN_ROUNDS {
+                assert_eq!(
+                    got[1].content,
+                    format!("second{LAST_TOOL_ROUND_NOTICE}"),
+                    "round {round}"
+                );
+            } else {
+                assert_eq!(got[1].content, "second", "round {round}");
+            }
+            assert!(!got[1].ok, "the notice changes no call's status");
+        }
+        let mut full = outcomes();
+        full[1].content = "x".repeat(tools::RESULT_MAX_BYTES);
+        note_last_tool_round(&mut full, MAX_TURN_ROUNDS - 1);
+        assert_eq!(full[1].content.len(), tools::RESULT_MAX_BYTES);
+
+        let mut crowded = Vec::new();
+        let mut left = tools::ROUND_RESULT_BUDGET_BYTES - 1;
+        while left > 0 {
+            let bytes = left.min(tools::RESULT_MAX_BYTES - LAST_TOOL_ROUND_NOTICE.len());
+            crowded.push(ToolOutcome {
+                call_id: crowded.len().to_string(),
+                content: "x".repeat(bytes),
+                ok: true,
+            });
+            left -= bytes;
+        }
+        note_last_tool_round(&mut crowded, MAX_TURN_ROUNDS - 1);
+        assert!(
+            crowded
+                .iter()
+                .all(|o| !o.content.contains(LAST_TOOL_ROUND_NOTICE))
+        );
+
+        let mut none: Vec<ToolOutcome> = Vec::new();
+        note_last_tool_round(&mut none, MAX_TURN_ROUNDS - 1);
+        assert!(none.is_empty());
     }
 
     #[test]

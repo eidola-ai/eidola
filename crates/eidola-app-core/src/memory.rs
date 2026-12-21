@@ -78,10 +78,11 @@
 //! byte-identical requests. Attachment then rides the same learned capability
 //! gate the navigation tools do — no backend kind is excluded. A turn that
 //! discovers its endpoint rejects `tools` withdraws `remember` with the rest
-//! (`withdraw_auto_tools`) and keeps [`MEMORY_NOTE`] in the already-sent system
-//! message, exactly as it does for the thread-map note: the notes describe the
-//! affordance, the absence of a schema is what makes it uncallable. Such a turn
-//! still *reads* its memory; only the revision is out of reach.
+//! (`withdraw_auto_tools`) and retries with the system message a turn without
+//! them composes: [`MEMORY_NOTE`] goes with the tool, as the navigation note
+//! goes with the navigation tools, so no note promises what the request no
+//! longer offers. Such a turn still *reads* its memory; only the revision is
+//! out of reach.
 //!
 //! # Hygiene
 //!
