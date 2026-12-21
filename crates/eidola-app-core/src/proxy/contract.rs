@@ -499,30 +499,6 @@ pub(crate) fn hold_to_contract(
     check_body(body, limit, spends)
 }
 
-/// The space a payment adds to a body: the `credentials` member at its most
-/// (the most spends a request carries, each the longest a token's text is
-/// allowed), as bytes and JSON values.
-const SPEND_TOKEN_TEXT_ALLOWANCE: usize = 16 * 1024;
-
-fn spend_allowance() -> (usize, usize) {
-    use eidola_common::spend_credentials::{CREDENTIALS_MEMBER, MAX_CREDENTIALS_PER_REQUEST};
-    let placeholder = serde_json::json!({
-        "token": "",
-        "refund_key": "0".repeat(eidola_common::refund_key::REFUND_KEY_TEXT_LEN),
-    });
-    let member = serde_json::json!({
-        CREDENTIALS_MEMBER: vec![placeholder; MAX_CREDENTIALS_PER_REQUEST],
-    });
-    let text = serde_json::to_vec(&member).expect("a JSON value serializes");
-    let values = protocol::check_request_json(&text)
-        .expect("the allowance is one small JSON text")
-        .values;
-    (
-        text.len() + MAX_CREDENTIALS_PER_REQUEST * SPEND_TOKEN_TEXT_ALLOWANCE,
-        values,
-    )
-}
-
 /// The space a prefix-cache key and a declared cached prefix add, at their
 /// largest.
 fn keyed_allowance() -> (usize, usize) {
@@ -540,7 +516,11 @@ fn keyed_allowance() -> (usize, usize) {
 /// `body` read by the shared type and held to its subset and to `limit`.
 fn check_body(body: &Value, limit: usize, spends: bool) -> Result<(), RequestRefusal> {
     let bytes = serde_json::to_vec(body).expect("a JSON value serializes");
-    let (spend_bytes, spend_values) = if spends { spend_allowance() } else { (0, 0) };
+    let (spend_bytes, spend_values) = if spends {
+        crate::eidola_spend_allowance()
+    } else {
+        (0, 0)
+    };
     let (key_bytes, key_values) = keyed_allowance();
     if bytes
         .len()

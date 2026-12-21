@@ -70,6 +70,9 @@ struct UtilityRoute {
     /// for a model that declares no reasoning (every `local` and `openai`
     /// one: they declare nothing).
     reasoning_room: Option<u32>,
+    /// The prompt format of the architecture an Eidola route's catalog row
+    /// names, when known (`None` for plain routes and unknown Eidola rows).
+    prompt_format: Option<eidola_common::prompt_rules::PromptFormat>,
 }
 
 impl UtilityRoute {
@@ -231,6 +234,7 @@ impl Inner {
                     engine_lease: Some(leased.lease),
                     engine: None,
                     reasoning_room: None,
+                    prompt_format: None,
                 })
             }
             backends::BackendKind::OpenAi => {
@@ -251,6 +255,7 @@ impl Inner {
                     engine_lease: None,
                     engine: None,
                     reasoning_room: None,
+                    prompt_format: None,
                 })
             }
             backends::BackendKind::Eidola => {
@@ -310,6 +315,9 @@ impl Inner {
                     engine_lease: None,
                     engine,
                     reasoning_room,
+                    prompt_format: entry
+                        .architecture()
+                        .map(eidola_common::architecture::Architecture::prompt_format),
                 })
             }
         }
@@ -370,11 +378,28 @@ impl Inner {
             serde_json::json!({ "role": "user", "content": user }),
         ];
 
+        // A backend that answers chat only as a stream is asked for one, and
+        // its answer assembled into the body read below (`whole_answer`).
+        let whole = WholeAnswer::for_route(target.kind, route.engine.as_ref());
+        let mut body = serde_json::json!({
+            "model": route.wire_model,
+            "messages": messages,
+            "max_completion_tokens": max_completion_tokens,
+        });
+        if whole.streams() {
+            body["stream"] = true.into();
+        }
+
         // The spend side runs only for a remote (eidola) target.
         let mut spend = None;
         let auth_value = match route.pricing {
             None => route.external_auth.clone(),
             Some(pricing) => {
+                // Validate the projected prompt against the gateway contract
+                // and known prompt format before asking for a spend hold.
+                if let Some(format) = route.prompt_format {
+                    crate::preflight_eidola_prompt(format, &body)?;
+                }
                 // A chore call advertises no tools, so the tool-schema term of
                 // the pricing contract is the empty slice.
                 let charge =
@@ -401,21 +426,12 @@ impl Inner {
             }
         };
 
-        // A backend that answers chat only as a stream is asked for one, and
-        // its answer assembled into the body read below (`whole_answer`).
-        let whole = WholeAnswer::for_route(target.kind, route.engine.as_ref());
-        let mut body = serde_json::json!({
-            "model": route.wire_model,
-            "messages": messages,
-            "max_completion_tokens": max_completion_tokens,
-        });
         let mut request = route
             .client
             .post(format!("{}/v1/chat/completions", route.base_url))
             .record_backend(&target.backend.id)
             .record_credential(spend.as_ref().map(|spend| spend.first_nonce().to_string()));
         if whole.streams() {
-            body["stream"] = true.into();
             request = request.header("Accept", "text/event-stream");
         }
         // A node answers only a stream carrying its usage.

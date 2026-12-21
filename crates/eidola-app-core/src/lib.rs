@@ -10332,6 +10332,8 @@ impl Inner {
             resolved_sha256,
             weights_moved: false,
             model_participant_id,
+            prompt_format: route_architecture
+                .map(eidola_common::architecture::Architecture::prompt_format),
             reasoning_effort,
             max_completion_tokens,
             output_limit: max_completion_tokens,
@@ -10630,11 +10632,12 @@ impl Inner {
 
     /// Price and pay for the next request of a turn: decide its declared
     /// cached prefix (when `declare` and the lineage has one to declare —
-    /// [`TurnPrep::declarable_prefix`]), compute its hold from that or from
-    /// the byte contract, check the per-turn `budget` against it, and acquire
-    /// the hold under `funding`. The one place a turn's hold is sized, so
-    /// every round is priced by the rule its body states. A no-op for the
-    /// non-spend backends.
+    /// [`TurnPrep::declarable_prefix`]), validate the final projected prompt
+    /// on a known Eidola prompt format before any spend hold is requested,
+    /// compute its hold from that or from the byte contract, check the
+    /// per-turn `budget` against it, and acquire the hold under `funding`.
+    /// The one place a turn's hold is sized, so every round is priced by the
+    /// rule its body states. A no-op for the non-spend backends.
     async fn fund_round(
         &self,
         prep: &mut TurnPrep,
@@ -10645,12 +10648,12 @@ impl Inner {
             prep.declared = None;
             return Ok(());
         };
-        prep.declared = if declare {
+        let declared = if declare {
             prep.declarable_prefix(pricing).await
         } else {
             None
         };
-        let prompt = match prep.declared {
+        let prompt = match declared {
             Some(prefix) => eidola_common::pricing::Prompt::Declared {
                 cached_tokens: u64::from(prefix.cached_tokens),
                 new_tokens: u64::from(prefix.new_tokens),
@@ -10659,11 +10662,24 @@ impl Inner {
         };
         // The declaration fixes the bound; the rung covers every rate
         // schedule reachable within it.
-        if prep.continues_automatically {
-            prep.max_completion_tokens =
-                ladder_ceiling(prep.output_limit, prompt, &pricing, prep.answer.generated);
+        let max_completion_tokens = if prep.continues_automatically {
+            ladder_ceiling(prep.output_limit, prompt, &pricing, prep.answer.generated)
+        } else {
+            prep.max_completion_tokens
+        };
+        // Validate the final projected request (messages, effective tools,
+        // flags and continuation) before asking for a local spend hold when
+        // the Eidola route's catalog row names a known prompt format.
+        if let Some(format) = prep.prompt_format {
+            let projected = prep.projected_request_body(
+                prep.whole.streams(),
+                false,
+                max_completion_tokens,
+                declared,
+            );
+            preflight_eidola_prompt(format, &projected)?;
         }
-        let charge_credits = pricing.hold(prompt, prep.max_completion_tokens);
+        let charge_credits = pricing.hold(prompt, max_completion_tokens);
         if charge_credits == 0 {
             return Err(AppError::Credential {
                 message: "computed charge is zero — model pricing may be missing".into(),
@@ -10681,6 +10697,8 @@ impl Inner {
                 funding,
             )
             .await?;
+        prep.declared = declared;
+        prep.max_completion_tokens = max_completion_tokens;
         prep.charge_credits = charge_credits;
         prep.total_credits += charge_credits;
         prep.spend = Some(spend);
@@ -18406,6 +18424,11 @@ struct TurnPrep {
     /// scope mid-flight — so the pinned echo is derived from this id inside
     /// `db::insert_action`'s own statement rather than carried here.
     model_participant_id: String,
+    /// The prompt format of the architecture an Eidola route's catalog row
+    /// names (`eidola_common::prompt_rules::PromptFormat`), when known.
+    /// `None` on plain routes (`local` / `openai`) and on Eidola catalog rows
+    /// that name no architecture this build knows.
+    prompt_format: Option<eidola_common::prompt_rules::PromptFormat>,
     /// The responding participant's `reasoning_effort`, sent on every request
     /// of the turn; `None` where it set none, or the route's model names no
     /// prompt format.
@@ -19009,17 +19032,36 @@ impl TurnPrep {
         // (accurate refunds depend on it), so the remote request stays
         // minimal — but a local llama-server only reports usage when the
         // client asks.
+        self.projected_request_body(
+            stream,
+            stream && self.spend.is_none(),
+            self.max_completion_tokens,
+            self.declared,
+        )
+    }
+
+    /// Build the exact JSON body projected for a round given its streaming
+    /// mode, `stream_options.include_usage` flag, completion ceiling, and
+    /// optional cached-prefix declaration. Shared between preflight and wire
+    /// send so both read the identical body.
+    fn projected_request_body(
+        &self,
+        stream: bool,
+        include_usage: bool,
+        max_completion_tokens: u32,
+        declared: Option<eidola_common::engine_protocol::CachedPrefix>,
+    ) -> serde_json::Value {
         let mut body = eidola_common::chat_completion_request_body(
             &self.wire_model,
             &self.messages,
-            self.max_completion_tokens,
+            max_completion_tokens,
             &self.tool_schemas,
             stream,
-            stream && self.spend.is_none(),
+            include_usage,
             self.cache_scope.as_ref().map(|_| CACHE_KEY_PLACEHOLDER),
             self.continuation.as_ref().map(|c| c.field),
         );
-        if let Some(prefix) = self.declared {
+        if let Some(prefix) = declared {
             prefix.insert_into(&mut body);
         }
         if let Some(effort) = self.sent_reasoning_effort() {
@@ -25183,6 +25225,108 @@ fn with_credentials(
     }
 }
 
+/// Space the `credentials` payment member adds to an Eidola chat request body
+/// at its largest, as `(bytes, json_values)`. Shared by chat and proxy preflight.
+fn eidola_spend_allowance() -> (usize, usize) {
+    static ALLOWANCE: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *ALLOWANCE.get_or_init(|| {
+        use eidola_common::spend_credentials::{CREDENTIALS_MEMBER, MAX_CREDENTIALS_PER_REQUEST};
+        const SPEND_TOKEN_TEXT_ALLOWANCE: usize = 16 * 1024;
+        let placeholder = serde_json::json!({
+            "token": "",
+            "refund_key": "0".repeat(eidola_common::refund_key::REFUND_KEY_TEXT_LEN),
+        });
+        let member = serde_json::json!({
+            CREDENTIALS_MEMBER: vec![placeholder; MAX_CREDENTIALS_PER_REQUEST],
+        });
+        let text = serde_json::to_vec(&member).expect("a JSON value serializes");
+        let values = eidola_common::engine_protocol::check_request_json(&text)
+            .expect("the allowance is one small JSON text")
+            .values;
+        (
+            text.len() + MAX_CREDENTIALS_PER_REQUEST * SPEND_TOKEN_TEXT_ALLOWANCE,
+            values,
+        )
+    })
+}
+
+/// Validate a projected Eidola chat request body against the gateway's wire
+/// contract (`eidola_common::chat_request`) and the route's known prompt
+/// format (`eidola_common::prompt_rules`) before asking for a local spend
+/// hold.
+///
+/// Mirrors the local proxy's preflight (`proxy::contract` +
+/// `proxy::route::check_prompt_rules`) and the gateway's pre-spend checks
+/// (`engine_router::subset::{check, check_prompt}`). Every refusal is a fixed,
+/// privacy-safe message naming only a structural path and reason, never
+/// quoting prompt text, tool names, or tool arguments.
+pub(crate) fn preflight_eidola_prompt(
+    format: eidola_common::prompt_rules::PromptFormat,
+    body: &serde_json::Value,
+) -> Result<(), AppError> {
+    use eidola_common::chat_request::{ChatCompletionRequest, check_subset};
+    use eidola_common::engine_protocol as protocol;
+    use eidola_common::prompt_rules::{self, Conversation, Thinking};
+
+    let refuse = |message: String| AppError::Config { message };
+
+    let bytes = serde_json::to_vec(body).expect("a JSON value serializes");
+    let (spend_bytes, spend_values) = eidola_spend_allowance();
+    if bytes.len().saturating_add(spend_bytes) > protocol::GATEWAY_MAX_REQUEST_BODY_BYTES {
+        return Err(refuse(format!(
+            "messages: the request is larger than this model's route accepts ({} MiB with its \
+             payment)",
+            protocol::GATEWAY_MAX_REQUEST_BODY_BYTES / (1024 * 1024)
+        )));
+    }
+    let shape = protocol::check_request_json(&bytes).map_err(|e| refuse(e.to_string()))?;
+    let values = shape.values.saturating_add(spend_values);
+    if values > protocol::MAX_REQUEST_JSON_VALUES {
+        return Err(refuse(protocol::JsonShapeError::TooManyValues.to_string()));
+    }
+
+    // Never forward serde_json's error string, which can quote values from
+    // the request.
+    let request: ChatCompletionRequest = serde_json::from_slice(&bytes).map_err(|_| {
+        refuse("the projected request does not match Eidola's request shape".into())
+    })?;
+    let subset =
+        check_subset(&request, values).map_err(|r| refuse(format!("{}: {}", r.param, r.error)))?;
+
+    let messages = body
+        .get("messages")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let shown = body.get("tool_choice").and_then(serde_json::Value::as_str) != Some("none");
+    let tools = body.get("tools").filter(|_| shown);
+    let stop = request
+        .stop
+        .as_ref()
+        .is_some_and(|s| !s.as_slice().is_empty());
+
+    prompt_rules::check(
+        format,
+        &Conversation {
+            messages,
+            tools,
+            stop,
+            continuation: subset.continuation,
+        },
+    )
+    .map_err(|r| refuse(r.to_string()))?;
+    prompt_rules::thinking(
+        format,
+        Thinking {
+            enable_thinking: request.enable_thinking,
+            reasoning_effort: request.reasoning_effort,
+            continuation: subset.continuation,
+        },
+    )
+    .map(|_| ())
+    .map_err(|r| refuse(r.to_string()))
+}
+
 /// Domain separator for [`refund_recovery_key`].
 const REFUND_RECOVERY_KEY_DOMAIN: &[u8] = b"eidola-refund-recovery-key-v1\0";
 
@@ -28298,6 +28442,174 @@ mod tests {
         // 13 content + 93 tool-call + 154 schema bytes.
         assert_eq!(charge.total_content_bytes(), 260);
         assert_eq!(charge.chargeable_prompt_tokens(), 230);
+    }
+
+    #[test]
+    fn preflight_eidola_prompt_matches_prompt_formats_and_quotes_no_secrets() {
+        use eidola_common::engine_protocol::ContinueField;
+        use eidola_common::prompt_rules::PromptFormat;
+        use serde_json::json;
+
+        let build = |messages: &[serde_json::Value],
+                     tools: &[serde_json::Value],
+                     continuation: Option<ContinueField>| {
+            eidola_common::chat_completion_request_body(
+                "m",
+                messages,
+                256,
+                tools,
+                true,
+                false,
+                None,
+                continuation,
+            )
+        };
+
+        // Qwen3.x: a user query anywhere suffices (no invented last-is-user
+        // restriction), while a conversation with no user query is refused.
+        let user_then_assistant = build(
+            &[
+                json!({"role": "system", "content": "sys"}),
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "content": "hello"}),
+            ],
+            &[],
+            None,
+        );
+        for format in [PromptFormat::Qwen35, PromptFormat::Qwen38] {
+            assert!(
+                preflight_eidola_prompt(format, &user_then_assistant).is_ok(),
+                "a user anywhere suffices for {format:?}"
+            );
+        }
+        // DeepSeek-V4.1 refuses an assistant ending.
+        let ds_end = preflight_eidola_prompt(PromptFormat::DeepSeekV41, &user_then_assistant)
+            .expect_err("DeepSeek refuses assistant ending");
+        assert!(matches!(ds_end, AppError::Config { .. }), "{ds_end:?}");
+        assert!(ds_end.to_string().contains("messages"), "{ds_end}");
+
+        let no_user = build(
+            &[
+                json!({"role": "system", "content": "sys"}),
+                json!({"role": "assistant", "content": "hello"}),
+            ],
+            &[],
+            None,
+        );
+        for format in [PromptFormat::Qwen35, PromptFormat::Qwen38] {
+            assert!(
+                preflight_eidola_prompt(format, &no_user).is_err(),
+                "{format:?} needs a user query"
+            );
+        }
+
+        // Continuation: accepted on MiMo-V2.6, refused on all other formats;
+        // turning off reasoning while continuing reasoning_content is refused
+        // even on MiMo-V2.6.
+        let continued = build(
+            &[
+                json!({"role": "user", "content": "hi"}),
+                json!({"role": "assistant", "reasoning_content": "thought", "content": ""}),
+            ],
+            &[],
+            Some(ContinueField::ReasoningContent),
+        );
+        assert!(preflight_eidola_prompt(PromptFormat::MimoV26, &continued).is_ok());
+        for format in [
+            PromptFormat::Qwen35,
+            PromptFormat::Qwen38,
+            PromptFormat::Qwen4,
+            PromptFormat::DeepSeekV41,
+        ] {
+            let err = preflight_eidola_prompt(format, &continued)
+                .expect_err("non-MiMo refuses continuation");
+            assert!(
+                err.to_string().contains("continue_final_message"),
+                "{format:?}: {err}"
+            );
+        }
+        let mut continued_off = continued.clone();
+        continued_off["reasoning_effort"] = json!("none");
+        let err = preflight_eidola_prompt(PromptFormat::MimoV26, &continued_off)
+            .expect_err("cannot disable reasoning while continuing reasoning_content");
+        assert!(err.to_string().contains("reasoning_effort"), "{err}");
+
+        // Effective tools and privacy-safe diagnostics: a secret in content,
+        // tool name, or malformed tool arguments must never appear in the
+        // refusal.
+        let secret = "SECRET_PROMPT_CANARY_98765";
+        let ds_image = build(
+            &[
+                json!({"role": "user", "content": format!("{secret} <\u{ff5c}deepseek_image\u{ff5c}>")}),
+            ],
+            &[],
+            None,
+        );
+        let err = preflight_eidola_prompt(PromptFormat::DeepSeekV41, &ds_image)
+            .expect_err("DeepSeek refuses image placeholder");
+        assert!(
+            !err.to_string().contains(secret),
+            "refusal leaked prompt text: {err}"
+        );
+
+        let bad_ds_tool = build(
+            &[json!({"role": "user", "content": "hi"})],
+            &[json!({
+                "type": "function",
+                "function": {"name": format!("a::b::{secret}"), "description": "d", "parameters": {}}
+            })],
+            None,
+        );
+        let err = preflight_eidola_prompt(PromptFormat::DeepSeekV41, &bad_ds_tool)
+            .expect_err("DeepSeek refuses double-namespaced tool");
+        assert!(err.to_string().contains("tools[0]"), "{err}");
+        assert!(
+            !err.to_string().contains(secret),
+            "refusal leaked tool name: {err}"
+        );
+
+        let bad_args = build(
+            &[
+                json!({"role": "user", "content": "hi"}),
+                json!({
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "echo", "arguments": secret}
+                    }]
+                }),
+                json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"}),
+            ],
+            &[],
+            None,
+        );
+        let err = preflight_eidola_prompt(PromptFormat::Qwen35, &bad_args)
+            .expect_err("Qwen3.5 refuses non-JSON-object tool arguments");
+        assert!(
+            err.to_string()
+                .contains("messages[1].tool_calls[0].function.arguments"),
+            "{err}"
+        );
+        assert!(
+            !err.to_string().contains(secret),
+            "refusal leaked tool arguments: {err}"
+        );
+        assert!(
+            preflight_eidola_prompt(PromptFormat::DeepSeekV41, &bad_args).is_ok(),
+            "DeepSeek accepts non-JSON string tool arguments"
+        );
+
+        // Strict shape refusal never quotes serde_json values.
+        let mut bad_shape = build(&[json!({"role": "user", "content": "hi"})], &[], None);
+        bad_shape["messages"][0]["role"] = json!(secret);
+        let err = preflight_eidola_prompt(PromptFormat::Qwen35, &bad_shape)
+            .expect_err("invalid role refused");
+        assert!(
+            !err.to_string().contains(secret),
+            "shape refusal leaked secret: {err}"
+        );
     }
 
     // --- tool-call shape + streamed provider-field preservation ----------
