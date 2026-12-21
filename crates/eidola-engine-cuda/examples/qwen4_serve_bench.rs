@@ -73,7 +73,10 @@
 //! is 128) is the sequences a step may hold, as a node's `MAX_SEQS`: at a concurrency
 //! above it the requests past the seats wait in the engine's queue. Profile, graphs, path,
 //! hybrid, dn_overlap, overlap, block size, prompt source, actual chunked exercise and
-//! seats are recorded in each line.
+//! seats are recorded in each line, with what the run completed: the workload's
+//! `expected_requests` and `expected_output_tokens`, the `complete_requests` that ran to
+//! their `max_tokens`, `finish_reasons` by name, and `workload_complete` (a request cut
+//! short, say by an exhausted KV pool, still counts toward `requests` and the output hash).
 //!
 //! The scheduler takes steps of `--step-tokens` tokens (by default 2,048, the
 //! deployment's) and prefill chunks of `--prefill-chunk` positions (by default 512, the
@@ -106,7 +109,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use eidola_engine::engine::{CacheScope, DRAFT_DEPTHS, Engine, Request, SchedulerConfig};
+use eidola_engine::engine::{
+    CacheScope, DRAFT_DEPTHS, Engine, FinishReason, Request, SchedulerConfig,
+};
 use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
@@ -194,6 +199,62 @@ fn output_of(out: u32, spread: u32, seed: u64) -> u32 {
     #[allow(clippy::cast_possible_truncation)]
     let offset = (mixed % (2 * u64::from(spread) + 1)) as u32;
     out - spread + offset
+}
+
+/// The sampling seed of conversation `conv`'s turn `turn` at concurrency `c`, which also
+/// fixes its spread output length.
+fn seed_of(c: usize, conv: usize, turn: usize) -> u64 {
+    7919 * c as u64 + 31 * conv as u64 + turn as u64
+}
+
+/// The requests a run at concurrency `c` must complete and the output tokens they must
+/// generate, from the workload alone (no EOS or stop tokens are set, so every request
+/// runs to its `max_tokens`).
+fn expected_run(wl: &Workload, c: usize, spread: u32) -> (usize, u64) {
+    let n = wl.runs_at(c);
+    let output = (0..n)
+        .flat_map(|conv| (0..wl.turns).map(move |turn| (conv, turn)))
+        .map(|(conv, turn)| u64::from(output_of(wl.out_of(conv), spread, seed_of(c, conv, turn))))
+        .sum();
+    (n * wl.turns, output)
+}
+
+fn finish_name(f: FinishReason) -> &'static str {
+    match f {
+        FinishReason::Stop => "stop",
+        FinishReason::Length => "length",
+        FinishReason::KvExhausted => "kv_exhausted",
+        FinishReason::Cancelled => "cancelled",
+        FinishReason::CachedPrefixMissing => "cached_prefix_missing",
+    }
+}
+
+/// Whether a run generated its whole workload: every expected request finished by length
+/// with all its `max_tokens`. `finished` holds each finished request's reason, tokens
+/// generated, and `max_tokens`.
+fn completion(
+    expected_requests: usize,
+    expected_output_tokens: u64,
+    finished: &[(FinishReason, usize, u32)],
+) -> serde_json::Value {
+    let mut reasons = std::collections::BTreeMap::<&str, usize>::new();
+    for &(f, ..) in finished {
+        *reasons.entry(finish_name(f)).or_default() += 1;
+    }
+    let complete = finished
+        .iter()
+        .filter(|&&(f, got, max)| f == FinishReason::Length && got == max as usize)
+        .count();
+    let output: u64 = finished.iter().map(|&(_, got, _)| got as u64).sum();
+    json!({
+        "expected_requests": expected_requests,
+        "expected_output_tokens": expected_output_tokens,
+        "complete_requests": complete,
+        "finish_reasons": reasons,
+        "workload_complete": complete == expected_requests
+            && finished.len() == expected_requests
+            && output == expected_output_tokens,
+    })
 }
 
 fn load_workload(name: &str) -> Result<Workload, String> {
@@ -318,6 +379,8 @@ struct Live {
     prompt: Vec<u32>,
     spans: Vec<std::ops::Range<u32>>,
     submitted: f64,
+    max_tokens: u32,
+    finish: Option<FinishReason>,
     first: Option<f64>,
     last: f64,
     tokens: Vec<u32>,
@@ -524,9 +587,10 @@ fn serve<E: Executor>(
             {
                 let id = next_id;
                 next_id += 1;
-                let seed = 7919 * c as u64 + 31 * p.conv as u64 + p.turn as u64;
+                let seed = seed_of(c, p.conv, p.turn);
                 let sampling = SamplingParams::new(wl.temperature, wl.top_k, wl.top_p, 0.0, seed)
                     .unwrap_or_else(|e| fail(e.0));
+                let max_tokens = output_of(wl.out_of(p.conv), b.output_spread, seed);
                 let mut kb = [1u8; 32];
                 kb[..8].copy_from_slice(&(p.conv as u64 + 1000 * c as u64).to_le_bytes());
                 let key = deriver.lineage(&CacheKey::from_bytes(kb));
@@ -534,7 +598,7 @@ fn serve<E: Executor>(
                     id,
                     prompt: p.prompt.clone(),
                     sampling,
-                    max_tokens: output_of(wl.out_of(p.conv), b.output_spread, seed),
+                    max_tokens,
                     required_cached_tokens: 0,
                     generated_spans: p.spans.clone(),
                     stop_token_ids: Vec::new(),
@@ -549,6 +613,8 @@ fn serve<E: Executor>(
                         prompt: p.prompt,
                         spans: p.spans,
                         submitted: t0.elapsed().as_secs_f64(),
+                        max_tokens,
+                        finish: None,
                         first: None,
                         last: 0.0,
                         tokens: Vec::new(),
@@ -575,8 +641,9 @@ fn serve<E: Executor>(
                     l.last = at;
                     l.tokens.extend(&e.tokens);
                 }
-                if e.finish.is_some() {
-                    let l = live.remove(&e.id).unwrap_or_else(|| fail("a request"));
+                if let Some(finish) = e.finish {
+                    let mut l = live.remove(&e.id).unwrap_or_else(|| fail("a request"));
+                    l.finish = Some(finish);
                     if l.turn + 1 < wl.turns {
                         let mut prompt = l.prompt.clone();
                         prompt.extend(&l.tokens);
@@ -622,6 +689,22 @@ fn serve<E: Executor>(
         }
         let output_tokens_sha256 = eidola_engine_kernels::sha256_hex(&token_bytes);
         let output: usize = done.iter().map(|l| l.tokens.len()).sum();
+        // Fail-closed evidence that the run generated its whole workload: a request cut
+        // short (KV exhausted, say) still lands in `done`, its partial stream hashed.
+        let (expected_requests, expected_output_tokens) = expected_run(wl, c, b.output_spread);
+        let finished: Vec<(FinishReason, usize, u32)> = done
+            .iter()
+            .map(|l| {
+                let f = l
+                    .finish
+                    .unwrap_or_else(|| fail("a finished request without its reason"));
+                (f, l.tokens.len(), l.max_tokens)
+            })
+            .collect();
+        let completion = completion(expected_requests, expected_output_tokens, &finished);
+        if completion["workload_complete"] != json!(true) {
+            eprintln!("INCOMPLETE WORKLOAD at concurrency {c}: {completion}");
+        }
         let input: usize = done.iter().map(|l| l.prompt.len()).sum();
         let mut ttft: Vec<f64> = done
             .iter()
@@ -673,6 +756,9 @@ fn serve<E: Executor>(
             "prompts_sha256": b.prompts_sha256,
         });
         if let (Some(l), serde_json::Value::Object(x)) = (line.as_object_mut(), exercise) {
+            l.extend(x);
+        }
+        if let (Some(l), serde_json::Value::Object(x)) = (line.as_object_mut(), completion) {
             l.extend(x);
         }
         // What pressure on the pools cost the run: preemptions and the positions they
@@ -1352,6 +1438,56 @@ mod tests {
             block_bytes(&c, 8, true) - block_bytes(&c, 8, false),
             layer + c.stream_width() * 2
         );
+    }
+
+    /// The expected counts come from the workload: B and C at the matched 128 seats.
+    #[test]
+    fn a_run_expects_its_whole_workload() {
+        let b = load_workload("B").expect("B");
+        assert_eq!(expected_run(&b, 128, 0), (256, 256 * 256));
+        let c = load_workload("C").expect("C");
+        assert_eq!(expected_run(&c, 128, 0), (128 * 7, 128 * 7 * 256));
+        let (n, out) = expected_run(&c, 64, 192);
+        let direct: u64 = (0..64)
+            .flat_map(|conv| (0..7).map(move |turn| (conv, turn)))
+            .map(|(conv, turn)| u64::from(output_of(256, 192, seed_of(64, conv, turn))))
+            .sum();
+        assert_eq!((n, out), (64 * 7, direct));
+        // The values `scripts/qwen4_drafts_check.py` computes from the workload file.
+        assert_eq!(out, 114_962);
+        let l = load_workload("L").expect("L");
+        assert_eq!(expected_run(&l, 64, 10), (384, 1_037_323));
+    }
+
+    /// A run is complete only when every expected request ran to its `max_tokens`: an
+    /// exhausted KV pool, a model-length cut, a missing request or a short total is not.
+    #[test]
+    fn an_incomplete_run_is_not_complete() {
+        let full = vec![(FinishReason::Length, 4, 4); 3];
+        let ok = completion(3, 12, &full);
+        assert_eq!(ok["workload_complete"], json!(true), "{ok}");
+        assert_eq!(ok["complete_requests"], json!(3));
+        assert_eq!(ok["finish_reasons"], json!({"length": 3}));
+
+        let mut kv = full.clone();
+        kv[1] = (FinishReason::KvExhausted, 0, 4);
+        let bad = completion(3, 12, &kv);
+        assert_eq!(bad["workload_complete"], json!(false), "{bad}");
+        assert_eq!(
+            bad["finish_reasons"],
+            json!({"length": 2, "kv_exhausted": 1})
+        );
+
+        let mut short = full.clone();
+        short[0] = (FinishReason::Length, 3, 4);
+        assert_eq!(completion(3, 12, &short)["workload_complete"], json!(false));
+        assert_eq!(
+            completion(3, 12, &full[..2])["workload_complete"],
+            json!(false)
+        );
+        assert_eq!(completion(3, 13, &full)["workload_complete"], json!(false));
+        let none: Vec<(FinishReason, usize, u32)> = vec![(FinishReason::KvExhausted, 0, 4); 3];
+        assert_eq!(completion(3, 12, &none)["complete_requests"], json!(0));
     }
 
     #[test]

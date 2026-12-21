@@ -3,7 +3,7 @@
 //!
 //!     qwen4_whole <compare|health|generate|fingerprint> <kernel dir> <checkpoint dir> <out dir>
 //!         [--hashes upstream-sha256.json] [--path eager|direct|replay]
-//!         [--hybrid on|off] [--dn-overlap on|off] [--prefill-chunk N]
+//!         [--hybrid on|off] [--dn-overlap on|off] [--prefill-chunk N] [--step-tokens N]
 //!
 //! The checkpoint directory holds the checkpoint's files and, under `golden/`, the
 //! token sequences the model crate's `golden/qwen4/health_check.py --tokens-only` writes
@@ -11,11 +11,14 @@
 //! `reference-pinned-call-L40.safetensors`. With `--hashes` (the model crate's
 //! `golden/qwen4/upstream-sha256.json`) every checkpoint file is checked against its
 //! recorded SHA-256 before anything loads. Uniform decode steps run by `--path` (by
-//! default replayed from graphs). By default `--hybrid on --dn-overlap on --prefill-chunk 512`
-//! exercises the B200 deployment's fast path (chunked prompt spans on the 64-position
-//! grid with the serial recurrence overlapping on a side stream, 16-position blocks,
-//! 2,048-token steps; generated positions stay on the serial recurrence). Pass `--hybrid off`
-//! for the serial control (or `--dn-overlap off` to keep the recurrence inline).
+//! default replayed from graphs). By default `--hybrid on --dn-overlap on
+//! --prefill-chunk 512 --step-tokens 2048` exercises the B200 deployment's fast path
+//! (chunked prompt spans on the 64-position grid with the serial recurrence overlapping
+//! on a side stream, 16-position blocks, 2,048-token steps; generated positions stay on
+//! the serial recurrence). Pass `--hybrid off` for the serial control (or `--dn-overlap off` to keep the recurrence inline).
+//! `--step-tokens` is the engine's step budget (every phase's, the fingerprint's
+//! included), at least `--prefill-chunk`, so the checks run the serving bench's step
+//! geometry.
 //! Phases (`examples/qwen4_checks`), each writing `<out>/<phase>.json` and failing loudly:
 //!
 //! - `compare`: the 2,600-token passage (the licence's first 1,024 tokens,
@@ -35,8 +38,9 @@
 //! - `fingerprint`: both profiles at draft widths 0 and 3, short and long prefixes
 //!   and a 128-request batch. Save every returned target logit's raw bits and all
 //!   output tokens for comparison across kernel builds, using deployed sizing
-//!   (16-position blocks, 1,048,576-position context, 128 seats, 512-token chunks and
-//!   2,048-token steps; fast files are named `fast_hybrid_*` with `--hybrid on`).
+//!   (16-position blocks, 1,048,576-position context, 128 seats, and the chunk and
+//!   step of `--prefill-chunk` and `--step-tokens`, by default 512 and 2,048; fast
+//!   files are named `fast_hybrid_*` with `--hybrid on`).
 
 #[path = "qwen4_checks/mod.rs"]
 mod qwen4_checks;
@@ -108,13 +112,40 @@ fn parse_on_off(name: &str, value: &str) -> bool {
     }
 }
 
+/// The prefill chunk and step token budget (`--prefill-chunk`, by default 512, and
+/// `--step-tokens`, by default 2,048, the deployment's): the chunk within the step, and
+/// with `span_hybrid` both on at least the 64-position grid.
+fn chunk_and_step(opt: &BTreeMap<String, String>, span_hybrid: bool) -> Result<(u32, u32), String> {
+    let get = |name: &str, default: u32| -> Result<u32, String> {
+        opt.get(name).map_or(Ok(default), |s| {
+            s.parse()
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or_else(|| format!("--{name} {s}: a positive count"))
+        })
+    };
+    let step = get("step-tokens", 2048)?;
+    let chunk = get("prefill-chunk", 512)?;
+    if chunk > step {
+        return Err(format!(
+            "--prefill-chunk ({chunk}) must be at most --step-tokens ({step})"
+        ));
+    }
+    if span_hybrid && chunk < CHUNK {
+        return Err(format!(
+            "--hybrid on requires --prefill-chunk at least {CHUNK} (got {chunk}; pass --hybrid off for serial)"
+        ));
+    }
+    Ok((chunk, step))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
         fail(
             "usage: qwen4_whole <compare|health|generate|fingerprint> <kernel dir> <checkpoint dir> \
              <out dir> [--hashes F] [--path eager|direct|replay] [--hybrid on|off] \
-             [--dn-overlap on|off] [--prefill-chunk N]",
+             [--dn-overlap on|off] [--prefill-chunk N] [--step-tokens N]",
         );
     }
     let (phase, kdir, ckpt, out) = (
@@ -139,7 +170,7 @@ fn main() {
         };
         if !matches!(
             name,
-            "hashes" | "path" | "hybrid" | "dn-overlap" | "prefill-chunk"
+            "hashes" | "path" | "hybrid" | "dn-overlap" | "prefill-chunk" | "step-tokens"
         ) {
             fail(format!("unknown option --{name}"));
         }
@@ -167,21 +198,7 @@ fn main() {
         }
         None => span_hybrid,
     };
-    let max_tokens = 2048u32;
-    let prefill_chunk: u32 = opt
-        .get("prefill-chunk")
-        .map_or(Ok(512), |s| s.parse())
-        .unwrap_or_else(|_| fail("prefill-chunk"));
-    if prefill_chunk == 0 || prefill_chunk > max_tokens {
-        fail(format!(
-            "prefill-chunk ({prefill_chunk}) must be in 1..={max_tokens}"
-        ));
-    }
-    if span_hybrid && prefill_chunk < CHUNK {
-        fail(format!(
-            "--hybrid on requires --prefill-chunk at least {CHUNK} (got {prefill_chunk}; pass --hybrid off for serial)"
-        ));
-    }
+    let (prefill_chunk, max_tokens) = chunk_and_step(&opt, span_hybrid).unwrap_or_else(|e| fail(e));
     std::fs::create_dir_all(&out).unwrap_or_else(|e| fail(e));
     let golden_dir = ckpt.join("golden");
     let health = WeightSet::open_files(&[golden_dir.join("health-tokens.safetensors")])
@@ -281,4 +298,65 @@ fn main() {
         fail(fails.join("; "));
     }
     eprintln!("{phase}: passed ({})", file.display());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opt(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    /// The step budget reaches the checks: the deployment's by default, and a session's
+    /// larger chunk and step (4,096 in 8,192) as given rather than refused or capped.
+    #[test]
+    fn the_step_budget_is_the_sessions() {
+        assert_eq!(chunk_and_step(&opt(&[]), true), Ok((512, 2048)));
+        assert_eq!(
+            chunk_and_step(
+                &opt(&[("prefill-chunk", "4096"), ("step-tokens", "8192")]),
+                true
+            ),
+            Ok((4096, 8192))
+        );
+        assert_eq!(
+            chunk_and_step(
+                &opt(&[("prefill-chunk", "256"), ("step-tokens", "1024")]),
+                true
+            ),
+            Ok((256, 1024))
+        );
+        assert_eq!(
+            chunk_and_step(
+                &opt(&[("prefill-chunk", "32"), ("step-tokens", "32")]),
+                false
+            ),
+            Ok((32, 32))
+        );
+    }
+
+    #[test]
+    fn incompatible_chunk_and_step_are_refused() {
+        for (pairs, hybrid) in [
+            (&[("prefill-chunk", "4096")][..], true),
+            (
+                &[("prefill-chunk", "1024"), ("step-tokens", "512")][..],
+                false,
+            ),
+            (&[("prefill-chunk", "32")][..], true),
+            (&[("prefill-chunk", "32"), ("step-tokens", "32")][..], true),
+            (&[("step-tokens", "0")][..], false),
+            (&[("prefill-chunk", "0")][..], false),
+            (&[("step-tokens", "many")][..], false),
+        ] {
+            assert!(
+                chunk_and_step(&opt(pairs), hybrid).is_err(),
+                "{pairs:?} {hybrid}"
+            );
+        }
+    }
 }

@@ -44,7 +44,7 @@ check "it would run --test qwen4_tiny --test qwen4_fast on the device" \
     grep -q -- "-p eidola-engine-cuda --test qwen4_tiny --test qwen4_fast -- --nocapture --test-threads 1" "$T/log-perf"
 for phase in compare health generate; do
     check "it would run the whole model's $phase on the deployed fast path" \
-        grep -q -- "--example qwen4_whole -- $phase $T/kernels $T/work-perf/checkpoint $T/work-perf/out/whole --hashes .*golden/qwen4/upstream-sha256.json --path replay --hybrid on --dn-overlap on --prefill-chunk 512" "$T/log-perf"
+        grep -q -- "--example qwen4_whole -- $phase $T/kernels $T/work-perf/checkpoint $T/work-perf/out/whole --hashes .*golden/qwen4/upstream-sha256.json --path replay --hybrid on --dn-overlap on --prefill-chunk 512 --step-tokens 2048$" "$T/log-perf"
 done
 for w in "serve_b.jsonl B --executor cuda --draft 0 --graphs on" \
     "serve_b_mtp.jsonl B --executor cuda --draft 3 --graphs on" \
@@ -159,7 +159,7 @@ check "PROMPTS reaches serve_drafts check" \
     grep -q -- "qwen4_drafts_check.py .* --concurrency 128 .* --prompts $T/prompts.json$" "$T/log-prompts"
 
 MAX_MODEL_LEN=262144 SEATS=64 PREFILL_CHUNK=256 STEP_TOKENS=1024 dry context qwen4_perf_session.sh whole_compare serve_c serve_profile || true
-check "PREFILL_CHUNK reaches whole" grep -q -- "--example qwen4_whole -- compare .* --prefill-chunk 256$" "$T/log-context"
+check "PREFILL_CHUNK and STEP_TOKENS reach whole" grep -q -- "--example qwen4_whole -- compare .* --prefill-chunk 256 --step-tokens 1024$" "$T/log-context"
 check "context/seats/chunk/step reach the bench" \
     grep -q -- "serve_c.jsonl C --executor cuda .* --prefill-chunk 256 --step-tokens 1024 --seats 64 --max-model-len 262144 " "$T/log-context"
 check "context/seats/chunk/step reach the profile" \
@@ -173,11 +173,23 @@ check "SERVE_ARGS reach the profile" grep -q -- "serve_b_d0_c128.jsonl B .* --kv
 rc=0
 QWEN4_HYBRID=off dry serial qwen4_perf_session.sh whole_compare whole_generate serve_b serve_drafts serve_profile || rc=$?
 check "explicit serial control dry-runs" [ "$rc" -eq 0 ]
-check "serial control reaches whole_compare" grep -q -- "--example qwen4_whole -- compare .* --hybrid off --dn-overlap off --prefill-chunk 512$" "$T/log-serial"
-check "serial control reaches whole_generate" grep -q -- "--example qwen4_whole -- generate .* --hybrid off --dn-overlap off --prefill-chunk 512$" "$T/log-serial"
+check "serial control reaches whole_compare" grep -q -- "--example qwen4_whole -- compare .* --hybrid off --dn-overlap off --prefill-chunk 512 --step-tokens 2048$" "$T/log-serial"
+check "serial control reaches whole_generate" grep -q -- "--example qwen4_whole -- generate .* --hybrid off --dn-overlap off --prefill-chunk 512 --step-tokens 2048$" "$T/log-serial"
 check "serial control reaches serve_b" grep -q -- "serve_b.jsonl B --executor cuda --draft 0 --graphs on --profile fast --hybrid off --dn-overlap off " "$T/log-serial"
 check "serial control reaches serve_drafts check" grep -q -- "qwen4_drafts_check.py .* --hybrid off --dn-overlap off " "$T/log-serial"
 check "serial control reaches serve_profile" grep -q -- "serve_c_d3_c128.jsonl C .* --hybrid off --dn-overlap off " "$T/log-serial"
+
+# A larger chunk and step reach whole and serve alike, rather than whole qualifying another geometry.
+rc=0
+PREFILL_CHUNK=4096 STEP_TOKENS=8192 dry big_step qwen4_perf_session.sh whole_compare whole_generate serve_b serve_drafts || rc=$?
+check "a 4096/8192 chunk and step dry-run" [ "$rc" -eq 0 ]
+check "STEP_TOKENS=8192 reaches whole_compare" grep -q -- "--example qwen4_whole -- compare .* --prefill-chunk 4096 --step-tokens 8192$" "$T/log-big_step"
+check "STEP_TOKENS=8192 reaches whole_generate" grep -q -- "--example qwen4_whole -- generate .* --prefill-chunk 4096 --step-tokens 8192$" "$T/log-big_step"
+check "STEP_TOKENS=8192 reaches serve_b" grep -q -- "serve_b.jsonl B .* --prefill-chunk 4096 --step-tokens 8192 " "$T/log-big_step"
+check "STEP_TOKENS=8192 reaches the drafts check" grep -q -- "qwen4_drafts_check.py .* --prefill-chunk 4096 --step-tokens 8192 " "$T/log-big_step"
+! PREFILL_CHUNK=4096 dry bad_step qwen4_perf_session.sh whole_compare
+check "a chunk above the step is refused before whole" grep -q "STEP_TOKENS (2048) must be at least PREFILL_CHUNK (4096)" "$T/log-bad_step"
+check "the refused chunk reaches no whole check" test "$(grep -c -- '--example qwen4_whole' "$T/log-bad_step")" -eq 0
 
 rc=0
 QWEN4_HYBRID=on QWEN4_DN_OVERLAP=off dry no_overlap qwen4_perf_session.sh whole_compare serve_b serve_profile || rc=$?
@@ -230,6 +242,7 @@ def make_row(workload, draft, *, hybrid="on", dn_overlap="on", prompt_source="pr
              sha=None, out_sha=None, chunked_rows=64, prefill_chunk=512, seats=128):
     is_hybrid = hybrid == "on"
     is_random = prompt_source == "random_ids"
+    n_req = 256 if workload == "B" else 128 * 7
     return {
         "workload": workload,
         "executor": "cuda",
@@ -250,7 +263,12 @@ def make_row(workload, draft, *, hybrid="on", dn_overlap="on", prompt_source="pr
         "max_model_len": 1048576,
         "seats": seats,
         "concurrency": 128,
-        "requests": 256 if workload == "B" else 896,
+        "requests": n_req,
+        "expected_requests": n_req,
+        "complete_requests": n_req,
+        "finish_reasons": {"length": n_req},
+        "workload_complete": True,
+        "expected_output_tokens": n_req * 256,
         "output_spread": 0,
         "prompt_source": prompt_source,
         "smoke_random": is_random,
@@ -260,7 +278,7 @@ def make_row(workload, draft, *, hybrid="on", dn_overlap="on", prompt_source="pr
         "host_state_buffers": 0,
         "kv_blocks": 186108 if draft == 0 else 168138,
         "input_tokens": 262144,
-        "output_tokens": 65536,
+        "output_tokens": n_req * 256,
         "output_tokens_sha256": out_sha or (f"{workload.lower()}" * 64),
         "output_tokens_per_second": 1000.0,
         "ttft_median": 0.1,
@@ -339,6 +357,48 @@ d8 = root / "bad-overlap"
 write_suite(d8, overrides={("C", 1): {"dn_overlap": "off"}})
 rc, s, _ = run_check(d8, ["--hybrid", "on", "--dn-overlap", "on", "--prompts", str(prompts_file)])
 assert rc != 0 and not s["ok"] and any("dn_overlap" in f for f in s["failures"]), (rc, s)
+
+# 9. Counterexample: every draft generated nothing (identical empty streams and hashes).
+d9 = root / "bad-empty"
+empty = {(w, k): {"output_tokens": 0, "complete_requests": 0, "workload_complete": False,
+                  "finish_reasons": {"kv_exhausted": 256 if w == "B" else 896},
+                  "output_tokens_sha256": "e" * 64}
+         for w in ("B", "C") for k in (0, 1, 2, 3)}
+write_suite(d9, overrides=empty)
+rc, s, _ = run_check(d9, ["--hybrid", "on", "--dn-overlap", "on", "--prompts", str(prompts_file)])
+assert rc != 0 and not s["ok"] and s["workloads"]["B"]["128"]["output_identity_ok"], (rc, s)
+assert any("incomplete workload" in f for f in s["failures"]), (rc, s)
+
+# 10. Counterexample: rows self-consistently report a short run (KV-exhausted requests and
+# shrunken expectations): the workload file's counts still apply.
+d10 = root / "bad-short"
+short = {(w, k): {"requests": 200, "expected_requests": 200, "complete_requests": 200,
+                  "output_tokens": 200 * 256, "expected_output_tokens": 200 * 256,
+                  "finish_reasons": {"length": 200}}
+         for w in ("B",) for k in (0, 1, 2, 3)}
+write_suite(d10, overrides=short)
+rc, s, _ = run_check(d10, ["--hybrid", "on", "--dn-overlap", "on", "--prompts", str(prompts_file)])
+assert rc != 0 and not s["ok"] and any("B c=128" in f and "incomplete workload" in f for f in s["failures"]), (rc, s)
+assert not any(f.startswith("C ") for f in s["failures"]), s["failures"]
+
+# 11. Counterexample: one request cut short by an exhausted KV pool (all totals otherwise kept).
+d11 = root / "bad-kv"
+write_suite(d11, overrides={("C", 2): {"complete_requests": 895, "workload_complete": False,
+                                       "finish_reasons": {"length": 895, "kv_exhausted": 1}}})
+rc, s, _ = run_check(d11, ["--hybrid", "on", "--dn-overlap", "on", "--prompts", str(prompts_file)])
+assert rc != 0 and any("C c=128 d=2" in f and "finish_reasons" in f for f in s["failures"]), (rc, s)
+
+# 12. Counterexample: rows from before completion was recorded are refused, not trusted.
+d12 = root / "bad-missing"
+write_suite(d12)
+for f in d12.glob("serve_b_d*.jsonl"):
+    row = json.loads(f.read_text())
+    for k in ("expected_requests", "complete_requests", "finish_reasons", "workload_complete",
+              "expected_output_tokens"):
+        row.pop(k)
+    f.write_text(json.dumps(row) + "\n")
+rc, s, _ = run_check(d12, ["--hybrid", "on", "--dn-overlap", "on", "--prompts", str(prompts_file)])
+assert rc != 0 and any("complete_requests=None" in f for f in s["failures"]), (rc, s)
 PY
 
 # The node check's client: it asks for the stream with its usage (the only answer the node

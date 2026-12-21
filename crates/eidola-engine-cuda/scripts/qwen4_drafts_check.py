@@ -6,7 +6,9 @@
 Checks that every workload and concurrency ran all requested draft widths under
 the same explicit configuration, exercised the expected DeltaNet path (hybrid
 chunk grid vs serial control), explicitly records whether prompts came from a
-natural prompts file or a synthetic random-ID smoke run, and produced identical
+natural prompts file or a synthetic random-ID smoke run, completed the whole
+workload (the request and output-token counts `qwen4_workloads.json` implies,
+every request finished by length), and produced identical
 `output_tokens_sha256` across every draft width.
 """
 
@@ -20,6 +22,8 @@ import sys
 from pathlib import Path
 
 CHUNK_GRID = 64
+WORKLOADS_FILE = Path(__file__).resolve().parent / "qwen4_workloads.json"
+MASK64 = (1 << 64) - 1
 SHARED_KEYS = (
     "workload",
     "executor",
@@ -53,6 +57,34 @@ def parse_ints(spec: str) -> list[int]:
     if not parts:
         raise ValueError("empty integer list")
     return [int(p) for p in parts]
+
+
+def output_of(out: int, spread: int, seed: int) -> int:
+    """A request's output length, as the bench's `output_of`."""
+    if spread == 0:
+        return out
+    mixed = (((seed + 1) & MASK64) * 0x9E3779B97F4A7C15 & MASK64) >> 32
+    return out - spread + mixed % (2 * spread + 1)
+
+
+def expected_run(spec: dict, c: int, spread: int) -> tuple[int, int]:
+    """Requests and output tokens a run of workload `spec` at concurrency `c` must
+    complete (the bench's `expected_run`), from the workload file alone."""
+    conversation = "turns" in spec
+    turns = spec["turns"] if conversation else 1
+    per = spec["conversations_per_concurrent" if conversation else "requests_per_concurrent"]
+    at_least = spec["conversations_at_least" if conversation else "requests_at_least"]
+    prompts = spec["turn_tokens" if conversation else "prompt_tokens"]
+    n_prompts = len(prompts) if isinstance(prompts, list) else 1
+    outs = spec["output_tokens"]
+    outs = outs if isinstance(outs, list) else [outs]
+    n = max(per * c, at_least)
+    output = 0
+    for conv in range(n):
+        out = outs[(conv // n_prompts) % len(outs)]
+        for turn in range(turns):
+            output += output_of(out, spread, 7919 * c + 31 * conv + turn)
+    return n * turns, output
 
 
 def load_jsonl(path: Path) -> dict[int, dict]:
@@ -94,6 +126,10 @@ def check_sweep(args: argparse.Namespace) -> tuple[dict, list[str]]:
         )
     smoke_random = expected_source == "random_ids"
     expected_grid = CHUNK_GRID if args.hybrid == "on" else None
+    workload_specs = json.loads(Path(args.workloads_file).read_text())
+    for w in workloads:
+        if w not in workload_specs:
+            raise SystemExit(f"{args.workloads_file}: no workload {w}")
 
     failures: list[str] = []
     results: dict[str, dict] = {}
@@ -154,6 +190,31 @@ def check_sweep(args: argparse.Namespace) -> tuple[dict, list[str]]:
                     failures.append(
                         f"{w} c={c} d={d}: unexpected prompts_sha256 on random run"
                     )
+
+                # The whole workload completed: a request cut short (KV exhausted, say)
+                # still counts in `requests` and the hash, so identical failures across
+                # drafts would otherwise pass.
+                spread = row.get("output_spread")
+                if not isinstance(spread, int) or isinstance(spread, bool) or spread < 0:
+                    failures.append(f"{w} c={c} d={d}: invalid output_spread {spread!r}")
+                else:
+                    want_req, want_out = expected_run(workload_specs[w], c, spread)
+                    completion = {
+                        "requests": want_req,
+                        "expected_requests": want_req,
+                        "complete_requests": want_req,
+                        "output_tokens": want_out,
+                        "expected_output_tokens": want_out,
+                        "finish_reasons": {"length": want_req},
+                        "workload_complete": True,
+                    }
+                    for key, want in completion.items():
+                        got = row.get(key)
+                        if got != want or type(got) is not type(want):
+                            failures.append(
+                                f"{w} c={c} d={d}: incomplete workload: {key}={got!r}, "
+                                f"expected {want!r}"
+                            )
 
                 chunked_steps = row.get("chunked_steps", 0)
                 chunked_rows = row.get("chunked_rows", 0)
@@ -222,6 +283,10 @@ def check_sweep(args: argparse.Namespace) -> tuple[dict, list[str]]:
                         "hybrid_mixed_steps": row.get("hybrid_mixed_steps"),
                         "dn_overlap_eligible_steps": row.get("dn_overlap_eligible_steps"),
                         "kv_blocks": row.get("kv_blocks"),
+                        "requests": row.get("requests"),
+                        "complete_requests": row.get("complete_requests"),
+                        "output_tokens": row.get("output_tokens"),
+                        "finish_reasons": row.get("finish_reasons"),
                     }
                     for d, row in rows
                 },
@@ -267,6 +332,7 @@ def main() -> int:
     p.add_argument("--max-model-len", type=int, required=True)
     p.add_argument("--seats", type=int, required=True)
     p.add_argument("--block-size", type=int, default=16)
+    p.add_argument("--workloads-file", default=str(WORKLOADS_FILE))
     p.add_argument("--prompts", default="")
     p.add_argument("--prompt-source", choices=("prompts_file", "random_ids"), default=None)
     args = p.parse_args()

@@ -35,9 +35,10 @@
 # - `whole_compare`, `whole_health`, `whole_generate`
 #   (`examples/qwen4_whole.rs`, every checkpoint file checked against its
 #   recorded hash first, decode steps by $WHOLE_PATH, by default replayed, and
-#   DeltaNet mode by $QWEN4_HYBRID / $QWEN4_DN_OVERLAP / $PREFILL_CHUNK, by
-#   default the deployed fast path: hybrid on, dn-overlap on, 512 prefill
-#   chunks, 2,048-token steps, 16-position blocks):
+#   DeltaNet mode and step geometry by $QWEN4_HYBRID / $QWEN4_DN_OVERLAP /
+#   $PREFILL_CHUNK / $STEP_TOKENS, as the serving steps take them, by default
+#   the deployed fast path: hybrid on, dn-overlap on, 512 prefill chunks,
+#   2,048-token steps, 16-position blocks):
 #   the exact profile equal to the model crate's forward on the CPU at every
 #   position of the 2,600-token passage and the drafter equal to the reference
 #   executor's, the fast profile's distance from the exact one; the health
@@ -228,7 +229,7 @@ whole() {
     (cd "$REPO" && x cargo run --release --locked -p eidola-engine-cuda --example qwen4_whole -- \
         "$1" "$KERNELS" "$CHECKPOINT" "$OUT/whole" --hashes "$HASHES" --path "$WHOLE_PATH" \
         --hybrid "$QWEN4_HYBRID" --dn-overlap "$QWEN4_DN_OVERLAP" \
-        --prefill-chunk "$PREFILL_CHUNK")
+        --prefill-chunk "$PREFILL_CHUNK" --step-tokens "$STEP_TOKENS")
 }
 whole_compare() { whole compare; }
 whole_health() { whole health; }
