@@ -27,12 +27,11 @@
 //! unless the request asked to be traced with a `traceparent`. Ordinary
 //! traffic therefore exports no spans at all.
 //!
-//! The one rule for adding a span anywhere in this crate: **`skip_all`**.
-//! `#[instrument]` captures every function argument as a span field by
-//! default, which on this codebase would put nullifiers, spend proofs and
-//! account ids into span attributes. Aggregation makes that survivable but not
-//! acceptable — write `#[instrument(skip_all)]` and add fields explicitly, or
-//! do not instrument.
+//! `eidola_telemetry::trace` states how to add a span: never with
+//! `#[instrument]`, which would put nullifiers, spend proofs and account ids
+//! into span attributes. Aggregation would make that survivable but not
+//! acceptable. A failed span aggregates as `outcome=error` on
+//! `operation.duration`.
 
 use std::time::Duration;
 
@@ -96,22 +95,6 @@ fn span_outcome(status: &opentelemetry::trace::Status) -> &'static str {
         opentelemetry::trace::Status::Error { .. } => "error",
         _ => "ok",
     }
-}
-
-/// Marks the current span failed when `result` is an error, and returns it.
-///
-/// This is how an instrumented function reports failure to the aggregator,
-/// which reads it as `outcome=error` on `operation.duration`. The span must
-/// declare the field (`fields(otel.status_code)` beside `skip_all`), since
-/// `tracing` records only declared fields. `#[instrument(err)]` would set the
-/// same status, by emitting an ERROR event: an exported log line for every
-/// failed call, timestamped, which is a per-request record whenever the
-/// failure is one. This sets the status and emits nothing.
-pub fn span_result<T, E>(result: Result<T, E>) -> Result<T, E> {
-    if result.is_err() {
-        tracing::Span::current().record("otel.status_code", "error");
-    }
-    result
 }
 
 /// Holds OTel providers so they can be shut down gracefully.
@@ -821,6 +804,11 @@ pub(crate) mod capture {
 
     /// Run `run` under the stack, on this thread.
     pub(crate) fn capture(run: impl FnOnce()) -> Captured {
+        capture_filtered("", run)
+    }
+
+    /// [`capture`] with `RUST_LOG` set to `rust_log`.
+    pub(crate) fn capture_filtered(rust_log: &str, run: impl FnOnce()) -> Captured {
         let spans = Spans::default();
         let logs = InMemoryLogExporter::default();
         let logger_provider = opentelemetry_sdk::logs::SdkLoggerProvider::builder()
@@ -831,7 +819,7 @@ pub(crate) mod capture {
             .with_span_processor(spans.clone())
             .build();
         let subscriber = tracing_subscriber::registry()
-            .with(super::log_filter(""))
+            .with(super::log_filter(rust_log))
             .with(super::otel_trace_layer(
                 tracer_provider.tracer("eidola-server-gateway"),
             ))
@@ -854,34 +842,51 @@ pub(crate) mod capture {
 mod tests {
     use super::*;
 
-    #[tracing::instrument(skip_all, name = "db.get_issuer_key", fields(otel.status_code))]
-    fn instrumented(fail: bool) -> Result<(), crate::error::ServerError> {
-        span_result(if fail {
-            Err(crate::error::ServerError::NotFound {
-                message: "issuer key not found".to_string(),
-            })
-        } else {
-            Ok(())
-        })
-    }
-
-    /// A failed call aggregates as `outcome=error` without a log event:
-    /// `span_result` sets the span's status, which is what the aggregator
-    /// reads, and writes no record the vendor would receive.
+    /// A failed query aggregates as `outcome=error` without a log event, and
+    /// fails no span but its own: when the filter turns that span off, the
+    /// request around it is not failed in its place.
     #[test]
-    fn a_failed_call_is_an_error_outcome_and_no_log_line() {
-        let captured = capture::capture(|| {
-            let _ = instrumented(true);
-            let _ = instrumented(false);
-        });
-        assert_eq!(
-            captured.spans,
-            vec![
-                ("db.get_issuer_key".to_string(), "error"),
-                ("db.get_issuer_key".to_string(), "ok"),
-            ]
-        );
-        assert_eq!(captured.logs, 0, "a failed call wrote a log record");
+    fn a_failed_query_is_its_own_error_outcome_and_no_log_line() {
+        use tracing::Instrument as _;
+
+        let request = || ("http.request".to_string(), "ok");
+        let query = || ("db.get_issuer_key".to_string(), "error");
+        for (rust_log, expected) in [
+            ("", vec![query(), request()]),
+            ("eidola_server_gateway::db=warn", vec![request()]),
+        ] {
+            let captured = capture::capture_filtered(rust_log, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        let pool = deadpool_postgres::Config {
+                            // Nothing listens on port 1, so a query fails at once.
+                            host: Some("127.0.0.1".into()),
+                            port: Some(1),
+                            dbname: Some("unused".into()),
+                            ..Default::default()
+                        }
+                        .create_pool(
+                            Some(deadpool_postgres::Runtime::Tokio1),
+                            tokio_postgres::NoTls,
+                        )
+                        .unwrap();
+                        let span = tracing::info_span!(
+                            "http.request",
+                            otel.status_code = tracing::field::Empty
+                        );
+                        let result =
+                            crate::db::get_issuer_key_by_hash(&pool, &[0; 32], Duration::ZERO)
+                                .instrument(span)
+                                .await;
+                        assert!(result.is_err());
+                    });
+            });
+            assert_eq!(captured.spans, expected, "RUST_LOG={rust_log}");
+            assert_eq!(captured.logs, 0, "a failed query wrote a log record");
+        }
     }
 
     /// A log line inside a span is a log record and nothing else: the trace
@@ -899,9 +904,8 @@ mod tests {
     }
 
     /// Every span this crate opens is tracked by the aggregator or
-    /// deliberately left out of it, with a reason; every `#[instrument]`
-    /// names its span, skips its arguments, and reports failure through
-    /// `span_result` rather than `err`, which logs every failed call.
+    /// deliberately left out of it, with a reason. `eidola_telemetry::trace`'s
+    /// tests hold the crate to opening spans only with the macros read here.
     #[test]
     fn every_span_in_the_crate_is_tracked_or_excluded() {
         fn sources(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
@@ -926,24 +930,10 @@ mod tests {
             &mut files,
         );
         let untracked: Vec<&str> = metrics::UNTRACKED_SPANS.iter().map(|(n, _)| *n).collect();
-        // Spelled in pieces, so this test's own source holds neither needle.
-        let attribute_needle = ["#[tracing", "::instrument("].concat();
+        // Spelled in pieces, so this test's own source does not hold it.
         let macro_needle = ["_span", "!("].concat();
         let mut names = Vec::new();
-        for (path, text) in &files {
-            for (at, _) in text.match_indices(&attribute_needle) {
-                let attribute = &text[at..at + text[at..].find(")]").unwrap()];
-                assert!(attribute.contains("skip_all"), "{path}: {attribute}");
-                assert!(
-                    !attribute.contains(", err") && !attribute.contains("(err"),
-                    "{path}: {attribute} logs every failed call; use span_result"
-                );
-                let name = attribute
-                    .split_once("name = ")
-                    .and_then(|(_, rest)| first_literal(rest))
-                    .unwrap_or_else(|| panic!("{path}: {attribute} names no span"));
-                names.push(name.to_string());
-            }
+        for (_, text) in &files {
             for (at, mac) in text.match_indices(&macro_needle) {
                 if let Some(name) = first_literal(&text[at + mac.len()..]) {
                     names.push(name.to_string());

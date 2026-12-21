@@ -765,7 +765,7 @@ impl Store {
     }
     /// Receiver / gateway producers only depend on the stable command envelope.
     pub async fn check_ingress_protocol(&self) -> Result<(), BillingError> {
-        crate::metrics::in_span(
+        eidola_telemetry::trace::in_span(
             tracing::info_span!(
                 "db.check_ingress_protocol",
                 otel.status_code = tracing::field::Empty
@@ -1206,7 +1206,7 @@ impl Store {
             .collect())
     }
     pub async fn debts(&self, account: Uuid) -> Result<Vec<Debt>, BillingError> {
-        crate::metrics::in_span(
+        eidola_telemetry::trace::in_span(
             tracing::info_span!("db.debts", otel.status_code = tracing::field::Empty),
             async {
                 Ok(self.client().await?.query("SELECT p.currency,SUM(d.debt_minor)::TEXT AS amount FROM billing_dispute d \
@@ -1308,7 +1308,7 @@ impl Store {
         kind: &str,
         object_id: &str,
     ) -> Result<bool, BillingError> {
-        crate::metrics::in_span(
+        eidola_telemetry::trace::in_span(
             tracing::info_span!("db.enqueue_event", otel.status_code = tracing::field::Empty),
             async {
                 let c = self.client().await?;
@@ -1342,7 +1342,7 @@ impl Store {
         &self,
         account: Uuid,
     ) -> Result<RepairStatus, BillingError> {
-        crate::metrics::in_span(
+        eidola_telemetry::trace::in_span(
             tracing::info_span!("db.request_reconciliation", otel.status_code = tracing::field::Empty),
             async {
                 let c = self.client().await?;
@@ -1367,7 +1367,7 @@ impl Store {
     }
 
     pub async fn reconciliation_status(&self, account: Uuid) -> Result<RepairStatus, BillingError> {
-        crate::metrics::in_span(
+        eidola_telemetry::trace::in_span(
             tracing::info_span!("db.reconciliation_status", otel.status_code = tracing::field::Empty),
             async {
                 let c = self.client().await?;
@@ -1529,7 +1529,7 @@ impl Store {
     /// Checkout publishes v1 purchase metadata and coordinates with account
     /// reconciliation, but never executes the worker's evolving billing rules.
     pub async fn lock_checkout(&self, account: Uuid) -> Result<CheckoutGuard, BillingError> {
-        crate::metrics::in_span(
+        eidola_telemetry::trace::in_span(
             tracing::info_span!("db.lock_checkout", otel.status_code = tracing::field::Empty),
             async {
                 Ok(CheckoutGuard {
