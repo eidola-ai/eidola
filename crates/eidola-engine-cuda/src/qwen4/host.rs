@@ -17,7 +17,7 @@
 //! form's body); its own body runs on the host in `tests/qwen4_kernels_host.rs`.
 
 use super::abi::*;
-use super::cutlass::{ExpertGemmArgs, PermuteArgs, counts_of_ends, gemm_args};
+use super::cutlass::{ExpertGemmArgs, ExpertRoute, PermuteArgs, counts_of_ends, gemm_args};
 use super::device::Qwen4Kernels;
 use super::gdn_chunk::{GdnChunkParams, Slice, gdn_chunk_grid};
 use super::kernels::*;
@@ -356,6 +356,11 @@ impl Qwen4Kernels for HostDevice {
             let ends =
                 unsafe { std::slice::from_raw_parts(g.ends as *const i32, g.num_experts as usize) };
             let e = &g.gemm;
+            // As the GPU's: a grouped GEMM whose arrays no earlier launch wrote writes them.
+            if g.route() == ExpertRoute::Grouped && !g.written {
+                // SAFETY: the caller's arrays buffer holds `num_experts` groups.
+                unsafe { self.q4_moe_groups(&g.groups_params()?)? };
+            }
             let (mut rows, mut experts) = (Vec::new(), Vec::new());
             for (x, group) in e.groups(&counts_of_ends(ends)?)?.iter().enumerate() {
                 group.check()?;

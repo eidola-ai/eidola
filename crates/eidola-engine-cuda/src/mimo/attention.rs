@@ -384,6 +384,7 @@ impl HostPass {
             page_size: plan.page_size,
             group_size: plan.group_size,
             split,
+            split_keys: if split { plan.split_keys } else { 0 },
             grid: work,
             num_requests: narrow(self.num_requests(), "attention requests")?,
             merge_rows: if split {
@@ -510,11 +511,7 @@ impl HostPlan {
         max_tile: u32,
         split_keys: u32,
     ) -> Result<HostPlan> {
-        if split_keys == 0 || !split_keys.is_multiple_of(KV_TILE) {
-            return Err(CudaError::new(format!(
-                "attention plan: a split of {split_keys} keys is not a multiple of {KV_TILE}"
-            )));
-        }
+        validate_split_keys(split_keys, "attention plan")?;
         let bad =
             |r: &AttnRequest, why: &str| CudaError::new(format!("attention request {r:?}: {why}"));
         let int = |x: u64| i32::try_from(x).ok();
@@ -758,6 +755,8 @@ pub struct PassShape {
     pub group_size: u32,
     /// A split (global) pass: partial rows, then the merge.
     pub split: bool,
+    /// Keys per chunk of a split pass (`0` when anchored).
+    pub split_keys: u32,
     /// CTAs per KV head; every CTA walks the work list to its count.
     pub grid: u32,
     /// Requests the arrays hold (`paged_kv.batch_size`), padding included.
@@ -844,9 +843,7 @@ impl PassCaps {
         max_tile: u32,
         split_keys: u32,
     ) -> Result<PassCaps> {
-        if split_keys == 0 {
-            return Err(CudaError::new("attention reservation: a split of no keys"));
-        }
+        validate_split_keys(split_keys, "attention reservation")?;
         let overflow =
             || CudaError::new(format!("attention reservation for {rows} rows overflows"));
         let tile = tile_for_max(u64::from(queries) * u64::from(group_size), max_tile);
@@ -869,6 +866,7 @@ impl PassCaps {
                         page_size,
                         group_size,
                         split: true,
+                        split_keys,
                         grid: work32.min(PERSISTENT_CTAS),
                         num_requests: fit(requests).ok_or_else(overflow)?,
                         merge_rows: fit(rows64 * u64::from(queries)).ok_or_else(overflow)?,
@@ -886,6 +884,7 @@ impl PassCaps {
                         page_size,
                         group_size,
                         split: false,
+                        split_keys: 0,
                         grid: work32,
                         num_requests: fit(requests).ok_or_else(overflow)?,
                         merge_rows: 0,
@@ -961,6 +960,7 @@ impl HostPlan {
         let shape = p.shape(self)?;
         if shape.tile != s.tile
             || shape.split != s.split
+            || shape.split_keys != s.split_keys
             || shape.page_size != s.page_size
             || shape.group_size != s.group_size
         {
@@ -1095,7 +1095,8 @@ pub struct PlanView {
     pub(crate) merge_indptr: u64,
     /// The word holding the work-item count.
     pub(crate) work_items: u64,
-    /// The word holding [`SPLIT_KEYS`] (FlashInfer reads it on every launch).
+    /// The word holding the split chunk size (`shape.split_keys` for split
+    /// passes; FlashInfer reads it on every launch).
     pub(crate) kv_chunk_size: u64,
 }
 
@@ -1129,6 +1130,115 @@ pub struct Partials {
     pub rows: u32,
     /// Query heads a partial row holds.
     pub heads: u32,
+}
+
+fn validate_split_keys(split_keys: u32, what: &str) -> Result<()> {
+    if split_keys == 0 || !split_keys.is_multiple_of(KV_TILE) || i32::try_from(split_keys).is_err()
+    {
+        return Err(CudaError::new(format!(
+            "{what}: a split of {split_keys} keys is not a positive i32 multiple of {KV_TILE}"
+        )));
+    }
+    Ok(())
+}
+
+/// Packs every pass of `host` into the flat word buffer and pass offsets
+/// uploaded by [`Attention::upload`], propagating `host.split_keys` into each
+/// pass's `kv_chunk_size` word.
+fn pack_upload(host: &HostPlan) -> Result<(Vec<u32>, Vec<PassAt>)> {
+    let mut words: Vec<u32> = Vec::new();
+    let mut put = |v: &[i32]| -> usize {
+        let at = words.len();
+        words.extend(
+            v.iter()
+                .map(|&x| u32::try_from(x).expect("HostPlan indices are non-negative")),
+        );
+        at
+    };
+    validate_split_keys(host.split_keys, "attention plan")?;
+    let chunk = i32::try_from(host.split_keys).expect("checked by validate_split_keys");
+    let mut passes = Vec::with_capacity(host.passes.len());
+    for p in &host.passes {
+        let shape = p.shape(host)?;
+        let at = [
+            put(&p.q_indptr),
+            put(&p.indices),
+            put(&p.indptr),
+            put(&p.last_page_len),
+            put(&p.request_indices),
+            put(&p.qo_tile_indices),
+            put(&p.kv_tile_indices),
+            put(&p.o_indptr),
+            put(&p.merge_indptr),
+            put(&[
+                i32::try_from(shape.grid).expect("checked by HostPlan::new: fits i32"),
+                chunk,
+            ]),
+        ];
+        passes.push(PassAt {
+            shape,
+            out_row: p.q_rows.start,
+            at,
+        });
+    }
+    Ok((words, passes))
+}
+
+/// Host precondition checks for launching a [`PlanView`] against `layer` and
+/// `partials` ([`Attention::run_view`]).
+pub(crate) fn check_view_contract(
+    shape: &PassShape,
+    layer: &AttnLayer,
+    num_qo_heads: u32,
+    partials: &Partials,
+) -> Result<()> {
+    if layer.num_kv_heads == 0
+        || !num_qo_heads.is_multiple_of(layer.num_kv_heads)
+        || layer.page_size == 0
+        || layer.k_page_stride == 0
+        || layer.v_page_stride == 0
+    {
+        return Err(CudaError::new(
+            "attention: query heads must be whole GQA groups; pages non-empty",
+        ));
+    }
+    if num_qo_heads / layer.num_kv_heads != shape.group_size {
+        return Err(CudaError::new(format!(
+            "attention: a plan for GQA groups of {} run on groups of {}",
+            shape.group_size,
+            num_qo_heads / layer.num_kv_heads
+        )));
+    }
+    if layer.page_size != shape.page_size {
+        return Err(CudaError::new(format!(
+            "attention: a plan for {}-position pages run on {}",
+            shape.page_size, layer.page_size
+        )));
+    }
+    // A split is global attention: no window to anchor; an anchored
+    // plan never splits.
+    if shape.split != (layer.window_left < 0) {
+        return Err(CudaError::new(format!(
+            "attention: a {} plan run on a layer with window_left {}",
+            if shape.split { "split" } else { "anchored" },
+            layer.window_left
+        )));
+    }
+    if shape.split {
+        validate_split_keys(shape.split_keys, "attention")?;
+    } else if shape.split_keys != 0 {
+        return Err(CudaError::new(format!(
+            "attention: anchored plan carries split_keys {}",
+            shape.split_keys
+        )));
+    }
+    if shape.split && (shape.partial_rows > partials.rows || partials.heads != num_qo_heads) {
+        return Err(CudaError::new(format!(
+            "attention: {} partial rows of {num_qo_heads} heads past the scratch's {} of {}",
+            shape.partial_rows, partials.rows, partials.heads
+        )));
+    }
+    Ok(())
 }
 
 /// The attention kernels: per reduction, one instance per query tile, and
@@ -1187,39 +1297,7 @@ impl Attention {
     /// Upload a host plan (see [`Attention::plan`]), with the geometry it
     /// was checked for.
     pub fn upload(&self, gpu: &Gpu, host: HostPlan) -> Result<AttnPlan> {
-        let mut words: Vec<u32> = Vec::new();
-        let mut put = |v: &[i32]| -> usize {
-            let at = words.len();
-            words.extend(
-                v.iter()
-                    .map(|&x| u32::try_from(x).expect("HostPlan indices are non-negative")),
-            );
-            at
-        };
-        let mut passes = Vec::with_capacity(host.passes.len());
-        for p in &host.passes {
-            let shape = p.shape(&host)?;
-            let at = [
-                put(&p.q_indptr),
-                put(&p.indices),
-                put(&p.indptr),
-                put(&p.last_page_len),
-                put(&p.request_indices),
-                put(&p.qo_tile_indices),
-                put(&p.kv_tile_indices),
-                put(&p.o_indptr),
-                put(&p.merge_indptr),
-                put(&[
-                    i32::try_from(shape.grid).expect("checked by HostPlan::new: fits i32"),
-                    i32::try_from(SPLIT_KEYS).expect("a small constant"),
-                ]),
-            ];
-            passes.push(PassAt {
-                shape,
-                out_row: p.q_rows.start,
-                at,
-            });
-        }
+        let (words, passes) = pack_upload(&host)?;
         Ok(AttnPlan {
             shape: host.shape(),
             words: gpu.stream().clone_htod(&words)?,
@@ -1289,44 +1367,7 @@ impl Attention {
         if shape.grid == 0 {
             return Ok(());
         }
-        if layer.num_kv_heads == 0
-            || !num_qo_heads.is_multiple_of(layer.num_kv_heads)
-            || layer.page_size == 0
-            || layer.k_page_stride == 0
-            || layer.v_page_stride == 0
-        {
-            return Err(CudaError::new(
-                "attention: query heads must be whole GQA groups; pages non-empty",
-            ));
-        }
-        if num_qo_heads / layer.num_kv_heads != shape.group_size {
-            return Err(CudaError::new(format!(
-                "attention: a plan for GQA groups of {} run on groups of {}",
-                shape.group_size,
-                num_qo_heads / layer.num_kv_heads
-            )));
-        }
-        if layer.page_size != shape.page_size {
-            return Err(CudaError::new(format!(
-                "attention: a plan for {}-position pages run on {}",
-                shape.page_size, layer.page_size
-            )));
-        }
-        // A split is global attention: no window to anchor; an anchored
-        // plan never splits.
-        if shape.split != (layer.window_left < 0) {
-            return Err(CudaError::new(format!(
-                "attention: a {} plan run on a layer with window_left {}",
-                if shape.split { "split" } else { "anchored" },
-                layer.window_left
-            )));
-        }
-        if shape.split && (shape.partial_rows > partials.rows || partials.heads != num_qo_heads) {
-            return Err(CudaError::new(format!(
-                "attention: {} partial rows of {num_qo_heads} heads past the scratch's {} of {}",
-                shape.partial_rows, partials.rows, partials.heads
-            )));
-        }
+        check_view_contract(shape, layer, num_qo_heads, partials)?;
         let s = gpu.stream();
         let family = if shape.split {
             &self.split
@@ -1963,5 +2004,149 @@ mod tests {
         let rs = [req(0, 4, 1, 4), req(4, 1, 1, 1)];
         let p = HostPlan::new(&rs, 8, 16, ANCHORED, 0).unwrap();
         assert!(p.padded(&caps).is_err());
+    }
+
+    /// `pack_upload` (used by `Attention::upload`) writes each plan's own
+    /// `split_keys` into every pass's `kv_chunk_size` word rather than
+    /// hardcoding `SPLIT_KEYS` (1024), and `PassShape` records `split_keys`
+    /// (`0` for anchored passes).
+    #[test]
+    fn upload_propagates_custom_split_keys() {
+        for split_keys in [256u32, 512, SPLIT_KEYS, 2048] {
+            let rs = [global(0, 2, 1600, 16), global(2, 1, 600, 16)];
+            // Force multiple passes when possible to check every pass word.
+            let budget = 1600u32.div_ceil(split_keys);
+            let plan =
+                HostPlan::with_split_keys(&rs, 8, 16, Reduction::Split, budget, 64, split_keys)
+                    .unwrap();
+            assert_eq!(plan.split_keys(), split_keys);
+            let (words, passes) = pack_upload(&plan).unwrap();
+            assert!(!passes.is_empty());
+            for pass in &passes {
+                assert_eq!(pass.shape.split_keys, split_keys);
+                let work_at = pass.at[9];
+                assert_eq!(words[work_at], pass.shape.grid);
+                assert_eq!(words[work_at + 1], split_keys);
+            }
+        }
+        // Anchored plans report split_keys == 0 in PassShape.
+        let anchored = HostPlan::new(&[req(0, 1, 1, 12)], 8, 16, ANCHORED, 0).unwrap();
+        let (_, passes) = pack_upload(&anchored).unwrap();
+        assert_eq!(passes.len(), 1);
+        assert_eq!(passes[0].shape.split_keys, 0);
+    }
+
+    /// `PassCaps` / `HostPlan::padded_pass` enforce matching `split_keys` so
+    /// a graph reservation for one chunk size cannot run a plan built for
+    /// another, and both constructors refuse invalid `split_keys`.
+    #[test]
+    fn padded_pass_enforces_split_keys_graph_contract() {
+        let rs = [global(0, 1, 1100, 16), global(1, 1, 520, 16)];
+        let caps_1024 =
+            PassCaps::with_split_keys(Reduction::Split, 2, 1, 8, 16, 128, 2048, 64, SPLIT_KEYS)
+                .unwrap();
+        let caps_512 =
+            PassCaps::with_split_keys(Reduction::Split, 2, 1, 8, 16, 128, 2048, 64, 512).unwrap();
+        assert_eq!(caps_1024.shape.split_keys, SPLIT_KEYS);
+        assert_eq!(caps_512.shape.split_keys, 512);
+
+        let plan_1024 = HostPlan::with_split_keys(
+            &rs,
+            8,
+            16,
+            Reduction::Split,
+            caps_1024.shape.partial_rows,
+            64,
+            SPLIT_KEYS,
+        )
+        .unwrap();
+        let plan_512 = HostPlan::with_split_keys(
+            &rs,
+            8,
+            16,
+            Reduction::Split,
+            caps_512.shape.partial_rows,
+            64,
+            512,
+        )
+        .unwrap();
+
+        // Matching split_keys succeed.
+        assert!(plan_1024.padded(&caps_1024).is_ok());
+        assert!(plan_512.padded(&caps_512).is_ok());
+        // Cross-matching split_keys are refused even though counts fit the reservation.
+        assert!(plan_512.padded(&caps_1024).is_err());
+        assert!(plan_1024.padded(&caps_512).is_err());
+
+        // Invalid split_keys (zero, non-multiple of KV_TILE, or past i32::MAX) are refused.
+        for bad in [0u32, 32, 96, 1 << 31] {
+            assert!(
+                HostPlan::with_split_keys(&rs, 8, 16, Reduction::Split, 64, 64, bad).is_err(),
+                "HostPlan must reject split_keys={bad}"
+            );
+            assert!(
+                PassCaps::with_split_keys(Reduction::Split, 2, 1, 8, 16, 128, 2048, 64, bad)
+                    .is_err(),
+                "PassCaps must reject split_keys={bad}"
+            );
+        }
+    }
+
+    /// `check_view_contract` (used by `Attention::run_view`) validates
+    /// `split_keys` alongside GQA group size, page size, window kind and
+    /// partial scratch bounds.
+    #[test]
+    fn view_contract_guards_split_keys_and_layer_geometry() {
+        let global_layer = AttnLayer {
+            k_base: 0x1000,
+            v_base: 0x2000,
+            k_page_stride: 16 * 8 * HEAD_DIM_QK,
+            v_page_stride: 16 * 8 * HEAD_DIM_VO,
+            num_kv_heads: 8,
+            page_size: 16,
+            window_left: -1,
+            sink: 0x3000,
+        };
+        let sliding_layer = AttnLayer {
+            window_left: 127,
+            ..global_layer
+        };
+        let partials = Partials {
+            v: 0x4000,
+            s: 0x5000,
+            rows: 32,
+            heads: 64,
+        };
+        let split_shape = PassShape {
+            tile: 16,
+            page_size: 16,
+            group_size: 8,
+            split: true,
+            split_keys: 512,
+            grid: 4,
+            num_requests: 2,
+            merge_rows: 2,
+            partial_rows: 8,
+        };
+        assert!(check_view_contract(&split_shape, &global_layer, 64, &partials).is_ok());
+        assert!(check_view_contract(&split_shape, &sliding_layer, 64, &partials).is_err());
+        for bad in [0u32, 96, 1 << 31] {
+            let mut s = split_shape;
+            s.split_keys = bad;
+            assert!(check_view_contract(&s, &global_layer, 64, &partials).is_err());
+        }
+        let anchored_shape = PassShape {
+            split: false,
+            split_keys: 0,
+            merge_rows: 0,
+            partial_rows: 0,
+            ..split_shape
+        };
+        assert!(check_view_contract(&anchored_shape, &sliding_layer, 64, &partials).is_ok());
+        let bad_anchored = PassShape {
+            split_keys: SPLIT_KEYS,
+            ..anchored_shape
+        };
+        assert!(check_view_contract(&bad_anchored, &sliding_layer, 64, &partials).is_err());
     }
 }

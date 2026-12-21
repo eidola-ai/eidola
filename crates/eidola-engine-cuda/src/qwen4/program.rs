@@ -1420,10 +1420,14 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 reserved: 0,
             };
             // The down GEMM's arrays are written with the gate and up's, both in the
-            // quantiser's launch; the narrow GEMM reads the placement and needs none.
+            // quantiser's launch, only when the gate and up's GEMM runs grouped; the
+            // narrow GEMM reads the placement and needs none.
             let down = Some((&w.down, self.s(B::Ey)));
-            match self.expert_args(&w.gate_up, self.s(B::Gu), m_pad, pairs, down, false) {
-                Some(g) if g.route() == ExpertRoute::Grouped => {
+            let gate_up =
+                self.expert_args(&w.gate_up, self.s(B::Gu), m_pad, pairs, down, false, true);
+            let prepared = groups_prepared(gate_up.as_ref());
+            match gate_up {
+                Some(g) if prepared => {
                     if narrow_placement {
                         self.dev.q4_permute(&placement)?;
                     }
@@ -1439,7 +1443,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 })?,
                 _ => self.dev.q4_quant_gather(&gather)?,
             }
-            self.experts(&w.gate_up, row_of, self.s(B::Gu), pairs, m_pad, down, false)?;
+            self.experts(
+                &w.gate_up,
+                row_of,
+                self.s(B::Gu),
+                pairs,
+                m_pad,
+                down,
+                false,
+                prepared,
+            )?;
             self.dev.q4_swiglu_quant(&SwigluQuantParams {
                 gu: self.s(B::Gu),
                 row_of,
@@ -1451,7 +1464,16 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
                 gu_stride: 2 * d.inter,
                 m_pad,
             })?;
-            self.experts(&w.down, row_of, self.s(B::Ey), pairs, m_pad, None, true)?;
+            self.experts(
+                &w.down,
+                row_of,
+                self.s(B::Ey),
+                pairs,
+                m_pad,
+                None,
+                true,
+                prepared,
+            )?;
             self.dev.gate(&GateParams {
                 a: proj + u64::from(e + si) * 2,
                 g: proj + u64::from(e) * 2,
@@ -1497,8 +1519,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     /// The fast profile's grouped expert GEMM of `w` into `out` over the placed rows, the
     /// gate and up's (`second` false, its arrays first in `Groups`, `then` the down's) or
-    /// the down's (`second`, its arrays next); `None` in the exact profile. The arrays of
-    /// both are written by the experts' input quantiser's launch.
+    /// the down's (`second`, its arrays next); `None` in the exact profile. `written`
+    /// when the experts' input quantiser's launch wrote both's arrays
+    /// ([`groups_prepared`]); a grouped GEMM otherwise writes its own.
+    #[allow(clippy::too_many_arguments)]
     fn expert_args(
         &self,
         w: &ExpertsW,
@@ -1507,6 +1531,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         pairs: u32,
         then: Option<(&ExpertsW, u64)>,
         second: bool,
+        written: bool,
     ) -> Option<ExpertGemmArgs> {
         if !self.fast {
             return None;
@@ -1533,7 +1558,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
             arrays: if second { next } else { first },
             workspace: self.s(B::Gws),
             then: then.map(|(w, out)| (gemm_of(w, out), next)),
-            written: true,
+            written,
             rows: pairs / self.dims.top_k.max(1),
             pairs,
         })
@@ -1541,7 +1566,7 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 
     /// One expert GEMM over the pairs' rows of `Codes` (scales `Scales`) into `out`:
     /// pair by pair (exact), or grouped over the placement's expert runs (fast,
-    /// [`Self::expert_args`], its arrays already written).
+    /// [`Self::expert_args`], its arrays already `written` or written by its launch).
     ///
     /// # Safety
     ///
@@ -1557,9 +1582,10 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
         m_pad: u32,
         then: Option<(&ExpertsW, u64)>,
         second: bool,
+        written: bool,
     ) -> Result<()> {
         let e = self.dims.experts;
-        if let Some(g) = self.expert_args(w, out, m_pad, pairs, then, second) {
+        if let Some(g) = self.expert_args(w, out, m_pad, pairs, then, second, written) {
             // SAFETY: the caller's rows; the arrays and workspace are the step's.
             return unsafe { self.dev.q4_expert_gemm(&g) };
         }
@@ -2501,4 +2527,81 @@ impl<D: Qwen4Device> Qwen4CudaExecutor<D> {
 fn late_words(chunk: usize, lcap: usize) -> usize {
     let items = chunk * lcap * 2;
     4 * (items + 4) + 2 * (chunk + 4) + 16
+}
+
+/// Whether the experts' input quantiser's launch writes the grouped arrays of the gate
+/// and up's GEMM and the down's after it: only when the gate and up's runs grouped.
+fn groups_prepared(gate_up: Option<&ExpertGemmArgs>) -> bool {
+    gate_up.is_some_and(|g| g.route() == ExpertRoute::Grouped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::kernels::NARROW_ROWS;
+    use super::*;
+
+    /// A layer's gate and up GEMM (its arrays first, the down's next) and down GEMM, as
+    /// [`Qwen4CudaExecutor::expert_args`] lays them out, over `rows` rows of 8 experts.
+    fn layer(rows: u32, inter: u32) -> (ExpertGemmArgs, ExpertGemmArgs) {
+        let (experts, hidden, m_pad) = (32, 2048, 4096);
+        let first = 0x10_0000;
+        let next = first
+            + GroupArrays { groups: experts }
+                .bytes()
+                .next_multiple_of(256) as u64;
+        let gemm = |n, k, out| ExpertGemm {
+            n,
+            k,
+            w: 0x1000,
+            w_scales: 0x2000,
+            a: 0x3000,
+            a_scales: 0x4000,
+            m_pad,
+            out,
+            out_stride: n,
+        };
+        let (gate_up, down) = (gemm(2 * inter, hidden, 0x5000), gemm(hidden, inter, 0x6000));
+        let args = |gemm, arrays, then| ExpertGemmArgs {
+            gemm,
+            ends: 0x7000,
+            num_experts: experts,
+            status: 0x8000,
+            arrays,
+            workspace: 0x9000,
+            then,
+            written: true,
+            rows,
+            pairs: rows * 8,
+        };
+        (
+            args(gate_up, first, Some((down, next))),
+            args(down, next, None),
+        )
+    }
+
+    #[test]
+    fn grouped_down_after_narrow_gate_up_writes_its_own_arrays() {
+        // K 2048 takes the narrow GEMM; K 2176 (17 blocks) runs grouped.
+        let (gate_up, mut down) = layer(2, 2176);
+        assert_eq!(gate_up.route(), ExpertRoute::Narrow { slots: 16 });
+        assert_eq!(down.route(), ExpertRoute::Grouped);
+        assert!(!groups_prepared(Some(&gate_up)));
+        down.written = groups_prepared(Some(&gate_up));
+        // The down's launch writes its own arrays, where it reads them.
+        let p = down.groups_params().unwrap();
+        assert_eq!((p.gemms, p.gemm[0].arrays), (1, down.arrays));
+    }
+
+    #[test]
+    fn grouped_gate_up_writes_both_arrays() {
+        let (gate_up, down) = layer(NARROW_ROWS + 1, 2176);
+        assert_eq!(gate_up.route(), ExpertRoute::Grouped);
+        assert!(groups_prepared(Some(&gate_up)));
+        let p = gate_up.groups_params().unwrap();
+        assert_eq!((p.gemms, p.gemm[0].arrays), (2, gate_up.arrays));
+        assert_eq!(p.gemm[1].arrays, down.arrays);
+        // Narrow both, and the exact profile, prepare none.
+        assert!(!groups_prepared(Some(&layer(2, 512).0)));
+        assert!(!groups_prepared(None));
+    }
 }
