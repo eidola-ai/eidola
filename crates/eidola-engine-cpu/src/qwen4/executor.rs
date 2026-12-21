@@ -4,7 +4,7 @@
 //! Every computation is the model crate's: the residual mixers (`mixer::mix`,
 //! `mixer::combine`), the n-gram injection (`ngram::row_ids`, `ngram::inject`), the
 //! DeltaNet's per-token core (`deltanet::token_core`) and its projections, the sparse
-//! attention and its indexer (`attention::attention_mix`, over the KV and indexer keys read
+//! attention and its indexer (`attention::attention_mix_with_index`, over the KV and indexer keys read
 //! from the pages), the mixture of experts (`moe::moe`), the final mixer and the head. The
 //! executor only decides what runs where, and keeps what the seam says it keeps.
 //!
@@ -57,7 +57,7 @@ use eidola_engine_model::Matrix;
 use eidola_engine_model::attention::inv_freq_of;
 use eidola_engine_model::linear::{linear_bf16_dense, linear_bf16_rows};
 use eidola_engine_model::qwen4::Qwen4Model;
-use eidola_engine_model::qwen4::attention::{AttentionState, Geometry, attention_mix};
+use eidola_engine_model::qwen4::attention::{AttentionState, Geometry, attention_mix_with_index};
 use eidola_engine_model::qwen4::config::LayerKind;
 use eidola_engine_model::qwen4::deltanet::{DeltaNetWeights, token_core};
 use eidola_engine_model::qwen4::mixer::{combine, mix};
@@ -904,9 +904,13 @@ impl Qwen4CpuExecutor {
                         let rows: Vec<usize> = (r..r + p.toks.len()).collect();
                         let x = m.x.select_rows(&rows);
                         let mut st = self.gather(p.slot, TARGET, ai, 0, p.start);
-                        let (yp, _) =
-                            attention_mix(&self.geometry(), aw, &mut st, &x, p.start as usize);
-                        let raw = linear_bf16_rows(&x, &aw.index_qk_proj);
+                        let (yp, _, raw) = attention_mix_with_index(
+                            &self.geometry(),
+                            aw,
+                            &mut st,
+                            &x,
+                            p.start as usize,
+                        );
                         self.scatter(p.slot, TARGET, ai, 0, &st, p.start as usize, p.toks, &raw);
                         y.data[r * hid..(r + p.toks.len()) * hid].copy_from_slice(&yp.data);
                         r += p.toks.len();
@@ -978,8 +982,7 @@ impl Qwen4CpuExecutor {
             }
         }
         let m = mix(&w.layer.attn_mixer, &h, hid, eps);
-        let raw = linear_bf16_rows(&m.x, &aw.index_qk_proj);
-        let (y, _) = attention_mix(&self.geometry(), aw, st, &m.x, start);
+        let (y, _, raw) = attention_mix_with_index(&self.geometry(), aw, st, &m.x, start);
         combine(&mut h, &y, &m.beta);
         let m = mix(&w.layer.mlp_mixer, &h, hid, eps);
         let (y, _) = moe(&c.moe, &w.layer.moe, &m.x);
