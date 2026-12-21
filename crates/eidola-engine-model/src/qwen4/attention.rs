@@ -104,6 +104,19 @@ pub fn attention_mix(
     x: &Matrix,
     start: usize,
 ) -> (Matrix, Vec<Vec<usize>>) {
+    let (output, positions, _) = attention_mix_with_index(g, w, state, x, start);
+    (output, positions)
+}
+
+/// As [`attention_mix`], also returning the raw `index_qk_proj` rows.
+/// A paged executor needs the unnormalised keys to resume unfinished groups.
+pub fn attention_mix_with_index(
+    g: &Geometry<'_>,
+    w: &AttentionWeights,
+    state: &mut AttentionState,
+    x: &Matrix,
+    start: usize,
+) -> (Matrix, Vec<Vec<usize>>, Matrix) {
     let (a, ix) = (g.attention, g.indexer);
     let (d, nq, nkv) = (a.head_dim, a.num_q_heads, a.num_kv_heads);
     let width = a.kv_width();
@@ -211,7 +224,7 @@ pub fn attention_mix(
             *o = bf16_round(*o * bf16_round(sigmoid32(gv)));
         }
     });
-    (linear_bf16_rows(&y, &w.o_proj), selections)
+    (linear_bf16_rows(&y, &w.o_proj), selections, qk)
 }
 
 #[cfg(test)]

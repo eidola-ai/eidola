@@ -318,50 +318,57 @@ pub fn fp8_row_dot(a: &[f64], sa: &[f32], w: &[f64], sw: &[f32]) -> f32 {
     acc
 }
 
-/// Output rows a parallel task computes; each weight row is decoded once per
-/// call.
+/// Number of consecutive output rows in a block. Each Rayon job can
+/// process multiple blocks with the same scratch buffers.
 const ROW_BLOCK: usize = 64;
 
-/// Every output of `rows_of(n)` for `n` in `0..out_rows`, for every token,
-/// computed by `f(n, row_buffer, [token values])` in parallel over blocks of
-/// output rows and assembled token-major. With no token there is nothing to
-/// compute, and no weight row is read.
-fn by_output_row<B: Send>(
+/// Decode each weight row once and compute its outputs for all tokens.
+fn by_output_row<B>(
     tokens: usize,
     out_rows: usize,
     make: impl Fn() -> B + Sync,
     f: impl Fn(usize, &mut B, &mut [f32]) + Sync,
 ) -> Matrix {
-    if tokens == 0 {
-        return Matrix::zeros(0, out_rows);
+    let mut y = Matrix::zeros(tokens, out_rows);
+    if tokens == 0 || out_rows == 0 {
+        return y;
     }
-    // Each block's outputs, token-major: `part[t · width + (n - n0)]`.
-    let blocks: Vec<Vec<f32>> = (0..out_rows.div_ceil(ROW_BLOCK))
-        .into_par_iter()
-        .map(|b| {
-            let n0 = b * ROW_BLOCK;
-            let width = (n0 + ROW_BLOCK).min(out_rows) - n0;
-            let mut buf = make();
-            let mut values = vec![0.0f32; tokens];
-            let mut part = vec![0.0f32; tokens * width];
+    // For decode (and a single selected logits row), output-row order
+    // already matches token-major order. Write the final matrix directly.
+    if tokens == 1 {
+        y.data
+            .par_chunks_mut(ROW_BLOCK)
+            .enumerate()
+            .for_each_init(&make, |buf, (b, block)| {
+                for (i, value) in block.iter_mut().enumerate() {
+                    f(b * ROW_BLOCK + i, buf, std::slice::from_mut(value));
+                }
+            });
+        return y;
+    }
+    // Keep each block token-major for contiguous copies into the result.
+    // Only the last block can be narrower than ROW_BLOCK.
+    let block_len = tokens * ROW_BLOCK;
+    let mut blocks = vec![0.0; y.data.len()];
+    blocks.par_chunks_mut(block_len).enumerate().for_each_init(
+        || (make(), vec![0.0; tokens]),
+        |(buf, values), (b, part)| {
+            let width = part.len() / tokens;
             for i in 0..width {
-                f(n0 + i, &mut buf, &mut values);
+                f(b * ROW_BLOCK + i, buf, values);
                 for (t, &v) in values.iter().enumerate() {
                     part[t * width + i] = v;
                 }
             }
-            part
-        })
-        .collect();
-    let mut y = Matrix::zeros(tokens, out_rows);
+        },
+    );
     y.data
         .par_chunks_mut(out_rows)
         .enumerate()
         .for_each(|(t, row)| {
-            for (b, part) in blocks.iter().enumerate() {
-                let n0 = b * ROW_BLOCK;
-                let width = part.len() / tokens;
-                row[n0..n0 + width].copy_from_slice(&part[t * width..(t + 1) * width]);
+            for (dst, part) in row.chunks_mut(ROW_BLOCK).zip(blocks.chunks(block_len)) {
+                let width = dst.len();
+                dst.copy_from_slice(&part[t * width..(t + 1) * width]);
             }
         });
     y
@@ -470,6 +477,14 @@ mod tests {
         let y = lin8_rows(&x, &w);
         let dense = w.dequantised();
         for t in 0..2 {
+            let single = lin8_rows(&x.select_rows(&[t]), &w);
+            assert!(
+                single
+                    .data
+                    .iter()
+                    .zip(y.row(t))
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
             let mut c = vec![0.0; cols];
             let mut s = vec![0.0; cols / QUANT_BLOCK];
             act_quant(x.row(t), &mut c, &mut s);
@@ -484,6 +499,44 @@ mod tests {
                     (got - want).abs() <= want.abs() * 2f64.powi(-7) + 1e-30,
                     "token {t} row {n}: {got} vs {want}"
                 );
+            }
+        }
+    }
+
+    /// Decode, partial final blocks and an input width with a reduction tail.
+    #[test]
+    fn bf16_products_match_the_pinned_dot_for_every_row() {
+        let cols = 35;
+        for rows in [0, 1, ROW_BLOCK - 1, ROW_BLOCK, 2 * ROW_BLOCK + 3] {
+            let bytes = (0..rows * cols)
+                .flat_map(|i| {
+                    let value = (i * 29 % 127) as f32 - 63.0;
+                    ((value.to_bits() >> 16) as u16).to_le_bytes()
+                })
+                .collect();
+            let w = Bf16Matrix {
+                rows,
+                cols,
+                data: Stored::Owned(Arc::new(bytes)),
+            };
+            let dense = w.to_matrix();
+            for tokens in [1, 2, 17] {
+                let x = Matrix::from_vec(
+                    tokens,
+                    cols,
+                    (0..tokens * cols)
+                        .map(|i| bf16_round(((i * 13 % 31) as f32 - 15.0) / 7.0))
+                        .collect(),
+                );
+                for y in [linear_bf16_rows(&x, &w), linear_bf16_dense(&x, &dense)] {
+                    assert_eq!((y.rows, y.cols), (tokens, rows));
+                    for t in 0..tokens {
+                        for n in 0..rows {
+                            let want = bf16_round(dot(x.row(t), dense.row(n)));
+                            assert_eq!(y.row(t)[n].to_bits(), want.to_bits(), "token {t} row {n}");
+                        }
+                    }
+                }
             }
         }
     }
