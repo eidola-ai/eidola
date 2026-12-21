@@ -181,7 +181,13 @@ pub(crate) enum MemoryRefusal {
         bytes: usize,
     },
     TooManyBlocks {
-        existing: Vec<String>,
+        /// Names of the owner's blocks that are visible (and therefore
+        /// revisable) in this space — never space-local blocks from other
+        /// conversations.
+        revisable: Vec<String>,
+        /// Whether the owner also holds blocks in other conversations that are
+        /// not shown here.
+        has_hidden: bool,
     },
     /// The owner was retired while its turn was still running. Memory is
     /// durable and its notebook is archived, so the write is refused rather
@@ -241,12 +247,47 @@ impl std::fmt::Display for MemoryRefusal {
                 "you already use the name `{name}` for notes about another conversation, which \
                  are not shown here — nothing was written. Choose a different name for this one"
             ),
-            Self::TooManyBlocks { existing } => write!(
-                f,
-                "you already hold the maximum of {MAX_MEMORY_BLOCKS} memory blocks ({}). Revise \
-                 one of them by writing its name instead of adding another",
-                existing.join(", ")
-            ),
+            Self::TooManyBlocks {
+                revisable,
+                has_hidden,
+            } => {
+                if revisable.is_empty() {
+                    write!(
+                        f,
+                        "you already hold the maximum of {MAX_MEMORY_BLOCKS} memory blocks, all \
+                         of them notes about other conversations that are not shown here — \
+                         nothing was written. None of them can be revised from this conversation, \
+                         so continue without saving a new block here"
+                    )
+                } else if *has_hidden {
+                    if revisable.len() == 1 {
+                        write!(
+                            f,
+                            "you already hold the maximum of {MAX_MEMORY_BLOCKS} memory blocks \
+                             across your conversations — nothing was written. Only `{}` is \
+                             available to revise here; revise it by writing its name instead of \
+                             adding another, or continue without saving a new block",
+                            revisable[0]
+                        )
+                    } else {
+                        write!(
+                            f,
+                            "you already hold the maximum of {MAX_MEMORY_BLOCKS} memory blocks \
+                             across your conversations — nothing was written. Available to revise \
+                             here: {}. Revise one of them by writing its name instead of adding \
+                             another, or continue without saving a new block",
+                            revisable.join(", ")
+                        )
+                    }
+                } else {
+                    write!(
+                        f,
+                        "you already hold the maximum of {MAX_MEMORY_BLOCKS} memory blocks ({}). \
+                         Revise one of them by writing its name instead of adding another",
+                        revisable.join(", ")
+                    )
+                }
+            }
         }
     }
 }
@@ -283,7 +324,10 @@ pub(crate) enum MemoryOutcome {
 pub(crate) struct RememberRequest {
     pub name: String,
     pub text: String,
-    pub scope: String,
+    /// Explicitly requested scope (`"core"` or `"space"`), or `None` when
+    /// omitted (or unrecognized): a new block defaults to `"space"`, while a
+    /// revision preserves its existing scope.
+    pub scope: Option<String>,
     /// Provenance: concrete action ids, already resolved from handles.
     pub sources: Vec<String>,
     pub annotation: Option<String>,
@@ -327,12 +371,50 @@ pub(crate) fn validate_block_text(raw: &str) -> Result<String, MemoryRefusal> {
     Ok(trimmed.to_string())
 }
 
-/// Normalize the scope argument. Anything unrecognized means the safe default:
-/// a note about this space only.
-pub(crate) fn normalize_scope(raw: Option<&str>) -> String {
+/// Parse an explicit `scope` argument (`"core"` or `"space"`). Missing or
+/// unrecognized values return `None` — a new block defaults to `"space"`,
+/// while a revision keeps its existing scope.
+pub(crate) fn parse_scope(raw: Option<&str>) -> Option<String> {
     match raw.map(str::trim) {
-        Some(s) if s.eq_ignore_ascii_case(SCOPE_CORE) => SCOPE_CORE.to_string(),
-        _ => SCOPE_SPACE.to_string(),
+        Some(s) if s.eq_ignore_ascii_case(SCOPE_CORE) => Some(SCOPE_CORE.to_string()),
+        Some(s) if s.eq_ignore_ascii_case(SCOPE_SPACE) => Some(SCOPE_SPACE.to_string()),
+        _ => None,
+    }
+}
+
+/// Whether `block` is visible — and therefore revisable — from `space_id`.
+/// Mirrors [`db::participant_memory`]'s loading predicate: `core` blocks
+/// travel with the owner, while `space` blocks load only in their residence.
+fn is_visible_in_space(block: &db::MemoryBlockRow, space_id: &str) -> bool {
+    block.scope == SCOPE_CORE || block.space_id == space_id
+}
+
+/// Resolve the effective `(scope, scope_kept)` for a write.
+///
+/// * New block: explicit request, or `"space"` by default.
+/// * Revision with omitted scope: preserves the block's existing scope
+///   everywhere — including in its own residence, so revising a `core` block
+///   without repeating `scope: "core"` never silently demotes it.
+/// * Revision with explicit scope in the block's own residence: honours the
+///   relabel (`core` ⇄ `space`).
+/// * Revision with explicit scope from another space: a `core` block that
+///   lives elsewhere cannot be relabelled `space` from here (the label means
+///   "about where it lives", so it would stop loading here and everywhere but
+///   its residence), so it stays `core` and `scope_kept` is `true`.
+pub(crate) fn resolve_scope(
+    existing: Option<(&str, &str)>,
+    requested: Option<&str>,
+    space_id: &str,
+) -> (String, bool) {
+    match existing {
+        None => (requested.unwrap_or(SCOPE_SPACE).to_string(), false),
+        Some((existing_scope, existing_space_id)) => match requested {
+            None => (existing_scope.to_string(), false),
+            Some(req) if existing_space_id != space_id && req != existing_scope => {
+                (existing_scope.to_string(), true)
+            }
+            Some(req) => (req.to_string(), false),
+        },
     }
 }
 
@@ -484,6 +566,29 @@ impl Inner {
 
         let owned = db::memory_blocks_owned(&conn, owner_participant_id).await?;
         let existing = owned.iter().find(|b| b.name == name).cloned();
+        let visible_existing = existing
+            .as_ref()
+            .filter(|b| is_visible_in_space(b, space_id));
+        // **Global block budget, with space-bounded disclosure.** Revising a
+        // block that is visible here stays allowed at capacity; any other name
+        // — including one held by a hidden block in another conversation —
+        // cannot create a new block here, and the refusal only names blocks
+        // that are actually visible and revisable in this space (never names
+        // of space-local blocks from unrelated conversations). Checking
+        // capacity before `NameHeldElsewhere` also avoids telling the model to
+        // "choose a different name" when no new name can fit.
+        if visible_existing.is_none() && owned.len() >= MAX_MEMORY_BLOCKS {
+            let revisable: Vec<String> = owned
+                .iter()
+                .filter(|b| is_visible_in_space(b, space_id))
+                .map(|b| b.name.clone())
+                .collect();
+            let has_hidden = revisable.len() < owned.len();
+            return Ok(MemoryOutcome::Refused(MemoryRefusal::TooManyBlocks {
+                revisable,
+                has_hidden,
+            }));
+        }
         // **A block is revised only from where it is shown** — the loading
         // rule's own predicate (`db::participant_memory`): a `core` block, or
         // one about this space. Names are unique per owner, but a global
@@ -494,18 +599,20 @@ impl Inner {
         // in a block that will not load here, under a receipt saying "this
         // space". Refused before anything is written, like every refusal.
         if let Some(b) = &existing
-            && b.scope != SCOPE_CORE
-            && b.space_id != space_id
+            && !is_visible_in_space(b, space_id)
         {
             return Ok(MemoryOutcome::Refused(MemoryRefusal::NameHeldElsewhere {
                 name,
             }));
         }
-        if existing.is_none() && owned.len() >= MAX_MEMORY_BLOCKS {
-            return Ok(MemoryOutcome::Refused(MemoryRefusal::TooManyBlocks {
-                existing: owned.into_iter().map(|b| b.name).collect(),
-            }));
-        }
+
+        let (scope, scope_kept) = resolve_scope(
+            existing
+                .as_ref()
+                .map(|b| (b.scope.as_str(), b.space_id.as_str())),
+            req.scope.as_deref(),
+            space_id,
+        );
 
         // Where a *new* block lives. A block resides in the space it is about,
         // which for a space-owned agent is always the space it is standing in.
@@ -519,24 +626,12 @@ impl Inner {
         let owner_is_global = db::get_participant(&conn, owner_participant_id)
             .await?
             .is_some_and(|p| p.scope == "global");
-        let new_residence = if req.scope == SCOPE_CORE && owner_is_global {
+        let new_residence = if scope == SCOPE_CORE && owner_is_global {
             db::notebook_space_for(&conn, owner_participant_id)
                 .await?
                 .unwrap_or_else(|| space_id.to_string())
         } else {
             space_id.to_string()
-        };
-
-        // **And a revision keeps it shown here.** A `core` block that lives
-        // elsewhere — a global's, in its notebook — cannot be relabelled
-        // `space` from this space: the label means "about where it lives", so
-        // the block would stop loading here and everywhere but its notebook.
-        // The scope argument defaults to `space`, so a revision that simply
-        // did not repeat it is the ordinary way to get here; it stays `core`,
-        // and the receipt says so.
-        let scope = match &existing {
-            Some(b) if b.space_id != space_id => b.scope.clone(),
-            _ => req.scope.clone(),
         };
 
         let now = now_ms();
@@ -638,7 +733,7 @@ impl Inner {
                             root_action_id: action_id.clone(),
                             owner_participant_id: owner_participant_id.to_string(),
                             name: name.clone(),
-                            scope: req.scope.clone(),
+                            scope: scope.clone(),
                             space_id: residence.clone(),
                             created_at: now,
                             updated_at: now,
@@ -673,7 +768,7 @@ impl Inner {
 
         Ok(MemoryOutcome::Written(Box::new(MemoryWrite {
             name,
-            scope_kept: scope != req.scope,
+            scope_kept,
             scope,
             revision,
             blocks,
@@ -773,8 +868,9 @@ impl Tool for RememberTool {
                     "type": "string",
                     "enum": ["core", "space"],
                     "description": "\"core\" for something true of you wherever you are; \
-                                    \"space\" (the default) for something about this \
-                                    conversation.",
+                                    \"space\" for something about this conversation (the default \
+                                    for a new block; omitting it on a revision keeps the block's \
+                                    current scope).",
                 },
                 "sources": {
                     "type": "array",
@@ -808,7 +904,7 @@ impl Tool for RememberTool {
                 .and_then(|v| v.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let scope = normalize_scope(arguments.get("scope").and_then(|v| v.as_str()));
+            let scope = parse_scope(arguments.get("scope").and_then(|v| v.as_str()));
             let annotation = arguments
                 .get("annotation")
                 .and_then(|v| v.as_str())
@@ -946,12 +1042,118 @@ mod tests {
     }
 
     #[test]
-    fn scope_defaults_to_this_space() {
-        assert_eq!(normalize_scope(Some("core")), SCOPE_CORE);
-        assert_eq!(normalize_scope(Some(" CORE ")), SCOPE_CORE);
-        assert_eq!(normalize_scope(Some("space")), SCOPE_SPACE);
-        assert_eq!(normalize_scope(Some("everywhere")), SCOPE_SPACE);
-        assert_eq!(normalize_scope(None), SCOPE_SPACE);
+    fn parse_scope_recognizes_core_and_space_only() {
+        assert_eq!(parse_scope(Some("core")).as_deref(), Some(SCOPE_CORE));
+        assert_eq!(parse_scope(Some(" CORE ")).as_deref(), Some(SCOPE_CORE));
+        assert_eq!(parse_scope(Some("space")).as_deref(), Some(SCOPE_SPACE));
+        assert_eq!(parse_scope(Some(" SPACE ")).as_deref(), Some(SCOPE_SPACE));
+        assert_eq!(parse_scope(Some("everywhere")), None);
+        assert_eq!(parse_scope(Some("   ")), None);
+        assert_eq!(parse_scope(None), None);
+    }
+
+    #[test]
+    fn resolve_scope_preserves_existing_on_omission_and_guards_cross_space_relabel() {
+        // New blocks default to `space`.
+        assert_eq!(
+            resolve_scope(None, None, "space_a"),
+            (SCOPE_SPACE.into(), false)
+        );
+        assert_eq!(
+            resolve_scope(None, Some(SCOPE_SPACE), "space_a"),
+            (SCOPE_SPACE.into(), false)
+        );
+        assert_eq!(
+            resolve_scope(None, Some(SCOPE_CORE), "space_a"),
+            (SCOPE_CORE.into(), false)
+        );
+
+        // Existing `core` block in its own residence: omission keeps `core`,
+        // explicit `space` relabels to `space`.
+        assert_eq!(
+            resolve_scope(Some((SCOPE_CORE, "space_a")), None, "space_a"),
+            (SCOPE_CORE.into(), false)
+        );
+        assert_eq!(
+            resolve_scope(Some((SCOPE_CORE, "space_a")), Some(SCOPE_CORE), "space_a"),
+            (SCOPE_CORE.into(), false)
+        );
+        assert_eq!(
+            resolve_scope(Some((SCOPE_CORE, "space_a")), Some(SCOPE_SPACE), "space_a"),
+            (SCOPE_SPACE.into(), false)
+        );
+
+        // Existing `space` block in its own residence: omission keeps `space`,
+        // explicit `core` relabels to `core`.
+        assert_eq!(
+            resolve_scope(Some((SCOPE_SPACE, "space_a")), None, "space_a"),
+            (SCOPE_SPACE.into(), false)
+        );
+        assert_eq!(
+            resolve_scope(Some((SCOPE_SPACE, "space_a")), Some(SCOPE_CORE), "space_a"),
+            (SCOPE_CORE.into(), false)
+        );
+
+        // Existing `core` block revised from another space: omission keeps
+        // `core` silently; explicit `space` keeps `core` and flags `scope_kept`.
+        assert_eq!(
+            resolve_scope(Some((SCOPE_CORE, "notebook")), None, "space_b"),
+            (SCOPE_CORE.into(), false)
+        );
+        assert_eq!(
+            resolve_scope(Some((SCOPE_CORE, "notebook")), Some(SCOPE_CORE), "space_b"),
+            (SCOPE_CORE.into(), false)
+        );
+        assert_eq!(
+            resolve_scope(Some((SCOPE_CORE, "notebook")), Some(SCOPE_SPACE), "space_b"),
+            (SCOPE_CORE.into(), true)
+        );
+    }
+
+    #[test]
+    fn too_many_blocks_refusal_hides_inaccessible_blocks_and_gives_truthful_remedy() {
+        let all_visible = MemoryRefusal::TooManyBlocks {
+            revisable: vec!["a".into(), "b".into()],
+            has_hidden: false,
+        }
+        .to_string();
+        assert!(all_visible.contains("(a, b)"), "{all_visible}");
+        assert!(all_visible.contains("Revise one of them"), "{all_visible}");
+
+        let mixed = MemoryRefusal::TooManyBlocks {
+            revisable: vec!["about you".into(), "here".into()],
+            has_hidden: true,
+        }
+        .to_string();
+        assert!(mixed.contains("across your conversations"), "{mixed}");
+        assert!(mixed.contains("about you, here"), "{mixed}");
+        assert!(mixed.contains("Revise one of them"), "{mixed}");
+
+        let single_visible = MemoryRefusal::TooManyBlocks {
+            revisable: vec!["about you".into()],
+            has_hidden: true,
+        }
+        .to_string();
+        assert!(
+            single_visible.contains("Only `about you`"),
+            "{single_visible}"
+        );
+        assert!(single_visible.contains("revise it"), "{single_visible}");
+
+        let none_visible = MemoryRefusal::TooManyBlocks {
+            revisable: Vec::new(),
+            has_hidden: true,
+        }
+        .to_string();
+        assert!(!none_visible.contains("()"), "{none_visible}");
+        assert!(
+            none_visible.contains("None of them can be revised from this conversation"),
+            "{none_visible}"
+        );
+        assert!(
+            none_visible.contains("continue without saving a new block here"),
+            "{none_visible}"
+        );
     }
 
     #[test]
@@ -966,7 +1168,20 @@ mod tests {
             annotation_dropped: true,
         });
         assert!(receipt.starts_with("Revised `plan` (this space, revision 2)."));
+        assert!(!receipt.contains("It stays a core note"));
         assert!(receipt.contains("#zzzzzzz"));
         assert!(receipt.contains("annotation was not recorded"));
+
+        let kept = write_receipt(&MemoryWrite {
+            name: "about you".into(),
+            scope: SCOPE_CORE.into(),
+            scope_kept: true,
+            revision: 2,
+            blocks: 3,
+            unknown_handles: Vec::new(),
+            annotation_dropped: false,
+        });
+        assert!(kept.starts_with("Revised `about you` (core, revision 2)."));
+        assert!(kept.contains("It stays a core note: it does not live in this space"));
     }
 }
