@@ -16365,9 +16365,11 @@ fn a_changed_prefix_declares_nothing() {
 /// **A trailing block ends what a later turn can claim.** A space with more
 /// than two members, or with branches, closes each request with a message
 /// about the room as it stands (the roster, the map), which the next turn
-/// does not repeat: its prompt shares everything before that message, and the
-/// client cannot know how many tokens that is, so it declares nothing. Within
-/// a turn the trailing message stays put, so a regeneration still declares.
+/// does not repeat: its prompt shares everything before that message, but the
+/// client lacks both an exact count and a guarantee that the engine has
+/// retained any window or recurrent state needed to resume there. It declares
+/// nothing. Within a turn the trailing message stays put, so a regeneration
+/// still declares.
 #[test]
 fn a_trailing_block_leaves_a_later_turn_nothing_to_declare() {
     run(|| {

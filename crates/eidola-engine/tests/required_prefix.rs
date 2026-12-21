@@ -737,3 +737,56 @@ fn the_declaration_rule_holds_with_recurrent_state_across_a_quantum() {
         &cs,
     );
 }
+
+/// A declaration rests only on a retained point. A request that shares an anchor's prompt
+/// up to an earlier boundary and then differs (the anchor's final message replaced, as a
+/// chat's next turn replaces a trailing block) finds the anchor's full-attention blocks
+/// there, but no sliding window and no state snapshot: the anchor retained those only at
+/// its own branch, regeneration and continuation points. Without another retained point,
+/// only the full-attention fixture can satisfy this declaration.
+#[test]
+fn an_interior_prefix_also_needs_its_window_or_recurrent_state() {
+    let q = CACHED_PREFIX_QUANTUM;
+    // The anchor's prompt is 900 tokens, and its final message starts at 530: the
+    // boundary's last whole quantum is below the anchor's own declaration.
+    let (n, boundary) = (900u32, 530u32);
+    let required = (boundary / q) * q;
+    assert!(required > 0 && required < declarable_cached_tokens(u64::from(n)));
+    let full_only = {
+        let mut spec = mimo_like_spec(VOCAB, 16, 40, 70, 256, 8, 3);
+        spec.kv_groups
+            .retain(|g| g.attention == eidola_engine::spec::AttentionKind::Full);
+        spec
+    };
+    for (what, spec, admitted) in [
+        (
+            "sliding windows",
+            mimo_like_spec(VOCAB, 16, 40, 70, 256, 8, 3),
+            false,
+        ),
+        (
+            "recurrent state",
+            qwen_like_spec(VOCAB, 16, 256, 64, 8, 3),
+            false,
+        ),
+        ("full attention only", full_only, true),
+    ] {
+        let mut h = Harness::new(spec, sched(false), MockConfig::default());
+        let mut rng = TestRng(77);
+        let anchor = rng.tokens(n as usize, VOCAB);
+        let g = SamplingParams::greedy();
+        h.submit(request(1, anchor.clone(), g, 4, case_scope(1)));
+        h.run();
+        h.flush();
+        let mut next = anchor[..boundary as usize].to_vec();
+        let mut turn = rng.tokens(90, VOCAB);
+        if turn[0] == anchor[boundary as usize] {
+            turn[0] = (turn[0] + 1) % VOCAB;
+        }
+        next.extend(turn);
+        h.submit(requiring(2, next, 4, case_scope(1), required));
+        h.step();
+        let refused = h.finished.get(&2) == Some(&FinishReason::CachedPrefixMissing);
+        assert_eq!(!refused, admitted, "{what}");
+    }
+}
