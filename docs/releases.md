@@ -43,7 +43,7 @@ Each human attestation is a structured document containing specific, positive cl
 
 Attestations cover what anyone can rebuild from source. Platform signatures added on top, such as Apple's on the macOS app, change no code; your app checks them separately before installing ([Apps & platform verification](apps.md#macos-and-apple-signing)).
 
-A signer who cannot affirm a claim must withhold it. A signed reservation is different from a signature that never arrived. If your app receives such a reservation from a trusted attestant, installation requires a prominent warning and separate confirmation, even if enough other people have signed complete attestations. You cannot override a shortfall in the required number of complete attestations.
+A signer who cannot affirm a claim must withhold it. A signer may include an explanation. With or without one, a signed reservation is different from a signature that never arrived. If your app receives such a reservation from a trusted attestant, installation requires a prominent warning and separate confirmation, even if enough other people have signed complete attestations. You cannot override a shortfall in the required number of complete attestations.
 
 If a release [weakens a guarantee](privacy-guarantees.md#how-this-document-evolves), the attestant must withhold the claim that every previous guarantee was preserved. The release notes must explain what changed. Moving to such a release requires a separate installation outside self-update.
 

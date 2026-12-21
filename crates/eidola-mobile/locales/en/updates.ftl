@@ -15,6 +15,8 @@ updates-verified = Verified against this app’s embedded trust root.
 # $names lists who attested the release; $logs their transparency-log entries.
 updates-attested-by = Attested by { $names } · Manifest signed by the release workflow · Rekor { $logs }
 updates-withheld = { $name } withheld a required claim.
+updates-signed-explanation = Signed explanation
+updates-no-explanation = No explanation provided.
 updates-insufficient = Self-update blocked. Too few complete attestations. { $reason }
 updates-attested-by-none = Attested by no one this app trusts by name.
 updates-released = Released

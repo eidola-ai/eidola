@@ -185,7 +185,7 @@ pub fn run(args: Args) -> Result<()> {
             println!("Verified {id} (Rekor {})", att.rekor_log_index);
             for withheld in &att.withheld {
                 println!("  WARNING: {id} withheld {}", withheld.claim_id);
-                print_quoted(&withheld.explanation);
+                print_quoted(&reservation_detail(withheld.explanation.as_deref()));
             }
             contents.record(id, &bytes)?;
         }
@@ -550,6 +550,7 @@ fn attest_claims(
     let mut claims = templates.claims.iter().collect::<Vec<_>>();
     claims.sort_by_key(|(id, _)| id.as_str() != "diff_reviewed");
     let mut review_withheld = false;
+    let mut reservations = Vec::new();
     for (claim_id, claim) in claims {
         // The first release has no previous release, so it makes no claim
         // that speaks of one.
@@ -569,34 +570,29 @@ fn attest_claims(
             claim_id.as_str(),
             "code_delivers_guarantees" | "no_known_backdoor"
         );
-        let explanation = if release.fields.is_bootstrap() && claim_id == NON_WEAKENING {
+        let bootstrap_break = release.fields.is_bootstrap() && claim_id == NON_WEAKENING;
+        let depends_on_withheld = review_withheld && depends_on_review;
+        if bootstrap_break {
             println!(
-                "The review and disclosure guarantees are weaker than in v0.1.1. Withhold this claim and explain why, or abort."
+                "The review and disclosure guarantees are weaker than in v0.1.1. The release notes must disclose the change."
             );
-            if args.dry_run {
-                Some(
-                    "Rehearsal only. The review and disclosure guarantees changed after v0.1.1."
-                        .to_string(),
-                )
+        } else if depends_on_withheld {
+            println!("This claim depends on the review you withheld.");
+        }
+        let must_withhold = bootstrap_break || depends_on_withheld;
+        let answer = if args.dry_run {
+            if must_withhold {
+                ClaimAnswer::Withhold(None)
             } else {
-                Some(ask_claim(&mut io::stdin().lock(), claim_id)?.context(
-                    "cannot affirm unchanged guarantees for this transition. Use 'skip' and supply your explanation",
-                )?)
+                ClaimAnswer::Affirm
             }
-        } else if review_withheld && depends_on_review {
-            println!("This claim also requires the withheld review. Recording it as withheld.");
-            Some("I have withheld the review on which this claim depends.".to_string())
-        } else if args.dry_run {
-            None
         } else {
-            ask_claim(&mut io::stdin().lock(), claim_id)?
+            ask_claim(&mut io::stdin().lock(), claim_id, must_withhold)?
         };
-        if let Some(explanation) = explanation {
+        if let ClaimAnswer::Withhold(explanation) = answer {
             review_withheld |= claim_id == "diff_reviewed";
-            claims_json.insert(
-                claim_id.clone(),
-                serde_json::json!({"explanation":explanation}),
-            );
+            claims_json.insert(claim_id.clone(), reservation_answer(explanation.as_deref()));
+            reservations.push((claim_id, explanation));
             continue;
         }
 
@@ -615,15 +611,11 @@ fn attest_claims(
         claims_json.insert(claim_id.clone(), serde_json::Value::Object(claim_obj));
     }
 
-    let exceptions: Vec<_> = claims_json
-        .iter()
-        .filter_map(|(id, claim)| Some((id, claim.get("explanation")?.as_str()?)))
-        .collect();
-    if !exceptions.is_empty() {
+    if !reservations.is_empty() {
         println!("\nWARNING: this attestation will not count toward the required approvals.");
-        for (id, reason) in exceptions {
+        for (id, explanation) in reservations {
             println!("Withheld {id}");
-            print_quoted(reason);
+            print_quoted(&reservation_detail(explanation.as_deref()));
         }
         affirm(
             args.dry_run,
@@ -812,42 +804,109 @@ fn print_quoted(s: &str) {
     }
 }
 
-/// Ask for affirmation, or in a dry run only say what would be asked.
-/// A bare return, a negative answer or EOF always aborts. Only an explicit
-/// skip followed by a signed explanation can create a reservation.
-fn ask_claim(reader: &mut impl BufRead, id: &str) -> Result<Option<String>> {
-    print!("> Affirm `{id}`? Type 'yes', 'skip' to withhold, or 'abort': ");
-    io::stdout().flush()?;
+#[derive(Debug, PartialEq)]
+enum ClaimAnswer {
+    Affirm,
+    Withhold(Option<String>),
+}
+
+/// Blank input, EOF or an unfinished line always aborts. Only a deliberate
+/// second answer after 'skip' can create a signed reservation.
+fn ask_claim(reader: &mut impl BufRead, id: &str, must_withhold: bool) -> Result<ClaimAnswer> {
     let mut input = String::new();
+    if must_withhold {
+        print!("> Cannot affirm `{id}`. Type 'skip' to withhold or 'abort': ");
+    } else {
+        print!("> Affirm `{id}`? Type 'yes', 'skip' to withhold, or 'abort': ");
+    }
+    io::stdout().flush()?;
     reader.read_line(&mut input)?;
+    if !input.ends_with('\n') {
+        bail!("attestation aborted");
+    }
     match input.trim() {
-        "yes" => Ok(None),
+        "yes" if !must_withhold => Ok(ClaimAnswer::Affirm),
         "skip" => {
             print!(
-                "> Why are you withholding this claim? This explanation will be public and signed: "
+                "> Enter a public, signed explanation, '/none' to withhold without one, or 'abort': "
             );
             io::stdout().flush()?;
             input.clear();
             reader.read_line(&mut input)?;
-            let reason = input.trim();
-            eidola_attestation::update_policy::check_text(reason, 2048)?;
-            Ok(Some(reason.into()))
+            if !input.ends_with('\n') {
+                bail!("attestation aborted");
+            }
+            match input.trim() {
+                "abort" | "" => bail!("attestation aborted"),
+                "/none" => Ok(ClaimAnswer::Withhold(None)),
+                reason => {
+                    eidola_attestation::update_policy::check_text(reason, 2048)?;
+                    Ok(ClaimAnswer::Withhold(Some(reason.into())))
+                }
+            }
         }
         _ => bail!("attestation aborted"),
     }
 }
 
-#[test]
-fn withholding_requires_explicit_consent_and_a_reason() {
-    for input in ["", "no", "abort", "skip\n", "skip\n  \n"] {
-        assert!(ask_claim(&mut input.as_bytes(), "test").is_err());
+fn reservation_answer(explanation: Option<&str>) -> serde_json::Value {
+    match explanation {
+        Some(text) => serde_json::json!({"explanation": text}),
+        None => serde_json::json!({"withheld": true}),
     }
-    assert_eq!(ask_claim(&mut &b"yes\n"[..], "test").unwrap(), None);
+}
+
+pub(crate) fn reservation_detail(explanation: Option<&str>) -> String {
+    match explanation {
+        Some(reason) => format!("Signed explanation\n    {}", reason.replace('\n', "\n    ")),
+        None => "No explanation provided.".to_string(),
+    }
+}
+
+#[test]
+fn withholding_requires_two_explicit_answers_even_for_a_dependent_claim() {
+    for required in [false, true] {
+        for input in [
+            "",
+            "\n",
+            "no\n",
+            "abort\n",
+            "/none\n",
+            "skip\n",
+            "skip\n  \n",
+            "skip\nabort\n",
+            "skip\n/none",
+            "skip\n\x1b[0m\n",
+        ] {
+            assert!(
+                ask_claim(&mut input.as_bytes(), "test", required).is_err(),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            ask_claim(&mut &b"skip\n/none\n"[..], "test", required).unwrap(),
+            ClaimAnswer::Withhold(None)
+        );
+        assert_eq!(
+            ask_claim(&mut &b"skip\nReason\n"[..], "test", required).unwrap(),
+            ClaimAnswer::Withhold(Some("Reason".into()))
+        );
+    }
+    assert!(ask_claim(&mut &b"yes\n"[..], "test", true).is_err());
     assert_eq!(
-        ask_claim(&mut &b"skip\nReason\n"[..], "test")
-            .unwrap()
-            .as_deref(),
-        Some("Reason")
+        ask_claim(&mut &b"yes\n"[..], "test", false).unwrap(),
+        ClaimAnswer::Affirm
+    );
+    let fallback = reservation_detail(None);
+    assert_eq!(fallback, "No explanation provided.");
+    assert_ne!(reservation_detail(Some(&fallback)), fallback);
+    assert_eq!(
+        reservation_answer(None),
+        serde_json::json!({"withheld":true})
+    );
+    assert_eq!(
+        reservation_answer(Some(&fallback)),
+        serde_json::json!({"explanation":fallback})
     );
 }
 
@@ -904,7 +963,7 @@ mod tests {
         att.withheld.push(WithheldClaim {
             claim_id: "diff_reviewed".into(),
             statement: "Claim".into(),
-            explanation: "Reason".into(),
+            explanation: None,
         });
         assert!(super::check_bootstrap_answer(true, &att).is_err());
         att.withheld[0].claim_id = super::NON_WEAKENING.into();

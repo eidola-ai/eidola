@@ -596,9 +596,16 @@ fn verify_attestation_content(
                 message: format!("rendering claim `{claim_id}`: {e}"),
             })?;
 
+        // Serde also accepts structs encoded as positional arrays. Signed
+        // answers must be objects with an unambiguous field naming the answer.
+        if !attestation["claims"][claim_id].is_object() {
+            return Err(AppError::Update {
+                message: format!("claim `{claim_id}` must be an object"),
+            });
+        }
         let signed_claim = match signed_claim {
             SignedClaim::Affirmed(affirmed) => affirmed,
-            SignedClaim::Withheld { explanation } => {
+            SignedClaim::Withheld(answer) => {
                 if prose.schema_version != eidola_attestation::update_policy::ATTESTATION_SCHEMA
                     || release.schema_version != eidola_attestation::update_policy::RELEASE_SCHEMA
                 {
@@ -608,15 +615,28 @@ fn verify_attestation_content(
                         ),
                     });
                 }
-                eidola_attestation::update_policy::check_text(explanation, 2048).map_err(|e| {
-                    AppError::Update {
-                        message: format!("invalid explanation for `{claim_id}`: {e}"),
+                let explanation = match answer {
+                    Reservation::Explanation(text) => {
+                        eidola_attestation::update_policy::check_text(text, 2048).map_err(|e| {
+                            AppError::Update {
+                                message: format!("invalid explanation for `{claim_id}`: {e}"),
+                            }
+                        })?;
+                        Some(text.clone())
                     }
-                })?;
+                    Reservation::Withheld(true) => None,
+                    Reservation::Withheld(false) => {
+                        return Err(AppError::Update {
+                            message: format!(
+                                "claim `{claim_id}` must explicitly affirm or withhold"
+                            ),
+                        });
+                    }
+                };
                 withheld.push(super::WithheldClaim {
                     claim_id: claim_id.clone(),
                     statement: rendered,
-                    explanation: explanation.clone(),
+                    explanation,
                 });
                 continue;
             }
@@ -800,7 +820,17 @@ struct AttestantBlock {
 #[serde(untagged)]
 enum SignedClaim {
     Affirmed(AffirmedClaim),
-    Withheld { explanation: String },
+    Withheld(Reservation),
+}
+
+// Keep the original schema-2 {"explanation":"…"} encoding. An externally
+// tagged enum admits exactly one field, so a silent reservation must carry
+// its own explicit marker. Neither an empty object nor null is an answer.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Reservation {
+    Explanation(String),
+    Withheld(bool),
 }
 
 #[derive(Deserialize)]
@@ -1154,8 +1184,40 @@ mod tests {
         let key = "privacy_guarantees_not_weakened";
         doc["claims"][key] = serde_json::json!({"explanation":"The review obligation changed."});
         assert!(verify(&doc).is_err());
+        doc["claims"][key] = serde_json::json!({"withheld": true});
+        assert!(verify(&doc).is_err());
         doc["schema_version"] = 2.into();
+        let silent = verify(&doc).unwrap();
+        assert_eq!(silent.withheld.len(), 1);
+        assert_eq!(silent.withheld[0].claim_id, key);
+        assert_eq!(silent.withheld[0].explanation, None);
+        assert!(!silent.claims.iter().any(|c| c.claim_id == key));
+        let repeated_marker = doc
+            .to_string()
+            .replace(r#""withheld":true"#, r#""withheld":true,"withheld":true"#);
+        assert!(serde_json::from_str::<AttestationProse>(&repeated_marker).is_err());
+        for bad in [
+            "{}",
+            "null",
+            "true",
+            "[true]",
+            r#"{"withheld":false}"#,
+            r#"{"withheld":null}"#,
+            r#"{"withheld":"true"}"#,
+            r#"{"explanation":null}"#,
+            r#"{"withheld":true,"explanation":"Both"}"#,
+            r#"{"withheld":true,"statement":"Both"}"#,
+            r#"{"withheld":true,"unknown":null}"#,
+        ] {
+            doc["claims"][key] = serde_json::from_str(bad).unwrap();
+            assert!(verify(&doc).is_err(), "accepted {bad}");
+        }
+        doc["claims"][key] = serde_json::json!({"explanation":"The review obligation changed."});
         let evidence = verify(&doc).unwrap();
+        assert_eq!(
+            evidence.withheld[0].explanation.as_deref(),
+            Some("The review obligation changed.")
+        );
         assert_eq!(evidence.withheld[0].claim_id, key);
         assert!(!evidence.claims.iter().any(|c| c.claim_id == key));
         let repeated = doc.to_string().replacen(
@@ -1177,6 +1239,12 @@ mod tests {
         doc["schema_version"] = 2.into();
         doc["claims"]["diff_reviewed"] = serde_json::json!({"explanation":"Unable to review."});
         assert!(verify(&doc).is_err());
+        doc["claims"]["diff_reviewed"] = serde_json::json!({"withheld":true});
+        assert!(verify(&doc).is_err());
+        doc["claims"]["code_delivers_guarantees"] = serde_json::json!({"withheld":true});
+        assert!(verify(&doc).is_err());
+        doc["claims"]["no_known_backdoor"] = serde_json::json!({"withheld":true});
+        assert_eq!(verify(&doc).unwrap().withheld.len(), 3);
     }
 
     /// The schema gate: a document of a schema this client does not accept

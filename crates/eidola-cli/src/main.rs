@@ -2838,7 +2838,7 @@ fn print_update_check(
         } => {
             if review.is_some() {
                 eprintln!(
-                    "SELF-UPDATE BLOCKED — signed objections leave v{} below quorum.",
+                    "SELF-UPDATE BLOCKED — too few complete attestations for v{}.",
                     terminal::err(version)
                 );
                 for line in reason.lines() {
@@ -2934,8 +2934,13 @@ fn print_release_review(review: &eidola_app_core::updates::ReleaseReview) {
                 att.fingerprint_hex,
                 terminal::out(&claim.claim_id)
             );
-            for line in claim.explanation.lines() {
-                println!("      {}", terminal::out(line));
+            if let Some(reason) = &claim.explanation {
+                println!("    Signed explanation");
+                for line in reason.lines() {
+                    println!("      {}", terminal::out(line));
+                }
+            } else {
+                println!("    No explanation provided.");
             }
         }
     }

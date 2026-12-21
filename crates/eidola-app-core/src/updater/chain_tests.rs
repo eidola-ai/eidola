@@ -93,7 +93,7 @@ async fn never_skip_a_quorate_release_with_a_signed_reservation() {
                     withheld: vec![WithheldClaim {
                         claim_id: "privacy_guarantees_not_weakened".into(),
                         statement: "Claim".into(),
-                        explanation: "Explanation".into(),
+                        explanation: None,
                     }],
                 });
             }

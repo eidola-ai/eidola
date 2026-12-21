@@ -29,6 +29,62 @@ use super::stores::Stores;
 use super::update_store::{Offer, UpdateDisplay};
 use super::widgets::{Pill, error_note, grouped_digest, header, note, pill, section, value_row};
 
+fn explanation_text(explanation: Option<&str>, cx: &gpui::App) -> String {
+    match explanation {
+        Some(text) => format!("{}\n{text}", msg::updates_signed_explanation(cx)),
+        None => msg::updates_no_explanation(cx).to_string(),
+    }
+}
+
+fn reservation_signer(fingerprint: &str) -> String {
+    eidola_app_core::trust_root::attestant_label(fingerprint)
+        .map(str::to_owned)
+        .unwrap_or_else(|| grouped_digest(fingerprint).to_string())
+}
+
+fn reservation_warning(
+    attestations: &[eidola_app_core::updater::VerifiedAttestation],
+    cx: &gpui::App,
+) -> Option<impl IntoElement> {
+    let mut warnings = Vec::new();
+    for att in attestations {
+        for claim in &att.withheld {
+            let title = msg::updates_withheld(cx, reservation_signer(&att.fingerprint_hex));
+            warnings.push(format!(
+                "{title}\n{} · Rekor #{}\n{}\n\n{}",
+                claim.claim_id,
+                att.rekor_log_index,
+                claim.statement,
+                explanation_text(claim.explanation.as_deref(), cx)
+            ));
+        }
+    }
+    (!warnings.is_empty())
+        .then(|| error_note("updates/reservations", warnings.join("\n\n").into(), cx))
+}
+
+#[test]
+fn an_unlisted_name_uses_the_full_key_fingerprint() {
+    let key = "ab".repeat(32);
+    assert_eq!(reservation_signer(&key).replace(' ', ""), key);
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn silence_is_localized_and_separate_from_signed_text(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        for locale in ["en", "es", "fr", "zh-Hans", "zh-Hant"] {
+            super::i18n::apply(locale, cx);
+            let fallback = explanation_text(None, cx);
+            assert!(!fallback.is_empty());
+            assert_eq!(fallback == "No explanation provided.", locale == "en");
+            let signed = explanation_text(Some(&fallback), cx);
+            assert_ne!(signed, fallback);
+            assert!(signed.ends_with(&fallback));
+        }
+    });
+}
+
 pub struct UpdatesView {
     stores: Stores,
     scroll: ScrollHandle,
@@ -119,25 +175,7 @@ impl UpdatesView {
             );
         }
         // Keep each reservation visible even after the user accepts it.
-        let mut warnings = Vec::new();
-        for att in &offer.summary.attestations {
-            let name = eidola_app_core::trust_root::attestant_label(&att.fingerprint_hex)
-                .unwrap_or(&att.attestant_name);
-            for claim in &att.withheld {
-                let title = msg::updates_withheld(cx, name.to_owned());
-                warnings.push(format!(
-                    "{title}\n{} · Rekor #{}\n{}\n\n{}",
-                    claim.claim_id, att.rekor_log_index, claim.statement, claim.explanation
-                ));
-            }
-        }
-        if !warnings.is_empty() {
-            col = col.child(error_note(
-                "updates/reservations",
-                warnings.join("\n\n").into(),
-                cx,
-            ));
-        }
+        col = col.children(reservation_warning(&offer.summary.attestations, cx));
         let shown = offer.approval_digest().to_owned();
         if offer.claims_changed() && !accepted {
             let structural = offer
@@ -333,12 +371,21 @@ impl Render for UpdatesView {
                     cx,
                 ))
                 .into_any_element(),
-            UpdateDisplay::Insufficient { reason } => div()
+            UpdateDisplay::Insufficient { review } => div()
                 .child(error_note(
                     "updates/insufficient",
-                    msg::updates_insufficient(cx, reason.clone()),
+                    msg::updates_insufficient(
+                        cx,
+                        format!(
+                            "{} / {}\n\n{}",
+                            review.complete(),
+                            review.required,
+                            review.notes
+                        ),
+                    ),
                     cx,
                 ))
+                .children(reservation_warning(&review.attestations, cx))
                 .into_any_element(),
             UpdateDisplay::Unverifiable { reason } => div()
                 .child(error_note(

@@ -550,9 +550,15 @@ impl ReleaseReview {
         for att in &self.attestations {
             for claim in &att.withheld {
                 message.push_str(&format!(
-                    "\nKey {} withheld {}. {}",
-                    att.fingerprint_hex, claim.claim_id, claim.explanation
+                    "\nKey {} withheld {}. ",
+                    att.fingerprint_hex, claim.claim_id,
                 ));
+                if let Some(explanation) = &claim.explanation {
+                    message.push_str("Signed explanation\n");
+                    message.push_str(explanation);
+                } else {
+                    message.push_str("No explanation provided.");
+                }
             }
         }
         message
@@ -589,8 +595,9 @@ pub struct ClaimsComparison {
     pub deltas: Vec<ClaimDelta>,
 }
 
-/// One differing claim row. `None` on a side means the claim is absent
-/// there.
+/// A differing manifest row has `None` on a side where a field is absent.
+/// A `withheld/<key>/<claim>` row records an explicit reservation. Its
+/// `attested` field contains the signer's explanation, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimDelta {
     pub key: String,
@@ -639,7 +646,8 @@ pub struct AcceptedClaims {
 // Rule 5 counts an attestant signature only as a P-384 + ML-DSA-87 pair.
 // Rule 6 requires a GitHub-hosted manifest signer at the release commit.
 // Rule 7 authenticates the inventory and binds consent to its statement.
-pub const VERDICT_RULES: u32 = 7;
+// Rule 8 accepts an explicit signed withholding without an explanation.
+pub const VERDICT_RULES: u32 = 8;
 
 /// Where installing the offered update stands, in this process.
 ///

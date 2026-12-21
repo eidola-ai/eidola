@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use eidola_app_core::{
     trust_root,
+    updater::WithheldClaim,
     updates::{ClaimDelta, ReleaseReview, VerifiedRelease},
 };
 use gpui::{
@@ -44,7 +45,14 @@ pub(super) struct Claim<'a> {
     pub id: &'a str,
     pub statement: &'a str,
     /// A signed reservation. Absence of an attestation has no claim row.
-    pub withheld: Option<&'a str>,
+    pub withheld: Option<&'a WithheldClaim>,
+}
+
+fn reservation_detail(claim: &WithheldClaim) -> String {
+    match &claim.explanation {
+        Some(reason) => format!("Signed explanation\n{reason}"),
+        None => "No explanation provided.".into(),
+    }
 }
 
 impl<'a> UpdateDetails<'a> {
@@ -79,7 +87,7 @@ impl<'a> UpdateDetails<'a> {
                         .chain(a.withheld.iter().map(|claim| Claim {
                             id: &claim.claim_id,
                             statement: &claim.statement,
-                            withheld: Some(&claim.explanation),
+                            withheld: Some(claim),
                         }))
                         .collect(),
                 })
@@ -140,7 +148,7 @@ impl<'a> UpdateDetails<'a> {
             .iter()
             .flat_map(|a| {
                 a.claims.iter().filter_map(move |claim| {
-                    let reason = claim.withheld?;
+                    let reason = reservation_detail(claim.withheld?);
                     Some(format!(
                         "{} withheld {}\n{}\n\n{}",
                         a.name, claim.id, claim.statement, reason
@@ -164,9 +172,10 @@ impl<'a> UpdateDetails<'a> {
             a.key == Some(key)
                 && a.claims.iter().any(|claim| {
                     claim.id == id
-                        && claim.withheld.is_some()
                         && Some(claim.statement) == delta.expected.as_deref()
-                        && claim.withheld == delta.attested.as_deref()
+                        && claim
+                            .withheld
+                            .is_some_and(|answer| answer.explanation == delta.attested)
                 })
         })
     }
@@ -188,7 +197,12 @@ impl<'a> UpdateDetails<'a> {
             section.rows.push(signer);
             for claim in &a.claims {
                 let row = match claim.withheld {
-                    Some(why) => format!("✕ {} · Withheld\n{}\n\n{why}", a.name, claim.statement),
+                    Some(answer) => format!(
+                        "✕ {} · Withheld\n{}\n\n{}",
+                        a.name,
+                        claim.statement,
+                        reservation_detail(answer)
+                    ),
                     None => format!("✓ {} · Attested\n{}", a.name, claim.statement),
                 };
                 claims.entry(claim.id).or_default().push(row);
@@ -424,13 +438,10 @@ mod tests {
 
     #[test]
     fn signed_evidence_survives_an_installation_refusal() {
-        use eidola_app_core::{
-            updater::{VerifiedAttestation, WithheldClaim},
-            updates::ManifestSignature,
-        };
+        use eidola_app_core::{updater::VerifiedAttestation, updates::ManifestSignature};
         let key = trust_root::trusted_attestants()[0].ecdsa_p384_fingerprint();
         let name = trust_root::attestant_label(&key).unwrap();
-        let review = ReleaseReview {
+        let mut review = ReleaseReview {
             required: 1,
             eligible: vec![key.clone()],
             release_signers: vec![key.clone()],
@@ -461,7 +472,7 @@ mod tests {
                 withheld: vec![WithheldClaim {
                     claim_id: "privacy_guarantees_not_weakened".into(),
                     statement: "Claim".into(),
-                    explanation: "My concern".into(),
+                    explanation: Some("My concern".into()),
                 }],
             }],
         };
@@ -469,7 +480,7 @@ mod tests {
         assert_eq!(details.privacy_changed, Some(false));
         assert_eq!(details.complete(), 0);
         assert!(details.reservations()[0].starts_with(name));
-        assert!(details.reservations()[0].contains("My concern"));
+        assert!(details.reservations()[0].contains("Signed explanation\nMy concern"));
         let sections = details.sections(None);
         assert!(sections.iter().all(|s| s.links.is_empty()));
         let ci = sections
@@ -481,6 +492,25 @@ mod tests {
         for fact in ["workflow", "issuer", "github-hosted", "run 34", "Rekor #20"] {
             assert!(ci.contains(fact));
         }
+        review.attestations[0].withheld[0].explanation = None;
+        let details = UpdateDetails::from_review(&review);
+        assert_eq!(details.complete(), 0);
+        assert!(details.reservations()[0].ends_with("No explanation provided."));
+        assert!(
+            details
+                .human_evidence()
+                .rows
+                .join("\n")
+                .contains("Withheld\nClaim\n\nNo explanation provided.")
+        );
+        assert!(details.explains(&ClaimDelta {
+            key: format!(
+                "withheld/{}/privacy_guarantees_not_weakened",
+                review.attestations[0].fingerprint_hex
+            ),
+            expected: Some("Claim".into()),
+            attested: None,
+        }));
     }
 
     #[test]
@@ -499,12 +529,17 @@ mod tests {
                 withheld,
             }],
         };
+        let objection = WithheldClaim {
+            claim_id: "diff_reviewed".into(),
+            statement: "Exact text".into(),
+            explanation: Some("I could not verify the change.".into()),
+        };
         let details = UpdateDetails {
             review: None,
             required: 1,
             eligible: &eligible,
             attestations: vec![
-                signer("Alice", "alice", Some("I could not verify the change.")),
+                signer("Alice", "alice", Some(&objection)),
                 signer("Bob", "bob", None),
             ],
             release_signers: &signers,
@@ -516,7 +551,9 @@ mod tests {
         assert_eq!(details.summary(), "1 complete attestation · 1 required");
         assert_eq!(
             details.reservations(),
-            ["Alice withheld diff_reviewed\nExact text\n\nI could not verify the change.",]
+            [
+                "Alice withheld diff_reviewed\nExact text\n\nSigned explanation\nI could not verify the change.",
+            ]
         );
         let mut delta = ClaimDelta {
             key: "withheld/alice/diff_reviewed".into(),

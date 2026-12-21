@@ -465,7 +465,7 @@ impl ReleaseSummary {
                 .map(move |claim| crate::updates::ClaimDelta {
                     key: format!("withheld/{}/{}", att.fingerprint_hex, claim.claim_id),
                     expected: Some(claim.statement.clone()),
-                    attested: Some(claim.explanation.clone()),
+                    attested: claim.explanation.clone(),
                 })
         })
     }
@@ -511,7 +511,9 @@ pub struct VerifiedAttestation {
 pub struct WithheldClaim {
     pub claim_id: String,
     pub statement: String,
-    pub explanation: String,
+    /// None means the signer explicitly withheld this claim without giving
+    /// a reason. Never substitute display text in signed or stored evidence.
+    pub explanation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

@@ -218,7 +218,9 @@ pub fn run(args: Args) -> Result<()> {
         for claim in &att.withheld {
             eprintln!(
                 "  WARNING — key {} withheld {}. {}",
-                att.fingerprint_hex, claim.claim_id, claim.explanation
+                att.fingerprint_hex,
+                claim.claim_id,
+                crate::attest::reservation_detail(claim.explanation.as_deref())
             );
         }
     }
