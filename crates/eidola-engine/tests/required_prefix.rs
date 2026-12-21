@@ -360,30 +360,148 @@ fn a_preempted_request_is_not_checked_again() {
     assert_eq!(h.eng.stats().prefix_refusals, 0);
 }
 
-/// With a host tier, the lookup counts demoted blocks (admission promotes them). When the
-/// device cannot take them back because running sequences hold its whole pool, admission
-/// shortens the hit; the request is then refused, and what admission mapped is given
-/// back.
-#[test]
-fn a_hit_shortened_while_promoting_is_refused_and_released() {
-    let spec = with_host_tier(small_spec(20), 64);
+/// Builds a harness twice and steps it once with `req` submitted first and once without:
+/// `req` is refused for its prefix, and everything it could have touched is as the step
+/// left it without `req` (the step's other work included). Both then run to the end
+/// alike. Returns the harness that refused it.
+fn assert_refused_as_if_absent(build: impl Fn() -> Harness, req: Request) -> Harness {
+    let id = req.id;
+    let mut with = build();
+    let mut without = build();
+    with.submit(req);
+    with.step();
+    without.step();
+    assert_eq!(
+        with.finished.get(&id),
+        Some(&FinishReason::CachedPrefixMissing)
+    );
+    assert!(with.outputs[&id].is_empty());
+    assert_eq!(
+        with.eng.stats().prefix_refusals,
+        without.eng.stats().prefix_refusals + 1
+    );
+    assert_eq!(
+        footprint(&with),
+        footprint(&without),
+        "the refused request touched something"
+    );
+    with.outputs.remove(&id);
+    with.finished.remove(&id);
+    with.cached.remove(&id);
+    for h in [&mut with, &mut without] {
+        h.now += 1;
+        h.run();
+        h.flush();
+    }
+    assert_eq!(footprint(&with), footprint(&without));
+    assert_eq!(
+        (&with.outputs, &with.finished, &with.cached),
+        (&without.outputs, &without.finished, &without.cached)
+    );
+    assert_eq!(with.eng.kv_keys_held(), 0);
+    with
+}
+
+/// P demoted to the host tier by a 74-token request (19 full-attention blocks, every one
+/// the device has), and a 58-token request one step into its run, holding most of the
+/// device: the device can take back part of P's hit, not all of it.
+fn demoted_and_crowded(spec: ModelSpec) -> (Harness, Vec<u32>) {
     let Fixture { mut h, q, .. } = fixture(spec, manual_sweep());
+    let g = SamplingParams::greedy();
+    h.submit(request(1, TestRng(45).tokens(74, 32), g, 1, keyed(2)));
+    h.run();
+    assert!(h.eng.kv().tier_stats().demoted_entries > 0, "P was demoted");
+    h.submit(request(2, TestRng(46).tokens(58, 32), g, 8, keyed(3)));
+    h.step();
+    h.now += 1;
+    (h, q)
+}
+
+/// With sliding windows, and with recurrent state (a snapshot to take back too).
+fn host_tier_specs() -> [ModelSpec; 2] {
+    [
+        with_host_tier(small_spec(20), 64),
+        with_host_tier(qwen_like_spec(32, 4, 20, 8, 32, 3), 64),
+    ]
+}
+
+/// A required hit on demoted blocks the device can take back runs like any other: the
+/// blocks are promoted and the whole hit served.
+#[test]
+fn a_requirement_on_demoted_blocks_runs_when_the_device_can_take_them_back() {
+    for spec in host_tier_specs() {
+        for required in [4, 36, 40] {
+            let Fixture { mut h, q, .. } = fixture(spec.clone(), manual_sweep());
+            let g = SamplingParams::greedy();
+            h.submit(request(1, TestRng(45).tokens(74, 32), g, 1, keyed(2)));
+            h.run();
+            assert!(h.eng.kv().tier_stats().demoted_entries > 0, "P was demoted");
+            let promoted = h.eng.kv().tier_stats().promoted_blocks;
+            assert_eq!(h.eng.kv().lookup(&salt(1), &q, h.now), 40);
+            h.submit(requiring(2, q.clone(), 6, keyed(1), required));
+            h.run();
+            assert_eq!(h.finished[&2], FinishReason::Length);
+            assert_eq!(h.cached[&2], 40);
+            assert_eq!(h.outputs[&2], h.expected(&q, &g, 6, &[]));
+            assert!(h.eng.kv().tier_stats().promoted_blocks > promoted);
+            assert_eq!(h.eng.stats().prefix_refusals, 0);
+            h.flush();
+            assert_eq!(h.eng.kv_keys_held(), 0);
+        }
+    }
+}
+
+/// The device has room for some of the demoted blocks a required hit maps, not all: the
+/// request is refused before any of them is promoted, and nothing is evicted, demoted or
+/// stripped to make room for it. A request that requires nothing is admitted on the
+/// shorter hit the device can take back.
+#[test]
+fn a_requirement_the_device_can_take_back_only_in_part_is_refused_untouched() {
+    for spec in host_tier_specs() {
+        let (h, q) = demoted_and_crowded(spec.clone());
+        let hit = h.eng.kv().lookup(&salt(1), &q, h.now);
+        assert!(hit < 36, "hit {hit}");
+        assert_refused_as_if_absent(
+            || demoted_and_crowded(spec.clone()).0,
+            requiring(3, q.clone(), 6, keyed(1), 36),
+        );
+        let (mut h, _) = demoted_and_crowded(spec.clone());
+        h.submit(request(3, q.clone(), SamplingParams::greedy(), 6, keyed(1)));
+        h.step();
+        assert_eq!(h.eng.cached_prompt_tokens(3), Some(hit));
+        h.now += 1;
+        h.run();
+        assert_eq!(
+            h.outputs[&3],
+            h.expected(&q, &SamplingParams::greedy(), 6, &[])
+        );
+    }
+}
+
+/// With a host tier, the lookup counts demoted blocks only as far as the device can take
+/// them back. When running sequences hold its whole pool, the hit admission would map
+/// is shorter than required, and the request is refused before anything is promoted.
+#[test]
+fn a_hit_the_device_cannot_take_back_is_refused_untouched() {
+    let spec = with_host_tier(small_spec(20), 64);
     let g = SamplingParams::greedy();
     // 74 tokens: 19 full-attention blocks, every one the device has, which demotes P.
     let big = TestRng(45).tokens(74, 32);
-    h.submit(request(1, big.clone(), g, 8, keyed(2)));
-    h.step();
-    h.now += 1;
-    assert!(h.eng.kv().tier_stats().demoted_entries > 0, "P was demoted");
-    assert_eq!(
-        h.eng.kv().free_blocks(0),
-        0,
-        "the full-attention pool is held"
-    );
-    h.submit(requiring(2, q, 6, keyed(1), 36));
-    h.run();
-    assert_eq!(h.finished[&2], FinishReason::CachedPrefixMissing);
-    assert!(h.outputs[&2].is_empty());
+    let build = || {
+        let Fixture { mut h, .. } = fixture(spec.clone(), manual_sweep());
+        h.submit(request(1, big.clone(), g, 8, keyed(2)));
+        h.step();
+        h.now += 1;
+        assert!(h.eng.kv().tier_stats().demoted_entries > 0, "P was demoted");
+        assert_eq!(
+            h.eng.kv().free_blocks(0),
+            0,
+            "the full-attention pool is held"
+        );
+        h
+    };
+    let q = fixture(spec.clone(), manual_sweep()).q;
+    let h = assert_refused_as_if_absent(build, requiring(2, q, 6, keyed(1), 36));
     assert_eq!(h.eng.stats().prefix_refusals, 1);
     // The big request runs on as it would alone (out of memory at its fourth token).
     let alone = {
@@ -397,8 +515,6 @@ fn a_hit_shortened_while_promoting_is_refused_and_released() {
         (h2.outputs[&1].clone(), h2.finished[&1])
     };
     assert_eq!((h.outputs[&1].clone(), h.finished[&1]), alone);
-    h.flush();
-    assert_eq!(h.eng.kv_keys_held(), 0);
 }
 
 // ---------------------------------------------------------------------------------------

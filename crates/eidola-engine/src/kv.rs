@@ -110,6 +110,11 @@
 //! or a key. Only the blocks a hit maps are promoted (a sliding group's window, every
 //! full-attention block); the rest stay on the host.
 //!
+//! - **What is promoted**: admission first decides, without changing anything, the longest
+//!   hit whose demoted blocks the device can take back (counting per pool the free blocks
+//!   and those reclaiming could free, the hit's own chain excepted), and promotes exactly
+//!   that hit's blocks. A lookup reports the same hit, so a request refused for a short
+//!   one, or a hit shortened for room, promotes, evicts and demotes nothing in vain.
 //! - **What is demoted**: under device pressure in a group, the least recently used
 //!   unreferenced entry holding a device block of that group whose blocks are all
 //!   encrypted on the device when the step begins (no encryption or decryption queued, no
@@ -822,22 +827,34 @@ impl KvManager {
         if self.policy.enabled {
             let (mut hashes, mut chain, expired) =
                 self.match_chain(&seq.lineage, tokens, seq.methods.as_ref(), Some(now));
+            let branch = legal_block(seq.methods.as_ref(), bs, chain.len() as u32);
+            // The hit is the one `lookup` reports, decided before anything changes: the
+            // longest whose demoted blocks the device can take back. Removing the expired
+            // subtree below only frees blocks, so its promotions still fit (the few it
+            // frees that reclaiming could not, such as a block a promotion earlier in the
+            // step lands in, are not counted: the hit can only come out shorter).
+            let covered = self.covered_hit(&chain, seq.methods.as_ref());
+            let mut m = self.mappable_hit(&chain, covered, seq.methods.as_ref());
             if let Some(eid) = expired {
                 self.remove_subtree(eid);
             }
-            let branch = legal_block(seq.methods.as_ref(), bs, chain.len() as u32);
-            let mut m = self.covered_hit(&chain, seq.methods.as_ref());
             if self.has_host_tier()
                 && let Some(&deepest) = chain.last()
             {
-                // Bring back to the device every demoted block the hit maps, shortening
-                // the hit while the device cannot take them. The chain is protected
-                // meanwhile, so nothing the promotions evict or demote is part of it.
+                // Bring back to the device every demoted block the hit maps. The chain is
+                // protected meanwhile, so nothing the promotions evict or demote is part
+                // of it.
                 self.protect(deepest);
-                while m > 0 && !self.promote_hit(&chain, m) {
-                    m -= 1;
-                    while m > 0 && !self.hit_at(&chain, m, seq.methods.as_ref()) {
+                let promoted = m == 0 || self.promote_hit(&chain, m);
+                debug_assert!(promoted, "the device takes back the hit it was counted for");
+                if !promoted {
+                    // Unreachable while the count is exact; were it not, the hit is
+                    // shortened while the device cannot take its blocks.
+                    while m > 0 && !self.promote_hit(&chain, m) {
                         m -= 1;
+                        while m > 0 && !self.hit_at(&chain, m, seq.methods.as_ref()) {
+                            m -= 1;
+                        }
                     }
                 }
                 self.unprotect(deepest);
@@ -906,12 +923,12 @@ impl KvManager {
         Some(cached)
     }
 
-    /// The prefix-cache hit [`KvManager::admit`] would find for `tokens` under `lineage`'s
-    /// salt, in positions, counting demoted blocks as present (admission promotes them,
-    /// and shortens its hit only if the device cannot take them). A pure lookup: no
-    /// expired entry is removed, no LRU position or retention point moves, and no block is
-    /// mapped, promoted, decrypted or computed, so a request refused for a short hit
-    /// leaves the cache exactly as it found it.
+    /// The prefix-cache hit [`KvManager::admit`] would map for `tokens` under `lineage`'s
+    /// salt, in positions, given a free slot: demoted blocks count as present only as far
+    /// as the device can take them back, which is exactly the hit admission promotes and
+    /// maps. A pure lookup: no expired entry is removed, no LRU position or retention point
+    /// moves, and no block is mapped, promoted, decrypted, evicted, demoted or computed, so
+    /// a request refused for a short hit leaves the cache exactly as it found it.
     pub fn lookup(&self, lineage: &Lineage, tokens: &[u32], now: Millis) -> u32 {
         self.lookup_with(lineage, tokens, None, now)
     }
@@ -928,7 +945,8 @@ impl KvManager {
             return 0;
         }
         let (_, chain, _) = self.match_chain(lineage, tokens, methods, Some(now));
-        self.covered_hit(&chain, methods) * self.block_size
+        let covered = self.covered_hit(&chain, methods);
+        self.mappable_hit(&chain, covered, methods) * self.block_size
     }
 
     /// Marks the snapshot the hit [`KvManager::lookup`] would find for `tokens` resumes
@@ -1022,6 +1040,113 @@ impl KvManager {
     /// boundary under its map, its windows (and snapshot) attached.
     fn hit_at(&self, chain: &[EntryId], m: u32, methods: Option<&MethodMap>) -> bool {
         methods.is_none_or(|map| map.is_legal(m * self.block_size)) && self.window_covered(chain, m)
+    }
+
+    /// The longest hit, in blocks, at or below the hit `m` along `chain` whose demoted
+    /// blocks the device can take back: the hit admission promotes and maps. Pure, and
+    /// decided per pool by counting, so no promotion is started for a hit that cannot
+    /// complete: a hit of `m` blocks needs, in each KV group, a device block for each
+    /// demoted block it maps ([`KvManager::promote_hit`]), and in the state pool one for a
+    /// demoted snapshot at `m - 1`; each pool has the blocks [`Self::device_room`] counts.
+    /// Making room in one pool never takes a block from another (a demotion or a drop
+    /// frees an entry's blocks in every pool), so each pool's count stands alone.
+    fn mappable_hit(&self, chain: &[EntryId], mut m: u32, methods: Option<&MethodMap>) -> u32 {
+        if !self.has_host_tier() || m == 0 {
+            return m;
+        }
+        let bs = self.block_size;
+        // Per KV group, the demoted blocks among the chain's first `i` entries.
+        let demoted: Vec<Vec<u32>> = (0..self.kv_groups)
+            .map(|g| {
+                let mut prefix = Vec::with_capacity(m as usize + 1);
+                prefix.push(0);
+                for &eid in &chain[..m as usize] {
+                    let n = prefix.last().copied().unwrap_or(0);
+                    prefix.push(n + u32::from(self.entries[&eid].host[g] != NULL_BLOCK));
+                }
+                prefix
+            })
+            .collect();
+        let snapshot = |m: u32| {
+            self.state
+                .is_some_and(|p| self.entries[&chain[m as usize - 1]].host[p] != NULL_STATE)
+        };
+        let any_snapshot = (1..=m).any(snapshot);
+        if !any_snapshot && demoted.iter().all(|d| d[m as usize] == 0) {
+            return m;
+        }
+        let room: Vec<u32> = demoted
+            .iter()
+            .enumerate()
+            .map(|(g, d)| self.device_room(g, chain, d[m as usize]))
+            .collect();
+        let state_room = any_snapshot
+            && self
+                .state
+                .is_some_and(|p| self.device_room(p, chain, 1) > 0);
+        let fits = |m: u32| {
+            (!snapshot(m) || state_room)
+                && (0..self.kv_groups).all(|g| {
+                    let lo = (self.attention[g].first_visible(m * bs) / bs) as usize;
+                    demoted[g][m as usize] - demoted[g][lo] <= room[g]
+                })
+        };
+        while m > 0 && !fits(m) {
+            m -= 1;
+            while m > 0 && !self.hit_at(chain, m, methods) {
+                m -= 1;
+            }
+        }
+        m
+    }
+
+    /// The device blocks of pool `g` an admission's promotions could obtain while
+    /// `chain` is protected, counted up to `cap`: what [`Self::alloc_block`] takes before
+    /// it gives up. In a KV group, the free blocks, then one per unreferenced entry
+    /// outside the chain holding an idle block of the group (reclaiming demotes or drops
+    /// one at a time), then, in a sliding group, the idle blocks no queued promotion lands
+    /// in of other entries ([`Self::strip_window`]). In the state pool, the free buffers
+    /// and the idle snapshots no promotion lands in of entries outside the chain
+    /// ([`Self::alloc_state`]). Walks the pool's blocks only when the free blocks and the
+    /// unreferenced entries fall short, as the allocation it stands for would.
+    fn device_room(&self, g: usize, chain: &[EntryId], cap: u32) -> u32 {
+        let pool = &self.pools[g];
+        let mut n = pool.free.len() as u32;
+        if n >= cap {
+            return cap;
+        }
+        let outside = |eid: EntryId| {
+            let e = &self.entries[&eid];
+            e.shield == 0 && chain.get(e.depth as usize) != Some(&eid)
+        };
+        let state = self.state == Some(g);
+        if !state {
+            for &(_, eid) in &self.dev_lru[g] {
+                if outside(eid) && pool.idle(self.entries[&eid].blocks[g]) {
+                    n += 1;
+                    if n >= cap {
+                        return cap;
+                    }
+                }
+            }
+            if self.attention[g] == AttentionKind::Full {
+                return n;
+            }
+        }
+        for b in 1..pool.refs.len() {
+            if !pool.idle(b as u32) || pool.landing[b] {
+                continue;
+            }
+            let eid = pool.holder[b];
+            // In a KV group, the unreferenced entries were counted above.
+            if (state || self.entries[&eid].users > 0) && outside(eid) {
+                n += 1;
+                if n >= cap {
+                    return cap;
+                }
+            }
+        }
+        n
     }
 
     /// Ensures blocks are mapped for positions `[0, upto)` in every group, evicting cache
@@ -3446,6 +3571,128 @@ mod tests {
                 assert!(kv.entries.values().all(|e| e.awaited == 0));
                 kv.check_invariants();
             }
+        }
+    }
+
+    /// A small cache in a state built the same way every time from `seed`: three
+    /// lineages' prompts sharing prefixes, prefilled in random chunks; most released (so
+    /// pressure demotes and promotes their entries), up to two left running and one
+    /// preempted when its pools ran dry, with the pending work taken at random points.
+    /// Returns the manager and each prompt with its lineage.
+    fn crowded(spec: &ModelSpec, seed: u64) -> (KvManager, Vec<(u8, Vec<u32>)>) {
+        let mut rng = seed;
+        let mut next = move |n: u64| {
+            rng = crate::sampling::mix64(rng.wrapping_add(0x9e37_79b9_7f4a_7c15));
+            rng % n
+        };
+        let bases: Vec<Vec<u32>> = (0..3)
+            .map(|_| (0..48).map(|_| next(32) as u32).collect())
+            .collect();
+        let mut kv = KvManager::new(spec, CachePolicy::default());
+        let mut prompts = Vec::new();
+        let mut running = 0;
+        for id in 1..=12u64 {
+            let l = next(3) as usize;
+            let len = 9 + next(36) as usize;
+            let mut tokens = bases[l][..len].to_vec();
+            if next(3) == 0 {
+                let at = next(len as u64) as usize;
+                tokens[at] = (tokens[at] + 1) % 32;
+            }
+            let now = id * 10;
+            let Some(mut done) = kv.admit(id, lineage(l as u8 + 1), true, &tokens, len as u32, now)
+            else {
+                break;
+            };
+            let mut ran = true;
+            while done < len as u32 {
+                let end = (done + 1 + next(8) as u32).min(len as u32);
+                if !kv.allocate(id, end) || !kv.reserve_state(id, end) {
+                    ran = false;
+                    break;
+                }
+                kv.commit(id, end, &tokens, now);
+                done = end;
+                if next(3) == 0 {
+                    kv.take_pending();
+                }
+            }
+            if !ran {
+                kv.release(id, Release::Preempt, now);
+            } else if running < 2 && next(3) == 0 {
+                running += 1;
+            } else {
+                kv.release(id, Release::Finish, now);
+            }
+            if next(2) == 0 {
+                kv.take_pending();
+            }
+            prompts.push((l as u8 + 1, tokens));
+        }
+        kv.check_invariants();
+        (kv, prompts)
+    }
+
+    /// With a host tier, the hit a lookup reports is exactly the one admission maps:
+    /// admission promotes it at its first attempt (`admit_with` asserts as much, so
+    /// nothing is promoted for a hit that is then shortened), and every longer hit the
+    /// chain holds is one the device cannot take back. Over random crowded caches with
+    /// sliding windows, with windows short enough that room comes from stripping them,
+    /// and with recurrent state.
+    #[test]
+    fn a_lookup_reports_exactly_the_hit_admission_promotes() {
+        use crate::mock::{qwen_like_spec, with_host_tier};
+        const NOW: Millis = 1000;
+        const PROBE: SeqId = 1000;
+        let specs = [
+            with_host_tier(mimo_like_spec(32, 4, 6, 10, 14, 8, 0), 24),
+            with_host_tier(small_windows(mimo_like_spec(32, 4, 6, 10, 20, 8, 0), 6), 24),
+            with_host_tier(qwen_like_spec(32, 4, 14, 4, 8, 0), 24),
+        ];
+        for spec in &specs {
+            assert_eq!(spec.validate(), Ok(()));
+            let bs = spec.block_size;
+            let (mut promoting, mut shortened, mut refused_longer) = (0, 0, 0);
+            for seed in 0..150 {
+                let (kv, prompts) = crowded(spec, seed);
+                for (l, tokens) in &prompts {
+                    let found = kv.lookup(&lineage(*l), tokens, NOW);
+                    let (_, chain, _) = kv.match_chain(&lineage(*l), tokens, None, Some(NOW));
+                    let covered = kv.covered_hit(&chain, None);
+                    let (mut fresh, _) = crowded(spec, seed);
+                    let before = fresh.tier.promoted_blocks;
+                    let len = tokens.len() as u32;
+                    assert_eq!(
+                        fresh.admit(PROBE, lineage(*l), true, tokens, len, NOW),
+                        Some(found),
+                        "seed {seed}"
+                    );
+                    fresh.check_invariants();
+                    promoting += u32::from(fresh.tier.promoted_blocks > before);
+                    if found < covered * bs {
+                        shortened += 1;
+                    }
+                    for m in found / bs + 1..=covered {
+                        if !kv.hit_at(&chain, m, None) {
+                            continue;
+                        }
+                        let (mut fresh, _) = crowded(spec, seed);
+                        let (_, chain, _) =
+                            fresh.match_chain(&lineage(*l), tokens, None, Some(NOW));
+                        fresh.protect(*chain.last().expect("a chain under a hit"));
+                        assert!(
+                            !fresh.promote_hit(&chain, m),
+                            "seed {seed}: a hit of {m} blocks fits, the lookup found {found}"
+                        );
+                        refused_longer += 1;
+                    }
+                }
+            }
+            // Not vacuous: hits were promoted, and some were shortened by the device.
+            assert!(
+                promoting > 20 && shortened > 5 && refused_longer > 5,
+                "promoting {promoting}, shortened {shortened}, longer {refused_longer}"
+            );
         }
     }
 

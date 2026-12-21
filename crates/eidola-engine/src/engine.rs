@@ -36,8 +36,9 @@
 //! never an input to a price. A request may instead *require* a cached prefix
 //! ([`Request::required_cached_tokens`]): at its first admission, before anything of it is
 //! computed, the engine looks up the hit it would get without changing the cache
-//! ([`KvManager::lookup`]) and refuses it ([`FinishReason::CachedPrefixMissing`]) if the
-//! hit is shorter. Re-admission after a preemption does not check again.
+//! ([`KvManager::lookup`]: with a host tier, only as much of it as the device can take
+//! back) and refuses it ([`FinishReason::CachedPrefixMissing`]) if the hit is shorter.
+//! Re-admission after a preemption does not check again.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -206,11 +207,15 @@ impl Default for SchedulerConfig {
 
 #[derive(Debug)]
 struct Sequence {
-    /// The request; its `cache` is moved into `lineage` and `keyed` at submission.
+    /// The request; at submission its `cache` is moved into `lineage` and `keyed`, and
+    /// its `prompt` into `tokens`.
     req: Request,
+    /// The length of the request's prompt.
+    prompt_len: u32,
     /// The request's lineage, dropped (its salt and key zeroed) when the request ends.
     lineage: Lineage,
     keyed: bool,
+    /// The prompt, then the tokens generated so far.
     tokens: Vec<u32>,
     generated: u32,
     arrival: u64,
@@ -546,15 +551,11 @@ impl<E: Executor> Engine<E> {
         let arrival = self.next_arrival;
         self.next_arrival += 1;
         let id = req.id;
-        let tokens = req.prompt.clone();
-        let methods = self.grid.map(|g| {
-            MethodMap::new(
-                g,
-                self.spec.block_size,
-                req.prompt.len() as u32,
-                &req.generated_spans,
-            )
-        });
+        let tokens = std::mem::take(&mut req.prompt);
+        let prompt_len = tokens.len() as u32;
+        let methods = self
+            .grid
+            .map(|g| MethodMap::new(g, self.spec.block_size, prompt_len, &req.generated_spans));
         let awaited = if keyed {
             self.kv
                 .await_snapshot_with(&lineage, &tokens, methods.as_ref())
@@ -565,6 +566,7 @@ impl<E: Executor> Engine<E> {
             id,
             Sequence {
                 req,
+                prompt_len,
                 lineage,
                 keyed,
                 tokens,
@@ -716,7 +718,9 @@ impl<E: Executor> Engine<E> {
                 };
                 let seq = &self.seqs[&id];
                 // A required prefix is checked once, at first admission, by a lookup that
-                // changes nothing: a request it refuses never touches the cache.
+                // changes nothing and reports the hit admission would map (with a host
+                // tier, no more than the device can take back): a request it refuses
+                // never touches the cache.
                 let required = match seq.cached_prompt_tokens {
                     None => seq.req.required_cached_tokens,
                     Some(_) => 0,
@@ -753,15 +757,19 @@ impl<E: Executor> Engine<E> {
                     seq.lineage.clone(),
                     seq.keyed,
                     &seq.tokens,
-                    seq.req.prompt.len() as u32,
+                    seq.prompt_len,
                     seq.methods.clone(),
                     now,
                 ) else {
                     break;
                 };
+                debug_assert!(
+                    required == 0 || hit == Some(cached),
+                    "admission mapped the hit the lookup reported"
+                );
                 if cached < required {
-                    // The hit was shortened while mapping it (the device could not take
-                    // the demoted blocks it needed back): give back what was mapped.
+                    // Unreachable while the lookup reports admission's hit; were it to
+                    // fall short, what was mapped is given back.
                     self.kv.release(id, Release::Finish, now);
                     events.push(self.refuse_prefix(arrival, id));
                     continue;
@@ -802,8 +810,7 @@ impl<E: Executor> Engine<E> {
                     seq.cached_prompt_tokens = Some(cached);
                     self.stats.admissions += 1;
                     self.stats.prefix_hit_tokens += u64::from(cached);
-                    self.stats.prefix_miss_tokens +=
-                        u64::from(seq.req.prompt.len() as u32 - cached);
+                    self.stats.prefix_miss_tokens += u64::from(seq.prompt_len - cached);
                 }
                 self.waiting.remove(&arrival);
                 self.running.insert(arrival, id);
