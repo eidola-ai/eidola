@@ -7,7 +7,12 @@
 //! one, and the reasoning and answer a client sends back are data. So a `length`
 //! ending is continuable only when what the model sampled comes back as the
 //! same added tokens: the decoder is fed token sequences here and its verdict
-//! compared with what the continued prompt really encodes to.
+//! compared with what the continued prompt really encodes to. The verdict is
+//! about text and control tokens only: ordinary tokens come back as the text's
+//! canonical encoding, which need not be the ids the model sampled.
+//!
+//! Text: the bytes the model sampled must be the text given out, so invalid
+//! UTF-8 anywhere in the output, shown as U+FFFD, is never continuable.
 
 mod common;
 
@@ -108,11 +113,11 @@ fn a_cut_is_continuable_only_if_its_added_tokens_are_the_templates() {
     ));
 }
 
-/// Where the verdict is true the continued prompt is the original prompt's
-/// tokens followed by exactly the tokens that were cut, control strings spelled
-/// in the text included.
+/// A model that sampled the canonical encoding of its output gets exactly those
+/// tokens back: the continued prompt is the original prompt's tokens followed by
+/// the tokens that were cut, control strings spelled in the text included.
 #[test]
-fn a_continuable_cut_comes_back_as_the_tokens_that_were_generated() {
+fn a_canonically_sampled_cut_comes_back_as_its_own_tokens() {
     let question = json!({"role": "user", "content": "q"});
     let original = prompt_ids(json!([question]), None);
     for (reasoning, content) in [
@@ -137,6 +142,136 @@ fn a_continuable_cut_comes_back_as_the_tokens_that_were_generated() {
         assert_eq!((r.as_str(), c.as_str()), (reasoning, content));
         assert!(exact, "{reasoning:?} {content:?}");
     }
+}
+
+/// **Continuable promises the same text and control tokens, not the same ids.**
+/// Ordinary tokens the model sampled one character at a time (`h`, `e`, `l`,
+/// `l`, `o`) are a continuable cut, and the continued prompt renders that text
+/// with the same `<think>` and `</think>` tokens, but encodes the text
+/// canonically (`hello`): fewer, different ids.
+#[test]
+fn a_continuable_cut_need_not_come_back_as_the_ids_sampled() {
+    let model = loaded();
+    let tokenizer = model.tokenizer();
+    let question = json!({"role": "user", "content": "q"});
+    let original = prompt_ids(json!([question]), None);
+    let generated = tokens(&[
+        "<think>", "h", "e", "l", "l", "o", "</think>", "w", "o", "r", "l", "d",
+    ]);
+    let (r, c, exact) = cut(&generated, None);
+    assert_eq!((r.as_str(), c.as_str()), ("hello", "world"));
+    assert!(exact, "a cut of ordinary tokens and the template's tags");
+
+    let continued = prompt_ids(
+        json!([question, {"role": "assistant", "reasoning_content": r, "content": c}]),
+        Some("content"),
+    );
+    assert!(continued.starts_with(&original));
+    let back = &continued[original.len()..];
+    // The same text, with the same control tokens in the same order.
+    assert_eq!(
+        tokenizer.decode(back, false).unwrap(),
+        tokenizer.decode(&generated, false).unwrap()
+    );
+    let controls = |ids: &[u32]| -> Vec<u32> {
+        ids.iter()
+            .copied()
+            .filter(|&id| tokenizer.is_added(id))
+            .collect()
+    };
+    assert_eq!(controls(back), controls(&generated));
+    assert_eq!(controls(back).len(), 2);
+    // Not the same ids: the text between the tags is encoded canonically.
+    assert_ne!(back, &generated[..]);
+    assert!(back.len() < generated.len(), "{back:?} vs {generated:?}");
+    assert_eq!(&back[1..2], tokenizer.encode("hello").unwrap().as_slice());
+}
+
+/// The pinned tokenizer's id for the single byte `b`.
+fn byte_token(b: u8) -> u32 {
+    let model = loaded();
+    let tokenizer = model.tokenizer();
+    (0..tokenizer.vocab_size() as u32)
+        .find(|&id| tokenizer.token_bytes(id) == Some(&[b][..]))
+        .unwrap()
+}
+
+/// [`cut`], fed to the decoder one token per engine event.
+fn cut_one_by_one(tokens: &[u32]) -> (String, String, bool) {
+    let mut decoder = Decoder::new(
+        loaded(),
+        OutputConfig::new(None, None),
+        Vec::new(),
+        "c".into(),
+    );
+    let (mut reasoning, mut content) = (String::new(), String::new());
+    for (i, &t) in tokens.iter().enumerate() {
+        let finish = (i + 1 == tokens.len()).then_some(EngineFinish::Length);
+        let step = decoder.push(&[t], finish).unwrap();
+        reasoning.push_str(&step.delta.reasoning_content);
+        content.push_str(&step.delta.content);
+        if finish.is_some() {
+            return (reasoning, content, step.continuable.unwrap());
+        }
+    }
+    unreachable!("a cut has tokens")
+}
+
+/// **Invalid UTF-8 anywhere in the output is never continuable**: given out as
+/// U+FFFD, it would come back as the bytes of U+FFFD, not the bytes sampled. The
+/// pinned tokenizer's single-byte tokens put a stray byte, a truncated sequence
+/// (one maximal subpart, one U+FFFD) or a lone continuation byte in the middle of
+/// otherwise continuable reasoning, then plenty of valid text; the verdict holds
+/// however the tokens arrive. A U+FFFD the tokens spell validly is text and stays
+/// continuable, and a special token skipped inside a character joins its bytes
+/// (not lossy) but is itself a token the text does not show.
+#[test]
+fn invalid_utf8_mid_stream_is_never_continuable() {
+    let think = tokens(&["<think>"]);
+    let after = tokens(&["weighing ", "the moon ", "and the tides"]);
+    let with = |middle: &[u32]| [&think[..], middle, &after[..]].concat();
+    let both = |ids: &[u32]| {
+        let whole = cut(ids, None);
+        assert_eq!(cut_one_by_one(ids), whole, "split invariant");
+        whole
+    };
+
+    let fffd = with(&[byte_token(0xEF), byte_token(0xBF), byte_token(0xBD)]);
+    let (r, c, exact) = both(&fffd);
+    assert_eq!(
+        (r.as_str(), c.as_str()),
+        ("\u{FFFD}weighing the moon and the tides", "")
+    );
+    assert!(exact, "a valid U+FFFD is text");
+
+    for (middle, shown) in [
+        (vec![byte_token(0xFF)], "\u{FFFD}"),
+        (vec![byte_token(0xE2), byte_token(0x82)], "\u{FFFD}"),
+        (vec![byte_token(0x80)], "\u{FFFD}"),
+        (
+            [vec![byte_token(0xE2), byte_token(0x82)], tokens(&["b"])].concat(),
+            "\u{FFFD}b",
+        ),
+    ] {
+        let (r, c, exact) = both(&with(&middle));
+        assert_eq!(
+            (r, c.as_str()),
+            (format!("{shown}weighing the moon and the tides"), ""),
+            "{middle:?}"
+        );
+        assert!(!exact, "{middle:?}");
+    }
+
+    let im_start = tokens(&["<|im_start|>"]);
+    let euro = [
+        vec![byte_token(0xE2)],
+        im_start,
+        vec![byte_token(0x82), byte_token(0xAC)],
+    ]
+    .concat();
+    let (r, _, exact) = both(&with(&euro));
+    assert_eq!(r, "€weighing the moon and the tides");
+    assert!(!exact, "a special token the text does not show");
 }
 
 /// The node's prompt for a conversation whose tool result spells a system turn

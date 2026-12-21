@@ -1057,7 +1057,7 @@ async fn max_tokens_ends_with_length() {
 
 /// A `length` ending says whether it can be continued exactly: the choice's
 /// `continuable` is the chat layer's verdict over the very tokens the engine
-/// generated (`OutputParser::resumes_exactly`, the decoder's lossy flush
+/// generated (`OutputParser::resumes_exactly`, the decoder's lossy UTF-8
 /// included), on both transports, and absent on any other ending.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
@@ -1078,10 +1078,10 @@ async fn a_length_ending_says_whether_it_can_be_continued_exactly() {
         for &t in &tokens {
             parser.push_text(&detok.push(model.tokenizer(), t).unwrap());
         }
-        if detok.pending_len() > 0 {
+        parser.push_text(&detok.finish());
+        if detok.is_lossy() {
             parser.mark_lossy();
         }
-        parser.push_text(&detok.finish());
         parser.finish(StopCause::MaxTokens);
         let expected = parser.resumes_exactly();
         assert_eq!(choice["continuable"], expected, "max {max}: {v}");
@@ -1113,10 +1113,10 @@ fn parser_verdict(tokens: &[u32], continuing: Option<&'static str>) -> bool {
     for &t in tokens {
         parser.push_text(&detok.push(model.tokenizer(), t).unwrap());
     }
-    if detok.pending_len() > 0 {
+    parser.push_text(&detok.finish());
+    if detok.is_lossy() {
         parser.mark_lossy();
     }
-    parser.push_text(&detok.finish());
     parser.finish(StopCause::MaxTokens);
     parser.resumes_exactly()
 }
@@ -1196,7 +1196,9 @@ async fn a_length_ending_at_the_context_window_is_not_continuable() {
 /// the same tokens cut by `max_completion_tokens` instead are continuable.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_length_ending_out_of_kv_memory_is_not_continuable() {
-    let base = continued("The answer so far", "a thought", json!(true));
+    // A conversation whose dev-model output up to the memory bound is valid UTF-8,
+    // so the chat layer alone would call the cut exact.
+    let base = continued("The answer so far", "a thought about it", json!(true));
     let prompt = continued_prompt_tokens(&base, "content");
     // The null block, the prompt's blocks, and two more.
     let blocks = (1 + prompt.len().div_ceil(16) + 2).to_string();

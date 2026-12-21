@@ -3,7 +3,8 @@
 //! `mimo_template_fixtures.rs` holds the continued render byte-exact to
 //! `transformers`. This holds it to what continuation is for: the continued
 //! prompt is the original request's prompt followed by what the model
-//! generated, as text and as tokens, so the engine's prefix cache can serve it
+//! generated, as text and (for generations sampled as their own canonical
+//! encoding, as here) as tokens, so the engine's prefix cache can serve it
 //! whole and the model reads exactly the sequence it would have kept reading;
 //! and the output of the continuation, parsed from where the prompt ended,
 //! joins the partial output into the same reasoning and answer an

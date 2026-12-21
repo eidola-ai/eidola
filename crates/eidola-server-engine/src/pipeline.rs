@@ -458,7 +458,8 @@ pub struct Step {
     /// A stop sequence matched: the caller must cancel the engine request.
     pub stopped_by_sequence: bool,
     /// On a `length` finish, whether the response can be continued exactly from what
-    /// it gave out (`OutputParser::resumes_exactly`); `None` on any other ending.
+    /// it gave out: the same text and control tokens
+    /// (`OutputParser::resumes_exactly_as_tokens`); `None` on any other ending.
     pub continuable: Option<bool>,
 }
 
@@ -657,6 +658,11 @@ impl TextReading {
                 .detok
                 .push(tokenizer, t)
                 .map_err(|_| ApiError::Internal("the engine produced an unknown token"))?;
+            if self.detok.is_lossy() {
+                // Invalid UTF-8 became U+FFFD: the text is not the bytes sampled,
+                // wherever in the stream that happened.
+                self.parser.mark_lossy();
+            }
             self.decoded += text.len();
             if self.skip_special_tokens && tokenizer.is_special(t) {
                 self.dropped_token = true;
@@ -679,11 +685,11 @@ impl TextReading {
         if let Some(f) = finish {
             let memory_bound = f == EngineFinish::KvExhausted;
             let cause = finish_cause(f)?;
-            if self.detok.pending_len() > 0 {
-                // The final character is incomplete and flushes lossily.
+            let rest = self.detok.finish();
+            if self.detok.is_lossy() {
+                // Lossy anywhere, a final character left incomplete included.
                 self.parser.mark_lossy();
             }
-            let rest = self.detok.finish();
             let (released, matched) = self.stop.push(&rest);
             append(&mut step.delta, self.parser.push_text(&released));
             let mut stop_held = false;
@@ -706,7 +712,8 @@ impl TextReading {
                 // of KV memory, not inside a held stop sequence, not after a sampled token the text
                 // does not show, and only where the chat layer says what it gave
                 // out renders the generated text, encodes to the added tokens the
-                // model sampled, and resumes its parse.
+                // model sampled, and resumes its parse. The ordinary tokens between
+                // them are not compared: their text comes back canonically encoded.
                 step.continuable = Some(
                     !window_bound
                         && !memory_bound
