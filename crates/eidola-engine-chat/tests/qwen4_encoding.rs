@@ -237,3 +237,34 @@ fn request_options() {
     }
     let _ = Json::Null;
 }
+
+/// A message that is one huge piece: every limit gives what the unlimited
+/// encoding implies (`None` at or below its length, the same ids above it),
+/// whether the piece is refused before merging or merged and cut off.
+#[test]
+fn huge_piece_limits_match_unlimited() {
+    let t = tokenizer();
+    for content in ["a".repeat(100_000), " ".repeat(100_000) + "x"] {
+        let messages = serde_json::json!([{"role": "user", "content": content}]).to_string();
+        let input = ChatInput::from_json(&messages, Some("[]")).unwrap();
+        let prompt = qwen4::encode(&input, &EncodeOptions::default()).unwrap();
+        let whole = t.encode_prompt(&prompt, usize::MAX).unwrap().unwrap();
+        let (spanned, spans) = t.encode_prompt_spans(&prompt, usize::MAX).unwrap().unwrap();
+        assert_eq!(spanned, whole);
+        let n = whole.len();
+        for limit in [0, 1, 2, 10, 100, 781, 782, 783, n / 2, n - 1, n] {
+            assert_eq!(t.encode_prompt(&prompt, limit).unwrap(), None, "{limit}");
+            assert_eq!(t.encode_prompt_spans(&prompt, limit).unwrap(), None);
+        }
+        for limit in [n + 1, n + 2] {
+            assert_eq!(
+                t.encode_prompt(&prompt, limit).unwrap(),
+                Some(whole.clone())
+            );
+            assert_eq!(
+                t.encode_prompt_spans(&prompt, limit).unwrap(),
+                Some((whole.clone(), spans.clone()))
+            );
+        }
+    }
+}
