@@ -783,7 +783,7 @@ impl Store {
     pub async fn check_schema(&self) -> Result<(), BillingError> {
         use tokio_postgres::error::SqlState;
 
-        crate::metrics::in_span(
+        eidola_telemetry::trace::in_span(
             tracing::info_span!("db.check_schema", otel.status_code = tracing::field::Empty),
             async {
                 let newest = self
