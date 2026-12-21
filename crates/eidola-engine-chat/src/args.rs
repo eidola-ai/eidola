@@ -18,17 +18,26 @@
 //!
 //! Concretely:
 //!
-//! 1. The declared type is the `type` of the parameter's property in the
-//!    tool's `parameters.properties` (or, when the schema has no top-level
-//!    `properties`, the first match among its `anyOf`/`oneOf`/`allOf`
-//!    branches). Type names are normalised: case-folded, `varchar(255)`
+//! 1. The declared type is resolved from the parameter's property schema,
+//!    following JSON Schema's composition ([`ToolSchemas::from_tools`]):
+//!    the tool's `parameters` contribute their `properties`, and every
+//!    `allOf` branch and local `$ref` beside them contributes its own (a
+//!    property defined in several places takes every definition); `anyOf` /
+//!    `oneOf` branches contribute the union of the definitions in the
+//!    branches that define it. A property schema's types are those of its
+//!    `type` (plus `null` with OpenAPI's `nullable: true`), narrowed by its
+//!    `allOf` branches and `$ref` and by the union of its `anyOf` / `oneOf`
+//!    branches. Type names are normalised: case-folded, `varchar(255)`
 //!    style parameters dropped, database aliases mapped (`text`, `uuid`,
 //!    `date`, … → `string`; `bigint`, `int32`, … → `integer`; `double`,
 //!    `float64`, … → `number`; `bool` → `boolean`; `list[...]`, `tuple`,
-//!    `set` → `array`; `dict[...]`, `map` → `object`). An array of types is
-//!    `string` if it contains `string`, else its first non-`null` entry.
-//!    Undeclared parameters, properties without a usable `type`, and
-//!    property schemas that are not objects are `string`.
+//!    `set` → `array`; `dict[...]`, `map` → `object`). A set of types is
+//!    `string` if it contains `string`, else its first non-`null` entry
+//!    (`null` if it has none), *nullable* when it also contains `null`. A
+//!    `$ref` that is not local, does not resolve, or leads back into itself
+//!    adds no type. Undeclared parameters, and schemas whose types are
+//!    unknown (no usable `type`, an `anyOf` / `oneOf` branch without one, or
+//!    conflicting definitions), are `string`.
 //! 2. A string-typed value is the text, verbatim — no unescaping, no
 //!    trimming; the words `null` and `None` stay strings.
 //! 3. Any other value is the text parsed as strict JSON when it is valid
@@ -40,6 +49,8 @@
 //!    `false` in any case for booleans, and `ast.literal_eval(text)` (tuples
 //!    become arrays) for anything else. These never apply to text the
 //!    template could have produced, so they cannot break the round trip.
+//!    For a nullable type the text `None` (Python's `str(None)`, which
+//!    Qwen3.5's template writes for `null`) is also `null`.
 //! 5. Otherwise the value is the text.
 //!
 //! The output is always a JSON object of finite values that parses back. A
@@ -61,7 +72,11 @@
 //! - a number written `4.0` becomes `4`;
 //! - it fails the whole request on valid schemas and outputs (a list-valued
 //!   `type`, a boolean property schema, `1e400`), and can emit the non-JSON
-//!   tokens `NaN` / `Infinity`.
+//!   tokens `NaN` / `Infinity`;
+//! - its typing reads only the first definition of a property: top-level
+//!   `properties` hide `allOf` siblings, composed property schemas
+//!   (`anyOf: [{"type": "integer"}, {"type": "null"}]`) and `$ref`s are
+//!   `string`, so an integer arrives as the string `"10"`.
 //!
 //! Every coercion above also makes the re-rendered history differ from what
 //! the model generated. That rule is kept as [`convert_parameter_sglang`]
@@ -97,14 +112,36 @@ pub enum ArgumentTyping {
 
 #[derive(Clone, Debug)]
 struct ToolEntry {
-    /// The declared type of each of `get_schema_properties(parameters)`.
-    types: HashMap<String, String>,
+    /// The declared type of each parameter under the rule (module docs).
+    types: HashMap<String, ParamType>,
+    /// The type SGLang declares for each of `get_schema_properties(parameters)`.
+    sglang_types: HashMap<String, String>,
+}
+
+/// A parameter's declared type under the rule: one type name, and whether
+/// `null` is also declared.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParamType {
+    name: String,
+    nullable: bool,
+}
+
+impl ParamType {
+    fn string() -> ParamType {
+        ParamType {
+            name: "string".to_string(),
+            nullable: false,
+        }
+    }
 }
 
 impl ToolSchemas {
     /// Indexes the request's `tools` array. Entries that are not
     /// `{"function": {"name": "...", ...}}` objects are ignored. Each declared
-    /// parameter's type is resolved here, once, in time linear in the schemas.
+    /// parameter's type is resolved here, once, in time linear in the schemas:
+    /// `$ref`s are followed within a work budget proportional to the tool's
+    /// schema and a nesting bound ([`MAX_SCHEMA_DEPTH`]); a tool whose
+    /// resolution exceeds either is typed as SGLang types it.
     pub fn from_tools(tools: &Json) -> ToolSchemas {
         let mut out = HashMap::new();
         for tool in tools.as_array().unwrap_or_default() {
@@ -117,11 +154,30 @@ impl ToolSchemas {
             if out.contains_key(name) {
                 continue;
             }
+            let mut sglang_types = HashMap::new();
             let mut types = HashMap::new();
             if let Some(parameters) = function.get("parameters") {
-                schema_property_types(parameters, &mut types);
+                schema_property_types(parameters, &mut sglang_types);
+                types = round_trip_types(parameters).unwrap_or_else(|| {
+                    sglang_types
+                        .iter()
+                        .map(|(k, name)| {
+                            let param = ParamType {
+                                name: name.clone(),
+                                nullable: false,
+                            };
+                            (k.clone(), param)
+                        })
+                        .collect()
+                });
             }
-            out.insert(name.to_string(), ToolEntry { types });
+            out.insert(
+                name.to_string(),
+                ToolEntry {
+                    types,
+                    sglang_types,
+                },
+            );
         }
         ToolSchemas {
             tools: out,
@@ -159,10 +215,14 @@ impl ToolSchemas {
     /// or nested as deep as [`json::MAX_DEPTH`] allows a whole text, degrades to the raw
     /// text.
     pub fn convert(&self, function: &str, param: &str, raw: &str) -> Json {
-        let t = self.param_type(function, param);
         let value = match self.typing {
-            ArgumentTyping::Sglang => convert_parameter_sglang(raw, &t),
-            ArgumentTyping::RoundTrip => convert_parameter_round_trip(raw, &t),
+            ArgumentTyping::Sglang => {
+                convert_parameter_sglang(raw, &self.param_type(function, param))
+            }
+            ArgumentTyping::RoundTrip => {
+                let t = self.round_trip_type(function, param);
+                convert_round_trip(raw, &t.name, t.nullable)
+            }
         };
         if value.is_finite() && value.depth() + 1 < json::MAX_DEPTH {
             value
@@ -180,14 +240,401 @@ impl ToolSchemas {
         self.tools.is_empty()
     }
 
-    /// The declared type of a parameter, resolved to one type name.
+    /// The declared type of a parameter under the selected rule, resolved to
+    /// one type name.
     pub fn param_type(&self, function: &str, param: &str) -> String {
+        match self.typing {
+            ArgumentTyping::RoundTrip => self.round_trip_type(function, param).name,
+            ArgumentTyping::Sglang => self
+                .tools
+                .get(function)
+                .and_then(|tool| tool.sglang_types.get(param))
+                .cloned()
+                .unwrap_or_else(|| "string".to_string()),
+        }
+    }
+
+    fn round_trip_type(&self, function: &str, param: &str) -> ParamType {
         self.tools
             .get(function)
             .and_then(|tool| tool.types.get(param))
             .cloned()
-            .unwrap_or_else(|| "string".to_string())
+            .unwrap_or_else(ParamType::string)
     }
+}
+
+/// How deep schema composition and `$ref`s may nest, together, while a
+/// tool's parameter types are resolved under the rule.
+pub const MAX_SCHEMA_DEPTH: usize = 64;
+
+/// The types a schema allows: `Any` when unknown or unconstrained, else the
+/// normalised type names, in order of declaration, without repeats.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Types {
+    Any,
+    Of(Vec<std::borrow::Cow<'static, str>>),
+}
+
+/// The parameter types of a tool under the rule (module docs), or `None`
+/// when resolving them exceeds the work budget or [`MAX_SCHEMA_DEPTH`].
+fn round_trip_types(parameters: &Json) -> Option<HashMap<String, ParamType>> {
+    let mut resolver = Resolver {
+        root: parameters,
+        budget: 8 * node_count(parameters) + 4096,
+        depth: 0,
+        expanding: Vec::new(),
+        exhausted: false,
+        indexes: HashMap::new(),
+        targets: HashMap::new(),
+        target_types: HashMap::new(),
+    };
+    let props = resolver.properties(parameters);
+    if resolver.exhausted {
+        return None;
+    }
+    Some(
+        props
+            .into_iter()
+            .map(|(name, types)| (name.to_string(), resolve(&types)))
+            .collect(),
+    )
+}
+
+/// The number of values in a JSON tree.
+fn node_count(value: &Json) -> usize {
+    1 + match value {
+        Json::Array(items) => items.iter().map(node_count).sum(),
+        Json::Object(members) => members.iter().map(|(_, v)| node_count(v)).sum(),
+        _ => 0,
+    }
+}
+
+/// One type name for a set of types: `string` if it has `string` (or is
+/// unknown), else its first non-`null` type, nullable when it has `null`.
+fn resolve(types: &Types) -> ParamType {
+    let Types::Of(list) = types else {
+        return ParamType::string();
+    };
+    if list.iter().any(|t| t == "string") {
+        return ParamType::string();
+    }
+    let nullable = list.iter().any(|t| t == "null");
+    match list.iter().find(|t| *t != "null") {
+        Some(name) => ParamType {
+            name: name.to_string(),
+            nullable,
+        },
+        None => ParamType {
+            name: "null".to_string(),
+            nullable: false,
+        },
+    }
+}
+
+/// Resolves the types of one tool's parameters. Every schema object visited
+/// spends its member count from `budget`, so `$ref`s that expand to more than
+/// a small multiple of the schema itself stop the resolution (`exhausted`),
+/// as does nesting deeper than [`MAX_SCHEMA_DEPTH`].
+struct Resolver<'a> {
+    /// The tool's `parameters`, which local `$ref`s point into.
+    root: &'a Json,
+    budget: usize,
+    depth: usize,
+    /// The targets of the `$ref`s being followed, to stop at a cycle.
+    expanding: Vec<*const Json>,
+    exhausted: bool,
+    /// Member lookup for the objects `$ref`s have walked through.
+    indexes: HashMap<*const Json, HashMap<&'a str, &'a Json>>,
+    /// Each `$ref` text met, and its target.
+    targets: HashMap<&'a str, Option<&'a Json>>,
+    /// The types of each `$ref` target resolved.
+    target_types: HashMap<*const Json, Types>,
+}
+
+impl<'a> Resolver<'a> {
+    fn spend(&mut self, units: usize) -> bool {
+        if self.exhausted || units > self.budget {
+            self.exhausted = true;
+            return false;
+        }
+        self.budget -= units;
+        true
+    }
+
+    /// `f` one level deeper; `None` past the depth bound or the budget.
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if self.depth >= MAX_SCHEMA_DEPTH || !self.spend(1) {
+            self.exhausted = true;
+            return None;
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        Some(out)
+    }
+
+    /// The target of `schema`'s `$ref` when it is local: `#` or a JSON
+    /// Pointer fragment into the tool's `parameters`.
+    fn target(&mut self, schema: &'a Json) -> Option<&'a Json> {
+        let reference = schema.get("$ref")?.as_str()?;
+        if let Some(target) = self.targets.get(reference) {
+            return *target;
+        }
+        let target = self.deref(reference);
+        self.targets.insert(reference, target);
+        target
+    }
+
+    fn deref(&mut self, reference: &str) -> Option<&'a Json> {
+        let pointer = reference.strip_prefix('#')?;
+        let mut node = self.root;
+        if pointer.is_empty() {
+            return Some(node);
+        }
+        if !self.spend(pointer.len()) {
+            return None;
+        }
+        for token in pointer.strip_prefix('/')?.split('/') {
+            let token = token.replace("~1", "/").replace("~0", "~");
+            node = match node {
+                Json::Object(members) => {
+                    let key = node as *const Json;
+                    if !self.indexes.contains_key(&key) {
+                        if !self.spend(members.len()) {
+                            return None;
+                        }
+                        let index = members.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                        self.indexes.insert(key, index);
+                    }
+                    *self.indexes.get(&key)?.get(token.as_str())?
+                }
+                Json::Array(items) => {
+                    let canonical = token == "0"
+                        || (!token.starts_with('0') && token.bytes().all(|b| b.is_ascii_digit()));
+                    if !canonical {
+                        return None;
+                    }
+                    items.get(token.parse::<usize>().ok()?)?
+                }
+                _ => return None,
+            };
+        }
+        Some(node)
+    }
+
+    /// `f` of a `$ref` target, one level deeper; `None` if the target is
+    /// already being followed (a cycle contributes nothing).
+    fn follow<T>(&mut self, target: &'a Json, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        let key = target as *const Json;
+        if self.expanding.contains(&key) {
+            return None;
+        }
+        self.expanding.push(key);
+        let out = self.nested(f);
+        self.expanding.pop();
+        out
+    }
+
+    /// The types of a `$ref` target, resolved once.
+    fn target_types(&mut self, target: &'a Json) -> Types {
+        let key = target as *const Json;
+        if let Some(types) = self.target_types.get(&key) {
+            let types = types.clone();
+            let len = match &types {
+                Types::Any => 1,
+                Types::Of(list) => list.len(),
+            };
+            return if self.spend(len) { types } else { Types::Any };
+        }
+        let Some(types) = self.follow(target, |s| s.types(target)) else {
+            return Types::Any;
+        };
+        self.target_types.insert(key, types.clone());
+        types
+    }
+
+    /// Both constraints: the types in each (an `integer` in one and a
+    /// `number` in the other is an `integer`), `Any` when none are.
+    fn intersect(&mut self, a: Types, b: Types) -> Types {
+        let (a, b) = match (a, b) {
+            (Types::Any, t) | (t, Types::Any) => return t,
+            (Types::Of(a), Types::Of(b)) => (a, b),
+        };
+        if !self.spend(a.len() + b.len()) {
+            return Types::Any;
+        }
+        let b: std::collections::HashSet<_> = b.into_iter().collect();
+        let mut out = Vec::new();
+        for t in a {
+            let kept = if b.contains(&t) || (t == "integer" && b.contains("number")) {
+                Some(t)
+            } else if t == "number" && b.contains("integer") {
+                Some(std::borrow::Cow::Borrowed("integer"))
+            } else {
+                None
+            };
+            if let Some(t) = kept
+                && !out.contains(&t)
+            {
+                out.push(t);
+            }
+        }
+        if out.is_empty() {
+            Types::Any
+        } else {
+            Types::Of(out)
+        }
+    }
+
+    /// Either constraint: `Any` if either is.
+    fn union(&mut self, a: Types, b: Types) -> Types {
+        let (Types::Of(mut a), Types::Of(b)) = (a, b) else {
+            return Types::Any;
+        };
+        if !self.spend(a.len() + b.len()) {
+            return Types::Any;
+        }
+        let mut seen: std::collections::HashSet<_> = a.iter().cloned().collect();
+        for t in b {
+            if seen.insert(t.clone()) {
+                a.push(t);
+            }
+        }
+        Types::Of(a)
+    }
+
+    /// The types a property schema allows.
+    fn types(&mut self, schema: &'a Json) -> Types {
+        let Json::Object(members) = schema else {
+            return Types::Any;
+        };
+        if !self.spend(members.len()) {
+            return Types::Any;
+        }
+        let mut acc = match schema.get("type") {
+            Some(Json::Str(t)) => Types::Of(vec![normalized(t)]),
+            Some(Json::Array(list)) => {
+                if !self.spend(list.len()) {
+                    return Types::Any;
+                }
+                let mut seen = std::collections::HashSet::new();
+                let mut out = Vec::new();
+                for t in list.iter().filter_map(Json::as_str) {
+                    let t = normalized(t);
+                    if seen.insert(t.clone()) {
+                        out.push(t);
+                    }
+                }
+                if out.is_empty() {
+                    Types::Any
+                } else {
+                    Types::Of(out)
+                }
+            }
+            _ => Types::Any,
+        };
+        if let (Some(Json::Bool(true)), Types::Of(list)) = (schema.get("nullable"), &mut acc)
+            && !list.iter().any(|t| t == "null")
+        {
+            list.push(std::borrow::Cow::Borrowed("null"));
+        }
+        if let Some(target) = self.target(schema) {
+            let t = self.target_types(target);
+            acc = self.intersect(acc, t);
+        }
+        if let Some(Json::Array(branches)) = schema.get("allOf") {
+            for branch in branches {
+                let t = self.nested(|s| s.types(branch)).unwrap_or(Types::Any);
+                acc = self.intersect(acc, t);
+            }
+        }
+        for keyword in ["anyOf", "oneOf"] {
+            let Some(Json::Array(branches)) = schema.get(keyword) else {
+                continue;
+            };
+            let mut either: Option<Types> = None;
+            for branch in branches {
+                let t = self.nested(|s| s.types(branch)).unwrap_or(Types::Any);
+                either = Some(match either {
+                    None => t,
+                    Some(e) => self.union(e, t),
+                });
+            }
+            if let Some(either) = either {
+                acc = self.intersect(acc, either);
+            }
+        }
+        acc
+    }
+
+    /// The types of the properties an object schema declares (module docs,
+    /// rule 1).
+    fn properties(&mut self, schema: &'a Json) -> HashMap<&'a str, Types> {
+        let mut acc = HashMap::new();
+        let Json::Object(members) = schema else {
+            return acc;
+        };
+        if !self.spend(members.len()) {
+            return acc;
+        }
+        if let Some(Json::Object(props)) = schema.get("properties") {
+            for (name, property) in props {
+                let t = self.nested(|s| s.types(property)).unwrap_or(Types::Any);
+                self.constrain(&mut acc, name, t);
+            }
+        }
+        if let Some(target) = self.target(schema) {
+            for (name, t) in self
+                .follow(target, |s| s.properties(target))
+                .unwrap_or_default()
+            {
+                self.constrain(&mut acc, name, t);
+            }
+        }
+        if let Some(Json::Array(branches)) = schema.get("allOf") {
+            for branch in branches {
+                for (name, t) in self.nested(|s| s.properties(branch)).unwrap_or_default() {
+                    self.constrain(&mut acc, name, t);
+                }
+            }
+        }
+        for keyword in ["anyOf", "oneOf"] {
+            let Some(Json::Array(branches)) = schema.get(keyword) else {
+                continue;
+            };
+            let mut either: HashMap<&'a str, Types> = HashMap::new();
+            for branch in branches {
+                for (name, t) in self.nested(|s| s.properties(branch)).unwrap_or_default() {
+                    let t = match either.remove(name) {
+                        Some(e) => self.union(e, t),
+                        None => t,
+                    };
+                    either.insert(name, t);
+                }
+            }
+            for (name, t) in either {
+                self.constrain(&mut acc, name, t);
+            }
+        }
+        acc
+    }
+
+    /// Adds a definition of `name` to those already in `acc`.
+    fn constrain(&mut self, acc: &mut HashMap<&'a str, Types>, name: &'a str, t: Types) {
+        let t = match acc.remove(name) {
+            Some(previous) => self.intersect(previous, t),
+            None => t,
+        };
+        acc.insert(name, t);
+    }
+}
+
+/// [`normalize_type_name`], borrowing the standard names.
+fn normalized(raw: &str) -> std::borrow::Cow<'static, str> {
+    if let Some(t) = STANDARD_TYPES.iter().find(|t| **t == raw) {
+        return std::borrow::Cow::Borrowed(t);
+    }
+    std::borrow::Cow::Owned(normalize_type_name(raw))
 }
 
 /// SGLang's `get_schema_properties`, each property resolved to its declared
@@ -386,6 +833,12 @@ pub fn convert_parameter_sglang(raw: &str, param_type: &str) -> Json {
 /// Converts one parameter's raw text by its declared type: the rule (module
 /// docs).
 pub fn convert_parameter_round_trip(raw: &str, param_type: &str) -> Json {
+    convert_round_trip(raw, param_type, false)
+}
+
+/// [`convert_parameter_round_trip`], with `None` read as `null` for a
+/// nullable type.
+fn convert_round_trip(raw: &str, param_type: &str, nullable: bool) -> Json {
     let text = || Json::Str(raw.to_string());
     let t = param_type;
     if STRING_TYPES.contains(&t) {
@@ -395,6 +848,9 @@ pub fn convert_parameter_round_trip(raw: &str, param_type: &str) -> Json {
     // through to the typed fallbacks, which refuse non-finite values too.
     if let Ok(parsed) = json::parse_strict(raw) {
         return parsed;
+    }
+    if nullable && raw == "None" {
+        return Json::Null;
     }
     if starts_with_any(t, INT_PREFIXES) {
         return pysem::py_int(raw).map(Json::Int).unwrap_or_else(|_| text());
@@ -581,16 +1037,322 @@ mod tests {
                {"type":"function","function":{"name":"u","parameters":{"anyOf":[{"properties":{"x":{"type":"boolean"}}}]}}}]"#,
         )
         .unwrap();
-        let schemas = ToolSchemas::from_tools(&tools);
-        assert_eq!(schemas.param_type("f", "a"), "integer");
-        assert_eq!(schemas.param_type("f", "b"), "number");
-        assert_eq!(schemas.param_type("f", "c"), "string");
-        assert_eq!(schemas.param_type("f", "d"), "string");
-        assert_eq!(schemas.param_type("f", "e"), "string");
-        assert_eq!(schemas.param_type("f", "g"), "integer");
-        assert_eq!(schemas.param_type("f", "zzz"), "string");
-        assert_eq!(schemas.param_type("u", "x"), "boolean");
-        assert_eq!(schemas.param_type("nope", "x"), "string");
+        for typing in [ArgumentTyping::RoundTrip, ArgumentTyping::Sglang] {
+            let schemas = ToolSchemas::from_tools(&tools).with_typing(typing);
+            assert_eq!(schemas.param_type("f", "a"), "integer");
+            assert_eq!(schemas.param_type("f", "b"), "number");
+            assert_eq!(schemas.param_type("f", "c"), "string");
+            assert_eq!(schemas.param_type("f", "d"), "string");
+            assert_eq!(schemas.param_type("f", "g"), "integer");
+            assert_eq!(schemas.param_type("f", "zzz"), "string");
+            assert_eq!(schemas.param_type("u", "x"), "boolean");
+            assert_eq!(schemas.param_type("nope", "x"), "string");
+        }
+        // SGLang reads only a property's own `type`.
+        let sglang = ToolSchemas::from_tools(&tools).with_typing(ArgumentTyping::Sglang);
+        assert_eq!(sglang.param_type("f", "e"), "string");
+        assert_eq!(
+            ToolSchemas::from_tools(&tools).param_type("f", "e"),
+            "integer"
+        );
+    }
+
+    fn one_tool(parameters: &str) -> ToolSchemas {
+        ToolSchemas::from_tools(
+            &json::parse(&format!(
+                r#"[{{"function":{{"name":"f","parameters":{parameters}}}}}]"#
+            ))
+            .unwrap(),
+        )
+    }
+
+    /// `(name, nullable)` of each parameter under the rule.
+    fn typed(schemas: &ToolSchemas, param: &str) -> (String, bool) {
+        let t = schemas.round_trip_type("f", param);
+        (t.name, t.nullable)
+    }
+
+    /// The converted value of `raw`, as JSON text.
+    fn converted(schemas: &ToolSchemas, param: &str, raw: &str) -> String {
+        json::dumps_default(&schemas.convert("f", param, raw))
+    }
+
+    /// A type with `null` beside one other type is that type, nullable, however it is
+    /// spelled; with a string, untyped or second non-null branch it is not narrowed.
+    #[test]
+    fn nullable_types_resolve_to_their_one_type() {
+        let schemas = one_tool(
+            r##"{"type":"object","properties":{
+                "any_of":{"anyOf":[{"type":"integer"},{"type":"null"}],"default":null},
+                "one_of":{"oneOf":[{"type":"null"},{"type":"number"}]},
+                "listed":{"type":["integer","null"]},
+                "openapi":{"type":"integer","nullable":true},
+                "nested":{"anyOf":[{"anyOf":[{"type":"boolean"}]},{"type":"null"}]},
+                "only_null":{"anyOf":[{"type":"null"}]},
+                "plain":{"type":"integer"},
+                "str_or_null":{"anyOf":[{"type":"string"},{"type":"null"}]},
+                "int_or_str":{"anyOf":[{"type":"integer"},{"type":"string"}]},
+                "int_or_untyped":{"anyOf":[{"type":"integer"},{"description":"anything"}]},
+                "int_or_bool":{"anyOf":[{"type":"integer"},{"type":"boolean"}]},
+                "empty_any_of":{"type":"integer","anyOf":[]},
+                "text_alias":{"anyOf":[{"type":"VARCHAR(8)"},{"type":"null"}]}
+            }}"##,
+        );
+        for (param, expected) in [
+            ("any_of", ("integer", true)),
+            ("one_of", ("number", true)),
+            ("listed", ("integer", true)),
+            ("openapi", ("integer", true)),
+            ("nested", ("boolean", true)),
+            ("only_null", ("null", false)),
+            ("plain", ("integer", false)),
+            ("str_or_null", ("string", false)),
+            ("int_or_str", ("string", false)),
+            ("int_or_untyped", ("string", false)),
+            ("int_or_bool", ("integer", false)),
+            ("empty_any_of", ("integer", false)),
+            ("text_alias", ("string", false)),
+        ] {
+            assert_eq!(
+                typed(&schemas, param),
+                (expected.0.to_string(), expected.1),
+                "{param}"
+            );
+        }
+        for (param, raw, expected) in [
+            ("any_of", "10", "10"),
+            ("any_of", "null", "null"),
+            ("any_of", "None", "null"),
+            ("any_of", " 12 ", "12"),
+            ("any_of", "ten", "\"ten\""),
+            ("any_of", "none", "\"none\""),
+            ("any_of", " None", "\" None\""),
+            ("listed", "None", "null"),
+            ("listed", "7", "7"),
+            ("openapi", "None", "null"),
+            ("one_of", "2.5", "2.5"),
+            ("nested", "True", "true"),
+            ("nested", "None", "null"),
+            ("only_null", "None", "null"),
+            // Not nullable: `None` is not a spelling of an integer.
+            ("plain", "None", "\"None\""),
+            // Genuine strings and ambiguous unions keep the text.
+            ("str_or_null", "None", "\"None\""),
+            ("str_or_null", "null", "\"null\""),
+            ("str_or_null", "10", "\"10\""),
+            ("int_or_str", "10", "\"10\""),
+            ("int_or_untyped", "10", "\"10\""),
+            ("text_alias", "None", "\"None\""),
+            ("int_or_bool", "true", "true"),
+            ("int_or_bool", "10", "10"),
+        ] {
+            assert_eq!(converted(&schemas, param, raw), expected, "{param} {raw:?}");
+        }
+        // SGLang's typing and conversion are unchanged.
+        let sglang = schemas.clone().with_typing(ArgumentTyping::Sglang);
+        assert_eq!(sglang.param_type("f", "any_of"), "string");
+        assert_eq!(sglang.convert("f", "any_of", "10"), Json::Str("10".into()));
+        assert_eq!(sglang.param_type("f", "listed"), "integer");
+        assert_eq!(
+            sglang.convert("f", "listed", "None"),
+            Json::Str("None".into())
+        );
+    }
+
+    /// `allOf` branches and `$ref`s beside `properties` declare properties too,
+    /// and a property defined in several places takes every definition.
+    #[test]
+    fn composed_properties_are_all_declared() {
+        let schemas = one_tool(
+            r##"{"type":"object",
+                "properties":{"a":{"type":"string"},"shared":{"description":"x"},"clash":{"type":"string"},
+                    "num":{"type":"number"}},
+                "allOf":[
+                    {"properties":{"b":{"type":"integer"},"shared":{"type":"integer"},"clash":{"type":"integer"},
+                        "num":{"type":"integer"}}},
+                    {"$ref":"#/$defs/More"}
+                ],
+                "anyOf":[
+                    {"properties":{"kind":{"const":"x"},"x":{"type":"integer"},"either":{"type":"integer"}}},
+                    {"properties":{"y":{"type":"boolean"},"either":{"type":"string"}}}
+                ],
+                "$defs":{"More":{"properties":{"c":{"type":"boolean"}},"allOf":[{"$ref":"#/$defs/Base"}]},
+                    "Base":{"properties":{"d":{"type":"array"}}}}}"##,
+        );
+        for (param, expected) in [
+            ("a", "string"),
+            ("b", "integer"),
+            ("c", "boolean"),
+            ("d", "array"),
+            ("shared", "integer"),
+            ("clash", "string"),
+            ("num", "integer"),
+            ("kind", "string"),
+            ("x", "integer"),
+            ("y", "boolean"),
+            ("either", "string"),
+        ] {
+            assert_eq!(schemas.param_type("f", param), expected, "{param}");
+        }
+        assert_eq!(converted(&schemas, "b", "10"), "10");
+        assert_eq!(converted(&schemas, "clash", "10"), "\"10\"");
+        assert_eq!(converted(&schemas, "either", "10"), "\"10\"");
+        let sglang = schemas.clone().with_typing(ArgumentTyping::Sglang);
+        for param in ["b", "c", "d", "x", "y"] {
+            assert_eq!(sglang.param_type("f", param), "string", "{param}");
+        }
+
+        // The whole parameters object behind a `$ref`.
+        let schemas = one_tool(
+            r##"{"$ref":"#/$defs/Args","$defs":{"Args":{"type":"object","properties":{"n":{"type":"integer"}}}}}"##,
+        );
+        assert_eq!(schemas.param_type("f", "n"), "integer");
+    }
+
+    /// Local `$ref`s resolve by JSON Pointer within the tool's `parameters`; any other
+    /// reference, a missing target, or a cycle adds no type.
+    #[test]
+    fn local_refs_resolve_and_others_add_nothing() {
+        let schemas = one_tool(
+            r##"{"type":"object","properties":{
+                "count":{"anyOf":[{"$ref":"#/$defs/Count"},{"type":"null"}]},
+                "described":{"$ref":"#/$defs/Count","description":"siblings apply too"},
+                "chained":{"$ref":"#/$defs/Alias"},
+                "escaped":{"$ref":"#/$defs/a~1b~0c"},
+                "indexed":{"$ref":"#/$defs/Pair/prefixItems/1"},
+                "leading_zero":{"$ref":"#/$defs/Pair/prefixItems/01"},
+                "narrowed":{"type":"number","$ref":"#/$defs/Count"},
+                "missing":{"$ref":"#/$defs/Nope"},
+                "remote":{"$ref":"https://example.com/schema.json#/$defs/Count"},
+                "relative":{"$ref":"other.json"},
+                "typed_remote":{"type":"integer","$ref":"https://example.com/s.json"},
+                "self_union":{"$ref":"#/$defs/Loop"},
+                "self_typed":{"$ref":"#/$defs/Typed"},
+                "mutual":{"$ref":"#/$defs/Ping"},
+                "root":{"$ref":"#"}
+            },
+            "$defs":{
+                "Count":{"type":"integer","minimum":0},
+                "Alias":{"allOf":[{"$ref":"#/$defs/Count"}]},
+                "a/b~c":{"type":"boolean"},
+                "Pair":{"prefixItems":[{"type":"string"},{"type":"number"}]},
+                "Loop":{"anyOf":[{"type":"integer"},{"$ref":"#/$defs/Loop"}]},
+                "Typed":{"type":"integer","allOf":[{"$ref":"#/$defs/Typed"}]},
+                "Ping":{"type":["integer","null"],"allOf":[{"$ref":"#/$defs/Pong"}]},
+                "Pong":{"allOf":[{"$ref":"#/$defs/Ping"}]}
+            }}"##,
+        );
+        for (param, expected) in [
+            ("count", ("integer", true)),
+            ("described", ("integer", false)),
+            ("chained", ("integer", false)),
+            ("escaped", ("boolean", false)),
+            ("indexed", ("number", false)),
+            ("leading_zero", ("string", false)),
+            ("narrowed", ("integer", false)),
+            ("missing", ("string", false)),
+            ("remote", ("string", false)),
+            ("relative", ("string", false)),
+            ("typed_remote", ("integer", false)),
+            ("self_union", ("string", false)),
+            ("self_typed", ("integer", false)),
+            ("mutual", ("integer", true)),
+            ("root", ("object", false)),
+        ] {
+            assert_eq!(
+                typed(&schemas, param),
+                (expected.0.to_string(), expected.1),
+                "{param}"
+            );
+        }
+        assert_eq!(converted(&schemas, "count", "None"), "null");
+        assert_eq!(converted(&schemas, "count", "3"), "3");
+        assert_eq!(converted(&schemas, "missing", "3"), "\"3\"");
+    }
+
+    /// `$ref`s that expand past the budget, or nest past [`MAX_SCHEMA_DEPTH`], end
+    /// the tool's resolution in a moment, and the tool is typed as SGLang types it.
+    #[test]
+    fn ref_expansion_is_bounded() {
+        // Deep enough to double past any budget, shallow enough for the depth bound.
+        const LEVELS: usize = 25;
+        let defs = |levels: usize, make: &dyn Fn(usize) -> String| -> String {
+            (0..levels)
+                .map(|i| format!(r##""D{i}":{}"##, make(i)))
+                .chain(std::iter::once(format!(
+                    r##""D{levels}":{{"type":"integer","properties":{{"deep":{{"type":"integer"}}}}}}"##
+                )))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        // Each definition refers to the next twice: 2^60 expansions unbounded.
+        let doubling = defs(LEVELS, &|i| {
+            let next = i + 1;
+            format!(r##"{{"allOf":[{{"$ref":"#/$defs/D{next}"}},{{"$ref":"#/$defs/D{next}"}}]}}"##)
+        });
+        let doubling_union = defs(LEVELS, &|i| {
+            let next = i + 1;
+            format!(r##"{{"anyOf":[{{"$ref":"#/$defs/D{next}"}},{{"$ref":"#/$defs/D{next}"}}]}}"##)
+        });
+        let started = std::time::Instant::now();
+
+        // Property types are resolved once per target: linear, and resolved.
+        let schemas = one_tool(&format!(
+            r##"{{"properties":{{"n":{{"$ref":"#/$defs/D0"}},"m":{{"$ref":"#/$defs/D0"}}}},"$defs":{{{doubling_union}}}}}"##
+        ));
+        assert_eq!(typed(&schemas, "n"), ("integer".to_string(), false));
+        assert_eq!(typed(&schemas, "m"), ("integer".to_string(), false));
+
+        // Properties behind refs expand per use, until the budget ends it.
+        let schemas = one_tool(&format!(
+            r##"{{"properties":{{"n":{{"type":"integer"}},"o":{{"anyOf":[{{"type":"integer"}},{{"type":"null"}}]}}}},
+                "allOf":[{{"$ref":"#/$defs/D0"}}],"$defs":{{{doubling}}}}}"##
+        ));
+        assert_eq!(typed(&schemas, "n"), ("integer".to_string(), false));
+        assert_eq!(typed(&schemas, "o"), ("string".to_string(), false));
+        assert_eq!(typed(&schemas, "deep"), ("string".to_string(), false));
+
+        // A chain longer than the depth bound.
+        let chain = defs(100, &|i| format!(r##"{{"$ref":"#/$defs/D{}"}}"##, i + 1));
+        let schemas = one_tool(&format!(
+            r##"{{"properties":{{"n":{{"type":"integer"}},"c":{{"$ref":"#/$defs/D0"}}}},"$defs":{{{chain}}}}}"##
+        ));
+        assert_eq!(typed(&schemas, "n"), ("integer".to_string(), false));
+        assert_eq!(typed(&schemas, "c"), ("string".to_string(), false));
+        // Within the bound the same chain resolves.
+        let schemas = one_tool(&format!(
+            r##"{{"properties":{{"c":{{"$ref":"#/$defs/D50"}}}},"$defs":{{{chain}}}}}"##
+        ));
+        assert_eq!(typed(&schemas, "c"), ("integer".to_string(), false));
+
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(3), "{elapsed:?}");
+    }
+
+    /// Many properties sharing a few definitions stay within the budget.
+    #[test]
+    fn shared_definitions_resolve_within_budget() {
+        const PROPERTIES: usize = 5_000;
+        let members: Vec<String> = (0..PROPERTIES)
+            .map(|i| {
+                format!(
+                    r##""p{i}":{{"anyOf":[{{"$ref":"#/$defs/Id"}},{{"type":"null"}}],"description":"d"}}"##
+                )
+            })
+            .collect();
+        let schemas = one_tool(&format!(
+            r##"{{"properties":{{{}}},"allOf":[{{"$ref":"#/$defs/Base"}},{{"$ref":"#/$defs/Base"}}],
+                "$defs":{{"Id":{{"allOf":[{{"$ref":"#/$defs/Int"}}],"title":"Id"}},"Int":{{"type":"integer"}},
+                    "Base":{{"properties":{{"base":{{"$ref":"#/$defs/Id"}}}}}}}}}}"##,
+            members.join(",")
+        ));
+        for i in (0..PROPERTIES).step_by(499) {
+            assert_eq!(
+                typed(&schemas, &format!("p{i}")),
+                ("integer".to_string(), true)
+            );
+        }
+        assert_eq!(typed(&schemas, "base"), ("integer".to_string(), false));
     }
 
     /// `get_schema_properties` and the type resolution as SGLang writes them: the
@@ -734,7 +1496,7 @@ mod tests {
                     })
                     .collect(),
             );
-            let index = ToolSchemas::from_tools(&tools);
+            let index = ToolSchemas::from_tools(&tools).with_typing(ArgumentTyping::Sglang);
             for function in ["f", "g", "h"] {
                 for param in ["a", "b", "c", "d", "e"] {
                     proptest::prop_assert_eq!(
