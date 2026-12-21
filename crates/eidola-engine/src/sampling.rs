@@ -365,14 +365,27 @@ pub fn processed_probs(logits: Logits<'_>, params: &SamplingParams) -> Vec<f64> 
     if !filtering {
         return p;
     }
+    let top_k_clips = params.top_k > 0 && (params.top_k as usize) < n;
+    let top_p_active = params.top_p < 1.0;
+    let min_p_active = params.min_p > 0.0;
+    if !top_k_clips && !top_p_active {
+        if !min_p_active {
+            let mass = pinned_sum(&p);
+            for v in &mut p {
+                *v /= mass;
+            }
+            return p;
+        }
+        return apply_min_p_in_place(p, params.min_p);
+    }
     // The filters keep a prefix of the rank order, and read the order only as far as
     // the prefix they settle on, so it is ranked only that far (`Ranks`).
     let mut ranks = Ranks::new(&p);
     let mut keep = n;
-    if params.top_k > 0 {
-        keep = keep.min(params.top_k as usize);
+    if top_k_clips {
+        keep = params.top_k as usize;
     }
-    if params.top_p < 1.0 {
+    if top_p_active {
         let mass = if keep == n {
             pinned_sum(&p)
         } else {
@@ -406,7 +419,7 @@ pub fn processed_probs(logits: Logits<'_>, params: &SamplingParams) -> Vec<f64> 
         }
         keep = lo.max(1);
     }
-    if params.min_p > 0.0 {
+    if min_p_active {
         let floor = params.min_p as f64 * p[ranks.at(0)];
         let mut cut = 0;
         while cut < keep && p[ranks.at(cut)] >= floor {
@@ -416,7 +429,11 @@ pub fn processed_probs(logits: Logits<'_>, params: &SamplingParams) -> Vec<f64> 
     }
     if keep == n {
         let mass = pinned_sum(&p);
-        return p.iter().map(|v| v / mass).collect();
+        drop(ranks);
+        for v in &mut p {
+            *v /= mass;
+        }
+        return p;
     }
     let mut out = vec![0.0f64; n];
     let mass = ranks.mass(keep);
@@ -424,6 +441,50 @@ pub fn processed_probs(logits: Logits<'_>, params: &SamplingParams) -> Vec<f64> 
         out[i] = p[i] / mass;
     }
     out
+}
+
+/// Applies `min_p` filtering (`min_p` in `(0, 1]`) and pinned renormalization to a
+/// softmax row in place, without allocating [`Ranks`] or a second vector.
+///
+/// Matches the rank-order definition bit for bit: `best` is rank 0 (maximum under
+/// `f64::total_cmp`, ties to the lowest id). Every valid softmax row has finite
+/// non-negative entries with `p[best] > 0`, so `p[best] >= floor > 0` and the kept rank
+/// prefix is `{ i : p[i] >= floor }`, summed in [`SUM_CHUNK`] vocabulary order. For
+/// exceptional rows where `!(p[best] >= floor)` (e.g. NaN), the rank-order cut is 0 and
+/// `keep = cut.max(1)` retains only `best`.
+fn apply_min_p_in_place(mut p: Vec<f64>, min_p: f32) -> Vec<f64> {
+    let mut best = 0usize;
+    for i in 1..p.len() {
+        if p[i].total_cmp(&p[best]).is_gt() {
+            best = i;
+        }
+    }
+    let floor = min_p as f64 * p[best];
+    if p[best] >= floor {
+        let mut mass = 0.0;
+        for chunk in p.chunks_mut(SUM_CHUNK) {
+            let mut s = 0.0;
+            for v in chunk {
+                if *v >= floor {
+                    s += *v;
+                } else {
+                    *v = 0.0;
+                }
+            }
+            mass += s;
+        }
+        for v in &mut p {
+            if *v > 0.0 {
+                *v /= mass;
+            }
+        }
+        return p;
+    }
+    let mass = 0.0 + (0.0 + p[best]);
+    let val = p[best] / mass;
+    p.fill(0.0);
+    p[best] = val;
+    p
 }
 
 /// Ranks ranked at first, when a filter reads the order.
@@ -718,6 +779,274 @@ mod tests {
             out[i] = p[i] / mass;
         }
         out
+    }
+
+    /// Prior `Ranks`-based path before fast-pathing no-op `top_k`, `min_p`-only, and
+    /// in-place `keep == n` renormalization.
+    fn processed_probs_prior_ranks(logits: Logits<'_>, params: &SamplingParams) -> Vec<f64> {
+        let n = logits.len();
+        let mut p = vec![0.0f64; n];
+        if params.is_greedy() {
+            p[argmax(logits) as usize] = 1.0;
+            return p;
+        }
+        let logits = logits.as_slice();
+        let t = params.temperature as f64;
+        let max = logits
+            .iter()
+            .fold(f64::NEG_INFINITY, |m, &v| m.max(v as f64 / t));
+        for (pi, &l) in p.iter_mut().zip(logits) {
+            *pi = det_exp((l as f64 / t) - max);
+        }
+        let sum = pinned_sum(&p);
+        for pi in &mut p {
+            *pi /= sum;
+        }
+        if !(params.top_k > 0 || params.top_p < 1.0 || params.min_p > 0.0) {
+            return p;
+        }
+        let mut ranks = Ranks::new(&p);
+        let mut keep = n;
+        if params.top_k > 0 {
+            keep = keep.min(params.top_k as usize);
+        }
+        if params.top_p < 1.0 {
+            let mass = if keep == n {
+                pinned_sum(&p)
+            } else {
+                ranks.mass(keep)
+            };
+            let target = params.top_p as f64 * mass;
+            let (mut lo, mut hi) = (1usize, keep);
+            if p.iter().all(|v| *v >= 0.0) {
+                let mut m = hi.min(ranks.step_past(0));
+                while m < hi && ranks.mass(m) < target {
+                    lo = m + 1;
+                    m = hi.min(ranks.step_past(m));
+                }
+                hi = m;
+            }
+            ranks.through(hi);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if ranks.mass(mid) >= target {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            keep = lo.max(1);
+        }
+        if params.min_p > 0.0 {
+            let floor = params.min_p as f64 * p[ranks.at(0)];
+            let mut cut = 0;
+            while cut < keep && p[ranks.at(cut)] >= floor {
+                cut += 1;
+            }
+            keep = cut.max(1);
+        }
+        if keep == n {
+            let mass = pinned_sum(&p);
+            return p.iter().map(|v| v / mass).collect();
+        }
+        let mut out = vec![0.0f64; n];
+        let mass = ranks.mass(keep);
+        for &i in ranks.first(keep) {
+            out[i] = p[i] / mass;
+        }
+        out
+    }
+
+    fn assert_probs_eq_bits(got: &[f64], want: &[f64], ctx: &str) {
+        assert_eq!(got.len(), want.len(), "{ctx}");
+        for (i, (g, w)) in got.iter().zip(want).enumerate() {
+            assert_eq!(
+                g.to_bits(),
+                w.to_bits(),
+                "{ctx}, id {i}: got {g:?} ({:#018x}) != want {w:?} ({:#018x})",
+                g.to_bits(),
+                w.to_bits()
+            );
+        }
+    }
+
+    /// Counterexample and non-regression test for no-op `top_k >= n`, unfiltered, and
+    /// `keep == n` in-place renormalization when `pinned_sum(&p) != 1.0`.
+    #[test]
+    fn no_op_top_k_and_keep_all_preserve_renormalization_and_unfiltered() {
+        // 49 equal tokens: `pinned_sum(&p)` after softmax is 0.9999999999999999 != 1.0,
+        // so the unfiltered path and the filtered `keep == n` renormalization differ.
+        let rows: [(&str, Vec<f32>); 2] = [
+            ("uniform_49", vec![0.0f32; 49]),
+            (
+                "multi_chunk_non_unit_sum",
+                (0..(2 * SUM_CHUNK + 49))
+                    .map(|i| ((i * 17) % 13) as f32 * 0.25)
+                    .collect(),
+            ),
+        ];
+        for (name, row) in &rows {
+            let n = row.len();
+            let logits = Logits::new(row, n as u32);
+            let unfiltered_params = SamplingParams::random(1.0, 7).unwrap();
+            let unfiltered = processed_probs(logits, &unfiltered_params);
+            assert_ne!(
+                pinned_sum(&unfiltered).to_bits(),
+                1.0f64.to_bits(),
+                "{name} must have non-unit softmax pinned_sum to exercise renormalization"
+            );
+            assert_probs_eq_bits(
+                &unfiltered,
+                &processed_probs_by_definition(logits, &unfiltered_params),
+                &format!("{name} unfiltered vs definition"),
+            );
+            assert_probs_eq_bits(
+                &unfiltered,
+                &processed_probs_prior_ranks(logits, &unfiltered_params),
+                &format!("{name} unfiltered vs prior"),
+            );
+
+            // `top_k >= n` with `top_p = 1.0, min_p = 0.0` avoids `Ranks` yet must still
+            // apply the exact pinned renormalization (differing from unfiltered here).
+            for top_k in [n as u32, n as u32 + 1, u32::MAX] {
+                let params = SamplingParams::new(1.0, top_k, 1.0, 0.0, 7).unwrap();
+                let got = processed_probs(logits, &params);
+                let def = processed_probs_by_definition(logits, &params);
+                let prior = processed_probs_prior_ranks(logits, &params);
+                assert_probs_eq_bits(&got, &def, &format!("{name} top_k={top_k} vs definition"));
+                assert_probs_eq_bits(&got, &prior, &format!("{name} top_k={top_k} vs prior"));
+                assert!(
+                    got.iter()
+                        .zip(&unfiltered)
+                        .any(|(a, b)| a.to_bits() != b.to_bits()),
+                    "{name} top_k={top_k} must preserve filtered renormalization distinct from unfiltered"
+                );
+            }
+
+            // `keep == n` reached through `top_p < 1.0` and through `min_p > 0.0`.
+            for params in [
+                SamplingParams::new(1.0, 0, 0.99999, 0.0, 7).unwrap(),
+                SamplingParams::new(1.0, n as u32 + 5, 0.99999, 0.0, 7).unwrap(),
+                SamplingParams::new(1.0, 0, 1.0, 1e-6, 7).unwrap(),
+                SamplingParams::new(1.0, n as u32, 1.0, 1e-6, 7).unwrap(),
+            ] {
+                let got = processed_probs(logits, &params);
+                assert_probs_eq_bits(
+                    &got,
+                    &processed_probs_by_definition(logits, &params),
+                    &format!("{name} keep==n {params:?} vs definition"),
+                );
+                assert_probs_eq_bits(
+                    &got,
+                    &processed_probs_prior_ranks(logits, &params),
+                    &format!("{name} keep==n {params:?} vs prior"),
+                );
+            }
+        }
+    }
+
+    /// Deterministic bitwise check of the `min_p`-only linear scan against both the
+    /// literal definition and the prior `Ranks` path across ties, boundary floors,
+    /// masking, chunk boundaries, extreme scales, and exceptional (`-inf`, `+inf`,
+    /// mixed signed/payload `NaN`) rows.
+    #[test]
+    fn min_p_linear_scan_matches_definition_and_prior_bit_for_bit() {
+        let neg_nan_a = f32::from_bits(0xffc0_0001);
+        let pos_nan_a = f32::from_bits(0x7fc0_0001);
+        let pos_nan_b = f32::from_bits(0x7fc0_0003);
+        let neg_nan_b = f32::from_bits(0xffc0_0002);
+
+        let mut cases: Vec<(String, Vec<f32>)> = vec![
+            ("n1_finite".into(), vec![3.25]),
+            ("n1_neg_inf".into(), vec![f32::NEG_INFINITY]),
+            ("n1_pos_inf".into(), vec![f32::INFINITY]),
+            ("n1_pos_nan".into(), vec![pos_nan_a]),
+            ("n1_neg_nan".into(), vec![neg_nan_a]),
+            ("ties_at_max".into(), vec![1.0, 5.0, 2.0, 5.0, 5.0, 0.0]),
+            (
+                "floor_boundary_and_neighbors".into(),
+                vec![
+                    0.0,
+                    -(2.0f32.ln()),
+                    f32::from_bits((-(2.0f32.ln())).to_bits() + 1),
+                    f32::from_bits((-(2.0f32.ln())).to_bits() - 1),
+                    -1000.0,
+                ],
+            ),
+            (
+                "masked_prefix_and_suffix".into(),
+                vec![
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                    2.5,
+                    1.0,
+                    f32::NEG_INFINITY,
+                ],
+            ),
+            ("all_neg_inf_7".into(), vec![f32::NEG_INFINITY; 7]),
+            (
+                "mixed_infs".into(),
+                vec![f32::NEG_INFINITY, f32::INFINITY, 1.0, f32::INFINITY, 0.0],
+            ),
+            (
+                "mixed_nan_payloads".into(),
+                vec![neg_nan_a, 0.0, pos_nan_a, neg_nan_b, pos_nan_b, 1.0],
+            ),
+            (
+                "neg_nan_only".into(),
+                vec![neg_nan_b, neg_nan_a, neg_nan_b, neg_nan_a],
+            ),
+            (
+                "extreme_finite".into(),
+                vec![f32::MAX, f32::MIN, 0.0, f32::MAX, -f32::MAX],
+            ),
+        ];
+
+        // Multi-chunk cases: empty middle chunk, single finite in last chunk, ties across
+        // chunks, all `-inf`, and mixed NaN payloads across chunk boundaries.
+        let multi_n = 2 * SUM_CHUNK + 17;
+        let mut empty_middle = vec![f32::NEG_INFINITY; multi_n];
+        empty_middle[13] = 4.0;
+        empty_middle[SUM_CHUNK - 1] = 3.5;
+        empty_middle[2 * SUM_CHUNK + 5] = 4.0;
+        cases.push(("multi_chunk_empty_middle_ties".into(), empty_middle));
+
+        let mut single_last_chunk = vec![f32::NEG_INFINITY; multi_n];
+        single_last_chunk[multi_n - 1] = -12.0;
+        cases.push(("multi_chunk_single_last".into(), single_last_chunk));
+
+        cases.push((
+            "multi_chunk_all_neg_inf".into(),
+            vec![f32::NEG_INFINITY; SUM_CHUNK + 5],
+        ));
+
+        let mut multi_nan = vec![0.5f32; SUM_CHUNK + 5];
+        multi_nan[0] = neg_nan_a;
+        multi_nan[SUM_CHUNK] = pos_nan_b;
+        multi_nan[SUM_CHUNK + 3] = pos_nan_a;
+        cases.push(("multi_chunk_mixed_nans".into(), multi_nan));
+
+        let temps = [f32::from_bits(1), f32::MIN_POSITIVE, 0.25, 1.0, f32::MAX];
+        let min_ps = [f32::from_bits(1), f32::MIN_POSITIVE, 1e-12, 0.5, 1.0];
+        for (name, row) in &cases {
+            let n = row.len();
+            let logits = Logits::new(row, n as u32);
+            let top_ks = [0u32, n as u32, n as u32 + 7, u32::MAX];
+            for &t in &temps {
+                for &top_k in &top_ks {
+                    for &min_p in &min_ps {
+                        let params = SamplingParams::new(t, top_k, 1.0, min_p, 11).unwrap();
+                        let got = processed_probs(logits, &params);
+                        let def = processed_probs_by_definition(logits, &params);
+                        let prior = processed_probs_prior_ranks(logits, &params);
+                        let ctx = format!("{name} {params:?}");
+                        assert_probs_eq_bits(&got, &def, &format!("{ctx} vs definition"));
+                        assert_probs_eq_bits(&got, &prior, &format!("{ctx} vs prior"));
+                        assert_eq!(sample_from(&got, 0.37), sample_from(&def, 0.37), "{ctx}");
+                    }
+                }
+            }
+        }
     }
 
     /// Ranking a row only as far as the filters read it changes no bit of any
