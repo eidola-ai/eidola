@@ -170,6 +170,13 @@ macro_rules! counts {
                 vec![$((stringify!($name), self.$name)),*]
             }
 
+            fn get(&self, member: &str) -> Option<u64> {
+                match member {
+                    $(stringify!($name) => Some(self.$name),)*
+                    _ => None,
+                }
+            }
+
             /// The counts as they are observed: each floored to its quantum
             /// ([`floor_to`]).
             pub const fn coarsened(&self) -> Self {
@@ -247,10 +254,8 @@ pub struct Levels {
     pub pools: Vec<PoolOccupancy>,
 }
 
-/// The node's counts, coarsened, and its levels, with the pools as last recounted.
-pub fn read(state: &AppState) -> (Counts, Levels) {
-    let s = state.engine.stats();
-    let counts = Counts {
+fn counts_from_stats(state: &AppState, s: &crate::worker::Stats) -> Counts {
+    Counts {
         requests_accepted: s.submitted,
         requests_finished: s.finished,
         requests_cancelled: s.cancelled,
@@ -276,17 +281,32 @@ pub fn read(state: &AppState) -> (Counts, Levels) {
         cache_demoted_blocks: s.demoted_blocks,
         cache_promoted_blocks: s.promoted_blocks,
     }
-    .coarsened();
+    .coarsened()
+}
+
+fn read_counts(state: &AppState) -> Counts {
+    let s = state.engine.stats();
+    counts_from_stats(state, &s)
+}
+
+fn read_pools(state: &AppState) -> Vec<PoolOccupancy> {
+    state
+        .engine
+        .pools()
+        .iter()
+        .take(MAX_POOLS)
+        .map(|p| PoolOccupancy::quantized(p.total, p.in_use, p.idle, p.host_total, p.host_used))
+        .collect()
+}
+
+/// The node's counts, coarsened, and its levels, with the pools as last recounted.
+pub fn read(state: &AppState) -> (Counts, Levels) {
+    let s = state.engine.stats();
+    let counts = counts_from_stats(state, &s);
     let levels = Levels {
         sequences_waiting: s.waiting,
         sequences_running: s.running,
-        pools: state
-            .engine
-            .pools()
-            .iter()
-            .take(MAX_POOLS)
-            .map(|p| PoolOccupancy::quantized(p.total, p.in_use, p.idle, p.host_total, p.host_used))
-            .collect(),
+        pools: read_pools(state),
     };
     (counts, levels)
 }
@@ -492,23 +512,18 @@ pub struct Observation {
     pub attributes: Vec<KeyValue>,
 }
 
-/// Every observation of every instrument for these counts and levels, labelled by
-/// `model`. Every series is observed every time, zeros included, so which series an
-/// export carries never depends on the engine's activity.
-pub fn observations(model: &str, counts: &Counts, levels: &Levels) -> Vec<Observation> {
-    let mut out = Vec::new();
-    let mut observe = |instrument, value, extra: &[(&'static str, &'static str)]| {
-        let mut attributes = vec![KeyValue::new("model", model.to_string())];
-        attributes.extend(extra.iter().map(|&(k, v)| KeyValue::new(k, v)));
-        out.push(Observation {
-            instrument,
-            value,
-            attributes,
-        });
-    };
-    for (member, count) in counts.entries() {
-        let Some(&(_, instrument, label)) = COUNT_EXPORTS.iter().find(|(m, ..)| *m == member)
-        else {
+fn emit_counter_observations(
+    instrument_filter: Option<&'static str>,
+    model: &str,
+    counts: &Counts,
+    mut emit: impl FnMut(&'static str, Value, &[KeyValue]),
+) {
+    let model = KeyValue::new("model", model.to_string());
+    for &(member, instrument, label) in COUNT_EXPORTS {
+        if instrument_filter.is_some_and(|name| name != instrument) {
+            continue;
+        }
+        let Some(count) = counts.get(member) else {
             continue;
         };
         let value = if instrument == STEP_TIME {
@@ -516,44 +531,95 @@ pub fn observations(model: &str, counts: &Counts, levels: &Levels) -> Vec<Observ
         } else {
             Value::Count(count)
         };
-        observe(instrument, value, label.as_slice());
+        match label {
+            Some((k, v)) => emit(instrument, value, &[model.clone(), KeyValue::new(k, v)]),
+            None => emit(instrument, value, std::slice::from_ref(&model)),
+        }
     }
-    for (state, value) in [
-        ("waiting", levels.sequences_waiting),
-        ("running", levels.sequences_running),
-    ] {
-        observe(
+}
+
+fn emit_sequence_observations(
+    model: &str,
+    waiting: u64,
+    running: u64,
+    mut emit: impl FnMut(&'static str, Value, &[KeyValue]),
+) {
+    let model = KeyValue::new("model", model.to_string());
+    for (state, value) in [("waiting", waiting), ("running", running)] {
+        emit(
             "engine.node.sequences",
             Value::Count(value),
-            &[("state", state)],
+            &[model.clone(), KeyValue::new("state", state)],
         );
     }
-    for (pool, occupancy) in POOL_LABELS.iter().zip(&levels.pools) {
-        for (state, value) in [
-            ("in_use", occupancy.in_use),
-            ("idle", occupancy.idle),
-            ("free", occupancy.free()),
-        ] {
-            observe(
-                "engine.node.kv.blocks",
-                Value::Count(value),
-                &[("pool", pool), ("state", state)],
-            );
+}
+
+fn emit_pool_observations(
+    instrument_filter: Option<&'static str>,
+    model: &str,
+    pools: &[PoolOccupancy],
+    mut emit: impl FnMut(&'static str, Value, &[KeyValue]),
+) {
+    let model = KeyValue::new("model", model.to_string());
+    let emit_device = instrument_filter.is_none_or(|name| name == "engine.node.kv.blocks");
+    let emit_host = instrument_filter.is_none_or(|name| name == "engine.node.kv.host_blocks");
+    for (pool, occupancy) in POOL_LABELS.iter().zip(pools) {
+        if emit_device {
+            for (state, value) in [
+                ("in_use", occupancy.in_use),
+                ("idle", occupancy.idle),
+                ("free", occupancy.free()),
+            ] {
+                emit(
+                    "engine.node.kv.blocks",
+                    Value::Count(value),
+                    &[
+                        model.clone(),
+                        KeyValue::new("pool", *pool),
+                        KeyValue::new("state", state),
+                    ],
+                );
+            }
         }
-        if occupancy.host_total == 0 {
-            continue;
-        }
-        for (state, value) in [
-            ("used", occupancy.host_used),
-            ("free", occupancy.host_free()),
-        ] {
-            observe(
-                "engine.node.kv.host_blocks",
-                Value::Count(value),
-                &[("pool", pool), ("state", state)],
-            );
+        if emit_host && occupancy.host_total != 0 {
+            for (state, value) in [
+                ("used", occupancy.host_used),
+                ("free", occupancy.host_free()),
+            ] {
+                emit(
+                    "engine.node.kv.host_blocks",
+                    Value::Count(value),
+                    &[
+                        model.clone(),
+                        KeyValue::new("pool", *pool),
+                        KeyValue::new("state", state),
+                    ],
+                );
+            }
         }
     }
+}
+
+/// Every observation of every instrument for these counts and levels, labelled by
+/// `model`. Every series is observed every time, zeros included, so which series an
+/// export carries never depends on the engine's activity.
+pub fn observations(model: &str, counts: &Counts, levels: &Levels) -> Vec<Observation> {
+    let mut out = Vec::new();
+    let mut push = |instrument, value, attributes: &[KeyValue]| {
+        out.push(Observation {
+            instrument,
+            value,
+            attributes: attributes.to_vec(),
+        });
+    };
+    emit_counter_observations(None, model, counts, &mut push);
+    emit_sequence_observations(
+        model,
+        levels.sequences_waiting,
+        levels.sequences_running,
+        &mut push,
+    );
+    emit_pool_observations(None, model, &levels.pools, &mut push);
     out
 }
 
@@ -578,7 +644,8 @@ impl Source {
     }
 
     /// Registers the node's instruments on `meter`, each observable: the SDK reads
-    /// them when it exports, and only then ([`observations`]).
+    /// them when it exports, and only then ([`observations`]). Each callback reads only
+    /// the state and emits only the series for its own instrument.
     pub fn register(&self, meter: &Meter) {
         for &(name, description) in COUNTER_INSTRUMENTS {
             let source = self.clone();
@@ -588,11 +655,20 @@ impl Source {
                     .with_description(description)
                     .with_unit("s")
                     .with_callback(move |counter| {
-                        for o in source.observe() {
-                            if let (true, Value::Seconds(v)) = (o.instrument == name, o.value) {
-                                counter.observe(v, &o.attributes);
-                            }
-                        }
+                        let Some(state) = source.0.upgrade() else {
+                            return;
+                        };
+                        let counts = read_counts(&state);
+                        emit_counter_observations(
+                            Some(name),
+                            state.model.weights_hash(),
+                            &counts,
+                            |_, value, attrs| {
+                                if let Value::Seconds(v) = value {
+                                    counter.observe(v, attrs);
+                                }
+                            },
+                        );
                     })
                     .build();
                 continue;
@@ -601,27 +677,72 @@ impl Source {
                 .u64_observable_counter(name)
                 .with_description(description)
                 .with_callback(move |counter| {
-                    for o in source.observe() {
-                        if let (true, Value::Count(v)) = (o.instrument == name, o.value) {
-                            counter.observe(v, &o.attributes);
-                        }
-                    }
+                    let Some(state) = source.0.upgrade() else {
+                        return;
+                    };
+                    let counts = read_counts(&state);
+                    emit_counter_observations(
+                        Some(name),
+                        state.model.weights_hash(),
+                        &counts,
+                        |_, value, attrs| {
+                            if let Value::Count(v) = value {
+                                counter.observe(v, attrs);
+                            }
+                        },
+                    );
                 })
                 .build();
         }
         for &(name, description) in GAUGE_INSTRUMENTS {
             let source = self.clone();
-            meter
-                .u64_observable_gauge(name)
-                .with_description(description)
-                .with_callback(move |gauge| {
-                    for o in source.observe() {
-                        if let (true, Value::Count(v)) = (o.instrument == name, o.value) {
-                            gauge.observe(v, &o.attributes);
-                        }
-                    }
-                })
-                .build();
+            match name {
+                "engine.node.sequences" => {
+                    meter
+                        .u64_observable_gauge(name)
+                        .with_description(description)
+                        .with_callback(move |gauge| {
+                            let Some(state) = source.0.upgrade() else {
+                                return;
+                            };
+                            let s = state.engine.stats();
+                            emit_sequence_observations(
+                                state.model.weights_hash(),
+                                s.waiting,
+                                s.running,
+                                |_, value, attrs| {
+                                    if let Value::Count(v) = value {
+                                        gauge.observe(v, attrs);
+                                    }
+                                },
+                            );
+                        })
+                        .build();
+                }
+                "engine.node.kv.blocks" | "engine.node.kv.host_blocks" => {
+                    meter
+                        .u64_observable_gauge(name)
+                        .with_description(description)
+                        .with_callback(move |gauge| {
+                            let Some(state) = source.0.upgrade() else {
+                                return;
+                            };
+                            let pools = read_pools(&state);
+                            emit_pool_observations(
+                                Some(name),
+                                state.model.weights_hash(),
+                                &pools,
+                                |_, value, attrs| {
+                                    if let Value::Count(v) = value {
+                                        gauge.observe(v, attrs);
+                                    }
+                                },
+                            );
+                        })
+                        .build();
+                }
+                _ => unreachable!("unhandled gauge instrument: {name}"),
+            }
         }
     }
 }
@@ -926,5 +1047,84 @@ mod tests {
         ] {
             assert!(read.iter().any(|name| name == secret), "{secret}: {read:?}");
         }
+    }
+
+    /// Observing each registered instrument individually produces the exact same series
+    /// and values as [`observations`].
+    #[test]
+    fn per_instrument_emitters_match_full_observations() {
+        let counts = Counts {
+            requests_accepted: 5,
+            requests_finished: 3,
+            requests_cancelled: 1,
+            requests_cut_off: 1,
+            requests_rejected: 2,
+            requests_prefix_refused: 1,
+            requests_overloaded: 4,
+            requests_failed: 1,
+            streams_failed: 2,
+            steps: 2 * STEP_QUANTUM,
+            step_micros: 3 * STEP_MICROS_QUANTUM,
+            step_rows: 4 * STEP_QUANTUM,
+            prefill_tokens: 5 * PROMPT_TOKEN_QUANTUM,
+            generated_tokens: 42,
+            drafted_tokens: 20,
+            accepted_drafts: 15,
+            preemptions: 1,
+            prefix_lookups: 5,
+            prefix_hit_tokens: 2 * PROMPT_TOKEN_QUANTUM,
+            prefix_miss_tokens: 3 * PROMPT_TOKEN_QUANTUM,
+            cache_device_evictions: BLOCK_QUANTUM,
+            cache_host_evictions: 2 * BLOCK_QUANTUM,
+            cache_demoted_blocks: 3 * BLOCK_QUANTUM,
+            cache_promoted_blocks: 4 * BLOCK_QUANTUM,
+        };
+        let levels = Levels {
+            sequences_waiting: 2,
+            sequences_running: 3,
+            pools: vec![
+                PoolOccupancy::quantized(1024, 128, 256, 0, 0),
+                PoolOccupancy::quantized(1024, 64, 128, 512, 64),
+            ],
+        };
+        let full = observations("weights-hash", &counts, &levels);
+
+        let mut per_instrument = Vec::new();
+        let mut push = |instrument, value, attrs: &[KeyValue]| {
+            per_instrument.push(Observation {
+                instrument,
+                value,
+                attributes: attrs.to_vec(),
+            });
+        };
+        for &(name, _) in COUNTER_INSTRUMENTS {
+            emit_counter_observations(Some(name), "weights-hash", &counts, &mut push);
+        }
+        for &(name, _) in GAUGE_INSTRUMENTS {
+            match name {
+                "engine.node.sequences" => emit_sequence_observations(
+                    "weights-hash",
+                    levels.sequences_waiting,
+                    levels.sequences_running,
+                    &mut push,
+                ),
+                "engine.node.kv.blocks" | "engine.node.kv.host_blocks" => {
+                    emit_pool_observations(Some(name), "weights-hash", &levels.pools, &mut push);
+                }
+                _ => panic!("unhandled gauge instrument: {name}"),
+            }
+        }
+
+        // Compare per instrument, since `observations()` interleaves device/host per pool
+        // whereas each gauge instrument observes all pools for its own name.
+        for &(name, _) in COUNTER_INSTRUMENTS.iter().chain(GAUGE_INSTRUMENTS) {
+            let expected: Vec<_> = full.iter().filter(|o| o.instrument == name).collect();
+            let actual: Vec<_> = per_instrument
+                .iter()
+                .filter(|o| o.instrument == name)
+                .collect();
+            assert_eq!(actual, expected, "{name}");
+        }
+        assert_eq!(per_instrument.len(), full.len());
     }
 }
