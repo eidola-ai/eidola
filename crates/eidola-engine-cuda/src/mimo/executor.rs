@@ -39,8 +39,8 @@ use crate::mimo::attention::{
 };
 use crate::mimo::draft::MtpHidden;
 use crate::mimo::graph::{
-    CudaGraphs, DecodeGraphs, DecodePath, DecodeRows, GroupSlots, ProgramArgs, decode_ladder,
-    decode_rows, max_decode_pages, pack, rung_for, split_readback,
+    CudaGraphs, DecodeGraphs, DecodePath, DecodeRows, GroupSlots, ProgramArgs, check_sample_status,
+    decode_ladder, decode_rows, max_decode_pages, pack, rung_for, split_readback,
 };
 use crate::mimo::kv::{GroupGeometry, KvLayout, KvStore};
 use crate::mimo::model::{
@@ -50,7 +50,7 @@ use crate::mimo::support::{
     check_context, check_device, check_drafting, check_sampleable, check_supported,
 };
 use crate::mimo::weights::ModelWeights;
-use crate::sampler::{STATUS_NON_FINITE, SampleRow};
+use crate::sampler::{STATUS_BAD_TOKEN, STATUS_NON_FINITE, SampleRow};
 use crate::{CudaError, Gpu, Result, narrow};
 
 /// Executor configuration: memory geometry and step limits.
@@ -963,9 +963,7 @@ impl CudaExecutor {
             )?;
             let tokens = s.clone_dtoh(&self.tokens.slice(..n))?;
             let status = s.clone_dtoh(&self.status)?[0];
-            if status & STATUS_NON_FINITE != 0 {
-                return Err(CudaError::new("non-finite logits"));
-            }
+            check_sample_status(status)?;
             let logits = if step.return_logits {
                 let rows: Vec<usize> = sample_rows.iter().map(|r| r.logit_row as usize).collect();
                 let all = s.clone_dtoh(
@@ -1089,9 +1087,7 @@ impl CudaExecutor {
         let readback = decode.readback(&self.gpu, rung)?;
         let rows = decode.layout(rung).rows as usize;
         let (tokens, status) = split_readback(&readback, n, rows);
-        if status & STATUS_NON_FINITE != 0 {
-            return Err(CudaError::new("non-finite logits"));
-        }
+        check_sample_status(status)?;
         let stride = self.spec.max_draft_tokens + 1;
         let mut out = StepOutput {
             tokens: vec![0; n * stride as usize],
@@ -1405,15 +1401,7 @@ impl CudaExecutor {
         }
         let rb_words = s.clone_dtoh(&d.bufs.readback)?;
         let rb = crate::mimo::draft::split(&rb_words, ctx.cap_rows, depths);
-        if rb.status & STATUS_NON_FINITE != 0 {
-            return Err(CudaError::new("non-finite logits"));
-        }
-        if rb.status & crate::sampler::STATUS_BAD_TOKEN != 0 {
-            return Err(CudaError::new("a draft outside the sampleable vocabulary"));
-        }
-        if rb.status & crate::mimo::engine_ops::STATUS_BAD_INDEX != 0 {
-            return Err(CudaError::new("a drafted step's copy index out of range"));
-        }
+        check_draft_status(rb.status)?;
         let d = self.draft.as_mut().expect("drafting");
         if self.record_drafts {
             let lanes = if eager {
@@ -1547,6 +1535,27 @@ impl Executor for CudaExecutor {
     }
 }
 
+/// Checks the status word returned by a drafted MiMo step (`eidola_sample`,
+/// `eidola_chain_accept`, `eidola_copy_rows`): every known error bit and any
+/// unexpected nonzero status bit is refused.
+fn check_draft_status(status: u32) -> Result<()> {
+    if status & STATUS_NON_FINITE != 0 {
+        return Err(CudaError::new("non-finite logits"));
+    }
+    if status & STATUS_BAD_TOKEN != 0 {
+        return Err(CudaError::new("a draft outside the sampleable vocabulary"));
+    }
+    if status & crate::mimo::engine_ops::STATUS_BAD_INDEX != 0 {
+        return Err(CudaError::new("a drafted step's copy index out of range"));
+    }
+    if status != 0 {
+        return Err(CudaError::new(format!(
+            "unexpected drafted step status {status:#x}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1611,5 +1620,42 @@ mod tests {
             .resolve_host(&keys(&[1, 2]), false)
             .unwrap_err();
         assert_eq!(e.field, "host_blocks.global");
+    }
+
+    #[test]
+    fn sample_and_draft_status_checks_reject_bad_tokens_consistently() {
+        use crate::mimo::engine_ops::STATUS_BAD_INDEX;
+
+        assert!(check_sample_status(0).is_ok());
+        assert!(check_draft_status(0).is_ok());
+
+        for bits in [
+            STATUS_NON_FINITE,
+            STATUS_BAD_TOKEN,
+            STATUS_NON_FINITE | STATUS_BAD_TOKEN,
+            STATUS_BAD_INDEX,
+            1 << 16,
+        ] {
+            assert!(
+                check_sample_status(bits).is_err(),
+                "sample status {bits:#x} must fail"
+            );
+            assert!(
+                check_draft_status(bits).is_err(),
+                "draft status {bits:#x} must fail"
+            );
+        }
+        assert!(
+            check_sample_status(STATUS_BAD_TOKEN)
+                .unwrap_err()
+                .to_string()
+                .contains("sampleable vocabulary")
+        );
+        assert!(
+            check_draft_status(STATUS_BAD_TOKEN)
+                .unwrap_err()
+                .to_string()
+                .contains("sampleable vocabulary")
+        );
     }
 }

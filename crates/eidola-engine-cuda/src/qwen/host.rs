@@ -514,10 +514,17 @@ impl QwenKernels for HostDevice {
         if !ok {
             return Err(CudaError::new(format!("FA2 launch refused: {a:?}")));
         }
-        // SAFETY: the view's work-item count word, in the table.
+        // SAFETY: the view's work-item count and chunk-size words, in the table.
         let work = unsafe { rd::<u32>(a.view.work_items, 0) };
         if work > s.grid.max(1) * 1_000_000 {
             return Err(CudaError::new("FA2 work items past any plan"));
+        }
+        let chunk = unsafe { rd::<u32>(a.view.kv_chunk_size, 0) };
+        if chunk != s.split_keys {
+            return Err(CudaError::new(format!(
+                "FA2 chunk size {chunk} disagrees with plan split_keys {}",
+                s.split_keys
+            )));
         }
         Ok(())
     }

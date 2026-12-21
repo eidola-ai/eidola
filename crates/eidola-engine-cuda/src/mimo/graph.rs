@@ -46,7 +46,7 @@ use crate::launch::dptr;
 use crate::mimo::attention::{AttnRequest, HostPlan, PassCaps, PlanView, Reduction, SPLIT_KEYS};
 use crate::mimo::kv::KvStore;
 use crate::mimo::model::{GpuModel, Indirect};
-use crate::sampler::{STATUS_NON_FINITE, SampleLaunch, SampleRow};
+use crate::sampler::{STATUS_BAD_TOKEN, STATUS_NON_FINITE, SampleLaunch, SampleRow};
 use crate::{CudaError, Gpu, Result, narrow};
 
 /// Whether decode steps replay captured graphs: the executor's kill switch
@@ -849,13 +849,39 @@ impl DecodeGraphs {
         let rows = self.layouts[rung].rows as usize;
         let rb = self.readback(gpu, rung)?;
         let (_, status) = split_readback(&rb, 0, rows);
-        if status & STATUS_NON_FINITE != 0 {
-            return Err(CudaError::new(format!(
-                "rung {}: non-finite logits over padding",
-                self.ladder[rung]
-            )));
-        }
-        Ok(())
+        check_rung_status(self.ladder[rung], status)
+    }
+}
+
+fn sample_status_message(status: u32) -> Option<String> {
+    if status & STATUS_NON_FINITE != 0 {
+        Some("non-finite logits".into())
+    } else if status & STATUS_BAD_TOKEN != 0 {
+        Some("sampled token outside the sampleable vocabulary".into())
+    } else if status != 0 {
+        Some(format!("unexpected sampler status {status:#x}"))
+    } else {
+        None
+    }
+}
+
+/// Checks the sampler status word returned by a MiMo eager or decode step
+/// (`eidola_sample`): non-finite logits, a sampled token outside the
+/// sampleable vocabulary, or any other nonzero status bit is refused.
+pub(crate) fn check_sample_status(status: u32) -> Result<()> {
+    match sample_status_message(status) {
+        Some(msg) => Err(CudaError::new(msg)),
+        None => Ok(()),
+    }
+}
+
+/// Checks a captured decode rung's status word over padding.
+pub(crate) fn check_rung_status(rung_rows: u32, status: u32) -> Result<()> {
+    match sample_status_message(status) {
+        Some(msg) => Err(CudaError::new(format!(
+            "rung {rung_rows}: {msg} over padding"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -1352,5 +1378,44 @@ mod tests {
         let (tokens, status) = split_readback(&rb, 3, 5);
         assert_eq!(tokens, [7, 8, 9]);
         assert_eq!(status, 1);
+    }
+
+    #[test]
+    fn decode_and_graph_status_checks_reject_bad_tokens_consistently() {
+        assert!(check_sample_status(0).is_ok());
+        assert!(check_rung_status(8, 0).is_ok());
+
+        let rb = [11, 22, 0, STATUS_BAD_TOKEN];
+        let (_, status) = split_readback(&rb, 2, 3);
+        assert_eq!(status, STATUS_BAD_TOKEN);
+        let sample_err = check_sample_status(status).unwrap_err().to_string();
+        assert!(sample_err.contains("sampleable vocabulary"), "{sample_err}");
+        let rung_err = check_rung_status(8, status).unwrap_err().to_string();
+        assert!(
+            rung_err.contains("rung 8")
+                && rung_err.contains("sampleable vocabulary")
+                && rung_err.contains("over padding"),
+            "{rung_err}"
+        );
+
+        let nf_err = check_rung_status(4, STATUS_NON_FINITE)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(nf_err, "cuda: rung 4: non-finite logits over padding");
+
+        assert!(check_sample_status(STATUS_NON_FINITE | STATUS_BAD_TOKEN).is_err());
+        assert!(check_sample_status(1 << 8).is_err());
+        assert!(check_rung_status(4, 1 << 8).is_err());
+    }
+
+    #[test]
+    fn decode_pack_refuses_split_keys_mismatch_in_layout() {
+        let slots = flash_slots(128);
+        let rows = Rows::three();
+        let mut l = DecodeLayout::new(4, &slots).unwrap();
+        assert_eq!(l.groups[0].caps.shape.split_keys, SPLIT_KEYS);
+        assert_eq!(l.groups[1].caps.shape.split_keys, 0);
+        l.groups[0].caps.shape.split_keys = 512;
+        assert!(pack(&l, &slots, &rows.rows()).is_err());
     }
 }
