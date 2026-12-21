@@ -17,8 +17,8 @@
     "no_compelled_subversion": {
       "statement": "I am not currently subject to any legal order, technical capability notice, or other form of legal compulsion that has caused, or that requires me to cause, this release to: (a) weaken any privacy or security guarantee published in docs/privacy-guarantees.md; (b) introduce or preserve any backdoor, covert surveillance mechanism, or covert data path; or (c) misrepresent any of these properties to users."
     },
-    "no_gag_preventing_attestation": {
-      "statement": "I am not currently subject to any gag order, nondisclosure obligation, or other restriction that prevents me from truthfully making any claim in this attestation."
+    "free_to_attest_truthfully": {
+      "statement": "I am not currently subject to any nondisclosure obligation, gag order, or other restriction that prevents me from attesting truthfully about this release."
     },
     "no_coercion": {
       "statement": "I have not been threatened or coerced by any party to alter the content of this release, to falsify any claim in this attestation, or to conceal any material fact about the privacy or security properties of this release."

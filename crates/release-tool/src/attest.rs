@@ -1,5 +1,5 @@
 //! `release-tool attest <tag>` — interactively render every claim, prompt
-//! the engineer to type `yes` to affirm each, sign with both attestant
+//! the engineer to affirm or skip each, sign with both attestant
 //! keys, and upload the attestation JSON and its signatures to the GitHub
 //! release; then sign the release statement, the transition from the
 //! previous release, the same way and upload those signatures.
@@ -17,8 +17,8 @@
 //! Before any claim is shown, both keys must be the two halves of one
 //! attestant the clients checking this release pin, and the ML-DSA key
 //! must unseal. Every signature is checked against the pinned keys before
-//! anything is uploaded. A reservation can leave a genuine release below
-//! the threshold required for self-update.
+//! anything is uploaded. An incomplete attestation can leave a genuine
+//! release below the threshold required for self-update.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -183,9 +183,9 @@ pub fn run(args: Args) -> Result<()> {
                 prior_fingerprint = Some(att.fingerprint_hex.clone());
             }
             println!("Verified {id} (Rekor {})", att.rekor_log_index);
-            for withheld in &att.withheld {
-                println!("  WARNING: {id} withheld {}", withheld.claim_id);
-                print_quoted(&reservation_detail(withheld.explanation.as_deref()));
+            for claim in &att.unaffirmed {
+                println!("  WARNING: {id} did not affirm {}", claim.claim_id);
+                print_quoted(&omission_detail(claim.note.as_deref()));
             }
             contents.record(id, &bytes)?;
         }
@@ -468,12 +468,12 @@ pub(crate) fn check_bootstrap_answer(
 ) -> Result<()> {
     if bootstrap
         && !att
-            .withheld
+            .unaffirmed
             .iter()
             .any(|answer| answer.claim_id == NON_WEAKENING)
     {
         bail!(
-            "{} must withhold {NON_WEAKENING} for the deliberate break after v0.1.1",
+            "{} must omit {NON_WEAKENING} for the deliberate break after v0.1.1",
             att.attestant_id
         );
     }
@@ -538,6 +538,12 @@ fn attest_claims(
     )
     .context("rendering attestant_statement_template")?;
 
+    println!("\nYou are personally responsible for the claims you make.
+
+Affirm only claims you believe to be true. You may skip any claim or stop the signing process at any time, without explaining your decision.
+
+If you are uncertain whether you can attest truthfully or whether you are permitted to publish an attestation, stop and seek appropriate independent legal advice.");
+
     println!("\n== Attestant statement ==");
     print_quoted(&preamble);
     println!();
@@ -549,8 +555,7 @@ fn attest_claims(
     let mut claims_json = serde_json::Map::new();
     let mut claims = templates.claims.iter().collect::<Vec<_>>();
     claims.sort_by_key(|(id, _)| id.as_str() != "diff_reviewed");
-    let mut review_withheld = false;
-    let mut reservations = Vec::new();
+    let mut skipped = BTreeMap::new();
     for (claim_id, claim) in claims {
         // The first release has no previous release, so it makes no claim
         // that speaks of one.
@@ -571,28 +576,26 @@ fn attest_claims(
             "code_delivers_guarantees" | "no_known_backdoor"
         );
         let bootstrap_break = release.fields.is_bootstrap() && claim_id == NON_WEAKENING;
-        let depends_on_withheld = review_withheld && depends_on_review;
+        let depends_on_skipped = skipped.contains_key("diff_reviewed") && depends_on_review;
         if bootstrap_break {
             println!(
                 "The review and disclosure guarantees are weaker than in v0.1.1. The release notes must disclose the change."
             );
-        } else if depends_on_withheld {
-            println!("This claim depends on the review you withheld.");
+        } else if depends_on_skipped {
+            println!("This claim depends on the review you skipped.");
         }
-        let must_withhold = bootstrap_break || depends_on_withheld;
+        let must_skip = bootstrap_break || depends_on_skipped;
         let answer = if args.dry_run {
-            if must_withhold {
-                ClaimAnswer::Withhold(None)
+            if must_skip {
+                ClaimAnswer::Skip(None)
             } else {
                 ClaimAnswer::Affirm
             }
         } else {
-            ask_claim(&mut io::stdin().lock(), claim_id, must_withhold)?
+            ask_claim(&mut io::stdin().lock(), claim_id, must_skip)?
         };
-        if let ClaimAnswer::Withhold(explanation) = answer {
-            review_withheld |= claim_id == "diff_reviewed";
-            claims_json.insert(claim_id.clone(), reservation_answer(explanation.as_deref()));
-            reservations.push((claim_id, explanation));
+        if let ClaimAnswer::Skip(note) = answer {
+            skipped.insert(claim_id.clone(), note);
             continue;
         }
 
@@ -611,29 +614,30 @@ fn attest_claims(
         claims_json.insert(claim_id.clone(), serde_json::Value::Object(claim_obj));
     }
 
-    if !reservations.is_empty() {
+    if claims_json.is_empty() {
+        bail!("refusing to sign an attestation that affirms no claims");
+    }
+    if !skipped.is_empty() {
         println!("\nWARNING: this attestation will not count toward the required approvals.");
-        for (id, explanation) in reservations {
-            println!("Withheld {id}");
-            print_quoted(&reservation_detail(explanation.as_deref()));
+        for id in claims_json.keys() {
+            println!("Affirmed {id}");
+        }
+        for (id, note) in &skipped {
+            println!("Not affirmed {id}");
+            print_quoted(&omission_detail(note.as_deref()));
         }
         affirm(
             args.dry_run,
-            "Type 'yes' to sign and publish these reservations with your remaining claims",
+            "Type 'yes' to sign and publish only these affirmed claims and any notes",
         )?;
-    }
-    if claims_json.is_empty() {
-        bail!("templates file contains no claims — refusing to sign an empty attestation");
     }
 
     attestation.as_object_mut().unwrap().insert(
         "attestant_statement".to_string(),
         serde_json::Value::String(preamble),
     );
-    attestation
-        .as_object_mut()
-        .unwrap()
-        .insert("claims".to_string(), serde_json::Value::Object(claims_json));
+    attestation["claims"] = serde_json::Value::Object(claims_json);
+    add_claim_notes(&mut attestation, &skipped);
 
     let paths = resume::attestation_names(&args.attestant_id).map(|name| dir.join(name));
     let [attestation_path, bundle_path, attestation_ml_dsa_path] = &paths;
@@ -646,13 +650,14 @@ fn attest_claims(
         .with_context(|| format!("writing {}", attestation_path.display()))?;
 
     index.released_at = attested_at;
-    eidola_app_core::updater::human_attestation::check_attestation_content(
+    let omissions = eidola_app_core::updater::human_attestation::check_attestation_content(
         serialized.as_bytes(),
         &index,
         &key_fingerprint_sha256,
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
     .context("the attestation would not verify as clients verify it")?;
+    check_choices(&skipped, &omissions)?;
     println!();
     println!("  ✓ the attestation's content verifies as clients verify it");
 
@@ -807,17 +812,17 @@ fn print_quoted(s: &str) {
 #[derive(Debug, PartialEq)]
 enum ClaimAnswer {
     Affirm,
-    Withhold(Option<String>),
+    Skip(Option<String>),
 }
 
-/// Blank input, EOF or an unfinished line always aborts. Only a deliberate
-/// second answer after 'skip' can create a signed reservation.
-fn ask_claim(reader: &mut impl BufRead, id: &str, must_withhold: bool) -> Result<ClaimAnswer> {
+/// Blank input, EOF or an unfinished line always aborts. Skipping
+/// requires an explicit decision about whether to include a public note.
+fn ask_claim(reader: &mut impl BufRead, id: &str, must_skip: bool) -> Result<ClaimAnswer> {
     let mut input = String::new();
-    if must_withhold {
-        print!("> Cannot affirm `{id}`. Type 'skip' to withhold or 'abort': ");
+    if must_skip {
+        print!("> Cannot affirm `{id}`. Type 'skip' or 'abort': ");
     } else {
-        print!("> Affirm `{id}`? Type 'yes', 'skip' to withhold, or 'abort': ");
+        print!("> Affirm `{id}`? Type 'yes', 'skip', or 'abort': ");
     }
     io::stdout().flush()?;
     reader.read_line(&mut input)?;
@@ -825,11 +830,9 @@ fn ask_claim(reader: &mut impl BufRead, id: &str, must_withhold: bool) -> Result
         bail!("attestation aborted");
     }
     match input.trim() {
-        "yes" if !must_withhold => Ok(ClaimAnswer::Affirm),
+        "yes" if !must_skip => Ok(ClaimAnswer::Affirm),
         "skip" => {
-            print!(
-                "> Enter a public, signed explanation, '/none' to withhold without one, or 'abort': "
-            );
+            print!("> Enter a public, signed note, '/none' to omit it, or 'abort': ");
             io::stdout().flush()?;
             input.clear();
             reader.read_line(&mut input)?;
@@ -838,10 +841,10 @@ fn ask_claim(reader: &mut impl BufRead, id: &str, must_withhold: bool) -> Result
             }
             match input.trim() {
                 "abort" | "" => bail!("attestation aborted"),
-                "/none" => Ok(ClaimAnswer::Withhold(None)),
+                "/none" => Ok(ClaimAnswer::Skip(None)),
                 reason => {
                     eidola_attestation::update_policy::check_text(reason, 2048)?;
-                    Ok(ClaimAnswer::Withhold(Some(reason.into())))
+                    Ok(ClaimAnswer::Skip(Some(reason.into())))
                 }
             }
         }
@@ -849,22 +852,47 @@ fn ask_claim(reader: &mut impl BufRead, id: &str, must_withhold: bool) -> Result
     }
 }
 
-fn reservation_answer(explanation: Option<&str>) -> serde_json::Value {
-    match explanation {
-        Some(text) => serde_json::json!({"explanation": text}),
-        None => serde_json::json!({"withheld": true}),
+fn add_claim_notes(
+    attestation: &mut serde_json::Value,
+    skipped: &BTreeMap<String, Option<String>>,
+) {
+    let notes: serde_json::Map<_, _> = skipped
+        .iter()
+        .filter_map(|(id, note)| {
+            note.as_ref()
+                .map(|text| (id.clone(), serde_json::Value::String(text.clone())))
+        })
+        .collect();
+    if !notes.is_empty() {
+        attestation["notes"] = serde_json::Value::Object(notes);
     }
 }
 
-pub(crate) fn reservation_detail(explanation: Option<&str>) -> String {
-    match explanation {
-        Some(reason) => format!("Signed explanation\n    {}", reason.replace('\n', "\n    ")),
-        None => "No explanation provided.".to_string(),
+// A missing claim is valid on the wire. Locally insist that the verifier
+// finds exactly the omissions and notes the operator chose.
+fn check_choices(
+    skipped: &BTreeMap<String, Option<String>>,
+    omissions: &[eidola_app_core::updater::UnaffirmedClaim],
+) -> Result<()> {
+    let actual: BTreeMap<_, _> = omissions
+        .iter()
+        .map(|c| (c.claim_id.clone(), c.note.clone()))
+        .collect();
+    if skipped != &actual {
+        bail!("the attestation does not match your choices, refusing to sign");
+    }
+    Ok(())
+}
+
+pub(crate) fn omission_detail(note: Option<&str>) -> String {
+    match note {
+        Some(text) => format!("Signed note\n    {}", text.replace('\n', "\n    ")),
+        None => "No note provided.".to_string(),
     }
 }
 
 #[test]
-fn withholding_requires_two_explicit_answers_even_for_a_dependent_claim() {
+fn skipping_requires_two_explicit_answers_even_for_a_dependent_claim() {
     for required in [false, true] {
         for input in [
             "",
@@ -885,11 +913,11 @@ fn withholding_requires_two_explicit_answers_even_for_a_dependent_claim() {
         }
         assert_eq!(
             ask_claim(&mut &b"skip\n/none\n"[..], "test", required).unwrap(),
-            ClaimAnswer::Withhold(None)
+            ClaimAnswer::Skip(None)
         );
         assert_eq!(
             ask_claim(&mut &b"skip\nReason\n"[..], "test", required).unwrap(),
-            ClaimAnswer::Withhold(Some("Reason".into()))
+            ClaimAnswer::Skip(Some("Reason".into()))
         );
     }
     assert!(ask_claim(&mut &b"yes\n"[..], "test", true).is_err());
@@ -897,17 +925,35 @@ fn withholding_requires_two_explicit_answers_even_for_a_dependent_claim() {
         ask_claim(&mut &b"yes\n"[..], "test", false).unwrap(),
         ClaimAnswer::Affirm
     );
-    let fallback = reservation_detail(None);
-    assert_eq!(fallback, "No explanation provided.");
-    assert_ne!(reservation_detail(Some(&fallback)), fallback);
-    assert_eq!(
-        reservation_answer(None),
-        serde_json::json!({"withheld":true})
-    );
-    assert_eq!(
-        reservation_answer(Some(&fallback)),
-        serde_json::json!({"explanation":fallback})
-    );
+    let fallback = omission_detail(None);
+    assert_eq!(fallback, "No note provided.");
+    assert_ne!(omission_detail(Some(&fallback)), fallback);
+}
+
+#[test]
+fn only_deliberately_skipped_claims_and_notes_can_be_signed() {
+    let id = "no_coercion".to_owned();
+    let mut omissions = vec![eidola_app_core::updater::UnaffirmedClaim {
+        claim_id: id.clone(),
+        statement: "Claim".into(),
+        note: None,
+    }];
+    let mut skipped = BTreeMap::new();
+    assert!(check_choices(&skipped, &omissions).is_err());
+    skipped.insert(id.clone(), None);
+    assert!(check_choices(&skipped, &[]).is_err());
+    check_choices(&skipped, &omissions).unwrap();
+    let mut doc = serde_json::json!({"claims":{"signing_freely":{"statement":"Claim"}}});
+    add_claim_notes(&mut doc, &skipped);
+    assert!(doc.get("notes").is_none());
+    assert!(doc["claims"].get(&id).is_none());
+    skipped.insert(id.clone(), Some("My note.".into()));
+    assert!(check_choices(&skipped, &omissions).is_err());
+    omissions[0].note = Some("My note.".into());
+    check_choices(&skipped, &omissions).unwrap();
+    add_claim_notes(&mut doc, &skipped);
+    assert_eq!(doc["notes"], serde_json::json!({(id.clone()):"My note."}));
+    assert!(doc["claims"].get(&id).is_none());
 }
 
 fn affirm(dry_run: bool, prompt: &str) -> Result<()> {
@@ -926,7 +972,7 @@ fn affirm_or_abort(prompt: &str) -> Result<()> {
         .lock()
         .read_line(&mut input)
         .context("reading stdin")?;
-    if input.trim() == "yes" {
+    if input.ends_with('\n') && input.trim() == "yes" {
         Ok(())
     } else {
         bail!("attestation aborted (expected `yes`)");
@@ -943,8 +989,8 @@ pub(crate) fn rfc3339_seconds_utc(t: time::OffsetDateTime) -> Result<String> {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn bootstrap_requires_a_specific_signed_reservation() {
-        use eidola_app_core::updater::{VerifiedAttestation, WithheldClaim};
+    fn bootstrap_requires_omitting_non_weakening() {
+        use eidola_app_core::updater::{UnaffirmedClaim, VerifiedAttestation};
         let mut att = VerifiedAttestation {
             attestant_id: "test".into(),
             attestant_name: "Test".into(),
@@ -956,17 +1002,17 @@ mod tests {
             attestant_statement: String::new(),
             claims: vec![],
             privacy_guarantees_doc_sha256: "c".repeat(64),
-            withheld: vec![],
+            unaffirmed: vec![],
         };
         assert!(super::check_bootstrap_answer(false, &att).is_ok());
         assert!(super::check_bootstrap_answer(true, &att).is_err());
-        att.withheld.push(WithheldClaim {
+        att.unaffirmed.push(UnaffirmedClaim {
             claim_id: "diff_reviewed".into(),
             statement: "Claim".into(),
-            explanation: None,
+            note: None,
         });
         assert!(super::check_bootstrap_answer(true, &att).is_err());
-        att.withheld[0].claim_id = super::NON_WEAKENING.into();
+        att.unaffirmed[0].claim_id = super::NON_WEAKENING.into();
         assert!(super::check_bootstrap_answer(true, &att).is_ok());
     }
 

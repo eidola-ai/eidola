@@ -11,7 +11,7 @@
 //!   not reproduced here; the attestations are the statements that it was.
 //! - Every attestation and transition signature, through the updater's
 //!   [publication checks](eidola_app_core::updater::verify_for_publication).
-//!   Publishing a signed reservation never grants installation authority.
+//!   Publishing an incomplete attestation never grants installation authority.
 //! - The signed macOS app: the unsigned build the manifest measured, plus
 //!   the published signature material, must reconstruct the published
 //!   signed zip, and the reconstruction must carry the signature the
@@ -208,19 +208,19 @@ pub fn run(args: Args) -> Result<()> {
     let complete = verified
         .attestations
         .iter()
-        .filter(|a| a.withheld.is_empty())
+        .filter(|a| a.unaffirmed.is_empty())
         .count();
     if complete < pins.min_human_attestations as usize {
         eprintln!("WARNING — {complete} complete attestations. Publishing will BLOCK self-update.");
     }
     for att in &verified.attestations {
         crate::attest::check_bootstrap_answer(release.fields.is_bootstrap(), att)?;
-        for claim in &att.withheld {
+        for claim in &att.unaffirmed {
             eprintln!(
-                "  WARNING — key {} withheld {}. {}",
+                "  WARNING — key {} did not affirm {}. {}",
                 att.fingerprint_hex,
                 claim.claim_id,
-                crate::attest::reservation_detail(claim.explanation.as_deref())
+                crate::attest::omission_detail(claim.note.as_deref())
             );
         }
     }

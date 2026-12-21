@@ -2877,7 +2877,7 @@ fn print_update_check(
             let structural = comparison
                 .deltas
                 .iter()
-                .filter(|d| !d.key.starts_with("withheld/"));
+                .filter(|d| !d.key.starts_with("unaffirmed/"));
             if structural.clone().next().is_some() {
                 println!("  {:<40} {:<44} attested", "claim", "expected");
             }
@@ -2898,7 +2898,7 @@ fn print_update_check(
                     comparison
                         .deltas
                         .iter()
-                        .filter(|d| d.expected.is_some() && !d.key.starts_with("withheld/"))
+                        .filter(|d| d.expected.is_some() && !d.key.starts_with("unaffirmed/"))
                         .count()
                 ),
                 comparison.expected.len(),
@@ -2928,19 +2928,19 @@ fn print_release_review(review: &eidola_app_core::updates::ReleaseReview) {
         review.release_signers.len()
     );
     for att in &review.attestations {
-        for claim in &att.withheld {
+        for claim in &att.unaffirmed {
             println!(
-                "  WARNING — key {} withheld {}",
+                "  WARNING — key {} did not affirm {}",
                 att.fingerprint_hex,
                 terminal::out(&claim.claim_id)
             );
-            if let Some(reason) = &claim.explanation {
-                println!("    Signed explanation");
+            if let Some(reason) = &claim.note {
+                println!("    Signed note");
                 for line in reason.lines() {
                     println!("      {}", terminal::out(line));
                 }
             } else {
-                println!("    No explanation provided.");
+                println!("    No note provided.");
             }
         }
     }

@@ -16,8 +16,8 @@ use crate::{
 pub const RELEASE_SCHEMA: u32 = 6;
 pub const ATTESTATION_SCHEMA: u32 = 2;
 
-/// Plain text shown in a terminal, desktop, and mobile. Keep notes and
-/// explanations bounded, without embedded terminal or bidi control codes.
+/// Plain text shown in a terminal, desktop, and mobile. Keep release and
+/// attestation notes bounded, without embedded terminal or bidi control codes.
 pub fn check_text(text: &str, max_bytes: usize) -> Result<()> {
     if text.trim().is_empty() || text.len() > max_bytes || text.chars().any(|c| {
         (c.is_control() && c != '\n')
@@ -332,7 +332,7 @@ mod tests {
         with_notes.schema_version = RELEASE_SCHEMA;
         assert!(release_statement(&with_notes).is_err());
         let mut contents = crate::trust_shapes::ReleaseContents::new("Approved notes").unwrap();
-        contents.record("bob", b"reservation").unwrap();
+        contents.record("bob", b"incomplete attestation").unwrap();
         contents.record("alice", b"approval").unwrap();
         with_notes.transition.as_mut().unwrap().contents = Some(contents);
         with_notes.release_notes = Some("Approved notes".into());

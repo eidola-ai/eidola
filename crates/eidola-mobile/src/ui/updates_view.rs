@@ -29,44 +29,44 @@ use super::stores::Stores;
 use super::update_store::{Offer, UpdateDisplay};
 use super::widgets::{Pill, error_note, grouped_digest, header, note, pill, section, value_row};
 
-fn explanation_text(explanation: Option<&str>, cx: &gpui::App) -> String {
-    match explanation {
-        Some(text) => format!("{}\n{text}", msg::updates_signed_explanation(cx)),
-        None => msg::updates_no_explanation(cx).to_string(),
+fn note_text(note: Option<&str>, cx: &gpui::App) -> String {
+    match note {
+        Some(text) => format!("{}\n{text}", msg::updates_signed_note(cx)),
+        None => msg::updates_no_note(cx).to_string(),
     }
 }
 
-fn reservation_signer(fingerprint: &str) -> String {
+fn omission_signer(fingerprint: &str) -> String {
     eidola_app_core::trust_root::attestant_label(fingerprint)
         .map(str::to_owned)
         .unwrap_or_else(|| grouped_digest(fingerprint).to_string())
 }
 
-fn reservation_warning(
+fn omission_warning(
     attestations: &[eidola_app_core::updater::VerifiedAttestation],
     cx: &gpui::App,
 ) -> Option<impl IntoElement> {
     let mut warnings = Vec::new();
     for att in attestations {
-        for claim in &att.withheld {
-            let title = msg::updates_withheld(cx, reservation_signer(&att.fingerprint_hex));
+        for claim in &att.unaffirmed {
+            let title = msg::updates_unaffirmed(cx, omission_signer(&att.fingerprint_hex));
             warnings.push(format!(
                 "{title}\n{} · Rekor #{}\n{}\n\n{}",
                 claim.claim_id,
                 att.rekor_log_index,
                 claim.statement,
-                explanation_text(claim.explanation.as_deref(), cx)
+                note_text(claim.note.as_deref(), cx)
             ));
         }
     }
     (!warnings.is_empty())
-        .then(|| error_note("updates/reservations", warnings.join("\n\n").into(), cx))
+        .then(|| error_note("updates/omissions", warnings.join("\n\n").into(), cx))
 }
 
 #[test]
 fn an_unlisted_name_uses_the_full_key_fingerprint() {
     let key = "ab".repeat(32);
-    assert_eq!(reservation_signer(&key).replace(' ', ""), key);
+    assert_eq!(omission_signer(&key).replace(' ', ""), key);
 }
 
 #[cfg(test)]
@@ -75,10 +75,10 @@ fn silence_is_localized_and_separate_from_signed_text(cx: &mut gpui::TestAppCont
     cx.update(|cx| {
         for locale in ["en", "es", "fr", "zh-Hans", "zh-Hant"] {
             super::i18n::apply(locale, cx);
-            let fallback = explanation_text(None, cx);
+            let fallback = note_text(None, cx);
             assert!(!fallback.is_empty());
-            assert_eq!(fallback == "No explanation provided.", locale == "en");
-            let signed = explanation_text(Some(&fallback), cx);
+            assert_eq!(fallback == "No note provided.", locale == "en");
+            let signed = note_text(Some(&fallback), cx);
             assert_ne!(signed, fallback);
             assert!(signed.ends_with(&fallback));
         }
@@ -113,7 +113,7 @@ fn attested_by(offer: &Offer, cx: &gpui::App) -> SharedString {
         .summary
         .attestations
         .iter()
-        .filter(|a| a.withheld.is_empty())
+        .filter(|a| a.unaffirmed.is_empty())
         .map(|a| {
             eidola_app_core::trust_root::attestant_label(&a.fingerprint_hex)
                 .unwrap_or(&a.attestant_name)
@@ -126,7 +126,7 @@ fn attested_by(offer: &Offer, cx: &gpui::App) -> SharedString {
         .summary
         .attestations
         .iter()
-        .filter(|a| a.withheld.is_empty())
+        .filter(|a| a.unaffirmed.is_empty())
         .map(|a| format!("#{}", a.rekor_log_index))
         .collect();
     msg::updates_attested_by(cx, names.join(", "), logs.join(", "))
@@ -174,15 +174,15 @@ impl UpdatesView {
                     .child(note(text, cx)),
             );
         }
-        // Keep each reservation visible even after the user accepts it.
-        col = col.children(reservation_warning(&offer.summary.attestations, cx));
+        // Keep each omission visible even after the user accepts it.
+        col = col.children(omission_warning(&offer.summary.attestations, cx));
         let shown = offer.approval_digest().to_owned();
         if offer.claims_changed() && !accepted {
             let structural = offer
                 .claims
                 .deltas
                 .iter()
-                .filter(|d| !d.key.starts_with("withheld/"));
+                .filter(|d| !d.key.starts_with("unaffirmed/"));
             let matching = offer
                 .claims
                 .expected
@@ -385,7 +385,7 @@ impl Render for UpdatesView {
                     ),
                     cx,
                 ))
-                .children(reservation_warning(&review.attestations, cx))
+                .children(omission_warning(&review.attestations, cx))
                 .into_any_element(),
             UpdateDisplay::Unverifiable { reason } => div()
                 .child(error_note(

@@ -273,13 +273,27 @@ async fn check(server: &MockServer) -> UpdateCheckResult {
 // Row: ok — a real, verified update
 // ---------------------------------------------------------------------------
 
-/// A schema-6 release signed by the same local CA, log and test keys as
-/// the historical fixture. Tamper only after signing the transition.
+const NON_WEAKENING: &str = "privacy_guarantees_not_weakened";
+
 async fn signed_inventory(
     server: &MockServer,
     also_complete: bool,
-    explanation: Option<&str>,
+    note: Option<&str>,
     tamper: impl FnOnce(&mut serde_json::Value),
+) -> CheckContext {
+    let mut omissions = vec![Some((NON_WEAKENING, note))];
+    if also_complete {
+        omissions.push(None);
+    }
+    signed_inventory_with_omissions(server, &omissions, |index, _| tamper(index)).await
+}
+
+/// A schema-6 release signed by the same local CA, log and test keys as
+/// the historical fixture. Each signer omits one claim or signs in full.
+async fn signed_inventory_with_omissions(
+    server: &MockServer,
+    omissions: &[Option<(&str, Option<&str>)>],
+    tamper: impl FnOnce(&mut serde_json::Value, &mut [(String, Vec<u8>)]),
 ) -> CheckContext {
     use eidola_attestation::{attestant_keys::ATTESTATION_CONTEXT, trust_shapes::ReleaseContents};
     use serde_json::{Value, json};
@@ -305,15 +319,15 @@ async fn signed_inventory(
         ),
         ("artifact-manifest.json".to_string(), manifest),
     ];
-    for (who, id) in [
-        (release_chain::ATTESTANT, "throwaway"),
-        (release_chain::OTHER, "second"),
-    ] {
+    for ((who, id), &omission) in [
+        (release_chain::ATTESTANT, "alice"),
+        (release_chain::OTHER, "bob"),
+    ]
+    .into_iter()
+    .zip(omissions)
+    {
         let keys = release_chain::keys(who);
         if who == release_chain::OTHER {
-            if !also_complete {
-                break;
-            }
             ctx.pins.trusted_attestants.push(keys.clone());
         }
         let mut document: Value = serde_json::from_str(
@@ -331,11 +345,15 @@ async fn signed_inventory(
         .unwrap();
         document["schema_version"] = 2.into();
         document["attestant"]["id"] = id.into();
-        if who == release_chain::ATTESTANT {
-            document["claims"]["privacy_guarantees_not_weakened"] = match explanation {
-                Some(reason) => json!({"explanation":reason}),
-                None => json!({"withheld":true}),
-            };
+        if let Some((claim, note)) = omission {
+            document["claims"]
+                .as_object_mut()
+                .unwrap()
+                .remove(claim)
+                .unwrap();
+            if let Some(text) = note {
+                document["notes"] = json!({(claim):text});
+            }
         }
         let document = serde_json::to_vec(&document).unwrap();
         let signed = release_chain::signed_blob(who, &document, ATTESTATION_CONTEXT);
@@ -373,7 +391,7 @@ async fn signed_inventory(
     let summary = eidola_app_core::updater::verify_for_publication(&fetcher, &draft, &ctx.pins)
         .await
         .unwrap();
-    assert!(summary.has_reservations());
+    assert!(summary.has_omissions());
     let mut higher_threshold = ctx.pins.clone();
     higher_threshold.min_human_attestations = 2;
     assert!(
@@ -381,7 +399,7 @@ async fn signed_inventory(
             .await
             .is_err()
     );
-    tamper(&mut index);
+    tamper(&mut index, &mut assets);
     Mock::given(method("GET"))
         .and(path(LATEST))
         .respond_with(ResponseTemplate::new(200).set_body_json(index))
@@ -398,7 +416,77 @@ async fn signed_inventory(
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn signed_reservation_is_visible_but_cannot_substitute_for_quorum() {
+async fn complementary_omissions_still_leave_zero_complete_attestations() {
+    let server = MockServer::start().await;
+    let ctx = signed_inventory_with_omissions(
+        &server,
+        &[
+            Some(("free_to_attest_truthfully", None)),
+            Some((NON_WEAKENING, None)),
+        ],
+        |_, _| {},
+    )
+    .await;
+    let result = check_for_update(&http_client(), &ctx, None).await;
+    let UpdateCheckResult::Unverifiable {
+        review: Some(review),
+        ..
+    } = result
+    else {
+        panic!("expected blocked update: {result:#?}");
+    };
+    assert_eq!(review.complete(), 0);
+    assert_eq!(review.attestations.len(), 2);
+    for (id, missing) in [
+        ("alice", "free_to_attest_truthfully"),
+        ("bob", NON_WEAKENING),
+    ] {
+        let att = review
+            .attestations
+            .iter()
+            .find(|a| a.attestant_id == id)
+            .unwrap();
+        assert_eq!(att.unaffirmed.len(), 1);
+        assert_eq!(att.unaffirmed[0].claim_id, missing);
+        assert_eq!(att.claims.len(), 8);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_claim_or_note_after_signing_is_not_a_valid_omission() {
+    for (section, key) in [
+        ("claims", "free_to_attest_truthfully"),
+        ("notes", NON_WEAKENING),
+    ] {
+        let server = MockServer::start().await;
+        let ctx = signed_inventory_with_omissions(
+            &server,
+            &[Some((NON_WEAKENING, Some("A note."))), None],
+            |_, assets| {
+                let (_, bytes) = assets
+                    .iter_mut()
+                    .find(|(name, _)| name == "alice.json")
+                    .unwrap();
+                let mut doc: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+                let map = doc[section].as_object_mut().unwrap();
+                map.remove(key).unwrap();
+                if map.is_empty() {
+                    doc.as_object_mut().unwrap().remove(section);
+                }
+                *bytes = serde_json::to_vec(&doc).unwrap();
+            },
+        )
+        .await;
+        let result = check_for_update(&http_client(), &ctx, None).await;
+        assert!(
+            matches!(result, UpdateCheckResult::Unverifiable { review: None, .. }),
+            "{result:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_note_is_visible_but_cannot_substitute_for_quorum() {
     let server = MockServer::start().await;
     let ctx = signed_inventory(
         &server,
@@ -414,7 +502,7 @@ async fn signed_reservation_is_visible_but_cannot_substitute_for_quorum() {
         ..
     } = &result
     else {
-        panic!("expected signed refusal: {result:#?}");
+        panic!("expected blocked update: {result:#?}");
     };
     assert_eq!(review.complete(), 0);
     assert!(reason.contains("The review obligation changed."));
@@ -431,9 +519,9 @@ async fn signed_reservation_is_visible_but_cannot_substitute_for_quorum() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn separate_complete_quorum_requires_consent_bound_to_exact_objection() {
+async fn separate_complete_quorum_requires_consent_bound_to_exact_note() {
     let server = MockServer::start().await;
-    let ctx = signed_inventory(&server, true, Some("First reservation."), |_| {}).await;
+    let ctx = signed_inventory(&server, true, Some("First note."), |_| {}).await;
     let result = check_for_update(&http_client(), &ctx, None).await;
     let UpdateCheckResult::ClaimsChanged {
         release,
@@ -445,7 +533,7 @@ async fn separate_complete_quorum_requires_consent_bound_to_exact_objection() {
     assert_eq!(comparison.deltas.len(), 1);
     assert_eq!(
         comparison.deltas[0].attested.as_deref(),
-        Some("First reservation.")
+        Some("First note.")
     );
     let review = release.review.as_ref().unwrap();
     assert_eq!(review.complete(), 1);
@@ -476,7 +564,7 @@ async fn separate_complete_quorum_requires_consent_bound_to_exact_objection() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_silent_reservation_still_blocks_or_requires_its_own_consent() {
+async fn an_omission_without_a_note_still_blocks_or_requires_its_own_consent() {
     let server = MockServer::start().await;
     let blocked = signed_inventory(&server, false, None, |_| {}).await;
     let result = check_for_update(&http_client(), &blocked, None).await;
@@ -486,11 +574,11 @@ async fn a_silent_reservation_still_blocks_or_requires_its_own_consent() {
         ..
     } = &result
     else {
-        panic!("expected signed refusal: {result:#?}");
+        panic!("expected blocked update: {result:#?}");
     };
     assert_eq!(review.complete(), 0);
-    assert!(reason.contains("No explanation provided."));
-    assert!(review.attestations[0].withheld[0].explanation.is_none());
+    assert!(reason.contains("No note provided."));
+    assert!(review.attestations[0].unaffirmed[0].note.is_none());
     assert!(review.notes.contains("Review obligations changed."));
 
     let server = MockServer::start().await;
@@ -505,7 +593,7 @@ async fn a_silent_reservation_still_blocks_or_requires_its_own_consent() {
     };
     assert_eq!(release.review.as_ref().unwrap().complete(), 1);
     assert_eq!(comparison.deltas.len(), 1);
-    assert!(comparison.deltas[0].key.starts_with("withheld/"));
+    assert!(comparison.deltas[0].key.starts_with("unaffirmed/"));
     assert!(comparison.deltas[0].attested.is_none());
     let accepted = AcceptedClaims {
         version: release.version.clone(),
@@ -517,11 +605,10 @@ async fn a_silent_reservation_still_blocks_or_requires_its_own_consent() {
         UpdateCheckResult::UpdateAvailable { .. }
     ));
 
-    // Even an explanation identical to the local fallback is different
+    // Even a note identical to the local fallback is different
     // signed evidence and requires new consent.
     let changed = MockServer::start().await;
-    let explained =
-        signed_inventory(&changed, true, Some("No explanation provided."), |_| {}).await;
+    let explained = signed_inventory(&changed, true, Some("No note provided."), |_| {}).await;
     assert!(matches!(
         check_for_update(&http_client(), &explained, Some(&accepted)).await,
         UpdateCheckResult::ClaimsChanged { .. }
@@ -529,7 +616,7 @@ async fn a_silent_reservation_still_blocks_or_requires_its_own_consent() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_distributor_cannot_strip_dissent_or_substitute_notes() {
+async fn a_distributor_cannot_strip_an_attestation_or_substitute_notes() {
     for strip in [true, false] {
         let server = MockServer::start().await;
         let ctx = signed_inventory(&server, true, Some("I object."), |index| {

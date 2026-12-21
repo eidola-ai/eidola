@@ -4,4 +4,4 @@ We weakened our review guarantee. An attestant no longer promises to have person
 
 We also removed the promise that the approval screen lists every skipped release. Eidola still verifies each transition. A user can authorize a specific update or explicitly choose an update policy.
 
-The new updater checks the source commit and signing environment in GitHub's manifest signature. It shows signed release notes, privacy document changes, and individual claims. A signed objection requires extra confirmation even when enough other people have affirmed every claim. Without enough complete attestations, self-update is blocked.
+The new updater checks the source commit and signing environment in GitHub's manifest signature. It shows signed release notes, privacy document changes, and individual claims. If a signed attestation omits a required claim, the updater asks for extra confirmation even when enough other people have affirmed every claim. Without enough complete attestations, self-update is blocked.

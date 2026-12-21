@@ -178,7 +178,7 @@ pub struct ReleaseTransition {
 }
 
 /// The inventory is finalized before the transition is signed. A mirror may
-/// move the files, but cannot add, replace or hide a signed reservation.
+/// move the files, but cannot add, replace or hide an incomplete attestation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseContents {

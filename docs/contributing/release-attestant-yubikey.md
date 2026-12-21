@@ -225,7 +225,7 @@ For a `pkcs11:` key, `release-attest` asks for the PIN once if `COSIGN_PKCS11_PI
 
 If the ML-DSA-87 file is missing, connect the drive and press Enter to check again. The tool checks both keys against the predecessor's pins and unseals the ML-DSA key before showing any claims. After it reports that the key is unlocked, you can disconnect the ML-DSA drive. A rejected PIN or incorrect passphrase stops the run. Check the credentials before starting again.
 
-Review the Sigstore notice, then type `yes` for each claim you affirm and separately for the release transition. Each document has its own signing prompt. Check the filename, press Enter when ready, and touch the YubiKey when it flashes. Type `q` at the readiness prompt to cancel. The tool makes the local ML-DSA-87 signature first and verifies both signatures before upload.
+Review the Sigstore notice and the signing guidance. Type `yes` only for claims you affirm. To skip a claim, type `skip`, then enter a public, signed note or `/none` to omit it. Review any omissions before signing. Authorize the release transition separately. Each document has its own signing prompt. Check the filename, press Enter when ready, and touch the YubiKey when it flashes. Type `q` at the readiness prompt to cancel. The tool makes the local ML-DSA-87 signature first and verifies both signatures before upload.
 
 A missed touch or disconnected token can return you to the readiness prompt. Press Enter to try the same document again. The tool keeps the local signature and the affirmed claims. If cosign may have already logged the signature (for example, a Rekor timeout), the tool stops. Check the existing evidence before retrying.
 

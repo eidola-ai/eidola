@@ -56,7 +56,7 @@ pub const STANDALONE_CLAIMS: &[&str] = &[
     "manifest_reproduced",
     "no_coercion",
     "no_compelled_subversion",
-    "no_gag_preventing_attestation",
+    "free_to_attest_truthfully",
     "signing_freely",
 ];
 
@@ -352,10 +352,10 @@ mod tests {
             [
                 "code_delivers_guarantees",
                 "diff_reviewed",
+                "free_to_attest_truthfully",
                 "manifest_reproduced",
                 "no_coercion",
                 "no_compelled_subversion",
-                "no_gag_preventing_attestation",
                 "no_known_backdoor",
                 "privacy_guarantees_not_weakened",
                 "signing_freely",
