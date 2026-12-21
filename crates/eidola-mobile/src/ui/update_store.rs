@@ -26,7 +26,7 @@ use eidola_app_core::updater::mobile::{
     BundleReport, BundleState, BundleUpdate, EMBEDDED, PendingBundleUpdate,
 };
 use eidola_app_core::updater::{ReleaseCheckError, ReleaseSummary};
-use eidola_app_core::updates::ClaimsComparison;
+use eidola_app_core::updates::{ClaimsComparison, ReleaseReview};
 use gpui::{Context, Task};
 
 use super::host::Host;
@@ -55,7 +55,7 @@ pub enum UpdateDisplay {
     },
     /// Signed statements verified but too few attestants affirmed every claim.
     Insufficient {
-        reason: String,
+        review: Rc<ReleaseReview>,
     },
     /// The check could not reach the release feed. Not a security signal.
     CheckFailed {
@@ -275,9 +275,9 @@ impl UpdateStore {
                 UpdateDisplay::Available(offer)
             }
             Err(ReleaseCheckError::Rejected(reason)) => UpdateDisplay::Unverifiable { reason },
-            Err(ReleaseCheckError::Insufficient { reason, .. }) => {
-                UpdateDisplay::Insufficient { reason }
-            }
+            Err(ReleaseCheckError::Insufficient { review, .. }) => UpdateDisplay::Insufficient {
+                review: review.into(),
+            },
             Err(ReleaseCheckError::Unreachable(reason)) => UpdateDisplay::CheckFailed { reason },
         };
     }

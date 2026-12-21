@@ -763,7 +763,7 @@ mod tests {
             attested_at: String::new(),
             attestant_statement: String::new(),
             claims: vec![],
-            withheld: vec![],
+            unaffirmed: vec![],
             privacy_guarantees_doc_sha256: String::new(),
         }];
         let evidence = ReleaseEvidence {

@@ -70,7 +70,7 @@ async fn verifies_every_hop_and_lists_all_skipped_versions() {
 }
 
 #[tokio::test]
-async fn never_skip_a_quorate_release_with_a_signed_reservation() {
+async fn never_skip_a_quorate_release_with_an_incomplete_attestation() {
     let (_, result) = verify_chain(
         bytes(history(4)),
         "1.0.0",
@@ -90,10 +90,10 @@ async fn never_skip_a_quorate_release_with_a_signed_reservation() {
                     attestant_statement: String::new(),
                     claims: vec![],
                     privacy_guarantees_doc_sha256: "c".repeat(64),
-                    withheld: vec![WithheldClaim {
+                    unaffirmed: vec![UnaffirmedClaim {
                         claim_id: "privacy_guarantees_not_weakened".into(),
                         statement: "Claim".into(),
-                        explanation: "Explanation".into(),
+                        note: None,
                     }],
                 });
             }

@@ -447,7 +447,7 @@ fn render_update_available(
             "Eidola v{} is available",
             release.version
         ))));
-    col = col.children(render_reservations(&details, cx));
+    col = col.children(render_omissions(&details, cx));
     if release.claims_accepted {
         col = col.child(
             div()
@@ -552,16 +552,16 @@ fn render_sections(
     )
 }
 
-fn render_reservations(details: &UpdateDetails<'_>, cx: &gpui::App) -> Option<impl IntoElement> {
-    let reservations = details.reservations();
-    if reservations.is_empty() {
+fn render_omissions(details: &UpdateDetails<'_>, cx: &gpui::App) -> Option<impl IntoElement> {
+    let omissions = details.omissions();
+    if omissions.is_empty() {
         return None;
     }
-    let title = "An attestant withheld a claim";
+    let title = "An attestant did not affirm a claim";
     Some(
         v_flex()
-            .id("update-reservations")
-            .probe("updates/reservations", gpui::Role::Alert, title)
+            .id("update-omissions")
+            .probe("updates/omissions", gpui::Role::Alert, title)
             .w_full()
             .gap_3()
             .p_3()
@@ -574,10 +574,10 @@ fn render_reservations(details: &UpdateDetails<'_>, cx: &gpui::App) -> Option<im
                     .child(title),
             )
             .children(
-                reservations
+                omissions
                     .into_iter()
                     .enumerate()
-                    .map(|(i, text)| selectable(format!("reservation/{i}"), text)),
+                    .map(|(i, text)| selectable(format!("omission/{i}"), text)),
             ),
     )
 }
@@ -634,7 +634,7 @@ fn render_unverifiable(
                 ),
         )
         .child(div().text_sm().child(consequence))
-        .children(details.and_then(|d| render_reservations(d, cx)))
+        .children(details.and_then(|d| render_omissions(d, cx)))
         .children(details.is_none().then(|| {
             Section::new("diagnostic", "Verification failure")
                 .row(reason)
@@ -687,7 +687,7 @@ fn render_claims_changed(
         .child(div().text_sm().child(
             "The signatures verified. Review the differences before allowing this update. Installation requires a separate action.",
         ))
-        .children(render_reservations(&details, cx))
+        .children(render_omissions(&details, cx))
         .child(render_chain(release, cx))
         .child(table)
         .child(render_sections(&details, Some(release), view, cx))

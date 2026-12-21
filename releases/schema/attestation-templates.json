@@ -14,8 +14,8 @@
       "sources": {},
       "cross_checks": {}
     },
-    "no_gag_preventing_attestation": {
-      "template": "I am not currently subject to any gag order, nondisclosure obligation, or other restriction that prevents me from truthfully making any claim in this attestation.",
+    "free_to_attest_truthfully": {
+      "template": "I am not currently subject to any nondisclosure obligation, gag order, or other restriction that prevents me from attesting truthfully about this release.",
       "sources": {},
       "cross_checks": {}
     },

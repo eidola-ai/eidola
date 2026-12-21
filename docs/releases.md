@@ -35,17 +35,17 @@ Crucially, **everything in the manifest is a deterministic function of the repos
 
 ### What an attestant affirms
 
-Each human attestation is a structured document containing specific, positive claims rendered from [pinned templates](https://github.com/eidola-ai/eidola/blob/main/releases/schema/attestation-templates.json). Your app re-renders each required claim from its own compiled-in templates and checks it word for word. Only an attestation that affirms every required claim counts toward the minimum. An initial release without a predecessor omits the comparison with a previous release and the claims based on that review.
+Each human attestation is a structured document containing specific, positive claims rendered from [pinned templates](https://github.com/eidola-ai/eidola/blob/main/releases/schema/attestation-templates.json). Your app re-renders each required claim from its own compiled-in templates and checks it word for word. Only complete attestations count toward the minimum. Each affirms all the applicable claims below. For an initial release without a predecessor, the comparison with a previous release and the claims based on that review do not apply.
 
 - **Build and code integrity.** The attestant personally reproduced `artifact-manifest.json` from the release commit on hardware under their exclusive physical control and matched the published manifest byte for byte. Where a previous release exists, they reviewed the changes between the two release commits in sufficient detail to support the claims they make.
 - **Privacy commitments.** Based on that review, the attestant knows of no backdoor, covert surveillance mechanism, undisclosed data path or change that prevents the code from delivering the [privacy guarantees](privacy-guarantees.md). They affirm that the document preserves every guarantee in effect at the previous release.
-- **Freedom from compulsion.** The attestant affirms they are signing freely with keys held only on devices under their exclusive physical control. They are free of coercion, gag orders preventing truthful attestation and legal compulsion to weaken the release or misrepresent its properties.
+- **Freedom from compulsion.** The attestant affirms they are signing freely with keys held only on devices under their exclusive physical control. They are free of coercion, restrictions preventing truthful attestation about this release and legal compulsion to weaken the release or misrepresent its properties.
 
 Attestations cover what anyone can rebuild from source. Platform signatures added on top, such as Apple's on the macOS app, change no code; your app checks them separately before installing ([Apps & platform verification](apps.md#macos-and-apple-signing)).
 
-A signer who cannot affirm a claim must withhold it. A signed reservation is different from a signature that never arrived. If your app receives such a reservation from a trusted attestant, installation requires a prominent warning and separate confirmation, even if enough other people have signed complete attestations. You cannot override a shortfall in the required number of complete attestations.
+An attestant may skip a claim and may include a signed note about it. An omission alone tells you only that this person did not affirm that claim. Your app identifies each such omission by comparing the signed document with its own templates. Even if enough other people signed complete attestations, your app warns you and requires separate confirmation before installing. You cannot override a shortfall in complete attestations.
 
-If a release [weakens a guarantee](privacy-guarantees.md#how-this-document-evolves), the attestant must withhold the claim that every previous guarantee was preserved. The release notes must explain what changed. Moving to such a release requires a separate installation outside self-update.
+If a release [weakens a guarantee](privacy-guarantees.md#how-this-document-evolves), the attestant must omit the claim that every previous guarantee was preserved. The release notes must explain what changed. Moving to such a release requires a separate installation outside self-update.
 
 ### What constitutes human review?
 

@@ -434,19 +434,19 @@ pub enum UpdateCheckResult {
     /// `release.release_url` in the browser.
     UpdateAvailable { release: VerifiedRelease },
     /// A newer release failed verification or lacks complete quorum.
-    /// Only an authenticated reservation can carry a signed review.
+    /// Only an authenticated incomplete attestation can carry a signed review.
     /// `reason` states exactly what failed. The UI must surface this
     /// loudly and must never link to the artifact.
     Unverifiable {
         version: String,
         tag: String,
         reason: String,
-        /// Only present for an authenticated release with a signed reservation
+        /// Only present for an authenticated release with an incomplete attestation
         /// leaving fewer complete attestations than the installed policy requires.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         review: Option<Box<ReleaseReview>>,
     },
-    /// The release has complete quorum but includes a signed reservation
+    /// The release has complete quorum but includes an incomplete attestation
     /// or differs structurally from this build's expectations. The user makes
     /// the trust call from the side-by-side; default is NOT trusted.
     ClaimsChanged {
@@ -536,7 +536,7 @@ impl ReleaseReview {
     pub fn complete(&self) -> usize {
         self.attestations
             .iter()
-            .filter(|a| a.withheld.is_empty())
+            .filter(|a| a.unaffirmed.is_empty())
             .count()
     }
 
@@ -548,11 +548,17 @@ impl ReleaseReview {
             self.notes
         );
         for att in &self.attestations {
-            for claim in &att.withheld {
+            for claim in &att.unaffirmed {
                 message.push_str(&format!(
-                    "\nKey {} withheld {}. {}",
-                    att.fingerprint_hex, claim.claim_id, claim.explanation
+                    "\nKey {} did not affirm {}. ",
+                    att.fingerprint_hex, claim.claim_id,
                 ));
+                if let Some(note) = &claim.note {
+                    message.push_str("Signed note\n");
+                    message.push_str(note);
+                } else {
+                    message.push_str("No note provided.");
+                }
             }
         }
         message
@@ -589,8 +595,9 @@ pub struct ClaimsComparison {
     pub deltas: Vec<ClaimDelta>,
 }
 
-/// One differing claim row. `None` on a side means the claim is absent
-/// there.
+/// A differing manifest row has `None` on a side where a field is absent.
+/// An `unaffirmed/<key>/<claim>` row records an omitted claim. Its
+/// `attested` field contains the signer's note, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimDelta {
     pub key: String,
@@ -639,7 +646,8 @@ pub struct AcceptedClaims {
 // Rule 5 counts an attestant signature only as a P-384 + ML-DSA-87 pair.
 // Rule 6 requires a GitHub-hosted manifest signer at the release commit.
 // Rule 7 authenticates the inventory and binds consent to its statement.
-pub const VERDICT_RULES: u32 = 7;
+// Rule 8 derives unaffirmed claims from the pinned template and validates optional notes.
+pub const VERDICT_RULES: u32 = 8;
 
 /// Where installing the offered update stands, in this process.
 ///
@@ -964,7 +972,7 @@ pub async fn check_outcome(client: &crate::transport::Client, ctx: &CheckContext
         serde_json::from_slice(&evidence.manifest_bytes).unwrap_or(serde_json::Value::Null);
     let attested = attested_claims(&manifest_value);
     let mut deltas = compare_claims(&ctx.expected_claims, &attested);
-    deltas.extend(evidence.summary.reservation_deltas());
+    deltas.extend(evidence.summary.omission_deltas());
 
     let summary = evidence.summary;
     let release = VerifiedRelease {

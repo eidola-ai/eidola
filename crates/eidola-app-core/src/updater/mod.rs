@@ -450,22 +450,22 @@ pub struct ReleaseSummary {
 }
 
 impl ReleaseSummary {
-    pub fn has_reservations(&self) -> bool {
-        self.attestations.iter().any(|a| !a.withheld.is_empty())
+    pub fn has_omissions(&self) -> bool {
+        self.attestations.iter().any(|a| !a.unaffirmed.is_empty())
     }
 
     pub fn approval_digest<'a>(&'a self, manifest: &'a str) -> &'a str {
         self.review.as_ref().map_or(manifest, |r| &r.digest)
     }
 
-    pub fn reservation_deltas(&self) -> impl Iterator<Item = crate::updates::ClaimDelta> + '_ {
+    pub fn omission_deltas(&self) -> impl Iterator<Item = crate::updates::ClaimDelta> + '_ {
         self.attestations.iter().flat_map(|att| {
-            att.withheld
+            att.unaffirmed
                 .iter()
                 .map(move |claim| crate::updates::ClaimDelta {
-                    key: format!("withheld/{}/{}", att.fingerprint_hex, claim.claim_id),
+                    key: format!("unaffirmed/{}/{}", att.fingerprint_hex, claim.claim_id),
                     expected: Some(claim.statement.clone()),
-                    attested: Some(claim.explanation.clone()),
+                    attested: claim.note.clone(),
                 })
         })
     }
@@ -503,15 +503,16 @@ pub struct VerifiedAttestation {
     pub attested_at: String,
     pub attestant_statement: String,
     pub claims: Vec<VerifiedClaim>,
-    pub withheld: Vec<WithheldClaim>,
+    pub unaffirmed: Vec<UnaffirmedClaim>,
     pub privacy_guarantees_doc_sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct WithheldClaim {
+pub struct UnaffirmedClaim {
     pub claim_id: String,
     pub statement: String,
-    pub explanation: String,
+    /// Optional signed note. The absence of a claim alone says nothing about why.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -905,7 +906,7 @@ async fn verify_chain<
         }
         if checkpoint
             || !changes.is_empty()
-            || evidence.summary.has_reservations()
+            || evidence.summary.has_omissions()
             || remaining.peek().is_none()
         {
             if let Some(review) = &mut evidence.summary.review {
@@ -985,8 +986,8 @@ pub async fn verify_release(
     verify_release_traced(fetcher, release, pins, &Tracer::new(false)).await
 }
 
-/// Check publication authority and every supplied document. A signed
-/// reservation may make a release publishable yet ineligible for self-update.
+/// Check publication authority and every supplied document. An incomplete
+/// attestation may make a release publishable yet ineligible for self-update.
 /// Deliberately return only the display summary, never installable evidence.
 pub async fn verify_for_publication(
     fetcher: &Fetcher,
