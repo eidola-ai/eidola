@@ -441,6 +441,14 @@ mod tests {
     #[test]
     fn a_thinking_setting_is_held_to_the_format() {
         for architecture in Architecture::ALL {
+            let mut omitted = request("", r#""hi""#);
+            assert!(check_prompt(&mut omitted, architecture).is_ok());
+            let mut enabled = request(r#","enable_thinking":true"#, r#""hi""#);
+            assert!(check_prompt(&mut enabled, architecture).is_ok());
+            let mut disabled = request(r#","enable_thinking":false"#, r#""hi""#);
+            assert!(check_prompt(&mut disabled, architecture).is_ok());
+            let mut none = request(r#","reasoning_effort":"none""#, r#""hi""#);
+            assert!(check_prompt(&mut none, architecture).is_ok());
             let mut low = request(r#","reasoning_effort":"low""#, r#""hi""#);
             assert!(check_prompt(&mut low, architecture).is_ok());
             let mut both = request(
@@ -448,6 +456,15 @@ mod tests {
                 r#""hi""#,
             );
             let message = match check_prompt(&mut both, architecture) {
+                Err(ServerError::BadRequest { message }) => message,
+                other => panic!("{other:?}"),
+            };
+            assert!(message.contains("disagree"), "{message}");
+            let mut conflict_on = request(
+                r#","reasoning_effort":"none","enable_thinking":true"#,
+                r#""hi""#,
+            );
+            let message = match check_prompt(&mut conflict_on, architecture) {
                 Err(ServerError::BadRequest { message }) => message,
                 other => panic!("{other:?}"),
             };

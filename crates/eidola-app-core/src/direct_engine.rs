@@ -610,6 +610,24 @@ mod tests {
             );
         }
         tinfoil_verifier::validate_pins(&catalog.all_pins()).expect("the pins compile");
+
+        let qwen35 = catalog
+            .models
+            .iter()
+            .find(|m| m.architecture == "Qwen35Dense2B")
+            .expect("Qwen3.5-2B is in the compiled direct-engine catalog");
+        assert!(qwen35.reasoning);
+        assert_eq!(qwen35.output_budget_class, "standard");
+        let listed = qwen35.listing("qwen3.5-2b", &["qwen3.5-2b"]);
+        assert_eq!(listed["capabilities"]["reasoning"]["supported"], true);
+        assert_eq!(listed["output_budget_class"], "standard");
+        let parsed: crate::ModelListEntry =
+            serde_json::from_value(listed).expect("synthesized listing parses");
+        assert_eq!(parsed.declared_capabilities().reasoning, Some(true));
+        assert_eq!(
+            parsed.declared_budget_class(),
+            Some(crate::OutputBudgetClass::Standard)
+        );
     }
 
     #[test]

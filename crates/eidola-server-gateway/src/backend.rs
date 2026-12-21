@@ -857,6 +857,14 @@ pub(crate) mod tests {
                 );
             }
         }
+        let published = Catalog::new(None).unwrap();
+        let qwen35 = published
+            .models()
+            .iter()
+            .find(|m| m.id == "qwen3.5-2b")
+            .expect("qwen3.5-2b is listed");
+        assert!(qwen35.capabilities.reasoning.supported);
+        assert_eq!(qwen35.output_budget_class, OutputBudgetClass::Standard);
     }
 
     /// This server registers exactly one inference route, so every row it

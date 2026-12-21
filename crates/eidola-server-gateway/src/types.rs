@@ -394,7 +394,7 @@ pub struct ModelCapabilities {
     /// name answers it where "supports tool use" does not.
     pub tool_calling: Capability,
 
-    /// Whether the model produces reasoning content before its answer.
+    /// Whether the model supports reasoning before its answer (by default or opt-in).
     pub reasoning: Capability,
 
     /// The content kinds the model accepts.
