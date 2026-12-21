@@ -7099,10 +7099,10 @@ impl Inner {
     /// passages, plus a trailing block for the references the body never
     /// embedded (see [`render_post_for_model`]).
     ///
-    /// One reference query per distinct context action — the marker-bearing
-    /// fast path is gone on purpose: a reference with no marker is precisely
-    /// what used to reach nobody, and the query count stays proportional to the
-    /// ancestry walk `get_upstream_context` already performs per hop.
+    /// Reference edges are fetched in chunked batches across all distinct
+    /// context actions rather than one query per action — keeping the exact
+    /// database-read semantics (including marker-less footnotes and edits that
+    /// race `ThreadSnapshot`) without O(N) async round trips on long threads.
     ///
     /// `rows` are (action, content block) pairs in order, so an action's blocks
     /// are one consecutive run: markers expand block by block and the trailing
@@ -7112,37 +7112,9 @@ impl Inner {
         &self,
         conn: &turso::Connection,
         thread: &ThreadSnapshot,
-        mut rows: Vec<db::SpaceActionRow>,
+        rows: Vec<db::SpaceActionRow>,
     ) -> Result<Vec<db::SpaceActionRow>, AppError> {
-        let mut start = 0;
-        while start < rows.len() {
-            let mut end = start + 1;
-            while end < rows.len() && rows[end].action_id == rows[start].action_id {
-                end += 1;
-            }
-            let entries = reference_entries(conn, thread, &rows[start].action_id).await?;
-            if !entries.is_empty() {
-                let mut expanded = std::collections::BTreeSet::new();
-                for row in &mut rows[start..end] {
-                    if let Some(text) = row.text_content.as_deref() {
-                        let (rendered, ordinals) = expand_embed_strings(text, &entries);
-                        expanded.extend(ordinals);
-                        row.text_content = Some(rendered);
-                    }
-                }
-                if let Some(block) = reference_block(&entries, &expanded) {
-                    let last = &mut rows[end - 1];
-                    let mut text = last.text_content.take().unwrap_or_default();
-                    if !text.is_empty() {
-                        text.push_str("\n\n");
-                    }
-                    text.push_str(&block);
-                    last.text_content = Some(text);
-                }
-            }
-            start = end;
-        }
-        Ok(rows)
+        expand_context_embeds_rows(conn, thread, rows).await
     }
 
     // --- Participant CRUD (per-space) -----------------------------------
@@ -10033,22 +10005,12 @@ impl Inner {
         // invariant the trunk must keep — growth here is append-only.
         // Messages and their action ids come out of the same splice below, so
         // the context assembly records the composition that was actually sent.
-        type TraceMessages = (Vec<serde_json::Value>, Vec<String>);
-        let mut own_traces: std::collections::HashMap<String, TraceMessages> =
-            std::collections::HashMap::new();
-        let mut seen_traces: std::collections::HashSet<String> = std::collections::HashSet::new();
-        // One cheap read gates the per-inference lookups: a space that has
+        // One cheap read gates the batched trace lookup: a space that has
         // never run a tool — the overwhelming majority — pays a single
-        // `LIMIT 1` and nothing else.
-        if !own_inferences.is_empty() && db::space_has_trace_actions(&db_conn, &space_id).await? {
-            for inference_id in &own_inferences {
-                let blocks = db::assembly_trace_blocks(&db_conn, inference_id).await?;
-                let (msgs, ids) = trace_messages(&blocks, &mut seen_traces);
-                if !msgs.is_empty() {
-                    own_traces.insert(inference_id.clone(), (msgs, ids));
-                }
-            }
-        }
+        // `LIMIT 1` and nothing else. When traces exist, trace action ids are
+        // deduplicated across `own_inferences` in spine order before their
+        // `content_block` payloads are fetched once per unique trace action.
+        let mut own_traces = load_own_traces(&db_conn, &space_id, &own_inferences).await?;
 
         // Prepend the responding participant's effective system prompt as a
         // leading `system` message (Participants v1), with the header
@@ -10139,22 +10101,8 @@ impl Inner {
         // the wire — between the post it answered and the answer it produced —
         // rather than being appended after the conversation. (This turn's own
         // rounds are appended by the loop, which is where they were sent.)
-        let mut messages: Vec<serde_json::Value> = Vec::with_capacity(posts.len() + 2);
-        let mut context_action_ids: Vec<String> = Vec::with_capacity(posts.len());
-        messages.push(serde_json::json!({"role": "system", "content": system_content}));
-        for (action_id, m) in &posts {
-            if let Some((trace, trace_ids)) = own_traces.remove(action_id) {
-                messages.extend(trace);
-                context_action_ids.extend(trace_ids);
-            }
-            messages.push(serde_json::json!({"role": m.role, "content": m.content}));
-            // The assembly is keyed by action, so an id is recorded once even
-            // if it somehow rendered twice (the position sequence is the
-            // record's own ordering, not a message count).
-            if !context_action_ids.contains(action_id) {
-                context_action_ids.push(action_id.clone());
-            }
-        }
+        let (mut messages, mut context_action_ids) =
+            assemble_context_messages(system_content, &posts, &mut own_traces);
 
         // The trailing volatile block: appended *after* the post being
         // answered, and the only message that is volatile — so a re-request of
@@ -20252,9 +20200,13 @@ impl TurnPrep {
         // A tool loop's own rounds were fed upstream too (as the in-flight
         // assistant/`tool` messages), so they belong in the assembly record —
         // "exactly the actions fed into this inference" stays literally true.
-        for id in &self.trace_action_ids {
-            if !fed_ids.contains(id) {
-                fed_ids.push(id.clone());
+        if !self.trace_action_ids.is_empty() {
+            let mut fed_id_set: std::collections::HashSet<&str> =
+                self.context_action_ids.iter().map(String::as_str).collect();
+            for id in &self.trace_action_ids {
+                if fed_id_set.insert(id.as_str()) {
+                    fed_ids.push(id.clone());
+                }
             }
         }
         for (pos, aid) in fed_ids.iter().enumerate() {
@@ -21735,11 +21687,76 @@ fn reference_block(
 /// references at all. Splitting it this way degrades in the safe direction
 /// instead: the passages always travel, and only their naming falls back to
 /// "elsewhere".
+/// Batch-expand `{{ embed N }}` markers and unembedded reference footnote
+/// blocks across upstream context rows.
+async fn expand_context_embeds_rows(
+    conn: &turso::Connection,
+    thread: &ThreadSnapshot,
+    mut rows: Vec<db::SpaceActionRow>,
+) -> Result<Vec<db::SpaceActionRow>, AppError> {
+    let mut distinct_ids: Vec<&str> = Vec::new();
+    let mut prev: Option<&str> = None;
+    for row in &rows {
+        let id = row.action_id.as_str();
+        if prev != Some(id) {
+            distinct_ids.push(id);
+            prev = Some(id);
+        }
+    }
+    if distinct_ids.is_empty() {
+        return Ok(rows);
+    }
+    let refs_by_action = db::reference_antecedents_batch(conn, &distinct_ids).await?;
+    if refs_by_action.is_empty() {
+        return Ok(rows);
+    }
+    let mut start = 0;
+    while start < rows.len() {
+        let mut end = start + 1;
+        while end < rows.len() && rows[end].action_id == rows[start].action_id {
+            end += 1;
+        }
+        if let Some(edges) = refs_by_action.get(&rows[start].action_id) {
+            let entries = reference_entries_from_edges(thread, &rows[start].action_id, edges);
+            if !entries.is_empty() {
+                let mut expanded = std::collections::BTreeSet::new();
+                for row in &mut rows[start..end] {
+                    if let Some(text) = row.text_content.as_deref() {
+                        let (rendered, ordinals) = expand_embed_strings(text, &entries);
+                        expanded.extend(ordinals);
+                        row.text_content = Some(rendered);
+                    }
+                }
+                if let Some(block) = reference_block(&entries, &expanded) {
+                    let last = &mut rows[end - 1];
+                    let mut text = last.text_content.take().unwrap_or_default();
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&block);
+                    last.text_content = Some(text);
+                }
+            }
+        }
+        start = end;
+    }
+    Ok(rows)
+}
+
 pub(crate) async fn reference_entries(
     conn: &turso::Connection,
     thread: &ThreadSnapshot,
     action_id: &str,
 ) -> Result<std::collections::BTreeMap<u64, ReferenceEntry>, AppError> {
+    let edges = db::reference_antecedents(conn, action_id).await?;
+    Ok(reference_entries_from_edges(thread, action_id, &edges))
+}
+
+fn reference_entries_from_edges(
+    thread: &ThreadSnapshot,
+    action_id: &str,
+    edges: &[db::ReferenceEdgeRow],
+) -> std::collections::BTreeMap<u64, ReferenceEntry> {
     // The snapshot's own copy of this post, when it has it. A post's reference
     // edges are written once with the post, so its captured copy and this read
     // describe the same edges and can differ in one thing only: the author
@@ -21747,15 +21764,15 @@ pub(crate) async fn reference_entries(
     // context and the navigation tools naming a passage identically.
     let referrer = thread.node_for_action(action_id);
     let mut entries = std::collections::BTreeMap::new();
-    for r in db::reference_antecedents(conn, action_id).await? {
+    for r in edges {
         let Ok(ordinal) = u64::try_from(r.ordinal) else {
             continue;
         };
         let resolved = thread.node_for_action(&r.antecedent_action_id);
         let captured = referrer.and_then(|n| n.references.iter().find(|c| c.ordinal == r.ordinal));
-        entries.insert(ordinal, ReferenceEntry::from_edge(&r, resolved, captured));
+        entries.insert(ordinal, ReferenceEntry::from_edge(r, resolved, captured));
     }
-    Ok(entries)
+    entries
 }
 
 /// Replace **structurally recognized** `{{ embed N }}` markers in a post's
@@ -23014,6 +23031,77 @@ fn tool_result_message(call_id: &str, content: &str) -> serde_json::Value {
         "tool_call_id": call_id,
         "content": content,
     })
+}
+
+type TraceMessages = (Vec<serde_json::Value>, Vec<String>);
+
+/// Load and render the responding participant's own prior tool-round traces
+/// across `own_inferences` (in spine order), keyed by the inference action id
+/// that produced them.
+///
+/// Gated by [`db::space_has_trace_actions`] so traceless spaces pay a single
+/// `LIMIT 1` read. When traces exist, [`db::assembly_trace_blocks_for_inferences`]
+/// deduplicates trace action ids in spine order before fetching each unique
+/// trace action's `content_block` payload once.
+async fn load_own_traces(
+    conn: &turso::Connection,
+    space_id: &str,
+    own_inferences: &[String],
+) -> Result<std::collections::HashMap<String, TraceMessages>, AppError> {
+    let mut own_traces: std::collections::HashMap<String, TraceMessages> =
+        std::collections::HashMap::new();
+    if own_inferences.is_empty() || !db::space_has_trace_actions(conn, space_id).await? {
+        return Ok(own_traces);
+    }
+    let inf_refs: Vec<&str> = own_inferences.iter().map(String::as_str).collect();
+    let mut trace_blocks_by_inf = db::assembly_trace_blocks_for_inferences(conn, &inf_refs).await?;
+    let mut seen_traces: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for inference_id in own_inferences {
+        if let Some(blocks) = trace_blocks_by_inf.remove(inference_id) {
+            let (msgs, ids) = trace_messages(&blocks, &mut seen_traces);
+            if !msgs.is_empty() {
+                own_traces.insert(inference_id.clone(), (msgs, ids));
+            }
+        }
+    }
+    Ok(own_traces)
+}
+
+/// Splice each post's own first-person trace rounds immediately ahead of the
+/// post they produced, returning the OpenAI `messages` array (starting with
+/// the system message) and the deduplicated ordered `context_action_ids`
+/// recorded in `context_assembly_action`.
+fn assemble_context_messages(
+    system_content: String,
+    posts: &[(String, SpaceMessage)],
+    own_traces: &mut std::collections::HashMap<String, TraceMessages>,
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    let trace_msg_count: usize = own_traces.values().map(|(msgs, _)| msgs.len()).sum();
+    let trace_id_count: usize = own_traces.values().map(|(_, ids)| ids.len()).sum();
+    let mut messages: Vec<serde_json::Value> =
+        Vec::with_capacity(posts.len() + trace_msg_count + 2);
+    let mut context_action_ids: Vec<String> = Vec::with_capacity(posts.len() + trace_id_count);
+    let mut seen_context_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(posts.len() + trace_id_count);
+    messages.push(serde_json::json!({"role": "system", "content": system_content}));
+    for (action_id, m) in posts {
+        if let Some((trace, trace_ids)) = own_traces.remove(action_id) {
+            messages.extend(trace);
+            for trace_id in trace_ids {
+                seen_context_ids.insert(trace_id.clone());
+                context_action_ids.push(trace_id);
+            }
+        }
+        messages.push(serde_json::json!({"role": m.role, "content": m.content}));
+        // The assembly is keyed by action, so an id is recorded once even
+        // if it somehow rendered twice (the position sequence is the
+        // record's own ordering, not a message count).
+        if !seen_context_ids.contains(action_id.as_str()) {
+            seen_context_ids.insert(action_id.clone());
+            context_action_ids.push(action_id.clone());
+        }
+    }
+    (messages, context_action_ids)
 }
 
 /// Render one turn's persisted tool rounds back into the wire shape the model
@@ -28685,5 +28773,532 @@ mod tests {
             .map(|n| (n.action_id.as_str(), n.depth, n.is_branch))
             .collect();
         assert_eq!(shape, vec![("r1", 0, false), ("r2", 1, true)]);
+    }
+
+    /// Batched `expand_context_embeds_rows` matches the per-action
+    /// `reference_entries` oracle across multi-block posts, posts missing from
+    /// `ThreadSnapshot` (concurrent edit race), unvalidated non-post references,
+    /// backlinks, and spines longer than one SQL `IN` chunk.
+    #[tokio::test]
+    async fn expand_context_embeds_matches_per_action_oracle_for_long_and_edge_cases() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = db::open(dir.path()).await.unwrap();
+        let conn = db::connect(&database).await.unwrap();
+
+        db::instantiate_template(
+            &conn,
+            crate::config::DEFAULT_TEMPLATE_ID,
+            "s1",
+            Some("Long"),
+            "unlinked",
+            1,
+        )
+        .await
+        .unwrap();
+        let human = db::HUMAN_PARTICIPANT_ID;
+        let mk_action = |id: &str, item: &str, kind: &str, ts: i64| db::ActionEntry {
+            id: id.into(),
+            space_id: "s1".into(),
+            participant_id: human.into(),
+            item_id: item.into(),
+            supersedes_action_id: None,
+            action_type: kind.into(),
+            status: "complete".into(),
+            intent: None,
+            model: None,
+            input_tokens: None,
+            output_tokens: None,
+            credits_consumed: None,
+            truncated: false,
+            resumable: false,
+            created_at: ts,
+        };
+
+        // Source post + non-post trace action.
+        db::insert_action(&conn, &mk_action("src-1", "item-src-1", "user_input", 10))
+            .await
+            .unwrap();
+        db::insert_text_content_block(
+            &conn,
+            "cb-src-1",
+            "src-1",
+            0,
+            "text",
+            "alpha beta gamma delta",
+        )
+        .await
+        .unwrap();
+        db::insert_action(
+            &conn,
+            &mk_action("trace-1", "item-trace-1", "tool_call", 11),
+        )
+        .await
+        .unwrap();
+        db::insert_tool_use_content_block(&conn, "cb-trace-1", "trace-1", 0, "echo", "c1", "{}")
+            .await
+            .unwrap();
+
+        // 270 context posts (> 256 chunk size), plus a multi-block post and a
+        // post absent from the ThreadSnapshot (simulating an edit landing
+        // between `get_upstream_context` and `get_space_tree_data`).
+        let mut raw_rows: Vec<db::SpaceActionRow> = Vec::new();
+        for i in 0..270usize {
+            let aid = format!("ctx-{i:04}");
+            let iid = format!("item-{i:04}");
+            db::insert_action(&conn, &mk_action(&aid, &iid, "user_input", 100 + i as i64))
+                .await
+                .unwrap();
+            let body = if i == 3 {
+                "First block\n\n{{ embed 1 }}".to_string()
+            } else if i == 260 {
+                "Missing from snapshot\n\n{{ embed 1 }}".to_string()
+            } else {
+                format!("plain post {i}")
+            };
+            db::insert_text_content_block(&conn, &format!("cb-{i:04}-0"), &aid, 0, "text", &body)
+                .await
+                .unwrap();
+            raw_rows.push(db::SpaceActionRow {
+                action_id: aid.clone(),
+                item_id: iid.clone(),
+                action_type: "user_input".into(),
+                participant_id: human.into(),
+                participant_kind: "human".into(),
+                participant_label: "You".into(),
+                status: "complete".into(),
+                text_content: Some(body),
+                block_ordinal: Some(0),
+                created_at: 100 + i as i64,
+            });
+            if i == 3 {
+                // Second text block on the same action — trailing footnote must
+                // join this last block.
+                db::insert_text_content_block(
+                    &conn,
+                    "cb-0003-1",
+                    &aid,
+                    1,
+                    "text",
+                    "Second block tail",
+                )
+                .await
+                .unwrap();
+                raw_rows.push(db::SpaceActionRow {
+                    action_id: aid.clone(),
+                    item_id: iid.clone(),
+                    action_type: "user_input".into(),
+                    participant_id: human.into(),
+                    participant_kind: "human".into(),
+                    participant_label: "You".into(),
+                    status: "complete".into(),
+                    text_content: Some("Second block tail".into()),
+                    block_ordinal: Some(1),
+                    created_at: 100 + i as i64,
+                });
+            }
+        }
+
+        // Multi-block post has an embedded quote (1), an unembedded quote (2),
+        // and a plain backlink (3).
+        db::insert_reference_antecedent(
+            &conn,
+            "ctx-0003",
+            "src-1",
+            1,
+            Some("cb-src-1"),
+            Some(0),
+            Some(5),
+            None,
+        )
+        .await
+        .unwrap();
+        db::insert_reference_antecedent(
+            &conn,
+            "ctx-0003",
+            "src-1",
+            2,
+            Some("cb-src-1"),
+            Some(6),
+            Some(10),
+            Some("second word"),
+        )
+        .await
+        .unwrap();
+        db::insert_reference_antecedent(&conn, "ctx-0003", "src-1", 3, None, None, None, None)
+            .await
+            .unwrap();
+        // Post absent from snapshot quotes src-1 and an unvalidated non-post.
+        db::insert_reference_antecedent(
+            &conn,
+            "ctx-0260",
+            "src-1",
+            1,
+            Some("cb-src-1"),
+            Some(11),
+            Some(16),
+            None,
+        )
+        .await
+        .unwrap();
+        db::insert_reference_antecedent(
+            &conn,
+            "ctx-0260",
+            "trace-1",
+            2,
+            Some("cb-trace-1"),
+            Some(0),
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Build snapshot excluding ctx-0260 to simulate an edit race.
+        let mut tree_data = db::get_space_tree_data(&conn, "s1").await.unwrap();
+        tree_data.actions.retain(|a| a.action_id != "ctx-0260");
+        let thread = ThreadSnapshot::new(build_post_tree(tree_data), 500);
+
+        // Per-action oracle.
+        let mut expected: Vec<db::SpaceActionRow> = raw_rows
+            .iter()
+            .map(|r| db::SpaceActionRow {
+                action_id: r.action_id.clone(),
+                item_id: r.item_id.clone(),
+                action_type: r.action_type.clone(),
+                participant_id: r.participant_id.clone(),
+                participant_kind: r.participant_kind.clone(),
+                participant_label: r.participant_label.clone(),
+                status: r.status.clone(),
+                text_content: r.text_content.clone(),
+                block_ordinal: r.block_ordinal,
+                created_at: r.created_at,
+            })
+            .collect();
+        let mut start = 0;
+        while start < expected.len() {
+            let mut end = start + 1;
+            while end < expected.len() && expected[end].action_id == expected[start].action_id {
+                end += 1;
+            }
+            let entries = reference_entries(&conn, &thread, &expected[start].action_id)
+                .await
+                .unwrap();
+            if !entries.is_empty() {
+                let mut expanded = std::collections::BTreeSet::new();
+                for row in &mut expected[start..end] {
+                    if let Some(text) = row.text_content.as_deref() {
+                        let (rendered, ordinals) = expand_embed_strings(text, &entries);
+                        expanded.extend(ordinals);
+                        row.text_content = Some(rendered);
+                    }
+                }
+                if let Some(block) = reference_block(&entries, &expanded) {
+                    let last = &mut expected[end - 1];
+                    let mut text = last.text_content.take().unwrap_or_default();
+                    if !text.is_empty() {
+                        text.push_str("\n\n");
+                    }
+                    text.push_str(&block);
+                    last.text_content = Some(text);
+                }
+            }
+            start = end;
+        }
+
+        let actual = expand_context_embeds_rows(&conn, &thread, raw_rows)
+            .await
+            .unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (a, e) in actual.iter().zip(&expected) {
+            assert_eq!(a.action_id, e.action_id);
+            assert_eq!(a.block_ordinal, e.block_ordinal);
+            assert_eq!(
+                a.text_content, e.text_content,
+                "mismatch on {}",
+                a.action_id
+            );
+        }
+        // Spot-check key invariants: footnote on last block of ctx-0003, and
+        // ctx-0260 still expanded even though absent from ThreadSnapshot, with
+        // the non-post reference withheld.
+        let ctx3_second = actual
+            .iter()
+            .find(|r| r.action_id == "ctx-0003" && r.block_ordinal == Some(1))
+            .unwrap();
+        assert!(
+            ctx3_second
+                .text_content
+                .as_deref()
+                .unwrap()
+                .contains("> beta")
+        );
+        let ctx260 = actual.iter().find(|r| r.action_id == "ctx-0260").unwrap();
+        let ctx260_text = ctx260.text_content.as_deref().unwrap();
+        assert!(ctx260_text.contains("> gamma"));
+        assert!(ctx260_text.contains(REFERENCE_UNRESOLVED));
+    }
+
+    /// Set-backed `assemble_context_messages` matches the naive `Vec::contains`
+    /// ordering/dedup semantics on duplicate post ids, trace/post overlaps, and
+    /// large 2,000-post threads.
+    #[test]
+    fn assemble_context_messages_matches_naive_vec_contains_and_scales() {
+        let mut posts: Vec<(String, SpaceMessage)> = Vec::new();
+        let mut traces_a: std::collections::HashMap<String, TraceMessages> =
+            std::collections::HashMap::new();
+
+        for i in 0..2000usize {
+            let uid = format!("u-{i:04}");
+            let aid = format!("a-{i:04}");
+            posts.push((
+                uid,
+                SpaceMessage {
+                    role: "user".into(),
+                    content: format!("q {i}"),
+                },
+            ));
+            posts.push((
+                aid.clone(),
+                SpaceMessage {
+                    role: "assistant".into(),
+                    content: format!("ans {i}"),
+                },
+            ));
+            if i % 4 == 0 {
+                let tc = format!("tc-{i:04}");
+                let tr = format!("tr-{i:04}");
+                traces_a.insert(
+                    aid,
+                    (
+                        vec![
+                            assistant_tool_call_message(vec![serde_json::json!({
+                                "id": format!("c-{i}"),
+                                "type": "function",
+                                "function": {"name": "echo", "arguments": "{}"}
+                            })]),
+                            tool_result_message(&format!("c-{i}"), "ok"),
+                        ],
+                        vec![tc, tr],
+                    ),
+                );
+            }
+        }
+        // Counterexamples: duplicate post id AND a post id colliding with an
+        // already-spliced trace id.
+        posts.push((
+            "u-0000".into(),
+            SpaceMessage {
+                role: "user".into(),
+                content: "dup post".into(),
+            },
+        ));
+        posts.push((
+            "tc-0000".into(),
+            SpaceMessage {
+                role: "user".into(),
+                content: "colliding id".into(),
+            },
+        ));
+
+        let mut traces_oracle = traces_a.clone();
+        let (actual_msgs, actual_ids) =
+            assemble_context_messages("sys".into(), &posts, &mut traces_a);
+
+        // Naive oracle using Vec::contains.
+        let mut expected_msgs = vec![serde_json::json!({"role": "system", "content": "sys"})];
+        let mut expected_ids: Vec<String> = Vec::new();
+        for (action_id, m) in &posts {
+            if let Some((trace, trace_ids)) = traces_oracle.remove(action_id) {
+                expected_msgs.extend(trace);
+                expected_ids.extend(trace_ids);
+            }
+            expected_msgs.push(serde_json::json!({"role": m.role, "content": m.content}));
+            if !expected_ids.contains(action_id) {
+                expected_ids.push(action_id.clone());
+            }
+        }
+
+        assert_eq!(actual_msgs, expected_msgs);
+        assert_eq!(actual_ids, expected_ids);
+        // Verify neither duplicate id was appended a second time.
+        assert_eq!(
+            actual_ids
+                .iter()
+                .filter(|id| id.as_str() == "u-0000")
+                .count(),
+            1
+        );
+        assert_eq!(
+            actual_ids
+                .iter()
+                .filter(|id| id.as_str() == "tc-0000")
+                .count(),
+            1
+        );
+    }
+
+    /// `load_own_traces` matches the legacy per-inference `assembly_trace_blocks`
+    /// loop across traceless spaces, cumulative multi-turn tool replays, and
+    /// non-lexicographic spine order.
+    #[tokio::test]
+    async fn load_own_traces_matches_per_inference_oracle() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = db::open(dir.path()).await.unwrap();
+        let conn = db::connect(&database).await.unwrap();
+
+        db::instantiate_template(
+            &conn,
+            crate::config::DEFAULT_TEMPLATE_ID,
+            "s-empty",
+            Some("No Tools"),
+            "unlinked",
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(
+            load_own_traces(&conn, "s-empty", &["inf-none".into()])
+                .await
+                .unwrap()
+                .is_empty(),
+            "traceless space returns empty map immediately"
+        );
+
+        db::instantiate_template(
+            &conn,
+            crate::config::DEFAULT_TEMPLATE_ID,
+            "s-tools",
+            Some("Tools"),
+            "unlinked",
+            2,
+        )
+        .await
+        .unwrap();
+        db::insert_participant(
+            &conn,
+            "agent-1",
+            "space",
+            Some("s-tools"),
+            None,
+            "agent",
+            "Ada",
+            None,
+            None,
+            None,
+            "explicit",
+            "member",
+            None,
+            2,
+        )
+        .await
+        .unwrap();
+
+        let mk_action = |id: &str, item: &str, kind: &str, ts: i64| db::ActionEntry {
+            id: id.into(),
+            space_id: "s-tools".into(),
+            participant_id: "agent-1".into(),
+            item_id: item.into(),
+            supersedes_action_id: None,
+            action_type: kind.into(),
+            status: "complete".into(),
+            intent: None,
+            model: None,
+            input_tokens: None,
+            output_tokens: None,
+            credits_consumed: None,
+            truncated: false,
+            resumable: false,
+            created_at: ts,
+        };
+
+        let mut spine = Vec::new();
+        let mut fed = Vec::new();
+        for (idx, inf_id) in ["z-first", "a-second", "m-third"].into_iter().enumerate() {
+            let tc = format!("tc-{idx}");
+            let tr = format!("tr-{idx}");
+            db::insert_action(
+                &conn,
+                &mk_action(
+                    &tc,
+                    &format!("itc-{idx}"),
+                    "tool_call",
+                    10 + idx as i64 * 10,
+                ),
+            )
+            .await
+            .unwrap();
+            db::insert_tool_use_content_block(
+                &conn,
+                &format!("cb-tc-{idx}"),
+                &tc,
+                0,
+                "echo",
+                &format!("call-{idx}"),
+                &format!("{{\"step\":{idx}}}"),
+            )
+            .await
+            .unwrap();
+            db::insert_action(
+                &conn,
+                &mk_action(
+                    &tr,
+                    &format!("itr-{idx}"),
+                    "tool_result",
+                    11 + idx as i64 * 10,
+                ),
+            )
+            .await
+            .unwrap();
+            db::insert_tool_result_content_block(
+                &conn,
+                &format!("cb-tr-{idx}"),
+                &tr,
+                0,
+                &format!("call-{idx}"),
+                &format!("output-{idx}"),
+            )
+            .await
+            .unwrap();
+            fed.push(tc);
+            fed.push(tr);
+
+            db::insert_action(
+                &conn,
+                &mk_action(
+                    inf_id,
+                    &format!("iinf-{idx}"),
+                    "inference",
+                    12 + idx as i64 * 10,
+                ),
+            )
+            .await
+            .unwrap();
+            let ca = format!("ca-{idx}");
+            db::insert_context_assembly(&conn, &ca, inf_id, None, None, false, 12 + idx as i64)
+                .await
+                .unwrap();
+            for (pos, aid) in fed.iter().enumerate() {
+                db::insert_context_assembly_action(&conn, &ca, aid, pos as i64)
+                    .await
+                    .unwrap();
+            }
+            fed.push(inf_id.to_string());
+            spine.push(inf_id.to_string());
+        }
+
+        let actual = load_own_traces(&conn, "s-tools", &spine).await.unwrap();
+        let mut expected = std::collections::HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        for inf_id in &spine {
+            let blocks = db::assembly_trace_blocks(&conn, inf_id).await.unwrap();
+            let (msgs, ids) = trace_messages(&blocks, &mut seen);
+            if !msgs.is_empty() {
+                expected.insert(inf_id.clone(), (msgs, ids));
+            }
+        }
+        assert_eq!(actual, expected);
+        assert_eq!(actual["z-first"].1, vec!["tc-0", "tr-0"]);
+        assert_eq!(actual["a-second"].1, vec!["tc-1", "tr-1"]);
+        assert_eq!(actual["m-third"].1, vec!["tc-2", "tr-2"]);
     }
 }

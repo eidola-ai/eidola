@@ -223,6 +223,14 @@
 //! clock rollback; it adds no write or emission. `regenerate_replaces_answer_with_a_new_generation`
 //! in `chat_path.rs` checks the rendered generation and count after a paid turn.
 //!
+//! Historical context assembly (`expand_context_embeds`, `load_own_traces`,
+//! `assemble_context_messages`) batches reference-edge reads, deduplicates
+//! prior first-person trace action ids in spine order before fetching
+//! `content_block` payloads, and tracks ordered `context_action_ids` membership
+//! with a side set; it adds no write, emission, or exit point (`chat_path.rs`,
+//! `long_thread_with_cumulative_traces_and_references_preserves_wire_context_and_emissions`;
+//! `bus.rs`, `batched_context_reads_emit_nothing_and_match_posted_references`).
+//!
 //! **Regeneration has two transports and one contract.** `AppCore::regenerate`
 //! and `AppCore::regenerate_stream` share `Inner::begin_regeneration` — the same
 //! target/tip resolution, the same two gates (the human's verb, on an agent's
@@ -2344,6 +2352,76 @@ fn template_from_space_carries_a_referenced_globals_system_prompt() {
         assert_eq!(
             re_read.referenced[0].system_prompt.as_deref(),
             Some("Answer only in questions.")
+        );
+    });
+}
+
+/// Posting a thread with references emits the ordinary `Space` changes, and
+/// batched historical reference/trace read helpers emit nothing while matching
+/// per-action reads exactly.
+#[test]
+fn batched_context_reads_emit_nothing_and_match_posted_references() {
+    run_in_thread(|| {
+        let (core, dir) = make_core();
+        let rt = core.runtime();
+        let mut rx = core.subscribe_changes();
+
+        let first = rt
+            .block_on(core.post("Base text alpha beta".into(), None))
+            .expect("first post");
+        let sid = first.space_id.clone();
+        let post_changes = drain(&mut rx);
+        assert!(post_changes.contains(&Change::Space(sid.clone())));
+
+        let tree = rt.block_on(core.get_space_tree(sid.clone())).expect("tree");
+        let block_id = tree[0].blocks[0].id.clone();
+
+        let second = rt
+            .block_on(core.post_with_references(
+                "Quoting:\n\n{{ embed 1 }}".into(),
+                Some(sid.clone()),
+                Some(first.action_id.clone()),
+                vec![eidola_app_core::ReferenceSpec {
+                    antecedent_action_id: first.action_id.clone(),
+                    content_block_id: Some(block_id),
+                    range_start: Some(10),
+                    range_end: Some(15), // "alpha"
+                    annotation: Some("quoted".into()),
+                }],
+            ))
+            .expect("second post");
+        let quote_changes = drain(&mut rx);
+        assert!(quote_changes.contains(&Change::Space(sid.clone())));
+
+        // Batched context read helpers are pure reads: exact match with
+        // single-action reads and zero bus emissions.
+        let db_path = dir.path().join("data").join("eidola.db");
+        let (batched, single, traces) = rt.block_on(async {
+            let database = turso::Builder::new_local(db_path.to_str().unwrap())
+                .build()
+                .await
+                .expect("open db");
+            let conn = eidola_app_core::db::connect(&database)
+                .await
+                .expect("connect");
+            let ids = [first.action_id.as_str(), second.action_id.as_str()];
+            let batched = eidola_app_core::db::reference_antecedents_batch(&conn, &ids)
+                .await
+                .expect("batched refs");
+            let single = eidola_app_core::db::reference_antecedents(&conn, &second.action_id)
+                .await
+                .expect("single refs");
+            let traces = eidola_app_core::db::assembly_trace_blocks_for_inferences(&conn, &ids)
+                .await
+                .expect("batched traces");
+            (batched, single, traces)
+        });
+        assert_eq!(batched.get(&second.action_id), Some(&single));
+        assert!(!batched.contains_key(&first.action_id));
+        assert!(traces.is_empty());
+        assert!(
+            drain(&mut rx).is_empty(),
+            "pure batched context reads must emit no bus changes"
         );
     });
 }

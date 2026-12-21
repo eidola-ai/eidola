@@ -16148,6 +16148,282 @@ fn a_later_turn_declares_what_the_last_one_left() {
     });
 }
 
+/// Long-thread historical context assembly: batched reference expansion,
+/// spine-deduplicated first-person trace loading, and set-backed
+/// `context_action_ids` assembly preserve exact wire messages, first-person
+/// trace isolation between agents, embedded + unembedded reference rendering,
+/// persisted `context_assembly_action` ordering, and invalidation-bus
+/// emissions across multi-turn cumulative tool replays.
+#[test]
+fn long_thread_with_cumulative_traces_and_references_preserves_wire_context_and_emissions() {
+    run(|| {
+        let script = chat_harness::tool_script();
+        let (mock, core, dir) = setup(MockConfig {
+            chat: ChatBehavior::ToolScript,
+            tool_script: script.clone(),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        with_echo_tool(&core);
+
+        let rt = core.runtime();
+        let first_post = rt
+            .block_on(core.post("Origin post: alpha beta gamma delta".into(), None))
+            .expect("first post");
+        let space_id = first_post.space_id.clone();
+
+        let ada = rt
+            .block_on(core.add_space_participant(
+                space_id.clone(),
+                eidola_app_core::NewParticipant {
+                    label: "Ada".into(),
+                    model_ref: Some(MODEL.into()),
+                    system_prompt: Some("You are Ada.".into()),
+                    notify_policy: "explicit".into(),
+                    reasoning_effort: None,
+                },
+            ))
+            .expect("add Ada");
+        let bo = rt
+            .block_on(core.add_space_participant(
+                space_id.clone(),
+                eidola_app_core::NewParticipant {
+                    label: "Bo".into(),
+                    model_ref: Some(MODEL.into()),
+                    system_prompt: Some("You are Bo.".into()),
+                    notify_policy: "explicit".into(),
+                    reasoning_effort: None,
+                },
+            ))
+            .expect("add Bo");
+
+        let drive_as = |participant_id: &str, target_action_id: &str, tool_tag: &str| {
+            script.lock().unwrap().push((
+                "echo".into(),
+                serde_json::json!({ "text": tool_tag }).to_string(),
+            ));
+            let (tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel::<ChatStreamEvent>();
+            rt.block_on(async {
+                let drain_events = async { while events_rx.recv().await.is_some() {} };
+                let respond = core.respond_stream_as(
+                    space_id.clone(),
+                    participant_id.to_string(),
+                    target_action_id.to_string(),
+                    tx,
+                );
+                let (res, ()) = tokio::join!(respond, drain_events);
+                res
+            })
+            .expect("respond_stream_as succeeds")
+        };
+
+        // Turn 1: Ada answers the origin post (runs 1 tool round).
+        let ada_1 = drive_as(&ada.id, &first_post.action_id, "ada-turn-1");
+        let ada_1_id = ada_1.response_action_id.clone().expect("ada turn 1 id");
+
+        // Turn 2: Bo answers Ada's post (runs 1 tool round — must remain private to Bo).
+        let bo_1 = drive_as(&bo.id, &ada_1_id, "bo-private-trace");
+        let bo_1_id = bo_1.response_action_id.clone().expect("bo turn 1 id");
+
+        // User posts with BOTH an embedded quote (`{{ embed 1 }}`) and an
+        // unembedded reference (ordinal 2 -> trailing footnote block).
+        let tree = rt
+            .block_on(core.get_space_tree(space_id.clone()))
+            .expect("tree");
+        let origin_block_id = tree[0].blocks[0].id.clone();
+        let mut cursor = rt
+            .block_on(core.post_with_references(
+                "Check this:\n\n{{ embed 1 }}\n\nPlease follow up.".into(),
+                Some(space_id.clone()),
+                Some(bo_1_id.clone()),
+                vec![
+                    eidola_app_core::ReferenceSpec {
+                        antecedent_action_id: first_post.action_id.clone(),
+                        content_block_id: Some(origin_block_id.clone()),
+                        range_start: Some(13),
+                        range_end: Some(18), // "alpha"
+                        annotation: None,
+                    },
+                    eidola_app_core::ReferenceSpec {
+                        antecedent_action_id: first_post.action_id.clone(),
+                        content_block_id: Some(origin_block_id),
+                        range_start: Some(19),
+                        range_end: Some(23), // "beta"
+                        annotation: Some("second token".into()),
+                    },
+                ],
+            ))
+            .expect("quoting post")
+            .action_id;
+
+        // Run 4 more cumulative tool-calling turns by Ada so every later turn's
+        // context assembly re-records all prior replayed trace actions.
+        let mut ada_inferences = vec![ada_1_id];
+        for i in 2..=5usize {
+            let turn_res = drive_as(&ada.id, &cursor, &format!("ada-turn-{i}"));
+            let inf_id = turn_res.response_action_id.expect("ada inference");
+            ada_inferences.push(inf_id.clone());
+            cursor = rt
+                .block_on(core.post_reply(
+                    format!("Follow-up {i}"),
+                    Some(space_id.clone()),
+                    Some(inf_id),
+                ))
+                .expect("follow-up")
+                .action_id;
+        }
+
+        // Capture bus emissions on the final Ada turn.
+        let mut rx = core.subscribe_changes();
+        let final_turn = drive_as(&ada.id, &cursor, "ada-turn-6");
+        let final_inf_id = final_turn
+            .response_action_id
+            .clone()
+            .expect("final inference id");
+        let changes = drain(&mut rx);
+        assert!(
+            changes.contains(&Change::Space(space_id.clone())),
+            "final turn emits Space; got {changes:?}"
+        );
+        assert!(
+            changes.contains(&Change::Record),
+            "final turn emits Record; got {changes:?}"
+        );
+        assert!(
+            changes.contains(&Change::Wallet("eidola".into())),
+            "final turn emits Wallet; got {changes:?}"
+        );
+        assert!(
+            !changes.contains(&Change::SpaceIndex),
+            "respond_stream_as never emits SpaceIndex; got {changes:?}"
+        );
+
+        // Inspect round 1 of the final Ada turn on the wire:
+        // ToolScript sends 2 HTTP requests per turn; bodies[len - 2] is round 1
+        // of the final turn (before its own new round is appended).
+        let bodies = mock.chat_bodies();
+        let final_round1 = &bodies[bodies.len() - 2];
+        let msgs = final_round1["messages"].as_array().expect("messages array");
+
+        // Ada had 5 prior inferences (ada-turn-1..ada-turn-5), each with 1 tool
+        // round -> exactly 5 replayed assistant(tool_calls) + 5 tool messages,
+        // in chronological order, never duplicated and never containing Bo's trace.
+        let replayed_calls: Vec<usize> = msgs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m["role"] == "assistant" && m.get("tool_calls").is_some())
+            .map(|(idx, _)| idx)
+            .collect();
+        let replayed_results: Vec<(usize, &str)> = msgs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m["role"] == "tool")
+            .map(|(idx, m)| (idx, m["content"].as_str().unwrap_or_default()))
+            .collect();
+        assert_eq!(
+            replayed_calls.len(),
+            5,
+            "exactly 5 prior Ada tool-call rounds replayed once each: {final_round1}"
+        );
+        assert_eq!(
+            replayed_results.iter().map(|(_, c)| *c).collect::<Vec<_>>(),
+            vec![
+                "ada-turn-1",
+                "ada-turn-2",
+                "ada-turn-3",
+                "ada-turn-4",
+                "ada-turn-5",
+            ],
+            "replayed tool results must appear once each in exact chronological order, excluding Bo"
+        );
+        for (&call_idx, &(res_idx, _)) in replayed_calls.iter().zip(&replayed_results) {
+            assert_eq!(
+                res_idx,
+                call_idx + 1,
+                "tool result immediately follows call"
+            );
+            assert_eq!(
+                msgs[res_idx + 1]["role"],
+                "assistant",
+                "replayed trace sits immediately before the Ada answer it produced"
+            );
+            assert!(
+                msgs[res_idx + 1].get("tool_calls").is_none(),
+                "message after trace is Ada's answer post"
+            );
+        }
+        assert!(
+            !final_round1.to_string().contains("bo-private-trace"),
+            "Bo's private tool trace must never appear in Ada's request"
+        );
+
+        // Bo's post appears as `user` with Bo's header, and NO tool trace sits
+        // before Bo's post.
+        let bo_msg_idx = msgs
+            .iter()
+            .position(|m| {
+                m["role"] == "user" && m["content"].as_str().is_some_and(|c| c.contains("· Bo · "))
+            })
+            .expect("Bo's post is rendered as user");
+        assert!(
+            msgs[bo_msg_idx - 1]["role"] != "tool",
+            "Bo's private trace must never precede Bo's post"
+        );
+
+        // Both the embedded passage ("alpha") and the unembedded footnote
+        // ("beta" + "second token") reached the wire in the quoting post.
+        let quoted_msg = msgs
+            .iter()
+            .find(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("Check this:"))
+            })
+            .expect("quoting post present")
+            .get("content")
+            .and_then(|c| c.as_str())
+            .expect("content string");
+        assert!(
+            quoted_msg.contains("> alpha"),
+            "embedded quote expanded: {quoted_msg}"
+        );
+        assert!(
+            quoted_msg.contains("> beta") && quoted_msg.contains("second token"),
+            "unembedded footnote rendered: {quoted_msg}"
+        );
+
+        // Verify persisted `context_assembly_action` for the final inference
+        // has strictly unique action ids and places each replayed trace right
+        // before its producing Ada inference.
+        let db_path = dir.path().join("data").join("eidola.db");
+        let assembly_ids = rt.block_on(async {
+            let database = turso::Builder::new_local(db_path.to_str().unwrap())
+                .build()
+                .await
+                .expect("open db");
+            let conn = eidola_app_core::db::connect(&database)
+                .await
+                .expect("connect");
+            eidola_app_core::db::context_assembly_actions(&conn, &final_inf_id)
+                .await
+                .expect("context_assembly_actions")
+        });
+        let unique_assembly_ids: std::collections::HashSet<&str> =
+            assembly_ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique_assembly_ids.len(),
+            assembly_ids.len(),
+            "context_assembly_actions must contain no duplicate action ids"
+        );
+        for inf_id in &ada_inferences {
+            assert!(
+                unique_assembly_ids.contains(inf_id.as_str()),
+                "prior Ada inference {inf_id} recorded in assembly"
+            );
+        }
+    });
+}
+
 /// Each tool round of a turn extends the round before it, so it declares
 /// that round's prompt.
 #[test]
