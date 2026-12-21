@@ -2964,7 +2964,17 @@ async fn handle_conn(
                             key,
                             tools: request_tools(&parsed),
                             messages: request_messages(&parsed),
-                            continued: parsed.get("continue_final_message").is_some(),
+                            continued: parsed.get("continue_final_message").is_some_and(|v| {
+                                !matches!(
+                                    v,
+                                    serde_json::Value::Null | serde_json::Value::Bool(false)
+                                )
+                            }) || parsed.get("add_generation_prompt").is_some_and(|v| {
+                                !matches!(
+                                    v,
+                                    serde_json::Value::Null | serde_json::Value::Bool(true)
+                                )
+                            }),
                             prompt,
                         });
                     }
@@ -5214,6 +5224,9 @@ struct EngineEntry {
 }
 
 fn request_tools(request: &serde_json::Value) -> Vec<serde_json::Value> {
+    if request.get("tool_choice").and_then(|c| c.as_str()) == Some("none") {
+        return Vec::new();
+    }
     request
         .get("tools")
         .and_then(|t| t.as_array())

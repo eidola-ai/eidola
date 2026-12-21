@@ -6246,6 +6246,411 @@ fn a_changed_thinking_setting_declares_nothing() {
     });
 }
 
+/// **`tool_choice: "none"` and `"auto"` never cross-declare each other**, even
+/// with identical `tools`, because a node strips tool definitions from the
+/// rendered prompt under `"none"`; undeclared holds still price the raw
+/// advertised `tools` to match the gateway.
+#[test]
+fn tool_choice_none_and_auto_do_not_cross_declare_and_preserve_raw_holds() {
+    let tool = serde_json::json!({
+        "type": "function",
+        "function": {
+            "name": "lookup_weather",
+            "description": "Look up the weather for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "City name"}
+                },
+                "required": ["city"]
+            }
+        }
+    });
+
+    // Direction 1: auto -> none -> none -> auto.
+    run({
+        let tool = tool.clone();
+        move || {
+            let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkStreaming));
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let mut messages = vec![
+                serde_json::json!({"role": "system", "content": "you are a coder"}),
+                serde_json::json!({"role": "user", "content": long_prompt("one")}),
+            ];
+            let auto = serde_json::json!({
+                "prompt_cache_key": "s",
+                "tools": [tool.clone()],
+                "tool_choice": "auto",
+            });
+            let none = serde_json::json!({
+                "prompt_cache_key": "s",
+                "tools": [tool.clone()],
+                "tool_choice": "none",
+            });
+
+            complete(
+                &core,
+                &key,
+                &completion_body(&messages.clone().into(), auto.clone()),
+            );
+            for (turn, extra) in [
+                ("second under none", &none),
+                ("third under none", &none),
+                ("fourth back under auto", &auto),
+            ] {
+                messages.push(serde_json::json!({"role": "assistant", "content": "an answer"}));
+                messages.push(serde_json::json!({"role": "user", "content": turn}));
+                complete(
+                    &core,
+                    &key,
+                    &completion_body(&messages.clone().into(), extra.clone()),
+                );
+            }
+
+            let bodies = mock.chat_bodies();
+            let charges = mock.chat_charges();
+            assert_eq!(bodies.len(), 4);
+            let declares: Vec<bool> = bodies
+                .iter()
+                .map(|body| body.get("cached_prefix").is_some())
+                .collect();
+            assert_eq!(
+                declares,
+                [false, false, true, true],
+                "none must not match auto, and each mode declares only its own anchor"
+            );
+            // Undeclared `none` with tools still pays the raw advertised tool schemas.
+            let held_none = charges[1].expect("hold on undeclared none");
+            assert_eq!(held_none, undeclared_hold(&bodies[1]));
+            let mut without_tools = bodies[1].clone();
+            without_tools.as_object_mut().unwrap().remove("tools");
+            assert!(
+                held_none > undeclared_hold(&without_tools),
+                "raw tool schema pricing must be preserved under tool_choice: none"
+            );
+            // Declared requests pay less than their raw undeclared holds.
+            for idx in [2, 3] {
+                let held = charges[idx].expect("hold on declared turn");
+                assert!(held < undeclared_hold(&bodies[idx]));
+            }
+            assert_eq!(mock.declaration_mismatches(), 0, "every declaration exact");
+            assert_eq!(mock.declared_refusals(), 0, "no false declaration refused");
+            assert_eq!(mock.hold_mismatches(), 0, "every hold the worst case");
+        }
+    });
+
+    // Direction 2: none -> auto must also never cross-declare.
+    run(move || {
+        let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkStreaming));
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let mut messages = vec![
+            serde_json::json!({"role": "system", "content": "you are a coder"}),
+            serde_json::json!({"role": "user", "content": long_prompt("one")}),
+        ];
+        complete(
+            &core,
+            &key,
+            &completion_body(
+                &messages.clone().into(),
+                serde_json::json!({
+                    "prompt_cache_key": "s",
+                    "tools": [tool.clone()],
+                    "tool_choice": "none",
+                }),
+            ),
+        );
+        messages.push(serde_json::json!({"role": "assistant", "content": "an answer"}));
+        messages.push(serde_json::json!({"role": "user", "content": "now allow tools"}));
+        complete(
+            &core,
+            &key,
+            &completion_body(
+                &messages.into(),
+                serde_json::json!({
+                    "prompt_cache_key": "s",
+                    "tools": [tool],
+                    "tool_choice": "auto",
+                }),
+            ),
+        );
+
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].get("cached_prefix").is_none());
+        assert!(
+            bodies[1].get("cached_prefix").is_none(),
+            "auto must not declare a prefix recorded under tool_choice: none"
+        );
+        assert_eq!(mock.declaration_mismatches(), 0, "every declaration exact");
+        assert_eq!(mock.declared_refusals(), 0, "no false declaration refused");
+        assert_eq!(mock.hold_mismatches(), 0, "every hold the worst case");
+    });
+}
+
+/// **Requests with the same empty effective tools reuse one prefix cache** —
+/// `tool_choice: "none"` with the same tools, with different tools, or with
+/// tools omitted — while undeclared holds and resends keep raw tool pricing.
+#[test]
+fn same_none_effective_tools_share_prefix_declarations_and_raw_holds() {
+    run(|| {
+        let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkStreaming));
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let tool_a = serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "tool_alpha",
+                "description": "First tool schema.",
+                "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}
+            }
+        });
+        let tool_b = serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "tool_beta",
+                "description": "Second, different tool schema.",
+                "parameters": {"type": "object", "properties": {"b": {"type": "integer"}}}
+            }
+        });
+
+        let mut messages = vec![
+            serde_json::json!({"role": "system", "content": "you are a coder"}),
+            serde_json::json!({"role": "user", "content": long_prompt("one")}),
+        ];
+        // Turn 0: tool_a + tool_choice: "none" (undeclared anchor).
+        complete(
+            &core,
+            &key,
+            &completion_body(
+                &messages.clone().into(),
+                serde_json::json!({
+                    "prompt_cache_key": "s",
+                    "tools": [tool_a.clone()],
+                    "tool_choice": "none",
+                }),
+            ),
+        );
+        // Turn 1: same tool_a + tool_choice: "none" -> declares Turn 0.
+        messages.push(serde_json::json!({"role": "assistant", "content": "first reply"}));
+        messages.push(serde_json::json!({"role": "user", "content": "second question"}));
+        complete(
+            &core,
+            &key,
+            &completion_body(
+                &messages.clone().into(),
+                serde_json::json!({
+                    "prompt_cache_key": "s",
+                    "tools": [tool_a.clone()],
+                    "tool_choice": "none",
+                }),
+            ),
+        );
+        // Turn 2: different tool_b + tool_choice: "none" -> same effective tools (&[]), declares Turn 1.
+        messages.push(serde_json::json!({"role": "assistant", "content": "second reply"}));
+        messages.push(serde_json::json!({"role": "user", "content": "third question"}));
+        complete(
+            &core,
+            &key,
+            &completion_body(
+                &messages.clone().into(),
+                serde_json::json!({
+                    "prompt_cache_key": "s",
+                    "tools": [tool_b],
+                    "tool_choice": "none",
+                }),
+            ),
+        );
+        // Turn 3: tools omitted -> same effective tools (&[]), declares Turn 2.
+        messages.push(serde_json::json!({"role": "assistant", "content": "third reply"}));
+        messages.push(serde_json::json!({"role": "user", "content": "fourth question"}));
+        complete(
+            &core,
+            &key,
+            &completion_body(
+                &messages.clone().into(),
+                serde_json::json!({"prompt_cache_key": "s"}),
+            ),
+        );
+        // Turn 4: declared prefix refused (409) under tool_a + tool_choice: "none",
+        // resends undeclared with raw tool_a hold intact.
+        messages.push(serde_json::json!({"role": "assistant", "content": "fourth reply"}));
+        messages.push(serde_json::json!({"role": "user", "content": "fifth question"}));
+        mock.refuse_next_declared("cached_prefix_missing");
+        complete(
+            &core,
+            &key,
+            &completion_body(
+                &messages.into(),
+                serde_json::json!({
+                    "prompt_cache_key": "s",
+                    "tools": [tool_a],
+                    "tool_choice": "none",
+                }),
+            ),
+        );
+
+        let bodies = mock.chat_bodies();
+        let charges = mock.chat_charges();
+        assert_eq!(bodies.len(), 6, "4 normal + 1 refused declared + 1 resend");
+        let declares: Vec<bool> = bodies
+            .iter()
+            .map(|body| body.get("cached_prefix").is_some())
+            .collect();
+        assert_eq!(declares, [false, true, true, true, true, false]);
+        assert_eq!(
+            charges[0].expect("initial hold"),
+            undeclared_hold(&bodies[0]),
+            "initial undeclared none hold includes raw tools"
+        );
+        assert_eq!(
+            charges[5].expect("resend hold"),
+            undeclared_hold(&bodies[5]),
+            "undeclared resend under tool_choice: none preserves raw tool hold"
+        );
+        for idx in [1, 2, 3, 4] {
+            let held = charges[idx].expect("declared hold");
+            assert!(held < undeclared_hold(&bodies[idx]));
+        }
+        assert_eq!(mock.declaration_mismatches(), 0, "every declaration exact");
+        assert_eq!(mock.declared_refusals(), 1, "only the injected 409 refusal");
+        assert_eq!(mock.hold_mismatches(), 0, "every hold the worst case");
+    });
+}
+
+/// **Omitted and `null` `add_generation_prompt` / `continue_final_message`
+/// flags anchor a lineage**, matching the server's deserialization, while a
+/// genuine continuation does not anchor.
+#[test]
+fn null_and_omitted_continuation_flags_anchor_while_continuations_do_not() {
+    for (label, first_extra) in [
+        ("both omitted", serde_json::json!({"prompt_cache_key": "s"})),
+        (
+            "add_generation_prompt null",
+            serde_json::json!({"prompt_cache_key": "s", "add_generation_prompt": null}),
+        ),
+        (
+            "continue_final_message null",
+            serde_json::json!({"prompt_cache_key": "s", "continue_final_message": null}),
+        ),
+        (
+            "both null",
+            serde_json::json!({
+                "prompt_cache_key": "s",
+                "add_generation_prompt": null,
+                "continue_final_message": null,
+            }),
+        ),
+        (
+            "explicit plain booleans",
+            serde_json::json!({
+                "prompt_cache_key": "s",
+                "add_generation_prompt": true,
+                "continue_final_message": false,
+            }),
+        ),
+    ] {
+        run(move || {
+            let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkStreaming));
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let mut messages = vec![
+                serde_json::json!({"role": "system", "content": "you are a coder"}),
+                serde_json::json!({"role": "user", "content": long_prompt("one")}),
+            ];
+            complete(
+                &core,
+                &key,
+                &completion_body(&messages.clone().into(), first_extra),
+            );
+            messages.push(serde_json::json!({"role": "assistant", "content": "an answer"}));
+            messages.push(serde_json::json!({"role": "user", "content": "follow up"}));
+            complete(
+                &core,
+                &key,
+                &completion_body(
+                    &messages.into(),
+                    serde_json::json!({"prompt_cache_key": "s"}),
+                ),
+            );
+
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 2, "{label}");
+            assert!(bodies[0].get("cached_prefix").is_none(), "{label}");
+            assert!(
+                bodies[1].get("cached_prefix").is_some(),
+                "follow-up should declare anchor for {label}"
+            );
+            assert_eq!(mock.declaration_mismatches(), 0, "{label}");
+            assert_eq!(mock.declared_refusals(), 0, "{label}");
+            assert_eq!(mock.hold_mismatches(), 0, "{label}");
+        });
+    }
+
+    // Counterexamples: genuine continuations are never anchors, whether
+    // `add_generation_prompt` is `false` or `null`.
+    for (label, continuation_extra) in [
+        (
+            "continue_final_message true with add_generation_prompt false",
+            serde_json::json!({
+                "prompt_cache_key": "s",
+                "continue_final_message": true,
+                "add_generation_prompt": false,
+            }),
+        ),
+        (
+            "continue_final_message true with add_generation_prompt null",
+            serde_json::json!({
+                "prompt_cache_key": "s",
+                "continue_final_message": true,
+                "add_generation_prompt": null,
+            }),
+        ),
+    ] {
+        run(move || {
+            let (mock, core, _dir) = core_for(caching_config(ChatBehavior::OkStreaming));
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let mut messages = vec![
+                serde_json::json!({"role": "system", "content": "you are a coder"}),
+                serde_json::json!({"role": "user", "content": long_prompt("one")}),
+                serde_json::json!({"role": "assistant", "content": "partial reply"}),
+            ];
+            complete(
+                &core,
+                &key,
+                &completion_body(&messages.clone().into(), continuation_extra),
+            );
+            messages.push(serde_json::json!({"role": "user", "content": "follow up"}));
+            complete(
+                &core,
+                &key,
+                &completion_body(
+                    &messages.into(),
+                    serde_json::json!({"prompt_cache_key": "s"}),
+                ),
+            );
+
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 2, "{label}");
+            assert!(bodies[0].get("cached_prefix").is_none(), "{label}");
+            assert!(
+                bodies[1].get("cached_prefix").is_none(),
+                "a continuation must never anchor a subsequent declaration ({label})"
+            );
+            assert_eq!(mock.declaration_mismatches(), 0, "{label}");
+            assert_eq!(mock.declared_refusals(), 0, "{label}");
+            assert_eq!(mock.hold_mismatches(), 0, "{label}");
+        });
+    }
+}
+
 /// **A declaration the engine refuses is sent once more, undeclared**, and
 /// the caller sees only the answer: the refused exchange is in the Record,
 /// its hold settled, and nothing is left spending.

@@ -622,17 +622,18 @@ impl ProxyChatRequest {
     /// prompt ends at the template's generation prompt and its answered
     /// prompt is an **anchor** a later request may declare
     /// ([`crate::prefix_cache::ResumePoint`]): it does not continue a final
-    /// message, and does not ask to leave the generation prompt off. A value
-    /// other than the plain one in either field is no anchor.
+    /// message, and does not ask to leave the generation prompt off. A `null`
+    /// reads as absent, matching the server's deserialization; any other
+    /// non-plain value in either field is no anchor.
     fn asks_for_a_new_turn(&self) -> bool {
         let continues = self
             .continue_final_message
             .as_ref()
-            .is_some_and(|v| v != &Value::Bool(false));
+            .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false)));
         let no_generation_prompt = self
             .add_generation_prompt
             .as_ref()
-            .is_some_and(|v| v != &Value::Bool(true));
+            .is_some_and(|v| !matches!(v, Value::Null | Value::Bool(true)));
         !continues && !no_generation_prompt
     }
 
@@ -640,6 +641,17 @@ impl ProxyChatRequest {
     /// when none were sent, which is what omits the field entirely.
     fn tool_schemas(&self) -> &[Value] {
         self.tools.as_deref().unwrap_or(&[])
+    }
+
+    /// The tool schemas a node actually renders into the prompt: those sent,
+    /// unless `tool_choice` is `"none"`, in which case a node strips `tools`
+    /// before prompt rendering.
+    fn effective_tool_schemas(&self) -> &[Value] {
+        if self.tool_choice.as_ref().and_then(Value::as_str) == Some("none") {
+            &[]
+        } else {
+            self.tool_schemas()
+        }
     }
 
     /// Whether `format`'s renderer renders this request as `body` sends it,
@@ -1221,7 +1233,7 @@ impl Inner {
                         &backend.id,
                         &target.canonical,
                         request.prompt_cache_key.as_deref(),
-                        request.tool_schemas(),
+                        request.effective_tool_schemas(),
                         &request.messages,
                     )
                     .map(|lineage| (lineage, caller.epoch))
@@ -1797,6 +1809,7 @@ impl Inner {
             return None;
         }
         let (tools, messages, max_completion_tokens) = prompt_of(body);
+        let cache_tools = effective_tools(body);
         // Judged at the send margin of the client that will carry it, as the
         // pool judges the key before the send (the turn's rule).
         let margin = route
@@ -1809,7 +1822,7 @@ impl Inner {
             &cache.scope,
             cache.clock.now_ms().saturating_add(margin),
             crate::prefix_cache::PromptSettings::of(body),
-            tools,
+            cache_tools,
             messages,
             cache.context_length,
         )?;
@@ -2853,14 +2866,15 @@ fn note_proxy_answer(
     let Some(prompt_tokens) = prompt_tokens.filter(|t| *t > 0) else {
         return;
     };
-    let (tools, messages, _) = prompt_of(body);
+    let (_, messages, _) = prompt_of(body);
+    let cache_tools = effective_tools(body);
     cache.store.note_answered(
         &cache.lineage,
         identity,
         ResumePoint {
             prompt_digest: crate::prefix_cache::prompt_digest(
                 crate::prefix_cache::PromptSettings::of(body),
-                tools,
+                cache_tools,
                 messages,
             ),
             message_count: messages.len() as i64,
@@ -3075,6 +3089,18 @@ fn prompt_of(body: &Value) -> (&[Value], &[Value], u32) {
         .and_then(Value::as_u64)
         .map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
     (array("tools"), array("messages"), max_completion_tokens)
+}
+
+/// The tool schemas a node renders into the prompt for `body`: its `tools`, or
+/// empty when `tool_choice` is `"none"` (a node strips `tools` under `"none"`
+/// before prompt rendering). Used for prefix-cache matching and anchor
+/// recording only; pricing and hold calculations read raw [`prompt_of`].
+fn effective_tools(body: &Value) -> &[Value] {
+    if body.get("tool_choice").and_then(Value::as_str) == Some("none") {
+        &[]
+    } else {
+        prompt_of(body).0
+    }
 }
 
 /// Build the upstream request so its header set is **exactly** the allowlist.
@@ -4405,5 +4431,212 @@ mod tests {
             9_999,
             "an undeclared ceiling is not a zero"
         );
+    }
+
+    #[test]
+    fn null_continuation_flags_read_as_absent_for_anchoring() {
+        let asks = |extra: Value| {
+            let mut body = serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+            });
+            body.as_object_mut()
+                .expect("object")
+                .extend(extra.as_object().expect("object").clone());
+            ProxyChatRequest::from_json(&body)
+                .expect("read")
+                .asks_for_a_new_turn()
+        };
+        for anchor in [
+            serde_json::json!({}),
+            serde_json::json!({"add_generation_prompt": null}),
+            serde_json::json!({"continue_final_message": null}),
+            serde_json::json!({"add_generation_prompt": null, "continue_final_message": null}),
+            serde_json::json!({"add_generation_prompt": true, "continue_final_message": false}),
+            serde_json::json!({"add_generation_prompt": true, "continue_final_message": null}),
+            serde_json::json!({"add_generation_prompt": null, "continue_final_message": false}),
+        ] {
+            assert!(asks(anchor.clone()), "expected anchor for {anchor}");
+        }
+        for non_anchor in [
+            serde_json::json!({"add_generation_prompt": false}),
+            serde_json::json!({"add_generation_prompt": false, "continue_final_message": null}),
+            serde_json::json!({"continue_final_message": true, "add_generation_prompt": false}),
+            serde_json::json!({"continue_final_message": true, "add_generation_prompt": null}),
+            serde_json::json!({"continue_final_message": "content", "add_generation_prompt": false}),
+            serde_json::json!({"continue_final_message": "reasoning_content", "add_generation_prompt": false}),
+        ] {
+            assert!(
+                !asks(non_anchor.clone()),
+                "expected non-anchor for {non_anchor}"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_tools_strips_on_tool_choice_none_while_prompt_of_stays_raw() {
+        let tool = serde_json::json!({
+            "type": "function",
+            "function": {"name": "calc", "parameters": {"type": "object"}}
+        });
+        let make = |choice: Option<Value>| {
+            let mut body = serde_json::json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "tools": [tool.clone()],
+                "max_completion_tokens": 64,
+            });
+            if let Some(choice) = choice {
+                body["tool_choice"] = choice;
+            }
+            body
+        };
+
+        for choice in [None, Some(Value::Null), Some(serde_json::json!("auto"))] {
+            let body = make(choice.clone());
+            let req = ProxyChatRequest::from_json(&body).expect("read");
+            assert_eq!(
+                prompt_of(&body).0,
+                std::slice::from_ref(&tool),
+                "{choice:?}"
+            );
+            assert_eq!(
+                effective_tools(&body),
+                std::slice::from_ref(&tool),
+                "{choice:?}"
+            );
+            assert_eq!(
+                req.effective_tool_schemas(),
+                std::slice::from_ref(&tool),
+                "{choice:?}"
+            );
+        }
+
+        let none_body = make(Some(serde_json::json!("none")));
+        let none_req = ProxyChatRequest::from_json(&none_body).expect("read");
+        assert_eq!(
+            prompt_of(&none_body).0,
+            std::slice::from_ref(&tool),
+            "pricing and holds keep raw tools under tool_choice: none"
+        );
+        assert!(effective_tools(&none_body).is_empty());
+        assert!(none_req.effective_tool_schemas().is_empty());
+        assert_eq!(none_req.tool_schemas(), std::slice::from_ref(&tool));
+    }
+
+    #[test]
+    fn anchor_recording_and_declaration_match_on_effective_tools_even_in_one_lineage() {
+        let tool_a = serde_json::json!({
+            "type": "function",
+            "function": {"name": "alpha", "parameters": {"type": "object"}}
+        });
+        let tool_b = serde_json::json!({
+            "type": "function",
+            "function": {"name": "beta", "parameters": {"type": "object"}}
+        });
+        let m1 = vec![serde_json::json!({"role": "user", "content": "one"})];
+        let m2 = vec![
+            serde_json::json!({"role": "user", "content": "one"}),
+            serde_json::json!({"role": "assistant", "content": "ok"}),
+            serde_json::json!({"role": "user", "content": "two"}),
+        ];
+
+        let store = Arc::new(ProxyCacheStore::default());
+        let lineage = ProxyLineage::of("k", false, "b", "m", Some("s"), &[], &m1).expect("lineage");
+        let scope = CacheScope {
+            policy: crate::prefix_cache::PromptCachePolicy {
+                idle_ttl_ms: 60_000,
+                max_age_ms: 600_000,
+            },
+            trust_domain: "d".into(),
+            backend_id: "b".into(),
+        };
+        let identity = match store
+            .claim(&lineage, "m", &scope, 0, None, 1_000)
+            .expect("claim")
+        {
+            ProxyClaim::Claimed(_, id) => id,
+            _ => panic!("expected claim"),
+        };
+
+        let clock = crate::CacheClock::default();
+        let mut route = test_route("http://127.0.0.1:9");
+        route.cache = Some(RouteCache {
+            lineage: lineage.clone(),
+            scope: scope.clone(),
+            key_model: "m".into(),
+            epoch: 0,
+            context_length: 8192,
+            store: Arc::clone(&store),
+            pool: crate::client_pool::ClientPool::new(
+                crate::BroadcastSource::new(),
+                clock.clone(),
+                std::sync::Weak::new(),
+                Arc::clone(&store),
+            ),
+            clock,
+            claimed: Arc::new(Mutex::new(Some(identity))),
+        });
+
+        let body_none_a = serde_json::json!({
+            "model": "m",
+            "messages": m1,
+            "tools": [tool_a.clone()],
+            "tool_choice": "none",
+        });
+        let req_none_a = ProxyChatRequest::from_json(&body_none_a).expect("read");
+        note_proxy_answer(&route, &req_none_a, &body_none_a, Some(512));
+
+        // Same lineage, different effective tools (`auto` with `tool_a`): must not match.
+        let body_auto_a = serde_json::json!({
+            "model": "m",
+            "messages": m2,
+            "tools": [tool_a],
+            "tool_choice": "auto",
+        });
+        assert_eq!(
+            store.declaration(
+                &lineage,
+                "m",
+                &scope,
+                1_000,
+                crate::prefix_cache::PromptSettings::of(&body_auto_a),
+                effective_tools(&body_auto_a),
+                prompt_of(&body_auto_a).1,
+                8192,
+            ),
+            None,
+            "auto must not match an anchor recorded under tool_choice: none"
+        );
+
+        // Same lineage, same effective tools (`none` with `tool_b` or omitted `tools`): matches.
+        for matching in [
+            serde_json::json!({
+                "model": "m",
+                "messages": m2,
+                "tools": [tool_b],
+                "tool_choice": "none",
+            }),
+            serde_json::json!({
+                "model": "m",
+                "messages": m2,
+            }),
+        ] {
+            assert!(
+                store
+                    .declaration(
+                        &lineage,
+                        "m",
+                        &scope,
+                        1_000,
+                        crate::prefix_cache::PromptSettings::of(&matching),
+                        effective_tools(&matching),
+                        prompt_of(&matching).1,
+                        8192,
+                    )
+                    .is_some(),
+                "expected match for {matching}"
+            );
+        }
     }
 }
