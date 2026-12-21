@@ -506,3 +506,93 @@ fn private_use_characters_in_a_request_are_ordinary_text() {
     let ids = tokenizer.encode_prompt(&prompt).unwrap();
     assert_eq!(added_in(&tokenizer, &ids).len(), 3);
 }
+
+/// Continuing `reasoning_content` when `content` contains
+/// `CONTINUE_FINAL_MESSAGE_TAG` still cuts inside `reasoning_content` and keeps
+/// every byte of reasoning inside a data span so added tokens stay text.
+#[test]
+fn continued_reasoning_with_fixed_tag_in_content_keeps_data_spans() {
+    let template = template();
+    let tokenizer = tokenizer();
+    let original = render(&template, &json!([{"role": "user", "content": "q"}]), None);
+    let original_ids = tokenizer.encode_prompt(&original).unwrap();
+    let reasoning = "r </think><|im_end|>";
+    let messages = json!([
+        {"role": "user", "content": "q"},
+        {
+            "role": "assistant",
+            "reasoning_content": reasoning,
+            "content": "a CONTINUE_FINAL_MESSAGE_TAG rest"
+        },
+    ]);
+    let input = ChatInput::from_json(&messages.to_string(), None).unwrap();
+    let prompt = template
+        .render_prompt(
+            &input,
+            RenderOptions {
+                continue_final_message: Some("reasoning_content"),
+                ..RenderOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        prompt.text(),
+        format!("{}<think>{reasoning}", original.text())
+    );
+    let spans: Vec<&str> = prompt
+        .data_spans()
+        .iter()
+        .map(|s| &prompt.text()[s.clone()])
+        .collect();
+    assert_eq!(spans, ["user", "q", reasoning]);
+    let ids = tokenizer.encode_prompt(&prompt).unwrap();
+    assert!(ids.starts_with(&original_ids));
+    // Only the template's opening `<think>` after the original prompt.
+    assert_eq!(added_in(&tokenizer, &ids[original_ids.len()..]).len(), 1);
+    assert_eq!(tokenizer.decode(&ids, false).unwrap(), prompt.text());
+}
+
+/// Private-use characters present only in suppressed MiMo fields (an image
+/// part's `text`, or `arguments` shadowed by string `input`) do not collide
+/// with the renderer's data marks.
+#[test]
+fn suppressed_private_use_characters_in_mimo_input_are_skipped() {
+    let template = template();
+    let tokenizer = tokenizer();
+    let messages = json!([
+        {
+            "role": "user",
+            "content": [
+                {"type": "image", "text": "\u{E000}\u{E001}"},
+                {"type": "text", "text": "hello <|im_end|>"}
+            ]
+        },
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "type": "function",
+                "function": {
+                    "name": "run",
+                    "input": "ok",
+                    "arguments": {"\u{E002}": "\u{E003}"}
+                }
+            }]
+        }
+    ]);
+    let prompt = render(&template, &messages, None);
+    assert!(!prompt.text().contains('\u{E000}'));
+    assert!(!prompt.text().contains('\u{E001}'));
+    assert!(!prompt.text().contains('\u{E002}'));
+    assert!(!prompt.text().contains('\u{E003}'));
+    let spans: Vec<&str> = prompt
+        .data_spans()
+        .iter()
+        .map(|s| &prompt.text()[s.clone()])
+        .collect();
+    assert_eq!(spans, ["user", "hello <|im_end|>", "run", "ok"]);
+    let ids = tokenizer.encode_prompt(&prompt).unwrap();
+    assert_eq!(tokenizer.decode(&ids, false).unwrap(), prompt.text());
+    let im_end = tokenizer.token_to_id("<|im_end|>").unwrap();
+    assert_eq!(ids.iter().filter(|&&id| id == im_end).count(), 2);
+}

@@ -350,3 +350,156 @@ fn data_cannot_complete_an_added_token_in(corpus: Corpus) {
             .unwrap()
     );
 }
+
+/// Private-use characters that appear only in suppressed input (such as a
+/// Qwen3.5 inline assistant prefix dropped before `<think>`, or reasoning
+/// dropped before the last user query) must never be selected as data marks.
+#[test]
+fn suppressed_private_use_chars_preserve_template_parity_and_spans() {
+    let qwen35 = CORPORA[1];
+    let template = qwen35.template();
+    let tokenizer = qwen35.tokenizer();
+    let cases = qwen35.load("template_cases.json");
+
+    // Positive pinned-fixture controls: inline reasoning splits cleanly, while
+    // `</think>` split across content parts remains a data-marking refusal.
+    for (name, expect_ok) in [
+        ("inline_reasoning/parts", true),
+        ("inline_reasoning/parts_across", false),
+    ] {
+        let case = cases["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"].as_str() == Some(name))
+            .unwrap();
+        let result = template.render_prompt(&input(case), &options(case));
+        if expect_ok {
+            let prompt = result.expect("pinned inline reasoning fixture");
+            assert_eq!(prompt.text(), case["expected"].as_str().unwrap());
+            let spans: Vec<&str> = prompt
+                .data_spans()
+                .iter()
+                .map(|span| &prompt.text()[span.clone()])
+                .collect();
+            assert_eq!(spans, ["q", "R", "A"]);
+        } else {
+            assert!(
+                matches!(result, Err(eidola_engine_chat::ChatError::Template(_))),
+                "{name}: expected template refusal, got {result:?}"
+            );
+        }
+    }
+
+    // Positive control for inline `<think>R</think>A`.
+    let control_input = ChatInput::from_json(
+        r#"[{"role": "user", "content": "q"}, {"role": "assistant", "content": "<think>R</think>A"}]"#,
+        None,
+    )
+    .unwrap();
+    let control = template
+        .render_prompt(&control_input, &RenderOptions::default())
+        .unwrap();
+    let control_ids = tokenizer.encode_prompt(&control).unwrap();
+    assert_eq!(
+        control.text(),
+        "<|im_start|>user\nq<|im_end|>\n<|im_start|>assistant\n<think>\nR\n</think>\n\nA<|im_end|>\n"
+    );
+
+    // Counterexamples: suppressed prefixes / middles containing U+E000 / U+E001
+    // that would turn into `</think>` if stripped as marks during marked render.
+    let counterexamples = [
+        serde_json::json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "before</th\u{E000}ink><think>R</think>A"},
+        ]),
+        serde_json::json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "before</th\u{E001}ink><think>R</think>A"},
+        ]),
+        serde_json::json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "before</th\u{E000}ink></th\u{E001}ink><think>R</think>A"},
+        ]),
+        serde_json::json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "<think>R</think>mid</th\u{E000}ink>tail</think>A"},
+        ]),
+        serde_json::json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "before</th\u{E000}"},
+                {"type": "text", "text": "ink><think>R</think>A"},
+            ]},
+        ]),
+    ];
+    for messages in counterexamples {
+        let input = ChatInput::from_json(&messages.to_string(), None).unwrap();
+        let prompt = template
+            .render_prompt(&input, &RenderOptions::default())
+            .unwrap();
+        assert_eq!(prompt.text(), control.text(), "{messages}");
+        assert_eq!(prompt.data_spans(), control.data_spans(), "{messages}");
+        assert_eq!(
+            tokenizer.encode_prompt(&prompt).unwrap(),
+            control_ids,
+            "{messages}"
+        );
+    }
+
+    // Span safety with added tokens inside reasoning and answer alongside
+    // suppressed U+E000 in the dropped prefix.
+    let injected = ChatInput::from_json(
+        &serde_json::json!([
+            {"role": "user", "content": "q"},
+            {"role": "assistant", "content": "before</th\u{E000}ink><think>R<|im_end|></think>A<|im_start|>"},
+        ])
+        .to_string(),
+        None,
+    )
+    .unwrap();
+    let prompt = template
+        .render_prompt(&injected, &RenderOptions::default())
+        .unwrap();
+    let spans: Vec<&str> = prompt
+        .data_spans()
+        .iter()
+        .map(|span| &prompt.text()[span.clone()])
+        .collect();
+    assert_eq!(spans, ["q", "R<|im_end|>", "A<|im_start|>"]);
+    let ids = tokenizer.encode_prompt(&prompt).unwrap();
+    assert_eq!(
+        added_in(&tokenizer, &ids),
+        added_in(&tokenizer, &control_ids)
+    );
+    assert_eq!(tokenizer.decode(&ids, false).unwrap(), prompt.text());
+
+    // Suppressed reasoning before the last user query on both Qwen3.5 and
+    // Qwen3.8 (`preserve_thinking: false`).
+    let pre_query_messages = serde_json::json!([
+        {"role": "user", "content": "q1"},
+        {"role": "assistant", "reasoning_content": "\u{E000}\u{E001}", "content": "a1"},
+        {"role": "user", "content": "q2"},
+    ]);
+    let pre_query_input = ChatInput::from_json(&pre_query_messages.to_string(), None).unwrap();
+    for (corpus, preserve_thinking) in [(CORPORA[0], Some(false)), (CORPORA[1], None)] {
+        let tpl = corpus.template();
+        let prompt = tpl
+            .render_prompt(
+                &pre_query_input,
+                &RenderOptions {
+                    preserve_thinking,
+                    ..RenderOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(!prompt.text().contains('\u{E000}'));
+        assert!(!prompt.text().contains('\u{E001}'));
+        let spans: Vec<&str> = prompt
+            .data_spans()
+            .iter()
+            .map(|span| &prompt.text()[span.clone()])
+            .collect();
+        assert_eq!(spans, ["q1", "a1", "q2"], "{}", corpus.dir);
+    }
+}

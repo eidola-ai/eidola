@@ -54,11 +54,6 @@ pub struct RenderOptions {
     pub continue_final_message: Option<&'static str>,
 }
 
-/// The sentinel `transformers` appends to the field being continued and then
-/// cuts the rendered prompt at (`render_jinja_template`'s
-/// `continue_final_message_tag`).
-const CONTINUE_FINAL_MESSAGE_TAG: &str = "CONTINUE_FINAL_MESSAGE_TAG ";
-
 impl ChatInput {
     /// Replaces every assistant tool call's string `arguments` with the JSON
     /// object it encodes.
@@ -192,17 +187,19 @@ impl ChatTemplate {
     ///
     /// With [`RenderOptions::continue_final_message`] set, the prompt ends
     /// inside the final message's field rather than after the conversation,
-    /// exactly where `transformers` 5.19's `render_jinja_template` ends it: the
-    /// sentinel [`CONTINUE_FINAL_MESSAGE_TAG`] is appended to the field (to the
-    /// last content part with a `text` when the field is a list), the
-    /// conversation is rendered, and the result is cut at the last occurrence
-    /// of the sentinel, keeping trailing whitespace when the template wrote the
-    /// sentinel whole and `rstrip`ping it otherwise. The reference's refusals
-    /// stay refusals: a generation prompt asked for as well (refused by
-    /// `apply_chat_template` itself), a field that is absent or `null`, a field name the
-    /// template never mentions, a list with no `text` part, a value that
-    /// cannot be concatenated with a string, and a render in which the field's
-    /// text or the sentinel does not appear.
+    /// matching `transformers` 5.19's `render_jinja_template` semantics without
+    /// relying on a fixed ASCII tag that later user data can collide with: an
+    /// unambiguous unused private-use character followed by a space (absent
+    /// from the request's messages, tools, and template source) is appended to
+    /// the field (to the last content part with a `text` when the field is a
+    /// list), the conversation is rendered, and the result is cut at the unique
+    /// occurrence of that sentinel, keeping trailing whitespace when the
+    /// template preserved the trailing space and `rstrip`ping it otherwise.
+    /// The reference's refusals stay refusals: a generation prompt asked for as
+    /// well (refused by `apply_chat_template` itself), a field that is absent
+    /// or `null`, a field name the template never mentions, a list with no
+    /// `text` part, a value that cannot be concatenated with a string, and a
+    /// render in which the field's text or the sentinel does not appear.
     ///
     /// For the pinned template, continuing `content` ends the prompt after the
     /// partial answer (`…<think>R</think>C`), and continuing
@@ -224,19 +221,30 @@ impl ChatTemplate {
                 "continue_final_message and add_generation_prompt are not compatible".into(),
             ));
         }
-        let (messages, final_text) = continued_messages(&input.messages, field, &self.source)?;
+        let (messages, final_text, sentinel) =
+            continued_messages(&input.messages, input.tools.as_ref(), field, &self.source)?;
         let mut prompt = self.render_marked(&messages, input, options)?;
         let rendered = prompt.text();
-        let tag = CONTINUE_FINAL_MESSAGE_TAG.trim_end();
-        if !rendered.contains(crate::pysem::py_strip(&final_text)) || !rendered.contains(tag) {
+        let Some(at) = rendered.rfind(sentinel) else {
+            return Err(ChatError::InvalidInput(
+                "continue_final_message is set but the final message does not appear in the \
+                 chat after applying the chat template"
+                    .into(),
+            ));
+        };
+        if !rendered[..at].contains(crate::pysem::py_strip(&final_text))
+            || rendered[..at].contains(sentinel)
+        {
             return Err(ChatError::InvalidInput(
                 "continue_final_message is set but the final message does not appear in the \
                  chat after applying the chat template"
                     .into(),
             ));
         }
-        let at = rendered.rfind(tag).expect("checked above");
-        let len = if rendered[at..].starts_with(CONTINUE_FINAL_MESSAGE_TAG) {
+        let mut sentinel_with_space = String::with_capacity(sentinel.len_utf8() + 1);
+        sentinel_with_space.push(sentinel);
+        sentinel_with_space.push(' ');
+        let len = if rendered[at..].starts_with(&sentinel_with_space) {
             at
         } else {
             rendered[..at]
@@ -250,16 +258,20 @@ impl ChatTemplate {
     /// Renders `messages` twice: as they are, which is the prompt text, and
     /// with every string the template prints from the request wrapped in a pair
     /// of marks, which shows where in that text the data lies. The marks are
-    /// two characters the text does not contain, and the marked render with its
-    /// marks removed must be the text itself, so marking can never change what
-    /// the prompt says.
+    /// two characters absent from the request data, template source, and
+    /// rendered text, and the marked render with its marks removed must be the
+    /// text itself, so marking can never change what the prompt says.
     fn render_marked(
         &self,
         messages: &Json,
         input: &ChatInput,
         options: RenderOptions,
     ) -> Result<Prompt, ChatError> {
-        jinja::render_prompt(|marks| match marks {
+        let mut source_jsons = vec![messages];
+        if let Some(tools) = input.tools.as_ref() {
+            source_jsons.push(tools);
+        }
+        jinja::render_prompt(&source_jsons, &[&self.source], |marks| match marks {
             None => self.render_messages(messages, input, options, None),
             Some(marks) => self.render_messages(
                 &marked_messages(messages, marks),
@@ -384,16 +396,17 @@ fn mark_tool_call(call: &mut Json, marks: (char, char)) {
     }
 }
 
-/// The conversation with the sentinel appended to the final message's
-/// `field`, and the text the reference looks for afterwards (the field's value
-/// before the sentinel, or the chosen part's `text`).
+/// The conversation with an unambiguous private-use sentinel (followed by a
+/// space) appended to the final message's `field`, the original text before
+/// the sentinel, and the chosen sentinel character.
 fn continued_messages(
-    messages: &Json,
+    input_messages: &Json,
+    tools: Option<&Json>,
     field: &str,
     source: &str,
-) -> Result<(Json, String), ChatError> {
+) -> Result<(Json, String, char), ChatError> {
     let invalid = |m: String| Err(ChatError::InvalidInput(m));
-    let mut messages = messages.clone();
+    let mut messages = input_messages.clone();
     let Json::Array(items) = &mut messages else {
         return invalid("messages must be an array".into());
     };
@@ -451,8 +464,14 @@ fn continued_messages(
         _ => return invalid(format!("the final message's \"{field}\" is not a string")),
     };
     let original = text.clone();
-    text.push_str(CONTINUE_FINAL_MESSAGE_TAG);
-    Ok((messages, original))
+    let mut source_jsons = vec![input_messages];
+    if let Some(tools) = tools {
+        source_jsons.push(tools);
+    }
+    let [sentinel] = jinja::unused_private_use_chars(&source_jsons, &[source])?;
+    text.push(sentinel);
+    text.push(' ');
+    Ok((messages, original, sentinel))
 }
 
 /// Checks that the input lies in the domain where minijinja's rendering of the

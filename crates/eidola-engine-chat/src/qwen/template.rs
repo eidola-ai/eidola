@@ -247,7 +247,15 @@ impl ChatTemplate {
         let mut messages = input.messages.clone();
         decode_tool_call_arguments(&mut messages)?;
         validate_for(self.kind, &messages, input.tools.as_ref())?;
-        jinja::render_prompt(|marks| match marks {
+        let mut source_jsons = vec![&messages];
+        if let Some(tools) = input.tools.as_ref() {
+            source_jsons.push(tools);
+        }
+        let mut source_texts = Vec::new();
+        if let Some(effort) = options.reasoning_effort.as_deref() {
+            source_texts.push(effort);
+        }
+        jinja::render_prompt(&source_jsons, &source_texts, |marks| match marks {
             None => self.render_messages(&messages, input.tools.as_ref(), options, None),
             Some(marks) => self.render_messages(
                 &marked_messages(&messages, marks),
