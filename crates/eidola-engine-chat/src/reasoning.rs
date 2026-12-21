@@ -9,7 +9,7 @@
 //! in reasoning mode:
 //!
 //! - Leading `<think>` tags are removed (repeated ones too).
-//! - Reasoning ends at the first `</think>` (dropped) or the first
+//! - Reasoning ends at the first `</think>` (dropped) or, with tools, the first
 //!   `<tool_call>` (kept, as the start of the content), whichever comes
 //!   first. A `<tool_call>` opening before `</think>` is how the model
 //!   sometimes starts calling a tool without closing its reasoning.
@@ -57,6 +57,7 @@ enum Mode {
 pub struct ReasoningParser {
     mode: Mode,
     held: String,
+    tools_enabled: bool,
 }
 
 impl ReasoningParser {
@@ -68,6 +69,7 @@ impl ReasoningParser {
                 Mode::Content
             },
             held: String::new(),
+            tools_enabled: true,
         }
     }
 
@@ -84,6 +86,7 @@ impl ReasoningParser {
                 Mode::Content
             },
             held: String::new(),
+            tools_enabled: true,
         }
     }
 
@@ -97,6 +100,13 @@ impl ReasoningParser {
     /// Whether reasoning has ended (or never applied).
     pub fn in_content(&self) -> bool {
         self.mode == Mode::Content
+    }
+
+    /// Allow a tool opening to recover a missing think end only when the
+    /// request has tools. Standalone splitters default to recovery.
+    pub fn with_tools(mut self, enabled: bool) -> Self {
+        self.tools_enabled = enabled;
+        self
     }
 
     pub fn push(&mut self, text: &str) -> ReasoningDelta {
@@ -120,7 +130,11 @@ impl ReasoningParser {
             }
         }
         let end = self.held.find(THINK_END);
-        let tool = self.held.find(TOOL_CALL_START);
+        let tool = if self.tools_enabled {
+            self.held.find(TOOL_CALL_START)
+        } else {
+            None
+        };
         let split = match (end, tool) {
             (Some(e), Some(t)) if t < e => Some((t, t)),
             (Some(e), _) => Some((e, e + THINK_END.len())),
@@ -135,8 +149,10 @@ impl ReasoningParser {
                 self.mode = Mode::Content;
             }
             None => {
-                let keep = partial_suffix(&self.held, THINK_END)
-                    .max(partial_suffix(&self.held, TOOL_CALL_START));
+                let mut keep = partial_suffix(&self.held, THINK_END);
+                if self.tools_enabled {
+                    keep = keep.max(partial_suffix(&self.held, TOOL_CALL_START));
+                }
                 let emit = self.held.len() - keep;
                 out.reasoning.push_str(&self.held[..emit]);
                 self.held.drain(..emit);
@@ -154,7 +170,7 @@ impl ReasoningParser {
     }
 }
 
-/// Splits a complete output (the reference the streaming parser must equal).
+/// Splits a complete output with tool-call recovery enabled.
 pub fn split_reasoning(text: &str, thinking_enabled: bool) -> ReasoningDelta {
     if !thinking_enabled {
         return ReasoningDelta {

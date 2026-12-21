@@ -239,7 +239,7 @@ enum State {
     Content,
     /// Inside a `<tool_call>` block.
     Block,
-    /// After a block, holding the text that follows it.
+    /// After a block, holding any whitespace that follows it.
     AfterBlock,
 }
 
@@ -333,7 +333,7 @@ impl OutputParser {
             State::Content => delta.content = self.detok.push_bytes(bytes),
             State::AfterBlock => {
                 let text = self.detok.push_bytes(bytes);
-                self.gap.push_str(&text);
+                self.after_block_text(&mut delta, &text);
             }
             State::Block if id == c.call_end => {
                 self.close_block(&mut delta);
@@ -351,16 +351,27 @@ impl OutputParser {
         match self.state {
             State::Reasoning => delta.reasoning_content.push_str(&tail),
             State::Content => delta.content.push_str(&tail),
-            State::AfterBlock => self.gap.push_str(&tail),
+            State::AfterBlock => self.after_block_text(delta, &tail),
             State::Block => {}
         }
     }
 
-    /// Gives out the text held after the last block, unless it is only
-    /// whitespace next to a call.
+    /// Once there is prose, the whole gap is content, including any
+    /// whitespace that follows it.
+    fn after_block_text(&mut self, delta: &mut ChatDelta, text: &str) {
+        if py_strip(text).is_empty() {
+            self.gap.push_str(text);
+        } else {
+            delta.content = std::mem::take(&mut self.gap);
+            delta.content.push_str(text);
+            self.state = State::Content;
+        }
+    }
+
+    /// Give out held whitespace unless it is next to a call.
     fn release_gap(&mut self, delta: &mut ChatDelta, before_call: bool) {
         let gap = std::mem::take(&mut self.gap);
-        if !(py_strip(&gap).is_empty() && (self.after_call || before_call)) {
+        if !(self.after_call || before_call) {
             delta.content.push_str(&gap);
         }
     }

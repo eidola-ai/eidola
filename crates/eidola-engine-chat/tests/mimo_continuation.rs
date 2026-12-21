@@ -229,6 +229,11 @@ fn continued_output_is_split_from_where_the_prompt_ended() {
         parse("<think> is a tag</think>ok", Some("reasoning_content")),
         ("<think> is a tag".into(), "ok".into())
     );
+    // Without tools, the literal opening tag does not switch channels.
+    assert_eq!(
+        parse(" <tool_call>private</think>ok", Some("reasoning_content")),
+        (" <tool_call>private".into(), "ok".into())
+    );
     // In the answer, reasoning tags are text.
     assert_eq!(
         parse(" more.</think> <think>", Some("content")),

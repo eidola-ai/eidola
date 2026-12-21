@@ -20,6 +20,8 @@
 //! Images, video and audio are refused ([`ChatError::UnsupportedContent`]):
 //! the model is served text only.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::args::ToolSchemas;
@@ -300,14 +302,14 @@ fn as_text(value: &Json) -> String {
 }
 
 /// Python's `str()` of a tool-call id; arrays and objects are refused.
-fn id_key(value: &Json) -> Result<String, ChatError> {
+fn id_key(value: &Json) -> Result<Cow<'_, str>, ChatError> {
     Ok(match value {
-        Json::Str(s) => s.clone(),
+        Json::Str(s) => Cow::Borrowed(s),
         Json::Null => "None".into(),
         Json::Bool(true) => "True".into(),
         Json::Bool(false) => "False".into(),
-        Json::Int(i) => i.to_string(),
-        Json::Float(f) => py_float_repr(*f),
+        Json::Int(i) => Cow::Owned(i.to_string()),
+        Json::Float(f) => Cow::Owned(py_float_repr(*f)),
         Json::Array(_) | Json::Object(_) => {
             return Err(invalid("a tool-call id must not be an array or object"));
         }
@@ -374,11 +376,13 @@ fn normalize_messages<'a>(
 
 /// `_tool_call_id_index`: each id's 1-based position among the calls (every
 /// entry counts; the first of a repeated id wins).
-fn tool_call_id_index(tool_calls: Option<&Json>) -> Result<Vec<(String, usize)>, ChatError> {
-    let mut index: Vec<(String, usize)> = Vec::new();
+fn tool_call_id_index(
+    tool_calls: Option<&Json>,
+) -> Result<HashMap<Cow<'_, str>, usize>, ChatError> {
     let Some(calls) = tool_calls.and_then(Json::as_array) else {
-        return Ok(index);
+        return Ok(HashMap::new());
     };
+    let mut index = HashMap::with_capacity(calls.len());
     for (position, call) in calls.iter().enumerate() {
         if call.as_object().is_none() {
             continue;
@@ -386,10 +390,7 @@ fn tool_call_id_index(tool_calls: Option<&Json>) -> Result<Vec<(String, usize)>,
         let Some(id) = call.get("id").filter(|id| **id != Json::Null) else {
             continue;
         };
-        let key = id_key(id)?;
-        if !index.iter().any(|(k, _)| *k == key) {
-            index.push((key, position + 1));
-        }
+        index.entry(id_key(id)?).or_insert(position + 1);
     }
     Ok(index)
 }
@@ -399,7 +400,7 @@ fn tool_call_id_index(tool_calls: Option<&Json>) -> Result<Vec<(String, usize)>,
 /// in the order of those calls (stably).
 fn reorder_tool_results(messages: Vec<Message<'_>>) -> Result<Vec<Message<'_>>, ChatError> {
     let mut out = Vec::with_capacity(messages.len());
-    let mut index = Vec::new();
+    let mut index = HashMap::new();
     let mut messages = messages.into_iter().peekable();
     while let Some(m) = messages.next() {
         match m.role {
@@ -420,10 +421,7 @@ fn reorder_tool_results(messages: Vec<Message<'_>>) -> Result<Vec<Message<'_>>, 
                         None => m.get("id"),
                     };
                     let position = match id.filter(|id| **id != Json::Null) {
-                        Some(id) => {
-                            let key = id_key(id)?;
-                            index.iter().find(|(k, _)| *k == key).map(|&(_, p)| p)
-                        }
+                        Some(id) => index.get(&id_key(id)?).copied(),
                         None => None,
                     };
                     resolved &= position.is_some();
@@ -798,6 +796,28 @@ mod tests {
                 "{enable_thinking:?} {reasoning_effort:?}"
             );
         }
+    }
+
+    #[test]
+    fn result_order_uses_first_matching_id_and_keeps_ties_stable() {
+        let input = json::parse(
+            r#"[
+            {"role":"assistant","tool_calls":[{"id":1},{"id":"b"},{"id":"1"}]},
+            {"role":"tool","tool_call_id":"b","content":"B"},
+            {"role":"tool","id":"1","content":"A1"},
+            {"role":"tool","tool_call_id":1,"content":"A2"},
+            {"role":"assistant","tool_calls":[{"id":1}]},
+            {"role":"tool","tool_call_id":"b","content":"unmatched"},
+            {"role":"tool","tool_call_id":1,"content":"matched"}
+        ]"#,
+        )
+        .unwrap();
+        let messages = normalize_messages(&input, true).unwrap();
+        let results: Vec<_> = messages
+            .iter()
+            .filter_map(|m| m.get("content").and_then(Json::as_str))
+            .collect();
+        assert_eq!(results, ["A1", "A2", "B", "unmatched", "matched"]);
     }
 
     #[test]
