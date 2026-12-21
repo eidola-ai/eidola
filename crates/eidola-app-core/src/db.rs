@@ -8180,6 +8180,7 @@ pub async fn insert_reference_antecedent(
 
 /// One outgoing `reference` edge of an action, with the referenced content
 /// block's text joined in (for snippet resolution). Ordered by `ordinal`.
+#[derive(Debug, PartialEq, Eq)]
 pub struct ReferenceEdgeRow {
     pub ordinal: i64,
     pub antecedent_action_id: String,
@@ -8307,6 +8308,110 @@ pub async fn reference_antecedents(
         });
     }
     Ok(out)
+}
+
+/// Chunk size for batched `IN (?1, ?2, ...)` reads, comfortably below SQLite's
+/// historical 999-parameter ceiling.
+const SQL_IN_CHUNK_SIZE: usize = 256;
+
+/// Positional bind-parameter list `?1, ?2, ..., ?N` for a batched `IN (...)`
+/// clause. `count` must be non-zero.
+fn sql_placeholders(count: usize) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(count * 5);
+    for i in 1..=count {
+        if i > 1 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "?{i}");
+    }
+    out
+}
+
+/// Batched counterpart of [`reference_antecedents`]: all `reference` edges for
+/// every action id in `action_ids`, grouped by referring `action_id`, each
+/// group ordered by `ordinal ASC`. Actions with no reference edges are absent
+/// from the returned map.
+///
+/// Deduplicates `action_ids` before chunking at `SQL_IN_CHUNK_SIZE`, so a long
+/// conversation spine never exceeds SQLite's bind-parameter ceiling and never
+/// returns duplicate edges.
+pub async fn reference_antecedents_batch(
+    conn: &Connection,
+    action_ids: &[&str],
+) -> Result<std::collections::HashMap<String, Vec<ReferenceEdgeRow>>, AppError> {
+    let (out, _queries) =
+        reference_antecedents_batch_chunked(conn, action_ids, SQL_IN_CHUNK_SIZE).await?;
+    Ok(out)
+}
+
+async fn reference_antecedents_batch_chunked(
+    conn: &Connection,
+    action_ids: &[&str],
+    chunk_size: usize,
+) -> Result<
+    (
+        std::collections::HashMap<String, Vec<ReferenceEdgeRow>>,
+        usize,
+    ),
+    AppError,
+> {
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(action_ids.len());
+    let unique: Vec<&str> = action_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+    if unique.is_empty() {
+        return Ok((std::collections::HashMap::new(), 0));
+    }
+
+    let chunk_size = chunk_size.max(1);
+    let mut out: std::collections::HashMap<String, Vec<ReferenceEdgeRow>> =
+        std::collections::HashMap::new();
+    let mut queries = 0usize;
+
+    for chunk in unique.chunks(chunk_size) {
+        let placeholders = sql_placeholders(chunk.len());
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT aa.action_id, aa.ordinal, aa.antecedent_action_id, aa.content_block_id, \
+                        aa.range_start, aa.range_end, aa.annotation, cb.text_content, \
+                        ant.action_type, cb.block_type, \
+                        {POST_AUTHOR_LABEL_SQL} \
+                 FROM action_antecedent aa \
+                 JOIN action ant ON ant.id = aa.antecedent_action_id \
+                 {POST_AUTHOR_JOIN_SQL} \
+                 LEFT JOIN content_block cb ON cb.id = aa.content_block_id \
+                 WHERE aa.action_id IN ({placeholders}) AND aa.relation = 'reference' \
+                 ORDER BY aa.action_id ASC, aa.ordinal ASC",
+            ))
+            .await
+            .map_err(AppError::db)?;
+        let params: Vec<Value> = chunk
+            .iter()
+            .map(|id| Value::Text((*id).to_string()))
+            .collect();
+        let mut rows = stmt.query(params).await.map_err(AppError::db)?;
+        queries += 1;
+        while let Some(row) = rows.next().await.map_err(AppError::db)? {
+            let action_id = row.get::<String>(0).map_err(AppError::db)?;
+            out.entry(action_id).or_default().push(ReferenceEdgeRow {
+                ordinal: row.get::<i64>(1).map_err(AppError::db)?,
+                antecedent_action_id: row.get::<String>(2).map_err(AppError::db)?,
+                content_block_id: row.get::<Option<String>>(3).map_err(AppError::db)?,
+                range_start: row.get::<Option<i64>>(4).map_err(AppError::db)?,
+                range_end: row.get::<Option<i64>>(5).map_err(AppError::db)?,
+                annotation: row.get::<Option<String>>(6).map_err(AppError::db)?,
+                block_text: row.get::<Option<String>>(7).map_err(AppError::db)?,
+                antecedent_action_type: row.get::<String>(8).map_err(AppError::db)?,
+                block_type: row.get::<Option<String>>(9).map_err(AppError::db)?,
+                antecedent_author_label: row.get::<String>(10).map_err(AppError::db)?,
+            });
+        }
+    }
+    Ok((out, queries))
 }
 
 /// `(action_id, block_type, text_content)` of a content block, or `None` if the
@@ -9394,19 +9499,20 @@ pub async fn space_trace_rows(
     Ok(out)
 }
 
-/// One tool-payload content block of a **trace** action recorded in some
+/// One replayable content block of a **trace** action recorded in some
 /// inference's context assembly — the rows a later turn of the same
 /// participant replays as its own first-person memory (task 33).
+#[derive(Debug, PartialEq, Eq)]
 pub struct TraceBlockRow {
     /// The `tool_call` / `tool_result` action the block belongs to.
     pub action_id: String,
     /// `tool_call` | `tool_result`.
     pub action_type: String,
-    /// `tool_use` | `tool_result`.
+    /// `text` (a `tool_call`'s narration) | `tool_use` | `tool_result`.
     pub block_type: String,
     pub tool_name: Option<String>,
     pub tool_call_id: Option<String>,
-    /// A `tool_result` block's text — what the model was shown.
+    /// Public narration or tool result text.
     pub text_content: Option<String>,
     /// A `tool_use` block's raw arguments string.
     pub data: Option<String>,
@@ -9424,10 +9530,8 @@ pub struct TraceBlockRow {
 /// regeneration-correct and abandoned-chain-correct by construction: you see
 /// the traces of the turns whose posts you can see.
 ///
-/// Only the tool payload blocks come back. A round's `thinking` and `text`
-/// blocks are deliberately excluded — the live loop replays a round as an
-/// assistant message with `content: null` and its calls, so replaying anything
-/// more would be a shape the model never produced.
+/// Return the calls, results and public narration attached to tool calls.
+/// Exclude private reasoning from the rows available for replay.
 pub async fn assembly_trace_blocks(
     conn: &Connection,
     inference_action_id: &str,
@@ -9442,7 +9546,8 @@ pub async fn assembly_trace_blocks(
              JOIN content_block cb ON cb.action_id = a.id \
              WHERE ca.action_id = ?1 \
                AND a.action_type IN ('tool_call', 'tool_result') \
-               AND cb.block_type IN ('tool_use', 'tool_result') \
+               AND (cb.block_type IN ('tool_use', 'tool_result') \
+                    OR (a.action_type = 'tool_call' AND cb.block_type = 'text')) \
              ORDER BY caa.position ASC, cb.ordinal ASC",
         )
         .await
@@ -9464,6 +9569,233 @@ pub async fn assembly_trace_blocks(
         });
     }
     Ok(out)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TraceLoadStats {
+    phase1_queries: usize,
+    phase2_queries: usize,
+    unique_trace_actions_fetched: usize,
+    block_rows_fetched: usize,
+}
+
+/// Fetch replayable content blocks once per
+/// unique trace action id in `trace_action_ids`, chunked at
+/// `SQL_IN_CHUNK_SIZE` and ordered by `cb.ordinal ASC` within each action.
+async fn trace_blocks_for_actions_chunked(
+    conn: &Connection,
+    trace_action_ids: &[&str],
+    chunk_size: usize,
+) -> Result<
+    (
+        std::collections::HashMap<String, Vec<TraceBlockRow>>,
+        usize,
+        usize,
+    ),
+    AppError,
+> {
+    let mut seen: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(trace_action_ids.len());
+    let unique: Vec<&str> = trace_action_ids
+        .iter()
+        .copied()
+        .filter(|id| seen.insert(*id))
+        .collect();
+    if unique.is_empty() {
+        return Ok((std::collections::HashMap::new(), 0, 0));
+    }
+
+    let chunk_size = chunk_size.max(1);
+    let mut out: std::collections::HashMap<String, Vec<TraceBlockRow>> =
+        std::collections::HashMap::with_capacity(unique.len());
+    let mut queries = 0usize;
+    let mut rows_fetched = 0usize;
+
+    for chunk in unique.chunks(chunk_size) {
+        let placeholders = sql_placeholders(chunk.len());
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT a.id, a.action_type, cb.block_type, cb.tool_name, cb.tool_call_id, \
+                        cb.text_content, cb.data \
+                 FROM action a \
+                 JOIN content_block cb ON cb.action_id = a.id \
+                 WHERE a.id IN ({placeholders}) \
+                   AND a.action_type IN ('tool_call', 'tool_result') \
+                   AND (cb.block_type IN ('tool_use', 'tool_result') \
+                        OR (a.action_type = 'tool_call' AND cb.block_type = 'text')) \
+                 ORDER BY a.id ASC, cb.ordinal ASC",
+            ))
+            .await
+            .map_err(AppError::db)?;
+        let params: Vec<Value> = chunk
+            .iter()
+            .map(|id| Value::Text((*id).to_string()))
+            .collect();
+        let mut rows = stmt.query(params).await.map_err(AppError::db)?;
+        queries += 1;
+        while let Some(row) = rows.next().await.map_err(AppError::db)? {
+            let action_id = row.get::<String>(0).map_err(AppError::db)?;
+            rows_fetched += 1;
+            out.entry(action_id.clone())
+                .or_default()
+                .push(TraceBlockRow {
+                    action_id,
+                    action_type: row.get::<String>(1).map_err(AppError::db)?,
+                    block_type: row.get::<String>(2).map_err(AppError::db)?,
+                    tool_name: row.get::<Option<String>>(3).map_err(AppError::db)?,
+                    tool_call_id: row.get::<Option<String>>(4).map_err(AppError::db)?,
+                    text_content: row.get::<Option<String>>(5).map_err(AppError::db)?,
+                    data: row.get::<Option<String>>(6).map_err(AppError::db)?,
+                });
+        }
+    }
+    Ok((out, queries, rows_fetched))
+}
+
+/// Two-phase batched counterpart of calling [`assembly_trace_blocks`] across a
+/// responder's spine inferences in chronological (`inference_action_ids`) order:
+///
+/// 1. Reads only `(ca.action_id, caa.position, a.id)` for `tool_call` /
+///    `tool_result` actions in each inference's context assembly (chunked, with
+///    no `content_block` join) and assigns each trace action to the **earliest**
+///    inference in `inference_action_ids` that names it, preserving
+///    `caa.position ASC` within that inference.
+/// 2. Fetches the replayable `content_block` payload **once**
+///    per unique trace action id, avoiding the O(K^2) re-fetching of bulky
+///    already-replayed tool results across long tool-using threads.
+pub async fn assembly_trace_blocks_for_inferences(
+    conn: &Connection,
+    inference_action_ids: &[&str],
+) -> Result<std::collections::HashMap<String, Vec<TraceBlockRow>>, AppError> {
+    let (out, _stats) =
+        assembly_trace_blocks_for_inferences_chunked(conn, inference_action_ids, SQL_IN_CHUNK_SIZE)
+            .await?;
+    Ok(out)
+}
+
+async fn assembly_trace_blocks_for_inferences_chunked(
+    conn: &Connection,
+    inference_action_ids: &[&str],
+    chunk_size: usize,
+) -> Result<
+    (
+        std::collections::HashMap<String, Vec<TraceBlockRow>>,
+        TraceLoadStats,
+    ),
+    AppError,
+> {
+    let mut seen_infs: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(inference_action_ids.len());
+    let ordered_infs: Vec<&str> = inference_action_ids
+        .iter()
+        .copied()
+        .filter(|id| seen_infs.insert(*id))
+        .collect();
+    if ordered_infs.is_empty() {
+        return Ok((std::collections::HashMap::new(), TraceLoadStats::default()));
+    }
+
+    let chunk_size = chunk_size.max(1);
+    let mut seen_traces: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut owner_traces: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut unique_trace_ids: Vec<String> = Vec::new();
+    let mut phase1_queries = 0usize;
+
+    // Phase 1: discover trace action ids per inference without touching
+    // `content_block`, deduplicating in exact spine (`ordered_infs`) order.
+    for chunk in ordered_infs.chunks(chunk_size) {
+        let placeholders = sql_placeholders(chunk.len());
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT ca.action_id, caa.position, a.id \
+                 FROM context_assembly ca \
+                 JOIN context_assembly_action caa ON caa.context_assembly_id = ca.id \
+                 JOIN action a ON a.id = caa.action_id \
+                 WHERE ca.action_id IN ({placeholders}) \
+                   AND a.action_type IN ('tool_call', 'tool_result')",
+            ))
+            .await
+            .map_err(AppError::db)?;
+        let params: Vec<Value> = chunk
+            .iter()
+            .map(|id| Value::Text((*id).to_string()))
+            .collect();
+        let mut rows = stmt.query(params).await.map_err(AppError::db)?;
+        phase1_queries += 1;
+
+        let mut chunk_rows: std::collections::HashMap<String, Vec<(i64, String)>> =
+            std::collections::HashMap::new();
+        while let Some(row) = rows.next().await.map_err(AppError::db)? {
+            let trace_id = row.get::<String>(2).map_err(AppError::db)?;
+            if seen_traces.contains(&trace_id) {
+                continue;
+            }
+            let inf_id = row.get::<String>(0).map_err(AppError::db)?;
+            let position = row.get::<i64>(1).map_err(AppError::db)?;
+            chunk_rows
+                .entry(inf_id)
+                .or_default()
+                .push((position, trace_id));
+        }
+
+        // Walk the chunk in exact spine order (never relying on lexicographic
+        // `action_id` order) so the earliest inference on the spine claims each
+        // trace action in its recorded `position` order.
+        for &inf_id in chunk {
+            if let Some(mut entries) = chunk_rows.remove(inf_id) {
+                entries.sort_unstable_by_key(|(pos, _)| *pos);
+                let mut owned = Vec::new();
+                for (_pos, trace_id) in entries {
+                    if seen_traces.insert(trace_id.clone()) {
+                        unique_trace_ids.push(trace_id.clone());
+                        owned.push(trace_id);
+                    }
+                }
+                if !owned.is_empty() {
+                    owner_traces.insert(inf_id.to_string(), owned);
+                }
+            }
+        }
+    }
+
+    if unique_trace_ids.is_empty() {
+        return Ok((
+            std::collections::HashMap::new(),
+            TraceLoadStats {
+                phase1_queries,
+                ..TraceLoadStats::default()
+            },
+        ));
+    }
+
+    // Phase 2: fetch each unique trace action's content blocks once.
+    let unique_refs: Vec<&str> = unique_trace_ids.iter().map(String::as_str).collect();
+    let (mut blocks_by_action, phase2_queries, block_rows_fetched) =
+        trace_blocks_for_actions_chunked(conn, &unique_refs, chunk_size).await?;
+
+    let mut out: std::collections::HashMap<String, Vec<TraceBlockRow>> =
+        std::collections::HashMap::with_capacity(owner_traces.len());
+    for (inf_id, trace_ids) in owner_traces {
+        let mut blocks = Vec::new();
+        for trace_id in trace_ids {
+            if let Some(action_blocks) = blocks_by_action.remove(&trace_id) {
+                blocks.extend(action_blocks);
+            }
+        }
+        if !blocks.is_empty() {
+            out.insert(inf_id, blocks);
+        }
+    }
+    Ok((
+        out,
+        TraceLoadStats {
+            phase1_queries,
+            phase2_queries,
+            unique_trace_actions_fetched: unique_trace_ids.len(),
+            block_rows_fetched,
+        },
+    ))
 }
 
 /// Whether a space holds any tool-round trace at all. The one cheap read that
@@ -16226,6 +16558,627 @@ mod tests {
             kept.label, "Scribe",
             "nor were the overrides it was inserted with"
         );
+    }
+
+    /// Batched reference reads match single-action `reference_antecedents`
+    /// identically across multi-chunk spines, cross-space overrides, backlinks,
+    /// unvalidated non-post references, and duplicate inputs, while bounding
+    /// SQL query count to `ceil(unique_ids / chunk_size)`.
+    #[tokio::test]
+    async fn reference_antecedents_batch_matches_single_action_and_pages_chunks() {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+
+        insert_space(&conn, "space-a", Some("Space A"), "unlinked", 1)
+            .await
+            .unwrap();
+        insert_space(&conn, "space-b", Some("Space B"), "unlinked", 2)
+            .await
+            .unwrap();
+        let human = HUMAN_PARTICIPANT_ID;
+        insert_space_participant(&conn, "space-a", human, "owner", 1)
+            .await
+            .unwrap();
+        insert_space_participant(&conn, "space-b", human, "owner", 2)
+            .await
+            .unwrap();
+        update_space_participant_override(
+            &conn,
+            "space-b",
+            human,
+            Some(Some("Space-B Alias")),
+            None,
+            None,
+            None,
+            2,
+        )
+        .await
+        .unwrap();
+
+        let mk_action =
+            |id: &str, space: &str, participant: &str, item: &str, kind: &str, ts: i64| {
+                ActionEntry {
+                    id: id.into(),
+                    space_id: space.into(),
+                    participant_id: participant.into(),
+                    item_id: item.into(),
+                    supersedes_action_id: None,
+                    action_type: kind.into(),
+                    status: "complete".into(),
+                    intent: None,
+                    model: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    credits_consumed: None,
+                    truncated: false,
+                    resumable: false,
+                    created_at: ts,
+                }
+            };
+
+        // Source post in space-b (tests cross-space author override label).
+        insert_action(
+            &conn,
+            &mk_action("src-b", "space-b", human, "item-src-b", "user_input", 10),
+        )
+        .await
+        .unwrap();
+        insert_text_content_block(
+            &conn,
+            "cb-src-b",
+            "src-b",
+            0,
+            "text",
+            "remote secret phrase",
+        )
+        .await
+        .unwrap();
+
+        // A non-post trace action in space-a (tests unvalidated reference withholding).
+        insert_action(
+            &conn,
+            &mk_action(
+                "trace-nonpost",
+                "space-a",
+                human,
+                "item-trace",
+                "tool_call",
+                11,
+            ),
+        )
+        .await
+        .unwrap();
+        insert_tool_use_content_block(&conn, "cb-trace", "trace-nonpost", 0, "echo", "c1", "{}")
+            .await
+            .unwrap();
+
+        // 270 posts in space-a (> SQL_IN_CHUNK_SIZE = 256) to exercise real paging.
+        let mut action_ids = Vec::with_capacity(270);
+        for i in 0..270usize {
+            let aid = format!("p-{i:04}");
+            let iid = format!("i-{i:04}");
+            let cbid = format!("cb-{i:04}");
+            insert_action(
+                &conn,
+                &mk_action(&aid, "space-a", human, &iid, "user_input", 100 + i as i64),
+            )
+            .await
+            .unwrap();
+            insert_text_content_block(
+                &conn,
+                &cbid,
+                &aid,
+                0,
+                "text",
+                &format!("post body {i} with quoted span"),
+            )
+            .await
+            .unwrap();
+            action_ids.push(aid);
+        }
+
+        // Attach varied references at sparse positions spanning both chunks:
+        // - multi-reference post (range quote + cross-space quote + backlink)
+        // - post at chunk boundary (255, 256)
+        // - unvalidated reference to a non-post action
+        insert_reference_antecedent(
+            &conn,
+            &action_ids[5],
+            &action_ids[0],
+            1,
+            Some("cb-0000"),
+            Some(0),
+            Some(11),
+            Some("first note"),
+        )
+        .await
+        .unwrap();
+        insert_reference_antecedent(
+            &conn,
+            &action_ids[5],
+            "src-b",
+            2,
+            Some("cb-src-b"),
+            Some(7),
+            Some(13),
+            None,
+        )
+        .await
+        .unwrap();
+        insert_reference_antecedent(
+            &conn,
+            &action_ids[5],
+            &action_ids[1],
+            3,
+            None,
+            None,
+            None,
+            Some("plain backlink"),
+        )
+        .await
+        .unwrap();
+        insert_reference_antecedent(
+            &conn,
+            &action_ids[255],
+            &action_ids[2],
+            1,
+            Some("cb-0002"),
+            Some(0),
+            Some(9),
+            None,
+        )
+        .await
+        .unwrap();
+        insert_reference_antecedent(
+            &conn,
+            &action_ids[256],
+            "trace-nonpost",
+            1,
+            Some("cb-trace"),
+            Some(0),
+            Some(2),
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Empty input issues zero queries.
+        let (empty_map, empty_queries) =
+            reference_antecedents_batch_chunked(&conn, &[], SQL_IN_CHUNK_SIZE)
+                .await
+                .unwrap();
+        assert!(empty_map.is_empty());
+        assert_eq!(empty_queries, 0);
+
+        // Include duplicate ids across chunk boundaries to prove dedup prevents
+        // duplicate edges and extra queries.
+        let mut with_dups: Vec<&str> = action_ids.iter().map(String::as_str).collect();
+        with_dups.push(action_ids[5].as_str());
+        with_dups.push(action_ids[256].as_str());
+
+        let (batched, queries) =
+            reference_antecedents_batch_chunked(&conn, &with_dups, SQL_IN_CHUNK_SIZE)
+                .await
+                .unwrap();
+        assert_eq!(
+            queries, 2,
+            "270 distinct actions must take 2 batched queries, not 270"
+        );
+
+        let (small_chunked, small_queries) =
+            reference_antecedents_batch_chunked(&conn, &with_dups, 7)
+                .await
+                .unwrap();
+        assert_eq!(small_queries, 270usize.div_ceil(7));
+        assert_eq!(batched, small_chunked);
+
+        // Exact equivalence against the per-action oracle for every action.
+        for aid in &action_ids {
+            let expected = reference_antecedents(&conn, aid).await.unwrap();
+            let actual = batched.get(aid).map(Vec::as_slice).unwrap_or(&[]);
+            assert_eq!(actual, expected.as_slice(), "mismatch for {aid}");
+        }
+        assert_eq!(
+            batched.len(),
+            3,
+            "only actions with references populate the map"
+        );
+        assert_eq!(
+            batched[&action_ids[5]][1].antecedent_author_label, "Space-B Alias",
+            "cross-space author override preserved"
+        );
+        assert!(
+            !batched[&action_ids[256]][0].is_quotable(),
+            "non-post reference stays non-quotable"
+        );
+    }
+
+    /// Two-phase batched first-person trace loading deduplicates trace action
+    /// ids across spine inferences BEFORE fetching bulky `content_block` rows,
+    /// preserves spine-order ownership (even when ids are non-lexicographic),
+    /// handles legacy/malformed/multi-block rows, and matches the per-inference
+    /// `assembly_trace_blocks` oracle byte-for-byte.
+    #[tokio::test]
+    async fn assembly_trace_blocks_for_inferences_dedups_before_fetching_blocks_and_matches_oracle()
+    {
+        let db = open_memory_fresh().await;
+        let conn = fk_conn(&db).await;
+
+        insert_space(&conn, "space-tr", Some("Trace Room"), "unlinked", 1)
+            .await
+            .unwrap();
+        let human = HUMAN_PARTICIPANT_ID;
+        insert_space_participant(&conn, "space-tr", human, "owner", 1)
+            .await
+            .unwrap();
+        insert_participant(
+            &conn,
+            "agent-a",
+            "space",
+            Some("space-tr"),
+            None,
+            "agent",
+            "Ada",
+            None,
+            None,
+            None,
+            "explicit",
+            "member",
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+        insert_participant(
+            &conn,
+            "agent-b",
+            "space",
+            Some("space-tr"),
+            None,
+            "agent",
+            "Bo",
+            None,
+            None,
+            None,
+            "explicit",
+            "member",
+            None,
+            1,
+        )
+        .await
+        .unwrap();
+
+        let mk_action =
+            |id: &str, participant: &str, item: &str, kind: &str, ts: i64| ActionEntry {
+                id: id.into(),
+                space_id: "space-tr".into(),
+                participant_id: participant.into(),
+                item_id: item.into(),
+                supersedes_action_id: None,
+                action_type: kind.into(),
+                status: "complete".into(),
+                intent: None,
+                model: None,
+                input_tokens: None,
+                output_tokens: None,
+                credits_consumed: None,
+                truncated: false,
+                resumable: false,
+                created_at: ts,
+            };
+
+        // Another participant's trace in the same space (must never be loaded
+        // for agent-a's spine).
+        insert_action(
+            &conn,
+            &mk_action("b-tc", "agent-b", "i-b-tc", "tool_call", 5),
+        )
+        .await
+        .unwrap();
+        insert_tool_use_content_block(&conn, "cb-b-tc", "b-tc", 0, "echo", "bc1", "{\"b\":1}")
+            .await
+            .unwrap();
+        insert_action(
+            &conn,
+            &mk_action("b-inf", "agent-b", "i-b-inf", "inference", 6),
+        )
+        .await
+        .unwrap();
+        insert_context_assembly(&conn, "ca-b", "b-inf", None, None, false, 6)
+            .await
+            .unwrap();
+        insert_context_assembly_action(&conn, "ca-b", "b-tc", 0)
+            .await
+            .unwrap();
+
+        // A traceless inference of agent-a alone must issue 0 Phase-2 queries
+        // even though `space_has_trace_actions` is true (because of agent-b).
+        insert_action(
+            &conn,
+            &mk_action("a-legacy-no-ca", "agent-a", "i-a-legacy", "inference", 7),
+        )
+        .await
+        .unwrap();
+        assert!(space_has_trace_actions(&conn, "space-tr").await.unwrap());
+        let (no_trace_map, no_trace_stats) = assembly_trace_blocks_for_inferences_chunked(
+            &conn,
+            &["a-legacy-no-ca"],
+            SQL_IN_CHUNK_SIZE,
+        )
+        .await
+        .unwrap();
+        assert!(no_trace_map.is_empty());
+        assert_eq!(no_trace_stats.phase1_queries, 1);
+        assert_eq!(no_trace_stats.phase2_queries, 0);
+        assert_eq!(no_trace_stats.block_rows_fetched, 0);
+
+        // Build a 30-turn cumulative spine with deliberately non-lexicographic
+        // inference ids ("z-inf-000" precedes "a-inf-001" ...), a legacy turn
+        // with no context_assembly, a turn with no new tools, parallel tool_use
+        // blocks, public narration and excluded thinking blocks, and a malformed block-less
+        // tool_call.
+        let mut spine: Vec<String> = vec!["a-legacy-no-ca".into()];
+        let mut cumulative_fed: Vec<String> = Vec::new();
+        let mut expected_unique_trace_actions = 0usize;
+        let mut expected_unique_block_rows = 0usize;
+        let bulky_payload = "x".repeat(4096);
+
+        for turn in 0..30usize {
+            let inf_id = if turn == 0 {
+                "z-inf-000".to_string()
+            } else {
+                format!("a-inf-{turn:03}")
+            };
+            let post_id = format!("u-{turn:03}");
+            insert_action(
+                &conn,
+                &mk_action(
+                    &post_id,
+                    human,
+                    &format!("iu-{turn:03}"),
+                    "user_input",
+                    100 + (turn as i64) * 10,
+                ),
+            )
+            .await
+            .unwrap();
+            cumulative_fed.push(post_id);
+
+            if turn == 5 {
+                // Turn with NO new tools — only replays earlier turns' traces.
+            } else if turn == 6 {
+                // Legacy/malformed tool_call with no tool_use block.
+                let empty_tc = "tc-empty-006".to_string();
+                insert_action(
+                    &conn,
+                    &mk_action(
+                        &empty_tc,
+                        "agent-a",
+                        "itc-empty-006",
+                        "tool_call",
+                        100 + (turn as i64) * 10 + 1,
+                    ),
+                )
+                .await
+                .unwrap();
+                cumulative_fed.push(empty_tc);
+                expected_unique_trace_actions += 1;
+            } else {
+                let tc_id = format!("tc-{turn:03}");
+                let tr_id = format!("tr-{turn:03}");
+                insert_action(
+                    &conn,
+                    &mk_action(
+                        &tc_id,
+                        "agent-a",
+                        &format!("itc-{turn:03}"),
+                        "tool_call",
+                        100 + (turn as i64) * 10 + 1,
+                    ),
+                )
+                .await
+                .unwrap();
+                if turn == 0 {
+                    // Only the thinking block is private.
+                    insert_text_content_block(&conn, "cb-tc0-th", &tc_id, 0, "thinking", "hidden")
+                        .await
+                        .unwrap();
+                    insert_tool_use_content_block(
+                        &conn,
+                        "cb-tc0-u1",
+                        &tc_id,
+                        1,
+                        "echo",
+                        "call-0a",
+                        "{\"a\":1}",
+                    )
+                    .await
+                    .unwrap();
+                    insert_text_content_block(&conn, "cb-tc0-tx", &tc_id, 2, "text", "narration")
+                        .await
+                        .unwrap();
+                    insert_tool_use_content_block(
+                        &conn,
+                        "cb-tc0-u2",
+                        &tc_id,
+                        3,
+                        "echo",
+                        "call-0b",
+                        "{\"b\":2}",
+                    )
+                    .await
+                    .unwrap();
+                    expected_unique_block_rows += 3;
+                } else {
+                    insert_tool_use_content_block(
+                        &conn,
+                        &format!("cb-tc-{turn:03}"),
+                        &tc_id,
+                        0,
+                        "echo",
+                        &format!("call-{turn}"),
+                        &format!("{{\"turn\":{turn}}}"),
+                    )
+                    .await
+                    .unwrap();
+                    expected_unique_block_rows += 1;
+                }
+
+                insert_action(
+                    &conn,
+                    &mk_action(
+                        &tr_id,
+                        "agent-a",
+                        &format!("itr-{turn:03}"),
+                        "tool_result",
+                        100 + (turn as i64) * 10 + 2,
+                    ),
+                )
+                .await
+                .unwrap();
+                insert_tool_result_content_block(
+                    &conn,
+                    &format!("cb-tr-{turn:03}"),
+                    &tr_id,
+                    0,
+                    &format!("call-{turn}"),
+                    &format!("res-{turn}:{bulky_payload}"),
+                )
+                .await
+                .unwrap();
+                expected_unique_trace_actions += 2;
+                expected_unique_block_rows += 1;
+
+                cumulative_fed.push(tc_id);
+                cumulative_fed.push(tr_id);
+            }
+
+            insert_action(
+                &conn,
+                &mk_action(
+                    &inf_id,
+                    "agent-a",
+                    &format!("iinf-{turn:03}"),
+                    "inference",
+                    100 + (turn as i64) * 10 + 3,
+                ),
+            )
+            .await
+            .unwrap();
+            let ca_id = format!("ca-{turn:03}");
+            insert_context_assembly(&conn, &ca_id, &inf_id, None, None, false, 100 + turn as i64)
+                .await
+                .unwrap();
+            for (pos, aid) in cumulative_fed.iter().enumerate() {
+                insert_context_assembly_action(&conn, &ca_id, aid, pos as i64)
+                    .await
+                    .unwrap();
+            }
+            cumulative_fed.push(inf_id.clone());
+            spine.push(inf_id);
+        }
+
+        // Oracle: the legacy per-inference `assembly_trace_blocks` loop with
+        // spine-order deduplication.
+        let mut oracle_seen = std::collections::HashSet::new();
+        let mut oracle_out: std::collections::HashMap<String, Vec<TraceBlockRow>> =
+            std::collections::HashMap::new();
+        let mut oracle_rows_fetched = 0usize;
+        for inf_id in &spine {
+            let blocks = assembly_trace_blocks(&conn, inf_id).await.unwrap();
+            oracle_rows_fetched += blocks.len();
+            let mut kept = Vec::new();
+            let mut idx = 0;
+            while idx < blocks.len() {
+                let aid = blocks[idx].action_id.as_str();
+                let end = blocks[idx..]
+                    .iter()
+                    .position(|b| b.action_id != aid)
+                    .map(|p| idx + p)
+                    .unwrap_or(blocks.len());
+                if oracle_seen.insert(aid.to_string()) {
+                    kept.extend(blocks[idx..end].iter().map(|b| TraceBlockRow {
+                        action_id: b.action_id.clone(),
+                        action_type: b.action_type.clone(),
+                        block_type: b.block_type.clone(),
+                        tool_name: b.tool_name.clone(),
+                        tool_call_id: b.tool_call_id.clone(),
+                        text_content: b.text_content.clone(),
+                        data: b.data.clone(),
+                    }));
+                }
+                idx = end;
+            }
+            if !kept.is_empty() {
+                oracle_out.insert(inf_id.clone(), kept);
+            }
+        }
+
+        let spine_refs: Vec<&str> = spine.iter().map(String::as_str).collect();
+        let (actual, stats) =
+            assembly_trace_blocks_for_inferences_chunked(&conn, &spine_refs, SQL_IN_CHUNK_SIZE)
+                .await
+                .unwrap();
+        assert_eq!(
+            actual, oracle_out,
+            "batched two-phase trace load must match oracle"
+        );
+        assert!(
+            actual.contains_key("z-inf-000"),
+            "non-lexicographic earliest inference claims turn-0 traces"
+        );
+        assert!(
+            !actual.contains_key("a-inf-005"),
+            "turn with only replayed traces produces no duplicate blocks"
+        );
+        assert!(
+            !actual.contains_key("a-inf-006"),
+            "empty tool_call without tool_use blocks produces no rows"
+        );
+        assert!(
+            actual.values().flatten().all(|b| b.action_id != "b-tc"),
+            "other participant's trace never appears"
+        );
+
+        // Cost proof: 1 phase-1 query + 1 phase-2 query (vs 31 per-inference
+        // queries), and each unique trace block fetched ONCE (vs O(K^2)).
+        assert_eq!(stats.phase1_queries, 1);
+        assert_eq!(stats.phase2_queries, 1);
+        assert_eq!(
+            stats.unique_trace_actions_fetched,
+            expected_unique_trace_actions
+        );
+        assert_eq!(stats.block_rows_fetched, expected_unique_block_rows);
+        assert!(
+            actual
+                .values()
+                .flatten()
+                .any(|b| b.block_type == "text" && b.text_content.as_deref() == Some("narration"))
+        );
+        assert!(
+            actual
+                .values()
+                .flatten()
+                .all(|b| b.block_type != "thinking")
+        );
+        assert!(
+            oracle_rows_fetched > stats.block_rows_fetched * 10,
+            "oracle fetched {oracle_rows_fetched} repeated rows while deduped fetch read only {}",
+            stats.block_rows_fetched
+        );
+
+        // Multi-chunk paging equivalence (chunk_size = 5 forces cross-chunk dedup).
+        let (paged, paged_stats) =
+            assembly_trace_blocks_for_inferences_chunked(&conn, &spine_refs, 5)
+                .await
+                .unwrap();
+        assert_eq!(paged, oracle_out);
+        assert_eq!(paged_stats.phase1_queries, spine.len().div_ceil(5));
+        assert_eq!(
+            paged_stats.phase2_queries,
+            expected_unique_trace_actions.div_ceil(5)
+        );
+        assert_eq!(paged_stats.block_rows_fetched, expected_unique_block_rows);
     }
 
     /// **Deciding at the write means reserving the writer.**
