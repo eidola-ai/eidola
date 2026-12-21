@@ -360,9 +360,52 @@ fn a_model_of_one_layer_kind_is_refused() {
     }
 }
 
+/// Every draft depth runs MTP layer 0, so drafting over a model of two MTP layers is
+/// refused at construction, at any draft width; without drafting the model is served.
+fn drafting_over_more_than_one_mtp_layer_is_refused() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../eidola-engine-model/tests/fixtures")
+        .join(fixture_name());
+    let load = || eidola_engine_model::qwen::load_reference(&dir, Ok).unwrap();
+    let mut two = load();
+    two.weights.mtp.extend(load().weights.mtp);
+    assert_eq!(two.weights.mtp.len(), 2);
+    let two = std::sync::Arc::new(two);
+    for k in [1, 2, 3] {
+        let m = two.clone();
+        let built = std::panic::catch_unwind(|| QwenCpuExecutor::new(m, exec_config(64, 8, k)));
+        let err = built.expect_err("drafting over two MTP layers");
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or_default();
+        assert!(
+            msg.contains("one MTP layer, and the model has 2"),
+            "{k}: {msg}"
+        );
+    }
+    // Without drafting the extra layer is never read: the target's tokens are the
+    // one-layer model's.
+    let prompt = TestRng(91).tokens(9, VOCAB);
+    let run = |model| {
+        Harness::new(model, exec_config(64, 8, 0), sched(false)).run_one(request(
+            1,
+            prompt.clone(),
+            SamplingParams::greedy(),
+            6,
+            keyed(1),
+        ))
+    };
+    let out = run(two);
+    assert_eq!(out.len(), 6);
+    assert_eq!(out, run(fixture()));
+}
+
 on_each_fixture!(
     sampled_drafting_equals_plain_across_widths_batches_and_splits,
     a_model_of_one_layer_kind_is_refused,
+    drafting_over_more_than_one_mtp_layer_is_refused,
     vision_placeholders_run_as_any_other_token,
     requests_match_the_oracle_at_every_chunking,
     interleaved_rows_under_any_budget_match_the_oracle,

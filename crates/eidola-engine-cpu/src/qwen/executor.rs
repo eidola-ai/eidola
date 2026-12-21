@@ -241,9 +241,16 @@ impl QwenCpuExecutor {
         );
         let a = &c.attention;
         let k = cfg.draft_tokens;
+        // Every draft depth runs MTP layer 0: a model of more layers would draft
+        // without the rest.
+        let mtp_layers = model.weights.mtp.len();
         assert!(
-            k == 0 || !model.weights.mtp.is_empty(),
+            k == 0 || mtp_layers != 0,
             "drafting needs the model's MTP layer"
+        );
+        assert!(
+            k == 0 || mtp_layers == 1,
+            "drafting runs one MTP layer, and the model has {mtp_layers}"
         );
         let layout = |layers: usize, tap: usize| GroupLayout {
             num_layers: layers,

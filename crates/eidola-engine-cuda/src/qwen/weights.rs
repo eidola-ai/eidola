@@ -276,10 +276,18 @@ impl DevWeights {
             .map(|l| ld.layer(l))
             .collect::<Result<Vec<_>>>()?;
         let mtp = if drafting {
-            let m = w
-                .mtp
-                .first()
-                .ok_or_else(|| CudaError::new("drafting needs the model's MTP layer"))?;
+            // Every draft depth runs MTP layer 0: a model of more layers would draft
+            // without the rest.
+            let m = match w.mtp.as_slice() {
+                [m] => m,
+                [] => return Err(CudaError::new("drafting needs the model's MTP layer")),
+                more => {
+                    return Err(CudaError::new(format!(
+                        "drafting runs one MTP layer, and the model has {}",
+                        more.len()
+                    )));
+                }
+            };
             if !matches!(m.layer.mixer, MixerWeights::Attention(_)) {
                 return Err(CudaError::new("the MTP layer is not an attention layer"));
             }
