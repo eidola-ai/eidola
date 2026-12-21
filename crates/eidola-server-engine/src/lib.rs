@@ -368,12 +368,30 @@ pub fn deepseek_cpu_config(
     })
 }
 
+/// Qwen3.5, Qwen3.8 and Qwen4 reuse layer zero at every draft depth.
+/// Target-only execution never uses the drafting layers.
+fn check_qwen_drafter(sizing: &config::Sizing, mtp_layers: usize) -> Result<(), BootError> {
+    let k = sizing.draft_tokens;
+    if k == 0 || mtp_layers == 1 {
+        return Ok(());
+    }
+    let setting = config::env::DRAFT_TOKENS;
+    if mtp_layers == 0 {
+        return Err(BootError(format!(
+            "{setting} ({k}) needs the model's MTP layer, and it has none"
+        )));
+    }
+    Err(BootError(format!(
+        "{setting} ({k}) requires exactly one MTP layer, but the model has {mtp_layers}"
+    )))
+}
+
 /// The Qwen CPU executor's configuration (Qwen3.8 and Qwen3.5): one captured shape, as for the others; both
 /// KV groups `kv_blocks` blocks; a state pool of
 /// `eidola_common::engine_deployment::recurrent_state_buffers` buffers (the CUDA
 /// executor's rule: per seat its base, a fresh buffer and, with the prefix cache, its
-/// retention points). Refuses what the executor would panic on: drafting without the
-/// model's MTP layer. A host tier is not offered for this executor.
+/// retention points). Refuses what the executor would panic on: drafting without exactly
+/// one MTP layer. A host tier is not offered for this executor.
 pub fn qwen_cpu_config(
     qwen: &eidola_engine_model::qwen::QwenConfig,
     sizing: &config::Sizing,
@@ -382,13 +400,7 @@ pub fn qwen_cpu_config(
     kv_host_bytes: u64,
     sampleable_vocab_size: u32,
 ) -> Result<QwenCpuExecutorConfig, BootError> {
-    if sizing.draft_tokens > 0 && qwen.mtp_layers == 0 {
-        return Err(BootError(format!(
-            "{} ({}) needs the model's MTP layer, and it has none",
-            config::env::DRAFT_TOKENS,
-            sizing.draft_tokens
-        )));
-    }
+    check_qwen_drafter(sizing, qwen.mtp_layers)?;
     if kv_host_bytes > 0 {
         return Err(BootError(format!(
             "{} must be 0: the Qwen cpu executor takes no host tier",
@@ -424,9 +436,9 @@ pub fn qwen_cpu_config(
 /// groups `kv_blocks` blocks; a state pool of
 /// `eidola_common::engine_deployment::sparse_moe_state_buffers` buffers beside them (the
 /// CUDA executor's rule: a base per seat and a margin shared by every seat, growing with the
-/// KV). Refuses what the executor would panic on: drafting without the model's MTP
-/// layer, a block size that is not a whole number of the indexer's groups. A host tier is
-/// not offered for this executor, as for Qwen3.8's.
+/// KV). Refuses what the executor would panic on: drafting without exactly one MTP
+/// layer, a block size that is not a whole number of the
+/// indexer's groups. A host tier is not offered for this executor, as for Qwen3.8's.
 pub fn qwen4_cpu_config(
     qwen4: &eidola_engine_model::qwen4::Qwen4Config,
     sizing: &config::Sizing,
@@ -434,13 +446,7 @@ pub fn qwen4_cpu_config(
     kv_host_bytes: u64,
     sampleable_vocab_size: u32,
 ) -> Result<Qwen4CpuExecutorConfig, BootError> {
-    if sizing.draft_tokens > 0 && qwen4.mtp_layers == 0 {
-        return Err(BootError(format!(
-            "{} ({}) needs the model's MTP layer, and it has none",
-            config::env::DRAFT_TOKENS,
-            sizing.draft_tokens
-        )));
-    }
+    check_qwen_drafter(sizing, qwen4.mtp_layers)?;
     let group = qwen4.indexer.group as u32;
     if !sizing.kv_block_size.is_multiple_of(group) {
         return Err(BootError(format!(
@@ -859,6 +865,81 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
 mod tests {
     use super::*;
     use eidola_common::architecture::Architecture;
+
+    fn config_at<T>(rel: &str, parse: fn(&[u8], &str) -> eidola_engine_model::Result<T>) -> T {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        parse(&std::fs::read(path).expect("a config"), rel).unwrap()
+    }
+
+    /// Every Qwen drafter runs MTP layer 0 at every draft depth, so drafting is refused at
+    /// boot for any MTP layer count but one, whatever the draft width; without drafting
+    /// every count is served. The released checkpoints have one layer and draft at any
+    /// width.
+    #[test]
+    fn qwen_drafting_needs_exactly_one_mtp_layer() {
+        use eidola_engine_model::qwen::QwenConfig;
+        use eidola_engine_model::qwen4::Qwen4Config;
+        let sizing = |draft_tokens| config::Sizing {
+            kv_block_size: 16,
+            max_model_len: 4096,
+            max_seqs: 8,
+            max_batched_tokens: 512,
+            max_prefill_chunk: 512,
+            draft_tokens,
+            max_requests: 16,
+        };
+        let cache = config::CacheConfig {
+            enabled: true,
+            idle_ttl_secs: 900,
+            max_age_secs: 7200,
+        };
+        let model = "../eidola-engine-model/tests";
+        let qwen = [
+            "data/qwen3.5-0.8b.config.json",
+            "data/qwen3.5-2b.config.json",
+            "data/qwen3.8-27b.config.json",
+            "fixtures/qwen_tiny/config.json",
+        ]
+        .map(|f| config_at(&format!("{model}/{f}"), QwenConfig::from_json_bytes));
+        let qwen4 = [
+            "data/qwen4-35b-a3b.config.json",
+            "fixtures/qwen4_tiny/config.json",
+        ]
+        .map(|f| config_at(&format!("{model}/{f}"), Qwen4Config::from_json_bytes));
+        let qwen_at = |c: &QwenConfig, k| qwen_cpu_config(c, &sizing(k), &cache, 64, 0, 512);
+        let qwen4_at = |c: &Qwen4Config, k| qwen4_cpu_config(c, &sizing(k), 64, 0, 512);
+        for c in &qwen {
+            assert_eq!(c.mtp_layers, 1);
+            for k in [0, 1, 3] {
+                assert_eq!(qwen_at(c, k).unwrap().draft_tokens, k);
+            }
+        }
+        for c in &qwen4 {
+            assert_eq!(c.mtp_layers, 1);
+            for k in [0, 1, 3] {
+                assert_eq!(qwen4_at(c, k).unwrap().draft_tokens, k);
+            }
+        }
+        for layers in [0, 2, 3] {
+            let mut q = qwen[3].clone();
+            q.mtp_layers = layers;
+            let mut q4 = qwen4[1].clone();
+            q4.mtp_layers = layers;
+            assert_eq!(qwen_at(&q, 0).unwrap().draft_tokens, 0);
+            assert_eq!(qwen4_at(&q4, 0).unwrap().draft_tokens, 0);
+            for k in [1, 2, 3] {
+                for e in [qwen_at(&q, k).unwrap_err(), qwen4_at(&q4, k).unwrap_err()] {
+                    assert!(e.0.contains("MTP layer"), "{layers} layers, {k}: {e}");
+                    let has = if layers == 0 {
+                        "has none".to_string()
+                    } else {
+                        format!("has {layers}")
+                    };
+                    assert!(e.0.contains(&has), "{layers} layers, {k}: {e}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_node_names_one_budget_per_device() {

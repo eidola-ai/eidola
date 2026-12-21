@@ -895,13 +895,7 @@ pub fn qwen_config(
     // them.
     eidola_engine_cuda::qwen::check_supported(qwen)
         .map_err(|e| BootError(format!("the engine refused its configuration: {e}")))?;
-    if sizing.draft_tokens > 0 && qwen.mtp_layers == 0 {
-        return Err(BootError(format!(
-            "{} ({}) needs the model's MTP layer, and it has none",
-            env::DRAFT_TOKENS,
-            sizing.draft_tokens
-        )));
-    }
+    crate::check_qwen_drafter(sizing, qwen.mtp_layers)?;
     let dims = qwen_dims(qwen);
     let pools = derive_qwen_pools(&dims, kv_device_bytes, sizing, cache)?;
     let host = derive_qwen_host_pools(&dims, kv_host_bytes, sizing)?;
@@ -1161,13 +1155,7 @@ pub fn qwen4_config(
     graphs: CudaGraphs,
     sampleable_vocab_size: u32,
 ) -> Result<Qwen4CudaExecutorConfig, BootError> {
-    if sizing.draft_tokens > 0 && qwen4.mtp_layers == 0 {
-        return Err(BootError(format!(
-            "{} ({}) needs the model's MTP layer, and it has none",
-            env::DRAFT_TOKENS,
-            sizing.draft_tokens
-        )));
-    }
+    crate::check_qwen_drafter(sizing, qwen4.mtp_layers)?;
     let group = qwen4.indexer.group as u32;
     if !sizing.kv_block_size.is_multiple_of(group) {
         return Err(BootError(format!(
@@ -2397,7 +2385,7 @@ mod tests {
     }
 
     /// The configuration is the node's sizing, its decode graphs as configured; drafting
-    /// without the MTP layer is refused before any device.
+    /// without exactly one MTP layer is refused before any device.
     #[test]
     fn the_qwen_configuration_is_the_nodes() {
         let qwen = qwen_tiny();
@@ -2456,6 +2444,29 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.0.contains("MTP layer"), "{e}");
+        // Every draft depth runs MTP layer 0: two layers are refused drafting, at any
+        // width, and served without.
+        let mut two = qwen.clone();
+        two.mtp_layers = 2;
+        let at = |k| {
+            qwen_config(
+                &two,
+                &Sizing {
+                    draft_tokens: k,
+                    ..sizing
+                },
+                &cache(true),
+                1 << 30,
+                0,
+                CudaGraphs::Off,
+                512,
+            )
+        };
+        for k in [1, 2] {
+            let e = at(k).unwrap_err();
+            assert!(e.0.contains("one MTP layer, but the model has 2"), "{e}");
+        }
+        assert_eq!(at(0).unwrap().draft_tokens, 0);
         assert_eq!(QWEN_PROFILE, QwenProfile::Fast);
     }
 
@@ -2812,8 +2823,8 @@ mod tests {
     }
 
     /// The configuration is the node's sizing, in the fast profile as Qwen3.8's, with the
-    /// model's split projections and decode graphs as configured; drafting without the MTP
-    /// layer and a block size that is not a whole number of indexer groups are refused
+    /// model's split projections and decode graphs as configured; drafting without exactly
+    /// one MTP layer and a block size that is not a whole number of indexer groups are refused
     /// before any device.
     #[test]
     fn the_qwen4_configuration_is_the_nodes() {
@@ -2857,6 +2868,23 @@ mod tests {
         assert_eq!(c.graphs, CudaGraphs::On);
         let e = config(&qwen4.clone().without_mtp(), &sizing, CudaGraphs::Off).unwrap_err();
         assert!(e.0.contains("MTP layer"), "{e}");
+        // Every draft depth runs MTP layer 0: two layers are refused drafting, at any
+        // width, and served without.
+        let mut two = qwen4.clone();
+        two.mtp_layers = 2;
+        for k in [1, 2] {
+            let s = Sizing {
+                draft_tokens: k,
+                ..sizing
+            };
+            let e = config(&two, &s, CudaGraphs::Off).unwrap_err();
+            assert!(e.0.contains("one MTP layer, but the model has 2"), "{e}");
+        }
+        let s = Sizing {
+            draft_tokens: 0,
+            ..sizing
+        };
+        assert_eq!(config(&two, &s, CudaGraphs::Off).unwrap().draft_tokens, 0);
         let odd = Sizing {
             kv_block_size: 6,
             ..sizing
