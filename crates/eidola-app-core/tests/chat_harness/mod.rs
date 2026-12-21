@@ -393,6 +393,12 @@ pub enum ChatBehavior {
     /// client's incremental assembly is exercised rather than a single
     /// pre-assembled chunk.
     ToolRoundsStreaming(u64),
+    /// The first chat request answers with one call for [`TOOL_NAME`] that
+    /// comes with reasoning ([`NARRATION_REASONING`]) and narration
+    /// ([`NARRATION`], under a mimicked header line); every later request
+    /// answers normally. Written as a whole completion, so the gateway path
+    /// streams it to either transport.
+    NarratedToolRound,
     /// Blocking: a tool call with **no `id`** — structurally unusable, so the
     /// turn must fail honestly rather than panic or silently drop it.
     ToolCallMalformed,
@@ -3561,6 +3567,27 @@ async fn handle_chat(
                 write_json(stream, 200, &body.to_string()).await
             }
         }
+        ChatBehavior::NarratedToolRound => {
+            let mut body = if hit == 1 {
+                let mut body = tool_call_body(&tool_call_object(1, &tool_arguments(1)));
+                body["choices"][0]["message"]["reasoning_content"] = NARRATION_REASONING.into();
+                body["choices"][0]["message"]["content"] =
+                    format!("{MIMICKED_HEADER}\n\n{NARRATION}").into();
+                body
+            } else {
+                serde_json::json!({
+                    "choices": [{ "message": {
+                        "role": "assistant",
+                        "content": TOOL_FINAL_CONTENT,
+                    } }],
+                    "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) },
+                })
+            };
+            if let Some(refund) = inline_refund {
+                body["refunds"] = refund;
+            }
+            write_json(stream, 200, &body.to_string()).await
+        }
         ChatBehavior::ToolCallMalformed => {
             // No `id` on the call — nothing to execute, nothing to persist.
             let call = serde_json::json!({
@@ -4052,6 +4079,12 @@ async fn write_sse_bad_tool_calls_stream(stream: &mut TcpStream) -> std::io::Res
 
 /// The answer text the tool-calling behaviours give once they stop calling.
 pub const TOOL_FINAL_CONTENT: &str = "Done, the tool said so.";
+
+/// What [`ChatBehavior::NarratedToolRound`] says beside its call.
+pub const NARRATION: &str = "Let me check that with the tool.";
+
+/// What [`ChatBehavior::NarratedToolRound`] reasons before its call.
+pub const NARRATION_REASONING: &str = "private planning, not for the transcript";
 
 /// The `text` argument round `n`'s tool call carries.
 pub fn tool_arguments(round: u64) -> String {

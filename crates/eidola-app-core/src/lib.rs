@@ -11257,7 +11257,7 @@ impl Inner {
 
             let outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
             prep.persist_tool_result_action(&outcomes).await?;
-            prep.append_tool_round_messages(&tool_calls, &outcomes);
+            prep.append_tool_round_messages(&tool_calls, &response_content, &outcomes);
 
             // Next round: re-estimate over the grown array, re-check the
             // budget, acquire a fresh hold. A failure here leaves every
@@ -11721,9 +11721,9 @@ impl Inner {
     /// [`ChatStreamEvent`] variants, no round markers. Content deltas are still
     /// forwarded verbatim in every round, so the emission contract is exactly
     /// what it was; a model that narrates before calling a tool has that
-    /// narration streamed and then persisted on the round's `tool_call` action
-    /// (where the render collapses it out), which is the one visible seam of
-    /// the v1 simplification.
+    /// narration streamed, persisted on the round's `tool_call` action (where
+    /// the render collapses it out) and sent back beside the round's calls,
+    /// which is the one visible seam of the v1 simplification.
     ///
     /// Refund handling differs from `run_turn` only in *where* the refund
     /// token comes from: the Eidola server closes a stream with a metadata
@@ -12244,7 +12244,7 @@ impl Inner {
 
             let outcomes = execute_tool_calls(&prep.tools, &tool_calls).await;
             prep.persist_tool_result_action(&outcomes).await?;
-            prep.append_tool_round_messages(&tool_calls, &outcomes);
+            prep.append_tool_round_messages(&tool_calls, &full_content, &outcomes);
 
             if let Err(e) = self.begin_next_round(prep).await {
                 self.bus.emit(Change::Space(prep.space_id.clone()));
@@ -19201,8 +19201,8 @@ impl TurnPrep {
     /// that answers a continuation — the continued answer, the target's text
     /// followed by the round's. Taking the continuation is what makes it this
     /// round's alone: its partial message leaves `messages` with it, so a tool
-    /// round that follows replays only the call, as any tool round does, and
-    /// the round after that is an ordinary request.
+    /// round that follows replays its call with this text as its narration, as
+    /// any tool round does, and the round after that is an ordinary request.
     /// Whether this round's request continues an answer already begun (rather
     /// than reasoning, or nothing), so its content is the rest of that answer.
     fn continues_an_answer(&self) -> bool {
@@ -19859,6 +19859,9 @@ impl TurnPrep {
         Ok(action_id)
     }
 
+    /// Replay the persisted public narration alongside the calls. Never
+    /// include the round's reasoning in the follow-up message.
+    ///
     /// Grow the in-flight messages array by one completed tool round: the
     /// assistant message carrying the model's calls with canonical arguments,
     /// followed by one `tool` message per result.
@@ -19871,9 +19874,14 @@ impl TurnPrep {
     /// the gateway accepts the call's fields only insofar
     /// as its request type names them: the gateway refuses a member it does
     /// not, so any other is dropped before the request is priced.
-    fn append_tool_round_messages(&mut self, calls: &[ParsedToolCall], outcomes: &[ToolOutcome]) {
+    fn append_tool_round_messages(
+        &mut self,
+        calls: &[ParsedToolCall],
+        narration: &str,
+        outcomes: &[ToolOutcome],
+    ) {
         let mut assistant =
-            assistant_tool_call_message(calls.iter().map(|c| c.raw.clone()).collect());
+            narrated_tool_call_message(calls.iter().map(|c| c.raw.clone()).collect(), narration);
         if !self.plain_route {
             let _ = eidola_common::chat_request::prune_message(
                 &mut assistant,
@@ -23273,13 +23281,21 @@ fn render_messages(
     messages
 }
 
-/// One tool round's `assistant` message: its calls, and the `content: null`
-/// some templates require ("said nothing, called tools"). The live loop and
-/// the replay both build it here, so their bytes — key order included — cannot
-/// drift.
+/// The base message for a tool round. Some templates require explicit
+/// null content when the model only called tools.
 fn assistant_tool_call_message(calls: Vec<serde_json::Value>) -> serde_json::Value {
     let mut assistant = serde_json::json!({"role": "assistant", "tool_calls": calls});
     assistant["content"] = serde_json::Value::Null;
+    assistant
+}
+
+/// Both live and replayed rounds add the persisted public text in the same
+/// position. Private reasoning never enters this message.
+fn narrated_tool_call_message(calls: Vec<serde_json::Value>, narration: &str) -> serde_json::Value {
+    let mut assistant = assistant_tool_call_message(calls);
+    if !narration.is_empty() {
+        assistant["content"] = serde_json::Value::String(narration.to_owned());
+    }
     assistant
 }
 
@@ -23366,8 +23382,9 @@ fn assemble_context_messages(
 
 /// Render one turn's persisted tool rounds back into the wire shape the model
 /// produced them in: an `assistant` message carrying that round's `tool_calls`
-/// with `content: null`, then one `tool` message per result — byte-for-byte
-/// the arrangement [`TurnPrep::append_tool_round_messages`] built live.
+/// and its narration (`content: null` when it had none), then one `tool`
+/// message per result — byte-for-byte the arrangement
+/// [`TurnPrep::append_tool_round_messages`] built live.
 ///
 /// **First-person traces (task 33).** A trace is the private record of how a
 /// conclusion was reached, so only the responding participant's own rounds are
@@ -23431,7 +23448,12 @@ fn trace_messages(
                 if calls.is_empty() {
                     continue;
                 }
-                messages.push(assistant_tool_call_message(calls));
+                let narration: String = group
+                    .iter()
+                    .filter(|b| b.block_type == "text")
+                    .filter_map(|b| b.text_content.as_deref())
+                    .collect();
+                messages.push(narrated_tool_call_message(calls, &narration));
             }
             "tool_result" => {
                 for b in group.iter().filter(|b| b.block_type == "tool_result") {
