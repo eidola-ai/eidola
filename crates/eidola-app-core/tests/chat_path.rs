@@ -16125,6 +16125,16 @@ fn a_later_turn_declares_what_the_last_one_left() {
         let bodies = mock.chat_bodies();
         let charges = mock.chat_charges();
         assert_eq!(bodies.len(), 3);
+        // The same cache engine handles ordinary chat and proxy requests.
+        // Every new turn in this lineage must still qualify as an anchor.
+        for body in &bodies {
+            assert!(
+                body["continue_final_message"].is_null() || body["continue_final_message"] == false
+            );
+            assert!(
+                body["add_generation_prompt"].is_null() || body["add_generation_prompt"] == true
+            );
+        }
         assert_eq!(declared_prefix(&bodies[0]), None, "nothing to declare yet");
         for (body, charge) in bodies.iter().zip(&charges).skip(1) {
             let (cached, _) = declared_prefix(body).expect("a declaration");
