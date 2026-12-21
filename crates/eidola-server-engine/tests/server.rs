@@ -52,6 +52,12 @@ fn prompt_tokens(text: &str) -> Vec<u32> {
 
 /// Greedy generation through the engine core and CPU executor, without speculation.
 fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) {
+    direct(prompt, max_tokens, SamplingParams::greedy())
+}
+
+/// Generation with `sampling` through the engine core and CPU executor, alone and
+/// without speculation.
+fn direct(prompt: Vec<u32>, max_tokens: u32, sampling: SamplingParams) -> (Vec<u32>, FinishReason) {
     let model = loaded();
     let exec = CpuExecutor::new(
         model.reference().unwrap().clone(),
@@ -89,7 +95,7 @@ fn direct_greedy(prompt: Vec<u32>, max_tokens: u32) -> (Vec<u32>, FinishReason) 
         .submit(Request {
             id: 1,
             prompt,
-            sampling: SamplingParams::greedy(),
+            sampling,
             max_tokens,
             required_cached_tokens: 0,
             generated_spans: Vec::new(),
@@ -398,7 +404,10 @@ async fn strict_schema_refuses_what_it_does_not_name() {
     };
     let cases = [
         with("n", 2.into()),
-        with("seed", 7.into()),
+        with("seed", (-1).into()),
+        with("seed", 7.5.into()),
+        with("seed", "7".into()),
+        with("seed", json!(u64::MAX)),
         with("logprobs", true.into()),
         with("chat_template_kwargs", json!({"enable_thinking": false})),
         with(
@@ -439,7 +448,7 @@ async fn strict_schema_refuses_what_it_does_not_name() {
         // A valid key, then a field that fails to parse.
         {
             let mut b = with("cache_key", "A".repeat(43).into());
-            b["seed"] = 7.into();
+            b["best_of"] = 7.into();
             b
         },
         // Continuations outside the rule: another field, a value of another type, a
@@ -548,6 +557,92 @@ async fn the_answer_matches_the_engine_token_for_token() {
         .wait_for(Duration::from_secs(5), |s| s.finished == 3)
         .await;
     assert_eq!((s.submitted, s.cancelled, s.in_engine), (3, 0, 0));
+}
+
+/// A seed is the engine's: the node answers a seeded request with exactly the tokens the
+/// engine alone draws with that seed (the node drafting, the direct run not), the same
+/// again on every repeat, sent one after another or together. A continuation of a
+/// length-cut answer with the same seed, whose prompt tokenizes to the first prompt
+/// followed by the tokens generated so far, generates the rest of the uninterrupted
+/// answer. Another seed answers differently.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seeded_answer_is_the_engines_draw_and_continues_where_it_was_cut() {
+    const MAX: u32 = 16;
+    const SEED: u64 = 8_675_309_000;
+    let node = TestNode::start(&[]).await;
+    let top_k = loaded().defaults().top_k;
+    let sampled = |seed| SamplingParams::new(1.0, top_k, 1.0, 0.0, seed).unwrap();
+    let ask = |content: &str, max: u32, seed: u64| {
+        let mut b = continued(content, "a thought", json!(true));
+        b["temperature"] = 1.0.into();
+        b["top_p"] = 1.0.into();
+        b["seed"] = seed.into();
+        b["max_completion_tokens"] = max.into();
+        b
+    };
+    let base = ask("The answer so far", MAX, SEED);
+    let prompt = continued_prompt_tokens(&base, "content");
+    let (tokens, finish) = direct(prompt.clone(), MAX, sampled(SEED));
+    let (expected, reason) = expected_output_in(&tokens, finish, Some("content"));
+
+    let alone = [node.chat_json(&base).await, node.chat_json(&base).await];
+    let together = futures_util::future::join_all((0..3).map(|_| node.chat_json(&base))).await;
+    for (status, v) in alone.iter().chain(&together) {
+        assert_eq!(*status, 200, "{v}");
+        let choice = &v["choices"][0];
+        assert_eq!(
+            text_of(&choice["message"], "content"),
+            expected.content,
+            "{v}"
+        );
+        assert_eq!(choice["finish_reason"], reason, "{v}");
+        assert_eq!(v["usage"]["completion_tokens"], tokens.len(), "{v}");
+    }
+
+    let other = node
+        .chat_json(&ask("The answer so far", MAX, SEED + 1))
+        .await
+        .1;
+    assert_ne!(
+        text_of(&other["choices"][0]["message"], "content"),
+        expected.content,
+        "another seed answers differently"
+    );
+
+    let mut checked = 0;
+    for cut in 1..tokens.len() as u32 {
+        let (status, v) = node.chat_json(&ask("The answer so far", cut, SEED)).await;
+        assert_eq!(status, 200, "{v}");
+        let choice = &v["choices"][0];
+        if choice["continuable"] != true {
+            continue;
+        }
+        let so_far = format!(
+            "The answer so far{}",
+            text_of(&choice["message"], "content")
+        );
+        let next = ask(&so_far, MAX - cut, SEED);
+        let mut resumed = prompt.clone();
+        resumed.extend(&tokens[..cut as usize]);
+        if continued_prompt_tokens(&next, "content") != resumed {
+            continue;
+        }
+        let (status, v) = node.chat_json(&next).await;
+        assert_eq!(status, 200, "{v}");
+        let (rest, _) = expected_output_in(&tokens[cut as usize..], finish, Some("content"));
+        assert_eq!(
+            text_of(&v["choices"][0]["message"], "content"),
+            rest.content,
+            "cut at {cut}: {v}"
+        );
+        assert_eq!(
+            v["usage"]["completion_tokens"],
+            tokens.len() - cut as usize,
+            "cut at {cut}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "some cut must resume exactly");
 }
 
 /// One raw HTTP/1.1 exchange with the node: the response head, and each chunk of its

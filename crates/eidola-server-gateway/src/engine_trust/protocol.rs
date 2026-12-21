@@ -171,6 +171,10 @@ impl ValidatedRequest {
 /// gateway gave the model's declared ceiling
 /// ([`ValidatedRequest::default_completion_ceiling`]) asks the node for it.
 ///
+/// `seed` is written from the typed request in its place
+/// (`eidola_common::chat_request::Seed`, which never serializes itself); a
+/// `null` one asks for nothing and is not forwarded.
+///
 /// `cached_prefix` is written from the typed request in its place, the two
 /// numbers the request was priced by in the shared shape
 /// (`eidola_common::engine_protocol::CachedPrefix::to_value`); a `null` one
@@ -234,6 +238,15 @@ pub fn engine_request_body(request: &ValidatedRequest) -> Zeroizing<Vec<u8>> {
             "top_p" => member(&mut body, &key, &|out| {
                 serde_json::to_writer(&mut *out, &parsed.top_p).expect("a scalar serializes")
             }),
+            // The seed type never serializes itself; its value is written here,
+            // in its place, and a `null` one is not forwarded.
+            "seed" => {
+                if let Some(seed) = parsed.seed {
+                    member(&mut body, &key, &|out| {
+                        serde_json::to_writer(&mut *out, &seed.get()).expect("a scalar serializes")
+                    })
+                }
+            }
             _ => member(&mut body, &key, &|out| value.write(out)),
         }
     }
@@ -591,6 +604,40 @@ mod tests {
                 new_tokens: 0,
             })
         );
+    }
+
+    /// A seed reaches the node in its place, as the integer the client sent,
+    /// in the spelling the node reads; a `null` one asks for nothing and is
+    /// not forwarded. The typed request never serializes it.
+    #[test]
+    fn the_body_carries_the_seed_the_client_sent() {
+        let body_of = |member: &str| {
+            let request = ValidatedRequest::from_bytes(bytes::Bytes::from(format!(
+                r#"{{"model":"fixture-model","seed":{member},"messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+            )))
+            .unwrap();
+            assert!(
+                !serde_json::to_string(request.request())
+                    .unwrap()
+                    .contains("seed")
+            );
+            String::from_utf8(engine_request_body(&request).to_vec()).unwrap()
+        };
+        assert_eq!(
+            body_of("9223372036854775807"),
+            r#"{"model":"fixture-model","seed":9223372036854775807,"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#
+        );
+        assert_eq!(
+            body_of("0"),
+            r#"{"model":"fixture-model","seed":0,"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#
+        );
+        assert_eq!(
+            body_of("null"),
+            r#"{"model":"fixture-model","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#
+        );
+        let node: eidola_common::chat_request::ChatCompletionRequest =
+            serde_json::from_str(&body_of("42")).unwrap();
+        assert_eq!(node.seed.map(|s| s.get()), Some(42));
     }
 
     /// The node receives the client's key order (a tool schema's property

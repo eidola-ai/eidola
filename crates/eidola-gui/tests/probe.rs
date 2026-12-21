@@ -5250,6 +5250,7 @@ fn probe_participants() -> (String, Vec<ParticipantInfo>) {
         system_prompt: None,
         notify_policy: "explicit".into(),
         role: "member".into(),
+        seed: None,
         reference: Some(ParticipantReference {
             base_label: "User".into(),
             base_model_ref: None,
@@ -5273,6 +5274,7 @@ fn probe_participants() -> (String, Vec<ParticipantInfo>) {
         system_prompt: Some("Be concise.".into()),
         notify_policy: "human".into(),
         role: "member".into(),
+        seed: None,
         reference: None,
         reasoning_effort: None,
     };
@@ -5627,6 +5629,20 @@ fn space_inspector_participants_probes_cover_rows_editor_and_add(cx: &mut TestAp
             "agent editor probe {expected:?} missing: {names:?}"
         );
     }
+    // An owned agent's seed is a labelled field with what it does beneath it.
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "space/inspector/participants/editor/seed",
+        gpui::Role::TextInput,
+        "Seed",
+    );
+    assert_probe(
+        &entries,
+        "space/inspector/participants/editor/seed/help",
+        gpui::Role::Label,
+        "With a seed, this agent gives the same answer to the same conversation on the same model, so regenerating repeats it. Leave it empty for a new answer each time.",
+    );
 
     // The share asks first — the verb is replaced by its confirmation, which
     // carries the reassurance as a readable node rather than only as pixels.
@@ -5801,6 +5817,7 @@ fn probe_agents() -> Vec<eidola_app_core::GlobalAgentInfo> {
             notify_policy: "human".into(),
             notebook_space_id: Some("nb-ada".into()),
             reasoning_effort: None,
+            seed: None,
         },
         // A shared agent with no notebook is representable (only promotion
         // makes one), and the row must simply not offer the door.
@@ -5812,6 +5829,7 @@ fn probe_agents() -> Vec<eidola_app_core::GlobalAgentInfo> {
             notify_policy: "explicit".into(),
             notebook_space_id: None,
             reasoning_effort: None,
+            seed: None,
         },
     ]
 }
@@ -5873,6 +5891,12 @@ fn agents_pane_probes_cover_rows_editor_and_retire(cx: &mut TestAppContext) {
             "agent editor probe {expected:?} missing: {names:?}"
         );
     }
+    assert_probe(
+        &fresh_entries(cx, window),
+        "settings/agents/editor/seed",
+        gpui::Role::TextInput,
+        "Seed",
+    );
 
     // A refused write stands **under its own row**, keyed like the store's slot,
     // so two of them can be told apart — and its accessible name carries the
@@ -5955,6 +5979,7 @@ fn space_inspector_offers_reasoning_where_it_edits_the_row_itself(cx: &mut TestA
             override_notify_policy: None,
         }),
         reasoning_effort: Some(eidola_app_core::ReasoningEffort::Low),
+        seed: None,
     });
     let stores = stub_stores(cx, |s| {
         s.config_state = Some(probe_config_state());
@@ -6051,6 +6076,7 @@ fn agents_editor_offers_reasoning_only_for_a_model_with_known_levels(cx: &mut Te
                 notify_policy: "human".into(),
                 notebook_space_id: None,
                 reasoning_effort: None,
+                seed: None,
             },
             eidola_app_core::GlobalAgentInfo {
                 id: "agent-cy".into(),
@@ -6060,6 +6086,7 @@ fn agents_editor_offers_reasoning_only_for_a_model_with_known_levels(cx: &mut Te
                 notify_policy: "human".into(),
                 notebook_space_id: None,
                 reasoning_effort: Some(eidola_app_core::ReasoningEffort::High),
+                seed: None,
             },
         ]);
     });
@@ -9741,6 +9768,7 @@ fn a_room_the_reader_only_watches_offers_no_regenerate(cx: &mut TestAppContext) 
         system_prompt: None,
         notify_policy: "all".into(),
         role: "member".into(),
+        seed: None,
         reference: None,
         reasoning_effort: None,
     }];
@@ -9825,6 +9853,7 @@ fn a_room_the_reader_belongs_to_keeps_its_verbs(cx: &mut TestAppContext) {
             system_prompt: None,
             notify_policy: "explicit".into(),
             role: "owner".into(),
+            seed: None,
             reference: None,
             reasoning_effort: None,
         },
@@ -9839,6 +9868,7 @@ fn a_room_the_reader_belongs_to_keeps_its_verbs(cx: &mut TestAppContext) {
             system_prompt: None,
             notify_policy: "all".into(),
             role: "member".into(),
+            seed: None,
             reference: None,
             reasoning_effort: None,
         },
@@ -9957,6 +9987,7 @@ fn the_acting_gate_converges_and_its_interim_withholds(cx: &mut TestAppContext) 
                     system_prompt: None,
                     notify_policy: "all".into(),
                     role: "member".into(),
+                    seed: None,
                     reference: None,
                     reasoning_effort: None,
                 }],
@@ -10171,6 +10202,7 @@ fn a_retained_roster_still_answers_the_acting_gate(cx: &mut TestAppContext) {
         system_prompt: None,
         notify_policy: "all".into(),
         role: "member".into(),
+        seed: None,
         reference: None,
         reasoning_effort: None,
     }];
@@ -10248,6 +10280,7 @@ fn a_retained_roster_still_answers_the_acting_gate(cx: &mut TestAppContext) {
                 system_prompt: None,
                 notify_policy: "explicit".into(),
                 role: "owner".into(),
+                seed: None,
                 reference: None,
                 reasoning_effort: None,
             });

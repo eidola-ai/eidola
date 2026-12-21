@@ -30,6 +30,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../schema/migrations/0004_drafts.sql"),
     include_str!("../schema/migrations/0005_open_windows.sql"),
     include_str!("../schema/migrations/0006_post_edits.sql"),
+    include_str!("../schema/migrations/0007_participant_seed.sql"),
 ];
 
 /// Current schema version: the anchor's with every migration applied, which a
@@ -4827,6 +4828,9 @@ pub struct ParticipantRow {
     pub removed_at: Option<i64>,
     /// The reasoning level its turns ask for; `None` = the model's default.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// The sampler seed the participant's own turns are sent with
+    /// ([`read_seed`]).
+    pub seed: Option<u32>,
 }
 
 /// The effective (override-resolved) view of one member of a space or template:
@@ -4847,6 +4851,9 @@ pub struct EffectiveParticipantRow {
     pub role: String,
     /// The participant row's own: no membership overrides it.
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// The participant row's own seed: a sampling setting, with no
+    /// per-membership override.
+    pub seed: Option<u32>,
 }
 
 /// One reference row (a membership pointing at a global), with its overrides —
@@ -4890,6 +4897,23 @@ fn effort_column(row: &turso::Row, index: usize) -> Result<Option<ReasoningEffor
 }
 
 // --- participant table -----------------------------------------------------
+
+/// The largest seed a participant carries: every backend kind takes it as a
+/// seed (a local model's is 32 bits, and `u32::MAX` asks it for a random
+/// one). The schema's CHECK holds the column to the same range.
+pub const MAX_PARTICIPANT_SEED: u32 = u32::MAX - 1;
+
+/// A participant's `seed` column at `index`: `None` for NULL.
+fn read_seed(row: &turso::Row, index: usize) -> Result<Option<u32>, AppError> {
+    row.get::<Option<i64>>(index)
+        .map_err(AppError::db)?
+        .map(|seed| {
+            u32::try_from(seed).map_err(|_| AppError::Database {
+                message: "a participant's seed is outside its range".into(),
+            })
+        })
+        .transpose()
+}
 
 /// Insert a participant row with an explicit scope + owner. `provider_id` is
 /// transport/forensic linkage (not a mirrored config column); copied instances
@@ -4965,7 +4989,7 @@ pub async fn get_participant(
         .prepare(
             "SELECT id, scope, owner_space_id, owner_template_id, kind, label, \
                     model_ref, system_prompt, notify_policy, role, removed_at, \
-                    reasoning_effort \
+                    reasoning_effort, seed \
              FROM participant WHERE id = ?1",
         )
         .await
@@ -4989,12 +5013,13 @@ pub async fn get_participant(
             role: row.get::<String>(9).map_err(AppError::db)?,
             removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
             reasoning_effort: effort_column(&row, 11)?,
+            seed: read_seed(&row, 12)?,
         })),
     }
 }
 
 /// Update a participant's own config columns (label, model_ref, system_prompt,
-/// notify_policy, role). Editing a global edits it everywhere; editing an owned
+/// notify_policy, role, seed). Editing a global edits it everywhere; editing an owned
 /// row edits that space/template only. Each `Some` replaces; the inner `Option`
 /// clears/sets the two nullable columns.
 ///
@@ -5050,6 +5075,10 @@ pub async fn update_participant_config(
     if let Some(r) = &write.role {
         params.push(Value::Text(r.clone()));
         sets.push(format!("role = ?{}", params.len()));
+    }
+    if let Some(seed) = &write.seed {
+        params.push(seed.map_or(Value::Null, |s| Value::Integer(i64::from(s))));
+        sets.push(format!("seed = ?{}", params.len()));
     }
     if sets.is_empty() {
         return Ok(false);
@@ -5135,7 +5164,7 @@ async fn owned_participants(
     let sql = format!(
         "SELECT id, scope, owner_space_id, owner_template_id, kind, label, \
                 model_ref, system_prompt, notify_policy, role, removed_at, \
-                reasoning_effort \
+                reasoning_effort, seed \
          FROM participant WHERE {owner_col} = ?1 AND removed_at IS NULL \
          ORDER BY created_at, id"
     );
@@ -5159,6 +5188,7 @@ async fn owned_participants(
             role: row.get::<String>(9).map_err(AppError::db)?,
             removed_at: row.get::<Option<i64>>(10).map_err(AppError::db)?,
             reasoning_effort: effort_column(&row, 11)?,
+            seed: read_seed(&row, 12)?,
         });
     }
     Ok(out)
@@ -5196,6 +5226,9 @@ pub struct PersonaWrite {
     pub reasoning_effort: Option<Option<ReasoningEffort>>,
     /// The participant's `role` column — only the seeding paths set it.
     pub role: Option<String>,
+    /// The sampler seed its own turns are sent with; the inner `None` clears
+    /// it.
+    pub seed: Option<Option<u32>>,
     /// **What the caller believed it was editing.** Liveness is not the whole
     /// premise of a config write: an editor opened on a *space-owned* row was
     /// composed against a persona that promotion moves out from under it, and a
@@ -5230,6 +5263,7 @@ impl PersonaWrite {
             && self.system_prompt.is_none()
             && self.notify_policy.is_none()
             && self.reasoning_effort.is_none()
+            && self.seed.is_none()
     }
 
     /// Apply it, reporting whether any row changed. Every caller writes through
@@ -5462,6 +5496,8 @@ pub struct GlobalAgentRow {
     pub system_prompt: Option<String>,
     pub notify_policy: String,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// The sampler seed its turns are sent with ([`read_seed`]).
+    pub seed: Option<u32>,
     /// The agent's private notebook space, `None` for a global agent that has
     /// none. Only promotion creates one, and it does so in the same
     /// transaction as the scope flip — so a `None` here is a row from some
@@ -5483,7 +5519,7 @@ pub async fn list_global_agents(conn: &Connection) -> Result<Vec<GlobalAgentRow>
     let mut stmt = conn
         .prepare(
             "SELECT p.id, p.label, p.model_ref, p.system_prompt, p.notify_policy, s.id, \
-                    p.reasoning_effort \
+                    p.reasoning_effort, p.seed \
              FROM participant p \
              LEFT JOIN space s ON s.notebook_owner_participant_id = p.id \
              WHERE p.scope = 'global' AND p.kind = 'agent' AND p.removed_at IS NULL \
@@ -5502,6 +5538,7 @@ pub async fn list_global_agents(conn: &Connection) -> Result<Vec<GlobalAgentRow>
             notify_policy: row.get::<String>(4).map_err(AppError::db)?,
             notebook_space_id: row.get::<Option<String>>(5).map_err(AppError::db)?,
             reasoning_effort: effort_column(&row, 6)?,
+            seed: read_seed(&row, 7)?,
         });
     }
     Ok(out)
@@ -7008,7 +7045,7 @@ async fn effective_participants(
             SELECT p.id AS participant_id, p.scope AS scope, 'owned' AS source, \
                    p.kind AS kind, p.label AS label, p.model_ref AS model_ref, \
                    p.system_prompt AS system_prompt, p.notify_policy AS notify_policy, \
-                   p.role AS role, p.reasoning_effort AS reasoning_effort \
+                   p.role AS role, p.reasoning_effort AS reasoning_effort, p.seed AS seed \
             FROM participant p \
             WHERE p.{participant_owner_col} = ?1 AND p.removed_at IS NULL \
             UNION ALL \
@@ -7017,7 +7054,7 @@ async fn effective_participants(
                    COALESCE(r.override_model_ref, p.model_ref), \
                    COALESCE(r.override_system_prompt, p.system_prompt), \
                    COALESCE(r.override_notify_policy, p.notify_policy), \
-                   r.role, p.reasoning_effort \
+                   r.role, p.reasoning_effort, p.seed \
             FROM {ref_table} r \
             JOIN participant p ON p.id = r.participant_id AND p.scope = r.participant_scope \
             WHERE r.{owner_col} = ?2 AND r.left_at IS NULL AND p.removed_at IS NULL \
@@ -7044,6 +7081,7 @@ async fn effective_participants(
             notify_policy: row.get::<String>(7).map_err(AppError::db)?,
             role: row.get::<String>(8).map_err(AppError::db)?,
             reasoning_effort: effort_column(&row, 9)?,
+            seed: read_seed(&row, 10)?,
         });
     }
     Ok(out)

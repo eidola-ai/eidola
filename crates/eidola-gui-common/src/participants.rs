@@ -143,6 +143,65 @@ pub fn reasoning_label_text(
     }
 }
 
+/// An agent's seed field: a labelled input holding the seed as typed (blank
+/// for none, [`eidola_app_core::parse_participant_seed`]), what a seed does
+/// beneath it, and, after a Save refused for it (`refused`), why. Every
+/// editor of an agent's own settings renders the same field.
+pub fn seed_field<V: 'static>(
+    state: &gpui::Entity<gpui_component::input::InputState>,
+    refused: bool,
+    id_prefix: &str,
+    probe_prefix: &str,
+    cx: &Context<V>,
+) -> gpui::AnyElement {
+    let muted = cx.theme().muted_foreground;
+    let label = crate::i18n::msg::participants_seed_label(cx);
+    let note = |suffix: &str, text: SharedString, color| {
+        div()
+            .id(SharedString::from(format!("{id_prefix}-seed-{suffix}")))
+            .probe(
+                SharedString::from(format!("{probe_prefix}/seed/{suffix}")),
+                gpui::Role::Label,
+                text.clone(),
+            )
+            .text_xs()
+            .text_color(color)
+            .child(text)
+    };
+    let mut field = v_flex()
+        .w_full()
+        .gap_1()
+        .child(field_label(&label, cx))
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-seed-wrap")))
+                .probe_bounds(
+                    SharedString::from(format!("{probe_prefix}/seed")),
+                    gpui::Role::TextInput,
+                    label.clone(),
+                )
+                .child(
+                    gpui_component::input::Input::new(state)
+                        .aria_label(label)
+                        .py(crate::theme::INPUT_PY),
+                ),
+        );
+    if refused {
+        let refusal = crate::i18n::msg::participants_seed_invalid(
+            cx,
+            eidola_app_core::MAX_PARTICIPANT_SEED.to_string(),
+        );
+        field = field.child(note("refused", refusal, cx.theme().danger));
+    }
+    field
+        .child(note(
+            "help",
+            crate::i18n::msg::participants_seed_help(cx),
+            muted.opacity(0.8),
+        ))
+        .into_any_element()
+}
+
 /// The **Reasoning** field: a labeled row of choices, **Default** first, for
 /// a participant whose model offers any ([`reasoning_choices`]); `None`
 /// otherwise, where the setting is kept as it stands and not shown.

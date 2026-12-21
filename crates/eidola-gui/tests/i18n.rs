@@ -418,6 +418,7 @@ fn every_message_formats_in_every_shipped_locale(cx: &mut TestAppContext) {
                 args.set("progress", 40);
                 args.set("why", "Tor was still starting");
                 args.set("proxy", "se-sto-wg-socks5-001.relays.mullvad.net:1080");
+                args.set("max", "4294967294");
                 args.set("code", 5);
                 args.set("refusal", "not-https");
                 args.set("credentials", "set");

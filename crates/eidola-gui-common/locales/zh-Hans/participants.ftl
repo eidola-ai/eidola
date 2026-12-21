@@ -24,3 +24,9 @@ participants-reasoning-low = 低
 participants-reasoning-medium = 中
 participants-reasoning-high = 高
 participants-reasoning-extra-high = 超高
+
+participants-seed-label = 种子
+participants-seed-placeholder = 随机
+participants-seed-help = 设置种子后，此智能体在同一模型上对同一对话会给出相同的回答，因此重新生成会重复该回答。留空则每次生成新的回答。
+participants-seed-invalid = 种子是 0 到 { $max } 之间的整数。
+participants-seed-shared = 此智能体所在的所有空间共用它的种子：请编辑共享的参与者来更改。

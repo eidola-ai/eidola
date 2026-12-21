@@ -90,7 +90,7 @@ fn every_level_accepts_its_own_shape() {
 fn an_unknown_member_is_refused_at_every_depth() {
     for body in [
         with(&["n"], json!(1)),
-        with(&["seed"], Value::Null),
+        with(&["best_of"], Value::Null),
         with(&["messages", "0", "refusal"], Value::Null),
         with(
             &["messages", "0", "cache_control"],
@@ -232,6 +232,7 @@ fn member_lists_are_read_from_the_derived_types() {
         "max_completion_tokens",
         "temperature",
         "top_p",
+        "seed",
         "stream",
         "stream_options",
         "stop",
@@ -247,7 +248,7 @@ fn member_lists_are_read_from_the_derived_types() {
     ] {
         assert!(request.contains(&m), "{m}");
     }
-    assert_eq!(request.len(), 17);
+    assert_eq!(request.len(), 18);
     assert_eq!(
         members::<Message>(),
         &[
@@ -413,4 +414,59 @@ fn reasoning_effort_is_one_of_openais_levels_and_enable_thinking_a_flag() {
         Some(false)
     );
     assert!(parse(with(&["enable_thinking"], json!("false"))).is_err());
+}
+
+/// A seed is an integer from 0 to `MAX_SEED`; anything else is refused with
+/// the fixed message, which quotes nothing of what was sent.
+#[test]
+fn a_seed_is_a_non_negative_64_bit_signed_integer() {
+    for (value, expected) in [
+        (json!(0), Some(0)),
+        (json!(7), Some(7)),
+        (json!(i64::MAX), Some(MAX_SEED)),
+        (Value::Null, None),
+    ] {
+        let request = parse(with(&["seed"], value.clone())).unwrap();
+        assert_eq!(request.seed.map(Seed::get), expected, "{value}");
+    }
+    for text in [
+        "-1",
+        "-9223372036854775808",
+        "9223372036854775808",
+        "18446744073709551615",
+        "18446744073709551616",
+        "1e3",
+        "7.0",
+        "7.5",
+        "\"7\"",
+        "true",
+        "[7]",
+        "{\"seed\":7}",
+    ] {
+        let body = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"seed":{text}}}"#
+        );
+        let error = serde_json::from_str::<ChatCompletionRequest>(&body)
+            .unwrap_err()
+            .to_string();
+        // The message is the fixed one, and only `serde_json`'s position
+        // follows it.
+        let (message, at) = error.split_once(" at line ").unwrap();
+        assert_eq!(message, SEED_SHAPE, "{text}");
+        assert!(at.starts_with("1 column "), "{text}: {error}");
+    }
+    assert_eq!(Seed::new(MAX_SEED + 1), None);
+}
+
+/// A seed prints redacted and never serializes, so neither a request's
+/// `Debug` nor any re-serialization of it carries the value.
+#[test]
+fn a_seed_never_prints_or_serializes() {
+    let request = parse(with(&["seed"], json!(8_675_309_123_u64))).unwrap();
+    let printed = format!("{request:?}");
+    assert!(!printed.contains("8675309123"), "{printed}");
+    assert!(printed.contains("Seed(<redacted>)"), "{printed}");
+    let serialized = serde_json::to_string(&request).unwrap();
+    assert!(!serialized.contains("seed"), "{serialized}");
+    assert!(serde_json::to_string(request.seed.as_ref().unwrap()).is_err());
 }

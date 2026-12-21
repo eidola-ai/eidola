@@ -539,6 +539,11 @@ pub struct ProxyChatRequest {
     /// ([`crate::proxy_cache::ProxyLineage`]), whose own random key is what a
     /// keyed request carries.
     pub prompt_cache_key: Option<String>,
+    /// The caller's `seed`, as sent: forwarded to every route, held on a
+    /// local one to what its `llama-server` takes
+    /// ([`super::contract::local_seed`]) and on an Eidola one to the shared
+    /// type's range.
+    pub seed: Option<Value>,
     /// The tool that sent the request, as its proxy key authenticated it.
     /// Not read from the body: the surface that authenticated the request
     /// sets it. A request with none is never keyed.
@@ -607,6 +612,7 @@ impl ProxyChatRequest {
                 .get("prompt_cache_key")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            seed: object.get("seed").filter(|v| !v.is_null()).cloned(),
             caller: None,
             unknown_members,
         })
@@ -1543,6 +1549,7 @@ impl Inner {
             for (key, value) in [
                 ("temperature", &request.temperature),
                 ("top_p", &request.top_p),
+                ("seed", &request.seed),
                 ("stop", &request.stop),
                 ("tool_choice", &request.tool_choice),
                 ("add_generation_prompt", &request.add_generation_prompt),
@@ -1624,6 +1631,11 @@ impl Inner {
         let asked = request.clone();
         let mut opening = crate::rt::spawn(async move {
             let (target, epoch) = inner.resolve_proxy_target(&asked.model).await?;
+            // Before a local engine is started for a seed it would not take.
+            if target.kind == backends::BackendKind::Local {
+                super::contract::local_seed(asked.seed.as_ref())
+                    .map_err(|refusal| AppError::UnsupportedRequest { refusal })?;
+            }
             let route = inner.open_proxy_route(&target, epoch, &asked).await?;
             Ok::<_, AppError>((target, route))
         });

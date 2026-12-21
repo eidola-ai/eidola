@@ -1034,9 +1034,9 @@ fn a_body_the_gateway_would_refuse_is_refused_before_paying() {
             ),
             (
                 serde_json::json!([user]),
-                serde_json::json!({"seed": 7}),
+                serde_json::json!({"seed": -1}),
                 "seed",
-                "unsupported_value",
+                "invalid_value",
             ),
             (
                 serde_json::json!([user]),
@@ -1096,6 +1096,79 @@ fn a_body_the_gateway_would_refuse_is_refused_before_paying() {
             assert!(sent[0].get(member).is_none(), "{}", sent[0]);
         }
         assert_eq!(mock.contract_refusals(), Vec::<String>::new());
+    });
+}
+
+/// **A seed is honored where it applies.** An Eidola route forwards the
+/// caller's seed as sent (the gateway and its node draw the answer from it);
+/// a local route refuses one its `llama-server` would not take as that seed
+/// before any engine is started, and a seed it takes passes that check.
+#[test]
+fn a_seed_reaches_the_route_that_honors_it() {
+    run(|| {
+        let (mock, core, dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        with_account(&core);
+        exiting_local_engine(&core, dir.path());
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let user = serde_json::json!({"role": "user", "content": "hi"});
+        for stream in [false, true] {
+            let body = completion_body(
+                &serde_json::json!([user]),
+                serde_json::json!({"seed": 9_007_199_254_740_993_u64, "stream": stream}),
+            );
+            let (status, answer) = core
+                .runtime()
+                .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_eq!(status, 200, "{answer}");
+            let sent = mock.chat_bodies();
+            assert_eq!(
+                sent.last().unwrap()["seed"],
+                serde_json::json!(9_007_199_254_740_993_u64),
+                "the integer is forwarded exactly: {}",
+                sent.last().unwrap()
+            );
+        }
+
+        core.runtime().block_on(async {
+            core.update_proxy_settings(ProxySettingsUpdate {
+                local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
+                ..Default::default()
+            })
+            .await
+            .expect("open the permission");
+            core.set_proxy_backend_exposed("local".to_string(), true)
+                .await
+                .expect("expose local");
+        });
+        let local = |seed: serde_json::Value| {
+            core.runtime().block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &serde_json::json!({"model": "m@local", "messages": [user], "seed": seed})
+                        .to_string(),
+                ),
+            ))
+        };
+        let (status, answer) = local(serde_json::json!(u32::MAX));
+        assert_eq!(status, 400, "{answer}");
+        let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+        assert_eq!(error["error"]["param"], "seed", "{answer}");
+        assert_eq!(error["error"]["code"], "unsupported_value", "{answer}");
+        assert_eq!(core.test_engine_spawn_count(), 0, "no engine was started");
+        // A seed it takes goes on to start the engine (which here exits at once).
+        let (status, answer) = local(serde_json::json!(u32::MAX - 1));
+        assert!(status >= 400, "{status} {answer}");
+        assert!(
+            !answer.contains("\"param\":\"seed\""),
+            "not refused for its seed: {answer}"
+        );
+        assert_eq!(core.test_engine_spawn_count(), 1, "the engine was started");
     });
 }
 

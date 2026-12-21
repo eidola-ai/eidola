@@ -246,6 +246,20 @@
 //! `blocking_reasoning_persists_as_a_thinking_block`,
 //! `persisted_thinking_is_not_sent_upstream`).
 //!
+//! **A participant's seed adds no exit point.** A turn whose responding
+//! participant carries a seed (`ParticipantInfo::seed`, set by
+//! `update_space_participant`) sends it as `seed` on every request of the
+//! turn — each tool round and the answer after it, a regeneration, a
+//! continuation — through the one body builder (`TurnPrep::request_body`);
+//! a turn of an agent with none sends none. The turn's writes and emissions
+//! are exactly its exit's. Covered by `chat_path.rs`
+//! (`a_participants_seed_rides_every_request_of_its_turns`,
+//! `a_seed_past_what_every_backend_takes_is_refused`). The proxy forwards a
+//! caller's `seed` on the route kinds that honor it and refuses it before
+//! anything is started or spent on a local route past what `llama-server`
+//! takes (`proxy.rs`, `a_seed_reaches_the_route_that_honors_it`), an exit the
+//! proxied-refusal row above already covers.
+//!
 //! **Re-request (`respond_stream`).** The GUI's failed-ask "Retry" path calls
 //! `AppCore::respond_stream`, which is exactly the `run_turn_stream(Reply)` half
 //! of `chat_stream` with **no leading `post`** — it requests a response to an
@@ -1800,6 +1814,37 @@ fn add_update_remove_participant_emit_participants() {
             drain(&mut rx).contains(&Change::Participants),
             "a reasoning-only update should emit Participants"
         );
+
+        // A seed is part of the participant's own config: set, it emits
+        // Participants like any edit; past what every backend takes, it is
+        // refused and emits nothing.
+        core.runtime()
+            .block_on(core.update_space_participant(
+                added.id.clone(),
+                eidola_app_core::ParticipantUpdate {
+                    seed: Some(Some(42)),
+                    ..Default::default()
+                },
+                eidola_app_core::ExpectedScope::Any,
+            ))
+            .unwrap();
+        assert!(
+            drain(&mut rx).contains(&Change::Participants),
+            "a seed edit should emit Participants"
+        );
+        assert!(
+            core.runtime()
+                .block_on(core.update_space_participant(
+                    added.id.clone(),
+                    eidola_app_core::ParticipantUpdate {
+                        seed: Some(Some(u32::MAX)),
+                        ..Default::default()
+                    },
+                    eidola_app_core::ExpectedScope::Any,
+                ))
+                .is_err()
+        );
+        assert!(drain(&mut rx).is_empty(), "a refused seed must not emit");
 
         // An invalid notify policy is rejected and emits nothing.
         assert!(

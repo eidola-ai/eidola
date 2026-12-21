@@ -40,6 +40,7 @@ use gpui_component::{
 use crate::participants::{
     NOTIFY_POLICIES, error_banner, field_label, ghost_button, ghost_button_labeled,
     load_error_panel, mode_chip, model_display, model_field, notify_label, reasoning_field,
+    seed_field,
 };
 use crate::probe::Probe as _;
 use crate::stores::{AgentsStore, Stores};
@@ -63,6 +64,12 @@ struct AgentDraft {
     /// Kept as stored while the model offers no choice of it, so a save that
     /// did not show it leaves it alone.
     reasoning_effort: Option<ReasoningEffort>,
+    /// The seed as typed: blank for none
+    /// ([`eidola_app_core::parse_participant_seed`]).
+    seed: Entity<InputState>,
+    /// Save was pressed over a seed that is not one: the field says so, and
+    /// nothing is written until it is.
+    seed_refused: bool,
     /// The editor subtree's own focus handle — what the handback question is
     /// asked of. **Containment, not an enumeration of fields**: the editor holds
     /// more than its two inputs, and a predicate that lists them answers "not
@@ -171,6 +178,17 @@ impl AgentsSettingsView {
     }
 
     #[doc(hidden)]
+    pub fn editing_seed_state(&self) -> Option<Entity<InputState>> {
+        self.draft.as_ref().map(|d| d.seed.clone())
+    }
+
+    /// Whether the open editor's last Save was refused for its seed (tests).
+    #[doc(hidden)]
+    pub fn editing_seed_refused(&self) -> bool {
+        self.draft.as_ref().is_some_and(|d| d.seed_refused)
+    }
+
+    #[doc(hidden)]
     pub fn editing_prompt_state(&self) -> Option<Entity<TextareaState>> {
         self.draft.as_ref().map(|d| d.system_prompt.clone())
     }
@@ -211,10 +229,18 @@ impl AgentsSettingsView {
                 .placeholder(PROMPT_PLACEHOLDER)
                 .default_value(agent.system_prompt.clone().unwrap_or_default())
         });
+        let random = crate::i18n::msg::participants_seed_placeholder(cx);
+        let seed = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(random)
+                .default_value(agent.seed.map(|s| s.to_string()).unwrap_or_default())
+        });
         self.draft = Some(AgentDraft {
             participant_id: agent.id.clone(),
             label,
             system_prompt,
+            seed,
+            seed_refused: false,
             focus: cx.focus_handle(),
             model_ref: agent.model_ref.clone(),
             notify_policy: agent.notify_policy.clone(),
@@ -293,7 +319,7 @@ impl AgentsSettingsView {
     /// config, which every space that has not overridden the field follows.
     pub fn save_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let held = self.draft_field_focused(window, cx);
-        let Some(draft) = self.draft.take() else {
+        let Some(mut draft) = self.draft.take() else {
             return;
         };
         let label = draft.label.read(cx).value().trim().to_string();
@@ -303,6 +329,15 @@ impl AgentsSettingsView {
             self.draft = Some(draft);
             return;
         }
+        // A seed that is not one keeps the editor open, saying so, and writes
+        // nothing of the edit.
+        let Some(seed) = eidola_app_core::parse_participant_seed(&draft.seed.read(cx).value())
+        else {
+            draft.seed_refused = true;
+            self.draft = Some(draft);
+            cx.notify();
+            return;
+        };
         let system_prompt = draft.system_prompt.read(cx).value().trim().to_string();
         let update = ParticipantUpdate {
             label: Some(label),
@@ -310,6 +345,7 @@ impl AgentsSettingsView {
             system_prompt: Some((!system_prompt.is_empty()).then_some(system_prompt)),
             notify_policy: Some(draft.notify_policy.clone()),
             reasoning_effort: Some(draft.reasoning_effort),
+            seed: Some(seed),
         };
         self.agents_store
             .update(cx, |s, cx| s.update_agent(draft.participant_id, update, cx));
@@ -821,6 +857,13 @@ impl AgentsSettingsView {
                 "settings/agents/editor",
                 cx,
                 |effort, this: &mut Self, cx| this.set_draft_reasoning(effort, cx),
+            ))
+            .child(seed_field(
+                &draft.seed,
+                draft.seed_refused,
+                "agent-editor",
+                "settings/agents/editor",
+                cx,
             ))
             .child(field_label("Charter", cx))
             .child(
