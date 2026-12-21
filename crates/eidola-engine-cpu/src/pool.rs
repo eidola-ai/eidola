@@ -35,6 +35,27 @@ use eidola_engine::secret::KvKey;
 
 use crate::page::{PageBuf, Tag};
 
+/// A write may only target the sole mapping of a physical block within its group.
+/// The caller has already checked the block is mapped. Scan other logical indices
+/// only in debug builds, since they can span the full context of every seat.
+#[cfg(debug_assertions)]
+pub(crate) fn assert_exclusive_mapping(
+    tables: &[Vec<Vec<u32>>],
+    slot: usize,
+    group: usize,
+    index: usize,
+) {
+    let block = tables[slot][group][index];
+    for (s, table) in tables.iter().enumerate() {
+        for (i, &other) in table[group].iter().enumerate() {
+            assert!(
+                other != block || (s, i) == (slot, index),
+                "slot {slot} group {group} index {index}: write to block {block} already mapped at slot {s} index {i}"
+            );
+        }
+    }
+}
+
 /// Shape of one KV group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GroupLayout {
@@ -327,5 +348,34 @@ impl Pool {
                 .iter()
                 .all(|x| x.to_bits() == 0)
             && self.tap_tags[b] == 0
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::assert_exclusive_mapping;
+    use eidola_engine::spec::NULL_BLOCK;
+
+    #[test]
+    #[should_panic(expected = "already mapped at slot 1 index 0")]
+    fn rejects_a_write_to_a_peer_block_at_a_different_index() {
+        let tables = vec![vec![vec![1, 2]], vec![vec![2, NULL_BLOCK]]];
+        assert_exclusive_mapping(&tables, 0, 0, 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "already mapped at slot 0 index 1")]
+    fn rejects_a_write_to_a_block_mapped_twice_in_the_same_slot() {
+        let tables = vec![vec![vec![3, 3]]];
+        assert_exclusive_mapping(&tables, 0, 0, 0);
+    }
+
+    #[test]
+    fn shared_read_only_prefixes_and_independent_groups_are_allowed() {
+        // Both seats read block 1. The same block number in a different pool is unrelated.
+        let tables = vec![vec![vec![1, 2], vec![3, 4]], vec![vec![1, 3], vec![2, 5]]];
+        assert_exclusive_mapping(&tables, 0, 0, 1);
+        assert_exclusive_mapping(&tables, 1, 0, 1);
+        assert_exclusive_mapping(&tables, 1, 1, 0);
     }
 }

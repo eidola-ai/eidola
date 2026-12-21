@@ -507,7 +507,8 @@ impl QwenCpuExecutor {
         b
     }
 
-    /// A block this slot may write: mapped by no other slot.
+    /// A block this slot may write: mapped exclusively at `(slot, pos / block_size)`
+    /// within `group`.
     fn writable_block(&self, slot: Slot, group: usize, pos: u32) -> u32 {
         let b = self.block_of(slot, group, pos);
         let idx = (pos / self.cfg.block_size) as usize;
@@ -520,6 +521,8 @@ impl QwenCpuExecutor {
             !shared,
             "slot {slot} group {group} position {pos}: write to a shared block"
         );
+        #[cfg(debug_assertions)]
+        crate::pool::assert_exclusive_mapping(&self.tables, slot as usize, group, idx);
         b
     }
 
