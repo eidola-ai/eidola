@@ -478,18 +478,17 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
         }
     })?;
     // Parsing a dense body takes long enough to stall the runtime's workers (and with
-    // them every stream's tick), so it runs on the blocking pool. The preparation slot
-    // goes with the body and its parses and comes back with the result: a handler dropped
-    // meanwhile leaves the parse to finish inside the slot.
+    // them every stream's tick), so it runs on the blocking pool. The permit and the
+    // preparation slot go with the body and its parse and come back with the result: a
+    // handler dropped meanwhile leaves the parse to finish inside both.
     let parse_state = state.clone();
-    let (req, preparing) = tokio::task::spawn_blocking(move || {
+    let (req, permit, preparing) = spawn_parse(permit, preparing, move || {
         let req = api::parse_request(&body, &parse_state.model_id);
         drop(body);
-        (req, preparing)
+        req
     })
     .await
-    .map_err(|_| ApiError::Internal("request parsing panicked"))?;
-    let req = req?;
+    .map_err(|_| ApiError::Internal("request parsing panicked"))??;
 
     let id = state.engine.next_id();
     let prep_state = state.clone();
@@ -511,32 +510,11 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
         declared,
     } = prepared;
 
-    let (mut guard, mut events) = state
+    let (guard, events) = state
         .engine
         .submit(request, permit)
         .map_err(|_| ApiError::Unavailable)?;
-    match events.recv().await {
-        Some(Output::Accepted) => {}
-        Some(Output::Rejected(e)) => return Err(submit_error(e, prompt_tokens)),
-        _ => return Err(ApiError::Unavailable),
-    }
-    // A declared cached prefix is refused at admission, which can be after the
-    // submission was accepted: the response opens only once the engine has admitted the
-    // request, so that refusal is a plain HTTP error too.
-    if declared {
-        match events.recv().await {
-            Some(Output::Admitted) => {}
-            Some(Output::Tokens {
-                finish: Some(FinishReason::CachedPrefixMissing),
-                ..
-            }) => {
-                guard.finished();
-                return Err(ApiError::DeclaredPrefix(DeclaredPrefixRefusal::Missing));
-            }
-            Some(Output::Failed) | None => return Err(ApiError::Unavailable),
-            Some(_) => return Err(ApiError::Internal("unexpected engine message")),
-        }
-    }
+    let (guard, events) = await_admission(guard, events, prompt_tokens, declared).await?;
 
     let response = ResponseMeta {
         id: pipeline::random_id("chatcmpl-"),
@@ -555,6 +533,68 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
         cached_prompt_tokens: 0,
     };
     Ok(stream_response(run, decoder))
+}
+
+/// Waits for the engine to accept a submitted request and, when the request declares a
+/// cached prefix, to admit it. Terminal refusals and engine failure mark `guard` finished
+/// so dropping it sends no redundant cancel; dropping this future before the engine
+/// answers leaves `guard` armed so the engine cancels the request.
+async fn await_admission(
+    mut guard: RequestGuard,
+    mut events: mpsc::Receiver<Output>,
+    prompt_tokens: u32,
+    declared: bool,
+) -> Result<(RequestGuard, mpsc::Receiver<Output>), ApiError> {
+    match events.recv().await {
+        Some(Output::Accepted) => {}
+        Some(Output::Rejected(e)) => {
+            guard.finished();
+            return Err(submit_error(e, prompt_tokens));
+        }
+        Some(Output::Failed) | None => {
+            guard.finished();
+            return Err(ApiError::Unavailable);
+        }
+        Some(_) => return Err(ApiError::Unavailable),
+    }
+    // A declared cached prefix is refused at admission, which can be after the
+    // submission was accepted: the response opens only once the engine has admitted the
+    // request, so that refusal is a plain HTTP error too.
+    if declared {
+        match events.recv().await {
+            Some(Output::Admitted) => {}
+            Some(Output::Tokens {
+                finish: Some(FinishReason::CachedPrefixMissing),
+                ..
+            }) => {
+                guard.finished();
+                return Err(ApiError::DeclaredPrefix(DeclaredPrefixRefusal::Missing));
+            }
+            Some(Output::Failed) | None => {
+                guard.finished();
+                return Err(ApiError::Unavailable);
+            }
+            Some(_) => return Err(ApiError::Internal("unexpected engine message")),
+        }
+    }
+    Ok((guard, events))
+}
+
+/// The blocking parse owns its admission permit and its preparation slot, including when
+/// its caller drops the join handle. Success returns both with the parsed value so they
+/// move on to preparation; refusal or an abandoned result releases both once the parse
+/// finishes.
+fn spawn_parse<T: Send + 'static>(
+    permit: crate::worker::Permit,
+    preparing: tokio::sync::OwnedSemaphorePermit,
+    work: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> tokio::task::JoinHandle<
+    Result<(T, crate::worker::Permit, tokio::sync::OwnedSemaphorePermit), ApiError>,
+> {
+    tokio::task::spawn_blocking(move || {
+        let parsed = work();
+        parsed.map(|parsed| (parsed, permit, preparing))
+    })
 }
 
 /// The blocking work owns its admission permit and its preparation slot, including when
@@ -663,7 +703,10 @@ impl Run {
                     Err(e) => Polled::Failed(e),
                 }
             }
-            Some(Output::Failed) | None => Polled::Failed(ApiError::Unavailable),
+            Some(Output::Failed) | None => {
+                self.guard.finished();
+                Polled::Failed(ApiError::Unavailable)
+            }
             Some(Output::Accepted) | Some(Output::Rejected(_)) | Some(Output::Admitted) => {
                 Polled::Failed(ApiError::Internal("unexpected engine message"))
             }
@@ -873,7 +916,83 @@ impl Stream for Shaped {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
     use super::*;
+
+    #[tokio::test]
+    async fn abandoned_parse_holds_permit_and_slot_until_the_work_finishes() {
+        for refused in [false, true] {
+            let admission = Admission::new(1);
+            let slots = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = admission.try_acquire().unwrap();
+            let slot = slots.clone().acquire_owned().await.unwrap();
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let handler = tokio::spawn(async move {
+                spawn_parse(permit, slot, move || {
+                    let _ = started_tx.send(());
+                    let _ = wait.recv();
+                    if refused {
+                        Err(ApiError::invalid("malformed"))
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await
+            });
+            started.await.unwrap();
+            handler.abort();
+            assert!(handler.await.unwrap_err().is_cancelled());
+            let held = (admission.in_flight(), slots.available_permits());
+            let unavailable = admission.try_acquire().is_none();
+            release.send(()).unwrap();
+            assert_eq!(held, (1, 0));
+            assert!(unavailable);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while admission.in_flight() != 0 || slots.available_permits() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(admission.try_acquire().is_some());
+        }
+    }
+
+    /// A successful parse returns both its admission permit and its preparation slot so
+    /// they move on to preparation; a refused parse releases both once it finishes.
+    #[tokio::test]
+    async fn parse_keeps_both_slots_on_success_and_releases_both_on_refusal() {
+        let admission = Admission::new(1);
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+
+        let permit = admission.try_acquire().unwrap();
+        let slot = slots.clone().acquire_owned().await.unwrap();
+        let err = spawn_parse(permit, slot, || Err::<u32, _>(ApiError::invalid("bad")))
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, ApiError::InvalidRequest(_)));
+        assert_eq!(admission.in_flight(), 0);
+        assert_eq!(slots.available_permits(), 1);
+
+        let permit = admission.try_acquire().unwrap();
+        let slot = slots.clone().acquire_owned().await.unwrap();
+        let (parsed, permit, slot) = spawn_parse(permit, slot, || Ok(7)).await.unwrap().unwrap();
+        assert_eq!(parsed, 7);
+        assert_eq!(admission.in_flight(), 1);
+        assert_eq!(slots.available_permits(), 0);
+        let (prepared, permit) = spawn_preparation(permit, slot, move || Ok(parsed + 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(prepared, 8);
+        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(admission.in_flight(), 1);
+        drop(permit);
+        assert_eq!(admission.in_flight(), 0);
+    }
 
     #[tokio::test]
     async fn abandoned_preparation_holds_its_permit_until_the_work_finishes() {
@@ -932,5 +1051,117 @@ mod tests {
         assert_eq!(admission.in_flight(), 1);
         drop(permit);
         assert_eq!(admission.in_flight(), 0);
+    }
+
+    /// Terminal submission rejection, declared-prefix refusal, and engine failure mark
+    /// the guard finished so dropping it sends no redundant cancel command.
+    #[tokio::test]
+    async fn terminal_refusals_do_not_send_cancel() {
+        for (declared, sequence, expected_status) in [
+            (
+                false,
+                vec![Output::Rejected(SubmitError::TooLong)],
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                true,
+                vec![Output::Rejected(SubmitError::UnsatisfiablePrefix)],
+                StatusCode::CONFLICT,
+            ),
+            (
+                true,
+                vec![
+                    Output::Accepted,
+                    Output::Tokens {
+                        tokens: Vec::new(),
+                        cached_prompt_tokens: Some(0),
+                        finish: Some(FinishReason::CachedPrefixMissing),
+                    },
+                ],
+                StatusCode::CONFLICT,
+            ),
+            (false, vec![Output::Failed], StatusCode::SERVICE_UNAVAILABLE),
+            (false, vec![], StatusCode::SERVICE_UNAVAILABLE),
+            (
+                true,
+                vec![Output::Accepted, Output::Failed],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                true,
+                vec![Output::Accepted],
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            let admission = Admission::new(1);
+            let permit = admission.try_acquire().unwrap();
+            let (guard, cancelled) = RequestGuard::for_test(11, permit);
+            let (tx, rx) = mpsc::channel(4);
+            for out in sequence {
+                tx.send(out).await.unwrap();
+            }
+            drop(tx);
+            let err = await_admission(guard, rx, 16, declared).await.unwrap_err();
+            assert_eq!(err.status(), expected_status);
+            assert!(
+                cancelled().is_empty(),
+                "terminal outcome sent redundant cancel"
+            );
+            assert_eq!(admission.in_flight(), 0);
+        }
+    }
+
+    /// Dropping the admission future before the engine answers (either awaiting
+    /// acceptance or awaiting declared-prefix admission) keeps the guard armed and sends
+    /// cancel; an accepted request also cancels when its returned guard is later dropped.
+    #[tokio::test]
+    async fn early_disconnect_during_admission_still_cancels() {
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Disconnect while awaiting Accepted/Rejected.
+        {
+            let admission = Admission::new(1);
+            let permit = admission.try_acquire().unwrap();
+            let (guard, cancelled) = RequestGuard::for_test(41, permit);
+            let (_tx, rx) = mpsc::channel(4);
+            let mut fut = Box::pin(await_admission(guard, rx, 16, false));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+            assert_eq!(cancelled(), vec![41]);
+            assert_eq!(admission.in_flight(), 0);
+        }
+
+        // Disconnect after Accepted while awaiting declared-prefix Admitted.
+        {
+            let admission = Admission::new(1);
+            let permit = admission.try_acquire().unwrap();
+            let (guard, cancelled) = RequestGuard::for_test(42, permit);
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(Output::Accepted).await.unwrap();
+            let mut fut = Box::pin(await_admission(guard, rx, 16, true));
+            assert!(fut.as_mut().poll(&mut cx).is_pending());
+            drop(fut);
+            assert_eq!(cancelled(), vec![42]);
+            assert_eq!(admission.in_flight(), 0);
+        }
+
+        // Admitted request keeps guard armed until dropped.
+        for declared in [false, true] {
+            let admission = Admission::new(1);
+            let permit = admission.try_acquire().unwrap();
+            let (guard, cancelled) = RequestGuard::for_test(43, permit);
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(Output::Accepted).await.unwrap();
+            if declared {
+                tx.send(Output::Admitted).await.unwrap();
+            }
+            let (guard, _rx) = await_admission(guard, rx, 16, declared).await.unwrap();
+            assert!(cancelled().is_empty());
+            assert_eq!(admission.in_flight(), 1);
+            drop(guard);
+            assert_eq!(cancelled(), vec![43]);
+            assert_eq!(admission.in_flight(), 0);
+        }
     }
 }

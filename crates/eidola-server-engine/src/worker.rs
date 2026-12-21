@@ -346,6 +346,29 @@ impl RequestGuard {
             let _ = self.commands.send(Command::Cancel(self.id));
         }
     }
+
+    /// A guard backed by a local command channel for crate unit tests, paired with a
+    /// probe that drains any cancelled request ids sent through it.
+    #[cfg(test)]
+    pub(crate) fn for_test(id: RequestId, permit: Permit) -> (Self, impl Fn() -> Vec<RequestId>) {
+        let (tx, rx) = std_mpsc::channel();
+        let guard = RequestGuard {
+            id,
+            commands: tx,
+            done: false,
+            _permit: Arc::new(permit),
+        };
+        let cancelled = move || {
+            let mut ids = Vec::new();
+            while let Ok(cmd) = rx.try_recv() {
+                if let Command::Cancel(id) = cmd {
+                    ids.push(id);
+                }
+            }
+            ids
+        };
+        (guard, cancelled)
+    }
 }
 
 impl Drop for RequestGuard {
