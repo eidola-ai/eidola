@@ -135,6 +135,45 @@ fn reasoning_answer_and_calls() {
     assert_eq!(calls(&d), [("get_weather", r#"{"city": "X"}"#)]);
 }
 
+#[test]
+fn without_tools_only_the_think_end_closes_reasoning() {
+    let thought = "plan <tool_call>private text</tool_call>";
+    for format in [ChatFormat::Qwen3_8, ChatFormat::Qwen3_5] {
+        for ending in ["", "</think>answer"] {
+            let text = format!("{thought}{ending}");
+            for cut in 0..=text.len() {
+                let (d, _) = run_for(
+                    format,
+                    Some(true),
+                    false,
+                    &[&text[..cut], &text[cut..]],
+                    StopCause::MaxTokens,
+                );
+                assert_eq!(d.reasoning_content, thought);
+                assert_eq!(d.content, ending.trim_start_matches("</think>"));
+                assert!(d.tool_calls.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn prose_after_a_closed_block_streams_before_the_next_call() {
+    let call = "<tool_call>\n<function=get_weather>\n</function>\n</tool_call>";
+    for first in [call, "<tool_call>bad</tool_call>"] {
+        let mut p = parser(Some(false), true);
+        p.push_text(first);
+        assert!(p.push_text("  \n").is_empty());
+        assert!(p.push_text("<tool_").is_empty());
+        assert_eq!(p.push_text("x and").content, "  \n<tool_x and");
+        assert_eq!(p.push_text(" more <tool_").content, " more ");
+        let next = p.push_text(&call["<tool_".len()..]);
+        assert_eq!(next.tool_calls.len(), 1);
+        assert!(next.content.is_empty());
+        assert!(p.finish(StopCause::EndOfSequence).0.is_empty());
+    }
+}
+
 /// The answer loses only its calls: an unclosed block, text after a call, an
 /// undeclared function's block and prose mentioning the tag are all content.
 #[test]

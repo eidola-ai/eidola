@@ -22,7 +22,7 @@
 //! # Reasoning ([`ReasoningSplitter`])
 //!
 //! In thinking mode the output starts in reasoning, which ends at the first
-//! `</think>` (dropped) or the first `<｜DSML｜ calls>` (kept as content, with
+//! `</think>` (dropped) or, with tools, the first `<｜DSML｜ calls>` (kept as content, with
 //! the blank line before it), whichever comes first; output that ends inside
 //! reasoning is all reasoning. In chat mode everything is content.
 //!
@@ -87,6 +87,7 @@ fn region_start(text: &str, from: usize, open: usize) -> usize {
 pub struct ReasoningSplitter {
     in_reasoning: bool,
     held: String,
+    tools_enabled: bool,
 }
 
 impl ReasoningSplitter {
@@ -95,11 +96,19 @@ impl ReasoningSplitter {
         ReasoningSplitter {
             in_reasoning: thinking,
             held: String::new(),
+            tools_enabled: true,
         }
     }
 
     pub fn in_reasoning(&self) -> bool {
         self.in_reasoning
+    }
+
+    /// Allow a tool opening to recover a missing think end only when the
+    /// request has tools. Standalone splitters default to recovery.
+    pub fn with_tools(mut self, enabled: bool) -> Self {
+        self.tools_enabled = enabled;
+        self
     }
 
     pub fn push(&mut self, text: &str) -> ReasoningDelta {
@@ -109,7 +118,7 @@ impl ReasoningSplitter {
             return out;
         }
         self.held.push_str(text);
-        match reasoning_end(&self.held) {
+        match reasoning_end(&self.held, self.tools_enabled) {
             Some((reasoning_end, content_start)) => {
                 out.reasoning.push_str(&self.held[..reasoning_end]);
                 out.content.push_str(&self.held[content_start..]);
@@ -117,8 +126,10 @@ impl ReasoningSplitter {
                 self.in_reasoning = false;
             }
             None => {
-                let keep =
-                    partial_suffix(&self.held, THINK_END).max(partial_calls_open(&self.held));
+                let mut keep = partial_suffix(&self.held, THINK_END);
+                if self.tools_enabled {
+                    keep = keep.max(partial_calls_open(&self.held));
+                }
                 let emit = self.held.len() - keep;
                 out.reasoning.push_str(&self.held[..emit]);
                 self.held.drain(..emit);
@@ -137,11 +148,14 @@ impl ReasoningSplitter {
 }
 
 /// Where the reasoning at the start of `text` ends and the content begins.
-fn reasoning_end(text: &str) -> Option<(usize, usize)> {
+fn reasoning_end(text: &str, tools_enabled: bool) -> Option<(usize, usize)> {
     let end = text.find(THINK_END);
-    let calls = text
-        .find(CALLS_OPEN)
-        .map(|open| region_start(text, 0, open));
+    let calls = if tools_enabled {
+        text.find(CALLS_OPEN)
+            .map(|open| region_start(text, 0, open))
+    } else {
+        None
+    };
     match (end, calls) {
         (Some(e), Some(c)) if c < e => Some((c, c)),
         (Some(e), _) => Some((e, e + THINK_END.len())),
@@ -150,9 +164,9 @@ fn reasoning_end(text: &str) -> Option<(usize, usize)> {
     }
 }
 
-/// Splits a complete output (the reference the streaming splitter must equal).
+/// Splits a complete output with tool-call recovery enabled.
 pub fn split_reasoning(text: &str, thinking: bool) -> ReasoningDelta {
-    let (reasoning, content) = match reasoning_end(text) {
+    let (reasoning, content) = match reasoning_end(text, true) {
         _ if !thinking => ("", text),
         Some((reasoning_end, content_start)) => (&text[..reasoning_end], &text[content_start..]),
         None => (text, ""),
@@ -301,6 +315,9 @@ pub fn parse_complete(text: &str, schemas: &ToolSchemas) -> ParsedToolCalls {
 enum State {
     /// No calls block seen yet; `buf` is a possible partial opening.
     Content,
+    /// Non-whitespace since the last block makes the entire gap content.
+    /// Stream as in Content, but remember that a block has begun.
+    Prose,
     /// Inside a block whose region starts at `start` and whose opening tag is
     /// at `open`; `buf[..start]` is the text since the previous block. No
     /// closing tag ends before `scanned`.
@@ -366,7 +383,7 @@ impl DsmlParser {
         let mut pos = 0;
         loop {
             match self.state {
-                State::Content => {
+                State::Content | State::Prose => {
                     if let Some(p) = buf[pos..].find(CALLS_OPEN) {
                         let open = pos + p;
                         let start = region_start(buf, pos, open);
@@ -437,7 +454,17 @@ impl DsmlParser {
                     self.state = State::Between { scanned: end };
                 }
                 State::Between { scanned } => {
-                    if let Some(p) = buf[scanned..].find(CALLS_OPEN) {
+                    // Inspect only the new gap bytes, excluding a possible
+                    // opening tag. Whitespace alone can still be dropped.
+                    let rest = &buf[scanned..];
+                    let next = rest.find(CALLS_OPEN);
+                    let gap_len =
+                        next.unwrap_or_else(|| rest.len() - partial_suffix(rest, CALLS_OPEN));
+                    if !py_strip(&rest[..gap_len]).is_empty() {
+                        self.state = State::Prose;
+                        continue;
+                    }
+                    if let Some(p) = next {
                         let open = scanned + p;
                         self.state = State::Block {
                             start: region_start(buf, pos, open),
@@ -447,7 +474,7 @@ impl DsmlParser {
                         continue;
                     }
                     self.state = State::Between {
-                        scanned: buf.len() - partial_suffix(&buf[scanned..], CALLS_OPEN),
+                        scanned: scanned + gap_len,
                     };
                     break;
                 }
@@ -456,7 +483,7 @@ impl DsmlParser {
         // Positions become relative to the text kept.
         self.buf.drain(..pos);
         match &mut self.state {
-            State::Content => {}
+            State::Content | State::Prose => {}
             State::Block {
                 start,
                 open,
@@ -478,7 +505,7 @@ impl DsmlParser {
         let state = std::mem::replace(&mut self.state, State::Content);
         let buf = std::mem::take(&mut self.buf);
         let content = match state {
-            State::Content => buf,
+            State::Content | State::Prose => buf,
             State::Block { start, .. } => {
                 if gap_is_content(&buf[..start], self.after_calls, false) {
                     buf

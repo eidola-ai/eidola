@@ -248,6 +248,33 @@ fn a_name_ending_in_the_marker_is_read() {
 
 const BLOCK: &str = "\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"lookup\">\n<｜DSML｜ parameter name=\"query\" string=\"true\">value</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"limit\" string=\"false\">2</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
 
+#[test]
+fn without_tools_dsml_does_not_end_reasoning() {
+    let thought = format!("plan{BLOCK}private text");
+    for ending in ["", "</think>answer"] {
+        let text = format!("{thought}{ending}");
+        let (delta, _) = run(&text, &every(&text, 1), true, None);
+        assert_eq!(delta.reasoning_content, thought);
+        assert_eq!(delta.content, ending.trim_start_matches("</think>"));
+        assert!(delta.tool_calls.is_empty());
+    }
+}
+
+#[test]
+fn prose_streams_after_closed_blocks_but_keeps_a_possible_separator() {
+    for first in [BLOCK, "<｜DSML｜ calls>bad</｜DSML｜ calls>"] {
+        let mut p = parser(false, Some(declare(["lookup"])));
+        p.push_text(first);
+        assert!(p.push_text("  ").is_empty());
+        assert_eq!(p.push_text("next\n").content, "  next");
+        assert_eq!(p.push_text("\nword\n\n<｜D").content, "\n\nword");
+        let next = p.push_text(&BLOCK["\n\n<｜D".len()..]);
+        assert_eq!(next.tool_calls.len(), 1);
+        assert!(next.content.is_empty());
+        assert!(p.finish(StopCause::EndOfSequence).0.is_empty());
+    }
+}
+
 /// **The answer loses only its calls**: what the reference refuses is given
 /// out as content.
 #[test]
@@ -523,10 +550,17 @@ proptest! {
 
     #[test]
     fn the_pipeline_streams_as_it_parses(text in fragments(), cuts in cuts(), thinking: bool, tools: bool) {
-        let tools = || tools.then(schemas);
-        let (streamed, reason) = run(&text, &cuts, thinking, tools());
+        let (streamed, reason) = run(&text, &cuts, thinking, tools.then(schemas));
+        if thinking && !tools {
+            let (thought, answer) = text.split_once("</think>").unwrap_or((&text, ""));
+            prop_assert_eq!(&streamed.reasoning_content, thought);
+            prop_assert_eq!(&streamed.content, answer);
+            prop_assert!(streamed.tool_calls.is_empty());
+            prop_assert_eq!(reason, FinishReason::Stop);
+            return Ok(());
+        }
         let split = split_reasoning(&text, thinking);
-        let calls = match tools() {
+        let calls = match tools.then(schemas) {
             Some(schemas) => parse_complete(&split.content, &schemas),
             None => ParsedToolCalls { content: split.content.clone(), calls: Vec::new() },
         };

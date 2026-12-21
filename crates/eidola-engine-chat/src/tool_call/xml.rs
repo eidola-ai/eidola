@@ -28,10 +28,10 @@
 //! differential test).
 //!
 //! [`ToolCallParser`] produces exactly that result from any split of the text
-//! into chunks: content before the first block streams as it arrives (holding
-//! back only a possible partial `<tool_call>`), text after a block is held
-//! until the next block closes or the stream ends, and each call is emitted
-//! whole, with its final typed arguments, when its closing tag arrives. Calls
+//! into chunks. Serving streams content as it arrives, holding back a possible
+//! partial opening tag and whitespace after a block until prose confirms it
+//! belongs to the answer. Each call is emitted whole, with its final typed
+//! arguments, when its closing tag arrives. Calls
 //! are emitted whole because typing a parameter needs its complete value and
 //! deciding whether a block is a call needs its complete structure.
 //!
@@ -224,6 +224,9 @@ pub fn parse_complete_in(markup: Markup, text: &str, schemas: &ToolSchemas) -> P
 enum State {
     /// No `<tool_call>` seen yet; `buf` is a possible partial opening tag.
     Content,
+    /// Non-whitespace since the last block makes the entire gap content.
+    /// Stream as in Content, but remember that a block has begun.
+    Prose,
     /// Inside a block that starts at `start`; `buf[..start]` is the text
     /// between the previous block and this one. No closing tag ends before
     /// `scanned`.
@@ -290,7 +293,7 @@ impl ToolCallParser {
         let mut pos = 0;
         loop {
             match self.state {
-                State::Content => {
+                State::Content | State::Prose => {
                     if let Some(p) = buf[pos..].find(CALL_START) {
                         delta.content.push_str(&buf[pos..pos + p]);
                         pos += p;
@@ -356,7 +359,17 @@ impl ToolCallParser {
                     self.state = State::Between { scanned: end };
                 }
                 State::Between { scanned } => {
-                    if let Some(p) = buf[scanned..].find(CALL_START) {
+                    // Inspect only the new gap bytes, excluding a possible
+                    // opening tag. Whitespace alone can still be dropped.
+                    let rest = &buf[scanned..];
+                    let next = rest.find(CALL_START);
+                    let gap_len =
+                        next.unwrap_or_else(|| rest.len() - partial_suffix(rest, CALL_START));
+                    if !sglang && !py_strip(&rest[..gap_len]).is_empty() {
+                        self.state = State::Prose;
+                        continue;
+                    }
+                    if let Some(p) = next {
                         let start = scanned + p;
                         self.state = State::Block {
                             start,
@@ -365,7 +378,7 @@ impl ToolCallParser {
                         continue;
                     }
                     self.state = State::Between {
-                        scanned: buf.len() - partial_suffix(&buf[pos..], CALL_START),
+                        scanned: scanned + gap_len,
                     };
                     break;
                 }
@@ -374,7 +387,7 @@ impl ToolCallParser {
         // Positions become relative to the text kept.
         self.buf.drain(..pos);
         match &mut self.state {
-            State::Content => {}
+            State::Content | State::Prose => {}
             State::Block { start, scanned } => {
                 *start -= pos;
                 *scanned -= pos;
@@ -399,7 +412,7 @@ impl ToolCallParser {
         let buf = std::mem::take(&mut self.buf);
         let sglang = self.schemas.unparsed_text() == UnparsedText::Sglang;
         let content = match state {
-            State::Content => buf,
+            State::Content | State::Prose => buf,
             State::Block { .. } | State::Between { .. } if sglang => String::new(),
             State::Block { start, .. } => {
                 let gap = &buf[..start];

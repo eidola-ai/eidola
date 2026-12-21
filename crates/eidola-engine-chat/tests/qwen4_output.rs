@@ -216,6 +216,23 @@ fn serving_rule_examples() {
         .concat()
     };
 
+    // Once the gap contains prose, even its spaces must stream immediately.
+    for first in [call("f"), call("g")] {
+        let mut p = OutputParser::new(t, false, tools(), PrefixedCallIds("call_".into())).unwrap();
+        for id in first {
+            p.push_token(t, id).unwrap();
+        }
+        for id in text("  ") {
+            assert!(p.push_token(t, id).unwrap().is_empty());
+        }
+        let mut visible = String::new();
+        for id in text("next ") {
+            visible += &p.push_token(t, id).unwrap().content;
+        }
+        assert_eq!(visible, "  next ");
+        assert!(p.finish(StopCause::EndOfSequence).0.is_empty());
+    }
+
     // A call, then text after it: the text is content (the reference drops it).
     let ids = [text("hi"), call("f"), text(" and more"), vec![IM_END]].concat();
     let (got, reason) = stream(&ids, false, tools());

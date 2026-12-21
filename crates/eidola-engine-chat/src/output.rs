@@ -275,23 +275,26 @@ impl std::fmt::Debug for OutputParser {
 
 impl OutputParser {
     pub fn new(config: OutputConfig, ids: impl CallIdSource + 'static) -> OutputParser {
+        let tools = config.tools.filter(|t| !t.is_empty());
+        let reasoning = match config.format {
+            ChatFormat::MimoV2_6 | ChatFormat::Qwen3_8 | ChatFormat::Qwen3_5 => {
+                let parser = match config.continuing {
+                    None => ReasoningParser::new(config.thinking),
+                    Some(field) => ReasoningParser::resuming(field == "reasoning_content"),
+                };
+                Reasoning::Think(parser.with_tools(tools.is_some()))
+            }
+            ChatFormat::DeepSeekV4_1 => {
+                let thinking = config
+                    .continuing
+                    .map_or(config.thinking, |field| field == "reasoning_content");
+                Reasoning::DeepSeek(ReasoningSplitter::new(thinking).with_tools(tools.is_some()))
+            }
+        };
         OutputParser {
             detok: Detokenizer::new(config.skip_special_tokens),
-            reasoning: match (config.format, config.continuing) {
-                (ChatFormat::MimoV2_6 | ChatFormat::Qwen3_8 | ChatFormat::Qwen3_5, None) => {
-                    Reasoning::Think(ReasoningParser::new(config.thinking))
-                }
-                (ChatFormat::MimoV2_6 | ChatFormat::Qwen3_8 | ChatFormat::Qwen3_5, Some(field)) => {
-                    Reasoning::Think(ReasoningParser::resuming(field == "reasoning_content"))
-                }
-                (ChatFormat::DeepSeekV4_1, None) => {
-                    Reasoning::DeepSeek(ReasoningSplitter::new(config.thinking))
-                }
-                (ChatFormat::DeepSeekV4_1, Some(field)) => {
-                    Reasoning::DeepSeek(ReasoningSplitter::new(field == "reasoning_content"))
-                }
-            },
-            tools: config.tools.map(|schemas| match config.format {
+            reasoning,
+            tools: tools.map(|schemas| match config.format {
                 ChatFormat::MimoV2_6 => Tools::Xml(ToolCallParser::new(schemas, ids)),
                 ChatFormat::Qwen3_8 | ChatFormat::Qwen3_5 => {
                     Tools::Xml(ToolCallParser::in_markup(Markup::Newlines, schemas, ids))
