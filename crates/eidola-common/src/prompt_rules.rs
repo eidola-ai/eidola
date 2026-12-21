@@ -66,6 +66,15 @@ impl PromptFormat {
         PromptFormat::Qwen35,
         PromptFormat::Qwen4,
     ];
+
+    /// Whether a request may continue a final message in this format
+    /// (`continue_final_message`): only MiMo-V2.6's template renders one
+    /// exactly. [`check`] refuses a continuation in every other format, and a
+    /// client reads the same capability to decide whether an answer cut at
+    /// its ceiling could be continued at all.
+    pub const fn continues_messages(self) -> bool {
+        matches!(self, PromptFormat::MimoV26)
+    }
 }
 
 impl Architecture {
@@ -285,7 +294,7 @@ pub fn check<J: JsonView>(
     format: PromptFormat,
     request: &Conversation<'_, J>,
 ) -> Result<(), Refusal> {
-    if request.continuation.is_some() && format != PromptFormat::MimoV26 {
+    if request.continuation.is_some() && !format.continues_messages() {
         return Err(Refusal::new("continue_final_message", NEVER_CONTINUES));
     }
     if request.stop && format == PromptFormat::Qwen4 {
@@ -1072,6 +1081,7 @@ mod tests {
                 format == PromptFormat::MimoV26,
                 "{format:?}"
             );
+            assert_eq!(format.continues_messages(), continued.is_ok(), "{format:?}");
             let stopped = verdict_with(format, json!([user("hi")]), None, true, None);
             assert_eq!(stopped.is_ok(), format != PromptFormat::Qwen4, "{format:?}");
         }

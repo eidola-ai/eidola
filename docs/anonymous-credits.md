@@ -128,11 +128,16 @@ But ordinary "automatic cache discounts" break anonymous billing in two ways:
 
 **The problem.** Modern reasoning models can output tens of thousands of tokens in a single response. Holding the model's entire maximum output limit on every prompt would lock up a huge chunk of a $1.00 token even for a two-sentence reply, causing unnecessary multi-token drains and early refusals. Yet letting your app pick a smaller limit based on how much money is left in your wallet would leak your wallet balance to the server.
 
-**How Eidola solves it.** Your app chooses an output ceiling from a small public ladder (starting at 8,192 tokens and doubling up to the model's maximum) computed strictly from the request itself and published model prices — never from your wallet balance or user settings. The rung scales up with your prompt length (and drops a rung if needed so a single standard $1.00 token can cover the hold).
+**How Eidola solves it.** The app uses the model's published limits, prices, prompt format and the request itself to choose the output ceiling. Your wallet balance and spending settings never determine the ceiling sent to the server.
 
-If the model is still writing when it hits that ceiling, your app automatically sends a follow-up continuation request under the same prefix-cache key — declaring the original prompt as cached so it is cheap to resume — and stitches the answer together seamlessly. If a continuation fails or runs out of wallet funds, everything generated so far is kept in your conversation with a button to continue later.
+- **Models that can resume an answer**, such as MiMo-V2.6, start on a public ladder of output limits. The first rung is 8,192 tokens, doubling up to the model's maximum. The rung depends on prompt length, prices and how much of the answer has already been generated. The app also uses this ladder when it doesn't recognize the model's format.
+- **Models that cannot resume an answer**, including Qwen3.8 and Qwen4, get a single request for the full output limit. This can reserve more credit up front. The engine still caps output at the remaining context, and a completed request settles against reported usage. If the answer reaches the limit, the app keeps it and marks it as truncated.
 
-*(Trade-off: a very long answer becomes a short sequence of back-to-back requests, which is visible as sequential database writes and — when a continuation crosses a bucket boundary — growing request sizes; see [Known gaps](gaps.md#database-spend-timing).)*
+In both cases, if the hold exceeds one standard $1.00 token, the app steps down the ladder until the hold fits or it reaches the lowest rung. A model with a lower maximum always uses that lower limit. The usual spending checks still apply.
+
+When a model reaches a rung below its maximum and the engine confirms the answer can resume exactly, the app continues it under the same prefix-cache key. It declares the original prompt as cached when eligible and joins the output into one answer. If a continuation fails or runs out of funds, the app keeps the answer so far and offers to continue later when possible.
+
+Long answers that need multiple requests produce sequential database writes and can cross request size buckets. See [Known gaps](gaps.md#database-spend-timing).
 
 ## Surviving crashes and dropped connections
 

@@ -85,7 +85,7 @@ impl UtilityRoute {
     /// model is cut off mid-thought and answers nothing, every time: the call
     /// is paid for and the chore always degrades. So a model whose catalog
     /// row declares the reasoning budget class is asked for the first rung of
-    /// the ceiling ladder its turns draw from ([`crate::FIRST_CEILING_RUNG`]),
+    /// the public ceiling ladder ([`crate::FIRST_CEILING_RUNG`]),
     /// within its declared output limit. A function of the model's published
     /// row and nothing else, like every ceiling on the wire; the charge is
     /// still what the answer used, and only the hold is larger.
