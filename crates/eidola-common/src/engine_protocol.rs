@@ -137,9 +137,11 @@ pub const MAX_REQUEST_JSON_DEPTH: usize = 64;
 /// Deepest nesting a node's chat formats decode a string's JSON to (a history
 /// tool call's `arguments`; [`check_tool_call_arguments`]): their parsers
 /// refuse deeper text, so a deeper one is refused here. It is the bound of the
-/// node's own decoder ([`crate::py_json::MAX_DEPTH`]), and it is deeper than a
-/// body may nest because a node gives out tool-call arguments nested that
-/// deep, which a client sends back as history.
+/// node's own decoder ([`crate::py_json::MAX_DEPTH`]), which refuses any value
+/// at this depth (the text's own value at 0, each enclosing array or object one
+/// more): a text opens at most this many containers, the innermost empty. It
+/// is deeper than a body may nest because a node gives out tool-call arguments
+/// nested that deep, which a client sends back as history.
 pub const MAX_ENCODED_JSON_DEPTH: usize = 256;
 
 /// What [`check_request_json`] found in a body it accepts.
@@ -193,15 +195,17 @@ pub fn check_request_json(body: &[u8]) -> Result<JsonShape, JsonShapeError> {
     scan_json(body, MAX_REQUEST_JSON_VALUES, MAX_REQUEST_JSON_DEPTH, false)
 }
 
-/// [`check_request_json`]'s scan, refusing past `max_values` values or
-/// `max_depth` (at most [`MAX_ENCODED_JSON_DEPTH`]) levels, and with
-/// `python_constants` also reading Python's `NaN`, `Infinity` and `-Infinity`
-/// as values, as `json.loads` does.
+/// [`check_request_json`]'s scan, refusing past `max_values` values or past
+/// `max_depth` (at most [`MAX_ENCODED_JSON_DEPTH`]) open arrays and objects.
+/// With `py_json` it reads a text as the node's decoder ([`crate::py_json`])
+/// does: Python's `NaN`, `Infinity` and `-Infinity` are values, as
+/// `json.loads` reads them, and a value of any kind at depth `max_depth` is
+/// too deep, not only an array or object.
 fn scan_json(
     body: &[u8],
     max_values: usize,
     max_depth: usize,
-    python_constants: bool,
+    py_json: bool,
 ) -> Result<JsonShape, JsonShapeError> {
     use JsonShapeError::{Malformed, TooDeep, TooManyValues};
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -254,8 +258,11 @@ fn scan_json(
                     need = Need::AfterValue;
                     continue;
                 }
+                if py_json && depth == max_depth {
+                    return Err(TooDeep);
+                }
                 count(&mut values)?;
-                if python_constants
+                if py_json
                     && let Some(word) = [&b"NaN"[..], b"Infinity", b"-Infinity"]
                         .into_iter()
                         .find(|word| body[i..].starts_with(word))
@@ -353,13 +360,17 @@ fn scan_json(
 /// so the values it holds cost the node the memory they would have sent
 /// inline. `tool_calls` are the tool calls of every message, as parsed; each
 /// string member a format reads as a call's arguments (the call's own
-/// `arguments`, its `function`'s and its `custom`'s) is scanned as a JSON text,
+/// `arguments`, its `function`'s and its `custom`'s) is read as the most
+/// lenient format reads it: stripped of Python's whitespace (`str.strip`, as
+/// Qwen4's format strips it before decoding), then scanned as a JSON text,
 /// Python's `NaN`, `Infinity` and `-Infinity` counting as values as
-/// `json.loads` reads them, and a text that is one JSON string is scanned once
-/// more, as a format that decodes twice reads it. Each text may nest
-/// [`MAX_ENCODED_JSON_DEPTH`] deep, the most the formats decode; a text that is not JSON adds
-/// nothing (no format keeps a tree of it), though a decoder reads up to its
-/// fault, which the scan has counted against what remains.
+/// `json.loads` reads them, and a text that is one JSON string is read once
+/// more, as a format that decodes twice reads it. A text is held to the node's
+/// decoder's depth ([`MAX_ENCODED_JSON_DEPTH`]), the most the formats decode;
+/// a text that is not JSON adds nothing (no format keeps a tree of it), though
+/// a decoder reads up to its fault, which the scan has counted against what
+/// remains. A format that reads a text more strictly keeps no more of it, so
+/// the count bounds every format's.
 ///
 /// The node applies this rule to the body it reads and the gateway to the body
 /// it forwards from, so a request the gateway routes is never refused for it.
@@ -388,14 +399,14 @@ pub fn check_tool_call_arguments<'a>(
 /// `values` plus those `text` holds as JSON, decoding a lone string up to
 /// `levels` times in all.
 fn count_encoded_json(text: &str, values: usize, levels: u32) -> Result<usize, SubsetError> {
+    // A valid JSON text loses only its own whitespace to the strip, so this
+    // counts every text a stricter format decodes, and what Qwen4 decodes too.
+    let text = crate::prompt_rules::py_strip(text);
     let room = MAX_REQUEST_JSON_VALUES.saturating_sub(values);
     match scan_json(text.as_bytes(), room, MAX_ENCODED_JSON_DEPTH, true) {
         Ok(shape) => {
             let values = values + shape.values;
-            let lone_string = shape.values == 1
-                && text
-                    .trim_start_matches([' ', '\t', '\n', '\r'])
-                    .starts_with('"');
+            let lone_string = shape.values == 1 && text.starts_with('"');
             if levels > 1
                 && lone_string
                 && let Ok(inner) = serde_json::from_str::<String>(text)
@@ -864,8 +875,8 @@ pub enum SubsetError {
     /// More than [`MAX_REQUEST_JSON_VALUES`] values, counting those the
     /// tool calls' string `arguments` encode ([`check_tool_call_arguments`]).
     ArgumentsTooManyValues,
-    /// A tool call's string `arguments` nesting JSON deeper than
-    /// [`MAX_ENCODED_JSON_DEPTH`].
+    /// A tool call's string `arguments` nesting JSON deeper than the node's
+    /// decoder reads ([`MAX_ENCODED_JSON_DEPTH`]).
     ArgumentsTooDeep,
     /// A temperature that is not finite and at least 0.
     Temperature,
@@ -920,8 +931,8 @@ impl core::fmt::Display for SubsetError {
             ),
             SubsetError::ArgumentsTooDeep => write!(
                 f,
-                "a tool call's string arguments nest JSON deeper than {MAX_ENCODED_JSON_DEPTH} \
-                 levels"
+                "a tool call's string arguments nest JSON deeper than a node decodes \
+                 ({MAX_ENCODED_JSON_DEPTH} levels, the innermost empty)"
             ),
             SubsetError::Temperature => f.write_str("temperature must be finite and at least 0"),
             SubsetError::TopP => f.write_str("top_p must be greater than 0 and at most 1"),
@@ -1540,6 +1551,120 @@ mod tests {
         assert_eq!(
             check_tool_call_arguments(0, [&deeper]),
             Err(SubsetError::ArgumentsTooDeep)
+        );
+    }
+
+    /// A text is read as a format reads it before it is counted: stripped of
+    /// Python's whitespace, as Qwen4's format strips it before decoding, so a
+    /// text no strict JSON reader takes is still counted when a format builds
+    /// a tree of it.
+    #[test]
+    fn string_arguments_are_counted_as_the_formats_strip_them() {
+        use crate::prompt_rules::{Conversation, PromptFormat, check};
+        let call = |text: &str| serde_json::json!({"function": {"name": "f", "arguments": text}});
+        // Leading and trailing Python whitespace RFC 8259 does not allow.
+        for padded in [
+            "\u{b}[0,0,0]",
+            "\u{c}[0,0,0]\u{1f}",
+            "\u{a0}[0,0,0]\u{3000}",
+            "\u{85}[0,0,0]",
+            " \t[0,0,0]\r\n",
+        ] {
+            assert_eq!(
+                check_tool_call_arguments(10, [&call(padded)]),
+                Ok(14),
+                "{padded:?}"
+            );
+        }
+        // The format decodes it: an object it renders, counted.
+        let qwen4 = |text: &str| {
+            let messages = [
+                serde_json::json!({"role": "user", "content": "hi"}),
+                serde_json::json!({"role": "assistant", "tool_calls": [call(text)]}),
+            ];
+            check(
+                PromptFormat::Qwen4,
+                &Conversation {
+                    messages: &messages,
+                    tools: None,
+                    stop: false,
+                    continuation: None,
+                },
+            )
+        };
+        assert!(qwen4("\u{b}{\"a\": [0, 0]}").is_ok());
+        assert_eq!(
+            check_tool_call_arguments(10, [&call("\u{b}{\"a\": [0, 0]}")]),
+            Ok(15)
+        );
+        // At the cap and one past it, behind a leading vertical tab.
+        let numbers = |n: usize| format!("\u{b}[{}0]", "0,".repeat(n - 1));
+        let room = MAX_REQUEST_JSON_VALUES - 100;
+        assert_eq!(
+            check_tool_call_arguments(100, [&call(&numbers(room - 1))]),
+            Ok(MAX_REQUEST_JSON_VALUES)
+        );
+        assert_eq!(
+            check_tool_call_arguments(100, [&call(&numbers(room))]),
+            Err(SubsetError::ArgumentsTooManyValues)
+        );
+        // A string decoded once more is stripped as well.
+        let wrapped = serde_json::to_string("\u{b}[0,0]").unwrap();
+        assert_eq!(
+            check_tool_call_arguments(10, [&call(&format!("\u{b}{wrapped}"))]),
+            Ok(14)
+        );
+        // Whitespace inside the text is not stripped: still not JSON.
+        assert_eq!(check_tool_call_arguments(10, [&call("[0,\u{b}0]")]), Ok(10));
+    }
+
+    /// A text is refused for its depth exactly where the node's decoder
+    /// refuses it: a value of any kind inside [`MAX_ENCODED_JSON_DEPTH`]
+    /// arrays or objects, not only another array or object.
+    #[test]
+    fn string_arguments_are_as_deep_as_the_decoder_reads() {
+        let call = |text: &str| serde_json::json!({"arguments": text});
+        let arrays = |n: usize, inner: &str| format!("{}{inner}{}", "[".repeat(n), "]".repeat(n));
+        let objects = |n: usize, inner: &str| {
+            format!("{}{inner}{}", r#"{"k":"#.repeat(n - 1) + "{", "}".repeat(n))
+        };
+        let d = MAX_ENCODED_JSON_DEPTH;
+        let cases = [
+            (arrays(d, ""), true),
+            (arrays(d + 1, ""), false),
+            (arrays(d - 1, "0"), true),
+            (arrays(d, "0"), false),
+            (arrays(d, "NaN"), false),
+            (arrays(d, "\"s\""), false),
+            (arrays(d - 1, "{}"), true),
+            (arrays(d - 1, r#"{"k":0}"#), false),
+            (objects(d, ""), true),
+            (objects(d, r#""k":0"#), false),
+            (objects(d - 1, r#""k":0"#), true),
+        ];
+        for (text, accepted) in &cases {
+            let decoded = crate::py_json::parse_python_lenient(text);
+            assert_eq!(
+                decoded.is_ok(),
+                *accepted,
+                "the decoder's verdict: {decoded:?}"
+            );
+            assert_eq!(
+                decoded.as_ref().err().is_some_and(|e| e.is_too_deep()),
+                !accepted
+            );
+            let counted = check_tool_call_arguments(0, [&call(text)]);
+            if *accepted {
+                assert!(counted.is_ok(), "{counted:?}");
+            } else {
+                assert_eq!(counted, Err(SubsetError::ArgumentsTooDeep));
+            }
+        }
+        // A body is still held to the containers it opens: a scalar inside
+        // the deepest arrays it may open is within it.
+        assert_eq!(
+            check_request_json(arrays(MAX_REQUEST_JSON_DEPTH, "0").as_bytes()).map(|s| s.depth),
+            Ok(MAX_REQUEST_JSON_DEPTH)
         );
     }
 

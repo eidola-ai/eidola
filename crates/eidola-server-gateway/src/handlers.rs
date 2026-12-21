@@ -746,7 +746,8 @@ pub(crate) async fn check_presented_spends(
 ///
 /// Called after the nullifiers are recorded, so a refusal here is charged the
 /// request fee ([`refuse_paid`]). `resolution` is the request's `model`,
-/// resolved at the edge (`Catalog::resolve`).
+/// resolved at the edge (`Catalog::resolve`); a malformed reference never
+/// gets here ([`refuse_malformed_model`]).
 fn validate_request(
     hold: u128,
     request: &ChatCompletionRequest,
@@ -857,7 +858,7 @@ fn check_hold_equals_worst_case(
     request_body = ChatCompletionRequest,
     responses(
         (status = 200, description = "The answer, as server-sent events written in fixed-size frames on a fixed tick: `ChatCompletionChunk` events, then an `EidolaStreamMetadata` event carrying the privacy and verification metadata and the refunds, then `[DONE]`. A stream that ended early (its engine failed, its client stopped reading, it reached the gateway's deadline, or the gateway ended it to shut down) carries the metadata event, charged for what was generated, and no `[DONE]`", content_type = "text/event-stream", body = ChatCompletionChunk),
-        (status = 400, description = "Invalid request; a member the request type does not name, at any depth; a request outside what a node serves (an image part, a `tool_choice` other than `auto` or `none`, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a request that does not set `stream` to true (every chat answer is a stream), a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a completion ceiling past the model's `max_output_tokens`, a `cached_prefix` without a `cache_key` or with no cached token, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
+        (status = 400, description = "Invalid request; a member the request type does not name, at any depth; a request outside what a node serves (an image part, a `tool_choice` other than `auto` or `none`, a tool with `strict: true`, stop sequences, sampling or a continuation past their bounds) or, for a model that resolves, a conversation its prompt format does not render; a request that does not set `stream` to true (every chat answer is a stream), a malformed model reference (`invalid_model_reference`: not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`), a `cached_prefix` without a `cache_key` or with no cached token, a malformed refund recovery key, more than two credentials, one credential presented twice, a share of zero, or a credential in a header (refused before any credential is spent); or, after the credentials are spent and charged only the request fee (each share's remainder refunded, in input order): a hold above the worst-case cost, a completion ceiling past the model's `max_output_tokens`, a `cached_prefix` to a model that sells no cached prompt rate or declaring a prompt longer than its context window", body = ErrorResponse),
         (status = 401, description = "Authentication failed", body = ErrorResponse),
         (status = 402, description = "A hold below the worst-case cost (charged the request fee, or the whole hold where it is smaller)", body = ErrorResponse),
         (status = 404, description = "The model reference names no model (`model_not_found`); charged the request fee", body = ErrorResponse),
@@ -876,9 +877,10 @@ pub async fn chat_completions(
     // The model reference is resolved to a weights hash here, at the edge:
     // the request is rewritten to name the hash, so routing, the node,
     // billing, logs and telemetry see only the hash, never the tag the
-    // client sent. A reference that does not resolve is refused after the
-    // credential is spent, charged the request fee, like every validation
-    // refusal.
+    // client sent. A malformed reference is refused before anything is
+    // spent; a well-formed one that names no served model is refused after
+    // the credential is spent, charged the request fee, like every
+    // validation refusal.
     let resolution = state.catalog.resolve(&validated.request().model);
     if let Ok(resolved) = &resolution {
         validated.resolve_model(&resolved.model.sha256);
@@ -903,6 +905,7 @@ pub async fn chat_completions(
     // nothing a client can make fail cheaply may come after it.
     let presented = refuse_unstreamed(validated.request())
         .and_then(|()| crate::auth::refuse_header_credentials(&headers))
+        .and_then(|()| refuse_malformed_model(resolution.as_ref().err().copied()))
         .and_then(|()| refuse_unserved(&mut validated, resolution.as_ref().ok()))
         .and_then(|()| crate::auth::presented_spends(validated.request().credentials()));
     let result = match presented {
@@ -913,8 +916,8 @@ pub async fn chat_completions(
     // An `Ok` from the phases can still be an error *response* — a
     // refund-bearing 4xx/5xx built after the credential was spent — so
     // the status label reads the response, not the `Result`. `rejected`
-    // is the pre-flight refusals (invalid or duplicate credential,
-    // unknown model, insufficient charge). A streaming request counts
+    // is the pre-flight refusals (a request refused from its body alone, an
+    // invalid or duplicate credential). A streaming request counts
     // `ok` once the SSE response opens; how the stream itself ends is
     // `CHAT_STREAM_OUTCOME`'s job. `reason` is the refusal's fixed class.
     let (status, reason) = match &result {
@@ -958,11 +961,25 @@ fn refuse_unstreamed(request: &ChatCompletionRequest) -> Result<(), ServerError>
     })
 }
 
+/// Refuse, before anything is spent, a `model` that is not a reference at
+/// all (not `tag`, `tag@sha256:<hex>` or `sha256:<hex>`): its shape is the
+/// body's alone, like any other member's. A well-formed reference that names
+/// no model, or a retired one, is refused after the spend, charged the
+/// request fee ([`validate_request`]).
+fn refuse_malformed_model(
+    unresolved: Option<crate::models::ModelRefError>,
+) -> Result<(), ServerError> {
+    match unresolved {
+        Some(e @ crate::models::ModelRefError::Malformed) => Err(ServerError::ModelReference(e)),
+        _ => Ok(()),
+    }
+}
+
 /// Refuse, before anything is spent, a request no node serving its model
 /// would answer: one outside the node's accepted subset, or, for a model that
 /// resolved, a conversation its prompt format does not render (both by the
-/// node's own rules, `engine_router::subset`). A model that did not resolve is
-/// refused after the spend, as before, charged the request fee.
+/// node's own rules, `engine_router::subset`). A well-formed reference that
+/// did not resolve is refused after the spend, charged the request fee.
 fn refuse_unserved(
     validated: &mut ValidatedRequest,
     resolved: Option<&ResolvedModel>,
@@ -2755,6 +2772,100 @@ pub(crate) mod tests {
         assert!(
             matches!(served, ServerError::Unauthorized { .. }),
             "a request a node serves reaches its credential's checks: {served:?}"
+        );
+    }
+
+    /// **A malformed model reference is refused before any spend**, ahead of
+    /// every check of its credentials (here a credential that would itself be
+    /// refused), as `invalid_model_reference`. A well-formed reference that
+    /// names no model still reaches the credential's checks, to be refused
+    /// after the spend and charged the request fee. So do the structural
+    /// `cached_prefix` refusals: they are the node's subset, refused first.
+    #[tokio::test]
+    async fn a_malformed_model_reference_is_refused_before_any_spend() {
+        let state = crate::AppState::new(
+            crate::backend::Catalog::new(None).unwrap(),
+            None,
+            crate::db::create_pool(
+                "postgres://nobody@127.0.0.1:1/none?sslmode=verify-full",
+                None,
+                None,
+                eidola_common::env::DEFAULT_DATABASE_POOL_SIZE,
+            )
+            .unwrap(),
+            [0u8; 32],
+            std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new())),
+            None,
+            None,
+        );
+        let ask = |model: &str, extra: &str| {
+            let body = format!(
+                r#"{{"model":{},"messages":[{{"role":"user","content":"hi"}}],"stream":true{extra},"credentials":[{{"token":"not-a-token","refund_key":"{}"}}]}}"#,
+                serde_json::to_string(model).unwrap(),
+                "0".repeat(64)
+            );
+            ChatRequest(
+                ValidatedRequest::from_bytes(axum::body::Bytes::from(body)).unwrap(),
+                BodyPermit(None),
+            )
+        };
+        let answer = |model: &str, extra: &str| {
+            chat_completions(
+                State(state.clone()),
+                axum::http::HeaderMap::new(),
+                ask(model, extra),
+            )
+        };
+        let hex = "a".repeat(64);
+        for malformed in [
+            String::new(),
+            "bad@ref".to_string(),
+            "m@sha256:".to_string(),
+            format!("sha256:{}", "A".repeat(64)),
+            format!("sha256:{}", &hex[1..]),
+            format!("m@sha256:{hex}0"),
+        ] {
+            let refused = answer(&malformed, "").await.unwrap_err();
+            assert!(
+                matches!(
+                    refused,
+                    ServerError::ModelReference(crate::models::ModelRefError::Malformed)
+                ),
+                "{malformed:?}: {refused:?}"
+            );
+            assert_eq!(refused.status_code(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(refused.label(), "invalid_model_reference");
+        }
+        // Well-formed and unknown: on to the credentials, to be paid for.
+        for unknown in [
+            "m".to_string(),
+            format!("sha256:{hex}"),
+            format!("m@sha256:{hex}"),
+        ] {
+            let reached = answer(&unknown, "").await.unwrap_err();
+            assert!(
+                matches!(reached, ServerError::Unauthorized { .. }),
+                "{unknown:?} reaches its credential's checks: {reached:?}"
+            );
+        }
+        // A declared cached prefix without its key, or with no cached token,
+        // is refused before any spend too.
+        let key = format!(r#","cache_key":"{}""#, "A".repeat(43));
+        for undeclarable in [
+            r#","cached_prefix":{"cached_tokens":1,"new_tokens":1}"#.to_string(),
+            format!(r#"{key},"cached_prefix":{{"cached_tokens":0,"new_tokens":1}}"#),
+        ] {
+            let refused = answer("m", &undeclarable).await.unwrap_err();
+            assert!(
+                matches!(refused, ServerError::BadRequest { .. }),
+                "{undeclarable}: {refused:?}"
+            );
+        }
+        let declared = format!(r#"{key},"cached_prefix":{{"cached_tokens":1,"new_tokens":1}}"#);
+        let reached = answer("m", &declared).await.unwrap_err();
+        assert!(
+            matches!(reached, ServerError::Unauthorized { .. }),
+            "a well-formed declaration reaches its credential's checks: {reached:?}"
         );
     }
 
