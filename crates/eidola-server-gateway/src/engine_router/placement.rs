@@ -58,17 +58,19 @@ pub enum Skipped {
     UnpinnedDeployment,
     InvalidUrl,
     Duplicate,
+    ClientError,
 }
 
 impl Skipped {
     /// Every reason, in the order the `engine.placement.rows` gauge reports
     /// them after `usable`.
-    pub const ALL: [Skipped; 5] = [
+    pub const ALL: [Skipped; 6] = [
         Skipped::Disabled,
         Skipped::UnpinnedModel,
         Skipped::UnpinnedDeployment,
         Skipped::InvalidUrl,
         Skipped::Duplicate,
+        Skipped::ClientError,
     ];
 
     /// The reason's metric label.
@@ -79,6 +81,7 @@ impl Skipped {
             Skipped::UnpinnedDeployment => "unpinned_deployment",
             Skipped::InvalidUrl => "invalid_url",
             Skipped::Duplicate => "duplicate",
+            Skipped::ClientError => "client_error",
         }
     }
 
@@ -92,6 +95,7 @@ impl Skipped {
             }
             Skipped::InvalidUrl => "its base URL is not a plain https URL",
             Skipped::Duplicate => "another row already places the model at that URL",
+            Skipped::ClientError => "could not build the upstream client",
         }
     }
 }
@@ -106,7 +110,7 @@ pub struct SkippedRow {
     pub reason: Skipped,
 }
 
-/// The usable rows, per model, in the order given; and every row skipped,
+/// The candidate rows per model, in the order given, and every row skipped
 /// with its reason. `accepted(model)` is the set of config hashes this build
 /// pins for the model, `None` when it pins no such model.
 pub fn admissible<'a>(
@@ -180,9 +184,9 @@ impl PlacementReport {
     /// skipped, and every pinned model's id. Returns what changed since the
     /// last one. Bounded by the table's row limit, since it keeps only the
     /// last refresh.
-    pub fn update<'a>(
+    pub fn update<'a, T>(
         &mut self,
-        usable: &BTreeMap<String, Vec<Placement>>,
+        usable: &BTreeMap<String, Vec<T>>,
         skipped: &[SkippedRow],
         pinned: impl Iterator<Item = &'a String>,
     ) -> PlacementChanges {
@@ -361,6 +365,7 @@ mod tests {
                 ("unpinned_deployment", 1),
                 ("invalid_url", 0),
                 ("duplicate", 0),
+                ("client_error", 0),
             ]
         );
     }

@@ -51,7 +51,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
@@ -355,7 +355,9 @@ pub struct Upstream {
     client: reqwest::Client,
     in_flight: AtomicUsize,
     breaker: std::sync::Mutex<Breaker>,
-    probing: AtomicBool,
+    /// Held for one probe. Cancellation releases the slot even if the
+    /// future never runs to completion.
+    probing: tokio::sync::Mutex<()>,
     /// What its log lines are labelled by, besides the model.
     labels: NodeLabels,
     /// The node's `instance_id` as its last passing probe read it: a new one
@@ -379,7 +381,7 @@ impl Upstream {
             client,
             in_flight: AtomicUsize::new(0),
             breaker: std::sync::Mutex::new(Breaker::new()),
-            probing: AtomicBool::new(false),
+            probing: tokio::sync::Mutex::new(()),
             instance: std::sync::Mutex::new(None),
             probe_failure: std::sync::Mutex::new(None),
         }
@@ -595,39 +597,15 @@ impl EngineRouter {
     /// again. Rows by reason are the `engine.placement.rows` gauge.
     pub async fn apply_placement(&self, rows: &[EnginePlacementRow]) {
         let mut report = self.inner.placement.lock().await;
-        let (usable, skipped) = placement::admissible(rows, |model| {
+        let (candidates, mut skipped) = placement::admissible(rows, |model| {
             self.inner
                 .models
                 .get(model)
                 .map(|m| m.deployments.as_slice())
         });
-        let changes = report.update(&usable, &skipped, self.inner.models.keys());
-        *self
-            .inner
-            .placement_rows
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = report.rows();
-        for row in changes.newly_skipped {
-            warn!(
-                model = %operator_text(&row.model),
-                deployment = %operator_text(&row.deployment),
-                reason = row.reason.label(),
-                "engine placement: row not used: {}",
-                row.reason.reason()
-            );
-        }
-        for model in changes.newly_unplaced {
-            error!(
-                model = %model,
-                "engine placement: no usable row for a pinned model; every request for it is refused"
-            );
-        }
-        for model in changes.placed_again {
-            info!(model = %model, "engine placement: pinned model has a usable row again");
-        }
         let current = self.inner.upstreams.load_full();
         let mut next: BTreeMap<String, Vec<Arc<Upstream>>> = BTreeMap::new();
-        for (model_id, placements) in usable {
+        for (model_id, placements) in candidates {
             let model = &self.inner.models[&model_id];
             let mut list = Vec::with_capacity(placements.len());
             for placement in placements {
@@ -657,21 +635,56 @@ impl EngineRouter {
                         let label = model.deployment_label(&placement.deployment);
                         list.push(Arc::new(Upstream::new(placement, label, client)));
                     }
-                    Err(e) => warn!(
-                        model = %model_id,
-                        upstream = %placement.base_url,
-                        "engine placement: no client for upstream: {e}"
-                    ),
+                    Err(e) => {
+                        tracing::debug!(
+                            model = %model_id,
+                            upstream = %placement.base_url,
+                            "engine placement: no client for upstream: {e}"
+                        );
+                        skipped.push(placement::SkippedRow {
+                            model: model_id.clone(),
+                            deployment: placement.deployment,
+                            reason: placement::Skipped::ClientError,
+                        });
+                    }
                 }
             }
             next.insert(model_id, list);
+        }
+
+        // Count clients in the completed snapshot. Cancelling a refresh
+        // during client construction leaves the previous report intact.
+        let changes = report.update(&next, &skipped, self.inner.models.keys());
+        *self
+            .inner
+            .placement_rows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = report.rows();
+        for row in changes.newly_skipped {
+            warn!(
+                model = %operator_text(&row.model),
+                deployment = %operator_text(&row.deployment),
+                reason = row.reason.label(),
+                "engine placement: row not used: {}",
+                row.reason.reason()
+            );
+        }
+        for model in changes.newly_unplaced {
+            error!(
+                model = %model,
+                "engine placement: no usable row for a pinned model; every request for it is refused"
+            );
+        }
+        for model in changes.placed_again {
+            info!(model = %model, "engine placement: pinned model has a usable row again");
         }
         self.inner.upstreams.store(Arc::new(next));
     }
 
     /// The last placement refresh's rows by `reason` (`usable`, `disabled`,
-    /// `unpinned_model`, `unpinned_deployment`, `invalid_url`, `duplicate`),
-    /// for the `engine.placement.rows` gauge; empty before the first.
+    /// `unpinned_model`, `unpinned_deployment`, `invalid_url`, `duplicate`,
+    /// `client_error`) for the `engine.placement.rows` gauge. A usable row
+    /// has a client and may still be waiting for a passing probe.
     pub fn placement_rows(&self) -> Vec<(&'static str, u64)> {
         self.inner
             .placement_rows
@@ -726,23 +739,28 @@ impl EngineRouter {
         for (model_id, list) in snapshot.iter() {
             let model = &self.inner.models[model_id];
             for upstream in list {
-                if upstream.breaker().probe_due(now)
-                    && !upstream.probing.swap(true, Ordering::AcqRel)
+                if let Ok(slot) = upstream.probing.try_lock()
+                    && upstream.breaker().probe_due(now)
                 {
-                    probes.push(self.probe_and_record(model, upstream.clone()));
+                    probes.push(self.probe_and_record(model, upstream, slot));
                 }
             }
         }
         futures_util::future::join_all(probes).await;
     }
 
-    async fn probe_and_record(&self, model: &EngineModel, upstream: Arc<Upstream>) {
+    async fn probe_and_record(
+        &self,
+        model: &EngineModel,
+        upstream: &Upstream,
+        _slot: tokio::sync::MutexGuard<'_, ()>,
+    ) {
         // Noted before the probe is sent: a result that comes back after the
         // breaker opened again is about an upstream from before that.
         let begun = upstream.breaker().opened();
         let outcome = match tokio::time::timeout(
             self.inner.config.probe_timeout,
-            self.probe(model, &upstream),
+            self.probe(model, upstream),
         )
         .await
         {
@@ -785,7 +803,6 @@ impl EngineRouter {
             ),
             Err(_) => {}
         }
-        upstream.probing.store(false, Ordering::Release);
     }
 
     /// `/healthz` answers `ok`, and `/v1/engine/info` reports the pinned model
@@ -801,10 +818,9 @@ impl EngineRouter {
             .await
             .map_err(|e| format!("unreachable: {}", error_chain(&e)))?;
         let status = health.status();
-        let body = health
-            .bytes()
+        let body = read_small_body(health)
             .await
-            .map_err(|e| format!("health body: {}", error_chain(&e)))?;
+            .map_err(|e| format!("health body: {e}"))?;
         // A node pads its body to a size bucket; a development node answers
         // `ok; weights-storage=dev-writable`.
         if !status.is_success() || unpadded(&body) != model.expected_health() {
@@ -821,10 +837,11 @@ impl EngineRouter {
         if !response.status().is_success() {
             return Err(format!("engine info refused ({})", response.status()));
         }
-        let info: serde_json::Value = response
-            .json()
+        let body = read_small_body(response)
             .await
-            .map_err(|_| "engine info unreadable".to_string())?;
+            .map_err(|e| format!("engine info body: {e}"))?;
+        let info: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| "engine info unreadable".to_string())?;
         let member = |name: &str| {
             info.get(name)
                 .and_then(serde_json::Value::as_str)
@@ -1114,31 +1131,33 @@ impl EngineRouter {
     }
 }
 
-/// The most of an engine's error body the router reads. A node's error body
-/// is a short JSON error padded to its size bucket, the smallest of which is
-/// `stream_shape::MIN_BODY_BUCKET` (4 KiB); a body past this is not one.
-const MAX_ERROR_BODY_BYTES: usize = 64 << 10;
+/// Probe and error replies are small, padded to a size bucket starting
+/// at 4 KiB. Cap the bytes including padding, even without Content-Length.
+/// Callers bound the whole probe or the error body read with a timeout.
+const MAX_SMALL_BODY_BYTES: usize = 64 << 10;
+
+async fn read_small_body(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| error_chain(&e))? {
+        if chunk.len() > MAX_SMALL_BODY_BYTES - body.len() {
+            return Err("response exceeds the size limit".to_string());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
 
 /// The body of an engine's non-2xx answer, read whole within `limit` and at
-/// most [`MAX_ERROR_BODY_BYTES`]; `None` when it is not (it stalled, its
+/// most [`MAX_SMALL_BODY_BYTES`]; `None` when it is not (it stalled, its
 /// connection broke, or it ran past the cap). The node writes its error body
 /// at once, so `limit` (the idle bound of a stream) is only reached by a
 /// node or a path that has stopped; without it a stalled body would hold the
 /// request, and its upstream's admission, to the request's deadline.
-async fn read_error_body(mut response: reqwest::Response, limit: Duration) -> Option<Vec<u8>> {
-    tokio::time::timeout(limit, async move {
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await.ok()? {
-            if body.len() + chunk.len() > MAX_ERROR_BODY_BYTES {
-                return None;
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Some(body)
-    })
-    .await
-    .ok()
-    .flatten()
+async fn read_error_body(response: reqwest::Response, limit: Duration) -> Option<Vec<u8>> {
+    tokio::time::timeout(limit, read_small_body(response))
+        .await
+        .ok()?
+        .ok()
 }
 
 /// Completes once `upstream`'s breaker has opened since it had opened

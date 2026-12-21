@@ -229,7 +229,7 @@ struct Identity {
     model: &'static str,
     weights: &'static str,
     storage: &'static str,
-    health: &'static str,
+    health: String,
     measurement: [u8; 48],
     host_data: [u8; 32],
     gpus: u32,
@@ -245,7 +245,7 @@ impl Identity {
             model,
             weights,
             storage: "verified-readonly",
-            health: "ok",
+            health: "ok".into(),
             measurement,
             host_data: [0; 32],
             gpus: 0,
@@ -259,7 +259,7 @@ async fn engine(identity: Identity) -> Engine {
         model: identity.model.into(),
         weights: identity.weights.into(),
         storage: identity.storage.into(),
-        health: identity.health.into(),
+        health: identity.health,
         mode: Mutex::new(Mode::Serve),
         healthy: AtomicBool::new(true),
         chats: Mutex::new(Vec::new()),
@@ -1215,7 +1215,7 @@ async fn a_misregistered_engine_never_takes_traffic() {
     })
     .await;
     let dev_health = engine(Identity {
-        health: "ok; weights-storage=dev-writable",
+        health: "ok; weights-storage=dev-writable".into(),
         ..Identity::of(MODEL_A)
     })
     .await;
@@ -1550,6 +1550,86 @@ async fn pooled_connections_are_attested_once() {
     }
     assert_eq!(a.chats().len(), 5);
     assert_eq!(a.shim.as_ref().unwrap().attestations(), 1);
+}
+
+#[tokio::test]
+async fn cancelling_a_probe_allows_the_next_refresh_to_retry() {
+    let a = engine(Identity::of(MODEL_A)).await;
+    let router = router_for(&[&a], models());
+    router
+        .apply_placement(&[a.row(MODEL_A, DEPLOYMENT_A)])
+        .await;
+
+    // The engine cannot respond until this current-thread task yields. A
+    // concurrent refresh must skip the busy upstream, then cancellation
+    // must free it without recording a breaker failure or waiting for backoff.
+    let mut first = Box::pin(router.probe_due());
+    assert!(futures_util::poll!(&mut first).is_pending());
+    assert!(futures_util::poll!(Box::pin(router.probe_due())).is_ready());
+    drop(first);
+    assert!(!router.serving(MODEL_A));
+    router.probe_due().await;
+    assert!(router.serving(MODEL_A));
+}
+
+#[tokio::test]
+async fn oversized_probe_bodies_cannot_verify_an_upstream() {
+    // Both responses would pass their content checks. Spaces are valid
+    // health padding and the optional instance_id never determines trust.
+    let health = engine(Identity {
+        health: format!("ok{}", " ".repeat(MAX_SMALL_BODY_BYTES)),
+        ..Identity::of(MODEL_A)
+    })
+    .await;
+    let info = engine(Identity::of(MODEL_B)).await;
+    info.set_instance(Some(serde_json::json!("x".repeat(MAX_SMALL_BODY_BYTES))));
+    let router = router_for(&[&health, &info], models());
+    router
+        .apply_placement(&[
+            health.row(MODEL_A, DEPLOYMENT_A),
+            info.row(MODEL_B, DEPLOYMENT_B),
+        ])
+        .await;
+    router.probe_due().await;
+    for (model, node) in [(MODEL_A, health), (MODEL_B, info)] {
+        assert!(!router.serving(model));
+        let upstream = upstream(&router, model, &node.base_url);
+        let failure = upstream.probe_failure.lock().unwrap();
+        assert!(
+            failure.as_ref().unwrap().contains("size limit"),
+            "{failure:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn placement_counts_only_rows_with_clients_and_recovers_on_retry() {
+    let a = engine(Identity::of(MODEL_A)).await;
+    let mut router = router_for(&[&a], models());
+    let inner = Arc::get_mut(&mut router.inner).unwrap();
+    let factory = inner.factory.clone();
+    let attempts = AtomicUsize::new(0);
+    inner.factory = Arc::new(move |spec| match attempts.fetch_add(1, Ordering::Relaxed) {
+        0 => Box::pin(std::future::pending()),
+        1 => Box::pin(async { Err("client unavailable".into()) }),
+        _ => factory(spec),
+    });
+    let rows = [a.row(MODEL_A, DEPLOYMENT_A)];
+    // A cancelled build must not publish a partial report.
+    assert!(futures_util::poll!(Box::pin(router.apply_placement(&rows))).is_pending());
+    assert!(router.placement_rows().is_empty());
+
+    router.apply_placement(&rows).await;
+    assert!(router.placement_rows().contains(&("usable", 0)));
+    assert!(router.placement_rows().contains(&("client_error", 1)));
+    assert!(router.upstream_states().contains(&(MODEL_A.into(), 0, 0)));
+
+    router.apply_placement(&rows).await;
+    assert!(router.placement_rows().contains(&("usable", 1)));
+    assert!(router.placement_rows().contains(&("client_error", 0)));
+    assert!(router.upstream_states().contains(&(MODEL_A.into(), 0, 1)));
+    router.probe_due().await;
+    assert!(router.upstream_states().contains(&(MODEL_A.into(), 1, 0)));
 }
 
 /// Re-reading placement keeps a known upstream (its client, connections and
@@ -3122,7 +3202,7 @@ async fn local_cpu_wiring_attests_and_checks_the_catalog_weights() {
         model: pinned.id(),
         weights: pinned.weights().sha256,
         storage: "dev-writable",
-        health: "ok; weights-storage=dev-writable",
+        health: "ok; weights-storage=dev-writable".into(),
         measurement: [0x31; 48],
         host_data: [0x42; 32],
         gpus: 0,
@@ -3144,7 +3224,7 @@ async fn local_cpu_wiring_attests_and_checks_the_catalog_weights() {
     })
     .await;
     let wrong_health = engine(Identity {
-        health: "ok",
+        health: "ok".into(),
         ..identity()
     })
     .await;
