@@ -10231,7 +10231,7 @@ fn a_turn_on_another_backend_is_sent_no_reasoning_setting() {
 fn every_round_of_a_continued_answer_carries_its_reasoning_setting() {
     run(|| {
         let (mock, core, _dir) = setup(MockConfig {
-            declared_architecture: Some("Qwen38Dense27B"),
+            declared_architecture: Some("MimoV26Flash"),
             ..ladder_config(
                 ChatBehavior::LongAnswer {
                     requests: 3,
@@ -10291,7 +10291,7 @@ fn a_continuation_sends_the_setting_unless_it_would_turn_off_the_reasoning_it_co
         ] {
             let (mock, core, _dir) = setup(MockConfig {
                 chat: ChatBehavior::ContinueAfterLength { cut, again: false },
-                declared_architecture: Some("Qwen38Dense27B"),
+                declared_architecture: Some("MimoV26Flash"),
                 ..MockConfig::default()
             });
             with_account(&core);
@@ -18667,6 +18667,517 @@ fn tiered_turns_and_refused_prefix_retries_hold_the_public_request_price() {
             let model = models.iter().find(|m| m.id == MODEL).unwrap();
             assert_eq!(model.prompt_tiers.len(), 2);
             assert_eq!(model.prompt_tiers[1].completion_credits_per_token, 16.0);
+        });
+    }
+}
+
+// ===========================================================================
+// Prompt-format preflight before local spend holds
+// ===========================================================================
+
+struct StaticTool {
+    name: &'static str,
+    output: &'static str,
+}
+
+impl eidola_app_core::tools::Tool for StaticTool {
+    fn name(&self) -> &str {
+        self.name
+    }
+
+    fn description(&self) -> &str {
+        "Test tool."
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+
+    fn call<'a>(
+        &'a self,
+        _args: serde_json::Value,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<String, eidola_app_core::tools::ToolError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        let out = self.output.to_string();
+        Box::pin(async move { Ok(out) })
+    }
+}
+
+/// On a known Eidola prompt format, invalid projected prompts (content,
+/// effective tools, assistant-ending turns) are refused before any local spend
+/// hold, issuance, or chat request — for both blocking and streaming doors —
+/// with privacy-safe diagnostics and clean wallet/bus state.
+#[test]
+fn a_known_prompt_format_refuses_invalid_prompts_before_any_spend_hold() {
+    for streaming in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::OkEitherTransport,
+                declared_architecture: Some("DeepSeekV41Flash"),
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            let mut rx = core.subscribe_changes();
+            let secret = "SECRET_USER_CANARY_42";
+            let prompt = format!("{secret} <\u{ff5c}deepseek_image\u{ff5c}>");
+            let err = if streaming {
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                core.runtime()
+                    .block_on(core.chat_stream(prompt, MODEL.into(), None, tx))
+                    .expect_err("image placeholder must be refused pre-spend")
+            } else {
+                core.runtime()
+                    .block_on(core.chat(prompt, MODEL.into(), None))
+                    .expect_err("image placeholder must be refused pre-spend")
+            };
+            assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+            assert!(err.to_string().contains("messages[1].content"), "{err}");
+            assert!(
+                !err.to_string().contains(secret),
+                "refusal must not quote prompt text: {err}"
+            );
+            assert_eq!(mock.chat_hits(), 0, "no completion sent");
+            assert_eq!(mock.issuance_requests(), 0, "no issuance triggered");
+            assert!(spending_credentials(&core).is_empty(), "no spend hold");
+            assert!(active_balances(&core).is_empty(), "wallet untouched");
+
+            let space = only_space(&core);
+            let changes = drain(&mut rx);
+            assert!(changes.contains(&Change::Space(space.clone())));
+            assert!(changes.contains(&Change::SpaceIndex));
+            assert!(
+                !changes.iter().any(|c| matches!(c, Change::Wallet(_))),
+                "no wallet change on pre-spend refusal: {changes:?}"
+            );
+            assert!(
+                !changes.iter().any(|c| matches!(c, Change::Account(_))),
+                "no account change on pre-spend refusal: {changes:?}"
+            );
+            let actions = core
+                .runtime()
+                .block_on(core.test_space_actions(space))
+                .expect("actions");
+            assert!(
+                actions.iter().all(|a| a.action_type != "inference"),
+                "no inference persisted: {actions:?}"
+            );
+        });
+    }
+
+    // Invalid effective tool schema is also refused pre-spend without quoting
+    // the tool name.
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkEitherTransport,
+            declared_architecture: Some("DeepSeekV41Flash"),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.register_tool(std::sync::Arc::new(StaticTool {
+            name: "a::b::SECRET_TOOL_CANARY",
+            output: "ok",
+        }))
+        .expect("register tool");
+        let err = core
+            .runtime()
+            .block_on(core.chat("hello".into(), MODEL.into(), None))
+            .expect_err("double-namespaced tool refused on DeepSeek");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        assert!(err.to_string().contains("tools[0]"), "{err}");
+        assert!(!err.to_string().contains("SECRET_TOOL_CANARY"), "{err}");
+        assert_eq!(mock.chat_hits(), 0);
+        assert_eq!(mock.issuance_requests(), 0);
+        assert!(spending_credentials(&core).is_empty());
+    });
+
+    // DeepSeek-V4.1 refuses a projected conversation ending on `assistant`
+    // (an agent asked to respond to its own post in a 2-party linear space).
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            declared_architecture: Some("DeepSeekV41Flash"),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let first = turn(&core, "Hello.", None, None);
+        let agent = agent_of(&core, &first.space_id);
+        let own_post = first.response_action_id.expect("agent inference");
+        let hits_before = mock.chat_hits();
+        let issuances_before = mock.issuance_requests();
+        let balances_before = active_balances(&core);
+
+        let (tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
+        let err = core
+            .runtime()
+            .block_on(core.respond_stream_as(first.space_id.clone(), agent, own_post, tx))
+            .expect_err("DeepSeek refuses assistant-ending conversation");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        assert!(err.to_string().contains("messages"), "{err}");
+        assert_eq!(mock.chat_hits(), hits_before, "no completion sent");
+        assert_eq!(mock.issuance_requests(), issuances_before);
+        assert!(spending_credentials(&core).is_empty());
+        assert_eq!(active_balances(&core), balances_before);
+        assert!(delta_rx.try_recv().is_err(), "no deltas streamed");
+    });
+
+    // Chore/utility path (`utility_completion` via router) also refuses before
+    // any spend hold on a known prompt format and degrades cleanly.
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkEitherTransport,
+            declared_architecture: Some("DeepSeekV41Flash"),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let space = core
+            .runtime()
+            .block_on(core.create_space(None))
+            .expect("space")
+            .id;
+        add_model_agent(&core, &space, "Ada", "all");
+        add_model_agent(&core, &space, "Grace", "all");
+        core.runtime()
+            .block_on(core.set_space_router_model(space.clone(), Some(MODEL.into())))
+            .expect("router model");
+        let posted = core
+            .runtime()
+            .block_on(core.post_reply(
+                "SECRET_ROUTER_CANARY <\u{ff5c}deepseek_image\u{ff5c}>".into(),
+                Some(space.clone()),
+                None,
+            ))
+            .expect("post");
+        let plan = core
+            .runtime()
+            .block_on(core.plan_notifications(space, posted.action_id))
+            .expect("router degrades cleanly on preflight refusal");
+        assert!(
+            matches!(plan, eidola_app_core::NotificationPlan::Turns(ref t) if t.len() >= 2),
+            "expected mechanical fallback plan, got {plan:?}"
+        );
+        assert_eq!(mock.chat_hits(), 0, "router sent no completion");
+        assert_eq!(mock.issuance_requests(), 0, "router triggered no issuance");
+        assert!(spending_credentials(&core).is_empty());
+    });
+}
+
+/// Non-regression counterexamples: a user message anywhere suffices for
+/// Qwen3.x (including assistant-ending turns), DeepSeek accepts non-JSON
+/// string tool arguments, and unknown or plain routes keep prior wire
+/// behavior untouched.
+#[test]
+fn qwen3_accepts_a_user_anywhere_and_unknown_or_plain_routes_keep_prior_wire_behavior() {
+    // Qwen3.5 and Qwen3.8 accept a conversation ending on `assistant` when a
+    // user query appears earlier in the history.
+    for arch in ["Qwen35Dense2B", "Qwen38Dense27B"] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::OkStreaming,
+                declared_architecture: Some(arch),
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            let first = turn(&core, "Hello.", None, None);
+            let agent = agent_of(&core, &first.space_id);
+            let own_post = first.response_action_id.expect("agent inference");
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            core.runtime()
+                .block_on(core.respond_stream_as(first.space_id, agent, own_post, tx))
+                .unwrap_or_else(|e| panic!("{arch} must accept a user anywhere: {e}"));
+            assert_eq!(mock.chat_hits(), 2);
+            let last_msg = mock.chat_bodies()[1]["messages"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .clone();
+            assert_eq!(last_msg["role"], "assistant");
+        });
+    }
+
+    // DeepSeek-V4.1 allows non-JSON string tool arguments to replay on round 2.
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ToolCallBadArguments,
+            declared_architecture: Some("DeepSeekV41Flash"),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        with_echo_tool(&core);
+        let result = core
+            .runtime()
+            .block_on(core.chat("bad args".into(), MODEL.into(), None))
+            .expect("DeepSeek accepts non-JSON string tool arguments");
+        assert_eq!(result.content, TOOL_FINAL_CONTENT);
+        assert_eq!(mock.chat_hits(), 2);
+        assert!(spending_credentials(&core).is_empty());
+    });
+
+    // Unknown Eidola route (`declared_architecture: None`) preserves prior
+    // wire behavior untouched.
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkEitherTransport,
+            declared_architecture: None,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.runtime()
+            .block_on(core.chat(
+                "hi <\u{ff5c}deepseek_image\u{ff5c}>".into(),
+                MODEL.into(),
+                None,
+            ))
+            .expect("unknown format keeps prior wire behavior");
+        assert_eq!(mock.chat_hits(), 1);
+    });
+
+    // Plain OpenAI route preserves prior wire behavior untouched even if its
+    // mock catalog carries an architecture field.
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkEitherTransport,
+            declared_architecture: Some("DeepSeekV41Flash"),
+            ..MockConfig::default()
+        });
+        external_backend(&core, &mock.base_url);
+        core.runtime()
+            .block_on(core.chat(
+                "hi <\u{ff5c}deepseek_image\u{ff5c}>".into(),
+                "ext-model@ext".into(),
+                None,
+            ))
+            .expect("plain route keeps prior wire behavior");
+        assert_eq!(mock.chat_hits(), 1);
+    });
+}
+
+/// When round 2 of a tool loop projects a prompt its known Eidola format
+/// refuses, preflight refuses before taking round 2's spend hold, leaves
+/// round 1's hold cleanly settled and its trace actions persisted, writes no
+/// bogus inference, and never leaks secret tool data.
+#[test]
+fn a_tool_round_refused_by_a_known_prompt_format_takes_no_second_hold_and_cleans_up() {
+    for streaming in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                chat: ChatBehavior::ToolCallBadArguments,
+                declared_architecture: Some("Qwen35Dense2B"),
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            with_echo_tool(&core);
+            let mut rx = core.subscribe_changes();
+
+            let err = if streaming {
+                let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+                core.runtime()
+                    .block_on(core.chat_stream("bad args".into(), MODEL.into(), None, tx))
+                    .expect_err("Qwen3.5 must refuse non-JSON tool call replay before round 2")
+            } else {
+                core.runtime()
+                    .block_on(core.chat("bad args".into(), MODEL.into(), None))
+                    .expect_err("Qwen3.5 must refuse non-JSON tool call replay before round 2")
+            };
+            assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+            assert!(
+                err.to_string().contains("tool_calls[0].function.arguments"),
+                "{err}"
+            );
+            assert!(
+                !err.to_string().contains("{not json"),
+                "refusal must not quote bad arguments: {err}"
+            );
+            assert_eq!(mock.chat_hits(), 1, "round 2 was never sent");
+            assert!(
+                spending_credentials(&core).is_empty(),
+                "round 1 settled and round 2 took no hold"
+            );
+
+            let space = only_space(&core);
+            let actions = core
+                .runtime()
+                .block_on(core.test_space_actions(space.clone()))
+                .expect("actions");
+            assert!(actions.iter().any(|a| a.action_type == "tool_call"));
+            assert!(actions.iter().any(|a| a.action_type == "tool_result"));
+            assert!(
+                actions.iter().all(|a| a.action_type != "inference"),
+                "no bogus inference after round 2 preflight refusal"
+            );
+            let changes = drain(&mut rx);
+            assert!(changes.contains(&Change::Space(space)));
+            assert!(changes.contains(&Change::Record));
+        });
+    }
+
+    // Streaming tool round whose tool result introduces a forbidden token on
+    // DeepSeek-V4.1 refuses before round 2's spend hold without leaking the
+    // tool result.
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ToolRoundsStreaming(1),
+            declared_architecture: Some("DeepSeekV41Flash"),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.register_tool(std::sync::Arc::new(StaticTool {
+            name: TOOL_NAME,
+            output: "SECRET_TOOL_OUTPUT <\u{ff5c}deepseek_image\u{ff5c}>",
+        }))
+        .expect("register tool");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let err = core
+            .runtime()
+            .block_on(core.chat_stream("call tool".into(), MODEL.into(), None, tx))
+            .expect_err("DeepSeek must refuse image placeholder from tool output");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        assert!(!err.to_string().contains("SECRET_TOOL_OUTPUT"), "{err}");
+        assert_eq!(mock.chat_hits(), 1, "round 2 was never sent");
+        assert!(spending_credentials(&core).is_empty());
+    });
+}
+
+/// Continuing an answer on a known non-MiMo prompt format refuses before any
+/// spend hold: manual continuations (blocking and streaming) release their
+/// regeneration claim without streaming deltas or spending, and
+/// auto-continuation preserves round 1's carried answer cleanly.
+#[test]
+fn a_continuation_on_a_non_mimo_prompt_format_is_refused_before_spending_and_preserves_carried_answers()
+ {
+    // Manual continuation (blocking then streaming) on Qwen3.8.
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::ContinueAfterLength {
+                cut: Cut::Answer,
+                again: false,
+            },
+            declared_architecture: Some("Qwen38Dense27B"),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let first = core
+            .runtime()
+            .block_on(core.chat("Write a lot.".into(), MODEL.into(), None))
+            .expect("first turn succeeds");
+        let cut_id = first.response_action_id.expect("truncated answer");
+        let hits_before = mock.chat_hits();
+        let issuances_before = mock.issuance_requests();
+        let balances_before = active_balances(&core);
+
+        let err = core
+            .runtime()
+            .block_on(core.continue_answer(cut_id.clone()))
+            .expect_err("Qwen3.8 cannot continue a message");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        assert!(err.to_string().contains("continue_final_message"), "{err}");
+        assert_eq!(mock.chat_hits(), hits_before);
+        assert_eq!(mock.issuance_requests(), issuances_before);
+        assert!(spending_credentials(&core).is_empty());
+        assert_eq!(active_balances(&core), balances_before);
+
+        // Immediately repeating via `continue_stream` must see the same
+        // preflight refusal (proving RegenerationGuard was released) and
+        // stream zero deltas.
+        let (tx, mut delta_rx) = tokio::sync::mpsc::unbounded_channel();
+        let err = core
+            .runtime()
+            .block_on(core.continue_stream(cut_id, tx))
+            .expect_err("streaming continuation refused before spend");
+        assert!(matches!(err, AppError::Config { .. }), "{err:?}");
+        assert!(err.to_string().contains("continue_final_message"), "{err}");
+        assert!(delta_rx.try_recv().is_err(), "no deltas before preflight");
+        assert_eq!(mock.chat_hits(), hits_before);
+        assert!(spending_credentials(&core).is_empty());
+        assert_eq!(active_balances(&core), balances_before);
+    });
+
+    // Auto-continuation on Qwen3.8 refuses round 2 pre-spend and writes the
+    // carried round-1 answer cleanly instead of losing it or taking a hold.
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            declared_architecture: Some("Qwen38Dense27B"),
+            ..ladder_config(
+                ChatBehavior::LongAnswer {
+                    requests: 3,
+                    fail_at: None,
+                },
+                131_072,
+            )
+        });
+        with_account(&core);
+        let result = core
+            .runtime()
+            .block_on(core.chat("Tell me everything.".into(), MODEL.into(), None))
+            .expect("carried answer is written cleanly");
+        assert!(result.truncated);
+        assert!(!result.content.is_empty());
+        assert_eq!(
+            mock.chat_hits(),
+            1,
+            "continuation round refused before spend"
+        );
+        assert!(spending_credentials(&core).is_empty());
+    });
+}
+
+/// Retries on a known Eidola prompt format — tool-degrade retry after
+/// withdrawing auto-tools and undeclared resend after a 409 cached-prefix
+/// refusal — re-validate the final projected body cleanly and settle all
+/// holds.
+#[test]
+fn retries_on_a_known_prompt_format_revalidate_effective_tools_and_undeclared_bodies() {
+    // Tool-degrade retry on Qwen3.5.
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::RejectTools,
+            declared_architecture: Some("Qwen35Dense2B"),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let space = branched_eidola_space(&core);
+        let result = core
+            .runtime()
+            .block_on(core.chat("Tell me more.".into(), MODEL.into(), Some(space)))
+            .expect("degrade retry succeeds");
+        assert_eq!(result.content, chat_harness::STREAM_CONTENT);
+        let bodies = mock.chat_bodies();
+        assert_eq!(bodies.len(), 4);
+        assert!(bodies[2].get("tools").is_some());
+        assert!(bodies[3].get("tools").is_none());
+        assert!(spending_credentials(&core).is_empty());
+    });
+
+    // Undeclared resend after a refused cached-prefix declaration on Qwen3.8
+    // (blocking and streaming).
+    for streaming in [false, true] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                declared_architecture: Some("Qwen38Dense27B"),
+                ..declaring_config(ChatBehavior::StreamingWithMetadataRefund)
+            });
+            with_account(&core);
+            let first = turn(&core, &long_prompt("one"), None, None);
+            let issuances = mock.issuance_requests();
+            mock.refuse_next_declared("cached_prefix_missing");
+            if streaming {
+                turn(&core, "Why?", Some(first.space_id), None);
+            } else {
+                core.runtime()
+                    .block_on(core.chat("Why?".into(), MODEL.into(), Some(first.space_id)))
+                    .expect("undeclared resend succeeds");
+            }
+            let bodies = mock.chat_bodies();
+            assert_eq!(bodies.len(), 3);
+            assert!(declared_prefix(&bodies[1]).is_some());
+            assert_eq!(declared_prefix(&bodies[2]), None);
+            assert_eq!(mock.issuance_requests(), issuances);
+            assert!(spending_credentials(&core).is_empty());
         });
     }
 }

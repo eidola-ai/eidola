@@ -285,7 +285,7 @@ fn the_shared_type_and_its_subset_refuse_by_member() {
 /// limit once a payment and a key are added.
 #[test]
 fn a_body_past_the_route_s_size_with_its_payment_is_refused() {
-    let (spend, _) = spend_allowance();
+    let (spend, _) = crate::eidola_spend_allowance();
     let (key, _) = keyed_allowance();
     let text = |n: usize| json!([{"role": "user", "content": "a".repeat(n)}]);
     let base = serde_json::to_vec(&built(text(0), None)).unwrap().len();
