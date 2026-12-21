@@ -79,6 +79,9 @@ pub struct Qwen4Tokenizer {
     specials: AhoCorasick,
     pattern: SysRegex,
     eos: Vec<u32>,
+    /// The longest base token, in bytes: a piece of `n` bytes needs at least
+    /// `n / longest` ids.
+    longest: usize,
 }
 
 impl std::fmt::Debug for Qwen4Tokenizer {
@@ -155,6 +158,7 @@ impl Qwen4Tokenizer {
                 format!("a token is longer than {MAX_TOKEN_BYTES} bytes"),
             ));
         }
+        let longest = token_bytes.iter().map(|t| t.len()).max().unwrap_or(1);
         let mut ranks = HashMap::with_capacity(token_bytes.len());
         for (id, bytes) in token_bytes.iter().enumerate() {
             if ranks.insert(bytes.clone(), id as u32).is_some() {
@@ -235,6 +239,7 @@ impl Qwen4Tokenizer {
             specials,
             pattern,
             eos,
+            longest,
         })
     }
 
@@ -254,8 +259,9 @@ impl Qwen4Tokenizer {
         Ok(out)
     }
 
-    /// [`Self::encode_with_specials`] onto `out`; `false` once `out` holds
-    /// `limit` ids (the rest of the text is then not encoded).
+    /// [`Self::encode_with_specials`] onto `out`; `false` once the text is
+    /// known to bring `out` to `limit` ids (as for
+    /// [`Self::encode_ordinary_into`]).
     pub(crate) fn encode_with_specials_into(
         &self,
         text: &str,
@@ -276,8 +282,11 @@ impl Qwen4Tokenizer {
         self.encode_ordinary_into(&text[start..], out, limit)
     }
 
-    /// [`Self::encode_ordinary`] onto `out`; `false` once `out` holds `limit`
-    /// ids (the rest of the text is then not encoded).
+    /// [`Self::encode_ordinary`] onto `out`; `false` once the text is known to
+    /// bring `out` to `limit` ids. The rest of the text is then not encoded,
+    /// and `out` holds a prefix of its ids, possibly fewer than `limit`: a
+    /// piece longer than the remaining ids' worth of the longest token is
+    /// refused before it is merged.
     pub(crate) fn encode_ordinary_into(
         &self,
         text: &str,
@@ -293,6 +302,10 @@ impl Qwen4Tokenizer {
                 break;
             }
             let piece = &text.as_bytes()[start..end];
+            // Each of the piece's ids is a base token, at most `longest` bytes.
+            if piece.len() > limit.saturating_sub(out.len()).saturating_mul(self.longest) {
+                return Ok(false);
+            }
             match self.ranks.get(piece) {
                 Some(&id) => out.push(id),
                 None => {
@@ -616,6 +629,151 @@ mod tests {
             let mut heap = Vec::new();
             prop_assert!(byte_pair_encode(&piece, &ranks, &mut heap, usize::MAX));
             prop_assert_eq!(heap, byte_pair_encode_by_scan(&piece, &ranks));
+        }
+    }
+
+    /// The pinned tokenizer from the committed fixtures.
+    fn pinned() -> &'static Qwen4Tokenizer {
+        use std::io::Read;
+        static TOKENIZER: std::sync::OnceLock<Qwen4Tokenizer> = std::sync::OnceLock::new();
+        TOKENIZER.get_or_init(|| {
+            let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4");
+            let compressed = std::fs::read(dir.join("tiktoken.model.gz")).unwrap();
+            let mut model = Vec::new();
+            flate2::read::GzDecoder::new(compressed.as_slice())
+                .read_to_end(&mut model)
+                .unwrap();
+            let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+            Qwen4Tokenizer::from_bytes(
+                &model,
+                &read(TOKENIZER_CONFIG_FILE),
+                &read(GENERATION_CONFIG_FILE),
+            )
+            .unwrap()
+        })
+    }
+
+    /// Encodes `text` onto `before` with `limit`, against the whole encoding:
+    /// `false` exactly when the whole would reach `limit`, and the ids are
+    /// always a prefix of the whole. Returns how many ids were kept.
+    fn check_limit(
+        t: &Qwen4Tokenizer,
+        text: &str,
+        specials: bool,
+        before: &[u32],
+        limit: usize,
+    ) -> usize {
+        let encode = |out: &mut Vec<u32>, limit| {
+            if specials {
+                t.encode_with_specials_into(text, out, limit).unwrap()
+            } else {
+                t.encode_ordinary_into(text, out, limit).unwrap()
+            }
+        };
+        let mut whole = before.to_vec();
+        assert!(encode(&mut whole, usize::MAX));
+        let mut out = before.to_vec();
+        let more = encode(&mut out, limit);
+        assert_eq!(more, whole.len() < limit, "limit {limit}");
+        assert!(out.len() <= limit.max(before.len()), "limit {limit}");
+        assert_eq!(out[..], whole[..out.len()], "limit {limit}");
+        if more {
+            assert_eq!(out, whole);
+        }
+        out.len()
+    }
+
+    #[test]
+    fn longest_pinned_token_is_128_spaces() {
+        let t = pinned();
+        assert_eq!(t.longest, 128);
+        let id = t.encode_ordinary(&" ".repeat(128)).unwrap();
+        assert_eq!(id.len(), 1);
+        assert_eq!(t.token_bytes(id[0]).unwrap().len(), t.longest);
+    }
+
+    /// A piece that cannot fit the remaining ids is refused before any of it
+    /// is merged or kept; a limit it fits within encodes it whole.
+    #[test]
+    fn huge_piece_with_few_ids_left_is_refused_unmerged() {
+        let t = pinned();
+        let word = "a".repeat(200_000);
+        let whole = t.encode_ordinary(&word).unwrap();
+        // The bound: fewer than 200,000 / 128 ids left.
+        let bound = word.len().div_ceil(t.longest);
+        for limit in [1, 2, 3, 64, bound - 1] {
+            let mut out = Vec::new();
+            assert!(!t.encode_ordinary_into(&word, &mut out, limit).unwrap());
+            assert!(out.is_empty(), "limit {limit}");
+        }
+        // From the bound on, the piece is merged and its ids kept up to the limit.
+        for limit in [bound, bound + 1, whole.len() / 2] {
+            assert_eq!(check_limit(t, &word, false, &[], limit), limit);
+        }
+        for limit in [whole.len(), whole.len() + 1, usize::MAX] {
+            check_limit(t, &word, false, &[], limit);
+        }
+        // Ids already held count against the limit.
+        let held = t.encode_ordinary("held").unwrap();
+        let mut out = held.clone();
+        assert!(
+            !t.encode_ordinary_into(&word, &mut out, held.len() + 1)
+                .unwrap()
+        );
+        assert_eq!(out, held);
+        // After a special token, and after ordinary pieces before it.
+        let text = format!("x y<|im_end|>{word}");
+        let mut out = Vec::new();
+        assert!(!t.encode_with_specials_into(&text, &mut out, 10).unwrap());
+        assert_eq!(out, t.encode_with_specials("x y<|im_end|>").unwrap());
+        check_limit(t, &text, true, &[], whole.len() + out.len() + 1);
+    }
+
+    /// At the bound itself: a run of spaces tiles into longest tokens, so
+    /// `k` of them fill exactly `k` ids and are not refused early.
+    #[test]
+    fn refusal_bound_is_exact_at_the_longest_token() {
+        let t = pinned();
+        for (text, before) in [
+            (" ".repeat(256), vec![]),
+            (" ".repeat(257), vec![]),
+            (" ".repeat(128 * 5), vec![1, 2]),
+            ("-".repeat(1000), vec![]),
+            (format!("{}x", " ".repeat(384)), vec![]),
+            ("héllo wörld, 你好世界 123 \n\n  end".into(), vec![7]),
+        ] {
+            let whole = before.len() + t.encode_ordinary(&text).unwrap().len();
+            for limit in 0..=whole + 2 {
+                check_limit(t, &text, false, &before, limit);
+                check_limit(t, &text, true, &before, limit);
+            }
+        }
+        // 256 spaces are two ids: one left refuses unmerged, two keeps both.
+        let spaces = " ".repeat(256);
+        assert_eq!(t.encode_ordinary(&spaces).unwrap().len(), 2);
+        let mut out = Vec::new();
+        assert!(!t.encode_ordinary_into(&spaces, &mut out, 1).unwrap());
+        assert!(out.is_empty());
+        assert!(!t.encode_ordinary_into(&spaces, &mut out, 2).unwrap());
+        assert_eq!(out.len(), 2);
+    }
+
+    proptest! {
+        /// Any positive limit, over text of long runs that merge into long tokens.
+        #[test]
+        fn limited_encoding_is_a_prefix_of_the_whole(
+            parts in proptest::collection::vec(
+                (proptest::sample::select(vec![" ", "-", "a", "/", "\n", "é", "<|im_end|>", "1"]), 1usize..300),
+                1..6,
+            ),
+            // Not 0: a special token is kept past it (the prompt encoders
+            // refuse a zero limit before encoding).
+            limit in 1usize..40,
+        ) {
+            let text: String = parts.iter().map(|(s, n)| s.repeat(*n)).collect();
+            let t = pinned();
+            check_limit(t, &text, false, &[], limit);
+            check_limit(t, &text, true, &[], limit);
         }
     }
 
