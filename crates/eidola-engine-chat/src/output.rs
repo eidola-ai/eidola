@@ -310,9 +310,10 @@ impl OutputParser {
         }
     }
 
-    /// The text fed in was decoded lossily (an incomplete UTF-8 sequence
-    /// flushed at the end), so it is not the bytes the model generated. Called
-    /// by a caller that runs its own detokenizer and feeds text.
+    /// The text fed in was decoded lossily (invalid UTF-8 anywhere in the
+    /// stream, or an incomplete sequence flushed at the end: its
+    /// [`Detokenizer::is_lossy`]), so it is not the bytes the model generated.
+    /// Called by a caller that runs its own detokenizer and feeds text; final.
     pub fn mark_lossy(&mut self) {
         self.lossy = true;
     }
@@ -323,7 +324,9 @@ impl OutputParser {
     /// is any, the reasoning before), make the template render precisely the
     /// text the model generated after the prompt — nothing dropped, nothing
     /// added. A tool call, a tool-call block begun (past one the parser no
-    /// longer reads as a resumed one would), a lossy final character, a repeated or missing `<think>`, reasoning ended
+    /// longer reads as a resumed one would), a token skipped by `push_token`,
+    /// lossy UTF-8 anywhere (invalid bytes
+    /// mid-stream or a final character left incomplete), a repeated or missing `<think>`, reasoning ended
     /// by `<tool_call>` instead of `</think>`, a `</think>` with no answer after
     /// it, an ending inside a possible delimiter (`</thi`, `<tool_`: text
     /// byte-exact, but a resumed parser would not know it is mid-delimiter), or
@@ -335,16 +338,23 @@ impl OutputParser {
             .is_some_and(|(expected, _)| expected == self.raw)
     }
 
-    /// [`Self::resumes_exactly`], **in tokens as well as in text**. `added` is
-    /// where in the text fed in the model sampled an added token (`<think>`,
-    /// `</think>`, `<tool_call>`, …): the byte range of each one's text, in
-    /// order. A continued prompt encodes an added token only where the template
-    /// writes one, the `<think>` and `</think>` around the reasoning, and
-    /// everything given out as reasoning or content is request data there, which
-    /// spells none ([`crate::mimo::MimoTokenizer::encode_prompt`]). So the verdict is
-    /// true only when the model sampled exactly those tags as tokens and no
-    /// other: a sampled added token that reached the text, or a tag the model
-    /// wrote out of ordinary tokens, would come back as different tokens.
+    /// [`Self::resumes_exactly`], **with the same control tokens as well as the
+    /// same text**. `added` is where in the text fed in the model sampled an
+    /// added token (`<think>`, `</think>`, `<tool_call>`, …): the byte range of
+    /// each one's text, in order. A continued prompt encodes an added token only
+    /// where the template writes one, the `<think>` and `</think>` around the
+    /// reasoning, and everything given out as reasoning or content is request
+    /// data there, which spells none ([`crate::mimo::MimoTokenizer::encode_prompt`]).
+    /// So the verdict is true only when the model sampled exactly those tags as
+    /// tokens and no other: a sampled added token that reached the text, or a tag
+    /// the model wrote out of ordinary tokens, would come back as a different
+    /// control token sequence.
+    ///
+    /// It does not say the ordinary tokens come back as the ids sampled: the
+    /// continued prompt encodes the text between the tags canonically, so a run
+    /// the model sampled as `h`, `e`, `l`, `l`, `o` may come back as one `hello`.
+    /// The model reads the same text and the same control tokens, not
+    /// necessarily the same ids (and a prefix cache keyed by ids may miss).
     pub fn resumes_exactly_as_tokens(&self, added: &[Range<usize>]) -> bool {
         self.continued_text()
             .is_some_and(|(expected, tags)| expected == self.raw && added == tags)
@@ -436,6 +446,9 @@ impl OutputParser {
     /// ([`ChatError::UnknownToken`]) and changes nothing.
     pub fn push_token(&mut self, tokenizer: &Tokenizer, id: u32) -> Result<ChatDelta, ChatError> {
         let text = self.detok.push(tokenizer, id)?;
+        // A skipped control token disappears entirely, unlike a byte that
+        // is waiting for the rest of its UTF-8 sequence.
+        self.lossy |= self.detok.is_lossy() || (text.is_empty() && self.detok.skips(tokenizer, id));
         Ok(self.push_text(&text))
     }
 
@@ -474,8 +487,8 @@ impl OutputParser {
 
     /// Ends the response: flushes held-back text and maps the finish reason.
     pub fn finish(&mut self, cause: StopCause) -> (ChatDelta, FinishReason) {
-        self.lossy |= self.detok.pending_len() > 0;
         let tail = self.detok.finish();
+        self.lossy |= self.detok.is_lossy();
         let mut delta = self.push_text(&tail);
         let held = self.reasoning.finish().reasoning;
         // What a splitter held back is a possible partial delimiter (`</thi`,
@@ -578,6 +591,63 @@ mod tests {
         p.finish(StopCause::MaxTokens);
         assert_eq!(kept(&p), 0);
         assert!(!p.resumes_exactly());
+    }
+
+    /// Invalid UTF-8 the model generated mid-stream comes out as U+FFFD, which a
+    /// continuation would send back as the bytes of U+FFFD, not the bytes
+    /// generated: never continuable, however much valid text follows and frees
+    /// the held texts. A U+FFFD the tokens spell validly is text and continues.
+    #[test]
+    fn skipping_a_special_token_prevents_continuation() {
+        let t = crate::tokenizer::tests::synthetic();
+        for (text, expected) in [("hello world", true), ("hello<|im_end|> world", false)] {
+            let mut p = parser(Some(false), false);
+            let mut out = ChatDelta::default();
+            for id in t.encode(text).unwrap() {
+                out.append(p.push_token(&t, id).unwrap());
+            }
+            out.append(p.finish(StopCause::MaxTokens).0);
+            assert_eq!(out.content, "hello world");
+            assert_eq!(p.resumes_exactly(), expected);
+            assert_eq!(p.resumes_exactly_as_tokens(&[]), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_mid_stream_is_never_continuable() {
+        let t = crate::tokenizer::tests::synthetic();
+        let byte = |b: u8| {
+            (0..t.vocab_size() as u32)
+                .find(|&id| t.token_bytes(id) == Some(&[b][..]))
+                .unwrap()
+        };
+        let text = |s: &str| t.encode(s).unwrap();
+        let cut = |ids: &[u32]| {
+            let mut p = parser(None, false);
+            let mut out = ChatDelta::default();
+            for &id in ids {
+                out.append(p.push_token(&t, id).unwrap());
+            }
+            let (rest, reason) = p.finish(StopCause::MaxTokens);
+            out.append(rest);
+            assert_eq!(reason, FinishReason::Length);
+            (out.reasoning_content, p.resumes_exactly(), kept(&p))
+        };
+        let think = text("<think>");
+        let after = text(&"more reasoning ".repeat(50));
+
+        let valid = [&think[..], &[byte(0xEF), byte(0xBF), byte(0xBD)], &after].concat();
+        let (r, exact, _) = cut(&valid);
+        assert!(r.starts_with('\u{FFFD}'));
+        assert!(exact, "a valid U+FFFD resumes exactly");
+
+        for invalid in [&[byte(0xFF)][..], &[byte(0xE2), byte(0x82)], &[byte(0x80)]] {
+            let ids = [&think[..], invalid, &after].concat();
+            let (r, exact, held) = cut(&ids);
+            assert!(r.starts_with('\u{FFFD}'), "{invalid:?}: {r:?}");
+            assert!(!exact, "{invalid:?}");
+            assert_eq!(held, 0, "{invalid:?}: nothing kept once lossy");
+        }
     }
 
     #[test]

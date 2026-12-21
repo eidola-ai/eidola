@@ -602,10 +602,15 @@ fn byte_level_token_bytes(token: &str, table: &HashMap<char, u8>) -> Vec<u8> {
 /// maximal-subpart rule as `String::from_utf8_lossy` (which `tokenizers`
 /// applies to whole sequences), so the concatenated output is independent of
 /// how the ids were split into calls.
+///
+/// Whether any replacement was made is kept ([`Self::is_lossy`]): a U+FFFD the
+/// bytes spell validly is text, one standing for invalid bytes is not, and the
+/// output alone cannot tell them apart.
 #[derive(Clone, Debug, Default)]
 pub struct Detokenizer {
     pending: Vec<u8>,
     skip_special_tokens: bool,
+    lossy: bool,
 }
 
 impl Detokenizer {
@@ -613,7 +618,12 @@ impl Detokenizer {
         Detokenizer {
             pending: Vec::new(),
             skip_special_tokens,
+            lossy: false,
         }
+    }
+
+    pub(crate) fn skips(&self, tokenizer: &Tokenizer, id: u32) -> bool {
+        self.skip_special_tokens && tokenizer.is_special(id)
     }
 
     /// Feeds one token and returns the text it completes (possibly empty). An id the
@@ -622,7 +632,7 @@ impl Detokenizer {
         let bytes = tokenizer
             .token_bytes(id)
             .ok_or(ChatError::UnknownToken(id))?;
-        if self.skip_special_tokens && tokenizer.is_special(id) {
+        if self.skips(tokenizer, id) {
             return Ok(String::new());
         }
         Ok(self.push_bytes(bytes))
@@ -649,6 +659,7 @@ impl Detokenizer {
                     match e.error_len() {
                         Some(bad) => {
                             out.push(char::REPLACEMENT_CHARACTER);
+                            self.lossy = true;
                             consumed = valid_end + bad;
                         }
                         None => {
@@ -667,9 +678,20 @@ impl Detokenizer {
     /// Ends the stream: held-back bytes that never completed a character
     /// become U+FFFD.
     pub fn finish(&mut self) -> String {
+        self.lossy |= !self.pending.is_empty();
         let out = String::from_utf8_lossy(&self.pending).into_owned();
         self.pending.clear();
         out
+    }
+
+    /// Whether any bytes fed so far were not valid UTF-8 and became U+FFFD, here
+    /// or at [`Self::finish`]: the text given out is then not the bytes the
+    /// tokens spell. Once true it stays true. Bytes still held back waiting for a
+    /// character to complete do not count until a later byte or the finish shows
+    /// them invalid, so the flag, like the text, does not depend on how the bytes
+    /// were split into calls.
+    pub fn is_lossy(&self) -> bool {
+        self.lossy
     }
 
     /// Number of bytes currently held back (at most 3).
@@ -974,6 +996,7 @@ pub(crate) mod tests {
             let t = synthetic();
             let mut detok = Detokenizer::new(skip);
             let mut streamed = String::new();
+            let mut bytes = Vec::new();
             for &id in &ids {
                 // An id past the vocabulary is refused and leaves the stream as it
                 // was (`tokenizers` drops such ids, so the comparison still holds).
@@ -983,9 +1006,15 @@ pub(crate) mod tests {
                 };
                 prop_assert!(!piece.is_empty() || detok.pending_len() <= 3);
                 streamed.push_str(&piece);
+                if !(skip && t.is_special(id)) {
+                    bytes.extend_from_slice(t.token_bytes(id).unwrap());
+                }
             }
             streamed.push_str(&detok.finish());
             prop_assert_eq!(&streamed, &t.inner.decode(&ids, skip).unwrap());
+            // Lossy exactly when the bytes the text stands for (skipped special
+            // tokens left out) are not UTF-8.
+            prop_assert_eq!(detok.is_lossy(), std::str::from_utf8(&bytes).is_err());
         }
 
         #[test]
@@ -999,6 +1028,109 @@ pub(crate) mod tests {
             }
             streamed.push_str(&detok.finish());
             prop_assert_eq!(streamed, String::from_utf8_lossy(&all).into_owned());
+            prop_assert_eq!(detok.is_lossy(), std::str::from_utf8(&all).is_err());
+        }
+
+        /// The lossy flag over streams of valid characters (U+FFFD among them),
+        /// lone and truncated sequences, and bytes never valid, cut anywhere:
+        /// after every push it is whether the bytes so far hold a sequence already
+        /// known invalid (a maximal subpart of `from_utf8_lossy`), so it does not
+        /// depend on the cuts, never clears, and at the end is whether the whole
+        /// stream is invalid. The text is the lossy decode of the whole.
+        #[test]
+        fn lossy_flag_is_split_invariant_and_sticky(
+            pieces in proptest::collection::vec(0usize..UTF8_PIECES.len(), 0..24),
+            cuts in proptest::collection::vec(0usize..8, 0..48),
+        ) {
+            let all: Vec<u8> = pieces.iter().flat_map(|&i| UTF8_PIECES[i].iter().copied()).collect();
+            let mut detok = Detokenizer::new(false);
+            let mut streamed = String::new();
+            let (mut at, mut was_lossy) = (0, false);
+            for len in cuts.iter().copied().chain(std::iter::once(all.len())) {
+                let end = (at + len).min(all.len());
+                streamed.push_str(&detok.push_bytes(&all[at..end]));
+                at = end;
+                let known_invalid = matches!(
+                    std::str::from_utf8(&all[..at]),
+                    Err(e) if e.error_len().is_some()
+                );
+                prop_assert_eq!(detok.is_lossy(), known_invalid, "after {} bytes", at);
+                prop_assert!(detok.is_lossy() || !was_lossy, "the flag never clears");
+                was_lossy = detok.is_lossy();
+            }
+            streamed.push_str(&detok.finish());
+            prop_assert_eq!(&streamed, &String::from_utf8_lossy(&all).into_owned());
+            prop_assert_eq!(detok.is_lossy(), std::str::from_utf8(&all).is_err());
+        }
+    }
+
+    /// Byte pieces for [`lossy_flag_is_split_invariant_and_sticky`].
+    const UTF8_PIECES: &[&[u8]] = &[
+        b"a",
+        b"<think>",
+        "€".as_bytes(),
+        "你".as_bytes(),
+        "😀".as_bytes(),
+        "\u{FFFD}".as_bytes(),
+        &[0xE2, 0x82],
+        &[0xE2],
+        &[0x82],
+        &[0xAC],
+        &[0xF0, 0x9F],
+        &[0xFF],
+        &[0xC0, 0xAF],
+        &[0xED, 0xA0, 0x80],
+    ];
+
+    /// Invalid UTF-8 in the middle of a stream marks it lossy for good, however
+    /// much valid text follows; a U+FFFD the bytes spell validly does not, nor
+    /// does a character still held back.
+    #[test]
+    fn invalid_utf8_mid_stream_is_lossy_for_good() {
+        let mut detok = Detokenizer::new(false);
+        assert_eq!(detok.push_bytes(&[0xEF, 0xBF]), "");
+        assert_eq!(detok.push_bytes(&[0xBD]), "\u{FFFD}");
+        assert!(!detok.is_lossy(), "a valid U+FFFD is text");
+        assert_eq!(detok.push_bytes(&[0xE2, 0x82]), "");
+        assert!(!detok.is_lossy(), "held back, not yet invalid");
+        // `E2 82` is one maximal subpart: one replacement, then the `A`.
+        assert_eq!(detok.push_bytes(b"A"), "\u{FFFD}A");
+        assert!(detok.is_lossy());
+        assert_eq!(detok.push_bytes("€ and more".as_bytes()), "€ and more");
+        assert!(detok.is_lossy());
+        assert_eq!(detok.finish(), "");
+        assert!(detok.is_lossy());
+
+        let mut detok = Detokenizer::new(false);
+        assert_eq!(detok.push_bytes(b"ok"), "ok");
+        assert_eq!(detok.push_bytes(&[0xF0, 0x9F]), "");
+        assert!(!detok.is_lossy());
+        assert_eq!(detok.finish(), "\u{FFFD}");
+        assert!(detok.is_lossy(), "an incomplete final character");
+    }
+
+    /// A special token skipped between the bytes of one character leaves them
+    /// joined, as `tokenizers` decodes the whole; written out, it splits them.
+    #[test]
+    fn a_skipped_special_token_inside_a_character_is_not_lossy() {
+        let t = synthetic();
+        let partial = t.token_to_id("ä½").unwrap();
+        let rest = (0..t.vocab_size() as u32)
+            .find(|&id| t.token_bytes(id) == Some(&"你".as_bytes()[2..]))
+            .unwrap();
+        let special = (0..t.vocab_size() as u32)
+            .find(|&id| t.is_special(id))
+            .unwrap();
+        let ids = [partial, special, rest];
+        for skip in [true, false] {
+            let mut detok = Detokenizer::new(skip);
+            let mut text = String::new();
+            for id in ids {
+                text.push_str(&detok.push(&t, id).unwrap());
+            }
+            text.push_str(&detok.finish());
+            assert_eq!(text, t.inner.decode(&ids, skip).unwrap());
+            assert_eq!(detok.is_lossy(), !skip, "skip {skip}: {text:?}");
         }
     }
 }
