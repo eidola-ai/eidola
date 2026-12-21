@@ -32,7 +32,7 @@ use chat_harness::{
 use eidola_app_core::AppCore;
 use eidola_app_core::changes::{Change, ChangeEvent};
 use eidola_app_core::discovery::{GLOBAL_AGENT_NOTE, LIST_MY_SPACES_TOOL_NAME};
-use eidola_app_core::memory::MEMORY_NOTE;
+use eidola_app_core::memory::{MAX_MEMORY_BLOCKS, MEMORY_NOTE};
 use eidola_app_core::subspaces::DELEGATE_NOTE;
 
 /// The external backend's model. The turn-scoped tools ride a learned
@@ -479,12 +479,12 @@ fn a_global_agents_new_core_block_resides_in_its_notebook() {
     });
 }
 
-/// The `tool`-role contents of the last request the mock saw — what the model
-/// was told about its own call.
+/// The latest `tool`-role content in the last request the mock saw — what the
+/// model was told about its most recent call.
 fn last_tool_result(mock: &MockServer) -> String {
     flat_messages(mock.chat_bodies().last().expect("a follow-up round"))
         .into_iter()
-        .find(|(role, _)| role == "tool")
+        .rfind(|(role, _)| role == "tool")
         .expect("a tool result")
         .1
 }
@@ -556,10 +556,12 @@ fn a_space_block_is_not_overwritten_from_another_space() {
     });
 }
 
-/// **A shared agent's core block revised from another space stays core.** The
-/// scope argument defaults to `space`, so a revision that does not repeat
-/// `core` is the ordinary one — and a `core` block living in the notebook,
-/// relabelled `space`, would stop loading everywhere but the notebook.
+/// **A shared agent's core block revised from another space stays core.**
+/// Omitting `scope` on a revision preserves `core` without claiming a relabel
+/// was rejected; explicitly requesting `scope: "space"` from a space where the
+/// block does not live still refuses the relabel (otherwise it would stop
+/// loading here and everywhere but its residence) and states why in the
+/// receipt.
 #[test]
 fn a_core_block_revised_without_a_scope_stays_core() {
     run(|| {
@@ -576,16 +578,17 @@ fn a_core_block_revised_without_a_scope_stays_core() {
         );
         turn(&core, "Keep it short.", Some(space_a.clone()));
 
+        // Omitted scope from another space keeps `core` quietly (no false
+        // rejected-relabel suffix).
         script_remember(
             &script,
             serde_json::json!({ "block": "about you", "text": "You prefer bullet points." }),
         );
-        turn(&core, "Lists, please.", Some(space_b));
+        turn(&core, "Lists, please.", Some(space_b.clone()));
         let result = last_tool_result(&mock);
-        assert!(
-            result.starts_with("Revised `about you` (core, revision 2).")
-                && result.contains("It stays a core note"),
-            "the receipt says what the block is: {result}"
+        assert_eq!(
+            result, "Revised `about you` (core, revision 2). You hold 2 of 8 memory blocks.",
+            "omitting scope keeps `core` cleanly: {result}"
         );
 
         let about = blocks(&core, &agent)
@@ -595,14 +598,471 @@ fn a_core_block_revised_without_a_scope_stays_core() {
         assert_eq!(about.scope, "core");
         assert_eq!(about.text, "You prefer bullet points.");
 
+        // Explicit `scope: "space"` from another space is refused as a relabel:
+        // the block stays `core` and the receipt explains why.
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "about you",
+                "text": "You prefer numbered lists.",
+                "scope": "space",
+            }),
+        );
+        turn(&core, "Numbered lists.", Some(space_b));
+        let explicit_result = last_tool_result(&mock);
+        assert!(
+            explicit_result.starts_with("Revised `about you` (core, revision 3).")
+                && explicit_result.contains(
+                    "It stays a core note: it does not live in this space, so it cannot become a \
+                     note about it."
+                ),
+            "an explicit cross-space relabel to `space` explains why it stayed core: \
+             {explicit_result}"
+        );
+
+        let about = blocks(&core, &agent)
+            .into_iter()
+            .find(|b| b.name == "about you")
+            .expect("the core block");
+        assert_eq!(about.scope, "core");
+        assert_eq!(about.text, "You prefer numbered lists.");
+
         turn(&core, "Still here?", Some(space_a));
         let body = mock.chat_bodies().pop().expect("space A's request");
         assert!(
             flat_messages(&body)[0]
                 .1
-                .contains("--- about you (core) ---\nYou prefer bullet points."),
+                .contains("--- about you (core) ---\nYou prefer numbered lists."),
             "and it still loads in the first space"
         );
+    });
+}
+
+/// **Omitting `scope` on a revision of an existing `core` block preserves
+/// `core` even in its own residence** — both for a pre-promotion `core` block
+/// residing in its home space and for a post-promotion `core` block residing in
+/// the agent's notebook — while explicit `core` ⇄ `space` relabelling in the
+/// block's own residence still works.
+#[test]
+fn a_core_block_revised_in_its_own_residence_preserves_scope_unless_explicitly_relabelled() {
+    run(|| {
+        let script = tool_script();
+        let (mock, core, _dir) = setup(script.clone());
+        core.set_memory_enabled(true);
+
+        // Pre-promotion `core` block resides in `space_a`.
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "about you",
+                "text": "You prefer terse answers.",
+                "scope": "core",
+            }),
+        );
+        let space_a = turn(&core, "Keep it short.", None).space_id;
+        let agent = agent_id(&core, &space_a);
+        let notebook = promote(&core, &agent).notebook_space_id;
+
+        let space_b = core
+            .runtime()
+            .block_on(core.create_space(Some("Elsewhere".into())))
+            .expect("a second space")
+            .id;
+        core.runtime()
+            .block_on(core.add_global_participant(space_b.clone(), agent.clone(), None))
+            .expect("the shared agent joins");
+
+        // Post-promotion `core` block resides in `notebook`.
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "values",
+                "text": "Cite concrete measurements.",
+                "scope": "core",
+            }),
+        );
+        turn(&core, "Remember values.", Some(space_a.clone()));
+        assert_eq!(
+            blocks(&core, &agent)
+                .into_iter()
+                .find(|b| b.name == "values")
+                .expect("values")
+                .space_id,
+            notebook
+        );
+
+        // 1. Revise pre-promotion `about you` in its own residence (`space_a`)
+        // with omitted `scope` -> stays `core`, still loads in `space_b`.
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "about you",
+                "text": "You prefer terse answers with examples.",
+            }),
+        );
+        turn(&core, "Include examples.", Some(space_a.clone()));
+        let receipt_a = last_tool_result(&mock);
+        assert_eq!(
+            receipt_a, "Revised `about you` (core, revision 2). You hold 2 of 8 memory blocks.",
+            "omitting scope in its own residence keeps `core` cleanly: {receipt_a}"
+        );
+        assert_eq!(
+            blocks(&core, &agent)
+                .into_iter()
+                .find(|b| b.name == "about you")
+                .expect("about you")
+                .scope,
+            "core"
+        );
+
+        // 2. Revise post-promotion `values` in its own residence (`notebook`)
+        // with omitted `scope` -> stays `core`, still loads in `space_b`.
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "values",
+                "text": "Cite concrete measurements and edge cases.",
+            }),
+        );
+        turn(&core, "Update notebook note.", Some(notebook.clone()));
+        let receipt_nb = last_tool_result(&mock);
+        assert_eq!(
+            receipt_nb, "Revised `values` (core, revision 2). You hold 2 of 8 memory blocks.",
+            "omitting scope inside the notebook keeps `core` cleanly: {receipt_nb}"
+        );
+        assert_eq!(
+            blocks(&core, &agent)
+                .into_iter()
+                .find(|b| b.name == "values")
+                .expect("values")
+                .scope,
+            "core"
+        );
+
+        // Both still load in `space_b`.
+        turn(&core, "What do you remember?", Some(space_b.clone()));
+        let sys_b = flat_messages(mock.chat_bodies().last().expect("space B"))[0]
+            .1
+            .clone();
+        assert!(
+            sys_b.contains("--- about you (core) ---\nYou prefer terse answers with examples.")
+                && sys_b
+                    .contains("--- values (core) ---\nCite concrete measurements and edge cases."),
+            "both core blocks still travel to space B: {sys_b}"
+        );
+
+        // 3. Explicit relabel `core` -> `space` in `space_a` (its own residence)
+        // still works: `about you` stops travelling to `space_b` while staying
+        // loaded in `space_a`.
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "about you",
+                "text": "Space-A-only preference.",
+                "scope": "space",
+            }),
+        );
+        turn(&core, "Make that local to here.", Some(space_a.clone()));
+        let receipt_demote = last_tool_result(&mock);
+        assert_eq!(
+            receipt_demote,
+            "Revised `about you` (this space, revision 3). You hold 2 of 8 memory blocks.",
+            "explicit `space` relabels in own residence: {receipt_demote}"
+        );
+        assert_eq!(
+            blocks(&core, &agent)
+                .into_iter()
+                .find(|b| b.name == "about you")
+                .expect("about you")
+                .scope,
+            "space"
+        );
+
+        turn(&core, "Check B.", Some(space_b.clone()));
+        let sys_b_after = flat_messages(mock.chat_bodies().last().expect("space B"))[0]
+            .1
+            .clone();
+        assert!(
+            !sys_b_after.contains("about you") && !sys_b_after.contains("Space-A-only"),
+            "explicitly demoted block no longer loads in space B: {sys_b_after}"
+        );
+
+        // 4. Explicit relabel `space` -> `core` in `space_a` works too, and
+        // makes it travel to `space_b` again.
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "about you",
+                "text": "Shared again.",
+                "scope": "core",
+            }),
+        );
+        turn(&core, "Share it again.", Some(space_a));
+        let receipt_promote = last_tool_result(&mock);
+        assert_eq!(
+            receipt_promote,
+            "Revised `about you` (core, revision 4). You hold 2 of 8 memory blocks.",
+            "explicit `core` relabels back in own residence: {receipt_promote}"
+        );
+        turn(&core, "Check B again.", Some(space_b));
+        let sys_b_final = flat_messages(mock.chat_bodies().last().expect("space B"))[0]
+            .1
+            .clone();
+        assert!(
+            sys_b_final.contains("--- about you (core) ---\nShared again."),
+            "re-promoted block travels to space B again: {sys_b_final}"
+        );
+    });
+}
+
+/// **Capacity errors never disclose names of space-local blocks from unrelated
+/// conversations and always give a truthful remedy.**
+///
+/// The global `MAX_MEMORY_BLOCKS` budget still holds across spaces, but:
+/// * when some blocks are visible here (core or local to this space) and others
+///   belong to other spaces, only the visible revisable names are listed;
+/// * when *none* of the held blocks are visible in this space, no names are
+///   leaked, no inaccessible revision is suggested, and the model is told
+///   truthfully that none can be revised from here;
+/// * even attempting a name already held in another space while at capacity
+///   does not confirm that name or suggest choosing another name that cannot
+///   fit.
+#[test]
+fn block_capacity_error_hides_other_spaces_blocks_and_gives_truthful_remedy() {
+    run(|| {
+        // Case 1: all 8 blocks are space-local in space A (0 visible in space B).
+        {
+            let script = tool_script();
+            let (mock, core, _dir) = setup(script.clone());
+            core.set_memory_enabled(true);
+
+            let secret_names: Vec<String> = (0..MAX_MEMORY_BLOCKS)
+                .map(|i| format!("secret_a_{i}"))
+                .collect();
+            *script.lock().unwrap() = secret_names
+                .iter()
+                .map(|name| {
+                    (
+                        "remember".to_string(),
+                        serde_json::json!({ "block": name, "text": format!("private {name}") })
+                            .to_string(),
+                    )
+                })
+                .collect();
+            let space_a = turn(&core, "Save private notes.", None).space_id;
+            let agent = agent_id(&core, &space_a);
+            promote(&core, &agent);
+
+            let space_b = core
+                .runtime()
+                .block_on(core.create_space(Some("Unrelated".into())))
+                .expect("space B")
+                .id;
+            core.runtime()
+                .block_on(core.add_global_participant(space_b.clone(), agent.clone(), None))
+                .expect("join B");
+
+            // Attempt a brand-new block in space B.
+            script_remember(
+                &script,
+                serde_json::json!({ "block": "new_in_b", "text": "Should not fit." }),
+            );
+            turn(&core, "Remember something here.", Some(space_b.clone()));
+            let refusal = last_tool_result(&mock);
+            assert!(
+                refusal.starts_with("error: you already hold the maximum of 8 memory blocks"),
+                "global budget is retained: {refusal}"
+            );
+            for secret in &secret_names {
+                assert!(
+                    !refusal.contains(secret),
+                    "must never disclose `{secret}` from space A: {refusal}"
+                );
+            }
+            assert!(
+                !refusal.contains("()") && !refusal.contains("Revise one of them"),
+                "must not suggest revising inaccessible blocks: {refusal}"
+            );
+            assert!(
+                refusal.contains("None of them can be revised from this conversation")
+                    && refusal.contains("continue without saving a new block here"),
+                "gives a truthful remedy when none are revisable here: {refusal}"
+            );
+            assert_eq!(blocks(&core, &agent).len(), MAX_MEMORY_BLOCKS);
+
+            // Attempting a name that happens to collide with a space-A block
+            // while at capacity also refuses via capacity (does not confirm
+            // `secret_a_0` exists elsewhere or suggest picking another name).
+            script_remember(
+                &script,
+                serde_json::json!({ "block": "secret_a_0", "text": "Collision probe." }),
+            );
+            turn(&core, "Try colliding name.", Some(space_b));
+            let probe_refusal = last_tool_result(&mock);
+            assert!(
+                probe_refusal.starts_with("error: you already hold the maximum of 8 memory blocks")
+                    && !probe_refusal.contains("secret_a_0")
+                    && !probe_refusal.contains("Choose a different name"),
+                "at capacity, a hidden-name collision does not leak or suggest an impossible \
+                 rename: {probe_refusal}"
+            );
+            assert_eq!(
+                blocks(&core, &agent)
+                    .into_iter()
+                    .find(|b| b.name == "secret_a_0")
+                    .expect("untouched")
+                    .text,
+                "private secret_a_0"
+            );
+        }
+
+        // Case 2: mixed — 6 space-local blocks in space A + 1 core block + 1
+        // space-local block in space B (2 visible in space B, 6 hidden).
+        {
+            let script = tool_script();
+            let (mock, core, _dir) = setup(script.clone());
+            core.set_memory_enabled(true);
+
+            let secret_names: Vec<String> = (0..(MAX_MEMORY_BLOCKS - 2))
+                .map(|i| format!("hidden_a_{i}"))
+                .collect();
+            let mut calls: Vec<(String, String)> = secret_names
+                .iter()
+                .map(|name| {
+                    (
+                        "remember".to_string(),
+                        serde_json::json!({ "block": name, "text": format!("private {name}") })
+                            .to_string(),
+                    )
+                })
+                .collect();
+            calls.push((
+                "remember".to_string(),
+                serde_json::json!({
+                    "block": "shared_core",
+                    "text": "Core note.",
+                    "scope": "core",
+                })
+                .to_string(),
+            ));
+            *script.lock().unwrap() = calls;
+            let space_a = turn(&core, "Save notes in A.", None).space_id;
+            let agent = agent_id(&core, &space_a);
+            promote(&core, &agent);
+
+            let space_b = core
+                .runtime()
+                .block_on(core.create_space(Some("Workspace B".into())))
+                .expect("space B")
+                .id;
+            core.runtime()
+                .block_on(core.add_global_participant(space_b.clone(), agent.clone(), None))
+                .expect("join B");
+
+            // 8th block: space-local in space B.
+            script_remember(
+                &script,
+                serde_json::json!({ "block": "local_b", "text": "Local to B." }),
+            );
+            turn(&core, "Save local B note.", Some(space_b.clone()));
+            assert_eq!(blocks(&core, &agent).len(), MAX_MEMORY_BLOCKS);
+
+            // 9th block in space B: refused, showing ONLY `shared_core` and `local_b`.
+            script_remember(
+                &script,
+                serde_json::json!({ "block": "ninth_block", "text": "Over budget." }),
+            );
+            turn(&core, "Save a ninth block.", Some(space_b.clone()));
+            let refusal = last_tool_result(&mock);
+            assert!(
+                refusal.starts_with(
+                    "error: you already hold the maximum of 8 memory blocks across your \
+                     conversations"
+                ) && refusal.contains("shared_core")
+                    && refusal.contains("local_b"),
+                "lists visible revisable blocks: {refusal}"
+            );
+            for secret in &secret_names {
+                assert!(
+                    !refusal.contains(secret),
+                    "must never disclose `{secret}` from space A: {refusal}"
+                );
+            }
+            assert_eq!(blocks(&core, &agent).len(), MAX_MEMORY_BLOCKS);
+
+            // Revising one of the listed visible blocks still succeeds at capacity.
+            script_remember(
+                &script,
+                serde_json::json!({ "block": "local_b", "text": "Updated local to B." }),
+            );
+            turn(&core, "Revise local B.", Some(space_b));
+            let revised = last_tool_result(&mock);
+            assert_eq!(
+                revised,
+                "Revised `local_b` (this space, revision 2). You hold 8 of 8 memory blocks.",
+                "revising a visible block at capacity succeeds: {revised}"
+            );
+        }
+
+        // Case 3: single visible revisable block (1 core + 7 hidden in space A).
+        {
+            let script = tool_script();
+            let (mock, core, _dir) = setup(script.clone());
+            core.set_memory_enabled(true);
+
+            let secret_names: Vec<String> = (0..(MAX_MEMORY_BLOCKS - 1))
+                .map(|i| format!("only_a_{i}"))
+                .collect();
+            let mut calls: Vec<(String, String)> = secret_names
+                .iter()
+                .map(|name| {
+                    (
+                        "remember".to_string(),
+                        serde_json::json!({ "block": name, "text": format!("private {name}") })
+                            .to_string(),
+                    )
+                })
+                .collect();
+            calls.push((
+                "remember".to_string(),
+                serde_json::json!({
+                    "block": "solo_core",
+                    "text": "Core note.",
+                    "scope": "core",
+                })
+                .to_string(),
+            ));
+            *script.lock().unwrap() = calls;
+            let space_a = turn(&core, "Save notes in A.", None).space_id;
+            let agent = agent_id(&core, &space_a);
+            promote(&core, &agent);
+
+            let space_b = core
+                .runtime()
+                .block_on(core.create_space(Some("Workspace B".into())))
+                .expect("space B")
+                .id;
+            core.runtime()
+                .block_on(core.add_global_participant(space_b.clone(), agent.clone(), None))
+                .expect("join B");
+
+            script_remember(
+                &script,
+                serde_json::json!({ "block": "ninth_block", "text": "Over budget." }),
+            );
+            turn(&core, "Save a ninth block.", Some(space_b));
+            let refusal = last_tool_result(&mock);
+            assert!(
+                refusal.contains("Only `solo_core` is available to revise here"),
+                "singular truthful message naming only the visible block: {refusal}"
+            );
+            for secret in &secret_names {
+                assert!(
+                    !refusal.contains(secret),
+                    "must never disclose `{secret}` from space A: {refusal}"
+                );
+            }
+        }
     });
 }
 

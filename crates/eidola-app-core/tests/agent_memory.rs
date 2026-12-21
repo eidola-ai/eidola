@@ -577,3 +577,98 @@ fn registering_the_remember_tool_name_is_refused() {
         assert!(core.registered_tools().is_empty());
     });
 }
+
+/// **Omitting `scope` on a revision preserves the block's scope, even in its
+/// own residence.** A space-owned agent's `core` block lives in the space it is
+/// standing in; revising it without repeating `scope: "core"` must keep it
+/// `core` (without emitting a cross-space refusal note), while explicit
+/// `"space"` and `"core"` relabels still work in its residence.
+#[test]
+fn revising_a_core_block_without_scope_in_its_own_residence_preserves_scope() {
+    run(|| {
+        let script = tool_script();
+        let (mock, core, _dir) = setup(script.clone());
+        core.set_memory_enabled(true);
+
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "about you",
+                "text": "You prefer terse answers.",
+                "scope": "core",
+            }),
+        );
+        let space = turn(&core, "Keep it short.", None).space_id;
+        let agent = agent_id(&core, &space, MODEL);
+
+        // Revision 2: omit `scope` in the block's own residence — must stay `core`.
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "about you",
+                "text": "You prefer terse, direct answers.",
+            }),
+        );
+        turn(&core, "And direct.", Some(space.clone()));
+        let receipt_v2 = tool_results(mock.chat_bodies().last().expect("follow-up"))
+            .pop()
+            .expect("receipt");
+        assert_eq!(
+            receipt_v2, "Revised `about you` (core, revision 2). You hold 1 of 8 memory blocks.",
+            "omitting scope keeps `core` cleanly with no cross-space note: {receipt_v2}"
+        );
+        let held = blocks(&core, &agent);
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].scope, "core");
+        assert_eq!(held[0].space_id, space);
+        assert_eq!(held[0].text, "You prefer terse, direct answers.");
+
+        // Next turn still loads it as `(core)`.
+        turn(&core, "Check.", Some(space.clone()));
+        assert!(
+            flat_messages(mock.chat_bodies().last().expect("next turn"))[0]
+                .1
+                .contains("--- about you (core) ---\nYou prefer terse, direct answers."),
+            "remains loaded as core"
+        );
+
+        // Revision 3: explicit `scope: "space"` in its own residence relabels to `space`.
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "about you",
+                "text": "For this thread, use short bullet points.",
+                "scope": "space",
+            }),
+        );
+        turn(&core, "Just for this thread.", Some(space.clone()));
+        let receipt_v3 = tool_results(mock.chat_bodies().last().expect("follow-up"))
+            .pop()
+            .expect("receipt");
+        assert_eq!(
+            receipt_v3,
+            "Revised `about you` (this space, revision 3). You hold 1 of 8 memory blocks.",
+            "explicit `space` relabels in residence: {receipt_v3}"
+        );
+        assert_eq!(blocks(&core, &agent)[0].scope, "space");
+
+        // Revision 4: explicit `scope: "core"` relabels back to `core`.
+        script_remember(
+            &script,
+            serde_json::json!({
+                "block": "about you",
+                "text": "Always use short bullet points.",
+                "scope": "core",
+            }),
+        );
+        turn(&core, "Actually everywhere.", Some(space.clone()));
+        let receipt_v4 = tool_results(mock.chat_bodies().last().expect("follow-up"))
+            .pop()
+            .expect("receipt");
+        assert_eq!(
+            receipt_v4, "Revised `about you` (core, revision 4). You hold 1 of 8 memory blocks.",
+            "explicit `core` relabels back in residence: {receipt_v4}"
+        );
+        assert_eq!(blocks(&core, &agent)[0].scope, "core");
+    });
+}
