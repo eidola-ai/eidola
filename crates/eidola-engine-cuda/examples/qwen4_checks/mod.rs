@@ -10,7 +10,6 @@
 //! executor's own serving path's. Each phase returns its report and what failed.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -25,6 +24,7 @@ use eidola_engine_cuda::qwen4::device::Qwen4Device;
 use eidola_engine_cuda::qwen4::executor::{
     CudaGraphs, DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
 };
+use eidola_engine_cuda::qwen4::gdn_chunk::CHUNK;
 use eidola_engine_model::WeightSet;
 use eidola_engine_model::qwen4::{LogitRows, Qwen4ForwardOptions, Qwen4Model};
 use serde_json::{Value, json};
@@ -67,6 +67,9 @@ pub struct Setup<'a, D> {
     pub floor: f64,
     /// The fast profile computes prompt positions in chunked spans, as the node serves it.
     pub span_hybrid: bool,
+    /// With [`Self::span_hybrid`], runs the serial recurrence on a side stream beside the
+    /// chunked forward.
+    pub dn_overlap: bool,
 }
 
 pub fn ids(set: &WeightSet, name: &str) -> Res<Vec<u32>> {
@@ -142,6 +145,73 @@ pub fn deviation(got: &[&[f32]], want: &[&[f32]]) -> Value {
     })
 }
 
+/// Counts of chunked prompt rows and mixed steps observed on an executor.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct ChunkStats {
+    pub chunked_steps: u64,
+    pub chunked_rows: u64,
+    pub chunked_tokens: u64,
+    pub hybrid_mixed_steps: u64,
+}
+
+impl ChunkStats {
+    fn observe(&mut self, step: &StepInput) {
+        if step.seqs.is_empty() {
+            return;
+        }
+        let mut rows = 0u64;
+        let mut tokens = 0u64;
+        let mut has_serial = false;
+        for (i, e) in step.seqs.iter().enumerate() {
+            if step.aux.chunked.get(i).copied().unwrap_or(false) {
+                rows += 1;
+                tokens += u64::from(e.num_tokens);
+            } else {
+                has_serial = true;
+            }
+        }
+        if rows > 0 {
+            self.chunked_steps += 1;
+            self.chunked_rows += rows;
+            self.chunked_tokens += tokens;
+            if has_serial {
+                self.hybrid_mixed_steps += 1;
+            }
+        }
+    }
+}
+
+/// Lightweight executor wrapper that forwards `chunk_grid` and counts chunked rows
+/// without requesting logits.
+struct ChunkCounter<E> {
+    inner: E,
+    stats: ChunkStats,
+}
+
+impl<E> ChunkCounter<E> {
+    fn new(inner: E) -> Self {
+        ChunkCounter {
+            inner,
+            stats: ChunkStats::default(),
+        }
+    }
+}
+
+impl<E: Executor> Executor for ChunkCounter<E> {
+    fn spec(&self) -> &ModelSpec {
+        self.inner.spec()
+    }
+
+    fn chunk_grid(&self) -> Option<u32> {
+        self.inner.chunk_grid()
+    }
+
+    fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
+        self.stats.observe(step);
+        self.inner.execute(step)
+    }
+}
+
 /// An executor whose every produced token's logits are kept by position, and, while a
 /// passage is set, whose produced tokens are the passage's next ones. It counts the rows
 /// the engine runs chunked.
@@ -149,7 +219,7 @@ pub struct Tap<E> {
     pub inner: E,
     forced: Mutex<Option<Vec<u32>>>,
     rows: Mutex<Vec<Kept>>,
-    chunked: AtomicU64,
+    stats: ChunkStats,
 }
 
 impl<E> Tap<E> {
@@ -158,13 +228,12 @@ impl<E> Tap<E> {
             inner,
             forced: Mutex::new(None),
             rows: Mutex::new(Vec::new()),
-            chunked: AtomicU64::new(0),
+            stats: ChunkStats::default(),
         }
     }
 
-    /// The rows run chunked so far.
-    fn chunked_rows(&self) -> u64 {
-        self.chunked.load(Ordering::Relaxed)
+    fn chunk_stats(&self) -> ChunkStats {
+        self.stats
     }
 
     fn force(&self, passage: Option<Vec<u32>>) {
@@ -189,8 +258,7 @@ impl<E: Executor> Executor for Tap<E> {
     }
 
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
-        let chunked = step.aux.chunked.iter().filter(|&&c| c).count() as u64;
-        self.chunked.fetch_add(chunked, Ordering::Relaxed);
+        self.stats.observe(step);
         let mut s = step.clone();
         s.return_logits = true;
         let mut out = self.inner.execute(&s)?;
@@ -405,12 +473,15 @@ impl<D: Qwen4Device> Setup<'_, D> {
         k: u32,
         record: bool,
     ) -> Res<Qwen4CudaExecutor<D>> {
+        if self.dn_overlap && !self.span_hybrid {
+            return Err("dn_overlap requires span_hybrid".into());
+        }
         let t = Instant::now();
         let dev = (self.open)(profile)?;
         let mut cfg = self.cuda_config(k, record);
         if profile == QwenProfile::Fast && self.span_hybrid {
             cfg.span_hybrid = true;
-            cfg.dn_overlap = true;
+            cfg.dn_overlap = self.dn_overlap;
         }
         let mut ex = Qwen4CudaExecutor::new(dev, &self.model, cfg).map_err(|e| e.to_string())?;
         ex.set_decode_path(self.path).map_err(|e| e.to_string())?;
@@ -422,20 +493,56 @@ impl<D: Qwen4Device> Setup<'_, D> {
         Ok(ex)
     }
 
-    /// The rows `tap` ran chunked: some when the fast profile runs chunked spans, none
-    /// otherwise.
-    fn chunked<E>(&self, profile: QwenProfile, tap: &Tap<E>) -> Res<u64> {
-        let n = tap.chunked_rows();
+    /// Verifies that the executor's chunk grid and chunked-row counts match `span_hybrid`.
+    fn verify_chunked(
+        &self,
+        profile: QwenProfile,
+        grid: Option<u32>,
+        stats: ChunkStats,
+        require_nonzero: bool,
+    ) -> Res<()> {
         let want = profile == QwenProfile::Fast && self.span_hybrid;
-        if want == (n > 0) {
-            Ok(n)
+        let want_grid = want.then_some(CHUNK);
+        if grid != want_grid {
+            return Err(format!(
+                "{}: chunk_grid was {grid:?}, expected {want_grid:?}",
+                profile.name()
+            ));
+        }
+        let ok = if require_nonzero {
+            want == (stats.chunked_rows > 0)
+        } else {
+            want || stats.chunked_rows == 0
+        };
+        if ok {
+            Ok(())
         } else {
             Err(format!(
-                "{}: {n} rows ran chunked with the chunked spans {}",
+                "{}: {} rows ran chunked with the chunked spans {}",
                 profile.name(),
+                stats.chunked_rows,
                 if want { "on" } else { "off" }
             ))
         }
+    }
+
+    fn insert_chunk_metrics(
+        &self,
+        map: &mut serde_json::Map<String, Value>,
+        profile: QwenProfile,
+        grid: Option<u32>,
+        stats: ChunkStats,
+    ) {
+        let overlap = profile == QwenProfile::Fast && self.span_hybrid && self.dn_overlap;
+        map.insert("chunk_grid".into(), json!(grid));
+        map.insert("chunked_steps".into(), json!(stats.chunked_steps));
+        map.insert("chunked_rows".into(), json!(stats.chunked_rows));
+        map.insert("chunked_tokens".into(), json!(stats.chunked_tokens));
+        map.insert("hybrid_mixed_steps".into(), json!(stats.hybrid_mixed_steps));
+        map.insert(
+            "dn_overlap_eligible_steps".into(),
+            json!(if overlap { stats.hybrid_mixed_steps } else { 0 }),
+        );
     }
 
     fn engine<E: Executor>(&self, ex: E, k: u32) -> Res<Engine<E>> {
@@ -561,11 +668,11 @@ impl<D: Qwen4Device> Setup<'_, D> {
             let mut eng = self.engine(Tap::new(ex), 0)?;
             let (walked, prefills) = self.walk(&mut eng, &passage, &ends)?;
             let s = eng.executor().inner.decode_stats();
+            let grid = eng.executor().chunk_grid();
+            let cs = eng.executor().chunk_stats();
+            self.verify_chunked(profile, grid, cs, true)?;
             let mut r = serde_json::Map::new();
-            r.insert(
-                "chunked_rows".into(),
-                json!(self.chunked(profile, eng.executor())?),
-            );
+            self.insert_chunk_metrics(&mut r, profile, grid, cs);
             r.insert(
                 "decode_steps".into(),
                 json!({"eager": s.eager, "direct": s.direct, "replay": s.replay}),
@@ -702,7 +809,9 @@ impl<D: Qwen4Device> Setup<'_, D> {
             eng.executor().take();
             // The walks are generated positions and the question may be shorter than a
             // chunk, so health records the chunked rows without requiring any.
-            let chunked = eng.executor().chunked_rows();
+            let grid = eng.executor().chunk_grid();
+            let cs = eng.executor().chunk_stats();
+            self.verify_chunked(profile, grid, cs, false)?;
             let reply = out.get(&1).cloned().unwrap_or_default();
             let paris = !answer.is_empty() && reply.windows(answer.len()).any(|w| w == answer);
             let name = profile.name();
@@ -730,7 +839,7 @@ impl<D: Qwen4Device> Setup<'_, D> {
                 .collect();
             r.insert("reply".into(), json!(reply));
             r.insert("paris".into(), json!(paris));
-            r.insert("chunked_rows".into(), json!(chunked));
+            self.insert_chunk_metrics(&mut r, profile, grid, cs);
             report.insert(name.into(), Value::Object(r));
         }
         Ok((Value::Object(report), fails))
@@ -791,10 +900,18 @@ impl<D: Qwen4Device> Setup<'_, D> {
                         "logit_rows": rows.len(), "vocab": self.sampleable}),
                     );
                 }
-                let chunked = self.chunked(profile, eng.executor())?;
+                let grid = eng.executor().chunk_grid();
+                let cs = eng.executor().chunk_stats();
+                self.verify_chunked(profile, grid, cs, true)?;
                 report.insert(
                     format!("{}_{k}_chunked_rows", profile.name()),
-                    json!(chunked),
+                    json!(cs.chunked_rows),
+                );
+                let mut metrics = serde_json::Map::new();
+                self.insert_chunk_metrics(&mut metrics, profile, grid, cs);
+                report.insert(
+                    format!("{}_{k}_exercise", profile.name()),
+                    Value::Object(metrics),
                 );
             }
         }
@@ -814,7 +931,7 @@ impl<D: Qwen4Device> Setup<'_, D> {
             let name = profile.name();
             let mut first: Option<BTreeMap<u64, Vec<u32>>> = None;
             for k in 0..=3u32 {
-                let ex = self.executor(profile, k, false)?;
+                let ex = ChunkCounter::new(self.executor(profile, k, false)?);
                 let mut eng = self.engine(ex, k)?;
                 let reqs = vec![
                     request(1, &prompt, greedy(), 48),
@@ -823,16 +940,22 @@ impl<D: Qwen4Device> Setup<'_, D> {
                 ];
                 let t = Instant::now();
                 let (out, steps) = drive(&mut eng, reqs)?;
-                let s = eng.executor().decode_stats();
+                let s = eng.executor().inner.decode_stats();
+                let grid = eng.executor().chunk_grid();
+                let cs = eng.executor().stats;
+                self.verify_chunked(profile, grid, cs, true)?;
                 let tokens: usize = out.values().map(Vec::len).sum();
-                report.insert(
-                    format!("{name}_k{k}"),
-                    json!({
-                        "steps": steps, "tokens": tokens, "seconds": t.elapsed().as_secs_f64(),
-                        "decode_steps": {"eager": s.eager, "direct": s.direct, "replay": s.replay},
-                        "outputs": out,
-                    }),
+                let mut entry = serde_json::Map::new();
+                entry.insert("steps".into(), json!(steps));
+                entry.insert("tokens".into(), json!(tokens));
+                entry.insert("seconds".into(), json!(t.elapsed().as_secs_f64()));
+                entry.insert(
+                    "decode_steps".into(),
+                    json!({"eager": s.eager, "direct": s.direct, "replay": s.replay}),
                 );
+                self.insert_chunk_metrics(&mut entry, profile, grid, cs);
+                entry.insert("outputs".into(), json!(out));
+                report.insert(format!("{name}_k{k}"), Value::Object(entry));
                 match &first {
                     Some(f) if f != &out => {
                         fails.push(format!(

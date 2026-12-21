@@ -273,7 +273,7 @@ class Memory(threading.Thread):
 
 def from_log(path: Path) -> dict:
     text = path.read_text(errors="replace") if path.exists() else ""
-    found = {}
+    found: dict = {}
     for key in ("kv_blocks", "state_buffers", "host_kv_blocks", "host_state_buffers", "draft_tokens", "scratch"):
         m = re.search(rf"\b{key}=(\d+)", text)
         if m:
@@ -281,6 +281,13 @@ def from_log(path: Path) -> dict:
     m = re.search(r"\bprofile=\"?(\w+)", text)
     if m:
         found["profile"] = m.group(1)
+    serial_line = next(
+        (line.strip() for line in text.splitlines() if "Qwen4 serves with the serial DeltaNet recurrence throughout" in line),
+        None,
+    )
+    found["serial_fallback"] = serial_line is not None
+    if serial_line is not None:
+        found["serial_fallback_line"] = serial_line
     return found
 
 
@@ -354,8 +361,18 @@ def cmd_check(args) -> int:
     pools = from_log(Path(args.log))
     result["pools"] = pools
     check("the node logged its pools and step scratch bound", "kv_blocks" in pools and "scratch" in pools, pools)
+    block = int(get("KV_BLOCK_SIZE"))
+    step_tokens = int(values.get(prefix + "MAX_BATCHED_TOKENS", "64"))
+    prefill_chunk = int(values.get(prefix + "MAX_PREFILL_CHUNK", "64"))
+    expects_hybrid = block >= 2 and (64 % block == 0) and step_tokens >= 64 and prefill_chunk >= 64
+    result["expects_hybrid"] = expects_hybrid
+    if expects_hybrid:
+        check(
+            "the node did not fall back to serial DeltaNet",
+            not pools["serial_fallback"],
+            pools.get("serial_fallback_line", ""),
+        )
     if "kv_blocks" in pools:
-        block = int(get("KV_BLOCK_SIZE"))
         result["kv_positions"] = pools["kv_blocks"] * block
     result["checks"] = checks
     Path(args.out).write_text(json.dumps(result, indent=1) + "\n")

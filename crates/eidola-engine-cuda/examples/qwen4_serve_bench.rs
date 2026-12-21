@@ -54,42 +54,52 @@
 //! every seat's longest sequence (twice in conversations) unless `--kv-blocks`.
 //! `--overlap off` has the CUDA executor build every table of an eager step before its
 //! first launch, rather than launch each pass as its table is built (`on`, the default).
-//! `--hybrid on` runs the CUDA executor's chunked prompt spans (fast profile only): every
-//! prompt position outside a turn's generated spans on the chunked DeltaNet forward, on
-//! the 64-position grid; `--dn-overlap off` keeps the serial recurrence in line with it
-//! rather than on a side stream (`on`, the default with `--hybrid on`). A later turn of a
-//! conversation marks the earlier turns' generated tokens as such, whatever `--hybrid`.
+//! `--hybrid on` (the default for `--executor cuda --profile fast`, matching the B200
+//! deployment) runs the CUDA executor's chunked prompt spans: every prompt position
+//! outside a turn's generated spans on the chunked DeltaNet forward, on the 64-position
+//! grid; `--dn-overlap on` (the default with `--hybrid on`) runs the serial recurrence on
+//! a side stream beside it (`off` keeps it inline). Pass `--hybrid off` for the serial
+//! control. Conflicting flags (`--hybrid off --dn-overlap on`, `--hybrid on` with `--executor
+//! cpu`, `--profile exact`, or a prefill chunk / step under 64, or conflicting `--graphs`
+//! and `--path`) and unknown/duplicate options are refused rather than silently falling
+//! back. A later turn of a conversation marks the earlier turns' generated tokens as such,
+//! whatever `--hybrid`.
 //! `--pinned-tables off` copies each table to the device from pageable memory as it is
 //! built, rather than through the table ring's page-locked mirror (`on`, the default).
 //! `--idle-clock on` times the device's waits on the host (the executor's idle clock):
 //! each line's `device_idle` is the device's idle time by the host stage it waited on
 //! (and `between`, the engine's time between steps) and `device_idle_ms` their sum.
-//! `--seats N` (by default the highest concurrency, and at least 2) is the sequences a
-//! step may hold, as a node's `MAX_SEQS`: at a concurrency above it the requests past
-//! the seats wait in the engine's queue. Profile, graphs, path, overlap and seats are
-//! recorded in each line.
+//! `--seats N` (by default the highest concurrency, and at least 2; the B200 deployment's
+//! is 128) is the sequences a step may hold, as a node's `MAX_SEQS`: at a concurrency
+//! above it the requests past the seats wait in the engine's queue. Profile, graphs, path,
+//! hybrid, dn_overlap, overlap, block size, prompt source, actual chunked exercise and
+//! seats are recorded in each line.
 //!
 //! The scheduler takes steps of `--step-tokens` tokens (by default 2,048, the
-//! deployment's) and prefill chunks of `--prefill-chunk` positions (by default 256). The
-//! executor is configured for sequences of `--max-model-len` positions (by default the
-//! workload's longest to a power of two; the deployment's is 262,144), which sizes the
-//! tables a step builds. Prompts come from `--prompts` (`{"b": [[ids]],
-//! "conversations": [{"first": [ids], "later": [[ids]]}]}`, text tokenised as the
-//! reference's runs were: acceptance of drafts depends on the text), else seeded random
-//! ids below the model's vocabulary. `--layers N` keeps only the checkpoint's first `N`
-//! layers (the model crate's truncation): the step's cost a layer of each kind, from runs
-//! at counts that differ by one layer of that kind (the fourth is the first attention
-//! layer), its tokens meaningless. One executor and engine serve every concurrency in
-//! turn. Each run is one JSON line: output and input tokens per second, the time to the
-//! first token, the decode rate per stream, the time between a stream's deliveries of
-//! tokens (`itl_median_ms`, `itl_p99_ms`, `itl_max_ms`), the drafted tokens per step, the drafts
-//! proposed and accepted at each depth and the share accepted, the steps each path ran,
-//! and the CUDA executor's graph captures and steps that fit a rung but ran eagerly. The
-//! CUDA executor's lines also carry the host's CPU model and cores (`host_cpu`), the
-//! engine's step wall summed (`step_wall_ms`), and the executor's host time in each stage
-//! of its steps during the run, by the steps' target rows (`host_times`: per bucket and
-//! stage the steps, the sum and the 50th, 90th and 99th percentiles and the most, in
-//! microseconds; `HostTimes`).
+//! deployment's) and prefill chunks of `--prefill-chunk` positions (by default 512, the
+//! deployment's). The executor is configured for sequences of `--max-model-len` positions
+//! (by default the workload's longest to a power of two; the B200 deployment's is
+//! 1,048,576), which sizes the tables a step builds. Prompts come from `--prompts`
+//! (`{"b": [[ids]], "conversations": [{"first": [ids], "later": [[ids]]}]}`, text tokenised
+//! as the reference's runs were: acceptance of drafts depends on the text, recorded as
+//! `prompt_source: "prompts_file"`, `smoke_random: false` with `prompts_sha256`), else
+//! seeded random ids below the model's vocabulary (explicitly recorded as
+//! `prompt_source: "random_ids"`, `smoke_random: true`). `--layers N` keeps only the
+//! checkpoint's first `N` layers (the model crate's truncation): the step's cost a layer
+//! of each kind, from runs at counts that differ by one layer of that kind (the fourth is
+//! the first attention layer), its tokens meaningless. One executor and engine serve every
+//! concurrency in turn. Each run is one JSON line: output and input tokens per second, the
+//! time to the first token, the decode rate per stream, the time between a stream's
+//! deliveries of tokens (`itl_median_ms`, `itl_p99_ms`, `itl_max_ms`), the drafted tokens
+//! per step, the drafts proposed and accepted at each depth and the share accepted, the
+//! steps each path ran, the observed chunk grid and chunked/mixed-step exercise counts
+//! (`chunk_grid`, `chunked_steps`, `chunked_rows`, `chunked_tokens`, `hybrid_mixed_steps`,
+//! `dn_overlap_eligible_steps`), and the CUDA executor's graph captures and steps that fit a rung
+//! but ran eagerly. The CUDA executor's lines also carry the host's CPU model and cores
+//! (`host_cpu`), the engine's step wall summed (`step_wall_ms`), and the executor's host
+//! time in each stage of its steps during the run, by the steps' target rows (`host_times`:
+//! per bucket and stage the steps, the sum and the 50th, 90th and 99th percentiles and the
+//! most, in microseconds; `HostTimes`).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -97,11 +107,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use eidola_engine::engine::{CacheScope, DRAFT_DEPTHS, Engine, Request, SchedulerConfig};
-use eidola_engine::executor::Executor;
+use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
 use eidola_engine::kv::CachePolicy;
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::secret::{BootKey, CacheKey, SaltDeriver};
-use eidola_engine::spec::Bucket;
+use eidola_engine::spec::{Bucket, ModelSpec};
 use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
 use eidola_engine_cuda::KernelDir;
 use eidola_engine_cuda::memory::{IDLE_KINDS, IdleTimes};
@@ -109,8 +119,9 @@ use eidola_engine_cuda::mimo::graph::CudaGraphs;
 use eidola_engine_cuda::profile::QwenProfile;
 use eidola_engine_cuda::qwen4::cutlass::BF16_SPLITS;
 use eidola_engine_cuda::qwen4::executor::{
-    DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy,
+    DecodePath, Qwen4CudaExecutor, Qwen4CudaExecutorConfig, StateStrategy, chunked_widths,
 };
+use eidola_engine_cuda::qwen4::gdn_chunk::CHUNK;
 use eidola_engine_cuda::qwen4::host_times::{HostTimes, idle_kind_name};
 use eidola_engine_cuda::rungs::DecodeStats;
 use eidola_engine_model::WeightSet;
@@ -322,6 +333,66 @@ fn pct(v: &mut [f64], q: f64) -> f64 {
     v[i]
 }
 
+/// Actual fast-path exercise observed across steps submitted to an executor.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct ExerciseStats {
+    chunked_steps: u64,
+    chunked_rows: u64,
+    chunked_tokens: u64,
+    hybrid_mixed_steps: u64,
+}
+
+/// Thin executor wrapper that forwards `chunk_grid` and counts chunked prompt rows and
+/// mixed (chunked + serial) steps without altering execution.
+struct ObservedExecutor<E> {
+    inner: E,
+    exercise: ExerciseStats,
+}
+
+impl<E> ObservedExecutor<E> {
+    fn new(inner: E) -> Self {
+        ObservedExecutor {
+            inner,
+            exercise: ExerciseStats::default(),
+        }
+    }
+}
+
+impl<E: Executor> Executor for ObservedExecutor<E> {
+    fn spec(&self) -> &ModelSpec {
+        self.inner.spec()
+    }
+
+    fn chunk_grid(&self) -> Option<u32> {
+        self.inner.chunk_grid()
+    }
+
+    fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
+        if !step.seqs.is_empty() {
+            let mut rows = 0u64;
+            let mut tokens = 0u64;
+            let mut has_serial = false;
+            for (i, e) in step.seqs.iter().enumerate() {
+                if step.aux.chunked.get(i).copied().unwrap_or(false) {
+                    rows += 1;
+                    tokens += u64::from(e.num_tokens);
+                } else {
+                    has_serial = true;
+                }
+            }
+            if rows > 0 {
+                self.exercise.chunked_steps += 1;
+                self.exercise.chunked_rows += rows;
+                self.exercise.chunked_tokens += tokens;
+                if has_serial {
+                    self.exercise.hybrid_mixed_steps += 1;
+                }
+            }
+        }
+        self.inner.execute(step)
+    }
+}
+
 /// What every run of the bench shares, whichever executor serves.
 struct Bench {
     workload: String,
@@ -331,11 +402,15 @@ struct Bench {
     profile: QwenProfile,
     graphs: CudaGraphs,
     path: DecodePath,
+    block_size: u32,
     prefill_chunk: u32,
     step_tokens: u32,
     max_model_len: u32,
+    hybrid: bool,
+    dn_overlap: bool,
     executor: String,
     prompts: Option<serde_json::Value>,
+    prompts_sha256: Option<String>,
     vocab: u32,
     out: PathBuf,
     layers: Option<usize>,
@@ -365,7 +440,7 @@ fn serve<E: Executor>(
 ) {
     let seats = b.seats;
     let mut eng = Engine::new(
-        ex,
+        ObservedExecutor::new(ex),
         SchedulerConfig {
             max_batched_tokens: b.step_tokens,
             max_seqs: seats,
@@ -430,7 +505,8 @@ fn serve<E: Executor>(
                 spans: Vec::new(),
             });
         }
-        let stats0 = stats(eng.executor());
+        let stats0 = stats(&eng.executor().inner);
+        let ex0 = eng.executor().exercise;
         let (core0, tier0, stripped0) = (
             eng.stats(),
             eng.kv().tier_stats(),
@@ -521,7 +597,16 @@ fn serve<E: Executor>(
             produced_steps += u64::from(any);
         }
         let wall = t0.elapsed().as_secs_f64();
-        let st = stats(eng.executor());
+        let st = stats(&eng.executor().inner);
+        let ex1 = eng.executor().exercise;
+        let chunked_steps = ex1.chunked_steps - ex0.chunked_steps;
+        let chunked_rows = ex1.chunked_rows - ex0.chunked_rows;
+        let chunked_tokens = ex1.chunked_tokens - ex0.chunked_tokens;
+        let hybrid_mixed_steps = ex1.hybrid_mixed_steps - ex0.hybrid_mixed_steps;
+        // Counts submitted mixed steps with overlap enabled. Only a device trace
+        // can show whether the two streams actually overlapped.
+        let dn_overlap_eligible_steps = if b.dn_overlap { hybrid_mixed_steps } else { 0 };
+        let chunk_grid = eng.executor().chunk_grid();
         // Hash complete streams in conversation/turn order outside the timed region.
         let mut ordered: Vec<&Live> = done.iter().collect();
         ordered.sort_unstable_by_key(|l| (l.conv, l.turn));
@@ -551,8 +636,9 @@ fn serve<E: Executor>(
             .collect();
         let mut line = json!({
             "workload": b.workload, "executor": b.executor, "profile": b.profile.name(),
-            "graphs": b.graphs.as_str(), "prefill_chunk": b.prefill_chunk,
-            "step_tokens": b.step_tokens, "max_model_len": b.max_model_len, "layers": b.layers,
+            "graphs": b.graphs.as_str(), "block_size": b.block_size,
+            "prefill_chunk": b.prefill_chunk, "step_tokens": b.step_tokens,
+            "max_model_len": b.max_model_len, "layers": b.layers,
             "draft": b.draft, "concurrency": c, "requests": done.len(),
             "output_spread": b.output_spread, "seats": b.seats,
             "wall_seconds": wall, "output_tokens": output, "input_tokens": input,
@@ -573,6 +659,22 @@ fn serve<E: Executor>(
             "replayed_steps": st.replay - stats0.replay,
             "path": format!("{:?}", b.path),
         });
+        let exercise = json!({
+            "hybrid": if b.hybrid { "on" } else { "off" },
+            "dn_overlap": if b.dn_overlap { "on" } else { "off" },
+            "chunk_grid": chunk_grid,
+            "chunked_steps": chunked_steps,
+            "chunked_rows": chunked_rows,
+            "chunked_tokens": chunked_tokens,
+            "hybrid_mixed_steps": hybrid_mixed_steps,
+            "dn_overlap_eligible_steps": dn_overlap_eligible_steps,
+            "prompt_source": if b.prompts.is_some() { "prompts_file" } else { "random_ids" },
+            "smoke_random": b.prompts.is_none(),
+            "prompts_sha256": b.prompts_sha256,
+        });
+        if let (Some(l), serde_json::Value::Object(x)) = (line.as_object_mut(), exercise) {
+            l.extend(x);
+        }
         // What pressure on the pools cost the run: preemptions and the positions they
         // recomputed, the prefix cache's hits, and the host tier's moves.
         let (core, tier) = (eng.stats(), eng.kv().tier_stats());
@@ -609,7 +711,7 @@ fn serve<E: Executor>(
             l.insert("acceptance_by_depth".into(), json!(share));
         }
         if let (Some(l), serde_json::Value::Object(x)) =
-            (line.as_object_mut(), extra(eng.executor()))
+            (line.as_object_mut(), extra(&eng.executor().inner))
         {
             l.extend(x);
         }
@@ -652,6 +754,268 @@ fn host_times_json(t: &HostTimes) -> serde_json::Value {
         .collect()
 }
 
+const KNOWN_OPTIONS: &[&str] = &[
+    "executor",
+    "concurrency",
+    "draft",
+    "profile",
+    "graphs",
+    "path",
+    "kv-gb",
+    "prompts",
+    "prefill-chunk",
+    "step-tokens",
+    "max-model-len",
+    "kv-blocks",
+    "state-buffers",
+    "host-blocks",
+    "host-state-buffers",
+    "layers",
+    "output-spread",
+    "overlap",
+    "seats",
+    "idle-clock",
+    "pinned-tables",
+    "hybrid",
+    "dn-overlap",
+];
+
+fn parse_on_off(name: &str, value: &str) -> Result<bool, String> {
+    match value {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("{name}: on or off")),
+    }
+}
+
+fn parse_options(args: &[String]) -> Result<HashMap<String, String>, String> {
+    let mut opt = HashMap::new();
+    let mut it = args.iter();
+    while let Some(k) = it.next() {
+        let Some(name) = k.strip_prefix("--") else {
+            return Err(format!("unexpected argument {k} (expected --option value)"));
+        };
+        if !KNOWN_OPTIONS.contains(&name) {
+            return Err(format!("unknown option --{name}"));
+        }
+        let v = it.next().ok_or_else(|| format!("{k} needs a value"))?;
+        if opt.insert(name.to_string(), v.clone()).is_some() {
+            return Err(format!("duplicate option --{name}"));
+        }
+    }
+    Ok(opt)
+}
+
+#[derive(Debug, PartialEq)]
+struct RunConfig {
+    executor: String,
+    conc: Vec<usize>,
+    draft: u32,
+    profile: QwenProfile,
+    graphs: CudaGraphs,
+    path: DecodePath,
+    overlap: bool,
+    hybrid: bool,
+    dn_overlap: bool,
+    pinned_tables: bool,
+    idle_clock: bool,
+    block_size: u32,
+    prefill_chunk: u32,
+    step_tokens: u32,
+    kv_gb: f64,
+    layers: Option<usize>,
+    seats: u32,
+    output_spread: u32,
+    max_model_len: u32,
+    state_buffers: u32,
+    kv_blocks: Option<u32>,
+    host_blocks: u32,
+    host_state_buffers: u32,
+    prompts_path: Option<String>,
+}
+
+fn resolve_run_config(wl: &Workload, opt: &HashMap<String, String>) -> Result<RunConfig, String> {
+    let conc: Vec<usize> = match opt.get("concurrency") {
+        None => wl.concurrency.clone(),
+        Some(l) => l
+            .split(',')
+            .map(|c| c.parse::<usize>().map_err(|_| "concurrency".to_string()))
+            .collect::<Result<Vec<_>, _>>()?,
+    };
+    if conc.is_empty() || conc.contains(&0) {
+        return Err("concurrency: positive integers".into());
+    }
+    let draft: u32 = opt
+        .get("draft")
+        .map_or(Ok(0), |s| s.parse().map_err(|_| "draft".to_string()))?;
+    let profile = QwenProfile::parse(opt.get("profile").map_or("fast", String::as_str))
+        .ok_or_else(|| "profile: fast or exact".to_string())?;
+    let graphs_opt = opt
+        .get("graphs")
+        .map(|s| CudaGraphs::parse(s))
+        .transpose()?;
+    let path_opt = match opt.get("path").map(String::as_str) {
+        None => None,
+        Some("eager") => Some(DecodePath::Eager),
+        Some("direct") => Some(DecodePath::Direct),
+        Some("replay") => Some(DecodePath::Replay),
+        Some(p) => return Err(format!("path {p}: eager, direct or replay")),
+    };
+    let (graphs, path) = match (graphs_opt, path_opt) {
+        (None, None) => (CudaGraphs::On, DecodePath::Replay),
+        (Some(CudaGraphs::On), None) => (CudaGraphs::On, DecodePath::Replay),
+        (Some(CudaGraphs::Off), None) => (CudaGraphs::Off, DecodePath::Eager),
+        (None, Some(DecodePath::Replay)) => (CudaGraphs::On, DecodePath::Replay),
+        (None, Some(p @ (DecodePath::Eager | DecodePath::Direct))) => (CudaGraphs::Off, p),
+        (Some(CudaGraphs::On), Some(DecodePath::Replay)) => (CudaGraphs::On, DecodePath::Replay),
+        (Some(CudaGraphs::Off), Some(p @ (DecodePath::Eager | DecodePath::Direct))) => {
+            (CudaGraphs::Off, p)
+        }
+        (Some(g), Some(p)) => {
+            return Err(format!(
+                "--graphs {} conflicts with --path {p:?}",
+                g.as_str()
+            ));
+        }
+    };
+    let executor = opt
+        .get("executor")
+        .map_or("cuda", String::as_str)
+        .to_string();
+    if executor != "cpu" && executor != "cuda" {
+        return Err(format!("executor {executor}: cuda or cpu"));
+    }
+    let overlap = match opt.get("overlap") {
+        Some(v) => parse_on_off("overlap", v)?,
+        None => true,
+    };
+    let hybrid_opt = opt
+        .get("hybrid")
+        .map(|v| parse_on_off("hybrid", v))
+        .transpose()?;
+    if hybrid_opt == Some(true) && (executor != "cuda" || profile != QwenProfile::Fast) {
+        return Err("--hybrid on requires --executor cuda --profile fast".into());
+    }
+    let hybrid = hybrid_opt.unwrap_or(executor == "cuda" && profile == QwenProfile::Fast);
+    let dn_overlap_opt = opt
+        .get("dn-overlap")
+        .map(|v| parse_on_off("dn-overlap", v))
+        .transpose()?;
+    if dn_overlap_opt == Some(true) && !hybrid {
+        return Err("--dn-overlap on conflicts with --hybrid off".into());
+    }
+    let dn_overlap = dn_overlap_opt.unwrap_or(hybrid);
+    let pinned_tables = match opt.get("pinned-tables") {
+        Some(v) => parse_on_off("pinned-tables", v)?,
+        None => true,
+    };
+    let idle_clock = match opt.get("idle-clock") {
+        Some(v) => parse_on_off("idle-clock", v)?,
+        None => false,
+    };
+    let block_size = 16u32;
+    let prefill_chunk: u32 = opt.get("prefill-chunk").map_or(Ok(512), |s| {
+        s.parse().map_err(|_| "prefill-chunk".to_string())
+    })?;
+    let step_tokens: u32 = opt.get("step-tokens").map_or(Ok(2048), |s| {
+        s.parse().map_err(|_| "step-tokens".to_string())
+    })?;
+    if prefill_chunk == 0 {
+        return Err("prefill-chunk must be positive".into());
+    }
+    if step_tokens < prefill_chunk {
+        return Err("step-tokens below prefill-chunk".into());
+    }
+    if hybrid {
+        if block_size < 2 || !CHUNK.is_multiple_of(block_size) {
+            return Err(format!(
+                "--hybrid on requires block_size dividing {CHUNK}, got {block_size}"
+            ));
+        }
+        if prefill_chunk < CHUNK || step_tokens < CHUNK {
+            return Err(format!(
+                "--hybrid on requires --prefill-chunk ({prefill_chunk}) and --step-tokens \
+                 ({step_tokens}) at least {CHUNK} (pass --hybrid off for serial)"
+            ));
+        }
+    }
+    let prompts_path = opt.get("prompts").cloned();
+    if prompts_path.is_some() && wl.prompts.len() > 1 {
+        return Err("--prompts: a workload of several prompt lengths takes seeded ids".into());
+    }
+    let kv_gb: f64 = opt
+        .get("kv-gb")
+        .map_or(Ok(60.0), |s| s.parse().map_err(|_| "kv-gb".to_string()))?;
+    let layers: Option<usize> = opt
+        .get("layers")
+        .map(|s| s.parse().map_err(|_| "layers".to_string()))
+        .transpose()?;
+    let max_c = conc.iter().copied().max().unwrap_or(1);
+    let seats: u32 = match opt.get("seats") {
+        Some(n) => n.parse().map_err(|_| "seats".to_string())?,
+        None => u32::try_from(max_c.max(2)).map_err(|_| "concurrency".to_string())?,
+    };
+    if seats < 2 {
+        return Err("seats: at least 2".into());
+    }
+    let output_spread: u32 = opt.get("output-spread").map_or(Ok(0), |s| {
+        s.parse().map_err(|_| "output-spread".to_string())
+    })?;
+    if output_spread >= wl.shortest_out() {
+        return Err("output-spread must be below the workload's shortest output".into());
+    }
+    let longest = wl.longest(output_spread);
+    let max_model_len: u32 = match opt.get("max-model-len") {
+        Some(n) => n.parse().map_err(|_| "max-model-len".to_string())?,
+        None => u32::try_from(longest.next_power_of_two().max(2048))
+            .map_err(|_| "a sequence length".to_string())?,
+    };
+    if (max_model_len as usize) < longest {
+        return Err("max-model-len below the workload's longest sequence".into());
+    }
+    let conversation = wl.turns > 1;
+    let state_buffers: u32 = match opt.get("state-buffers") {
+        Some(n) => n.parse().map_err(|_| "state-buffers".to_string())?,
+        None if conversation => 2 * seats + 8,
+        None => seats + 8,
+    };
+    let kv_blocks: Option<u32> = opt
+        .get("kv-blocks")
+        .map(|n| n.parse().map_err(|_| "kv-blocks".to_string()))
+        .transpose()?;
+    let count = |name: &str| -> Result<u32, String> {
+        opt.get(name)
+            .map_or(Ok(0), |n| n.parse().map_err(|_| name.to_string()))
+    };
+    let (host_blocks, host_state_buffers) = (count("host-blocks")?, count("host-state-buffers")?);
+    Ok(RunConfig {
+        executor,
+        conc,
+        draft,
+        profile,
+        graphs,
+        path,
+        overlap,
+        hybrid,
+        dn_overlap,
+        pinned_tables,
+        idle_clock,
+        block_size,
+        prefill_chunk,
+        step_tokens,
+        kv_gb,
+        layers,
+        seats,
+        output_spread,
+        max_model_len,
+        state_buffers,
+        kv_blocks,
+        host_blocks,
+        host_state_buffers,
+        prompts_path,
+    })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
@@ -671,204 +1035,112 @@ fn main() {
         PathBuf::from(&args[3]),
         args[4].clone(),
     );
-    let mut opt: HashMap<String, String> = HashMap::new();
-    let mut it = args[5..].iter();
-    while let Some(k) = it.next() {
-        let v = it
-            .next()
-            .unwrap_or_else(|| fail(format!("{k} needs a value")));
-        opt.insert(k.trim_start_matches("--").to_string(), v.clone());
-    }
+    let opt = parse_options(&args[5..]).unwrap_or_else(|e| fail(e));
     let wl = load_workload(&workload).unwrap_or_else(|e| fail(e));
-    let conc: Vec<usize> = opt.get("concurrency").map_or_else(
-        || wl.concurrency.clone(),
-        |l| {
-            l.split(',')
-                .map(|c| c.parse().unwrap_or_else(|_| fail("concurrency")))
-                .collect()
-        },
-    );
-    let draft: u32 = opt
-        .get("draft")
-        .map_or(Ok(0), |s| s.parse())
-        .unwrap_or_else(|_| fail("draft"));
-    let profile = QwenProfile::parse(opt.get("profile").map_or("fast", String::as_str))
-        .unwrap_or_else(|| fail("profile: fast or exact"));
-    let graphs = CudaGraphs::parse(opt.get("graphs").map_or("on", String::as_str))
-        .unwrap_or_else(|e| fail(e));
-    let overlap = match opt.get("overlap").map_or("on", String::as_str) {
-        "on" => true,
-        "off" => false,
-        _ => fail("overlap: on or off"),
+    let rc = resolve_run_config(&wl, &opt).unwrap_or_else(|e| fail(e));
+    let (prompts, prompts_sha256) = match &rc.prompts_path {
+        Some(p) => {
+            let bytes = std::fs::read(p).unwrap_or_else(|e| fail(e));
+            let sha = eidola_engine_kernels::sha256_hex(&bytes);
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or_else(|e| fail(e));
+            (Some(parsed), Some(sha))
+        }
+        None => (None, None),
     };
-    let hybrid = match opt.get("hybrid").map_or("off", String::as_str) {
-        "on" => true,
-        "off" => false,
-        _ => fail("hybrid: on or off"),
-    };
-    let dn_overlap = hybrid
-        && match opt.get("dn-overlap").map_or("on", String::as_str) {
-            "on" => true,
-            "off" => false,
-            _ => fail("dn-overlap: on or off"),
-        };
-    let pinned_tables = match opt.get("pinned-tables").map_or("on", String::as_str) {
-        "on" => true,
-        "off" => false,
-        _ => fail("pinned-tables: on or off"),
-    };
-    let idle_clock = match opt.get("idle-clock").map_or("off", String::as_str) {
-        "on" => true,
-        "off" => false,
-        _ => fail("idle-clock: on or off"),
-    };
-    let prefill_chunk: u32 = opt
-        .get("prefill-chunk")
-        .map_or(Ok(256), |s| s.parse())
-        .unwrap_or_else(|_| fail("prefill-chunk"));
-    let step_tokens: u32 = opt
-        .get("step-tokens")
-        .map_or(Ok(2048), |s| s.parse())
-        .unwrap_or_else(|_| fail("step-tokens"));
-    if step_tokens < prefill_chunk {
-        fail("step-tokens below prefill-chunk");
-    }
-    let executor = opt
-        .get("executor")
-        .map_or("cuda", String::as_str)
-        .to_string();
-    let prompts: Option<serde_json::Value> = opt.get("prompts").map(|p| {
-        serde_json::from_slice(&std::fs::read(p).unwrap_or_else(|e| fail(e)))
-            .unwrap_or_else(|e| fail(e))
-    });
-    if prompts.is_some() && wl.prompts.len() > 1 {
-        fail("--prompts: a workload of several prompt lengths takes seeded ids");
-    }
-    let path = match opt.get("path").map(String::as_str) {
-        None if graphs == CudaGraphs::On => DecodePath::Replay,
-        None => DecodePath::Eager,
-        Some("eager") => DecodePath::Eager,
-        Some("direct") => DecodePath::Direct,
-        Some("replay") => DecodePath::Replay,
-        Some(p) => fail(format!("path {p}: eager, direct or replay")),
-    };
-    let kv_gb: f64 = opt
-        .get("kv-gb")
-        .map_or(Ok(60.0), |s| s.parse())
-        .unwrap_or_else(|_| fail("kv-gb"));
-    if executor != "cpu" && executor != "cuda" {
-        fail(format!("executor {executor}: cuda or cpu"));
-    }
-    if hybrid && (executor != "cuda" || profile != QwenProfile::Fast) {
-        fail("hybrid: the CUDA executor's fast profile only");
-    }
 
     let t = Instant::now();
     let store = Arc::new(WeightSet::open_dir(&ckpt).unwrap_or_else(|e| fail(e)));
-    let layers: Option<usize> = opt
-        .get("layers")
-        .map(|s| s.parse().unwrap_or_else(|_| fail("layers")));
     let mut cfg = config_of(&store).unwrap_or_else(|e| fail(e));
-    if let Some(n) = layers {
+    if let Some(n) = rc.layers {
         cfg = cfg.truncated(n).unwrap_or_else(|e| fail(e));
+    }
+    if rc.hybrid && !chunked_widths(&cfg) {
+        fail(
+            "--hybrid on requires a model with the chunked DeltaNet widths (pass --hybrid off for serial)",
+        );
     }
     let vocab = u32::try_from(cfg.vocab_size).unwrap_or_else(|_| fail("vocabulary"));
     let model = Arc::new(Qwen4Model::new(
         Qwen4Weights::load(store, cfg).unwrap_or_else(|e| fail(e)),
     ));
-    let max_c = conc.iter().copied().max().unwrap_or(1);
-    let seats: u32 = match opt.get("seats") {
-        Some(n) => n.parse().unwrap_or_else(|_| fail("seats")),
-        None => u32::try_from(max_c.max(2)).unwrap_or_else(|_| fail("concurrency")),
-    };
-    if seats < 2 {
-        fail("seats: at least 2");
-    }
-    let output_spread: u32 = opt
-        .get("output-spread")
-        .map_or(Ok(0), |s| s.parse())
-        .unwrap_or_else(|_| fail("output-spread"));
-    if output_spread >= wl.shortest_out() {
-        fail("output-spread must be below the workload's shortest output");
-    }
-    let longest = wl.longest(output_spread);
-    let max_model_len = match opt.get("max-model-len") {
-        Some(n) => n.parse().unwrap_or_else(|_| fail("max-model-len")),
-        None => u32::try_from(longest.next_power_of_two().max(2048))
-            .unwrap_or_else(|_| fail("a sequence length")),
-    };
-    if (max_model_len as usize) < longest {
-        fail("max-model-len below the workload's longest sequence");
-    }
-    let block_size = 16u32;
     let conversation = wl.turns > 1;
-    let state_buffers = match opt.get("state-buffers") {
-        Some(n) => n.parse().unwrap_or_else(|_| fail("state-buffers")),
-        None if conversation => 2 * seats + 8,
-        None => seats + 8,
-    };
-    let kv_blocks: Option<u32> = opt
-        .get("kv-blocks")
-        .map(|n| n.parse().unwrap_or_else(|_| fail("kv-blocks")));
-    let count = |name: &str| -> u32 {
-        opt.get(name)
-            .map_or(0, |n| n.parse().unwrap_or_else(|_| fail(name)))
-    };
-    let (host_blocks, host_state_buffers) = (count("host-blocks"), count("host-state-buffers"));
     let bench = Bench {
         workload,
         wl,
-        conc,
-        draft,
-        profile,
-        graphs,
-        path,
-        prefill_chunk,
-        step_tokens,
-        max_model_len,
-        executor: executor.clone(),
+        conc: rc.conc,
+        draft: rc.draft,
+        profile: rc.profile,
+        graphs: rc.graphs,
+        path: rc.path,
+        block_size: rc.block_size,
+        prefill_chunk: rc.prefill_chunk,
+        step_tokens: rc.step_tokens,
+        max_model_len: rc.max_model_len,
+        hybrid: rc.hybrid,
+        dn_overlap: rc.dn_overlap,
+        executor: rc.executor.clone(),
         prompts,
+        prompts_sha256,
         vocab,
         out,
-        layers,
-        output_spread,
-        seats,
+        layers: rc.layers,
+        output_spread: rc.output_spread,
+        seats: rc.seats,
     };
-    if executor == "cuda" {
-        let blocks = kv_gb * 1e9 / block_bytes(model.config(), block_size, draft > 0) as f64;
+    let prompt_label = if bench.prompts.is_some() {
+        "prompts_file"
+    } else {
+        "smoke/random_ids"
+    };
+    if rc.executor == "cuda" {
+        let blocks =
+            rc.kv_gb * 1e9 / block_bytes(model.config(), rc.block_size, rc.draft > 0) as f64;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let num_blocks = kv_blocks.unwrap_or((blocks as u32).max(2));
+        let num_blocks = rc.kv_blocks.unwrap_or((blocks as u32).max(2));
         let cfg = Qwen4CudaExecutorConfig {
-            block_size,
+            block_size: rc.block_size,
             num_blocks,
-            host_blocks,
-            state_buffers,
-            host_state_buffers,
-            num_state_slots: seats,
-            max_model_len,
+            host_blocks: rc.host_blocks,
+            state_buffers: rc.state_buffers,
+            host_state_buffers: rc.host_state_buffers,
+            num_state_slots: rc.seats,
+            max_model_len: rc.max_model_len,
             buckets: vec![Bucket {
-                max_seqs: seats,
-                max_tokens: step_tokens,
+                max_seqs: rc.seats,
+                max_tokens: rc.step_tokens,
             }],
-            draft_tokens: draft,
+            draft_tokens: rc.draft,
             sampleable_vocab_size: vocab,
             strategy: StateStrategy::Live,
             bf16_splits: BF16_SPLITS.to_vec(),
             graphs: CudaGraphs::Off,
             record: false,
-            span_hybrid: hybrid,
-            dn_overlap,
+            span_hybrid: rc.hybrid,
+            dn_overlap: rc.dn_overlap,
         };
-        let dev = eidola_engine_cuda::qwen4::cuda::open_profile(0, &KernelDir::new(&kdir), profile)
-            .unwrap_or_else(|e| fail(e));
+        let dev =
+            eidola_engine_cuda::qwen4::cuda::open_profile(0, &KernelDir::new(&kdir), rc.profile)
+                .unwrap_or_else(|e| fail(e));
         let mut ex = Qwen4CudaExecutor::new(dev, &model, cfg).unwrap_or_else(|e| fail(e));
-        ex.set_decode_path(path).unwrap_or_else(|e| fail(e));
-        ex.set_overlap(overlap);
-        ex.set_pinned_tables(pinned_tables);
-        ex.set_idle_clock(idle_clock).unwrap_or_else(|e| fail(e));
+        ex.set_decode_path(rc.path).unwrap_or_else(|e| fail(e));
+        ex.set_overlap(rc.overlap);
+        ex.set_pinned_tables(rc.pinned_tables);
+        ex.set_idle_clock(rc.idle_clock).unwrap_or_else(|e| fail(e));
         eprintln!(
-            "cuda executor ({}, {path:?}), draft {draft}, {num_blocks} KV blocks: loaded in {:.0} s",
+            "cuda executor ({}, {:?}, hybrid={}, dn_overlap={}, block={}, chunk={}, step={}, \
+             ctx={}, seats={}, prompts={}), draft {}, {num_blocks} KV blocks: loaded in {:.0} s",
             bench.profile.name(),
+            rc.path,
+            if rc.hybrid { "on" } else { "off" },
+            if rc.dn_overlap { "on" } else { "off" },
+            rc.block_size,
+            rc.prefill_chunk,
+            rc.step_tokens,
+            rc.max_model_len,
+            rc.seats,
+            prompt_label,
+            rc.draft,
             t.elapsed().as_secs_f64()
         );
         let cpu = host_cpu();
@@ -876,6 +1148,9 @@ fn main() {
         // between them.
         let last = std::cell::RefCell::new(HostTimes::default());
         let last_idle = std::cell::RefCell::new(IdleTimes::default());
+        let (overlap, pinned_tables, idle_clock) = (rc.overlap, rc.pinned_tables, rc.idle_clock);
+        let (state_buffers, host_blocks, host_state_buffers) =
+            (rc.state_buffers, rc.host_blocks, rc.host_state_buffers);
         serve(&bench, ex, Qwen4CudaExecutor::decode_stats, |e| {
             let now = e.host_times().clone();
             let run = now.since(&last.replace(now.clone()));
@@ -896,8 +1171,6 @@ fn main() {
                 "host_cpu": cpu,
                 "host_times": host_times_json(&run),
                 "overlap": if overlap { "on" } else { "off" },
-                "hybrid": if hybrid { "on" } else { "off" },
-                "dn_overlap": if dn_overlap { "on" } else { "off" },
                 "pinned_tables": if pinned_tables { "on" } else { "off" },
                 "idle_clock": if idle_clock { "on" } else { "off" },
                 "device_idle": by_stage,
@@ -913,29 +1186,34 @@ fn main() {
         return;
     }
     let ex_cfg = Qwen4CpuExecutorConfig {
-        block_size,
+        block_size: rc.block_size,
         // Every seat's longest sequence, the cached turns of a conversation besides.
-        num_blocks: kv_blocks.unwrap_or(
-            (1 + u32::from(conversation)) * seats * max_model_len.div_ceil(block_size) + 1,
+        num_blocks: rc.kv_blocks.unwrap_or(
+            (1 + u32::from(conversation)) * rc.seats * rc.max_model_len.div_ceil(rc.block_size) + 1,
         ),
-        host_blocks,
-        state_buffers,
-        host_state_buffers,
-        num_state_slots: seats,
-        max_model_len,
+        host_blocks: rc.host_blocks,
+        state_buffers: rc.state_buffers,
+        host_state_buffers: rc.host_state_buffers,
+        num_state_slots: rc.seats,
+        max_model_len: rc.max_model_len,
         buckets: vec![Bucket {
-            max_seqs: seats,
-            max_tokens: step_tokens,
+            max_seqs: rc.seats,
+            max_tokens: rc.step_tokens,
         }],
-        draft_tokens: draft,
+        draft_tokens: rc.draft,
         sampleable_vocab_size: vocab,
         record: false,
     };
     let ex = Qwen4CpuExecutor::new(model, ex_cfg);
     eprintln!(
-        "{executor} executor, draft {draft}: loaded in {:.0} s",
+        "{} executor (prompts={}), draft {}: loaded in {:.0} s",
+        rc.executor,
+        prompt_label,
+        rc.draft,
         t.elapsed().as_secs_f64()
     );
+    let (state_buffers, host_blocks, host_state_buffers) =
+        (rc.state_buffers, rc.host_blocks, rc.host_state_buffers);
     serve(
         &bench,
         ex,
@@ -1079,5 +1357,150 @@ mod tests {
     #[test]
     fn a_workload_the_file_lacks_is_refused() {
         assert!(load_workload("Q").is_err());
+    }
+
+    fn opts(pairs: &[&str]) -> HashMap<String, String> {
+        let args: Vec<String> = pairs.iter().map(|s| (*s).to_string()).collect();
+        parse_options(&args).expect("valid options")
+    }
+
+    #[test]
+    fn default_cuda_fast_config_matches_deployed_fast_path() {
+        let b = load_workload("B").expect("B");
+        let rc = resolve_run_config(&b, &opts(&[])).expect("default config");
+        assert_eq!(rc.executor, "cuda");
+        assert_eq!(rc.profile, QwenProfile::Fast);
+        assert_eq!(rc.graphs, CudaGraphs::On);
+        assert_eq!(rc.path, DecodePath::Replay);
+        assert!(rc.hybrid);
+        assert!(rc.dn_overlap);
+        assert_eq!(rc.block_size, 16);
+        assert_eq!(rc.prefill_chunk, 512);
+        assert_eq!(rc.step_tokens, 2048);
+    }
+
+    #[test]
+    fn serial_control_and_overlap_controls_are_explicit() {
+        let b = load_workload("B").expect("B");
+        let serial = resolve_run_config(&b, &opts(&["--hybrid", "off"])).expect("serial");
+        assert!(!serial.hybrid);
+        assert!(!serial.dn_overlap);
+
+        // Sub-64 prefill chunks are allowed only when serial is explicitly requested.
+        let small = resolve_run_config(&b, &opts(&["--hybrid", "off", "--prefill-chunk", "32"]))
+            .expect("explicit serial small chunk");
+        assert!(!small.hybrid);
+        assert_eq!(small.prefill_chunk, 32);
+
+        // Hybrid without side-stream overlap is explicit.
+        let no_ov = resolve_run_config(&b, &opts(&["--hybrid", "on", "--dn-overlap", "off"]))
+            .expect("hybrid without overlap");
+        assert!(no_ov.hybrid);
+        assert!(!no_ov.dn_overlap);
+
+        // CPU and exact profile default to serial without requiring --hybrid off.
+        let cpu = resolve_run_config(&b, &opts(&["--executor", "cpu"])).expect("cpu");
+        assert!(!cpu.hybrid && !cpu.dn_overlap);
+        let exact = resolve_run_config(&b, &opts(&["--profile", "exact"])).expect("exact");
+        assert!(!exact.hybrid && !exact.dn_overlap);
+    }
+
+    #[test]
+    fn conflicting_and_malformed_options_are_refused() {
+        let b = load_workload("B").expect("B");
+        for bad in [
+            &["--hybrid", "off", "--dn-overlap", "on"][..],
+            &["--executor", "cpu", "--hybrid", "on"][..],
+            &["--profile", "exact", "--hybrid", "on"][..],
+            &["--executor", "cpu", "--dn-overlap", "on"][..],
+            &["--profile", "exact", "--dn-overlap", "on"][..],
+            // Default hybrid=on must not silently fall back to serial when chunk < 64.
+            &["--prefill-chunk", "32"][..],
+            &["--hybrid", "on", "--prefill-chunk", "32"][..],
+            &["--graphs", "on", "--path", "eager"][..],
+            &["--graphs", "on", "--path", "direct"][..],
+            &["--graphs", "off", "--path", "replay"][..],
+        ] {
+            let o = opts(bad);
+            assert!(
+                resolve_run_config(&b, &o).is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
+        // Unknown, duplicate, and bare arguments are refused by parse_options.
+        for bad in [
+            &["--hybird", "on"][..],
+            &["--hybrid", "on", "--hybrid", "off"][..],
+            &["--prefill-chunk", "512", "--prefill-chunk", "256"][..],
+            &["bare", "value"][..],
+        ] {
+            let args: Vec<String> = bad.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                parse_options(&args).is_err(),
+                "expected parse error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn observed_executor_forwards_chunk_grid_and_counts_exercise() {
+        use eidola_engine::mock::{MockConfig, MockExecutor, qwen4_like_spec};
+
+        let run = |grid: Option<u32>| -> ExerciseStats {
+            let mut spec = qwen4_like_spec(64, 16, 128, 16, 4, 0);
+            spec.max_model_len = 512;
+            spec.buckets = vec![Bucket {
+                max_seqs: 4,
+                max_tokens: 256,
+            }];
+            let mut mock = MockExecutor::new(spec, MockConfig::default());
+            if let Some(g) = grid {
+                mock = mock.with_chunk_grid(g);
+            }
+            let obs = ObservedExecutor::new(mock);
+            assert_eq!(obs.chunk_grid(), grid);
+            let mut eng = Engine::new(
+                obs,
+                SchedulerConfig {
+                    max_batched_tokens: 256,
+                    max_seqs: 4,
+                    max_prefill_chunk: 64,
+                    eos_token_ids: Vec::new(),
+                    speculative: false,
+                    cache: CachePolicy::default(),
+                    sweep_interval_ms: 1000,
+                },
+            )
+            .expect("engine");
+            // Short request decodes serially while long request prefills in 64-token chunks.
+            for (id, len, max_tokens) in [(1u64, 4usize, 6u32), (2u64, 192usize, 2u32)] {
+                eng.submit(Request {
+                    id,
+                    prompt: vec![1; len],
+                    sampling: SamplingParams::greedy(),
+                    max_tokens,
+                    required_cached_tokens: 0,
+                    generated_spans: Vec::new(),
+                    stop_token_ids: Vec::new(),
+                    cache: CacheScope::Private,
+                })
+                .expect("submit");
+            }
+            let mut now = 0u64;
+            while eng.unfinished() > 0 {
+                eng.step(now).expect("step");
+                now += 1;
+            }
+            eng.executor().exercise
+        };
+
+        let hybrid = run(Some(CHUNK));
+        assert!(hybrid.chunked_steps > 0, "{hybrid:?}");
+        assert!(hybrid.chunked_rows > 0, "{hybrid:?}");
+        assert!(hybrid.chunked_tokens >= u64::from(CHUNK), "{hybrid:?}");
+        assert!(hybrid.hybrid_mixed_steps > 0, "{hybrid:?}");
+
+        let serial = run(None);
+        assert_eq!(serial, ExerciseStats::default());
     }
 }

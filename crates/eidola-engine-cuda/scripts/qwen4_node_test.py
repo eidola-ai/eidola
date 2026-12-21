@@ -156,6 +156,53 @@ class Overrides(unittest.TestCase):
             for name, value in result["deployment"].items():
                 self.assertIn(f"ENGINE_{name}={value}\n", env.getvalue())
 
+    def test_check_fails_on_unexpected_serial_fallback_in_node_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config, log, out = (root / name for name in ("config.yml", "node.log", "result.json"))
+            config.write_text('\n'.join([
+                '- EIDOLA_ENV_PREFIX: "ENGINE_"',
+                '- ENGINE_MODEL_ID: "qwen4"',
+                '- ENGINE_MAX_SEQS: "2"',
+                '- ENGINE_KV_BLOCK_SIZE: "16"',
+                '- ENGINE_MAX_BATCHED_TOKENS: "2048"',
+                '- ENGINE_MAX_PREFILL_CHUNK: "512"',
+                '- ENGINE_WEIGHTS_SHA256: "' + "a" * 64 + '"',
+            ]) + '\n')
+            log.write_text(
+                "kv_blocks=168138 scratch=4096\n"
+                'INFO Qwen4 serves with the serial DeltaNet recurrence throughout reason="test"\n'
+            )
+
+            def request(method, url, token, body=None, headers=None, **kwargs):
+                if method == "POST":
+                    return 200, sse(events())
+                if url.endswith("/v1/engine/info"):
+                    return 200, b'{"executor":"cuda","device":{"compute_capability":"10.0"}}'
+                return 200, b"ok"
+
+            argv = [
+                "qwen4_node.py", "check", "--config", str(config),
+                "--base", "http://localhost", "--token", "token",
+                "--log", str(log), "--out", str(out), "--burst", "1",
+            ]
+            with (patch.object(sys, "argv", argv),
+                  patch.object(node, "request", side_effect=request),
+                  patch.object(node, "wait_ready", return_value=0),
+                  patch.object(node, "HEALTH", [("health", ["ok"])]),
+                  patch.object(node, "EVAL", [("eval", ["ok"])]),
+                  patch.object(node, "Memory") as memory,
+                  patch.object(node, "log")):
+                memory.return_value.peak = 1
+                memory.return_value.total = 2
+                memory.return_value.samples = 1
+                self.assertEqual(node.main(), 1)
+            result = json.loads(out.read_text())
+            self.assertTrue(result["expects_hybrid"])
+            self.assertTrue(result["pools"]["serial_fallback"])
+            failed = [c["check"] for c in result["checks"] if not c["ok"]]
+            self.assertEqual(failed, ["the node did not fall back to serial DeltaNet"])
+
 
 if __name__ == "__main__":
     unittest.main()

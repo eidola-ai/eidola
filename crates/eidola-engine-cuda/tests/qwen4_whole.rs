@@ -223,6 +223,7 @@ fn the_whole_model_checks_pass_on_the_host() {
             sparse_from: SPARSE_FROM,
             floor: 0.99,
             span_hybrid: false,
+            dn_overlap: false,
         };
         let (r, fails) = setup.compare(&health, Some(&golden)).expect("compare");
         eprintln!("{path:?}: compare {r}");
@@ -250,6 +251,9 @@ fn the_whole_model_checks_pass_on_the_host() {
         let (r, fails) = setup.generate(&health).expect("generate");
         assert!(fails.is_empty(), "{path:?}: generate: {fails:?}");
         assert!(r["fast_k3"]["tokens"].as_u64() > Some(0));
+        assert_eq!(r["fast_k3"]["chunk_grid"], Value::Null);
+        assert_eq!(r["fast_k3"]["chunked_rows"], json!(0));
+        assert_eq!(r["fast_k3"]["dn_overlap_eligible_steps"], json!(0));
 
         let (r, _) = setup.health(&health).expect("health");
         for profile in ["exact", "fast"] {
