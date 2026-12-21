@@ -28705,9 +28705,16 @@ mod tests {
         let database = db::open(dir.path()).await.unwrap();
         let conn = db::connect(&database).await.unwrap();
 
-        db::insert_space(&conn, "s1", Some("Long"), "unlinked", 1)
-            .await
-            .unwrap();
+        db::instantiate_template(
+            &conn,
+            crate::config::DEFAULT_TEMPLATE_ID,
+            "s1",
+            Some("Long"),
+            "unlinked",
+            1,
+        )
+        .await
+        .unwrap();
         let human = db::HUMAN_PARTICIPANT_ID;
         let mk_action = |id: &str, item: &str, kind: &str, ts: i64| db::ActionEntry {
             id: id.into(),
@@ -29059,9 +29066,16 @@ mod tests {
         let database = db::open(dir.path()).await.unwrap();
         let conn = db::connect(&database).await.unwrap();
 
-        db::insert_space(&conn, "s-empty", Some("No Tools"), "unlinked", 1)
-            .await
-            .unwrap();
+        db::instantiate_template(
+            &conn,
+            crate::config::DEFAULT_TEMPLATE_ID,
+            "s-empty",
+            Some("No Tools"),
+            "unlinked",
+            1,
+        )
+        .await
+        .unwrap();
         assert!(
             load_own_traces(&conn, "s-empty", &["inf-none".into()])
                 .await
@@ -29070,9 +29084,16 @@ mod tests {
             "traceless space returns empty map immediately"
         );
 
-        db::insert_space(&conn, "s-tools", Some("Tools"), "unlinked", 2)
-            .await
-            .unwrap();
+        db::instantiate_template(
+            &conn,
+            crate::config::DEFAULT_TEMPLATE_ID,
+            "s-tools",
+            Some("Tools"),
+            "unlinked",
+            2,
+        )
+        .await
+        .unwrap();
         db::insert_participant(
             &conn,
             "agent-1",
