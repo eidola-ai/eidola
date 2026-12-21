@@ -395,7 +395,7 @@ fn mimo_step_streams_are_pinned() {
             "tiered drafted",
             with_host_tier(mimo(40), 96),
             config(11, 64, true),
-            "c3a19009a879b2bbd8ec78bb2ae0b988",
+            "300a8d232a9b8854a4f3bd082e78c64c",
         ),
     ];
     check(&cases, 11);
@@ -426,7 +426,7 @@ fn deepseek_step_streams_are_pinned() {
             "tiered drafted",
             with_host_tier(deepseek(56), 128),
             config(11, 64, true),
-            "ba15f0980ae8c88fdac3104e27586184",
+            "275ec08b91c7be8ca81bf1d19a79d818",
         ),
     ];
     check(&cases, 23);
@@ -479,10 +479,13 @@ fn qwen38_step_streams_are_pinned() {
             "tiered drafted",
             with_host_tier(qwen38(48, 24), 96),
             config(13, 64, true),
-            "7afc8f8598722e229f3f86c891891703",
+            "25bc2738ebce1010a5b39f5f79166726",
         ),
     ];
-    check(&cases, 31);
+    check(&cases[..4], 31);
+    // The tiered workload under its own seed, one whose drafts cross a continuation point
+    // so its state is saved from a slot.
+    check(&cases[4..], 32);
 }
 
 #[test]
@@ -530,7 +533,7 @@ fn qwen4_step_streams_are_pinned() {
             "tiered drafted",
             with_host_tier(spec(48, 24), 96),
             config(11, 64, true),
-            "8fa23b92df3c16a54bd6c68a5429f5dd",
+            "24983acdccee09431a1c7b886fbbf88f",
         ),
     ];
     check(&cases, 41);
