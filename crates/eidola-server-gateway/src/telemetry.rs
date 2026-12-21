@@ -626,7 +626,7 @@ pub mod metrics {
     /// export: `engine.upstreams{model, state=routable|unroutable}`, every
     /// pinned model reported, with zeros when it has no upstream; and
     /// `engine.placement.rows{reason=usable|disabled|unpinned_model|
-    /// unpinned_deployment|invalid_url|duplicate}`, the last placement
+    /// unpinned_deployment|invalid_url|duplicate|client_error}`, the last placement
     /// refresh's rows.
     pub fn register_engine_router(router: crate::engine_router::EngineRouter) {
         let placement = router.clone();
