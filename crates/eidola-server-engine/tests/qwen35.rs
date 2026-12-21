@@ -330,6 +330,25 @@ async fn a_reasoning_effort_turns_thinking_on() {
     let (status, v) = node.chat_json(&request).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(usage(&v, "prompt_tokens"), prompt_of_default(&messages));
+
+    let mut enable_on = body(messages.clone(), 12);
+    enable_on["enable_thinking"] = json!(true);
+    let (status, v) = node.chat_json(&enable_on).await;
+    assert_eq!(status, 200, "{v}");
+    let message = &v["choices"][0]["message"];
+    assert_eq!(
+        text_of(message, "reasoning_content"),
+        expected.reasoning_content
+    );
+    assert_eq!(text_of(message, "content"), expected.content);
+    assert_eq!(v["choices"][0]["finish_reason"], reason);
+    assert_eq!(usage(&v, "prompt_tokens"), ids.len() as u64);
+
+    let mut enable_off = body(messages.clone(), 12);
+    enable_off["enable_thinking"] = json!(false);
+    let (status, v) = node.chat_json(&enable_off).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(usage(&v, "prompt_tokens"), prompt_of_default(&messages));
 }
 
 fn prompt_of_default(messages: &Value) -> u64 {

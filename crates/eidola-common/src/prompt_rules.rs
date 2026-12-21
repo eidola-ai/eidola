@@ -1251,6 +1251,8 @@ mod tests {
         assert_eq!(t(DeepSeekV41, None, Some(E::Xhigh)), on(Some("high")));
         assert_eq!(t(DeepSeekV41, None, Some(E::Minimal)), on(Some("low")));
         assert_eq!(t(Qwen35, None, Some(E::Low)), on(None));
+        assert_eq!(t(Qwen35, Some(true), None), on(None));
+        assert_eq!(t(Qwen35, Some(true), Some(E::Medium)), on(None));
         assert_eq!(t(MimoV26, None, Some(E::Xhigh)), on(None));
         assert_eq!(default_thinking(Qwen35), Thinks::Off);
         assert_eq!(default_thinking(Qwen4), Thinks::On(Some("high")));
@@ -1300,6 +1302,10 @@ mod tests {
             assert_eq!(offered.len(), 1 + levels(format).0.len().max(1));
             assert!(offered.windows(2).all(|w| w[0] < w[1]));
         }
+        assert_eq!(
+            offered_efforts(PromptFormat::Qwen35),
+            [ReasoningEffort::None, ReasoningEffort::Medium]
+        );
         assert_eq!(
             offered_efforts(PromptFormat::Qwen38),
             [

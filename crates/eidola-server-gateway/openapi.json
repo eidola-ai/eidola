@@ -1565,7 +1565,7 @@
           },
           "reasoning": {
             "$ref": "#/components/schemas/Capability",
-            "description": "Whether the model produces reasoning content before its answer."
+            "description": "Whether the model supports reasoning before its answer (by default or opt-in)."
           },
           "tool_calling": {
             "$ref": "#/components/schemas/Capability",

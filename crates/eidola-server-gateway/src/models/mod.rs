@@ -44,7 +44,8 @@ pub struct CatalogRow {
     pub context_length: u64,
     /// Whether the model accepts a `tools` request field.
     pub tool_calling: bool,
-    /// Whether the model produces reasoning content before its answer.
+    /// Whether the model supports reasoning before its answer (by default or
+    /// opt-in).
     pub reasoning: bool,
     pub input_modalities: &'static [Modality],
     pub output_modalities: &'static [Modality],

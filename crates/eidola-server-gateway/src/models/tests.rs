@@ -441,6 +441,7 @@ fn rows_and_pins_bind_one_to_one() {
 /// its manifest's aggregate, and its tags parse as references.
 #[test]
 fn the_compiled_catalog_holds_its_invariants() {
+    use eidola_common::prompt_rules::{Thinks, default_thinking};
     for row in super::MODEL_CATALOG {
         assert!(row.architecture.is_implemented(), "{}", row.sha256);
         for tag in row.tags {
@@ -450,6 +451,19 @@ fn the_compiled_catalog_holds_its_invariants() {
             );
         }
     }
+    let qwen35 = super::MODEL_CATALOG
+        .iter()
+        .find(|row| row.tags.contains(&"qwen3.5-2b"))
+        .expect("qwen3.5-2b is in the compiled catalog");
+    assert!(qwen35.reasoning);
+    assert_eq!(
+        qwen35.output_budget_class,
+        crate::types::OutputBudgetClass::Standard
+    );
+    assert_eq!(
+        default_thinking(qwen35.architecture.prompt_format()),
+        Thinks::Off
+    );
 }
 
 /// The typed refusals: a fixed message each, never the reference.

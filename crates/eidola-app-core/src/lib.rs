@@ -1990,7 +1990,8 @@ pub struct ModelPriceTier {
 pub struct ModelCapabilities {
     /// Whether the model accepts a `tools` request field.
     pub tool_calling: Option<bool>,
-    /// Whether the model produces reasoning content before its answer.
+    /// Whether the model supports reasoning before its answer (by default or
+    /// opt-in).
     pub reasoning: Option<bool>,
     /// The content kinds the model accepts.
     pub input_modalities: Option<Vec<Modality>>,
@@ -25422,11 +25423,23 @@ mod tests {
             [(E::None, L::Off), (E::Medium, L::On)]
         );
         assert_eq!(
+            model(Some("Qwen35Dense2B")).reasoning_choices(),
+            [(E::None, L::Off), (E::Medium, L::On)]
+        );
+        assert_eq!(
             model(Some("Qwen38Dense27B")).reasoning_label(E::High),
             Some(L::ExtraHigh)
         );
         assert_eq!(
+            model(Some("Qwen35Dense2B")).reasoning_label(E::None),
+            Some(L::Off)
+        );
+        assert_eq!(
             model(Some("Qwen35Dense2B")).reasoning_label(E::Minimal),
+            Some(L::On)
+        );
+        assert_eq!(
+            model(Some("Qwen35Dense2B")).reasoning_label(E::High),
             Some(L::On)
         );
         for unknown in [None, Some("NotAnArchitecture")] {
