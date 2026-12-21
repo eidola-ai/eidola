@@ -18,8 +18,7 @@ use rayon::prelude::*;
 
 use super::config::DeltaNetSpec;
 use crate::deltanet::{
-    conv_step, gated_norm_with, gates, l2_normalise, recurrent_output, recurrent_update,
-    scale_query,
+    conv_step, gated_norm_with, gates, l2_normalise, recurrent_step, scale_query,
 };
 use crate::linear::{Bf16Matrix, linear_bf16_dense, linear_bf16_rows};
 use crate::rounding::{bf16_round, sigmoid32};
@@ -97,15 +96,16 @@ pub fn token_core(
         .for_each(|(h, (s, o))| {
             let kh = h / group;
             let (beta, alpha) = gates(a[h], b[h], w.a_log[h], w.dt_bias[h]);
-            recurrent_update(
+            let mut raw = vec![0.0f32; vd];
+            recurrent_step(
                 s,
+                &q[kh * kd..(kh + 1) * kd],
                 &k[kh * kd..(kh + 1) * kd],
                 &v[h * vd..(h + 1) * vd],
                 alpha,
                 beta,
+                &mut raw,
             );
-            let mut raw = vec![0.0f32; vd];
-            recurrent_output(s, &q[kh * kd..(kh + 1) * kd], &mut raw);
             for r in raw.iter_mut() {
                 *r = bf16_round(*r);
             }

@@ -72,6 +72,19 @@ pub fn scale_query(q: &mut [f32]) {
     }
 }
 
+/// Evaluates `$call` with the tile `$t`, its width the constant [`TILE`]
+/// when the tile is whole, so the inlined loops have a fixed length.
+macro_rules! at_width {
+    ($t:ident, $call:expr) => {
+        if $t.w == TILE {
+            let $t = Tile { w: TILE, ..$t };
+            $call
+        } else {
+            $call
+        }
+    };
+}
+
 /// One step of one value head's recurrence, in f32:
 ///
 /// ```text
@@ -80,7 +93,8 @@ pub fn scale_query(q: &mut [f32]) {
 ///
 /// Both sums run over the key dimension `i` in the pinned order
 /// ([`pinned_sum`]). `state` is `[key dim, value dim]`; `out` gets `o`, not
-/// yet rounded. It is [`recurrent_update`] then [`recurrent_output`].
+/// yet rounded. It is [`recurrent_update`] then [`recurrent_output`], bit for
+/// bit, with the update's write and the output's read in one sweep.
 pub fn recurrent_step(
     state: &mut [f32],
     q: &[f32],
@@ -90,31 +104,42 @@ pub fn recurrent_step(
     beta: f32,
     out: &mut [f32],
 ) {
-    recurrent_update(state, k, v, alpha, beta);
-    recurrent_output(state, q, out);
+    let (dk, dv) = (k.len(), v.len());
+    assert_eq!(state.len(), dk * dv);
+    assert_eq!(q.len(), dk);
+    assert_eq!(out.len(), dv);
+    let (mut lanes, mut delta) = (Lanes::new(), [0.0f32; TILE]);
+    for t in tiles(dv) {
+        let (v, out) = (&v[t.cols()], &mut out[t.cols()]);
+        at_width!(
+            t,
+            update_tile(
+                state,
+                k,
+                v,
+                alpha,
+                beta,
+                t,
+                &mut lanes,
+                &mut delta,
+                Some((q, out))
+            )
+        );
+    }
 }
 
 /// The state's part of [`recurrent_step`]:
 /// `S ← α·S;  r_j = Σ_i S_ij k_i;  δ_j = (v_j − r_j)·β;  S_ij ← S_ij + k_i δ_j`.
 pub fn recurrent_update(state: &mut [f32], k: &[f32], v: &[f32], alpha: f32, beta: f32) {
-    let dk = k.len();
-    let dv = v.len();
+    let (dk, dv) = (k.len(), v.len());
     assert_eq!(state.len(), dk * dv);
-    for s in state.iter_mut() {
-        *s *= alpha;
-    }
-    let mut col = vec![0.0f32; dk];
-    let mut delta = vec![0.0f32; dv];
-    for j in 0..dv {
-        for i in 0..dk {
-            col[i] = state[i * dv + j] * k[i];
-        }
-        delta[j] = (v[j] - pinned_sum(&col)) * beta;
-    }
-    for i in 0..dk {
-        for j in 0..dv {
-            state[i * dv + j] += k[i] * delta[j];
-        }
+    let (mut lanes, mut delta) = (Lanes::new(), [0.0f32; TILE]);
+    for t in tiles(dv) {
+        let v = &v[t.cols()];
+        at_width!(
+            t,
+            update_tile(state, k, v, alpha, beta, t, &mut lanes, &mut delta, None)
+        );
     }
 }
 
@@ -124,13 +149,169 @@ pub fn recurrent_output(state: &[f32], q: &[f32], out: &mut [f32]) {
     let dk = q.len();
     let dv = out.len();
     assert_eq!(state.len(), dk * dv);
-    let mut col = vec![0.0f32; dk];
-    for j in 0..dv {
-        for i in 0..dk {
-            col[i] = state[i * dv + j] * q[i];
-        }
-        out[j] = pinned_sum(&col);
+    let mut lanes = Lanes::new();
+    for t in tiles(dv) {
+        let out = &mut out[t.cols()];
+        at_width!(t, output_tile(state, q, t, &mut lanes, out));
     }
+}
+
+/// Value columns one sweep of the recurrence covers. Columns are independent
+/// (each has its own `δ_j` and `o_j`), so wider heads run in tiles of this
+/// width and the accumulators stay on the stack, whatever the shape.
+const TILE: usize = 128;
+
+/// The lanes of [`pinned_sum`].
+const LANES: usize = 16;
+
+/// Columns `c0..c0 + w` of a state with `dv` columns per row.
+#[derive(Clone, Copy)]
+struct Tile {
+    dv: usize,
+    c0: usize,
+    w: usize,
+}
+
+impl Tile {
+    fn cols(self) -> std::ops::Range<usize> {
+        self.c0..self.c0 + self.w
+    }
+
+    fn row(self, i: usize) -> std::ops::Range<usize> {
+        i * self.dv + self.c0..i * self.dv + self.c0 + self.w
+    }
+}
+
+fn tiles(dv: usize) -> impl Iterator<Item = Tile> {
+    (0..dv).step_by(TILE).map(move |c0| Tile {
+        dv,
+        c0,
+        w: TILE.min(dv - c0),
+    })
+}
+
+/// [`pinned_sum`] over the key dimension for a tile of columns at once, the
+/// state read row by row: row `i` of the whole 16-row chunks adds into lane
+/// `i % 16`, the remaining rows into the tail, each from `+0` and in
+/// ascending `i`; then the lanes fold by halves and the tail is added to
+/// lane 0, exactly as [`pinned_sum`] reduces one column.
+struct Lanes {
+    acc: [[f32; TILE]; LANES],
+    tail: [f32; TILE],
+}
+
+impl Lanes {
+    fn new() -> Self {
+        Lanes {
+            acc: [[0.0; TILE]; LANES],
+            tail: [0.0; TILE],
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self, w: usize) {
+        for lane in &mut self.acc {
+            lane[..w].fill(0.0);
+        }
+        self.tail[..w].fill(0.0);
+    }
+
+    /// Calls `f(i, accumulator)` for every row `i` of `dk`, in ascending
+    /// order: the rows of the whole 16-row chunks with their lanes, then the
+    /// rest with the tail.
+    #[inline(always)]
+    fn rows(&mut self, dk: usize, mut f: impl FnMut(usize, &mut [f32; TILE])) {
+        let full = dk / LANES * LANES;
+        for c in (0..full).step_by(LANES) {
+            for (l, acc) in self.acc.iter_mut().enumerate() {
+                f(c + l, acc);
+            }
+        }
+        for i in full..dk {
+            f(i, &mut self.tail);
+        }
+    }
+
+    #[inline(always)]
+    fn finish(&mut self, w: usize, dst: &mut [f32]) {
+        let mut half = LANES / 2;
+        while half > 0 {
+            let (lo, hi) = self.acc.split_at_mut(half);
+            for (a, b) in lo.iter_mut().zip(&*hi) {
+                for (x, &y) in a[..w].iter_mut().zip(&b[..w]) {
+                    *x += y;
+                }
+            }
+            half /= 2;
+        }
+        for ((d, &a), &t) in dst.iter_mut().zip(&self.acc[0][..w]).zip(&self.tail[..w]) {
+            *d = a + t;
+        }
+    }
+}
+
+/// The update over one tile (`v` its columns): the first sweep reads the
+/// decayed state `α·S` and sums `Σ_i (α·S_ij) k_i`, giving
+/// `δ_j = (v_j − that)·β`; the second stores `α·S_ij + k_i δ_j` (the decay
+/// recomputed, the same f32 product, so the state is written once), and with
+/// `(q, out)` also sums `o_j = Σ_i S_ij q_i` from the updated values.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn update_tile(
+    state: &mut [f32],
+    k: &[f32],
+    v: &[f32],
+    alpha: f32,
+    beta: f32,
+    t: Tile,
+    lanes: &mut Lanes,
+    delta: &mut [f32; TILE],
+    output: Option<(&[f32], &mut [f32])>,
+) {
+    let (dk, w) = (k.len(), t.w);
+    let delta = &mut delta[..w];
+    lanes.clear(w);
+    lanes.rows(dk, |i, acc| {
+        let ki = k[i];
+        for (&s, a) in state[t.row(i)].iter().zip(acc) {
+            *a += s * alpha * ki;
+        }
+    });
+    lanes.finish(w, delta);
+    for (d, &vj) in delta.iter_mut().zip(v) {
+        *d = (vj - *d) * beta;
+    }
+    let Some((q, out)) = output else {
+        for (i, &ki) in k.iter().enumerate() {
+            for (s, &d) in state[t.row(i)].iter_mut().zip(&*delta) {
+                *s = *s * alpha + ki * d;
+            }
+        }
+        return;
+    };
+    lanes.clear(w);
+    lanes.rows(dk, |i, acc| {
+        let (ki, qi) = (k[i], q[i]);
+        for ((s, &d), a) in state[t.row(i)].iter_mut().zip(&*delta).zip(acc) {
+            *s = *s * alpha + ki * d;
+            *a += *s * qi;
+        }
+    });
+    lanes.finish(w, out);
+}
+
+/// `o_j = Σ_i S_ij q_i` over one tile.
+#[inline(always)]
+fn output_tile(state: &[f32], q: &[f32], t: Tile, lanes: &mut Lanes, out: &mut [f32]) {
+    let dk = q.len();
+    lanes.clear(t.w);
+    lanes.rows(dk, |i, acc| {
+        let qi = q[i];
+        for (&s, a) in state[t.row(i)].iter().zip(acc) {
+            *a += s * qi;
+        }
+    });
+    lanes.finish(t.w, out);
 }
 
 /// The gated RMS norm of one value head:

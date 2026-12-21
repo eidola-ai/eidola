@@ -154,10 +154,18 @@ fn token_step(
         .zip(out.par_chunks_mut(vd))
         .enumerate()
         .for_each(|(h, (s, o))| {
-            update(h, s);
             let kh = h / group;
+            let (beta, alpha) = gates(a[h], b[h], w.a_log[h], w.dt_bias[h]);
             let mut raw = vec![0.0f32; vd];
-            recurrent_output(s, &q[kh * kd..(kh + 1) * kd], &mut raw);
+            recurrent_step(
+                s,
+                &q[kh * kd..(kh + 1) * kd],
+                &k[kh * kd..(kh + 1) * kd],
+                &v[h * vd..(h + 1) * vd],
+                alpha,
+                beta,
+                &mut raw,
+            );
             for r in raw.iter_mut() {
                 *r = bf16_round(*r);
             }
