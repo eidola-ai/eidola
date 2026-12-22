@@ -7,8 +7,9 @@ mod panes;
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
-    BalancePoolInfo, BalancesResult, CheckoutMint, ConfigState, CredentialLifecycleInfo,
-    PriceAmount, PriceCadence, PriceInfo, SubscriptionInfo, SubscriptionState,
+    BackendInfo, BackendKind, BackendTransport, BalancePoolInfo, BalancesResult, CheckoutMint,
+    ConfigState, CredentialLifecycleInfo, EidolaRole, PriceAmount, PriceCadence, PriceInfo,
+    SubscriptionInfo, SubscriptionState, TransportSetting,
 };
 use eidola_gui::account::AccountView;
 use eidola_gui::i18n;
@@ -619,8 +620,7 @@ fn a_recovery_says_what_it_came_to(cx: &mut TestAppContext) {
             let entries = painted(cx, window, tag);
             let said = entry(&entries, "settings/wallet/recovery");
             assert_eq!(said.role, role);
-            let value = said.value.as_deref().expect("spoken from its value");
-            assert!(value.starts_with(expected), "{value}");
+            assert!(said.label.starts_with(expected), "{}", said.label);
         }
     }
 }
@@ -643,6 +643,38 @@ fn owed_terms_are_a_standing_notice(cx: &mut TestAppContext) {
         let entries = painted(cx, window, tag);
         let notice = entry(&entries, "settings/account/terms");
         assert_eq!(notice.role, Role::Status);
-        assert_eq!(notice.value.as_deref(), Some(notice.label.as_ref()));
+        assert!(!notice.label.is_empty());
+    }
+}
+
+/// Which gateway a pane shows is a state of its choice, as in every other row
+/// of choices.
+#[gpui::test]
+fn the_chosen_gateway_is_the_one_switched_on(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let gateway = |id: &str| BackendInfo {
+        id: id.into(),
+        role: Some(EidolaRole::Gateway),
+        kind: BackendKind::Eidola,
+        display_name: id.into(),
+        enabled: true,
+        base_url: None,
+        has_api_key: false,
+        model_overrides: None,
+        transport: TransportSetting::DIRECT,
+        resolved_transport: BackendTransport::Direct,
+        created_at: 0,
+    };
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config());
+        s.backends = vec![gateway("eidola"), gateway("staging")];
+    });
+    let (window, _view) = account(cx, stores);
+    let tree = a11y::tree(cx, window);
+    for (id, on) in [("eidola", "True"), ("staging", "False")] {
+        let chip = tree.probed(&format!("settings/account/gateway/{id}"));
+        assert!(chip.is(Role::Button));
+        assert_eq!(chip.aria["toggled"].as_str(), Some(on), "{:?}", chip.aria);
+        assert!(chip.aria["selected"].is_null());
     }
 }

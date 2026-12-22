@@ -10,6 +10,7 @@ use eidola_app_core::{
 use eidola_gui::library::LibraryView;
 use eidola_gui::record::{RecordDetail, RecordError, RecordSection, RecordView};
 use gpui::{AnyWindowHandle, AppContext as _, Entity, Role, TestAppContext};
+use gpui_markdown_editor::accessibility::roles::HEADING;
 
 use panes::*;
 
@@ -377,7 +378,7 @@ fn library_rows_say_when_and_their_verbs_say_which(cx: &mut TestAppContext) {
         None,
     );
     let fr = painted(cx, window, "fr");
-    assert_node(&fr, "library/title", Role::Label, "Bibliothèque", None);
+    assert_node(&fr, "library/title", HEADING, "Bibliothèque", None);
     assert_node(
         &fr,
         "library/row/1",
@@ -595,8 +596,35 @@ fn a_failed_refresh_is_said_in_full(cx: &mut TestAppContext) {
         let entries = painted(cx, window, tag);
         let said = entry(&entries, "library/refresh-error");
         assert_eq!(said.role, Role::Alert);
-        let value = said.value.as_deref().unwrap();
-        assert!(value.starts_with(starts), "{value}");
-        assert!(value.contains("database is locked"), "{value}");
+        assert!(said.label.starts_with(starts), "{}", said.label);
+        assert!(said.label.contains("database is locked"), "{}", said.label);
     }
+}
+
+/// The Library's title is its heading, on whatever platform it is read.
+#[gpui::test]
+fn the_librarys_title_is_a_heading(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, _view) = library(cx, vec![space("s1", Some("Tides"), 0)]);
+    assert_heading(&a11y::tree(cx, window), "library/title", "Library");
+}
+
+/// What went wrong stands above the rows, not among them: a list holds rows.
+#[gpui::test]
+fn a_failure_is_no_item_of_the_listing(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view) = record(cx);
+    view.update(cx, |v, cx| {
+        v.select_section(RecordSection::Requests, cx);
+        v.set_requests_for_test(vec![request("req-1")], true);
+        v.set_error_for_test(RecordError::NoRequest { id: "req-9".into() }, cx);
+    });
+    let tree = a11y::tree(cx, window);
+    tree.probed("record/error");
+    let list = tree.probed("record/body");
+    assert!(list.is(Role::List));
+    assert!(
+        !list.walk().iter().any(|n| n.is(Role::Alert)),
+        "the alert is inside the list:\n{tree}"
+    );
 }
