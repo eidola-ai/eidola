@@ -75,7 +75,7 @@ use gpui_component::{
 
 use crate::i18n::{fmt, msg};
 use crate::loadable::Loadable;
-use crate::network_copy::{self, Voice};
+use crate::network_copy;
 use crate::probe::{Probe as _, readable};
 use crate::stores::{
     BackendOp, BackendsStore, ConfigStore, LocalModelsStore, ModelsStore, NetworkStore, Stores,
@@ -1650,14 +1650,13 @@ impl BackendsSettingsView {
     /// any refusal beneath it.
     fn transport_row(&self, backend: &BackendInfo, cx: &Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
-        let voice = Voice::Active;
         let default = self.default_now(cx);
         let resolves = crate::network_settings::resolution(backend, default.as_ref());
         let name = backend.display_name.clone();
         let default_name = default
             .as_ref()
-            .map(|d| network_copy::name(d, voice, cx))
-            .unwrap_or_else(|| network_copy::name(&resolves, voice, cx));
+            .map(|d| network_copy::name(d, cx))
+            .unwrap_or_else(|| network_copy::name(&resolves, cx));
         let mut chips = h_flex().flex_wrap().gap_1();
         let choices = [
             (TransportSetting::Default, "default"),
@@ -1668,11 +1667,11 @@ impl BackendsSettingsView {
         for (setting, token) in choices {
             let (label, aria) = match &setting {
                 TransportSetting::Fixed(t) => (
-                    network_copy::name(t, voice, cx),
+                    network_copy::name(t, cx),
                     msg::network_backend_choice_name(
                         cx,
                         name.clone(),
-                        network_copy::route(t, voice, cx).to_string(),
+                        network_copy::route(t, cx).to_string(),
                     ),
                 ),
                 _ => (
@@ -1717,7 +1716,7 @@ impl BackendsSettingsView {
         let line = msg::network_backend_resolves(
             cx,
             name.clone(),
-            network_copy::route(&resolves, voice, cx).to_string(),
+            network_copy::route(&resolves, cx).to_string(),
         );
         let mut col = v_flex().w_full().gap_1().child(trust_row(
             msg::network_backend_row(cx),
@@ -1740,7 +1739,7 @@ impl BackendsSettingsView {
             ),
         ));
         if let Some(error) = self.backends.read(cx).transport_error(&backend.id) {
-            let message = crate::error_copy::text_as(error, voice, cx);
+            let message = crate::error_copy::text(error, cx);
             let band = format!("settings/backends/{}/transport/error", backend.id);
             let dismiss = format!("{band}/dismiss");
             let subject = msg::network_backend_row(cx);

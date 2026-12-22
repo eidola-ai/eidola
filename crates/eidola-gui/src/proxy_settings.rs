@@ -1279,10 +1279,11 @@ impl ProxySettingsView {
             // it too — so the banner is the subtree the handback asks about.
             .track_focus(&self.slot(MINTED_SLOT, cx))
             // The key is what this surface is for, so it is the node's value —
-            // a reader who cannot see it must still be able to hear it.
+            // a reader who cannot see it must still be able to hear it. It is
+            // not announced: only the note is, so no key is spoken unasked.
             .probe_value(
                 "settings/proxy/keys/minted",
-                gpui::Role::Alert,
+                gpui::Role::Group,
                 SharedString::from(label.to_string()),
                 key.clone(),
             )
@@ -1292,7 +1293,17 @@ impl ProxySettingsView {
             .py_2()
             .rounded_md()
             .bg(theme.accent.opacity(0.10))
-            .child(Label::new(msg::proxy_key_minted(cx)).text_xs())
+            .child(
+                div()
+                    .id("proxy-key-minted-note")
+                    .probe(
+                        "settings/proxy/keys/minted/note",
+                        gpui::Role::Status,
+                        msg::proxy_key_minted(cx),
+                    )
+                    .text_xs()
+                    .child(msg::proxy_key_minted(cx)),
+            )
             .child(
                 div()
                     .font_family("Menlo")

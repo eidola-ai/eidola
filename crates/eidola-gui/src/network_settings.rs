@@ -44,7 +44,7 @@ use gpui_component::{
 
 use crate::i18n::msg;
 use crate::loadable::Loadable;
-use crate::network_copy::{self, Voice};
+use crate::network_copy;
 use crate::participants::{ghost_button_labeled, load_error_panel};
 use crate::probe::{Probe as _, readable};
 use crate::stores::network::{NetworkOp, parse_countries, parse_credentials, parse_proxy_address};
@@ -350,8 +350,7 @@ impl NetworkSettingsView {
         subject: SharedString,
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let message =
-            network_copy::network_error(self.network.read(cx).op_error(&op)?, Voice::Active, cx);
+        let message = network_copy::network_error(self.network.read(cx).op_error(&op)?, cx);
         let theme = cx.theme();
         let band = format!("{probe_base}/error");
         let dismiss = format!("{band}/dismiss");
@@ -528,7 +527,7 @@ impl Render for NetworkSettingsView {
                 for (index, backend) in backends.iter().filter(|b| offers_transport(b)).enumerate()
                 {
                     let resolves = resolution(backend, Some(&default_value));
-                    let how = network_copy::route(&resolves, Voice::Active, cx).to_string();
+                    let how = network_copy::route(&resolves, cx).to_string();
                     let name = crate::backends_settings::spoken_name(backend, cx);
                     let line = if backend.transport == eidola_app_core::TransportSetting::Default {
                         msg::network_follows_default(cx, name, how)
@@ -545,10 +544,7 @@ impl Render for NetworkSettingsView {
         }
         follows = follows.child(readout(
             "settings/network/follows/updates".to_string(),
-            msg::network_follows_updates(
-                cx,
-                network_copy::route(&default_value, Voice::Active, cx).to_string(),
-            ),
+            msg::network_follows_updates(cx, network_copy::route(&default_value, cx).to_string()),
             cx,
         ));
         col = col.child(follows).child(
@@ -677,7 +673,7 @@ impl NetworkSettingsView {
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let token = network_copy::token(transport);
-        let name = network_copy::name(transport, Voice::Active, cx);
+        let name = network_copy::name(transport, cx);
         let note = match transport {
             BackendTransport::Tor => msg::network_note_tor(cx),
             BackendTransport::Socks5h => msg::network_note_socks(cx),
@@ -716,7 +712,7 @@ impl NetworkSettingsView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
-        let status = network_copy::tor_status(state, Voice::Active, cx);
+        let status = network_copy::tor_status(state, cx);
         // Offered only where pressing it can start something, and withheld
         // while a warm-up is already running — a control over a settled
         // decision is not a control.
@@ -730,8 +726,7 @@ impl NetworkSettingsView {
             )),
             _ => None,
         };
-        let failure =
-            warm_error.and_then(|e| network_copy::warm_error(e, state, Voice::Active, cx));
+        let failure = warm_error.and_then(|e| network_copy::warm_error(e, state, cx));
         v_flex()
             .gap_1()
             .child(

@@ -10,9 +10,8 @@
 //! surface holding any `AppError` asks [`crate::error_copy`], which uses these
 //! sentences for the four.
 //!
-//! **The caller names the voice**: every surface asks for the reader's language
-//! ([`Voice::Active`]), read at render. There is exactly one definition of each
-//! sentence.
+//! The `_in` functions take the locale, for [`crate::error_copy`]; the rest read
+//! the active one.
 
 use eidola_app_core::EngineRefusal;
 use eidola_app_core::error::AppError;
@@ -22,28 +21,8 @@ use eidola_app_core::{
 use gpui::{App, SharedString};
 
 use crate::error_copy;
-use crate::i18n::msg_in;
+use crate::i18n::{msg, msg_in};
 use crate::stores::network::{InputRefusal, NetworkError};
-
-/// Which language a host wants these words in.
-#[derive(Clone, Copy, Debug)]
-pub enum Voice {
-    /// The reader's active locale, asked for at render.
-    Active,
-    /// One locale, named.
-    Fixed(&'static str),
-}
-
-impl Voice {
-    /// The locale to format in, **read at render** — never captured, so a
-    /// locale change repaints everything said in the active voice.
-    pub fn tag(self, cx: &App) -> &'static str {
-        match self {
-            Voice::Active => crate::i18n::active_locale(cx),
-            Voice::Fixed(tag) => tag,
-        }
-    }
-}
 
 /// The token a message selects on for a transport. Never shown.
 pub fn token(transport: &BackendTransport) -> &'static str {
@@ -51,30 +30,29 @@ pub fn token(transport: &BackendTransport) -> &'static str {
 }
 
 /// A transport's name, as a reader chooses it ("Tor", "SOCKS proxies").
-pub fn name(transport: &BackendTransport, voice: Voice, cx: &App) -> SharedString {
-    msg_in::network_name(voice.tag(cx), token(transport))
+pub fn name(transport: &BackendTransport, cx: &App) -> SharedString {
+    msg::network_name(cx, token(transport))
 }
 
 /// How a request travels, as a phrase inside a sentence ("over Tor").
-pub fn route(transport: &BackendTransport, voice: Voice, cx: &App) -> SharedString {
-    msg_in::network_route(voice.tag(cx), token(transport))
+pub fn route(transport: &BackendTransport, cx: &App) -> SharedString {
+    msg::network_route(cx, token(transport))
 }
 
 /// Tor's status, as one sentence.
-pub fn tor_status(state: Option<&TorState>, voice: Voice, cx: &App) -> SharedString {
-    let tag = voice.tag(cx);
-    let status = |kind: &str| msg_in::network_tor_status(tag, kind, 0);
+pub fn tor_status(state: Option<&TorState>, cx: &App) -> SharedString {
+    let status = |kind: &str| msg::network_tor_status(cx, kind, 0);
     match state {
         None => status("loading"),
         Some(TorState::Off) => status("off"),
         Some(TorState::NotStarted) => status("not-started"),
         Some(TorState::Bootstrapping { percent }) => {
-            msg_in::network_tor_status(tag, "starting", *percent)
+            msg::network_tor_status(cx, "starting", *percent)
         }
         Some(TorState::Ready) => status("ready"),
         Some(TorState::Blocked {
             reason, percent, ..
-        }) => msg_in::network_tor_blocked(tag, block_token(reason), *percent),
+        }) => msg::network_tor_blocked(cx, block_token(reason), *percent),
         Some(TorState::Failed { .. }) => status("failed"),
         Some(TorState::UpdateRequired) => status("update-required"),
         // A state this build does not know yet: said as plainly as possible
@@ -166,18 +144,17 @@ pub(crate) fn target_refused_in(
 }
 
 /// A refusal standing under one of the Network pane's controls.
-pub fn network_error(error: &NetworkError, voice: Voice, cx: &App) -> SharedString {
-    let tag = voice.tag(cx);
+pub fn network_error(error: &NetworkError, cx: &App) -> SharedString {
     match error {
-        NetworkError::Core(e) => error_copy::text_as(e, voice, cx),
+        NetworkError::Core(e) => error_copy::text(e, cx),
         NetworkError::Input(refusal) => match refusal {
             InputRefusal::NotAProxyAddress { value } => {
-                msg_in::network_error_not_an_address(tag, value.clone())
+                msg::network_error_not_an_address(cx, value.clone())
             }
-            InputRefusal::HalfCredentials => msg_in::network_error_half_credentials(tag),
-            InputRefusal::CredentialTooLong => msg_in::network_error_credential_too_long(tag),
+            InputRefusal::HalfCredentials => msg::network_error_half_credentials(cx),
+            InputRefusal::CredentialTooLong => msg::network_error_credential_too_long(cx),
             InputRefusal::NotACountry { value } => {
-                msg_in::network_error_not_a_country(tag, value.clone())
+                msg::network_error_not_a_country(cx, value.clone())
             }
         },
     }
@@ -187,20 +164,13 @@ pub fn network_error(error: &NetworkError, voice: Voice, cx: &App) -> SharedStri
 /// client could not be set up at all, so the status still reads "not
 /// started". Every other failure is the status's own (blocked, starting, an
 /// update required), and saying it twice would only disagree with it later.
-pub fn warm_error(
-    error: &AppError,
-    state: Option<&TorState>,
-    voice: Voice,
-    cx: &App,
-) -> Option<SharedString> {
+pub fn warm_error(error: &AppError, state: Option<&TorState>, cx: &App) -> Option<SharedString> {
     match error {
         AppError::Tor {
             failure: TorFailure::Setup { message },
-        } => Some(msg_in::network_error_setup(voice.tag(cx), message.clone())),
+        } => Some(msg::network_error_setup(cx, message.clone())),
         AppError::Tor { .. } => None,
-        other if !matches!(state, Some(TorState::Ready)) => {
-            Some(error_copy::text_as(other, voice, cx))
-        }
+        other if !matches!(state, Some(TorState::Ready)) => Some(error_copy::text(other, cx)),
         _ => None,
     }
 }
@@ -253,7 +223,7 @@ pub(crate) fn engine_refused_in(backend: &str, refusal: &EngineRefusal, tag: &st
 /// engine holds no account or wallet, so the gateway's sentence about them is
 /// not its own.
 pub fn engine_disabled(backend: &str, cx: &App) -> SharedString {
-    crate::i18n::msg::space_error_engine(
+    msg::space_error_engine(
         cx,
         "disabled",
         backend.to_string(),

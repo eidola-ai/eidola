@@ -61,8 +61,7 @@ impl Render for AboutView {
             .child(
                 div()
                     .id("about-title")
-                    .probe("about/title", gpui::Role::Heading, msg::about_title(cx))
-                    .aria_level(1)
+                    .probe("about/title", gpui::Role::Label, msg::about_title(cx))
                     // The wordmark and the purpose copy are the page's
                     // narrative, so they take the prose face the welcome page's
                     // title treatment uses. The theme deliberately leaves
