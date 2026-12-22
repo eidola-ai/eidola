@@ -24,9 +24,9 @@ account-balance-amount = { $credits } 点可用额度
 account-balance-unit = 点可用额度
 account-pool =
     { $source ->
-        [purchase] 购买 — { $credits } 点额度
-        [subscription] 订阅 — { $credits } 点额度
-       *[other] 其他 — { $credits } 点额度
+        [purchase] 购买——{ $credits } 点额度
+        [subscription] 订阅——{ $credits } 点额度
+       *[other] 其他——{ $credits } 点额度
     }
 account-pool-expiring = { $pool } · { $expiry }
 account-expiry =
@@ -48,7 +48,7 @@ account-refresh-name = 刷新余额
 account-subscription-heading = 订阅
 account-subscription-checking = 正在检查你的订阅…
 account-subscription-failed = 无法检查你的订阅
-account-subscription-stale = 无法重新检查你的订阅——显示的是上一次的答复。
+account-subscription-stale = 无法重新检查你的订阅——显示的是上次的结果。
 account-subscription-retry = 重试
 account-subscription-check-again = 再次检查
 account-subscription-status =

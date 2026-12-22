@@ -64,10 +64,10 @@ chrome-close = 关闭窗口
 
 status-open = 打开 Eidola
 status-quit = 退出 Eidola
-status-engine-running = { $name } — 运行中
-status-engine-running-file-missing = { $name } — 运行中（文件缺失）
-status-engine-loading = { $name } — 正在加载…
-status-engine-loading-file-missing = { $name } — 正在加载…（文件缺失）
+status-engine-running = { $name }——运行中
+status-engine-running-file-missing = { $name }——运行中（文件缺失）
+status-engine-loading = { $name }——正在加载…
+status-engine-loading-file-missing = { $name }——正在加载…（文件缺失）
 status-engines-none = 没有正在运行的模型
 status-engines-checking = 正在检查设备端引擎…
 status-engines-unlisted = 无法列出已安装的模型

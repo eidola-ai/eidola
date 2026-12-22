@@ -12,9 +12,9 @@ error-attestation-untrusted = 证明验证失败：服务器的飞地度量值�
 error-attestation-certificate = 证明验证失败：TLS 证书与经过证明的飞地不符。
 error-no-transport = 此版本的 Eidola 无法访问网络。
 error-server = 服务器返回了错误（HTTP { $code }）。
-error-credential = 钱包中的一个凭证出现了问题。
+error-credential = 钱包中的一个凭据出现了问题。
 error-no-account = 还没有账户——创建一个即可开始对话。
-error-insufficient-balance = 额度不足，无法发送。请添加额度后继续。
+error-insufficient-balance = 额度不足，无法发送。请充值后继续。
 error-provisioning-timeout = 所需的额度没有及时就绪，因为之前的请求或兑换尚未完成。请过几分钟再试。
 error-not-a-participant = 该消息所属的对话并没有这位参与者。
 error-database = 本地数据库报告了错误。
@@ -59,5 +59,5 @@ error-space-already-archived = 无法归档此空间——它已不在你的资�
 
 error-space-discarded = 此对话是空的，也从未使用过，因此在最后一个窗口关闭时已被丢弃。
 
-error-record-no-attestation = 记录中没有证明 { $hash }。
-error-record-no-request = 记录中没有请求 { $name }。
+error-record-no-attestation = “记录”中没有证明 { $hash }。
+error-record-no-request = “记录”中没有请求 { $name }。

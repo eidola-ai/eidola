@@ -1,7 +1,7 @@
 # 设置 ▸ 网络（src/network_settings.rs），以及请求如何到达网络的用语（src/network_copy.rs），简体中文。
 
 network-title = 网络
-network-lead = Eidola 的请求如何到达互联网。默认设置适用于 Eidola 服务（除非你在 Backends 里为它单独指定传输方式），也适用于检查和下载更新。你自己添加的服务器会被直接访问，除非你把它设为跟随默认设置。设备端模型及其下载始终直接连接。
+network-lead = Eidola 的请求如何到达互联网。默认设置适用于 Eidola 服务（除非你在 设置 ▸ 后端 中为它单独指定传输方式），也适用于检查和下载更新。你自己添加的服务器会被直接访问，除非你把它设为跟随默认设置。设备端模型及其下载始终直接连接。
 
 network-default = 默认
 network-default-name = 默认传输方式：{ $via }
@@ -11,12 +11,12 @@ network-name = { $transport ->
    *[direct] 直接连接
 }
 network-route = { $route ->
-    [tor] 经由 Tor
+    [tor] 经由 Tor 网络
     [socks5h] 经由你的 SOCKS 代理
    *[direct] 直接
 }
 network-note-direct = 请求从这台电脑自己的地址发出。
-network-note-tor = 请求经由 Tor 传输，Tor 会向 Eidola 和你访问的服务器隐藏你的地址。只有本来就相关联的请求（例如同一对话的各轮）才会共用一条线路。Tor 隐藏的是你在哪里，而不是你何时发送请求或请求有多大。如果 Tor 无法传送某个请求，该请求就会失败；它绝不会通过其他方式发送。
+network-note-tor = 请求经由 Tor 传输，Tor 会向 Eidola 和你访问的服务器隐藏你的地址。只有本来就相关联的请求（例如同一对话的各个回合）才会共用一条线路。Tor 隐藏的是你在哪里，而不是你何时发送请求或请求有多大。如果 Tor 无法传送某个请求，该请求就会失败；它绝不会通过其他方式发送。
 network-note-socks = 请求经由下方的某个 SOCKS5 代理传输，通常是你的 VPN 服务商的代理。如果某个代理无法传送请求，该请求就会失败；它绝不会改用另一个代理重试，也不会直接发送。
 
 network-follows = 使用它的有
@@ -78,7 +78,7 @@ network-error-target = { $refusal ->
     [local-host] 请求无法{ $how }发送到这个服务器：它在这台电脑或你的本地网络上，只能直接访问。
    *[no-url] 请求无法{ $how }发送到这个服务器：它没有有效的地址。
 }
-network-error-setup = 无法在这台电脑上设置 Tor — { $reason }
+network-error-setup = 无法在这台电脑上设置 Tor——{ $reason }
 
 network-socks = SOCKS 代理
 network-socks-note = 一组 SOCKS5 代理，通常来自你的 VPN 服务商：Mullvad 和 IVPN 在它们的每台服务器上都运行一个代理，只有在你连接时才能访问。每类请求会被分配代理池中的一个代理，请求会分散到它们的各个出口。Mullvad 的列表可以帮你填充代理池。IVPN 不公布其代理列表，所以请手动输入其服务器的代理（socks5.<服务器>.wg.ivpn.net:1080）。
@@ -107,7 +107,7 @@ network-mullvad-count = { $count ->
 }
 network-mullvad-countries = 国家
 network-mullvad-countries-name = 要使用其 Mullvad 代理的国家，以两个字母的代码表示
-network-mullvad-countries-placeholder = 例如 se, nl — 留空表示所有国家
+network-mullvad-countries-placeholder = 例如 se, nl；留空表示所有国家
 network-mullvad-countries-apply = 应用
 network-mullvad-countries-apply-name = 使用这些国家的 Mullvad 代理
 network-mullvad-fetched = { $unit ->
@@ -132,13 +132,13 @@ network-backend-follow-name = 为 { $backend } 使用默认传输方式，当前
 network-backend-choice-name = { $how }访问 { $backend }
 network-backend-resolves = 发往 { $backend } 的请求{ $how }发送。
 
-network-loading = 加载中…
+network-loading = 正在加载…
 network-failed = 无法读取网络设置。
 network-pool-failed = 无法读取 SOCKS 代理池。
 network-follows-failed = 无法读取哪些后端在使用它。
 network-tor-failed = 无法读取 Tor 的状态。
 network-retry = 重试
-network-stale = 无法刷新 — 显示的是上次的结果。
+network-stale = 无法刷新——显示的是上次的结果。
 
 network-error-about = { $subject }：{ $message }
-network-error-dismiss-name = 关闭关于“{ $subject }”的消息
+network-error-dismiss-name = 忽略关于“{ $subject }”的消息

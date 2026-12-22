@@ -1,7 +1,7 @@
 # 設定 ▸ 網路（src/network_settings.rs），以及請求如何到達網路的用語（src/network_copy.rs），繁體中文。
 
 network-title = 網路
-network-lead = Eidola 的請求如何到達網際網路。預設設定適用於 Eidola 服務（除非你在 Backends 裡為它單獨指定傳輸方式），也適用於檢查和下載更新。你自己新增的伺服器會被直接存取，除非你把它設為跟隨預設設定。裝置端模型及其下載一律直接連線。
+network-lead = Eidola 的請求如何到達網際網路。預設設定適用於 Eidola 服務（除非你在 設定 ▸ 後端 中為它單獨指定傳輸方式），也適用於檢查和下載更新。你自己加入的伺服器會被直接存取，除非你把它設為跟隨預設設定。裝置端模型及其下載一律直接連線。
 
 network-default = 預設
 network-default-name = 預設傳輸方式：{ $via }
@@ -11,12 +11,12 @@ network-name = { $transport ->
    *[direct] 直接連線
 }
 network-route = { $route ->
-    [tor] 經由 Tor
+    [tor] 經由 Tor 網路
     [socks5h] 經由你的 SOCKS 代理
    *[direct] 直接
 }
 network-note-direct = 請求從這台電腦自己的位址發出。
-network-note-tor = 請求經由 Tor 傳輸，Tor 會向 Eidola 和你存取的伺服器隱藏你的位址。只有本來就相關聯的請求（例如同一對話的各輪）才會共用一條線路。Tor 隱藏的是你在哪裡，而不是你何時傳送請求或請求有多大。如果 Tor 無法傳送某個請求，該請求就會失敗；它絕不會透過其他方式傳送。
+network-note-tor = 請求經由 Tor 傳輸，Tor 會向 Eidola 和你存取的伺服器隱藏你的位址。只有本來就相關聯的請求（例如同一對話的各個回合）才會共用一條線路。Tor 隱藏的是你在哪裡，而不是你何時傳送請求或請求有多大。如果 Tor 無法傳送某個請求，該請求就會失敗；它絕不會透過其他方式傳送。
 network-note-socks = 請求經由下方的某個 SOCKS5 代理傳輸，通常是你的 VPN 服務商的代理。如果某個代理無法傳送請求，該請求就會失敗；它絕不會改用另一個代理重試，也不會直接傳送。
 
 network-follows = 使用它的有
@@ -41,7 +41,7 @@ network-tor-blocked = { $reason ->
     [cant-reach] Tor 沒有進展（{ $progress }%）：無法存取 Tor 網路。它會繼續嘗試。
     [clock] Tor 沒有進展（{ $progress }%）：這台電腦的時鐘似乎不準，而 Tor 需要準確的時間。它會繼續嘗試。
     [directory] Tor 沒有進展（{ $progress }%）：無法取得 Tor 網路的目錄。它會繼續嘗試。
-    [cache-in-use] Tor 沒有進展（{ $progress }%）：另一個使用此設定檔的 Eidola 占用著 Tor 的目錄。它會繼續嘗試。
+    [cache-in-use] Tor 沒有進展（{ $progress }%）：另一個使用此設定檔的 Eidola 佔用著 Tor 的目錄。它會繼續嘗試。
    *[other] Tor 沒有進展（{ $progress }%）。它會繼續嘗試。
 }
 network-tor-start = 立即啟動
@@ -64,7 +64,7 @@ network-tor-why = { $kind ->
 }
 network-error-socks = SOCKS 代理無法傳送這個請求：{ $why }。它沒有被傳送，無論經由另一個代理還是其他任何方式。
 network-socks-why = { $kind ->
-    [empty] 代理池中沒有代理，請在 設定 ▸ 網路 中新增一個
+    [empty] 代理池中沒有代理，請在 設定 ▸ 網路 中加入一個
     [unreachable] 無法存取 { $proxy }；如果它是你的 VPN 的代理，請確認 VPN 已連線
     [auth] { $proxy } 拒絕了使用者名稱和密碼
     [refused] { $proxy } 拒絕了連線（回覆 { $code }）
@@ -78,36 +78,36 @@ network-error-target = { $refusal ->
     [local-host] 請求無法{ $how }傳送到這個伺服器：它在這台電腦或你的區域網路上，只能直接存取。
    *[no-url] 請求無法{ $how }傳送到這個伺服器：它沒有有效的位址。
 }
-network-error-setup = 無法在這台電腦上設定 Tor — { $reason }
+network-error-setup = 無法在這台電腦上設定 Tor——{ $reason }
 
 network-socks = SOCKS 代理
 network-socks-note = 一組 SOCKS5 代理，通常來自你的 VPN 服務商：Mullvad 和 IVPN 在它們的每台伺服器上都執行一個代理，只有在你連線時才能存取。每類請求會被分配代理池中的一個代理，請求會分散到它們的各個出口。Mullvad 的清單可以幫你填充代理池。IVPN 不公布其代理清單，所以請手動輸入其伺服器的代理（socks5.<伺服器>.wg.ivpn.net:1080）。
 network-socks-vpn-note = VPN 關閉時無法存取它的代理，所以請求會失敗，而不是從你自己的位址發出。這能防止你忘記連線 VPN。它不會核實是誰在代理的位址上應答：你區域網路上冒充代理的裝置會傳送你的請求，並看到它們前往哪裡。
 network-socks-empty = 沒有手動輸入的代理。
-network-socks-empty-warning = 已選擇 SOCKS 代理，但代理池是空的：在你新增代理之前，所有使用它們的請求都會失敗。
+network-socks-empty-warning = 已選擇 SOCKS 代理，但代理池是空的：在你加入代理之前，所有使用它們的請求都會失敗。
 network-socks-row = { $proxy } · { $credentials ->
     [set] 使用者名稱 { $username }
    *[none] 無使用者名稱
 }
 network-socks-remove = 移除
 network-socks-remove-name = 移除代理 { $proxy }
-network-socks-add-heading = 新增代理
+network-socks-add-heading = 加入代理
 network-socks-add-address = 主機:連接埠
 network-socks-add-address-name = 代理的位址，格式為 主機:連接埠
 network-socks-add-username = 使用者名稱（選填）
 network-socks-add-password = 密碼（選填）
-network-socks-add = 新增
-network-socks-add-name = 將這個代理新增到代理池
+network-socks-add = 加入
+network-socks-add-name = 將這個代理加入代理池
 
 network-mullvad = Mullvad 的清單
 network-mullvad-use-name = 用 Mullvad 的伺服器清單填充代理池
-network-mullvad-note = 無論預設設定是什麼，Eidola 都直接從 Mullvad 取得其伺服器清單，並新增每台伺服器的代理，但不包括你正在連線的那台。代理池在使用期間，它大約每天重新取得一次清單。
+network-mullvad-note = 無論預設設定是什麼，Eidola 都直接從 Mullvad 取得其伺服器清單，並加入每台伺服器的代理，但不包括你正在連線的那台。代理池在使用期間，它大約每天重新取得一次清單。
 network-mullvad-count = { $count ->
    *[other] 來自 Mullvad 清單的 { $count } 個代理。
 }
 network-mullvad-countries = 國家
 network-mullvad-countries-name = 要使用其 Mullvad 代理的國家，以兩個字母的代碼表示
-network-mullvad-countries-placeholder = 例如 se, nl — 留空表示所有國家
+network-mullvad-countries-placeholder = 例如 se, nl；留空表示所有國家
 network-mullvad-countries-apply = 套用
 network-mullvad-countries-apply-name = 使用這些國家的 Mullvad 代理
 network-mullvad-fetched = { $unit ->
@@ -132,13 +132,13 @@ network-backend-follow-name = 為 { $backend } 使用預設傳輸方式，目前
 network-backend-choice-name = { $how }存取 { $backend }
 network-backend-resolves = 傳往 { $backend } 的請求{ $how }傳送。
 
-network-loading = 載入中…
+network-loading = 正在載入…
 network-failed = 無法讀取網路設定。
 network-pool-failed = 無法讀取 SOCKS 代理池。
 network-follows-failed = 無法讀取哪些後端在使用它。
 network-tor-failed = 無法讀取 Tor 的狀態。
 network-retry = 重試
-network-stale = 無法重新整理 — 顯示的是上次的結果。
+network-stale = 無法重新整理——顯示的是上次的結果。
 
 network-error-about = { $subject }：{ $message }
-network-error-dismiss-name = 關閉關於「{ $subject }」的訊息
+network-error-dismiss-name = 忽略關於「{ $subject }」的訊息

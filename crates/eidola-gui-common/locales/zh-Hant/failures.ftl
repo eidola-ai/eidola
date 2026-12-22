@@ -13,12 +13,12 @@ local-model-dismiss-label = 忽略 { $model } 的下載失敗
 space-transcript-failed = 無法開啟此對話。
 space-transcript-retry = 重試
 
-space-transcript-stale-retry = 無法重新整理 — 重試
+space-transcript-stale-retry = 無法重新整理——重試
 space-transcript-stale-retry-label = 重試載入此對話
 
-space-drafts-unsaved-retry = 無法儲存草稿 — 重試
+space-drafts-unsaved-retry = 無法儲存草稿——重試
 space-drafts-unsaved-retry-label = 重試儲存草稿
-space-drafts-unread-retry = 無法載入草稿 — 重試
+space-drafts-unread-retry = 無法載入草稿——重試
 space-drafts-unread-retry-label = 重試載入草稿
 
 startup-title-already-open = Eidola 已在執行

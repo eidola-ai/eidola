@@ -10,7 +10,7 @@ templates-summary = 連續回覆 { $limit } 則 · { $names }
 templates-summary-router = 連續回覆 { $limit } 則 · 路由 { $router } · { $names }
 templates-no-agents = 沒有助理
 templates-default-tag = 預設
-templates-default-name = { $name } — 預設範本
+templates-default-name = { $name }——預設範本
 templates-set-default = 設為預設
 templates-set-default-name = 將 { $name } 設為預設範本
 
@@ -25,7 +25,7 @@ templates-add-participant-name = 加入參與者
 templates-participant-number = 參與者 { $number }
 templates-remove-participant-number = 移除參與者 { $number }
 
-templates-shared-name = { $name } — 共享的參與者
+templates-shared-name = { $name }——共享的參與者
 templates-shared-responds = { $policy ->
     [human] 回應真人的訊息
     [all] 回應所有訊息

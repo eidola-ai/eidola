@@ -14,7 +14,7 @@ error-no-transport = 此版本的 Eidola 無法連上網路。
 error-server = 伺服器回應了錯誤（HTTP { $code }）。
 error-credential = 錢包中的一個憑證發生問題。
 error-no-account = 還沒有帳戶——建立一個即可開始對話。
-error-insufficient-balance = 額度不足，無法傳送。請加入額度後繼續。
+error-insufficient-balance = 額度不足，無法傳送。請儲值後繼續。
 error-provisioning-timeout = 所需的額度沒有及時就緒，因為先前的請求或兌換尚未完成。請過幾分鐘再試。
 error-not-a-participant = 該訊息所屬的對話並沒有這位參與者。
 error-database = 本機資料庫回報了錯誤。
@@ -39,13 +39,13 @@ error-delegation = { $kind ->
     [empty-brief] 委派的對話需要一段工作說明。
     [unknown-parent] 作為委派來源的對話不存在。
     [parent-archived] 此對話已封存，因此無法從中委派工作。
-    [spawner] { $name } 不是參與此對話的共用助理，因此不能自行開啟對話。
+    [spawner] { $name } 不是參與此對話的共享助理，因此不能自行開啟對話。
     [too-deep] 委派層級過深：第 { $count } 層，上限為 { $limit }。
     [too-many-open] 該助理開啟的委派對話過多：{ $count } 個，上限為 { $limit }。
     [too-many-agents] 一個委派對話容納不下這麼多參與者：{ $count } 位，上限為 { $limit }。
     [no-model] { $name } 沒有自己的模型，因此在委派的對話中永遠不會回答。
     [capability] 此對話沒有 { $name }，因此無法把它交給委派的對話。
-    [not-eligible] { $name } 不是可以受邀加入其他對話的共用助理。
+    [not-eligible] { $name } 不是可以受邀加入其他對話的共享助理。
     [has-left] { $name } 已不再參與此對話，因此無法受邀加入從中開啟的對話。
     [anchor] 作為委派來源的訊息不是此對話目前顯示的訊息，因此結果無處回報。
     [nothing-to-report-to] 此對話中沒有可以回覆的內容，因此委派的工作永遠無法回報。
@@ -55,9 +55,9 @@ error-delegation = { $kind ->
 error-space-create = 無法建立空間。{ $message }
 error-space-rename = 無法重新命名此空間。{ $message }
 error-space-archive = 無法封存此空間。{ $message }
-error-space-already-archived = 無法封存此空間——它已不在你的資料庫中。
+error-space-already-archived = 無法封存此空間——它已不在你的資源庫中。
 
 error-space-discarded = 此對話是空的，也從未使用過，因此在最後一個視窗關閉時已被捨棄。
 
-error-record-no-attestation = 紀錄中沒有證明 { $hash }。
-error-record-no-request = 紀錄中沒有請求 { $name }。
+error-record-no-attestation = 「紀錄」中沒有證明 { $hash }。
+error-record-no-request = 「紀錄」中沒有請求 { $name }。
