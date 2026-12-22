@@ -407,13 +407,18 @@ impl Render for UpdatesView {
                     .w_full()
                     .min_h_0()
                     .child(
-                        div()
-                            .id("updates-body")
-                            .flex_1()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.body_scroll)
-                            .child(body),
+                        crate::reveal::follow_focus(
+                            div(),
+                            &self.body_scroll,
+                            gpui::px(0.),
+                            |_, _| {},
+                        )
+                        .id("updates-body")
+                        .flex_1()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.body_scroll)
+                        .child(body),
                     )
                     // Overlay indicator — sibling of the scroll container.
                     .child(crate::scrollbar::vertical(

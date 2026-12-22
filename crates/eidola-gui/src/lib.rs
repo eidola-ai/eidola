@@ -36,6 +36,7 @@ pub use eidola_gui_common::probe;
 /// TCP rather than a Unix socket, because the point is that another tool
 /// reaches it the way it reaches any OpenAI-compatible server.
 pub use eidola_gui_common::proxy;
+pub use eidola_gui_common::reveal;
 pub mod proxy_settings;
 pub mod record;
 mod reduce_motion;
@@ -139,6 +140,7 @@ pub fn install_windows_for_test(stores: &Stores, saved: Vec<OpenWindow>, cx: &mu
     install_host_services(cx);
     cx.set_global(AppGlobal::new(stores.clone()));
     install_action_handlers(cx);
+    follow_language(cx);
     open_windows::install(stores, saved, cx);
 }
 
@@ -337,18 +339,7 @@ pub fn run_with(opts: LaunchOptions) {
         cx.observe(&stores.templates, |_, cx| install_menus(cx))
             .detach();
 
-        // Rebuild the menus and re-apply the OS window titles when the active
-        // locale moves. Both are handed to the system once and live outside
-        // any view's render — so unlike everything a view draws, they do not
-        // follow a locale change on their own. `i18n::apply` is the single path a locale
-        // changes through and it replaces the global, so observing the global
-        // catches every change without this file knowing how one is decided.
-        // App-lifetime observation (the sanctioned detach).
-        cx.observe_global::<i18n::Localization>(|cx| {
-            install_menus(cx);
-            retitle_windows(cx);
-        })
-        .detach();
+        follow_language(cx);
 
         // The menu-bar face — and, because it exists, the thing ⌘Q retires
         // *into* (task 17 waves 3/3b). After the action handlers, because
@@ -1073,6 +1064,21 @@ fn base_window_options(
 /// to resolve the window to its launcher entry (name, icon, pinning).
 #[cfg(not(target_os = "macos"))]
 const APP_ID: &str = "ai.eidola.app";
+
+/// Rebuild the menus and re-apply the OS window titles when the active locale
+/// moves. Both are handed to the system once and live outside any view's
+/// render — so unlike everything a view draws, they do not follow a locale
+/// change on their own. `i18n::apply` is the single path a locale changes
+/// through and it replaces the global, so observing the global catches every
+/// change without this file knowing how one is decided. App-lifetime
+/// observation (the sanctioned detach).
+fn follow_language(cx: &mut App) {
+    cx.observe_global::<i18n::Localization>(|cx| {
+        install_menus(cx);
+        retitle_windows(cx);
+    })
+    .detach();
+}
 
 /// Re-apply the OS window titles of the open singleton windows.
 ///

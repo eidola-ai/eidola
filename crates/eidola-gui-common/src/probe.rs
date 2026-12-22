@@ -252,11 +252,13 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
         label: impl Into<SharedString>,
     ) -> Self {
         let label = label.into();
+        // The widget inside holds the focus; this wrapper knows where it is.
+        let this = crate::reveal::answers(self);
         if !probes_enabled() {
-            return self;
+            return this;
         }
         let name = name.into();
-        self.child(record_canvas(name, role, label, None))
+        this.child(record_canvas(name, role, label, None))
     }
 
     #[doc(hidden)]
@@ -301,6 +303,7 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
                 this = this.tab_index(0);
                 let shadows = crate::focus::ring_shadows(crate::focus::ring_colors());
                 this = this.focus_visible(move |s| s.shadow(shadows));
+                this = crate::reveal::answers(this);
             }
         }
         if !probes_enabled() {

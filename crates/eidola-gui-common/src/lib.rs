@@ -20,6 +20,7 @@ pub mod participants;
 pub mod probe;
 #[cfg(feature = "desktop")]
 pub mod proxy;
+pub mod reveal;
 pub mod scrollbar;
 pub mod space;
 pub mod space_view;
