@@ -58,6 +58,8 @@ use super::layout::{GutterPlacement, compact_gutter_occupancy, page_layout};
 use super::model::{NodeSrc, TreeNode};
 use super::{POST_PAD_Y, SpaceView};
 use crate::focus::TabRegion;
+use crate::i18n::fmt;
+use crate::live::{LiveRegion as _, Urgency};
 use crate::overlay::{Contain, Overlay};
 use crate::probe::Probe;
 
@@ -2996,15 +2998,17 @@ impl SpaceView {
             None
         } else {
             match space_total {
-                Some(n) if n > 0 => Some(crate::i18n::msg::find_total(cx, n)),
+                Some(n) if n > 0 => {
+                    Some(crate::i18n::msg::find_total(cx, fmt::number(cx, n as i64)))
+                }
                 Some(_) => None,
                 None => Some(crate::i18n::msg::find_total_counting(cx)),
             }
         };
 
-        // The readout is a `Label` whose **label and value are the same short
-        // sentence** — the notices' shape, so it starts speaking the day gpui
-        // gains `aria_live` and is perceivable by review today.
+        // The readout is a live `Label` whose **label and value are the same
+        // short sentence**: it is found by review, and spoken as the query and
+        // the arrows change it while the keyboard stays in the field.
         //
         // **The empty case is qualified by what the rest of the space holds.**
         // "No results" standing beside "3 total" is a contradiction on its
@@ -3017,7 +3021,11 @@ impl SpaceView {
         // not made yet.
         let readout: SharedString = match (has_query, index) {
             (false, _) => SharedString::default(),
-            (true, Some(i)) => crate::i18n::msg::find_count(cx, i, total),
+            (true, Some(i)) => crate::i18n::msg::find_count(
+                cx,
+                fmt::number(cx, i as i64),
+                fmt::number(cx, total as i64),
+            ),
             (true, None) if settled_total.is_some() => {
                 crate::i18n::msg::find_no_results_in_branch(cx)
             }
@@ -3109,7 +3117,8 @@ impl SpaceView {
                     .min_w(px(64.))
                     .text_sm()
                     .text_color(muted)
-                    .child(readout),
+                    .child(readout)
+                    .live(Urgency::Polite),
             )
             .children(total_readout.map(|sentence| {
                 h_flex()

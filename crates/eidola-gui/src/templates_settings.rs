@@ -691,7 +691,7 @@ impl TemplatesSettingsView {
         let mut names: Vec<String> = t
             .referenced
             .iter()
-            .map(|r| display_name_for_participant(&r.kind, &r.label))
+            .map(|r| display_name_for_participant(&r.kind, &r.label, cx))
             .collect();
         names.extend(t.participants.iter().map(|p| p.label.clone()));
         // A router that bills per post shouldn't be hidden a click deep, so the
@@ -1010,7 +1010,7 @@ impl TemplatesSettingsView {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let display_name = display_name_for_participant(&r.kind, &r.label);
+        let display_name = display_name_for_participant(&r.kind, &r.label, cx);
         let policy = r.notify_policy.clone();
         let detail = match r.model_ref.as_deref() {
             Some(m) => {

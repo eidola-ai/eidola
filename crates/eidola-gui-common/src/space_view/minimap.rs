@@ -18,6 +18,7 @@ use gpui::{
 use gpui_component::{ActiveTheme, h_flex, v_flex};
 
 use crate::focus::TabRegion as _;
+use crate::i18n::{fmt, msg};
 use crate::overlay::{Contain as _, Overlay};
 use crate::probe::Probe as _;
 
@@ -493,7 +494,7 @@ impl SpaceView {
     /// A screen-reader / table-of-contents label for a map column: the post's
     /// byline plus a short snippet ("You: I keep circling back to…"), or "Draft"
     /// / "Eidola, responding" for the overlays.
-    fn node_label(&self, node: &TreeNode, cx: &gpui::App) -> String {
+    fn node_label(&self, node: &TreeNode, cx: &gpui::App) -> SharedString {
         match node.src {
             NodeSrc::Streaming(seq) => {
                 // The responding participant's label, resolved live like the
@@ -506,18 +507,18 @@ impl SpaceView {
                     .iter()
                     .find(|t| t.seq == seq)
                     .and_then(|t| t.participant_id.clone());
-                format!("{}, responding", self.participant_label(pid.as_deref(), cx))
+                msg::chat_map_responding(cx, self.participant_label(pid.as_deref(), cx).to_string())
             }
-            NodeSrc::Draft => "Draft".to_string(),
+            NodeSrc::Draft => msg::chat_map_draft(cx),
             NodeSrc::Msg(i) => {
                 let Some(p) = self.posts.get(i) else {
-                    return "Post".to_string();
+                    return msg::chat_map_post(cx);
                 };
                 let snippet = spoken_snippet(&p.content, &p.references, LABEL_MAX_CHARS);
                 if snippet.is_empty() {
-                    p.byline.to_string()
+                    p.byline.clone()
                 } else {
-                    format!("{}: {}", p.byline, snippet)
+                    msg::chat_map_node(cx, p.byline.to_string(), snippet)
                 }
             }
         }
@@ -562,7 +563,7 @@ impl SpaceView {
             // `AXLandmarkNavigation`, so AT can jump straight to it — which is
             // what makes its position at the end of the reading order right
             // rather than a burial (see AGENTS.md → Accessibility).
-            .probe("space/minimap", gpui::Role::Navigation, "Conversation map")
+            .probe("space/minimap", gpui::Role::Navigation, msg::chat_map(cx))
             .tab_region(crate::focus::region::AUX)
             .absolute()
             .top_0()
@@ -715,10 +716,11 @@ impl SpaceView {
                             // source, so this is a string change on a node that
                             // has a role, a name and a listener already.
                             match branch_count {
-                                Some(n) => format!(
-                                    "{}. {}",
-                                    self.node_label(sib, cx),
-                                    crate::i18n::msg::find_branch_count(cx, n)
+                                Some(n) => msg::chat_map_node_matches(
+                                    cx,
+                                    self.node_label(sib, cx).to_string(),
+                                    msg::find_branch_count(cx, fmt::number(cx, n as i64))
+                                        .to_string(),
                                 ),
                                 None => self.node_label(sib, cx),
                             },
@@ -771,7 +773,7 @@ impl SpaceView {
                                 .justify_center()
                                 .text_xs()
                                 .text_color(count_fg)
-                                .child(SharedString::from(n.to_string()))
+                                .child(fmt::number(cx, n as i64))
                         }));
                     if interactive {
                         // Snapshot this cell's rendered geometry (its level's

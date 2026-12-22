@@ -1758,7 +1758,7 @@ impl SpaceView {
         // wire label of the seeded human is `User` (task 64) and this surface's
         // contract is that display is unchanged. Same rule the post gutter and
         // the footnote rail read, so one window cannot name one person twice.
-        let display_name = display_name_for_participant(&p.kind, &p.label);
+        let display_name = display_name_for_participant(&p.kind, &p.label, cx);
         let local = p.model_ref.as_deref().is_some_and(|m| {
             eidola_app_core::parse_model_ref(m).backend_id == eidola_app_core::LOCAL_BACKEND_ID
         });
@@ -2048,7 +2048,7 @@ impl SpaceView {
             && !self.inspector_participant_owns_this_notebook(&p.id, cx)
             && !self.inspector_participant_owns_this_subspace(&p.id, cx);
         let remove_id = p.id.clone();
-        let subject = display_name_for_participant(&p.kind, &p.label);
+        let subject = display_name_for_participant(&p.kind, &p.label, cx);
         // Only a **space-owned** agent can be shared: a referenced global
         // already is one, and promotion is one-way, so there is deliberately
         // nothing here that reads as "unshare".
@@ -2295,7 +2295,7 @@ impl SpaceView {
     ) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
-        let name = display_name_for_participant(&p.kind, &p.label);
+        let name = display_name_for_participant(&p.kind, &p.label, cx);
         let reassurance = msg::inspector_share_note(cx, name.clone());
         v_flex()
             .id("space-inspector-p-share-confirm")
@@ -2945,7 +2945,7 @@ impl SpaceView {
                 let message = crate::error_copy::text(error, cx);
                 match roster.iter().find(|p| &p.id == pid) {
                     Some(p) => crate::error_copy::about(
-                        display_name_for_participant(&p.kind, &p.label),
+                        display_name_for_participant(&p.kind, &p.label, cx),
                         message,
                         cx,
                     ),

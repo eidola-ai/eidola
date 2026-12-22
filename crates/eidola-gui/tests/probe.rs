@@ -770,8 +770,8 @@ fn a_stale_read_strip_stands_clear_of_the_find_bar(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_streaming_reply_is_not_an_article(cx: &mut TestAppContext) {
     // The §4 trap: a value bound to streaming text makes assistive technology
-    // restart the whole reply on every token. A stream therefore contributes
-    // no node at all until it finalizes into a settled post.
+    // restart the whole reply on every token. A stream is therefore a
+    // group named for its author, with no value, until it settles into a post.
     let _guard = probes_on();
 
     let stores = ready_stores(cx);
@@ -806,6 +806,15 @@ fn a_streaming_reply_is_not_an_article(cx: &mut TestAppContext) {
         articles,
         vec!["space/post/0"],
         "only the settled post is an article while a reply streams"
+    );
+    let (_, stream) = entries
+        .iter()
+        .find(|(n, _)| n == "space/streaming/1")
+        .expect("the reply in progress is in the tree");
+    assert_eq!(stream.role, gpui::Role::Group);
+    assert!(
+        stream.value.is_none(),
+        "and its text is not re-read per token"
     );
 
     probe::set_probes_enabled(false);
@@ -1685,14 +1694,14 @@ fn space_context_menu_probes_its_rows(cx: &mut TestAppContext) {
 
     // Open the menu over the post with its whole body selected, so it offers
     // the read-only set in full.
-    cx.update_window(window, |_, _, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             let len = v
                 .post_body_editor_for_test("a1")
                 .map(|e| e.read(cx).value().len())
                 .unwrap_or(0);
             v.select_in_post_for_test("a1", 0..len, cx);
-            v.open_context_menu_for_test("a1", cx);
+            v.open_context_menu_for_test("a1", window, cx);
         });
     })
     .unwrap();
@@ -7309,7 +7318,7 @@ fn space_footnote_rail_names_a_cross_space_author(cx: &mut TestAppContext) {
 /// fallback renders the carried identity through the gutter's **whole**
 /// rendering, not only its first pass.
 ///
-/// The gutter is two passes — `byline_for_participant` resolves the identity
+/// The gutter is two passes — `space::Author` resolves the identity
 /// pair, then an assistant row's byline is resolved *again* through
 /// `SpaceView::model_display` — and both the post gutter and the **draft** rail
 /// read the same `PostData::byline`, so both already show the second pass. A
@@ -10514,7 +10523,7 @@ fn a_conversations_turn_states_speak_the_readers_language(cx: &mut TestAppContex
 /// way the footnote rail names an outgoing quote's author: this window's own
 /// gutter byline where it has the post, otherwise the edge's carried identity
 /// — `(author_kind, author_label)`, as the *referring* space names them — read
-/// through `space::byline_for_participant`. Every arm on one passage:
+/// through `space::Author::of`. Every arm on one passage:
 ///
 /// 1. a referrer this window holds: its gutter byline plus what it says, which
 ///    is **not** the edge's raw label (a human labelled `user` reads "You");
@@ -10848,8 +10857,7 @@ fn a_post_being_regenerated_keeps_its_node_and_loses_only_its_value(cx: &mut Tes
 /// two-regime rule — the `Input` owns the focus handle, so the *widget* is the
 /// node and the wrapper is bounds-only), its verbs say what their click does,
 /// and the index readout is a `Label` whose **label and value are the same
-/// short sentence** — the notices' shape, so it starts speaking the day gpui
-/// gains `aria_live` and is perceivable by review today.
+/// short sentence** — found by review, and spoken when it changes.
 #[gpui::test]
 fn space_find_bar_probes_its_field_verbs_and_readout(cx: &mut TestAppContext) {
     let _guard = probes_on();
@@ -11059,7 +11067,7 @@ fn the_find_overlay_probes_its_map_and_its_results(cx: &mut TestAppContext) {
         &entries,
         "space/find/result/0",
         gpui::Role::ListItem,
-        "You：a kestrel hovers",
+        "你：a kestrel hovers",
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 
