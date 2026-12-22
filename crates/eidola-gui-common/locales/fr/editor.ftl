@@ -2,7 +2,7 @@
 
 editor-post-body = Texte du message
 editor-post-edit = Modifier le message
-editor-draft-open = Brouillon, ouvrir pour modifier : { $text }
+editor-draft-open = Brouillon, ouvrir pour modifier : { $text }
 editor-code = Code
 editor-code-in = Code, { $language }
 editor-quote = Citation
