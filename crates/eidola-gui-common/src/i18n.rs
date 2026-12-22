@@ -53,6 +53,7 @@ use crate::stores::ConfigStore;
 
 include!(concat!(env!("OUT_DIR"), "/i18n_generated.rs"));
 
+mod component;
 pub mod fmt;
 
 /// One argument of a localized message. Aliased so call sites and the generated
@@ -278,7 +279,7 @@ pub fn system_preferred() -> Vec<String> {
 /// global installed answers from the source locale too.
 pub fn install(cx: &mut App) {
     if !cx.has_global::<Localization>() {
-        cx.set_global(Localization::for_locale(SOURCE_LOCALE));
+        activate(SOURCE_LOCALE, cx);
     }
 }
 
@@ -308,6 +309,13 @@ pub fn preference_of(state: &ConfigState) -> LanguagePreference {
     preference(state.language.as_deref())
 }
 
+/// Make `tag` the active locale, for our messages and for the component
+/// library's own.
+fn activate(tag: &'static str, cx: &mut App) {
+    cx.set_global(Localization::for_locale(tag));
+    component::follow(tag);
+}
+
 /// Switch the active locale and repaint. The one path a locale ever changes
 /// through; also the QA seam the driver's `locale` command uses, mirroring
 /// `theme::apply_fixed`.
@@ -318,7 +326,7 @@ pub fn apply(tag: &str, cx: &mut App) {
     if active_locale(cx) == tag && cx.has_global::<Localization>() {
         return;
     }
-    cx.set_global(Localization::for_locale(tag));
+    activate(tag, cx);
     for handle in cx.windows() {
         handle.update(cx, |_, window, _| window.refresh()).ok();
     }

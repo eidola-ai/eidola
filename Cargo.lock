@@ -3442,6 +3442,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "rand_core 0.6.4",
+ "rust-i18n",
  "serde_json",
  "sys-locale",
  "tokio",

@@ -9,12 +9,27 @@
 # prefers-color-scheme; the symbolic SVG is the bare mark in currentColor;
 # the PNGs are the light flattened tile. Generated from the vector master
 # by `just update-brand` — see brand/AGENTS.md.
+#
+# Comment and Keywords carry every language the app ships. Desktops name Chinese
+# by region: plain `zh` is Simplified, and each Traditional region is spelled out.
 [Desktop Entry]
 Type=Application
 Name=Eidola
 Comment=A quiet page for thinking with a machine — private by construction
+Comment[es]=Una página tranquila para pensar con una máquina: privada por construcción
+Comment[fr]=Une page calme pour penser avec une machine — confidentielle par construction
+Comment[zh]=一个与机器一同思考的安静页面——隐私源于架构
+Comment[zh_TW]=一個與機器一同思考的安靜頁面——隱私源於架構
+Comment[zh_HK]=一個與機器一同思考的安靜頁面——隱私源於架構
+Comment[zh_MO]=一個與機器一同思考的安靜頁面——隱私源於架構
 Exec=eidola-gui %U
 Icon=ai.eidola.app
 Terminal=false
 Categories=Utility;Network;
 Keywords=AI;chat;private;confidential;
+Keywords[es]=IA;chat;conversación;privado;confidencial;
+Keywords[fr]=IA;chat;conversation;privé;confidentiel;
+Keywords[zh]=AI;聊天;对话;隐私;保密;
+Keywords[zh_TW]=AI;聊天;對話;隱私;保密;
+Keywords[zh_HK]=AI;聊天;對話;隱私;保密;
+Keywords[zh_MO]=AI;聊天;對話;隱私;保密;
