@@ -5,9 +5,8 @@
 # missing from another locale falls back to English at runtime; a message that
 # exists only in another locale is a build error.
 #
-# The pane's *nav* label is deliberately not here: it is an English literal
-# beside the others, and it is also what the nav row's probe name derives
-# from — and a probe name is a stable selector that must never localize.
+# The pane's name is with the other panes' (menus.ftl). $reason is always the
+# system's own words, so it stays in quotation marks.
 
 # What the pane is for, above everything else on it. Every request the app
 # makes is written into the Record; the lead names completions because they
@@ -30,7 +29,7 @@ proxy-listening = Listening on { $address }
 proxy-stopped = Not listening
 # The write succeeded and the socket did not, which is a different failure
 # from a refused setting and gets its own line.
-proxy-listen-failed = Couldn't listen on that address — { $reason }
+proxy-listen-failed = Couldn't listen on that address — “{ $reason }”
 
 # The address is not loopback, and there is no TLS yet.
 proxy-exposed-warning = This address is reachable from your network, and the proxy has no encryption yet. Anything sent through it — your prompts and the answers — travels in the clear.
@@ -100,8 +99,8 @@ proxy-error-not-an-address = { $value } is not an IP address. The proxy listens 
 proxy-error-no-port = The proxy needs a port. Port 0 would take whatever happened to be free, which is not an address a tool can be told about.
 proxy-error-not-a-port = { $value } is not a port. A port is a whole number from 1 to 65535.
 proxy-error-key-needs-name = A key needs a name, so you can tell later which tool holds it.
-proxy-error-cannot-listen = Couldn't listen on { $address } — { $reason }
-proxy-error-stopped-accepting = The proxy stopped accepting connections — { $reason }
+proxy-error-cannot-listen = Couldn't listen on { $address } — “{ $reason }”
+proxy-error-stopped-accepting = The proxy stopped accepting connections — “{ $reason }”
 
 # A refusal stands under the control it was about, so its visible text needs no
 # subject. Its accessible name carries one, because a screen reader meets the

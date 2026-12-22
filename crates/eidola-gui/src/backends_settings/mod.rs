@@ -73,10 +73,10 @@ use gpui_component::{
     v_flex,
 };
 
-use crate::i18n::msg;
+use crate::i18n::{fmt, msg};
 use crate::loadable::Loadable;
-use crate::network_copy::{self, Voice};
-use crate::probe::Probe as _;
+use crate::network_copy;
+use crate::probe::{Probe as _, readable};
 use crate::stores::{
     BackendOp, BackendsStore, ConfigStore, LocalModelsStore, ModelsStore, NetworkStore, Stores,
 };
@@ -833,7 +833,7 @@ impl BackendsSettingsView {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::backends_lead(cx))
+                .child(readable(msg::backends_lead(cx)))
                 .into_any_element(),
         );
 
@@ -860,7 +860,7 @@ impl BackendsSettingsView {
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(msg::backends_loading(cx))
+                        .child(readable(msg::backends_loading(cx)))
                         .into_any_element(),
                 );
                 return out;
@@ -1305,7 +1305,7 @@ impl BackendsSettingsView {
                                         .text_xs()
                                         .italic()
                                         .text_color(theme.muted_foreground)
-                                        .child(msg::backends_disabled_marker(cx)),
+                                        .child(readable(msg::backends_disabled_marker(cx))),
                                 )
                             }),
                     )
@@ -1315,7 +1315,7 @@ impl BackendsSettingsView {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(subtitle),
+                    .child(readable(subtitle)),
             );
         for op in [
             BackendOp::Enable(backend.id.clone()),
@@ -1477,7 +1477,7 @@ impl BackendsSettingsView {
                         gpui::Role::Button,
                         msg::backends_add_kind_name(cx, kind.label(cx).to_string()),
                     )
-                    .aria_selected(active)
+                    .aria_toggled(active.into())
                     .cursor_pointer()
                     .px_2()
                     .py_0p5()
@@ -1505,7 +1505,7 @@ impl BackendsSettingsView {
                     .pl(px(132.))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(msg::engines_add_lead(cx))
+                    .child(readable(msg::engines_add_lead(cx)))
                     .into_any_element(),
             );
         }
@@ -1550,7 +1550,7 @@ impl BackendsSettingsView {
                             .pl(px(132.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(msg::backends_add_gateway_note(cx)),
+                            .child(readable(msg::backends_add_gateway_note(cx))),
                     );
             }
             AddKind::EidolaEngine => {
@@ -1575,7 +1575,7 @@ impl BackendsSettingsView {
                             .pl(px(132.))
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(msg::engines_add_note(cx)),
+                            .child(readable(msg::engines_add_note(cx))),
                     );
             }
         }
@@ -1593,7 +1593,7 @@ impl BackendsSettingsView {
                                 .text_sm()
                                 .italic()
                                 .text_color(theme.muted_foreground)
-                                .child(msg::backends_adding(cx)),
+                                .child(readable(msg::backends_adding(cx))),
                         )
                     } else {
                         row.child(
@@ -1650,15 +1650,13 @@ impl BackendsSettingsView {
     /// any refusal beneath it.
     fn transport_row(&self, backend: &BackendInfo, cx: &Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
-        let voice = Voice::Active;
-        let tag = voice.tag(cx);
         let default = self.default_now(cx);
         let resolves = crate::network_settings::resolution(backend, default.as_ref());
         let name = backend.display_name.clone();
         let default_name = default
             .as_ref()
-            .map(|d| network_copy::name(d, voice, cx))
-            .unwrap_or_else(|| network_copy::name(&resolves, voice, cx));
+            .map(|d| network_copy::name(d, cx))
+            .unwrap_or_else(|| network_copy::name(&resolves, cx));
         let mut chips = h_flex().flex_wrap().gap_1();
         let choices = [
             (TransportSetting::Default, "default"),
@@ -1669,20 +1667,16 @@ impl BackendsSettingsView {
         for (setting, token) in choices {
             let (label, aria) = match &setting {
                 TransportSetting::Fixed(t) => (
-                    network_copy::name(t, voice, cx),
-                    crate::i18n::msg_in::network_backend_choice_name(
-                        tag,
+                    network_copy::name(t, cx),
+                    msg::network_backend_choice_name(
+                        cx,
                         name.clone(),
-                        network_copy::route(t, voice, cx).to_string(),
+                        network_copy::route(t, cx).to_string(),
                     ),
                 ),
                 _ => (
-                    crate::i18n::msg_in::network_backend_follow(tag, default_name.to_string()),
-                    crate::i18n::msg_in::network_backend_follow_name(
-                        tag,
-                        default_name.to_string(),
-                        name.clone(),
-                    ),
+                    msg::network_backend_follow(cx, default_name.to_string()),
+                    msg::network_backend_follow_name(cx, default_name.to_string(), name.clone()),
                 ),
             };
             let active = backend.transport == setting;
@@ -1698,7 +1692,7 @@ impl BackendsSettingsView {
                     gpui::Role::Button,
                     aria,
                 )
-                .aria_selected(active)
+                .aria_toggled(active.into())
                 .cursor_pointer()
                 .px_2()
                 .py_0p5()
@@ -1719,13 +1713,13 @@ impl BackendsSettingsView {
                 }));
             chips = chips.child(chip);
         }
-        let line = crate::i18n::msg_in::network_backend_resolves(
-            tag,
+        let line = msg::network_backend_resolves(
+            cx,
             name.clone(),
-            network_copy::route(&resolves, voice, cx).to_string(),
+            network_copy::route(&resolves, cx).to_string(),
         );
         let mut col = v_flex().w_full().gap_1().child(trust_row(
-            crate::i18n::msg_in::network_backend_row(tag),
+            msg::network_backend_row(cx),
             cx,
             v_flex().flex_1().min_w_0().gap_1().child(chips).child(
                 div()
@@ -1745,10 +1739,10 @@ impl BackendsSettingsView {
             ),
         ));
         if let Some(error) = self.backends.read(cx).transport_error(&backend.id) {
-            let message = crate::error_copy::text_as(error, voice, cx);
+            let message = crate::error_copy::text(error, cx);
             let band = format!("settings/backends/{}/transport/error", backend.id);
             let dismiss = format!("{band}/dismiss");
-            let subject = crate::i18n::msg_in::network_backend_row(tag);
+            let subject = msg::network_backend_row(cx);
             let id = backend.id.clone();
             col = col.child(
                 h_flex()
@@ -1757,8 +1751,8 @@ impl BackendsSettingsView {
                     .probe(
                         band,
                         gpui::Role::Alert,
-                        crate::i18n::msg_in::network_error_about(
-                            tag,
+                        msg::network_error_about(
+                            cx,
                             format!("{name} · {subject}"),
                             message.to_string(),
                         ),
@@ -1773,10 +1767,7 @@ impl BackendsSettingsView {
                             .probe(
                                 dismiss,
                                 gpui::Role::Button,
-                                crate::i18n::msg_in::network_error_dismiss_name(
-                                    tag,
-                                    format!("{name} · {subject}"),
-                                ),
+                                msg::network_error_dismiss_name(cx, format!("{name} · {subject}")),
                             )
                             .cursor_pointer()
                             .text_color(theme.muted_foreground)
@@ -1824,7 +1815,7 @@ impl Render for BackendsSettingsView {
                 .text_color(muted)
                 .text_sm()
                 .font_medium()
-                .child(msg::backends_title(cx)),
+                .child(readable(msg::backends_title(cx))),
         );
         let page: Vec<gpui::AnyElement> = match &self.page {
             Page::List => self.list_page(cx),
@@ -1938,24 +1929,15 @@ pub(crate) fn refusal_text(error: &AppError, cx: &App) -> SharedString {
         AppError::BackendHeld { backend, holdings } => msg::backends_refused_held(
             cx,
             backend.clone(),
-            join_phrases(&removal::holdings_phrases(holdings, cx)),
+            fmt::enumeration(cx, &removal::holdings_phrases(holdings, cx)),
         ),
         AppError::BackendRestorable { backend, holdings } => msg::backends_refused_restorable(
             cx,
             backend.clone(),
-            join_phrases(&removal::holdings_phrases(holdings, cx)),
+            fmt::enumeration(cx, &removal::holdings_phrases(holdings, cx)),
         ),
         other => crate::error_copy::text(other, cx),
     }
-}
-
-/// Phrases joined into one clause, for a sentence that carries a list.
-fn join_phrases(phrases: &[SharedString]) -> String {
-    phrases
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// A hash as a reader can compare it at a glance: the algorithm and its first
@@ -1997,7 +1979,7 @@ fn section_header(label: &str, cx: &gpui::App) -> gpui::Div {
     div()
         .text_color(theme.foreground)
         .font_medium()
-        .child(SharedString::from(label.to_string()))
+        .child(readable(SharedString::from(label.to_string())))
 }
 
 /// A two-column label/value field row (mirrors general.rs's `field_row`),
@@ -2032,7 +2014,7 @@ fn subsection_header(label: impl Into<SharedString>, cx: &gpui::App) -> impl Int
         .text_color(theme.muted_foreground)
         .text_sm()
         .font_medium()
-        .child(label.into())
+        .child(readable(label.into()))
 }
 
 /// A refusal's words in the danger band. They wrap: a refusal is a sentence
@@ -2127,7 +2109,7 @@ fn labeled_input(
                 .pl(px(132.))
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(hint),
+                .child(readable(hint)),
         );
     }
     row
@@ -2178,17 +2160,11 @@ fn labeled_secret_input(
                 .pl(px(132.))
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(hint),
+                .child(readable(hint)),
         )
 }
 
-/// Human-readable byte size for model rows.
-fn fmt_size(bytes: u64) -> String {
-    if bytes >= 1_000_000_000 {
-        format!("{:.2} GB", bytes as f64 / 1e9)
-    } else if bytes >= 1_000_000 {
-        format!("{:.0} MB", bytes as f64 / 1e6)
-    } else {
-        format!("{:.0} KB", (bytes as f64 / 1e3).max(1.0))
-    }
+/// A model file's size, as the reader's language writes one.
+fn fmt_size(bytes: u64, cx: &gpui::App) -> String {
+    fmt::bytes(cx, bytes, fmt::ByteUnits::Decimal)
 }

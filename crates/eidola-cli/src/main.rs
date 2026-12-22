@@ -2272,7 +2272,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     }
                     Ok(())
                 }
-                InstallStatus::NotInstallable { reason } => {
+                InstallStatus::NotInstallable { reason, .. } => {
                     eprintln!(
                         "This install cannot update itself: {}",
                         terminal::err(reason)

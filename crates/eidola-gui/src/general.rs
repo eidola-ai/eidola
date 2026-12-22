@@ -13,9 +13,9 @@
 //! announces that. Everything about the Eidola *connection* lives in Settings
 //! → Backends → Eidola.
 //!
-//! Every string the pane draws is Fluent (`locales/*/general.ftl`), except its
-//! *nav* label, which is an English literal beside the other six because the
-//! nav row's probe name derives from it.
+//! **Language** chooses among the shipped locales, or follows the system. Each
+//! is offered under its own name (`general-language-name`, asked of that
+//! locale), so a reader the current language is lost on still finds theirs.
 
 use eidola_app_core::config::{AppearanceSetting, LightCharacter, TimeOfDayTint};
 use gpui::{
@@ -29,10 +29,10 @@ use gpui_component::{
 use std::path::{Path, PathBuf};
 
 use crate::cli_link::{self, Blocker, Decision, InstallFailure, LinkState, Snapshot, Unavailable};
-use crate::i18n::msg;
+use crate::i18n::{self, LanguagePreference, fmt, msg, msg_in};
 use crate::login_item::{self, LoginItemRefusal, LoginItemState};
 use crate::participants::ghost_button_labeled;
-use crate::probe::Probe as _;
+use crate::probe::{Probe as _, readable};
 use crate::stores::ConfigStore;
 
 /// How the last command-line install ended, when it left something to say.
@@ -42,6 +42,8 @@ use crate::stores::ConfigStore;
 pub enum CliOutcome {
     /// The administrator prompt was dismissed; nothing changed.
     Declined,
+    /// The install stopped without an answer.
+    Interrupted,
     /// The install failed, in the words of whatever failed.
     Failed(String),
 }
@@ -167,6 +169,7 @@ impl GeneralView {
         row.outcome = match result {
             Ok(()) => None,
             Err(InstallFailure::Declined) => Some(CliOutcome::Declined),
+            Err(InstallFailure::Interrupted) => Some(CliOutcome::Interrupted),
             Err(InstallFailure::Failed(reason)) => Some(CliOutcome::Failed(reason)),
             // Something appeared at the path that is not ours; the re-read
             // names it, which is the whole of what there is to say.
@@ -226,9 +229,7 @@ impl GeneralView {
         });
         row.task = Some(
             cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-                let result = rx.await.unwrap_or_else(|_| {
-                    Err(InstallFailure::Failed("the install was interrupted".into()))
-                });
+                let result = rx.await.unwrap_or(Err(InstallFailure::Interrupted));
                 let _ = this.update(cx, |this, cx| this.finish_cli_install(result, cx));
             }),
         );
@@ -242,6 +243,18 @@ impl GeneralView {
     pub fn set_open_at_login(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.login_item_error = login_item::set(enabled).err();
         self.login_item = login_item::state();
+        cx.notify();
+    }
+
+    /// Choose the app's language: a shipped locale, or whatever the system is
+    /// set to. Writes through the store; the locale re-applies via its config
+    /// observation (`i18n::wire_config`).
+    pub fn set_language(&mut self, language: LanguagePreference, cx: &mut Context<Self>) {
+        let tag = match language {
+            LanguagePreference::System => None,
+            LanguagePreference::Fixed(tag) => Some(tag),
+        };
+        self.config.update(cx, |c, cx| c.set_language(tag, cx));
         cx.notify();
     }
 
@@ -352,7 +365,11 @@ impl Render for GeneralView {
             .track_focus(&self.focus_handle)
             // A handback target must carry a role, or the adapter has no node
             // to report focus on (`settings/backends/pane`'s rule).
-            .probe("settings/general/pane", gpui::Role::Region, "General")
+            .probe(
+                "settings/general/pane",
+                gpui::Role::Region,
+                msg::settings_general(cx),
+            )
             .px_6()
             .py_5()
             .gap_4()
@@ -400,7 +417,7 @@ impl Render for GeneralView {
                             gpui::Role::Button,
                             msg::general_day_night_choice(cx, label.to_string()),
                         )
-                        .aria_selected(active)
+                        .aria_toggled(active.into())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_appearance(value, cx);
                         })),
@@ -438,7 +455,7 @@ impl Render for GeneralView {
                             gpui::Role::Button,
                             msg::general_time_of_day_choice(cx, label.to_string()),
                         )
-                        .aria_selected(active)
+                        .aria_toggled(active.into())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_time_of_day_tint(value, cx);
                         })),
@@ -484,7 +501,7 @@ impl Render for GeneralView {
                                 gpui::Role::Button,
                                 msg::general_light_choice(cx, label.to_string()),
                             )
-                            .aria_selected(active)
+                            .aria_toggled(active.into())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_light_character(value, cx);
                             })),
@@ -503,7 +520,7 @@ impl Render for GeneralView {
             // --- Text size: the type-scale ladder (also View → Zoom …) -------
             let at_min = s.font_scale <= eidola_app_core::config::FONT_SCALE_MIN + 1e-3;
             let at_max = s.font_scale >= eidola_app_core::config::FONT_SCALE_MAX - 1e-3;
-            let percent = format!("{}%", (s.font_scale * 100.0).round() as i32);
+            let percent = fmt::percent(cx, (s.font_scale * 100.0).round() as i64);
             let size_row = h_flex()
                 .gap_2()
                 .items_center()
@@ -518,20 +535,32 @@ impl Render for GeneralView {
                         .probe(
                             "settings/general/text-size/smaller",
                             gpui::Role::Button,
-                            msg::general_text_size_smaller_name(cx, percent.clone()),
+                            msg::general_text_size_smaller_name(cx, percent.to_string()),
                         )
-                        .when(at_min, |el| el.opacity(0.4))
-                        .on_click(cx.listener(|this, _, _, cx| this.zoom_out(cx))),
+                        .probe_disabled(at_min)
+                        .map(|el| {
+                            if at_min {
+                                el.opacity(0.4)
+                            } else {
+                                el.on_click(cx.listener(|this, _, _, cx| this.zoom_out(cx)))
+                            }
+                        }),
                 )
                 .child(
                     choice_chip("text-size-larger", "A+".into(), false, cx)
                         .probe(
                             "settings/general/text-size/larger",
                             gpui::Role::Button,
-                            msg::general_text_size_larger_name(cx, percent.clone()),
+                            msg::general_text_size_larger_name(cx, percent.to_string()),
                         )
-                        .when(at_max, |el| el.opacity(0.4))
-                        .on_click(cx.listener(|this, _, _, cx| this.zoom_in(cx))),
+                        .probe_disabled(at_max)
+                        .map(|el| {
+                            if at_max {
+                                el.opacity(0.4)
+                            } else {
+                                el.on_click(cx.listener(|this, _, _, cx| this.zoom_in(cx)))
+                            }
+                        }),
                 )
                 .child(
                     choice_chip(
@@ -551,7 +580,7 @@ impl Render for GeneralView {
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(SharedString::from(percent)),
+                        .child(readable(percent)),
                 );
             col = col.child(field_row(
                 msg::general_text_size(cx),
@@ -560,6 +589,52 @@ impl Render for GeneralView {
                     .gap_1()
                     .child(size_row)
                     .child(note(msg::general_text_size_note(cx), cx)),
+            ));
+        }
+
+        // --- Language: the shipped locales, each under its own name ------
+        if let Some(s) = state.as_ref() {
+            let current = i18n::preference_of(s);
+            let mut choices = vec![(
+                LanguagePreference::System,
+                "system",
+                msg::general_language_system(cx),
+            )];
+            choices.extend(i18n::available_locales().map(|tag| {
+                (
+                    LanguagePreference::Fixed(tag),
+                    tag,
+                    msg_in::general_language_name(tag),
+                )
+            }));
+            let mut row = h_flex().flex_wrap().gap_2();
+            for (value, key, label) in choices {
+                let active = current == value;
+                row = row.child(
+                    choice_chip(
+                        SharedString::from(format!("language-{key}")),
+                        label.clone(),
+                        active,
+                        cx,
+                    )
+                    .probe(
+                        format!("settings/general/language/{key}"),
+                        gpui::Role::Button,
+                        msg::general_language_choice(cx, label.to_string()),
+                    )
+                    .aria_toggled(active.into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_language(value, cx);
+                    })),
+                );
+            }
+            col = col.child(field_row(
+                msg::general_language(cx),
+                cx,
+                v_flex()
+                    .gap_1()
+                    .child(row)
+                    .child(note(msg::general_language_note(cx), cx)),
             ));
         }
 
@@ -635,19 +710,28 @@ impl GeneralView {
         let dir = snapshot.dir.display().to_string();
         let verb = match (&decision, row.pending) {
             // **A control over a settled decision is not a control**: while
-            // the install runs, the verb is replaced by what is happening — no
-            // id, no probe, so no tab stop and nothing to press twice.
-            (_, Some(admin)) => Some(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(if admin {
-                        msg::general_cli_waiting(cx)
-                    } else {
-                        msg::general_cli_installing(cx)
-                    })
-                    .into_any_element(),
-            ),
+            // the install runs, the verb is replaced by what is happening — a
+            // status, so no tab stop and nothing to press twice.
+            (_, Some(admin)) => {
+                let words = if admin {
+                    msg::general_cli_waiting(cx)
+                } else {
+                    msg::general_cli_installing(cx)
+                };
+                Some(
+                    div()
+                        .id("cli-pending")
+                        .probe(
+                            "settings/general/cli/pending",
+                            gpui::Role::Status,
+                            words.clone(),
+                        )
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(words)
+                        .into_any_element(),
+                )
+            }
             (Decision::Install { replace, admin }, None) => {
                 let (probe_name, label, name) = match (replace, admin) {
                     (false, false) => (
@@ -705,8 +789,11 @@ impl GeneralView {
         if let (Some(outcome), Some(command)) = (&row.outcome, snapshot.manual_command()) {
             let lead = match outcome {
                 CliOutcome::Declined => msg::general_cli_declined(cx),
-                CliOutcome::Failed(reason) => {
-                    let failed = msg::general_cli_failed(cx, reason.clone());
+                CliOutcome::Interrupted | CliOutcome::Failed(_) => {
+                    let failed = match outcome {
+                        CliOutcome::Failed(reason) => msg::general_cli_failed(cx, reason.as_str()),
+                        _ => msg::general_cli_interrupted(cx),
+                    };
                     body = body.child(
                         div()
                             .id("cli-failed")
@@ -813,7 +900,7 @@ fn section_header(label: SharedString, cx: &gpui::App) -> impl IntoElement {
         .text_color(theme.muted_foreground)
         .text_sm()
         .font_medium()
-        .child(label)
+        .child(readable(label))
 }
 
 /// The muted explanatory line under a control.
@@ -821,7 +908,7 @@ fn note(text: SharedString, cx: &gpui::App) -> impl IntoElement {
     div()
         .text_xs()
         .text_color(cx.theme().muted_foreground.opacity(0.8))
-        .child(text)
+        .child(readable(text))
 }
 
 fn field_row<C: IntoElement>(label: SharedString, cx: &gpui::App, child: C) -> impl IntoElement {
@@ -845,7 +932,7 @@ fn field_row<C: IntoElement>(label: SharedString, cx: &gpui::App, child: C) -> i
 /// One selectable option in a small chip row (the appearance settings).
 /// The active chip gets the sidebar-accent pill, matching the settings nav.
 fn choice_chip(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     label: SharedString,
     active: bool,
     cx: &gpui::App,

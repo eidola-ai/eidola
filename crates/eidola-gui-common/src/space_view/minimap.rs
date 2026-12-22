@@ -151,7 +151,7 @@ pub(crate) fn spoken_snippet(
 /// passage belongs to the post it was quoted from and is reachable through the
 /// footnote rail, so replaying it inside the quoting post's value would read
 /// the same passage twice.
-pub(crate) fn spoken_text(content: &str, references: &[eidola_app_core::PostReference]) -> String {
+pub fn spoken_text(content: &str, references: &[eidola_app_core::PostReference]) -> String {
     spoken_snippet(content, references, usize::MAX)
 }
 

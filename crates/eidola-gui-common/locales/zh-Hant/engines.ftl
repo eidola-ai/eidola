@@ -1,4 +1,4 @@
-# 設定 ▸ Backends — 直連引擎：你自己的 Eidola 推論節點，本應用憑其權杖直接連線。
+# 設定 ▸ 後端 — 直連引擎：你自己的 Eidola 推論節點，本應用憑其權杖直接連線。
 
 engines-kind = Eidola 引擎
 engines-add-lead = 你自己的 Eidola 推論節點，直接連線：沒有閘道，沒有帳戶，不計費。
@@ -50,11 +50,11 @@ engines-refused = { $refusal ->
         [weights-mismatch] 引擎提供的權重與它描述的不同。如果再次檢查仍是同樣的結果，表示節點設定有誤。
         [no-model] 引擎不提供它所描述的模型。
         [overloaded] 引擎正忙於處理其他請求。
-        [failed] 引擎的回答中途失敗（{ $error }）。
+        [failed] 引擎的回答中途失敗（「{ $error }」）。
         [unresponsive] 引擎沒有及時回應。
-        [unreachable] 無法連線到引擎：{ $error }
-        [attestation] 引擎的證明與用來核對它的度量值不符，因此沒有傳送任何內容：{ $error }
-       *[other] { $error }
+        [unreachable] 無法連線到引擎：「{ $error }」
+        [attestation] 引擎的證明與用來核對它的度量值不符，因此沒有傳送任何內容：「{ $error }」
+       *[other] 「{ $error }」
     }
 
 engines-pins = 受信任的度量值
@@ -82,22 +82,22 @@ engines-pins-add-name = 要信任的度量值，以完整的 pin 表示
 engines-pins-add-hint = 以 JSON 貼上完整的 pin：它的啟動身分、機器策略以及它所證明的 GPU。它提供的模型仍必須是此版本應用認識的。
 engines-pins-add-submit-name = 信任此度量值
 engines-pins-add-cancel-name = 取消信任度量值
-engines-pins-refused = 該 pin 被拒絕：{ $error }
+engines-pins-refused = 該 pin 被拒絕：「{ $error }」
 engines-warning-name = { $summary } 此引擎不再依此版本應用內建的度量值核對。
 engines-warning-body = 此引擎不再依此版本應用內建的度量值核對：由你為該部署擔保，並且會接受它提供的、此版本認識的任何模型。除非你確切知道為何這樣設定，否則請恢復。
 
 space-error-engine = { $refusal ->
-        [disabled] { $backend } 已關閉，因此沒有向它傳送任何內容。請在 Settings ▸ Backends ▸ { $backend } 中開啟。
-        [no-token] { $backend } 未設定權杖，因此沒有傳送任何內容。請在 Settings ▸ Backends ▸ { $backend } 中設定。
-        [info-unreadable] { $backend } 沒有說明它提供哪個模型，因此沒有傳送任何內容。請在 Settings ▸ Backends ▸ { $backend } 中檢查。
+        [disabled] { $backend } 已關閉，因此沒有向它傳送任何內容。請在 設定 ▸ 後端 ▸ { $backend } 中開啟。
+        [no-token] { $backend } 未設定權杖，因此沒有傳送任何內容。請在 設定 ▸ 後端 ▸ { $backend } 中設定。
+        [info-unreadable] { $backend } 沒有說明它提供哪個模型，因此沒有傳送任何內容。請在 設定 ▸ 後端 ▸ { $backend } 中檢查。
         [unknown-weights] { $backend } 提供的權重（{ $hash }）此版本應用不認識，因此沒有傳送任何內容。
         [unverified] { $backend } 提供模型的方式不同於經過驗證的部署，因此沒有傳送任何內容。
         [unbound-pin] { $backend } 的證明符合的度量值並不屬於它所提供的權重（{ $hash }），因此沒有傳送任何內容。
-        [wrong-token] { $backend } 沒有接受它的權杖，因此沒有得到回答。請在 Settings ▸ Backends ▸ { $backend } 中替換。
-        [weights-mismatch] { $backend } 提供的權重與它描述的不同，因此沒有得到回答。請在 Settings ▸ Backends ▸ { $backend } 中再次檢查。
-        [no-model] { $backend } 不提供所請求的模型，因此沒有得到回答。請在 Settings ▸ Backends ▸ { $backend } 中再次檢查。
+        [wrong-token] { $backend } 沒有接受它的權杖，因此沒有得到回答。請在 設定 ▸ 後端 ▸ { $backend } 中替換。
+        [weights-mismatch] { $backend } 提供的權重與它描述的不同，因此沒有得到回答。請在 設定 ▸ 後端 ▸ { $backend } 中再次檢查。
+        [no-model] { $backend } 不提供所請求的模型，因此沒有得到回答。請在 設定 ▸ 後端 ▸ { $backend } 中再次檢查。
         [overloaded] { $backend } 正忙於處理其他請求，因此沒有得到回答。請稍後再試。
-        [failed] { $backend } 的回答中途失敗（{ $error }），因此沒有保留。請重試。
+        [failed] { $backend } 的回答中途失敗（「{ $error }」），因此沒有保留。請重試。
         [unresponsive] { $backend } 沒有及時回應，因此它的回答沒有保留。請重試，或檢查它是否在執行。
-       *[other] { $backend } 拒絕了請求：{ $error }
+       *[other] { $backend } 拒絕了請求：「{ $error }」
     }

@@ -375,3 +375,14 @@ fn record_canvas(
     .left_0()
     .size_full()
 }
+
+/// Text that stands alone, as a node a screen reader reads: a heading, a note,
+/// a line of status. A string given to `.child` paints and says nothing, which
+/// is right only inside an element whose own label or value carries it.
+///
+/// The node is identified by its words, so two alike under one parent need
+/// [`gpui::text!`] with ids of their own.
+pub fn readable(text: impl Into<SharedString>) -> gpui::Text {
+    let text = text.into();
+    gpui::text!(id = text.clone(), text)
+}

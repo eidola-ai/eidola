@@ -1,4 +1,4 @@
-# 设置 ▸ Backends — 直连引擎：你自己的 Eidola 推理节点，本应用凭其令牌直接连接。
+# 设置 ▸ 后端 — 直连引擎：你自己的 Eidola 推理节点，本应用凭其令牌直接连接。
 
 engines-kind = Eidola 引擎
 engines-add-lead = 你自己的 Eidola 推理节点，直接连接：没有网关，没有账户，不计费。
@@ -50,11 +50,11 @@ engines-refused = { $refusal ->
         [weights-mismatch] 引擎提供的权重与它描述的不同。如果再次检查仍是同样的结果，说明节点配置有误。
         [no-model] 引擎不提供它所描述的模型。
         [overloaded] 引擎正忙于处理其他请求。
-        [failed] 引擎的回答中途失败（{ $error }）。
+        [failed] 引擎的回答中途失败（“{ $error }”）。
         [unresponsive] 引擎没有及时回应。
-        [unreachable] 无法连接到引擎：{ $error }
-        [attestation] 引擎的证明与用来核对它的度量值不符，因此没有发送任何内容：{ $error }
-       *[other] { $error }
+        [unreachable] 无法连接到引擎：“{ $error }”
+        [attestation] 引擎的证明与用来核对它的度量值不符，因此没有发送任何内容：“{ $error }”
+       *[other] “{ $error }”
     }
 
 engines-pins = 受信任的度量值
@@ -82,22 +82,22 @@ engines-pins-add-name = 要信任的度量值，以完整的 pin 表示
 engines-pins-add-hint = 以 JSON 粘贴完整的 pin：它的启动身份、机器策略以及它所证明的 GPU。它提供的模型仍必须是此版本应用认识的。
 engines-pins-add-submit-name = 信任此度量值
 engines-pins-add-cancel-name = 取消信任度量值
-engines-pins-refused = 该 pin 被拒绝：{ $error }
+engines-pins-refused = 该 pin 被拒绝：“{ $error }”
 engines-warning-name = { $summary } 此引擎不再按此版本应用内置的度量值核对。
 engines-warning-body = 此引擎不再按此版本应用内置的度量值核对：由你为该部署担保，并且会接受它提供的、此版本认识的任何模型。除非你确切知道为何这样设置，否则请恢复。
 
 space-error-engine = { $refusal ->
-        [disabled] { $backend } 已关闭，因此没有向它发送任何内容。请在 Settings ▸ Backends ▸ { $backend } 中开启。
-        [no-token] { $backend } 未设置令牌，因此没有发送任何内容。请在 Settings ▸ Backends ▸ { $backend } 中设置。
-        [info-unreadable] { $backend } 没有说明它提供哪个模型，因此没有发送任何内容。请在 Settings ▸ Backends ▸ { $backend } 中检查。
+        [disabled] { $backend } 已关闭，因此没有向它发送任何内容。请在 设置 ▸ 后端 ▸ { $backend } 中开启。
+        [no-token] { $backend } 未设置令牌，因此没有发送任何内容。请在 设置 ▸ 后端 ▸ { $backend } 中设置。
+        [info-unreadable] { $backend } 没有说明它提供哪个模型，因此没有发送任何内容。请在 设置 ▸ 后端 ▸ { $backend } 中检查。
         [unknown-weights] { $backend } 提供的权重（{ $hash }）此版本应用不认识，因此没有发送任何内容。
         [unverified] { $backend } 提供模型的方式不同于经过验证的部署，因此没有发送任何内容。
         [unbound-pin] { $backend } 的证明匹配的度量值并不属于它所提供的权重（{ $hash }），因此没有发送任何内容。
-        [wrong-token] { $backend } 没有接受它的令牌，因此没有得到回答。请在 Settings ▸ Backends ▸ { $backend } 中替换。
-        [weights-mismatch] { $backend } 提供的权重与它描述的不同，因此没有得到回答。请在 Settings ▸ Backends ▸ { $backend } 中再次检查。
-        [no-model] { $backend } 不提供所请求的模型，因此没有得到回答。请在 Settings ▸ Backends ▸ { $backend } 中再次检查。
+        [wrong-token] { $backend } 没有接受它的令牌，因此没有得到回答。请在 设置 ▸ 后端 ▸ { $backend } 中替换。
+        [weights-mismatch] { $backend } 提供的权重与它描述的不同，因此没有得到回答。请在 设置 ▸ 后端 ▸ { $backend } 中再次检查。
+        [no-model] { $backend } 不提供所请求的模型，因此没有得到回答。请在 设置 ▸ 后端 ▸ { $backend } 中再次检查。
         [overloaded] { $backend } 正忙于处理其他请求，因此没有得到回答。请稍后再试。
-        [failed] { $backend } 的回答中途失败（{ $error }），因此没有保留。请重试。
+        [failed] { $backend } 的回答中途失败（“{ $error }”），因此没有保留。请重试。
         [unresponsive] { $backend } 没有及时回应，因此它的回答没有保留。请重试，或检查它是否在运行。
-       *[other] { $backend } 拒绝了请求：{ $error }
+       *[other] { $backend } 拒绝了请求：“{ $error }”
     }

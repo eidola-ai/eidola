@@ -6,8 +6,7 @@
 # missing from another locale falls back to English at runtime; a message that
 # exists only in another locale is a build error.
 #
-# The pane's *nav* label is deliberately not here: it is an English literal
-# beside the others, and the nav row's probe name derives from it.
+# The pane's nav label is with the other panes', in menus.ftl.
 
 ## The list
 
@@ -330,8 +329,8 @@ backends-removal-cancel-name = Keep { $name }
 # above.
 backends-refused-held = { $backend } holds { $holdings } now. Open it and choose Remove again to see what a removal would keep.
 backends-refused-restorable = A removed backend named { $backend } still holds { $holdings }. Restore it to bring them back, or add this one under another name.
-# A request met a gateway that is turned off. "Settings ▸ Backends" is a menu
-# path and stays as written in every locale.
+# A request met a gateway that is turned off. For
+# "Settings ▸ Backends", use the words menus.ftl has.
 backends-refused-disabled = { $backend } is off, so nothing was sent to it. Turn it on in Settings ▸ Backends to use it; its account and wallet are kept, and credentials left in flight come back once it is on.
 # A backend's models could not be listed; $reason is why.
 backends-models-failed = { $backend }'s models couldn't be listed: { $reason }
