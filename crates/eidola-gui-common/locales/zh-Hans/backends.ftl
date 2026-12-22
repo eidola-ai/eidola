@@ -171,10 +171,10 @@ backends-local-failure-save = 无法保存下载的文件。
 backends-local-failure-name-taken = 下载期间，模型文件夹中出现了另一个名为 { $file } 的文件。该文件保持原样，下载已放弃。
 backends-local-failure-not-added = 模型已下载，但无法添加。
 backends-local-failure-start = 无法启动引擎。
-backends-local-failure-exited-loading = 引擎在载入模型时停止了。
+backends-local-failure-exited-loading = 引擎在加载模型时停止了。
 backends-local-failure-timeout = 引擎在 { $seconds } 秒后仍未就绪，因此已被停止。
 backends-local-failure-exited = 引擎意外停止了。
-backends-local-failure-unguarded = 引擎没有要求密钥就作出了回应，这台电脑上的其他账户可能会使用它，因此已被停止。
+backends-local-failure-unguarded = 引擎没有要求密钥就作出了回应，这台电脑上的其他账户本可以使用它，因此已被停止。
 backends-local-failure-key = 引擎拒绝了启动时使用的密钥，因此已被停止。
 
 ## 检测

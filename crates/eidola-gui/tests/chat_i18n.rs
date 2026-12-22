@@ -1504,7 +1504,10 @@ fn a_draft_left_on_a_branch_is_read_once(cx: &mut TestAppContext) {
     cx.update(|cx| view.update(cx, |v, cx| v.retire_draft_for_test(cx)));
     for (locale, name) in [
         ("en", "Draft — open to edit: half a thought"),
-        ("fr", "Brouillon, ouvrir pour modifier : half a thought"),
+        (
+            "fr",
+            "Brouillon, ouvrir pour modifier\u{a0}: half a thought",
+        ),
     ] {
         speak(cx, locale);
         let tree = a11y::tree(cx, window);
