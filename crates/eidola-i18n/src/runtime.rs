@@ -109,7 +109,8 @@ pub fn format(
 /// For tests.
 #[doc(hidden)]
 pub fn sample_args(vars: &[&'static str]) -> Vec<FluentArgs<'static>> {
-    // French counts 0 as `one`; Spanish and French have `many` for a million.
+    // French counts 0 as `one`. No shipped locale has a `many` category in the
+    // plural rules this links (CLDR 37), so a million selects `other`.
     let mut values: Vec<FluentValue> = [0i64, 1, 2, 5, 1_000_000]
         .into_iter()
         .map(FluentValue::from)
