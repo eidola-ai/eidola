@@ -13,8 +13,8 @@ use std::sync::Arc;
 
 use eidola_app_core::proxy::{LocalExposure, ProxyKeyInfo, ProxySettings};
 use eidola_app_core::updates::{
-    InstallFailure, InstallRefusal, InstallStatus, ReleaseAttestant, UpdateCheckResult,
-    UpdateCheckSnapshot, VerifiedRelease,
+    CheckFailure, InstallFailure, InstallRefusal, InstallStatus, ReleaseAttestant,
+    UpdateCheckResult, UpdateCheckSnapshot, VerifiedRelease,
 };
 use eidola_app_core::{
     AppCore, BackendInfo, BackendKind, BackendTransport, ConfigState, EidolaRole, EidolaTrust,
@@ -1119,6 +1119,7 @@ fn an_old_check_never_reads_as_just_now(cx: &mut TestAppContext) {
             let result = if failed {
                 UpdateCheckResult::CheckFailed {
                     message: "offline".into(),
+                    cause: CheckFailure::default(),
                 }
             } else {
                 UpdateCheckResult::UpToDate {
@@ -1155,4 +1156,46 @@ fn abouts_wordmark_is_a_heading(cx: &mut TestAppContext) {
     let _guard = probes_on();
     let (window, _view) = open_view(cx, |window, cx| cx.new(|cx| AboutView::new(window, cx)));
     assert_heading(&a11y::tree(cx, window), "about/title", "Eidola");
+}
+
+/// Why a check failed is worded in the reader's language, and only the system
+/// is quoted; a cause this build does not know falls back to the English.
+#[gpui::test]
+fn a_failed_check_says_why_in_every_language(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    const ENGLISH: &str = "release.json: the English of it";
+    for cause in [
+        CheckFailure::Unreachable {
+            reason: "connection refused".into(),
+        },
+        CheckFailure::Silent { seconds: 60 },
+        CheckFailure::Status { status: 503 },
+        CheckFailure::Unreadable,
+        CheckFailure::NoProxies,
+        CheckFailure::Other,
+    ] {
+        let (window, _stores) = updates(
+            cx,
+            UpdateCheckResult::CheckFailed {
+                message: ENGLISH.into(),
+                cause: cause.clone(),
+            },
+        );
+        for tag in ["en", "es", "fr", "zh-Hans", "zh-Hant"] {
+            let quoting = |sentence: gpui::SharedString, said: &str| {
+                msg_in::error_with_detail(tag, sentence.to_string(), said)
+            };
+            let why = match &cause {
+                CheckFailure::Unreachable { reason } => {
+                    quoting(msg_in::error_update_check_unreachable(tag), reason)
+                }
+                CheckFailure::Silent { .. } => msg_in::error_update_check_silent(tag, 60),
+                CheckFailure::Status { .. } => msg_in::error_update_check_status(tag, "503"),
+                CheckFailure::Unreadable => msg_in::error_update_check_unreadable(tag),
+                CheckFailure::NoProxies => msg_in::error_update_check_no_proxies(tag),
+                _ => msg_in::updates_reported(tag, ENGLISH),
+            };
+            assert_reads(cx, window, tag, &[why.as_ref()]);
+        }
+    }
 }

@@ -255,6 +255,22 @@ backends-local-failure-key = The engine refused the key it was started with, so 
 # The load was called off: the model was unloaded, or the app is quitting.
 backends-local-failure-stopped = The engine was stopped before the model finished loading.
 
+# A load was refused before any engine started. $needed, $budget and $held are
+# sizes ("3.20 GB"), $backend and $model names, $file a file name. "Pin" and
+# "unload" are the verbs on a loaded model's row. What the system said follows
+# in quotation marks (error-with-detail).
+backends-load-refused-unsupported = This version of Eidola can't run models on this device.
+backends-load-refused-no-engine = This version of Eidola doesn't include an engine, so it can't run models on this computer.
+backends-load-refused-wrong-backend = { $backend } doesn't run models on this computer.
+backends-load-refused-backend-changed = { $backend } changed while the model was loading. Try again.
+backends-load-refused-model-changed = { $model } changed while its file was being checked. Try again.
+backends-load-refused-unreadable = The model's file { $file } couldn't be read.
+backends-load-refused-too-large = This model needs about { $needed } of memory, more than the { $budget } that models may use on this computer.
+backends-load-refused-no-room = This model needs about { $needed } of memory, but models that are pinned or in use hold about { $held }. Unpin or unload one in Settings ▸ Backends.
+backends-load-refused-no-port = The engine couldn't be given a port on this computer.
+backends-load-refused-key-file = The engine's key couldn't be saved, so the engine wasn't started.
+backends-load-refused-quitting = Eidola is quitting, so the model wasn't loaded.
+
 ## Detection
 
 backends-local-detected = On this computer

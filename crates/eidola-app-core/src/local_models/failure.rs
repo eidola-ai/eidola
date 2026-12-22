@@ -49,9 +49,115 @@ pub enum LocalModelFailure {
     /// Another caller's load of the same model was still not ready after this
     /// long.
     EngineStillLoading { seconds: u64 },
+    /// The load was refused before an engine was started for it. `model` is
+    /// the selection, where the English names it.
+    EngineLoadRefused {
+        model: Option<String>,
+        refusal: LoadRefusal,
+    },
     /// A failure this build has no kind for: `last_error` says what it was.
     #[serde(other)]
     Other,
+}
+
+impl LocalModelFailure {
+    /// Whether this build has a kind for all of it. What it has none for is
+    /// said by the English that came with it.
+    pub fn is_known(&self) -> bool {
+        !matches!(
+            self,
+            Self::Other
+                | Self::EngineLoadRefused {
+                    refusal: LoadRefusal::Other,
+                    ..
+                }
+        )
+    }
+}
+
+/// Why no engine was started for a load. Nothing was sent, and nothing that
+/// was loaded was unloaded for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LoadRefusal {
+    /// This build has no local engines at all (the mobile app).
+    Unsupported,
+    /// No `llama-server` came with this build, and none is configured.
+    NoEngine,
+    /// The backend asked for does not run models on this computer.
+    WrongBackend { backend: String },
+    /// The backend was removed, disabled or repointed meanwhile.
+    BackendChanged { backend: String },
+    /// The model's row was changed while its file was being checked.
+    ModelChanged { model: String },
+    /// The model's file could not be read, for the system's `detail`.
+    Unreadable { file: String, detail: String },
+    /// The model needs more bytes of memory than all engines together may use.
+    TooLarge { needed: u64, budget: u64 },
+    /// The model needs more bytes than pinned and busy engines leave: they
+    /// hold `held`.
+    NoRoom { needed: u64, held: u64 },
+    /// No port was free for the engine, for the system's `detail` when it was
+    /// the system that refused.
+    NoPort { detail: Option<String> },
+    /// The engine's key could not be written, for the system's `detail`.
+    KeyNotWritten { detail: String },
+    /// The app is quitting and starts nothing more.
+    Quitting,
+    /// A refusal this build has no kind for.
+    #[serde(other)]
+    Other,
+}
+
+impl fmt::Display for LoadRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let gib = |b: &u64| *b as f64 / (1u64 << 30) as f64;
+        match self {
+            Self::Unsupported => f.write_str("local models are not available in this build"),
+            Self::NoEngine => f.write_str(
+                "this build doesn't include the bundled inference engine — set \
+                 `llama_server_path` in config to point at a `llama-server` binary",
+            ),
+            Self::WrongBackend { backend } => {
+                write!(f, "backend `{backend}` does not serve local engines")
+            }
+            Self::BackendChanged { backend } => write!(
+                f,
+                "backend `{backend}` changed while the model was loading — try again"
+            ),
+            Self::ModelChanged { model } => {
+                write!(
+                    f,
+                    "`{model}` changed while it was being checked — try again"
+                )
+            }
+            Self::Unreadable { file, detail } => write!(f, "could not read `{file}`: {detail}"),
+            Self::TooLarge { needed, budget } => write!(
+                f,
+                "the model needs ~{:.1} GiB but the memory budget is {:.1} GiB",
+                gib(needed),
+                gib(budget)
+            ),
+            Self::NoRoom { needed, held } => write!(
+                f,
+                "the model needs ~{:.1} GiB, but ~{:.1} GiB is held by pinned or in-use models — \
+                 unpin or unload one in Settings → Backends",
+                gib(needed),
+                gib(held)
+            ),
+            Self::NoPort { detail: None } => {
+                f.write_str("no loopback port free of the other engines")
+            }
+            Self::NoPort {
+                detail: Some(detail),
+            } => write!(f, "no free loopback port: {detail}"),
+            Self::KeyNotWritten { detail } => {
+                write!(f, "writing the engine's key file: {detail}")
+            }
+            Self::Quitting => f.write_str("Eidola is shutting down"),
+            Self::Other => f.write_str("unknown refusal"),
+        }
+    }
 }
 
 /// The step at which a download could not be kept on disk.
@@ -127,6 +233,14 @@ impl fmt::Display for LocalModelFailure {
             Self::EngineStillLoading { seconds } => {
                 write!(f, "engine did not become ready within {seconds}s")
             }
+            Self::EngineLoadRefused {
+                model: Some(model),
+                refusal,
+            } => write!(f, "cannot load `{model}`: {refusal}"),
+            Self::EngineLoadRefused {
+                model: None,
+                refusal,
+            } => refusal.fmt(f),
             Self::Other => write!(f, "{LEAD}unknown failure"),
         }
     }
@@ -160,6 +274,42 @@ mod tests {
             exited.to_string(),
             "llama-server exited during load (status Some(1)). Last output:\nbad magic"
         );
+    }
+
+    /// The figures a refusal carries are the English's own, to the tenth.
+    #[test]
+    fn a_refused_load_reads_as_one_sentence() {
+        const GIB: u64 = 1 << 30;
+        let refused = |model: Option<&str>, refusal| {
+            crate::error::AppError::LocalEngine {
+                failure: LocalModelFailure::EngineLoadRefused {
+                    model: model.map(str::to_string),
+                    refusal,
+                },
+            }
+            .to_string()
+        };
+        assert_eq!(
+            refused(
+                Some("a@local"),
+                LoadRefusal::NoRoom {
+                    needed: 8 * GIB,
+                    held: 12 * GIB + GIB / 2,
+                }
+            ),
+            "local model error: cannot load `a@local`: the model needs ~8.0 GiB, but ~12.5 GiB \
+             is held by pinned or in-use models — unpin or unload one in Settings → Backends"
+        );
+        assert_eq!(
+            refused(None, LoadRefusal::NoEngine),
+            "local model error: this build doesn't include the bundled inference engine — set \
+             `llama_server_path` in config to point at a `llama-server` binary"
+        );
+        let newer: LocalModelFailure = serde_json::from_value(serde_json::json!({
+            "kind": "engine_load_refused", "model": null, "refusal": { "kind": "on_strike" },
+        }))
+        .unwrap();
+        assert!(!newer.is_known());
     }
 
     /// A peer that sends only the English, or a failure or a step of one this

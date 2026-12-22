@@ -217,11 +217,13 @@ impl Inner {
                         self.load_local_model(&target.canonical).await?;
                         self.local
                             .lease_engine(&backend.id, &target.model)
-                            .ok_or_else(|| AppError::LocalModel {
-                                message: format!(
-                                    "{} model `{}` was unloaded while starting",
-                                    target.chore, target.canonical
-                                ),
+                            .ok_or_else(|| AppError::LocalEngine {
+                                failure: crate::LocalModelFailure::EngineLoadStopped {
+                                    message: format!(
+                                        "{} model `{}` was unloaded while starting",
+                                        target.chore, target.canonical
+                                    ),
+                                },
                             })?
                     }
                 };

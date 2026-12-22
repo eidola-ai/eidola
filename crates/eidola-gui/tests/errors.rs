@@ -7,8 +7,8 @@ use eidola_app_core::proxy::ProxyRefusal;
 use eidola_app_core::proxy::contract::{RefusalKind, RequestRefusal};
 use eidola_app_core::subspaces::SpawnRefusal;
 use eidola_app_core::{
-    BackendHoldings, BackendTransport, EngineRefusal, GlobalAgentInfo, LocalModelFailure,
-    SocksFailure, TorBlockReason, TorFailure, TransportTargetRefusal,
+    BackendHoldings, BackendTransport, EngineRefusal, GlobalAgentInfo, LoadRefusal,
+    LocalModelFailure, SocksFailure, TorBlockReason, TorFailure, TransportTargetRefusal,
 };
 use eidola_gui::agents_settings::AgentsSettingsView;
 use eidola_gui::error_copy;
@@ -152,6 +152,45 @@ fn every_error() -> Vec<AppError> {
             item_id: "i".into(),
         },
     ];
+    all.extend(
+        [
+            LoadRefusal::Unsupported,
+            LoadRefusal::NoEngine,
+            LoadRefusal::WrongBackend {
+                backend: "my-box".into(),
+            },
+            LoadRefusal::BackendChanged {
+                backend: "local".into(),
+            },
+            LoadRefusal::ModelChanged {
+                model: "wisp@local".into(),
+            },
+            LoadRefusal::Unreadable {
+                file: "wisp.gguf".into(),
+                detail: raw(),
+            },
+            LoadRefusal::TooLarge {
+                needed: 20_000_000_000,
+                budget: 12_500_000_000,
+            },
+            LoadRefusal::NoRoom {
+                needed: 8_000_000_000,
+                held: 9_000_000_000,
+            },
+            LoadRefusal::NoPort { detail: None },
+            LoadRefusal::NoPort {
+                detail: Some(raw()),
+            },
+            LoadRefusal::KeyNotWritten { detail: raw() },
+            LoadRefusal::Quitting,
+        ]
+        .map(|refusal| AppError::LocalEngine {
+            failure: LocalModelFailure::EngineLoadRefused {
+                model: None,
+                refusal,
+            },
+        }),
+    );
     all.extend(
         [
             SpawnRefusal::EmptyBrief,
@@ -341,6 +380,28 @@ fn an_engine_that_did_not_start_is_worded() {
         msg_in::backends_local_failure_stopped("fr")
     );
     assert_eq!(stopped.detail, None);
+}
+
+/// The memory a refused load names is written as the reader's language writes
+/// sizes.
+#[test]
+fn a_refused_loads_figures_follow_the_language() {
+    let error = AppError::LocalEngine {
+        failure: LocalModelFailure::EngineLoadRefused {
+            model: Some("wisp@local".into()),
+            refusal: LoadRefusal::TooLarge {
+                needed: 20_000_000_000,
+                budget: 12_500_000_000,
+            },
+        },
+    };
+    for (tag, needed, budget) in [
+        ("en", "20.00 GB", "12.50 GB"),
+        ("fr", "20,00\u{a0}Go", "12,50\u{a0}Go"),
+    ] {
+        let text = error_copy::text_in(&error, tag);
+        assert!(text.contains(needed) && text.contains(budget), "{text}");
+    }
 }
 
 /// A string nobody here wrote never stands as the message: it is quoted, after

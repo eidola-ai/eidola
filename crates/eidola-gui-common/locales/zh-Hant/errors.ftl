@@ -27,6 +27,13 @@ error-model-notice-stale = 關於該模型的提示已不再適用，因此沒�
 error-internal = Eidola 內部發生問題。
 error-local-model = 裝置端模型發生問題。
 error-update = 更新發生問題。
+error-update-check-unreachable = 取得最新版本的請求失敗。
+error-update-check-silent = 伺服器在 { $seconds } 秒內沒有傳送任何資料。
+error-update-check-status = 伺服器回應了 HTTP { $code }。
+error-update-check-unreadable = 無法將伺服器的回應讀作一個版本。
+error-update-check-tor-setup = 無法在這台電腦上設定 Tor。
+error-update-check-no-proxies = 代理池中沒有代理，請在 設定 ▸ 網路 中加入一個。
+error-update-check-setup = Eidola 未能做好檢查的準備。
 error-tool-loop = 模型的工具請求未能完成，因此沒有最終回答。
 
 error-request-refused = { $kind ->

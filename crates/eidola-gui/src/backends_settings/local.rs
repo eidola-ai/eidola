@@ -18,8 +18,8 @@
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
-    BackendInfo, DetectedLocalModel, LocalModelFailure, LocalModelInfo, LocalModelIntegrity,
-    LocalModelOrigin, LocalModelSource, LocalModelSpec, LocalModelStatus,
+    BackendInfo, DetectedLocalModel, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin,
+    LocalModelSource, LocalModelSpec, LocalModelStatus,
 };
 use gpui::{
     App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -1288,10 +1288,7 @@ fn local_band_key(op: &LocalOp) -> String {
 /// The words for a model's last failed download or load. A `last_error` that
 /// comes with no [`LocalModelInfo::failure`] this build knows is quoted whole.
 fn failure_text(model: &LocalModelInfo, cx: &App) -> Option<SharedString> {
-    let known = model
-        .failure
-        .as_ref()
-        .filter(|failure| !matches!(failure, LocalModelFailure::Other));
+    let known = model.failure.as_ref().filter(|failure| failure.is_known());
     match (known, &model.last_error) {
         (Some(failure), _) => Some(crate::error_copy::local_model_failure(failure, cx)),
         (None, Some(said)) => Some(crate::error_copy::text(

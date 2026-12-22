@@ -178,6 +178,18 @@ backends-local-failure-unguarded = 引擎沒有要求金鑰就作出了回應，
 backends-local-failure-key = 引擎拒絕了啟動時使用的金鑰，因此已被停止。
 backends-local-failure-stopped = 模型載入完成之前，引擎已被停止。
 
+backends-load-refused-unsupported = 此版本的 Eidola 無法在這部裝置上執行模型。
+backends-load-refused-no-engine = 此版本的 Eidola 未附帶引擎，因此無法在這台電腦上執行模型。
+backends-load-refused-wrong-backend = { $backend } 不在這台電腦上執行模型。
+backends-load-refused-backend-changed = 載入模型時 { $backend } 發生了變更。請重試。
+backends-load-refused-model-changed = 檢查檔案時 { $model } 發生了變更。請重試。
+backends-load-refused-unreadable = 無法讀取模型檔案 { $file }。
+backends-load-refused-too-large = 此模型需要約 { $needed } 記憶體，超過了這台電腦上模型可用的 { $budget }。
+backends-load-refused-no-room = 此模型需要約 { $needed } 記憶體，但已固定或正在使用的模型佔用了約 { $held }。請在 設定 ▸ 後端 中取消固定或卸載一個模型。
+backends-load-refused-no-port = 無法在這台電腦上為引擎分配連接埠。
+backends-load-refused-key-file = 無法儲存引擎的金鑰，因此未啟動引擎。
+backends-load-refused-quitting = Eidola 正在結束，因此未載入模型。
+
 ## 偵測
 
 backends-local-detected = 在這台電腦上

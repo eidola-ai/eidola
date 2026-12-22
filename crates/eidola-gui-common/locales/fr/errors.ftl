@@ -27,6 +27,17 @@ error-model-notice-stale = Cet avis concernant le modèle n’est plus d’actua
 error-internal = Un problème est survenu dans Eidola.
 error-local-model = Un problème est survenu avec un modèle sur l’appareil.
 error-update = Un problème est survenu avec la mise à jour.
+error-update-check-unreachable = La requête de la dernière version a échoué.
+error-update-check-silent =
+    Le serveur n’a rien envoyé pendant { $seconds ->
+        [one] { $seconds } seconde
+       *[other] { $seconds } secondes
+    }.
+error-update-check-status = Le serveur a répondu HTTP { $code }.
+error-update-check-unreadable = La réponse du serveur n’a pas pu être lue comme une version.
+error-update-check-tor-setup = Tor n’a pas pu être configuré sur cet ordinateur.
+error-update-check-no-proxies = Le groupe ne contient aucun proxy ; ajoutez-en un dans Réglages ▸ Réseau.
+error-update-check-setup = Eidola n’a pas pu se préparer à la vérification.
 error-tool-loop = Les demandes d’outils du modèle n’ont pas pu aboutir : il n’y a donc pas de réponse finale.
 
 error-request-refused = { $kind ->

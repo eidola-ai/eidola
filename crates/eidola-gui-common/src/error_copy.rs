@@ -18,11 +18,13 @@
 //! detail. Two such strings are fixed sentences of app-core's own, and have
 //! translations ([`AppError::attestation_refusal`]).
 
-use eidola_app_core::LocalModelFailure;
 use eidola_app_core::error::{AppError, AttestationRefusal, IssuerKeyRefusal};
 use eidola_app_core::subspaces::SpawnRefusal;
+use eidola_app_core::updates::CheckFailure;
+use eidola_app_core::{LoadRefusal, LocalModelFailure};
 use gpui::{App, SharedString};
 
+use crate::i18n::fmt::{ByteUnits, rules};
 use crate::i18n::msg_in;
 use crate::network_copy;
 use crate::stores::spaces::{SpaceRefusal, is_discarded};
@@ -317,8 +319,84 @@ fn local_model_parts(failure: &LocalModelFailure, tag: &str) -> ErrorCopy {
         F::EngineStillLoading { seconds } => {
             plain(msg_in::backends_local_failure_timeout(tag, *seconds as i64))
         }
+        F::EngineLoadRefused { refusal, .. } => load_refusal_parts(refusal, tag),
         F::Other => detailed(msg_in::error_local_model(tag), &failure.to_string()),
     }
+}
+
+/// Why no engine was started for a load.
+fn load_refusal_parts(refusal: &LoadRefusal, tag: &str) -> ErrorCopy {
+    use LoadRefusal as R;
+    let plain = ErrorCopy::plain;
+    let detailed = ErrorCopy::detailed;
+    let size = |bytes: u64| rules::bytes(tag, bytes, ByteUnits::Decimal);
+    match refusal {
+        R::Unsupported => plain(msg_in::backends_load_refused_unsupported(tag)),
+        R::NoEngine => plain(msg_in::backends_load_refused_no_engine(tag)),
+        R::WrongBackend { backend } => plain(msg_in::backends_load_refused_wrong_backend(
+            tag,
+            backend.clone(),
+        )),
+        R::BackendChanged { backend } => plain(msg_in::backends_load_refused_backend_changed(
+            tag,
+            backend.clone(),
+        )),
+        R::ModelChanged { model } => plain(msg_in::backends_load_refused_model_changed(
+            tag,
+            model.clone(),
+        )),
+        R::Unreadable { file, detail } => detailed(
+            msg_in::backends_load_refused_unreadable(tag, file.clone()),
+            detail,
+        ),
+        R::TooLarge { needed, budget } => plain(msg_in::backends_load_refused_too_large(
+            tag,
+            size(*needed),
+            size(*budget),
+        )),
+        R::NoRoom { needed, held } => plain(msg_in::backends_load_refused_no_room(
+            tag,
+            size(*needed),
+            size(*held),
+        )),
+        R::NoPort { detail } => detailed(
+            msg_in::backends_load_refused_no_port(tag),
+            detail.as_deref().unwrap_or_default(),
+        ),
+        R::KeyNotWritten { detail } => {
+            detailed(msg_in::backends_load_refused_key_file(tag), detail)
+        }
+        R::Quitting => plain(msg_in::backends_load_refused_quitting(tag)),
+        R::Other => plain(msg_in::error_local_model(tag)),
+    }
+}
+
+/// Why a check for updates reached no verdict, in the active language, with
+/// what the system said quoted. `None` for a cause this build has no words
+/// for: the English that came with it is then all there is to quote.
+pub fn update_check_failure(cause: &CheckFailure, cx: &App) -> Option<SharedString> {
+    let tag = crate::i18n::active_locale(cx);
+    let plain = ErrorCopy::plain;
+    let detailed = ErrorCopy::detailed;
+    let parts = match cause {
+        CheckFailure::Unreachable { reason } => {
+            detailed(msg_in::error_update_check_unreachable(tag), reason)
+        }
+        CheckFailure::Silent { seconds } => {
+            plain(msg_in::error_update_check_silent(tag, *seconds as i64))
+        }
+        CheckFailure::Status { status } => {
+            plain(msg_in::error_update_check_status(tag, status.to_string()))
+        }
+        CheckFailure::Unreadable => plain(msg_in::error_update_check_unreadable(tag)),
+        CheckFailure::TorSetup { reason } => {
+            detailed(msg_in::error_update_check_tor_setup(tag), reason)
+        }
+        CheckFailure::NoProxies => plain(msg_in::error_update_check_no_proxies(tag)),
+        CheckFailure::Setup { reason } => detailed(msg_in::error_update_check_setup(tag), reason),
+        CheckFailure::Other => return None,
+    };
+    Some(joined(parts, tag))
 }
 
 /// Why an agent could not open a conversation of its own.
