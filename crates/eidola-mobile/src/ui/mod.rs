@@ -117,7 +117,7 @@ pub fn open_window(boot: app::Boot, preferred_languages: Vec<String>, cx: &mut A
 }
 
 /// A length in the screens' type scale: `size` at 100%, scaled by the reader's
-/// text size (Appearance ▸ Text size). For text and its line height; targets
+/// text size, the app's setting and the device's. For text and its line height; targets
 /// and icons keep their size.
 pub fn scaled(cx: &App, size: f32) -> Pixels {
     px(size * theme::font_scale(cx))

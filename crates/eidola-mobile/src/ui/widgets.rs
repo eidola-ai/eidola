@@ -222,7 +222,10 @@ pub fn pill(
         .probe(name, Role::Button, label.clone())
         .min_h(TOUCH)
         .min_w(TOUCH)
+        // A label longer than the screen wraps.
+        .max_w_full()
         .px(px(20.))
+        .py(px(8.))
         .flex()
         .items_center()
         .justify_center()
@@ -234,7 +237,7 @@ pub fn pill(
         .when(!enabled, |d| unavailable(d, cx).opacity(0.45))
         .on_mouse_down(MouseButton::Left, keep_keyboard)
         .when(enabled, |d| d.on_click(on_click))
-        .child(label)
+        .child(div().min_w_0().child(label))
 }
 
 /// A small heading over a group of rows.
