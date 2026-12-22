@@ -60,7 +60,7 @@ struct Fork {
 }
 
 const GPUI_COMPONENT: &str = "acaf650dcd2ac3c78c31f994ec126856a4af2264";
-const GPUI_PRE: &str = "6d3e6e543856c4c654bef0e25322d07300034a3a";
+const GPUI_PRE: &str = "53dad8ddc2daa548dc63451d4d5702e45cb9b4a0";
 const PULLDOWN_CMARK: &str = "fe50ea3ae3e4f1b3b5ab29f6a615814e0a6305c7";
 const TURSO: &str = "eeda62d8d665a8e591635ea49091555af66662ae";
 
@@ -96,7 +96,8 @@ const FORKS: &[Fork] = &[
              published, and added tests/accessibility.rs: entity borrows use scopeguard \
              in place of std::mem::DropGuard to preserve cleanup on Rust 1.97, including \
              during panic unwinding, the accessibility tree is built on the web and can \
-             be activated in tests, and elements can be live regions (aria_live).",
+             be activated in tests, and elements can be live regions, disabled or \
+             invalid (aria_live, aria_disabled, aria_invalid).",
         ),
     },
     Fork {
