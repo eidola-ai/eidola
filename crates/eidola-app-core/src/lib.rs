@@ -970,6 +970,11 @@ pub struct SubscriptionInfo {
 pub struct BalancesResult {
     pub available: i64,
     pub pools: Vec<BalancePoolInfo>,
+    /// The required documents (`terms_of_service`, `privacy_policy`) the
+    /// account has not accepted at their current versions. While any is
+    /// listed, the account service refuses conversions and purchases until
+    /// the owner accepts them.
+    pub terms_outstanding: Vec<String>,
 }
 
 /// **Serialized by the local control protocol** ([`crate::ipc`]): a field
@@ -2294,6 +2299,114 @@ const PROVISION_PASS_DEADLINE: std::time::Duration = std::time::Duration::from_s
 /// local database, sending nothing. At most the shortest look interval.
 const PROVISION_DISCOVER_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// **Conversions that only the owner can unblock.** Per Eidola backend, the
+/// account the account service's terms gate is refusing: learned from a `428`
+/// to an issuance, or from a balance read that lists `terms_outstanding`.
+///
+/// While an account is held nothing that gate would refuse is sent for it:
+/// no new issuance (the just-in-time path refuses at once with
+/// [`AppError::TermsAcceptanceRequired`], the provisioner passes), and no
+/// retry of a pending issuance the gate already refused (`kept`); a pending
+/// issuance the gate has not refused is still asked for, since the account
+/// service answers a stored one before its gate. The hold ends when the owner
+/// accepts here ([`Inner::submit_terms`]), or when a balance read shows
+/// nothing outstanding, which covers acceptance from another device: each
+/// provisioner pass makes that read while the account is held, in place of
+/// what it would have sent. Held in memory only, so a restarted process learns
+/// it again from its first refusal or balance read.
+#[derive(Default)]
+struct TermsHolds(std::sync::Mutex<std::collections::HashMap<String, TermsHold>>);
+
+struct TermsHold {
+    account_id: String,
+    /// Pending issuances whose retry the gate refused: kept pending (the
+    /// original may have been debited before the terms changed), and not
+    /// asked for again until the hold ends.
+    kept: std::collections::HashSet<String>,
+}
+
+impl TermsHolds {
+    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, TermsHold>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `account_id` at `backend` is held.
+    fn held(&self, backend: &str, account_id: &str) -> bool {
+        self.map()
+            .get(backend)
+            .is_some_and(|h| h.account_id == account_id)
+    }
+
+    /// Whether pending issuance `row` is one the gate refused while held.
+    fn kept(&self, backend: &str, account_id: &str, row: &str) -> bool {
+        self.map()
+            .get(backend)
+            .is_some_and(|h| h.account_id == account_id && h.kept.contains(row))
+    }
+
+    /// Hold `account_id` at `backend`, keeping `row` if the gate refused its
+    /// retry. A hold for another account is replaced.
+    fn hold(&self, backend: &str, account_id: &str, row: Option<&str>) {
+        let mut map = self.map();
+        let hold = map.entry(backend.to_owned()).or_insert_with(|| TermsHold {
+            account_id: account_id.to_owned(),
+            kept: Default::default(),
+        });
+        if hold.account_id != account_id {
+            *hold = TermsHold {
+                account_id: account_id.to_owned(),
+                kept: Default::default(),
+            };
+        }
+        if let Some(row) = row {
+            hold.kept.insert(row.to_owned());
+        }
+    }
+
+    /// End `account_id`'s hold at `backend`.
+    fn release(&self, backend: &str, account_id: &str) {
+        let mut map = self.map();
+        if map.get(backend).is_some_and(|h| h.account_id == account_id) {
+            map.remove(backend);
+        }
+    }
+
+    /// Drop `backend`'s hold, whichever account it is for.
+    fn forget(&self, backend: &str) {
+        self.map().remove(backend);
+    }
+
+    /// The backends with a hold, sorted.
+    fn backends(&self) -> Vec<String> {
+        let mut backends: Vec<String> = self.map().keys().cloned().collect();
+        backends.sort();
+        backends
+    }
+}
+
+/// What the just-in-time path found the account could still be converted
+/// into, and so which verdict a request it cannot pay gets.
+enum Convertible {
+    /// Its available balance, too small for what is missing.
+    Balance(i64),
+    /// Nothing: an issuance is pending, and nothing is converted beside it.
+    PendingIssuance,
+    /// Nothing: the terms gate holds the account ([`TermsHolds`]).
+    TermsRequired,
+}
+
+/// The error a held account's conversion gets: the account service's own
+/// verdict, given without asking it again.
+fn terms_hold_error() -> AppError {
+    AppError::TermsAcceptanceRequired {
+        message: "the account has not accepted the current terms of service or privacy \
+                  policy; review and accept them to convert credits"
+            .into(),
+    }
+}
+
 /// What one pass of the provisioner did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProvisionOutcome {
@@ -2323,6 +2436,9 @@ pub enum ProvisionOutcome {
     /// Late in the key's issuing window with enough still held; the next key
     /// will be issued under instead.
     Deferred,
+    /// The account has not accepted the current terms ([`TermsHolds`]):
+    /// nothing is issued until the owner accepts them.
+    TermsRequired,
 }
 
 /// How long before an issuer key's acceptance deadline (`accept_until`) the
@@ -2766,6 +2882,9 @@ struct Inner {
     spend_recovery_gate: BackendGates,
     /// Latch so `start_credential_provisioner` spawns at most one supervisor.
     provisioner_started: std::sync::atomic::AtomicBool,
+    /// The accounts the account service's terms gate is refusing: see
+    /// [`TermsHolds`].
+    terms_holds: TermsHolds,
     /// The provisioner's look interval bounds in milliseconds (see
     /// [`PROVISION_CHECK_MIN`]); only a test moves them.
     provision_check_ms: Mutex<(u64, u64)>,
@@ -5160,7 +5279,11 @@ impl Inner {
         }
         let (id, secret) = self.require_credentials(backend).await?;
         self.submit_terms_as(backend, &id, secret.expose(), presented)
-            .await
+            .await?;
+        // Accepted as the owner was shown: what the gate refused may be asked
+        // for again, and a newer requirement is learned from its next refusal.
+        self.terms_holds.release(backend, &id);
+        Ok(())
     }
 
     /// [`Self::submit_terms`] for named credentials rather than the
@@ -5405,10 +5528,35 @@ impl Inner {
         })
     }
 
+    /// The profile's account's balance. Its `terms_outstanding` is the
+    /// account's standing with the terms gate, so every read also starts or
+    /// ends the account's [`TermsHolds`] entry.
     async fn account_balances(&self, backend: &str) -> Result<BalancesResult, AppError> {
         let (id, secret) = self.require_credentials(backend).await?;
-        self.account_balances_as(backend, &id, secret.expose())
-            .await
+        let balances = self
+            .account_balances_as(backend, &id, secret.expose())
+            .await?;
+        if balances.terms_outstanding.is_empty() {
+            self.terms_holds.release(backend, id.as_str());
+        } else {
+            self.terms_holds.hold(backend, id.as_str(), None);
+        }
+        Ok(balances)
+    }
+
+    /// While `backend`'s account is held by the terms gate, read its standing
+    /// again ([`Inner::account_balances`]), which ends the hold once nothing
+    /// is outstanding — accepted here or on another device. Whether the
+    /// account is still held; a read that fails leaves it held.
+    async fn refresh_terms_hold(&self, backend: &str) -> bool {
+        let Ok((account_id, _)) = self.require_credentials(backend).await else {
+            return false;
+        };
+        if !self.terms_holds.held(backend, account_id.as_str()) {
+            return false;
+        }
+        let _ = self.account_balances_bounded(backend).await;
+        self.terms_holds.held(backend, account_id.as_str())
     }
 
     /// See [`AppCore::link_verified_account`].
@@ -5473,6 +5621,7 @@ impl Inner {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?,
+            terms_outstanding: balances.terms_outstanding,
         })
     }
 
@@ -5566,6 +5715,11 @@ impl Inner {
         let _issuing = self
             .lock_issuance_gate(backend, rt::Instant::now() + self.provision_wait())
             .await?;
+        // Asked for by the owner: a hold learned earlier is read again first,
+        // so acceptance on another device is not refused here.
+        if self.refresh_terms_hold(backend).await {
+            return Err(terms_hold_error());
+        }
         let recovered = Box::pin(self.resolve_pending_issuances_locked(backend)).await?;
         if !recovered.is_empty() {
             return Err(AppError::Credential {
@@ -5662,6 +5816,9 @@ impl Inner {
     ) -> Result<AllocateResult, AppError> {
         let (account_id, secret) = self.require_credentials(backend).await?;
         let (account_id, secret) = (account_id.as_str(), secret.expose());
+        if self.terms_holds.held(backend, account_id) {
+            return Err(terms_hold_error());
+        }
         let now = now_ms();
         // The account is debited at issuance, so a credential that would be
         // born past its own spend deadline is value thrown away. The server's
@@ -5723,6 +5880,7 @@ impl Inner {
 
         let pending = PendingIssuanceRef {
             backend,
+            account_id,
             id: &pre_credential_id,
             issuer_key_id: &key.listed.id,
             pre_issuance: Box::new(pre_issuance),
@@ -5772,6 +5930,18 @@ impl Inner {
                 return Err(e);
             }
             IssuanceAnswer::Unknown(e) => return Err(e),
+            IssuanceAnswer::TermsRequired { error, attempt } => {
+                let kept = match attempt {
+                    IssuanceAttempt::First => {
+                        db::abandon_pre_credential_issuance(db_conn, pending.id, now_ms()).await?;
+                        None
+                    }
+                    IssuanceAttempt::Retry => Some(pending.id),
+                };
+                self.terms_holds
+                    .hold(pending.backend, pending.account_id, kept);
+                return Err(error);
+            }
         };
         match complete_issuance(db_conn, &pending, &issued, now).await {
             Ok(result) => {
@@ -5811,6 +5981,7 @@ impl Inner {
             .await?
             .into_iter()
             .filter(|r| r.account_id == account_id && r.created_at <= now - settle_ms)
+            .filter(|r| !self.terms_holds.kept(backend, account_id, &r.id))
             .collect();
         if rows.is_empty() {
             return Ok(Vec::new());
@@ -5833,6 +6004,7 @@ impl Inner {
             };
             let pending = PendingIssuanceRef {
                 backend,
+                account_id,
                 id: &row.id,
                 issuer_key_id: &row.issuer_key_id,
                 pre_issuance: Box::new(pre_issuance),
@@ -5882,6 +6054,14 @@ impl Inner {
             return Ok(ProvisionOutcome::NoAccount);
         };
         let account_id = account_id.as_str();
+        // Held by the terms gate: the standing is read in place of anything
+        // the gate would refuse, whatever the wallet's activity, since a held
+        // account's requests can make none. Nothing it refused is sent until
+        // that read finds the terms accepted, here or on another device.
+        if self.refresh_terms_hold(backend).await {
+            let _ = Box::pin(self.recover_pending_issuances_locked(backend)).await;
+            return Ok(ProvisionOutcome::TermsRequired);
+        }
         let _ = Box::pin(self.recover_pending_issuances_locked(backend)).await;
 
         let db_conn = self.db_conn().await?;
@@ -5973,6 +6153,9 @@ impl Inner {
         // cannot cover it is left for the just-in-time path to convert when a
         // request needs it.
         let balances = self.account_balances_bounded(backend).await?;
+        if !balances.terms_outstanding.is_empty() {
+            return Ok(ProvisionOutcome::TermsRequired);
+        }
         if balances.available < DEFAULT_ALLOCATION_CREDITS {
             return Ok(ProvisionOutcome::LowBalance);
         }
@@ -6375,6 +6558,7 @@ impl Inner {
         let _issuing = self
             .lock_issuance_gate(backend, rt::Instant::now() + self.provision_wait())
             .await?;
+        self.refresh_terms_hold(backend).await;
         let recovered = Box::pin(self.recover_pending_issuances_locked(backend)).await?;
         let (waiting, unresolved) = self.pending_issuance_counts(backend).await?;
         Ok(IssuanceRecovery {
@@ -9141,24 +9325,39 @@ impl Inner {
                 // again from here: that request is account-authenticated,
                 // and this pass may just have asked for a stranded hold. The
                 // request can still be paid by what is in flight.
+                //
+                // Nor is anything converted, or even asked about, while the
+                // terms gate holds the account ([`TermsHolds`]): only the
+                // owner can lift it, and asking on every request that needs
+                // a conversion would only send the account surface a request
+                // at each.
+                let account_id = self.require_credentials(backend).await?.0;
                 let (waiting, unresolved) = self.pending_issuance_counts(backend).await?;
-                if waiting + unresolved > 0 {
-                    (None, need)
+                if self.terms_holds.held(backend, &account_id) {
+                    (Convertible::TermsRequired, need)
+                } else if waiting + unresolved > 0 {
+                    (Convertible::PendingIssuance, need)
                 } else {
                     let balances = self.account_balances_bounded(backend).await?;
+                    if !balances.terms_outstanding.is_empty() {
+                        (Convertible::TermsRequired, need)
                     // The amount is the denomination or the whole balance,
                     // whatever the request; what is missing decides only
                     // whether it is issued.
-                    if let Some(amount) = auto_allocation_amount(balances.available, need) {
+                    } else if let Some(amount) = auto_allocation_amount(balances.available, need) {
                         self.allocate_on_its_own_task(backend, amount).await?;
                         continue;
+                    } else {
+                        (Convertible::Balance(balances.available), need)
                     }
-                    (Some(balances.available), need)
                 }
             };
             // What the account could still be converted into: nothing while
-            // an issuance is pending.
-            let available = convertible.unwrap_or(0);
+            // an issuance is pending or the terms gate holds the account.
+            let available = match convertible {
+                Convertible::Balance(available) => available,
+                Convertible::PendingIssuance | Convertible::TermsRequired => 0,
+            };
 
             // Balance can't cover a fresh allocation. Waiting only helps if a
             // concurrent turn holds coverage this turn could actually use once
@@ -9248,17 +9447,18 @@ impl Inner {
                     ),
                 });
             }
-            let Some(available) = convertible else {
-                return Err(AppError::ProvisioningTimeout {
+            return Err(match convertible {
+                Convertible::Balance(available) => AppError::InsufficientBalance {
+                    available,
+                    required: need,
+                },
+                Convertible::PendingIssuance => AppError::ProvisioningTimeout {
                     message: "an earlier credit conversion has not been answered yet, and \
                               nothing is converted beside it; it is asked for again \
                               separately, so try again later"
                         .into(),
-                });
-            };
-            return Err(AppError::InsufficientBalance {
-                available,
-                required: need,
+                },
+                Convertible::TermsRequired => terms_hold_error(),
             });
         }
     }
@@ -14146,6 +14346,7 @@ impl AppCore {
                     funding_diagnostics: spend_queue::FundingDiagnostics::default(),
                     spend_recovery_gate: BackendGates::default(),
                     provisioner_started: std::sync::atomic::AtomicBool::new(false),
+                    terms_holds: TermsHolds::default(),
                     provision_check_ms: Mutex::new((
                         duration_ms(PROVISION_CHECK_MIN) as u64,
                         duration_ms(PROVISION_CHECK_MAX) as u64,
@@ -15434,6 +15635,13 @@ impl AppCore {
             .spawn(async move { inner.account_portal(&backend).await })
             .await
             .map_err(join_err)?
+    }
+
+    /// The Eidola backends whose account the terms gate is refusing, as this
+    /// process last learned it (from a refused issuance or a balance read):
+    /// conversions there wait until the owner accepts the current terms.
+    pub fn terms_required_backends(&self) -> Vec<String> {
+        self.inner.terms_holds.backends()
     }
 
     pub async fn account_balances(&self, backend: &str) -> Result<BalancesResult, AppError> {
@@ -18196,6 +18404,7 @@ struct PortalResponse {
 struct BalancesResponse {
     available: i64,
     pools: Vec<BalancePoolResponse>,
+    terms_outstanding: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -25345,6 +25554,8 @@ async fn current_issuer_key(
 struct PendingIssuanceRef<'a> {
     /// The Eidola backend the issuance is at — what its settlement announces.
     backend: &'a str,
+    /// The account it is paid from.
+    account_id: &'a str,
     id: &'a str,
     issuer_key_id: &'a str,
     pre_issuance: Box<PreIssuance>,
@@ -25368,6 +25579,14 @@ enum IssuanceAnswer {
     /// No answer, or a server error: it may or may not have been debited, or
     /// may yet be signed, and asking again under the same key will say which.
     Unknown(AppError),
+    /// The account service's terms gate (`428`): nothing was debited for this
+    /// attempt, and nothing will be until the owner accepts the current
+    /// terms. Settles a first attempt; a retry stays pending, since its
+    /// original may have passed the gate before the terms changed.
+    TermsRequired {
+        error: AppError,
+        attempt: IssuanceAttempt,
+    },
 }
 
 /// Whether an issuance is the first ever sent under its idempotency key,
@@ -25496,6 +25715,9 @@ async fn send_issuance(
         Err(e) => return IssuanceAnswer::Unknown(e),
     };
     if let Err(e) = check_status(status, &body) {
+        if matches!(e, AppError::TermsAcceptanceRequired { .. }) {
+            return IssuanceAnswer::TermsRequired { error: e, attempt };
+        }
         let refused = match attempt {
             IssuanceAttempt::First => first_refusal_is_final(status),
             IssuanceAttempt::Retry => retry_refusal_is_final(status),

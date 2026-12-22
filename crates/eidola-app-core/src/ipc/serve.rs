@@ -747,6 +747,7 @@ async fn answer(
                 failure: listener
                     .accept_failure()
                     .or_else(|| listener.bind_refusal().map(|e| e.to_string())),
+                terms_required: core.terms_required_backends(),
             })
         }
         Call::Hello => ok(HelloResult {

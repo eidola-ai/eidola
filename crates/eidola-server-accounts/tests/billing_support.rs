@@ -141,6 +141,23 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
             .is_empty()
     );
     let app = router(fixture.state(None));
+    // The balance read is how an owner learns of a requirement before a
+    // conversion is refused: it names what is outstanding, and nothing else.
+    let outstanding = || async {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/account/balances")
+                    .header("authorization", auth(account))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        response_json(response, StatusCode::OK).await["terms_outstanding"].clone()
+    };
+    assert_eq!(outstanding().await, json!(["terms_of_service"]));
     let accept = |hash: &str| {
         Request::builder()
             .method(Method::POST)
@@ -160,6 +177,7 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
             .status(),
         StatusCode::NO_CONTENT
     );
+    assert_eq!(outstanding().await, json!([]));
     let c = fixture.pool.get().await.unwrap();
     let read = "SELECT accepted_at FROM account_acceptance WHERE account_id=$1 AND version=1";
     let accepted: SystemTime = c.query_one(read, &[&account]).await.unwrap().get(0);
@@ -187,6 +205,7 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
     db::record_required_document(&fixture.pool, &second)
         .await
         .unwrap();
+    assert_eq!(outstanding().await, json!(["terms_of_service"]));
     assert_eq!(
         app.clone()
             .oneshot(accept(&first.sha256))
@@ -196,9 +215,14 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
         StatusCode::CONFLICT
     );
     assert_eq!(
-        app.oneshot(accept(&second.sha256)).await.unwrap().status(),
+        app.clone()
+            .oneshot(accept(&second.sha256))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::NO_CONTENT
     );
+    assert_eq!(outstanding().await, json!([]));
     assert_eq!(
         db::get_accepted_versions(&db::checkout(&fixture.pool).await.unwrap(), account)
             .await

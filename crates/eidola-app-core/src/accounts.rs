@@ -384,6 +384,8 @@ impl Inner {
         let held = self.registry_write.lock().await;
         let reset = db::reset_account(&conn, backend, now_ms()).await?;
         self.refresh_registry_holding(&held, &conn).await;
+        // The account the terms gate refused is no longer this profile's.
+        self.terms_holds.forget(backend);
         if reset {
             self.bus.emit(Change::Config);
         }

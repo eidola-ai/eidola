@@ -921,6 +921,7 @@ fn settings_stores(cx: &mut App) -> Stores {
                     expires_at: None,
                 },
             ],
+            terms_outstanding: Vec::new(),
         });
         s.prices = vec![
             PriceInfo {
@@ -1085,6 +1086,7 @@ fn settings_backends_stores(cx: &mut App) -> Stores {
                 source: "subscription".into(),
                 expires_at: Some(eidola_app_core::now_ms() + 23 * 24 * 60 * 60 * 1000),
             }],
+            terms_outstanding: Vec::new(),
         });
         s.prices = vec![
             PriceInfo {

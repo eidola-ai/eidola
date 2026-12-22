@@ -546,6 +546,18 @@ impl Render for AccountView {
             .error()
             .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
         let subscription_loading = account.subscription(&backend).is_loading();
+        // The documents a terms notice shows and then submits, and the
+        // acceptance in flight or refused.
+        let terms_documents = account.terms(&backend).value().cloned();
+        let terms_error = account
+            .terms(&backend)
+            .error()
+            .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
+        let accepting = account.acceptance(&backend).is_loading();
+        let acceptance_error = account
+            .acceptance(&backend)
+            .error()
+            .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
         // Only an answered *and* affirmative read filters the plans. An
         // unanswered or failed one leaves every plan offered: the server is
         // the authority on whether a second subscription is allowed, and it
@@ -824,6 +836,16 @@ impl Render for AccountView {
                         row = row.border_t_1().border_color(theme.border);
                     }
                     col = col.child(row);
+                }
+                if !b.terms_outstanding.is_empty() {
+                    col = col.child(terms_notice(
+                        &backend,
+                        terms_documents.clone(),
+                        terms_error.clone(),
+                        accepting,
+                        acceptance_error.clone(),
+                        cx,
+                    ));
                 }
             } else {
                 col = col.child(div().text_color(theme.muted_foreground).child(if busy {
@@ -1315,6 +1337,130 @@ fn section_header(label: &str, cx: &gpui::App) -> impl IntoElement {
         .text_sm()
         .font_medium()
         .child(SharedString::from(label.to_string()))
+}
+
+/// The notice under the balance when the account has not accepted the
+/// current version of a required document: what it means, the documents
+/// (read for this notice, shown before anything is agreed), and the control
+/// that records acceptance of exactly those. Pinned to English with the rest
+/// of the pane until its extraction.
+fn terms_notice(
+    backend: &str,
+    documents: Option<Vec<eidola_app_core::TermsDocument>>,
+    documents_error: Option<String>,
+    accepting: bool,
+    acceptance_error: Option<String>,
+    cx: &Context<AccountView>,
+) -> impl IntoElement {
+    use crate::i18n::msg_in;
+    let tag = crate::i18n::SOURCE_LOCALE;
+    let theme = cx.theme();
+    let notice = msg_in::account_terms_outstanding(tag);
+    let mut col = v_flex().id("account-terms").pt_2().gap_2().child(
+        div()
+            .id("account-terms-notice")
+            .probe("settings/account/terms", gpui::Role::Alert, notice.clone())
+            .child(notice),
+    );
+    match documents.as_deref() {
+        Some(docs) => {
+            for doc in docs {
+                let name = match doc.document.as_str() {
+                    "terms_of_service" => msg_in::onboarding_link_terms_of_service(tag),
+                    "privacy_policy" => msg_in::onboarding_link_privacy_policy(tag),
+                    other => SharedString::from(other.replace('_', " ")),
+                };
+                let label = msg_in::onboarding_document_version(tag, name.to_string(), doc.version);
+                let slug: String = doc
+                    .document
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                    .collect();
+                let url = SharedString::from(doc.url.clone());
+                col = col.child(
+                    div()
+                        .id(SharedString::from(format!("account-terms-link-{slug}")))
+                        .probe(
+                            SharedString::from(format!("settings/account/terms/link/{slug}")),
+                            gpui::Role::Link,
+                            label.clone(),
+                        )
+                        .cursor_pointer()
+                        .text_color(theme.link)
+                        .hover(|s| s.underline())
+                        .child(msg_in::onboarding_link_external(tag, label.to_string()))
+                        .on_click(move |_, _, cx| cx.open_url(url.as_ref())),
+                );
+            }
+        }
+        None => {
+            let loading = msg_in::account_terms_loading(tag);
+            col = col.child(
+                div()
+                    .id("account-terms-loading")
+                    .probe(
+                        "settings/account/terms/loading",
+                        gpui::Role::Label,
+                        loading.clone(),
+                    )
+                    .text_color(theme.muted_foreground)
+                    .child(loading),
+            );
+        }
+    }
+    if let Some(err) = documents_error {
+        col = col.child(error_banner(&err, cx));
+    }
+    // The sentence affirmed is the control's label and accessible name, and
+    // the control exists only once the documents it agrees to are on screen.
+    if let Some(presented) = documents.filter(|d| !d.is_empty()) {
+        let consent = msg_in::onboarding_consent_agree(tag);
+        let backend = backend.to_owned();
+        col = col.child(
+            h_flex().child(
+                div()
+                    .id("account-terms-accept-wrap")
+                    .probe(
+                        "settings/account/terms/accept",
+                        gpui::Role::Button,
+                        consent.clone(),
+                    )
+                    .when(!accepting, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            let presented = presented.clone();
+                            this.account.update(cx, |s, cx| {
+                                s.request_accept_terms(&backend, presented, cx)
+                            });
+                        }))
+                    })
+                    .child(
+                        Button::new("account-terms-accept")
+                            .role(RoleOverride::Presentational)
+                            .primary()
+                            .small()
+                            .label(if accepting {
+                                msg_in::account_terms_accepting(tag)
+                            } else {
+                                consent
+                            })
+                            .tab_stop(false),
+                    ),
+            ),
+        );
+    }
+    if let Some(err) = acceptance_error {
+        col = col.child(
+            div()
+                .id("account-terms-error")
+                .probe(
+                    "settings/account/terms/error",
+                    gpui::Role::Alert,
+                    err.clone(),
+                )
+                .child(error_banner(&err, cx)),
+        );
+    }
+    col
 }
 
 fn error_banner(message: &str, cx: &gpui::App) -> impl IntoElement {

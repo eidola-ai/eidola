@@ -70,6 +70,8 @@ If a server — or a compromised database, or a legally compelled operator — w
 
 **What remains.** If your wallet cannot cover a request — for example, on a fresh install or after a quiet week — your app falls back to converting a standard $1.00 token just in time and spending it right away. That first spend after a just-in-time conversion can be paired with its issuance by timing ([Known gaps](gaps.md#just-in-time-issuance-timing)). Subsequent spends from that token's change are unlinkable again.
 
+**Terms changes.** While your account has not accepted the current terms of service or privacy policy, the account service refuses new conversions; tokens you already hold keep working. Your app learns this from a balance read or a refused conversion and then stops asking: a request your wallet cannot pay is refused at once, without contacting the account service, and the background loop reads your account's standing at its usual random times in place of converting. Accepting the terms resumes both.
+
 ### Draining small leftovers
 
 **The problem.** Every token starts at $1.00 and shrinks as you use it. Eventually you end up with a token holding, say, $0.04 — too small to cover the upfront hold for your next prompt. If a request can only take one token, that $0.04 is stranded until the key expires. Yet merging small tokens into a fresh token on a special server endpoint would reveal the exact combined amount (a unique, recognizable value) and require minting outside the standard protocol.

@@ -178,3 +178,10 @@ space-error-issuer-key-reused = Eidola’s server offered the same payment key f
 # request cost only its small request fee; trying again is an ordinary send,
 # which converts credit as any other does.
 space-error-uncached-retry-unfunded = Eidola’s engine no longer had this conversation’s earlier context ready, and the credits this app holds can’t cover sending it again in full. Nothing more was converted from your account. Try again to send it as a new request.
+
+# Shown in the conversation's recovery notice when the account has not
+# accepted the current version of the Terms of Service or Privacy Policy, so no
+# more credits can be converted until it does. Credits already held still pay;
+# this request needed a conversion. The way on is the Account pane.
+# TRANSLATORS: "Settings ▸ Account" stays as written in every locale.
+space-error-terms-required = The { -fixed-terms-of-service } or { -fixed-privacy-policy } changed, and no more credits can be converted until you accept the current version, so this request was not sent. Review and accept it in Settings ▸ Account.
