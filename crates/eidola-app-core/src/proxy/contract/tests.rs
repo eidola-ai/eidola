@@ -313,6 +313,8 @@ fn every_member_of_the_request_is_named_when_refused() {
         "max_completion_tokens",
         "temperature",
         "top_p",
+        "top_k",
+        "min_p",
         "seed",
         "stream",
         "add_generation_prompt",
@@ -464,4 +466,117 @@ fn a_seed_is_held_to_what_the_route_takes() {
             );
         }
     }
+}
+
+/// `top_k` and `min_p` are read on every route: an integer `top_k` and a
+/// numeric `min_p` pass the read (an external backend judges its own), any
+/// other type is refused as invalid. On an Eidola route the shared type holds
+/// them to its ranges; on a local one, [`local_sampling`] holds them to the
+/// same ranges and `top_k` to the 32 bits `llama-server` reads.
+#[test]
+fn top_k_and_min_p_are_held_to_what_the_route_takes() {
+    for (key, value) in [
+        ("top_k", json!(40)),
+        ("top_k", json!(-7)),
+        ("top_k", json!(u64::MAX)),
+        ("min_p", json!(0.05)),
+        ("min_p", json!(3)),
+        ("top_k", Value::Null),
+        ("min_p", Value::Null),
+    ] {
+        let body = json!({"model": "m", "messages": [], key: value});
+        assert_eq!(
+            read_members(&object(body)).unwrap(),
+            Vec::<String>::new(),
+            "{key}: {value}"
+        );
+    }
+    for (key, value) in [
+        ("top_k", json!("40")),
+        ("top_k", json!(4.5)),
+        ("top_k", json!(true)),
+        ("min_p", json!("0.1")),
+        ("min_p", json!([0.1])),
+    ] {
+        let body = json!({"model": "m", "messages": [], key: value});
+        let refusal = read_members(&object(body)).unwrap_err();
+        assert_eq!(
+            (refusal.param.as_str(), refusal.kind),
+            (key, RefusalKind::Invalid),
+            "{value}"
+        );
+    }
+
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    for (key, value, ok) in [
+        ("top_k", json!(0), true),
+        ("top_k", json!(-1), true),
+        ("top_k", json!(u32::MAX), true),
+        ("top_k", json!(-2), false),
+        ("top_k", json!(u64::from(u32::MAX) + 1), false),
+        ("min_p", json!(0), true),
+        ("min_p", json!(1), true),
+        ("min_p", json!(0.05), true),
+        ("min_p", json!(-0.1), false),
+        ("min_p", json!(1.1), false),
+    ] {
+        let mut body = built(messages.clone(), None);
+        body[key] = value.clone();
+        match hold(&mut body, UnknownMembers::Refuse) {
+            Ok(()) => assert!(ok, "{key}: {value}"),
+            Err(refusal) => {
+                assert!(!ok, "{key}: {value}: {refusal}");
+                assert_eq!(
+                    (refusal.param.as_str(), refusal.kind),
+                    (key, RefusalKind::Invalid),
+                    "{value}"
+                );
+                assert!(!refusal.message.contains(&value.to_string()), "{refusal}");
+            }
+        }
+    }
+
+    let local = |top_k: Option<Value>, min_p: Option<Value>| {
+        local_sampling(None, top_k.as_ref(), min_p.as_ref())
+    };
+    for (top_k, min_p) in [
+        (None, None),
+        (Some(Value::Null), Some(Value::Null)),
+        (Some(json!(-1)), Some(json!(0))),
+        (Some(json!(0)), Some(json!(1))),
+        (Some(json!(LOCAL_MAX_TOP_K)), Some(json!(0.05))),
+    ] {
+        local(top_k.clone(), min_p.clone()).unwrap_or_else(|r| panic!("{top_k:?} {min_p:?}: {r}"));
+    }
+    for (top_k, min_p, param, kind) in [
+        (
+            Some(json!(LOCAL_MAX_TOP_K + 1)),
+            None,
+            "top_k",
+            RefusalKind::Unsupported,
+        ),
+        (
+            Some(json!(u32::MAX)),
+            None,
+            "top_k",
+            RefusalKind::Unsupported,
+        ),
+        (Some(json!(-2)), None, "top_k", RefusalKind::Invalid),
+        (None, Some(json!(-0.5)), "min_p", RefusalKind::Invalid),
+        (None, Some(json!(1.5)), "min_p", RefusalKind::Invalid),
+    ] {
+        let refusal = local(top_k.clone(), min_p.clone()).unwrap_err();
+        assert_eq!(
+            (refusal.param.as_str(), refusal.kind),
+            (param, kind),
+            "{top_k:?} {min_p:?}"
+        );
+    }
+    // The seed is held there too.
+    assert_eq!(
+        local_sampling(Some(&json!(-1)), None, None)
+            .unwrap_err()
+            .param,
+        "seed"
+    );
 }

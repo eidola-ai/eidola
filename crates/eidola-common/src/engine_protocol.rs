@@ -882,6 +882,8 @@ pub enum SubsetError {
     Temperature,
     /// A `top_p` outside (0, 1].
     TopP,
+    /// A `min_p` outside [0, 1].
+    MinP,
     /// A tool asking for structured outputs (`strict: true`): a node has no
     /// constrained decoding.
     StrictTool,
@@ -936,6 +938,7 @@ impl core::fmt::Display for SubsetError {
             ),
             SubsetError::Temperature => f.write_str("temperature must be finite and at least 0"),
             SubsetError::TopP => f.write_str("top_p must be greater than 0 and at most 1"),
+            SubsetError::MinP => f.write_str("min_p must be from 0 to 1"),
             SubsetError::StrictTool => f.write_str(
                 "this model has no structured outputs: a tool's strict may only be false",
             ),
@@ -971,9 +974,14 @@ pub fn check_stop<S: AsRef<str>>(stops: &[S]) -> Result<(), SubsetError> {
 }
 
 /// The node's sampling ranges (`eidola_engine::sampling::SamplingParams::new`):
-/// a temperature finite and at least 0, a `top_p` in (0, 1]. A JSON number too
-/// large for an `f32` parses to infinity, which is refused.
-pub fn check_sampling(temperature: Option<f32>, top_p: Option<f32>) -> Result<(), SubsetError> {
+/// a temperature finite and at least 0, a `top_p` in (0, 1], a `min_p` in
+/// [0, 1]. A JSON number too large for an `f32` parses to infinity, which is
+/// refused. (Every `top_k` the request type reads is one the sampler takes.)
+pub fn check_sampling(
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+) -> Result<(), SubsetError> {
     if let Some(t) = temperature
         && !(t.is_finite() && t >= 0.0)
     {
@@ -983,6 +991,11 @@ pub fn check_sampling(temperature: Option<f32>, top_p: Option<f32>) -> Result<()
         && !(p > 0.0 && p <= 1.0)
     {
         return Err(SubsetError::TopP);
+    }
+    if let Some(m) = min_p
+        && !(0.0..=1.0).contains(&m)
+    {
+        return Err(SubsetError::MinP);
     }
     Ok(())
 }

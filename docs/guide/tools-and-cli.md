@@ -59,6 +59,17 @@ MiMo and Qwen3.5 have one level, so every level but `none` turns reasoning on. D
 
 On an external OpenAI-compatible backend, the proxy sends `reasoning_effort` as you wrote it, and that backend decides what it means. It refuses `enable_thinking` there, and both fields on an on-device model, because neither can say what the model's template does with them.
 
+### Top-k and min-p sampling
+
+Eidola's hosted models also take vLLM's `top_k` and `min_p` sampling fields:
+
+- `top_k` samples among the most likely tokens: an integer from -1 to 4294967295, where `0` and `-1` consider every token. Without one, a model samples at its own default, which for some models is a top-k (Qwen's is 20).
+- `min_p` keeps only tokens at least that fraction as likely as the most likely one: a number from 0 to 1. Without one, or at `0`, every token is kept.
+
+Any other value is refused before anything is spent. Speculative decoding checks drafts against the same filtered distribution, so it never changes an answer.
+
+On an on-device model, the proxy passes both to `llama-server`, which reads a `top_k` up to 2147483647. On an external OpenAI-compatible backend, it sends both as you wrote them, and that backend decides what they mean. OpenAI's own API refuses them.
+
 ### Keep the proxy on loopback (`127.0.0.1`)
 
 By default, the proxy listens only on `127.0.0.1` — meaning only programs running on the **same computer** can reach it.

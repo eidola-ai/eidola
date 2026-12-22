@@ -171,6 +171,9 @@ impl ValidatedRequest {
 /// gateway gave the model's declared ceiling
 /// ([`ValidatedRequest::default_completion_ceiling`]) asks the node for it.
 ///
+/// `top_k` and `min_p` are written from the typed request in their places, as
+/// the engine samples with them (`top_k` -1 is vLLM's spelling of 0).
+///
 /// `seed` is written from the typed request in its place
 /// (`eidola_common::chat_request::Seed`, which never serializes itself); a
 /// `null` one asks for nothing and is not forwarded.
@@ -237,6 +240,13 @@ pub fn engine_request_body(request: &ValidatedRequest) -> Zeroizing<Vec<u8>> {
             }),
             "top_p" => member(&mut body, &key, &|out| {
                 serde_json::to_writer(&mut *out, &parsed.top_p).expect("a scalar serializes")
+            }),
+            "min_p" => member(&mut body, &key, &|out| {
+                serde_json::to_writer(&mut *out, &parsed.min_p).expect("a scalar serializes")
+            }),
+            // As the engine samples with it: vLLM's `-1` is written as 0.
+            "top_k" => member(&mut body, &key, &|out| {
+                serde_json::to_writer(&mut *out, &parsed.top_k).expect("a scalar serializes")
             }),
             // The seed type never serializes itself; its value is written here,
             // in its place, and a `null` one is not forwarded.
@@ -603,6 +613,39 @@ mod tests {
                 cached_tokens: 256,
                 new_tokens: 0,
             })
+        );
+    }
+
+    /// `top_k` and `min_p` reach the node in their places, as the engine samples
+    /// with them: `top_k` -1 (vLLM's "every token") as 0, `min_p` as the `f32` the
+    /// gateway parsed. A `null` one reaches it as `null`, the model's default.
+    #[test]
+    fn the_body_carries_top_k_and_min_p() {
+        let body_of = |members: &str| {
+            let request = ValidatedRequest::from_bytes(bytes::Bytes::from(format!(
+                r#"{{"model":"fixture-model",{members},"messages":[{{"role":"user","content":"hi"}}],"stream":true}}"#
+            )))
+            .unwrap();
+            String::from_utf8(engine_request_body(&request).to_vec()).unwrap()
+        };
+        let tail = r#""messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#;
+        assert_eq!(
+            body_of(r#""top_k":40,"min_p":0.05"#),
+            format!(r#"{{"model":"fixture-model","top_k":40,"min_p":0.05,{tail}"#)
+        );
+        assert_eq!(
+            body_of(r#""min_p":0.123456789,"top_k":-1"#),
+            format!(r#"{{"model":"fixture-model","min_p":0.12345679,"top_k":0,{tail}"#)
+        );
+        assert_eq!(
+            body_of(r#""top_k":null,"min_p":null"#),
+            format!(r#"{{"model":"fixture-model","top_k":null,"min_p":null,{tail}"#)
+        );
+        let node: eidola_common::chat_request::ChatCompletionRequest =
+            serde_json::from_str(&body_of(r#""top_k":-1,"min_p":1e-1"#)).unwrap();
+        assert_eq!(
+            (node.top_k.map(|k| k.get()), node.min_p),
+            (Some(0), Some(0.1))
         );
     }
 

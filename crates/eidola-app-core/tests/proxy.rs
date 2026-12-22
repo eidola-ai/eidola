@@ -1040,6 +1040,18 @@ fn a_body_the_gateway_would_refuse_is_refused_before_paying() {
             ),
             (
                 serde_json::json!([user]),
+                serde_json::json!({"top_k": -2}),
+                "top_k",
+                "invalid_value",
+            ),
+            (
+                serde_json::json!([user]),
+                serde_json::json!({"min_p": 1.5}),
+                "min_p",
+                "invalid_value",
+            ),
+            (
+                serde_json::json!([user]),
                 serde_json::json!({"response_format": {"type": "json_object"}}),
                 "response_format",
                 "unsupported_value",
@@ -1169,6 +1181,113 @@ fn a_seed_reaches_the_route_that_honors_it() {
             "not refused for its seed: {answer}"
         );
         assert_eq!(core.test_engine_spawn_count(), 1, "the engine was started");
+    });
+}
+
+/// **`top_k` and `min_p` are honored where they apply.** An Eidola route and
+/// an external OpenAI-compatible backend are sent them as the caller spelled
+/// them (the gateway reads vLLM's `-1` as every token; an external backend
+/// judges its own); a local route refuses a `top_k` its `llama-server` would
+/// truncate before any engine is started, and values it takes pass that
+/// check.
+#[test]
+fn top_k_and_min_p_reach_the_routes_that_honor_them() {
+    run(|| {
+        let (mock, core, dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        with_account(&core);
+        exiting_local_engine(&core, dir.path());
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let user = serde_json::json!({"role": "user", "content": "hi"});
+        for stream in [false, true] {
+            let body = completion_body(
+                &serde_json::json!([user]),
+                serde_json::json!({"top_k": -1, "min_p": 0.05, "stream": stream}),
+            );
+            let (status, answer) = core
+                .runtime()
+                .block_on(exchange(&core, &post("/v1/chat/completions", &key, &body)));
+            assert_eq!(status, 200, "{answer}");
+            let sent = mock.chat_bodies();
+            let sent = sent.last().unwrap();
+            assert_eq!(
+                (&sent["top_k"], &sent["min_p"]),
+                (&serde_json::json!(-1), &serde_json::json!(0.05)),
+                "{sent}"
+            );
+        }
+
+        core.runtime().block_on(async {
+            core.update_proxy_settings(ProxySettingsUpdate {
+                local_exposure: Some(eidola_app_core::proxy::LocalExposure::Downloaded),
+                ..Default::default()
+            })
+            .await
+            .expect("open the permission");
+            core.set_proxy_backend_exposed("local".to_string(), true)
+                .await
+                .expect("expose local");
+        });
+        let local = |extra: serde_json::Value| {
+            let mut body = serde_json::json!({"model": "m@local", "messages": [user]});
+            for (k, v) in extra.as_object().unwrap() {
+                body[k] = v.clone();
+            }
+            core.runtime().block_on(exchange(
+                &core,
+                &post("/v1/chat/completions", &key, &body.to_string()),
+            ))
+        };
+        for (extra, param, code) in [
+            (
+                serde_json::json!({"top_k": i64::from(i32::MAX) + 1}),
+                "top_k",
+                "unsupported_value",
+            ),
+            (serde_json::json!({"min_p": -0.5}), "min_p", "invalid_value"),
+        ] {
+            let (status, answer) = local(extra);
+            assert_eq!(status, 400, "{answer}");
+            let error: serde_json::Value = serde_json::from_str(&answer).expect("json");
+            assert_eq!(error["error"]["param"], param, "{answer}");
+            assert_eq!(error["error"]["code"], code, "{answer}");
+        }
+        assert_eq!(core.test_engine_spawn_count(), 0, "no engine was started");
+        // Values it takes go on to start the engine (which here exits at once).
+        let (status, answer) = local(serde_json::json!({"top_k": i32::MAX, "min_p": 1}));
+        assert!(status >= 400, "{status} {answer}");
+        assert!(
+            !answer.contains("\"param\":\"top_k\"") && !answer.contains("\"param\":\"min_p\""),
+            "not refused for its sampling: {answer}"
+        );
+        assert_eq!(core.test_engine_spawn_count(), 1, "the engine was started");
+    });
+
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            ..Default::default()
+        });
+        let key = external_key(&core, &mock);
+        let core = Arc::new(core);
+        let mut body: serde_json::Value = serde_json::from_str(&completion_body(
+            &serde_json::json!([{"role": "user", "content": "hi"}]),
+            serde_json::json!({"top_k": 5_000_000_000_u64, "min_p": 2}),
+        ))
+        .unwrap();
+        body["model"] = serde_json::json!("m@acme");
+        let answer = complete(&core, &key, &body.to_string());
+        assert!(answer["choices"].is_array(), "{answer}");
+        let sent = mock.chat_bodies();
+        let sent = sent.last().expect("sent");
+        assert_eq!(
+            (&sent["top_k"], &sent["min_p"]),
+            (&serde_json::json!(5_000_000_000_u64), &serde_json::json!(2)),
+            "an external backend judges its own: {sent}"
+        );
     });
 }
 

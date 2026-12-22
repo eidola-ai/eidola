@@ -110,6 +110,42 @@ fn accepted_prefix_is_exactly_the_plain_samples() {
     }
 }
 
+/// A draft the `top_k` or `min_p` filter excludes is never accepted: whatever the
+/// drafter proposed, every emitted token has nonzero probability in the filtered target
+/// distribution, and a draft outside it ends the chain with the plain sample there.
+#[test]
+fn a_draft_the_filters_exclude_is_never_accepted() {
+    let row = logits();
+    for seed in [0, 42, u64::MAX] {
+        for params in [
+            SamplingParams::new(1.0, 3, 1.0, 0.0, seed).unwrap(),
+            SamplingParams::new(1.0, 0, 1.0, 0.5, seed).unwrap(),
+            SamplingParams::new(1.5, 40, 1.0, 0.2, seed).unwrap(),
+        ] {
+            let p = sampling::processed_probs(Logits::new(&row, 2053), &params);
+            let support = p.iter().filter(|&&q| q > 0.0).count();
+            assert!(support > 1 && support < 2053, "{params:?}: {support}");
+            let excluded: Vec<u32> = (0..2053u32)
+                .filter(|&t| p[t as usize] == 0.0)
+                .step_by(37)
+                .collect();
+            for first in [1, 7, 1023] {
+                for &draft in &excluded {
+                    let out =
+                        sampling::chain_accept(&[p.clone(), p.clone()], &[draft], &params, first);
+                    assert_eq!(out.len(), 1, "{params:?}: draft {draft} accepted");
+                    assert_ne!(out[0], draft);
+                    assert!(p[out[0] as usize] > 0.0);
+                    assert_eq!(
+                        out[0],
+                        sampling::sample(Logits::new(&row, 2053), &params, first)
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Rows of logits that differ position to position: a shift of the pinned row.
 fn shifted(shift: usize) -> Vec<f32> {
     let row = logits();

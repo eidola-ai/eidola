@@ -52,6 +52,10 @@ pub struct ValidRequest {
     pub max_completion_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    /// The client's `top_k` (0 for every token), or `None` for the model's default.
+    pub top_k: Option<u32>,
+    /// The client's `min_p`, or `None` for none.
+    pub min_p: Option<f32>,
     /// The client's seed (`chat_request::Seed`), or `None` for a fresh random one. The
     /// struct's `Debug` prints none of its fields.
     pub seed: Option<u64>,
@@ -117,10 +121,12 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
     let stop = req.stop.take().map(|s| s.into_vec()).unwrap_or_default();
     // The strict tree has said all it can: it is dropped before the second parse, so the
     // two trees are never held at once.
-    let (max_completion_tokens, temperature, top_p, seed) = (
+    let (max_completion_tokens, temperature, top_p, top_k, min_p, seed) = (
         req.max_completion_tokens,
         req.temperature,
         req.top_p,
+        req.top_k.map(|k| k.get()),
+        req.min_p,
         req.seed.map(|s| s.get()),
     );
     let (enable_thinking, reasoning_effort) = (req.enable_thinking, req.reasoning_effort);
@@ -158,6 +164,8 @@ pub fn parse_request(body: &[u8], model_id: &str) -> Result<ValidRequest, ApiErr
         max_completion_tokens,
         temperature,
         top_p,
+        top_k,
+        min_p,
         seed,
         stop,
         cache_key,
@@ -245,6 +253,26 @@ mod tests {
         assert_eq!(null.seed, None);
     }
 
+    /// `top_k` and `min_p` reach the pipeline as sent, `top_k` -1 as 0 (every token);
+    /// none leaves each to the model's default.
+    #[test]
+    fn top_k_and_min_p_reach_the_request() {
+        let req = parse_request(body(r#","top_k":7,"min_p":0.25"#).as_bytes(), "m").unwrap();
+        assert_eq!((req.top_k, req.min_p), (Some(7), Some(0.25)));
+        let req = parse_request(body(r#","top_k":-1,"min_p":0"#).as_bytes(), "m").unwrap();
+        assert_eq!((req.top_k, req.min_p), (Some(0), Some(0.0)));
+        let req = parse_request(body(r#","top_k":null,"min_p":null"#).as_bytes(), "m").unwrap();
+        assert_eq!((req.top_k, req.min_p), (None, None));
+        let req = parse_request(body("").as_bytes(), "m").unwrap();
+        assert_eq!((req.top_k, req.min_p), (None, None));
+        for refused in [r#","top_k":-2"#, r#","top_k":4.5"#, r#","min_p":1.5"#] {
+            assert!(
+                parse_request(body(refused).as_bytes(), "m").is_err(),
+                "{refused}"
+            );
+        }
+    }
+
     /// The shared sampling rule, which the gateway refuses by before any
     /// spend, refuses exactly what the engine's own sampler would.
     #[test]
@@ -264,14 +292,31 @@ mod tests {
         ];
         for temperature in values {
             for top_p in values {
-                let shared =
-                    eidola_common::engine_protocol::check_sampling(Some(temperature), Some(top_p))
-                        .is_ok();
-                let sampler =
-                    eidola_engine::sampling::SamplingParams::new(temperature, 0, top_p, 0.0, 0)
-                        .is_ok();
-                assert_eq!(shared, sampler, "temperature {temperature}, top_p {top_p}");
+                for min_p in values {
+                    let shared = eidola_common::engine_protocol::check_sampling(
+                        Some(temperature),
+                        Some(top_p),
+                        Some(min_p),
+                    )
+                    .is_ok();
+                    let sampler = eidola_engine::sampling::SamplingParams::new(
+                        temperature,
+                        0,
+                        top_p,
+                        min_p,
+                        0,
+                    )
+                    .is_ok();
+                    assert_eq!(
+                        shared, sampler,
+                        "temperature {temperature}, top_p {top_p}, min_p {min_p}"
+                    );
+                }
             }
+        }
+        // Every `top_k` the request type reads, the sampler takes.
+        for top_k in [0, 1, u32::MAX] {
+            assert!(eidola_engine::sampling::SamplingParams::new(1.0, top_k, 1.0, 0.0, 0).is_ok());
         }
     }
 

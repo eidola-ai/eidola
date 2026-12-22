@@ -232,6 +232,8 @@ fn member_lists_are_read_from_the_derived_types() {
         "max_completion_tokens",
         "temperature",
         "top_p",
+        "top_k",
+        "min_p",
         "seed",
         "stream",
         "stream_options",
@@ -248,7 +250,7 @@ fn member_lists_are_read_from_the_derived_types() {
     ] {
         assert!(request.contains(&m), "{m}");
     }
-    assert_eq!(request.len(), 18);
+    assert_eq!(request.len(), 20);
     assert_eq!(
         members::<Message>(),
         &[
@@ -314,6 +316,8 @@ fn the_subset_refuses_by_member() {
             SubsetError::Temperature,
         ),
         (with(&["top_p"], json!(0)), "top_p", SubsetError::TopP),
+        (with(&["min_p"], json!(-0.01)), "min_p", SubsetError::MinP),
+        (with(&["min_p"], json!(1.01)), "min_p", SubsetError::MinP),
         (
             with(
                 &["tools"],
@@ -469,4 +473,76 @@ fn a_seed_never_prints_or_serializes() {
     let serialized = serde_json::to_string(&request).unwrap();
     assert!(!serialized.contains("seed"), "{serialized}");
     assert!(serde_json::to_string(request.seed.as_ref().unwrap()).is_err());
+}
+
+/// `top_k` reads vLLM's member: an integer from -1 to `MAX_TOP_K`, 0 and -1
+/// both every token, absent or `null` the model's default. Anything else is
+/// refused with the fixed message, which quotes nothing of what was sent. It
+/// serializes as the engine's number.
+#[test]
+fn a_top_k_is_an_integer_from_minus_one_to_the_samplers_bound() {
+    for (value, expected) in [
+        (json!(1), Some(1)),
+        (json!(40), Some(40)),
+        (json!(0), Some(0)),
+        (json!(-1), Some(0)),
+        (json!(u32::MAX), Some(MAX_TOP_K)),
+        (Value::Null, None),
+    ] {
+        let request = parse(with(&["top_k"], value.clone())).unwrap();
+        assert_eq!(request.top_k.map(TopK::get), expected, "{value}");
+        check_subset(&request, 0).unwrap();
+    }
+    assert_eq!(parse(base()).unwrap().top_k, None);
+    for text in [
+        "-2",
+        "-9223372036854775808",
+        "4294967296",
+        "18446744073709551615",
+        "1e3",
+        "40.0",
+        "0.5",
+        "\"40\"",
+        "true",
+        "[40]",
+        "{\"top_k\":40}",
+    ] {
+        let body = format!(
+            r#"{{"model":"m","messages":[{{"role":"user","content":"hi"}}],"top_k":{text}}}"#
+        );
+        let error = serde_json::from_str::<ChatCompletionRequest>(&body)
+            .unwrap_err()
+            .to_string();
+        let (message, at) = error.split_once(" at line ").unwrap();
+        assert_eq!(message, TOP_K_SHAPE, "{text}");
+        assert!(at.starts_with("1 column "), "{text}: {error}");
+    }
+    let minus_one = parse(with(&["top_k"], json!(-1))).unwrap();
+    let written = serde_json::to_value(&minus_one).unwrap();
+    assert_eq!(written["top_k"], json!(0));
+    let absent = serde_json::to_value(parse(base()).unwrap()).unwrap();
+    assert!(absent.get("top_k").is_none() && absent.get("min_p").is_none());
+}
+
+/// `min_p` is a number from 0 to 1, held there by the shared sampling rule.
+#[test]
+fn a_min_p_is_from_zero_to_one() {
+    for value in [json!(0), json!(0.0), json!(0.05), json!(1), Value::Null] {
+        let request = parse(with(&["min_p"], value.clone())).unwrap();
+        check_subset(&request, 0).unwrap();
+    }
+    assert_eq!(
+        parse(with(&["min_p"], json!(0.05))).unwrap().min_p,
+        Some(0.05)
+    );
+    for value in [json!(-0.5), json!(1.5), json!(1e39)] {
+        let refusal =
+            check_subset(&parse(with(&["min_p"], value.clone())).unwrap(), 0).unwrap_err();
+        assert_eq!(
+            (refusal.param.as_str(), refusal.error),
+            ("min_p", SubsetError::MinP),
+            "{value}"
+        );
+    }
+    assert!(parse(with(&["min_p"], json!("0.1"))).is_err());
 }

@@ -220,9 +220,10 @@ fn the_dev_model_is_qwen35() {
     );
 }
 
-/// A request that names no temperature or `top_p` samples at the model card's defaults,
-/// `top_k` 20 among them; one that names them keeps `top_k` 20, which the strict subset
-/// leaves to the node.
+/// A request that names no temperature, `top_p` or `top_k` samples at the model card's
+/// defaults, `top_k` 20 among them, and no `min_p`; one that names some keeps the
+/// defaults of the others. A `top_k` of 0 or -1 samples among every token, not the
+/// default 20.
 #[test]
 fn a_request_samples_at_the_model_cards_defaults() {
     let model = qwen35_loaded();
@@ -244,8 +245,20 @@ fn a_request_samples_at_the_model_cards_defaults() {
     };
     let s = sampling("");
     assert_eq!((s.temperature(), s.top_p(), s.top_k()), (1.0, 1.0, 20));
+    assert_eq!(s.min_p(), 0.0);
     let s = sampling(r#""temperature": 0.7, "top_p": 0.8, "#);
     assert_eq!((s.temperature(), s.top_p(), s.top_k()), (0.7, 0.8, 20));
+    let s = sampling(r#""top_k": 5, "min_p": 0.1, "#);
+    assert_eq!(
+        (s.temperature(), s.top_p(), s.top_k(), s.min_p()),
+        (1.0, 1.0, 5, 0.1)
+    );
+    for every in ["0", "-1"] {
+        let s = sampling(&format!(r#""top_k": {every}, "#));
+        assert_eq!(s.top_k(), 0, "top_k {every}");
+    }
+    let s = sampling(r#""top_k": null, "min_p": null, "#);
+    assert_eq!((s.top_k(), s.min_p()), (20, 0.0));
 }
 
 /// A plain chat: the answer is the engine core's greedy generation over the same prompt

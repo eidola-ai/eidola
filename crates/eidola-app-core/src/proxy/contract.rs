@@ -157,8 +157,8 @@ impl UnknownMembers {
 /// ([`thinking_enable`] reads `chat_template_kwargs.enable_thinking`, vLLM's
 /// spelling, as the first); `prompt_cache_key` names the caller's
 /// prefix-cache lineage; `parallel_tool_calls` is honored at `true`, the only
-/// way a model answers; `seed` is forwarded where the route's backend honors
-/// it ([`local_seed`]).
+/// way a model answers; `seed`, `top_k` and `min_p` are forwarded where the
+/// route's backend honors them ([`local_sampling`]).
 pub(crate) const READ_MEMBERS: &[&str] = &[
     "model",
     "messages",
@@ -179,6 +179,8 @@ pub(crate) const READ_MEMBERS: &[&str] = &[
     "prompt_cache_key",
     "parallel_tool_calls",
     "seed",
+    "top_k",
+    "min_p",
 ];
 
 /// A member no route honors, the values that change nothing, and how to say
@@ -229,8 +231,6 @@ pub(crate) const NOT_HONORED: &[NotHonored] = &[
     ("presence_penalty", null_or_zero, "0"),
     ("frequency_penalty", null_or_zero, "0"),
     ("repetition_penalty", null_or_one, "1"),
-    ("top_k", null, "null"),
-    ("min_p", null_or_zero, "0"),
     ("min_tokens", null_or_zero, "0"),
     ("ignore_eos", null_or_false, "false"),
     ("stop_token_ids", says_nothing, "an empty list"),
@@ -358,6 +358,8 @@ fn check_types(object: &Map<String, Value>) -> Result<(), RequestRefusal> {
     typed("reasoning_effort", Value::is_string, "a string")?;
     typed("chat_template_kwargs", Value::is_object, "an object")?;
     typed("seed", |v| v.is_i64() || v.is_u64(), "an integer")?;
+    typed("top_k", |v| v.is_i64() || v.is_u64(), "an integer")?;
+    typed("min_p", Value::is_number, "a number")?;
     thinking_enable(object)?;
     if let Some(usage) = object
         .get("stream_options")
@@ -442,6 +444,43 @@ pub(crate) fn token_cap(object: &Map<String, Value>) -> Result<Option<u32>, Requ
     let newer = read("max_completion_tokens")?;
     let older = read("max_tokens")?;
     Ok(newer.or(older))
+}
+
+/// The largest `top_k` `llama-server` takes as one: it reads a 32-bit signed
+/// integer (and any value up to 0 as every token, as vLLM's -1 and 0 are).
+pub(crate) const LOCAL_MAX_TOP_K: i64 = i32::MAX as i64;
+
+/// A caller's sampling members, held to what a local model's `llama-server`
+/// takes: the seed by [`local_seed`]; `top_k` and `min_p` by the shared type's
+/// ranges, and `top_k` within the 32 bits llama.cpp reads (a larger one would
+/// be truncated there, answered as another `top_k` than asked for).
+pub(crate) fn local_sampling(
+    seed: Option<&Value>,
+    top_k: Option<&Value>,
+    min_p: Option<&Value>,
+) -> Result<(), RequestRefusal> {
+    local_seed(seed)?;
+    if let Some(value) = top_k.filter(|v| !v.is_null()) {
+        let Some(read) = value.as_i64().and_then(contract::TopK::from_member) else {
+            return Err(RequestRefusal::invalid("top_k", contract::TOP_K_SHAPE));
+        };
+        if i64::from(read.get()) > LOCAL_MAX_TOP_K {
+            return Err(RequestRefusal::unsupported(
+                "top_k",
+                format!("a local model takes a top_k from -1 to {LOCAL_MAX_TOP_K}"),
+            ));
+        }
+    }
+    if let Some(value) = min_p.filter(|v| !v.is_null()) {
+        let read = value.as_f64().map(|m| m as f32);
+        if read.is_none() || protocol::check_sampling(None, None, read).is_err() {
+            return Err(RequestRefusal::invalid(
+                "min_p",
+                SubsetError::MinP.to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The largest seed `llama-server` takes as one: its seed is 32 bits, and
@@ -547,6 +586,7 @@ fn check_body(body: &Value, limit: usize, spends: bool) -> Result<(), RequestRef
         let kind = match refusal.error {
             SubsetError::Temperature
             | SubsetError::TopP
+            | SubsetError::MinP
             | SubsetError::ZeroMaxCompletionTokens
             | SubsetError::EmptyStop
             | SubsetError::EmptyMessages => RefusalKind::Invalid,
@@ -615,7 +655,8 @@ fn member_refused(body: &Value) -> String {
                 true
             }
             "max_completion_tokens" => reads::<Option<u32>>(value),
-            "temperature" | "top_p" => reads::<Option<f32>>(value),
+            "temperature" | "top_p" | "min_p" => reads::<Option<f32>>(value),
+            "top_k" => reads::<Option<contract::TopK>>(value),
             "seed" => reads::<Option<contract::Seed>>(value),
             "stream" => reads::<bool>(value),
             "add_generation_prompt" => reads::<Option<bool>>(value),
