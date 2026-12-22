@@ -4537,8 +4537,7 @@ fn space_window_is_named_after_its_space(cx: &mut TestAppContext) {
     // its notify schedules, rather than from inside `render` — is **not
     // testable at this pin**: `App::flush_effects` draws every dirty window
     // inside the same update under `test-support`, so both placements look
-    // identical from here, and the thing that would actually distinguish them
-    // (the AccessKit root label built in `a11y.begin_frame`) is crate-private.
+    // identical from here, the AccessKit root label included.
     // See `sync_window_title` for why the placement still matters in
     // production.
     let stores = stub_stores(cx, |s| {
