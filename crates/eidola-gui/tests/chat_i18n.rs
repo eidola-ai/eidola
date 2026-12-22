@@ -702,3 +702,33 @@ fn the_menus_over_a_conversation_are_readable(cx: &mut TestAppContext) {
         press(cx, window, "escape");
     }
 }
+
+#[gpui::test]
+fn find_and_its_results_are_readable(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "a kestrel, a kestrel")]);
+    let focus = view.read_with(cx, |v, _| v.focus_handle());
+    cx.update_window(window, |_, window, cx| {
+        focus.dispatch_action(&eidola_gui::actions::FindInSpace, window, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for key in ["k", "e", "s"] {
+        press(cx, window, key);
+    }
+    assert_readable(&a11y::tree(cx, window), &["1 of 2", "Close find"]);
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.toggle_find_overlay(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_readable(
+        &a11y::tree(cx, window),
+        &["Every result", "You: a kestrel, a kestrel"],
+    );
+    speak(cx, "fr");
+    assert_readable(
+        &a11y::tree(cx, window),
+        &["1 sur 2", "Tous les résultats", "Vous : a kestrel"],
+    );
+}
