@@ -18,22 +18,27 @@ A promotion may update a download link or publish a blog post without preparing 
 
 This is a development check. The comments are ordinary GitHub records and can be removed by someone with sufficient access. They are outside the signed release and offline client verification.
 
+## How the CI review runs
+
+The [review job](../../.github/workflows/promotion-review.yml) runs a checksum-pinned OpenCode CLI against an Eidola proxy. Its checkout is read-only, with full history and no persisted checkout credentials. A Linux namespace limits the reviewer to the checkout, system tools, disposable storage and a local relay. Only the relay sends the proxy credential. It accepts streaming Chat Completions requests for one model and never follows redirects. The ordinary Codex integration is independent. Local development and tests require neither OpenCode nor a provider account.
+
+The reviewer has 28 tool rounds, then a tool-free opportunity to finish within a hard request limit. The runner requires a successful inspection tool call and a final response. It can strip a JSON code fence. It never asks the model to change an incomplete verdict to pass validation. A separate job checks the format, range, section coverage and draft policy. Only the publisher can comment, and it has no checkout or proxy credential.
+
+An otherwise valid incomplete report gets a public warning and the publication check fails. Investigate its gaps before starting a fresh review. Material concerns in that report still count on reruns. A malformed report, wrong range, or missing final answer fails without a comment.
+
 ## One-time setup for repository administrators
 
-The [Codex Action](https://github.com/openai/codex-action#github-actions-oidc) uses a dedicated OpenAI API project service account with model access and API billing. The existing GitHub Codex connection needs no changes. Local development and tests do not require a model or credentials.
+1. Run a dedicated Eidola profile with a backend that supports streamed Chat Completions and tool use. For Tinfoil, point an OpenAI-compatible backend at the local verifying Tinfoil Proxy and keep the upstream credential there on the host. Expose just the review backend in Eidola and create a dedicated, revocable Eidola proxy key. Check the exact model ID in the proxy's `GET /v1/models` response.
+2. Keep [Eidola on loopback](../guide/tools-and-cli.md) behind a TLS reverse proxy reachable from GitHub-hosted runners. Allow `POST /v1/chat/completions`, forward the bearer header and stream responses without buffering or redirects. Allow request bodies up to 2 MiB and long responses. Limit usage and monitor spending on the host. Protect the proxy profile and logs as sensitive data.
+3. Create the [GitHub environment](https://github.com/eidola-ai/eidola/settings/environments) **promotion-review**. Under **Selected branches and tags**, add the branch pattern `refs/pull/*/merge`. Require a trusted reviewer and disable administrator bypass. A solo maintainer who initiates promotions must be able to approve their own runs. [GitHub matches the PR merge ref](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments#deployment-branches-and-tags), so selecting only `next` or `main` will block these jobs.
+4. Set the three values below **on the environment**. Keep the key out of repository and organization secrets. The review job needs no OpenAI federation, account or API key.
+5. Approve only **Review changes since GA** on a same-repository `next` → `main` promotion after checking the proposed workflow, scripts and head. The branch pattern also matches unrelated PRs, which could change their own workflow to request this environment. Decline those requests. Approval grants use of the key to the job and conveys no approval of the promotion.
+6. Verify the first report and require **Publish promotion review** on `main` once it has run. The `/promote` workflow runs from the default branch. Until the new guard reaches that branch, check the report and respond publicly to material concerns from all attempts before promoting.
 
-1. In OpenAI Platform, open **Organization settings → Security → Workload Identity Provider**. Follow the [GitHub federation guide](https://developers.openai.com/api/docs/guides/workload-identity-federation/github-actions). Create an OIDC provider with GitHub discovery, issuer `https://token.actions.githubusercontent.com` and audience `https://api.openai.com` (the Action default).
-2. Map it to the dedicated service account. Limit the mapping to model requests (`api.model.request`) and require **all** the following claims. The trailing wildcard covers the changing PR number. Keep write tokens disabled for fork PRs. The workflow additionally checks that the head repository is this one.
-3. Add the provider ID and service account ID to [GitHub Actions repository variables](https://github.com/eidola-ai/eidola/settings/variables/actions) as `OPENAI_IDENTITY_PROVIDER_ID` and `OPENAI_SERVICE_ACCOUNT_ID`. These are identifiers. Do not add an API key.
-4. Verify the first promotion's report and add **Publish promotion review** from GitHub Actions as a required check on `main` once it has run. The `/promote` command runs from the default branch, so its explicit report and acknowledgment checks take effect after the first promotion containing this change. For that first promotion, check the report and respond to material concerns manually before invoking `/promote`.
+| Environment setting | Kind | Example |
+| --- | --- | --- |
+| `EIDOLA_REVIEW_BASE_URL` | Variable | `https://review.example.org/v1` |
+| `EIDOLA_REVIEW_MODEL` | Variable | `kimi-k3-1-pro@tfreview` |
+| `EIDOLA_REVIEW_API_KEY` | Secret | Dedicated Eidola proxy key, without the `Bearer ` prefix |
 
-| Claim | Required value |
-| --- | --- |
-| `repository` | `eidola-ai/eidola` |
-| `repository_id` | `1113327111` |
-| `event_name` | `pull_request` |
-| `base_ref` | `main` |
-| `head_ref` | `next` |
-| `workflow_ref` | `eidola-ai/eidola/.github/workflows/promotion-review.yml@refs/pull/*` |
-
-Only the read-only review job can request a GitHub identity token. A separate job validates and formats the report, and a third job can publish a comment without a checkout. No model job has promotion or release credentials.
+Changes to the reviewer on PRs to `next` run a [Linux smoke test](../../.github/workflows/test-promotion-review.yml) with a simulated upstream, no environment and no paid requests.
