@@ -983,6 +983,23 @@ pub struct BalancesResult {
     pub terms_upcoming: Vec<UpcomingTerms>,
 }
 
+/// What an account has to accept ([`AppCore::account_terms`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountTerms {
+    /// The account service refuses conversions and purchases until the owner
+    /// accepts the current documents.
+    pub required: bool,
+    /// The versions required from a later date
+    /// ([`BalancesResult::terms_upcoming`]).
+    pub upcoming: Vec<UpcomingTerms>,
+}
+
+impl AccountTerms {
+    fn is_empty(&self) -> bool {
+        !self.required && self.upcoming.is_empty()
+    }
+}
+
 /// A document whose latest version the account can accept now and must have
 /// accepted by `required_at`.
 ///
@@ -2349,11 +2366,19 @@ const PROVISION_DISCOVER_INTERVAL: std::time::Duration = std::time::Duration::fr
 /// provisioner pass makes that read while the account is held, in place of
 /// what it would have sent. Held in memory only, so a restarted process learns
 /// it again from its first refusal or balance read.
+///
+/// Beside the hold, each account's entry keeps the upcoming versions its last
+/// balance read named, which hold nothing: together they are what
+/// [`AppCore::account_terms`] answers. The writes return whether that answer
+/// moved, decided under the one lock.
 #[derive(Default)]
 struct TermsHolds(std::sync::Mutex<std::collections::HashMap<String, TermsHold>>);
 
+#[derive(Default)]
 struct TermsHold {
     account_id: String,
+    /// Held while `terms.required`.
+    terms: AccountTerms,
     /// Pending issuances whose retry the gate refused: kept pending (the
     /// original may have been debited before the terms changed), and not
     /// asked for again until the hold ends.
@@ -2371,7 +2396,7 @@ impl TermsHolds {
     fn held(&self, backend: &str, account_id: &str) -> bool {
         self.map()
             .get(backend)
-            .is_some_and(|h| h.account_id == account_id)
+            .is_some_and(|h| h.account_id == account_id && h.terms.required)
     }
 
     /// Whether pending issuance `row` is one the gate refused while held.
@@ -2381,41 +2406,77 @@ impl TermsHolds {
             .is_some_and(|h| h.account_id == account_id && h.kept.contains(row))
     }
 
+    /// Apply `write` to `account_id`'s entry at `backend`; whether its terms
+    /// moved. An entry for another account is replaced, unless this one has
+    /// nothing to accept.
+    fn write(&self, backend: &str, account_id: &str, write: impl FnOnce(&mut TermsHold)) -> bool {
+        let mut map = self.map();
+        let before = map.remove(backend);
+        let (mut entry, other) = match before {
+            Some(h) if h.account_id == account_id => (h, None),
+            other => (
+                TermsHold {
+                    account_id: account_id.to_owned(),
+                    ..TermsHold::default()
+                },
+                other,
+            ),
+        };
+        let was = entry.terms.clone();
+        write(&mut entry);
+        let moved = entry.terms != was;
+        if !entry.terms.is_empty() {
+            map.insert(backend.to_owned(), entry);
+        } else if let Some(other) = other {
+            map.insert(backend.to_owned(), other);
+        }
+        moved
+    }
+
     /// Hold `account_id` at `backend`, keeping `row` if the gate refused its
-    /// retry. A hold for another account is replaced.
-    fn hold(&self, backend: &str, account_id: &str, row: Option<&str>) {
-        let mut map = self.map();
-        let hold = map.entry(backend.to_owned()).or_insert_with(|| TermsHold {
-            account_id: account_id.to_owned(),
-            kept: Default::default(),
-        });
-        if hold.account_id != account_id {
-            *hold = TermsHold {
-                account_id: account_id.to_owned(),
-                kept: Default::default(),
+    /// retry.
+    fn hold(&self, backend: &str, account_id: &str, row: Option<&str>) -> bool {
+        self.write(backend, account_id, |h| {
+            h.terms.required = true;
+            h.kept.extend(row.map(str::to_owned));
+        })
+    }
+
+    /// Take `account_id`'s standing from a balance read, which starts or ends
+    /// its hold.
+    fn read(&self, backend: &str, account_id: &str, balances: &BalancesResult) -> bool {
+        self.write(backend, account_id, |h| {
+            h.terms = AccountTerms {
+                required: !balances.terms_outstanding.is_empty(),
+                upcoming: balances.terms_upcoming.clone(),
             };
-        }
-        if let Some(row) = row {
-            hold.kept.insert(row.to_owned());
-        }
+            if !h.terms.required {
+                h.kept.clear();
+            }
+        })
     }
 
-    /// End `account_id`'s hold at `backend`.
-    fn release(&self, backend: &str, account_id: &str) {
-        let mut map = self.map();
-        if map.get(backend).is_some_and(|h| h.account_id == account_id) {
-            map.remove(backend);
-        }
+    /// `account_id` accepted the current terms: nothing is left to accept.
+    fn accepted(&self, backend: &str, account_id: &str) -> bool {
+        self.write(backend, account_id, |h| {
+            h.terms = AccountTerms::default();
+            h.kept.clear();
+        })
     }
 
-    /// Drop `backend`'s hold, whichever account it is for.
-    fn forget(&self, backend: &str) {
-        self.map().remove(backend);
+    /// Drop `backend`'s entry, whichever account it is for.
+    fn forget(&self, backend: &str) -> bool {
+        self.map().remove(backend).is_some()
     }
 
     /// The backends with a hold, sorted.
     fn backends(&self) -> Vec<String> {
-        let mut backends: Vec<String> = self.map().keys().cloned().collect();
+        let mut backends: Vec<String> = self
+            .map()
+            .iter()
+            .filter(|(_, h)| h.terms.required)
+            .map(|(backend, _)| backend.clone())
+            .collect();
         backends.sort();
         backends
     }
@@ -5317,7 +5378,7 @@ impl Inner {
             .await?;
         // Accepted as the owner was shown: what the gate refused may be asked
         // for again, and a newer requirement is learned from its next refusal.
-        self.terms_holds.release(backend, &id);
+        self.announce_terms(self.terms_holds.accepted(backend, &id));
         Ok(())
     }
 
@@ -5565,18 +5626,22 @@ impl Inner {
 
     /// The profile's account's balance. Its `terms_outstanding` is the
     /// account's standing with the terms gate, so every read also starts or
-    /// ends the account's [`TermsHolds`] entry.
+    /// ends the account's hold, and keeps what it names for
+    /// [`AppCore::account_terms`] ([`TermsHolds`]).
     async fn account_balances(&self, backend: &str) -> Result<BalancesResult, AppError> {
         let (id, secret) = self.require_credentials(backend).await?;
         let balances = self
             .account_balances_as(backend, &id, secret.expose())
             .await?;
-        if balances.terms_outstanding.is_empty() {
-            self.terms_holds.release(backend, id.as_str());
-        } else {
-            self.terms_holds.hold(backend, id.as_str(), None);
-        }
+        self.announce_terms(self.terms_holds.read(backend, &id, &balances));
         Ok(balances)
+    }
+
+    /// Emit [`Change::Terms`] when a [`TermsHolds`] write moved something.
+    pub(crate) fn announce_terms(&self, moved: bool) {
+        if moved {
+            self.bus.emit(Change::Terms);
+        }
     }
 
     /// While `backend`'s account is held by the terms gate, read its standing
@@ -5616,6 +5681,7 @@ impl Inner {
         if !self.link_account(backend, id, secret).await? {
             return Err(already());
         }
+        self.announce_terms(self.terms_holds.read(backend, id, &balances));
         Ok(balances)
     }
 
@@ -5984,8 +6050,11 @@ impl Inner {
                     }
                     IssuanceAttempt::Retry => Some(pending.id),
                 };
-                self.terms_holds
-                    .hold(pending.backend, pending.account_id, kept);
+                self.announce_terms(self.terms_holds.hold(
+                    pending.backend,
+                    pending.account_id,
+                    kept,
+                ));
                 return Err(error);
             }
         };
@@ -15456,6 +15525,16 @@ impl AppCore {
         });
     }
 
+    /// **Test-only seam.** Learn what `backend`'s account has to accept as a
+    /// balance read answered with `balances` does.
+    #[cfg(feature = "test-support")]
+    pub fn test_learn_terms(&self, backend: &str, balances: &BalancesResult) {
+        let account = self.inner.mirrored_account(backend).account_id;
+        let account = account.expect("an account is linked");
+        let moved = self.inner.terms_holds.read(backend, &account, balances);
+        self.inner.announce_terms(moved);
+    }
+
     /// **Test-only seam.** One provisioner pass, now, rather than at the next
     /// random look.
     #[cfg(feature = "test-support")]
@@ -15688,6 +15767,23 @@ impl AppCore {
     /// conversions there wait until the owner accepts the current terms.
     pub fn terms_required_backends(&self) -> Vec<String> {
         self.inner.terms_holds.backends()
+    }
+
+    /// What each Eidola backend's linked account has to accept, as this
+    /// process last learned it from any balance read or refused issuance; a
+    /// backend with nothing to accept is absent. A local read that sends
+    /// nothing. [`Change::Terms`] announces that it moved.
+    pub fn account_terms(&self) -> std::collections::BTreeMap<String, AccountTerms> {
+        self.inner
+            .terms_holds
+            .map()
+            .iter()
+            .filter(|(backend, h)| {
+                let linked = self.inner.mirrored_account(backend).account_id;
+                linked.as_deref() == Some(h.account_id.as_str())
+            })
+            .map(|(backend, h)| (backend.clone(), h.terms.clone()))
+            .collect()
     }
 
     pub async fn account_balances(&self, backend: &str) -> Result<BalancesResult, AppError> {

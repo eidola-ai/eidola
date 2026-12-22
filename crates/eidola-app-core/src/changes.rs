@@ -132,6 +132,11 @@ pub enum Change {
     /// Subscribers re-read `AppCore::tor_status`. Not a durable write: like
     /// a download's progress, it announces state the core holds in memory.
     Tor,
+    /// What an account has to accept moved. Subscribers re-read
+    /// `AppCore::account_terms`, a local read. Not a durable write, and apart
+    /// from [`Change::Account`] because that is answered by asking the
+    /// account service, and this is emitted by reads the provisioner times.
+    Terms,
 }
 
 /// Identifies a single conversation space.  String form matches the UUIDs

@@ -20482,22 +20482,26 @@ fn the_library_terms_notice_opens_the_account_it_is_about(cx: &mut TestAppContex
             .read_with(cx, |b, _| b.get("gw-b").is_some())
     });
     cx.update(|cx| eidola_gui::install_windows_for_test(&stores, Vec::new(), cx));
-    stores.account.update(cx, |s, cx| {
-        s.set_balances(
-            "gw-b",
-            BalancesResult {
-                available: 1,
-                pools: Vec::new(),
-                terms_outstanding: Vec::new(),
-                terms_upcoming: vec![eidola_app_core::UpcomingTerms {
-                    document: "terms_of_service".into(),
-                    version: 5,
-                    required_at: 0,
-                }],
-            },
-            cx,
-        )
-    });
+    let mut changes = core.subscribe_changes();
+    core.test_learn_terms(
+        "gw-b",
+        &BalancesResult {
+            available: 1,
+            pools: Vec::new(),
+            terms_outstanding: Vec::new(),
+            terms_upcoming: vec![eidola_app_core::UpcomingTerms {
+                document: "terms_of_service".into(),
+                version: 5,
+                required_at: 0,
+            }],
+        },
+    );
+    let told = changes
+        .try_recv()
+        .expect("the core tells its windows")
+        .change;
+    assert_eq!(told, Change::Terms);
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(told), cx));
 
     cx.update(|cx| cx.dispatch_action(&eidola_gui::actions::OpenLibrary));
     let_requests_land(cx);
@@ -20505,8 +20509,15 @@ fn the_library_terms_notice_opens_the_account_it_is_about(cx: &mut TestAppContex
     assert_eq!(
         (seeded.hits(), gw_a.hits(), gw_b.hits()),
         (0, 0, 0),
-        "opening the Library asks no gateway anything"
+        "neither what a background read learned nor opening the Library asks a gateway anything"
     );
+    // Knowing it is not having read the account: the next change there, a
+    // background conversion's, is no reason to ask either.
+    cx.update(|cx| {
+        stores::dispatch_change_for_test(&stores, Some(Change::Account("gw-b".into())), cx)
+    });
+    let_requests_land(cx);
+    assert_eq!(gw_b.hits(), 0);
 
     let review = |cx: &mut TestAppContext| {
         let id = library.window_id().as_u64();
@@ -20528,7 +20539,7 @@ fn the_library_terms_notice_opens_the_account_it_is_about(cx: &mut TestAppContex
         .expect("Settings opened");
     stores.account.read_with(cx, |s, _| {
         assert!(!s.has_read_for_test("eidola") && !s.has_read_for_test("gw-a"));
-        assert!(s.balances("gw-b").is_stale(), "gw-b is read as shown");
+        assert!(s.balances("gw-b").is_loading(), "gw-b is read as shown");
     });
     draw_frame(cx, settings);
     let shown = probe::window_entries(settings.window_id().as_u64());
@@ -20538,17 +20549,25 @@ fn the_library_terms_notice_opens_the_account_it_is_about(cx: &mut TestAppContex
             .any(|(n, e)| n == "settings/content" && e.label.as_ref() == "Account settings"),
         "on the Account pane"
     );
-    assert!(
-        shown
-            .iter()
-            .any(|(n, _)| n == "settings/account/terms/upcoming"),
-        "at gw-b, whose account the notice is about"
-    );
 
     review(cx);
     assert_eq!(cx.windows().len(), 2, "the same Settings window");
     let_requests_land(cx);
     assert_eq!((seeded.hits(), gw_a.hits()), (0, 0));
+
+    core.runtime()
+        .block_on(core.reset_account("gw-b"))
+        .expect("reset");
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Terms), cx));
+    let id = library.window_id().as_u64();
+    probe::clear_window(id);
+    draw_frame(cx, library);
+    assert!(
+        !probe::window_entries(id)
+            .iter()
+            .any(|(n, _)| n.starts_with("library/terms")),
+        "the account it was about is gone"
+    );
 }
 
 /// Which gateways each pane has read: (Account, Wallet).

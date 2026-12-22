@@ -912,7 +912,11 @@ fn register_library(s: &mut Snapshots) {
                 ))
             });
             stores.account.update(cx, |s, cx| {
-                s.set_balances("eidola", balances_with_upcoming_terms(), cx)
+                let terms = eidola_app_core::AccountTerms {
+                    required: false,
+                    upcoming: balances_with_upcoming_terms().terms_upcoming,
+                };
+                s.set_account_terms_for_test("eidola", terms, cx)
             });
             cx.new(|cx| LibraryView::new(stores, window, cx))
         },

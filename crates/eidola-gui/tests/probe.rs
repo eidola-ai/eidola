@@ -1141,6 +1141,26 @@ fn upcoming_terms_are_a_note_with_the_date_and_the_same_control(cx: &mut TestApp
         "over one control"
     );
 
+    // Named by a background read, whose documents nothing has asked for: the
+    // note stands alone, and offers nothing to agree to.
+    account.update(cx, |s, cx| {
+        s.set_balances(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            balances_with_terms(&[], &[("terms_of_service", 5, "2027-01-15")]),
+            cx,
+        );
+        s.set_terms_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            eidola_gui::loadable::Loadable::NotLoaded,
+            cx,
+        );
+    });
+    let entries = fresh_entries(cx, window);
+    let shown = |name: &str| entries.iter().any(|(n, _)| n == name);
+    assert!(shown("settings/account/terms/upcoming"));
+    assert!(!shown("settings/account/terms/loading"));
+    assert!(!shown("settings/account/terms/accept"));
+
     probe::set_probes_enabled(false);
 }
 
@@ -1167,7 +1187,11 @@ fn the_library_says_when_there_are_terms_to_accept(cx: &mut TestAppContext) {
         cx.new(|cx| LibraryView::new(stores, window, cx))
     });
     let mut read = |backend: &str, balances: BalancesResult| {
-        account.update(cx, |s, cx| s.set_balances(backend, balances, cx));
+        let terms = eidola_app_core::AccountTerms {
+            required: !balances.terms_outstanding.is_empty(),
+            upcoming: balances.terms_upcoming,
+        };
+        account.update(cx, |s, cx| s.set_account_terms_for_test(backend, terms, cx));
         fresh_entries(cx, window)
     };
     let silent = |entries: &[(String, probe::ProbeEntry)]| {

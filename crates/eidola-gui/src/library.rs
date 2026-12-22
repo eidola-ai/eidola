@@ -154,22 +154,22 @@ impl LibraryView {
     /// The first enabled gateway whose account has terms to accept, and what
     /// to say of it; one already refused over them comes first.
     ///
-    /// Read from the balance the app last had a reason to read. This window
-    /// asks the account service nothing, so opening it says nothing about
-    /// when the reader is here.
+    /// Read from what app-core last learned from any balance read, its own
+    /// background ones included. This window asks the account service
+    /// nothing, so opening it says nothing about when the reader is here.
     fn terms_to_accept(&self, cx: &gpui::App) -> Option<(String, SharedString)> {
         let account = self.stores.account.read(cx);
         let gateways = self.stores.backends.read(cx).enabled_gateways();
-        let read = || {
+        let known = || {
             gateways
                 .iter()
-                .filter_map(|b| Some((&b.id, account.balances(&b.id).value()?)))
+                .filter_map(|b| Some((&b.id, account.account_terms(&b.id)?)))
         };
-        if let Some((id, _)) = read().find(|(_, b)| !b.terms_outstanding.is_empty()) {
+        if let Some((id, _)) = known().find(|(_, t)| t.required) {
             return Some((id.clone(), msg::library_terms_outstanding(cx)));
         }
-        read().find_map(|(id, b)| {
-            let first = b.terms_upcoming.iter().min_by_key(|t| t.required_at)?;
+        known().find_map(|(id, t)| {
+            let first = t.upcoming.iter().min_by_key(|t| t.required_at)?;
             let notice = msg::library_terms_upcoming(cx, first.required_date());
             Some((id.clone(), notice))
         })
@@ -904,7 +904,7 @@ impl Render for LibraryView {
 
         // Terms to accept, in the page's own quiet colors: it is not about
         // the listing, and nothing here waits on it. It leads to the Account
-        // pane and goes once a balance read names nothing to accept.
+        // pane and goes once there is nothing left to accept.
         if let Some((gateway, notice)) = self.terms_to_accept(cx) {
             let review = msg::library_terms_review(cx);
             root = root.child(
