@@ -738,6 +738,13 @@ fn dispatch_change(stores: &Stores, change: Change, origin: ChangeOrigin, seq: u
         Change::Tor => {
             stores.network.update(cx, |s, cx| s.refresh_tor(cx));
         }
+        // What an account has to accept moved: a local read, never one of
+        // the account service.
+        Change::Terms => {
+            stores
+                .account
+                .update(cx, |s, cx| s.refresh_account_terms(cx));
+        }
     }
 }
 
@@ -748,10 +755,13 @@ fn refresh_everything(stores: &Stores, cx: &mut App) {
     stores.backends.update(cx, |s, cx| s.refresh(cx));
     stores.models.update(cx, |s, cx| s.refresh(cx));
     stores.local_models.update(cx, |s, cx| s.refresh(cx));
-    // Not the account store: its reads go to the gateways, and a lag is no
-    // gateway's event — reading every gateway's balance at once would line
-    // their accounts up. A surface showing one reads it when it is shown,
-    // and offers its own Refresh. The wallets are local reads.
+    // Of the account store, only its local read. The rest go to the gateways,
+    // and a lag is no gateway's event — reading every gateway's balance at
+    // once would line their accounts up. A surface showing one reads it when
+    // it is shown, and offers its own Refresh. The wallets are local reads.
+    stores
+        .account
+        .update(cx, |s, cx| s.refresh_account_terms(cx));
     stores.wallet.update(cx, |s, cx| s.refresh_all(cx));
     // The index *and* the live conversations. A store refresh re-reads only
     // the Library listing, so before this a lag that swallowed a rename left

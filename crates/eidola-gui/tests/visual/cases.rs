@@ -871,6 +871,20 @@ fn library_stores(cx: &mut App) -> Stores {
     })
 }
 
+/// A balance read naming a terms version required from a later day.
+fn balances_with_upcoming_terms() -> BalancesResult {
+    BalancesResult {
+        available: 4_200_000,
+        pools: Vec::new(),
+        terms_outstanding: Vec::new(),
+        terms_upcoming: vec![eidola_app_core::UpcomingTerms {
+            document: "terms_of_service".into(),
+            version: 5,
+            required_at: eidola_app_core::iso_to_ms("2027-01-15T12:00:00Z").unwrap(),
+        }],
+    }
+}
+
 fn register_library(s: &mut Snapshots) {
     s.add("library_empty", size(px(520.), px(620.)), |window, cx| {
         let stores = stub_stores(cx, |_| {});
@@ -883,6 +897,28 @@ fn register_library(s: &mut Snapshots) {
         |window, cx| {
             let core = library_stores(cx);
             cx.new(|cx| LibraryView::new(core, window, cx))
+        },
+    );
+
+    // Terms the account will have to accept, under the heading.
+    s.add(
+        "library_terms_upcoming",
+        size(px(520.), px(620.)),
+        |window, cx| {
+            let stores = library_stores(cx);
+            stores.backends.update(cx, |s, _| {
+                s.set_state_for_test(eidola_gui::loadable::Loadable::loaded(
+                    settings_backends_fixture(),
+                ))
+            });
+            stores.account.update(cx, |s, cx| {
+                let terms = eidola_app_core::AccountTerms {
+                    required: false,
+                    upcoming: balances_with_upcoming_terms().terms_upcoming,
+                };
+                s.set_account_terms_for_test("eidola", terms, cx)
+            });
+            cx.new(|cx| LibraryView::new(stores, window, cx))
         },
     );
 
@@ -922,6 +958,7 @@ fn settings_stores(cx: &mut App) -> Stores {
                 },
             ],
             terms_outstanding: Vec::new(),
+            terms_upcoming: Vec::new(),
         });
         s.prices = vec![
             PriceInfo {
@@ -1087,6 +1124,7 @@ fn settings_backends_stores(cx: &mut App) -> Stores {
                 expires_at: Some(eidola_app_core::now_ms() + 23 * 24 * 60 * 60 * 1000),
             }],
             terms_outstanding: Vec::new(),
+            terms_upcoming: Vec::new(),
         });
         s.prices = vec![
             PriceInfo {
@@ -1527,6 +1565,35 @@ fn register_settings(s: &mut Snapshots) {
         view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
         view
     });
+
+    // Terms not required yet: the note, the documents and the control.
+    s.add(
+        "settings_account_terms_upcoming",
+        settings_size,
+        |window, cx| {
+            let stores = settings_stores(cx);
+            stores.account.update(cx, |s, cx| {
+                s.set_balances("eidola", balances_with_upcoming_terms(), cx);
+                let document = |document: &str, version| eidola_app_core::TermsDocument {
+                    document: document.into(),
+                    version,
+                    url: "https://example.invalid/".into(),
+                    sha256: "c".repeat(64),
+                };
+                s.set_terms_for_test(
+                    "eidola",
+                    eidola_gui::loadable::Loadable::loaded(vec![
+                        document("terms_of_service", 5),
+                        document("privacy_policy", 3),
+                    ]),
+                    cx,
+                );
+            });
+            let view = cx.new(|cx| SettingsView::new(stores, window, cx));
+            view.update(cx, |v, cx| v.select(SettingsPane::Account, cx));
+            view
+        },
+    );
 
     // Wallet pane: the four lifecycle states in one honest listing.
     s.add("settings_wallet", settings_size, |window, cx| {

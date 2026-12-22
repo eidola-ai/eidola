@@ -33,6 +33,7 @@ use gpui_component::{
     v_flex,
 };
 
+use crate::loadable::Loadable;
 use crate::plans::{self, format_credits};
 use crate::probe::Probe as _;
 use crate::stores::{AccountStore, BackendsStore, ConfigStore};
@@ -207,6 +208,17 @@ impl AccountView {
     /// Choose the gateway whose account the page shows.
     pub fn select_gateway(&mut self, id: &str, cx: &mut Context<Self>) {
         let step = self.selection.choose(id, self.backends.read(cx));
+        self.take_step(step, cx);
+        cx.notify();
+    }
+
+    /// Choose the gateway for a pane about to be shown. A hidden pane reads
+    /// nothing here: being shown reads the gateway chosen, and only that one.
+    pub fn show_gateway(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut step = self.selection.choose(id, self.backends.read(cx));
+        if !self.selection.is_active() {
+            step.read = None;
+        }
         self.take_step(step, cx);
         cx.notify();
     }
@@ -548,7 +560,7 @@ impl Render for AccountView {
         let subscription_loading = account.subscription(&backend).is_loading();
         // The documents a terms notice shows and then submits, and the
         // acceptance in flight or refused.
-        let terms_documents = account.terms(&backend).value().cloned();
+        let terms_documents = account.terms(&backend).clone();
         let terms_error = account
             .terms(&backend)
             .error()
@@ -837,10 +849,11 @@ impl Render for AccountView {
                     }
                     col = col.child(row);
                 }
-                if !b.terms_outstanding.is_empty() {
+                if !b.terms_outstanding.is_empty() || !b.terms_upcoming.is_empty() {
                     col = col.child(terms_notice(
                         &backend,
-                        terms_documents.clone(),
+                        b,
+                        &terms_documents,
                         terms_error.clone(),
                         accepting,
                         acceptance_error.clone(),
@@ -1339,14 +1352,34 @@ fn section_header(label: &str, cx: &gpui::App) -> impl IntoElement {
         .child(SharedString::from(label.to_string()))
 }
 
-/// The notice under the balance when the account has not accepted the
-/// current version of a required document: what it means, the documents
-/// (read for this notice, shown before anything is agreed), and the control
-/// that records acceptance of exactly those. Pinned to English with the rest
-/// of the pane until its extraction.
+/// A terms document's published title.
+fn terms_document_name(document: &str, tag: &str) -> SharedString {
+    use crate::i18n::msg_in;
+    match document {
+        "terms_of_service" => msg_in::onboarding_link_terms_of_service(tag),
+        "privacy_policy" => msg_in::onboarding_link_privacy_policy(tag),
+        other => SharedString::from(other.replace('_', " ")),
+    }
+}
+
+/// A terms document's name as an element id.
+fn terms_document_slug(document: &str) -> String {
+    document
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// The notice under the balance when `balances` names documents to accept:
+/// an alert while the account is refused over them, and a quiet note with the
+/// date each is required from while it is not yet. Then the documents (read
+/// for this notice, shown before anything is agreed), and the control that
+/// records acceptance of exactly those. Pinned to English with the rest of
+/// the pane until its extraction.
 fn terms_notice(
     backend: &str,
-    documents: Option<Vec<eidola_app_core::TermsDocument>>,
+    balances: &eidola_app_core::BalancesResult,
+    documents: &Loadable<Vec<eidola_app_core::TermsDocument>>,
     documents_error: Option<String>,
     accepting: bool,
     acceptance_error: Option<String>,
@@ -1355,27 +1388,55 @@ fn terms_notice(
     use crate::i18n::msg_in;
     let tag = crate::i18n::SOURCE_LOCALE;
     let theme = cx.theme();
-    let notice = msg_in::account_terms_outstanding(tag);
-    let mut col = v_flex().id("account-terms").pt_2().gap_2().child(
-        div()
-            .id("account-terms-notice")
-            .probe("settings/account/terms", gpui::Role::Alert, notice.clone())
-            .child(notice),
-    );
-    match documents.as_deref() {
+    let mut col = v_flex().id("account-terms").pt_2().gap_2();
+    if !balances.terms_outstanding.is_empty() {
+        let notice = msg_in::account_terms_outstanding(tag);
+        col = col.child(
+            div()
+                .id("account-terms-notice")
+                .probe("settings/account/terms", gpui::Role::Alert, notice.clone())
+                .child(notice),
+        );
+    }
+    if !balances.terms_upcoming.is_empty() {
+        let notice = msg_in::account_terms_upcoming(tag);
+        col = col.child(
+            div()
+                .id("account-terms-upcoming")
+                .probe(
+                    "settings/account/terms/upcoming",
+                    gpui::Role::Label,
+                    notice.clone(),
+                )
+                .text_color(theme.muted_foreground)
+                .child(notice),
+        );
+        for terms in &balances.terms_upcoming {
+            let line = msg_in::account_terms_upcoming_document(
+                tag,
+                terms_document_name(&terms.document, tag).to_string(),
+                terms.version,
+                terms.required_date(),
+            );
+            let slug = terms_document_slug(&terms.document);
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("account-terms-upcoming-{slug}")))
+                    .probe(
+                        SharedString::from(format!("settings/account/terms/upcoming/{slug}")),
+                        gpui::Role::Label,
+                        line.clone(),
+                    )
+                    .child(line),
+            );
+        }
+    }
+    match documents.value() {
         Some(docs) => {
             for doc in docs {
-                let name = match doc.document.as_str() {
-                    "terms_of_service" => msg_in::onboarding_link_terms_of_service(tag),
-                    "privacy_policy" => msg_in::onboarding_link_privacy_policy(tag),
-                    other => SharedString::from(other.replace('_', " ")),
-                };
+                let name = terms_document_name(&doc.document, tag);
                 let label = msg_in::onboarding_document_version(tag, name.to_string(), doc.version);
-                let slug: String = doc
-                    .document
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                    .collect();
+                let slug = terms_document_slug(&doc.document);
                 let url = SharedString::from(doc.url.clone());
                 col = col.child(
                     div()
@@ -1393,6 +1454,9 @@ fn terms_notice(
                 );
             }
         }
+        // Not being read either: the version was named by a background read,
+        // and the Refresh above reads the documents.
+        None if !documents.is_loading() => {}
         None => {
             let loading = msg_in::account_terms_loading(tag);
             col = col.child(
@@ -1413,7 +1477,7 @@ fn terms_notice(
     }
     // The sentence affirmed is the control's label and accessible name, and
     // the control exists only once the documents it agrees to are on screen.
-    if let Some(presented) = documents.filter(|d| !d.is_empty()) {
+    if let Some(presented) = documents.value().filter(|d| !d.is_empty()).cloned() {
         let consent = msg_in::onboarding_consent_agree(tag);
         let backend = backend.to_owned();
         col = col.child(

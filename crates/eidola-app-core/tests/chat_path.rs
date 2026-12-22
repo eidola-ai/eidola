@@ -21501,3 +21501,121 @@ fn an_idle_held_account_learns_of_acceptance_elsewhere() {
         assert_eq!(mock.issuance_requests(), 0);
     });
 }
+
+/// **A version that is not required yet is notice, and nothing else.** The
+/// balance read names it with its date, and nothing holds: a request the
+/// wallet cannot pay converts and is answered, and a provisioner pass issues.
+/// Accepting early clears the notice.
+#[test]
+fn upcoming_terms_are_named_and_hold_nothing() {
+    run(|| {
+        let (mock, core, _dir) = setup(mid_epoch());
+        with_account(&core);
+        mock.issuance_knobs().announce_terms(true);
+        let balances = || {
+            core.runtime()
+                .block_on(core.account_balances("eidola"))
+                .expect("balances")
+        };
+
+        let read = balances();
+        assert!(read.terms_outstanding.is_empty());
+        assert_eq!(
+            read.terms_upcoming,
+            [eidola_app_core::UpcomingTerms {
+                document: "terms_of_service".into(),
+                version: 2,
+                required_at: eidola_app_core::iso_to_ms(chat_harness::TERMS_REQUIRED_AT).unwrap(),
+            }]
+        );
+        assert_eq!(read.terms_upcoming[0].required_date(), "2027-01-15");
+        assert!(core.terms_required_backends().is_empty());
+
+        core.runtime()
+            .block_on(core.chat("convert".into(), MODEL.into(), None))
+            .expect("the conversion is not refused");
+        let converted = mock.issuance_requests();
+        assert!(converted >= 1, "the turn converted");
+        let outcome = provision(&core);
+        assert!(
+            matches!(outcome, ProvisionOutcome::Issued { .. }),
+            "the provisioner goes on issuing, got {outcome:?}"
+        );
+        assert!(mock.issuance_requests() > converted);
+        assert!(core.terms_required_backends().is_empty());
+
+        accept_current_terms(&core);
+        assert_eq!(mock.terms_accepts(), 1);
+        assert!(balances().terms_upcoming.is_empty());
+    });
+}
+
+/// **What any balance read learns of the terms is kept for the owner's
+/// surfaces, and told once.** A provisioner pass reads the balance before it
+/// issues, so an account whose owner opens no account surface is still known
+/// to have a version to accept. `Change::Terms` is emitted only when the
+/// answer moves; accepting and unlinking the account clear it.
+#[test]
+fn a_provisioner_pass_learns_of_upcoming_terms() {
+    run(|| {
+        let (mock, core, _dir) = setup(mid_epoch());
+        spend_from_a_small_credential(&core, 100_000);
+        assert!(core.account_terms().is_empty());
+
+        mock.issuance_knobs().announce_terms(true);
+        let mut rx = core.subscribe_changes();
+        let told = |rx: &mut _| drain(rx).iter().filter(|c| **c == Change::Terms).count();
+        let outcome = provision(&core);
+        assert!(
+            matches!(outcome, ProvisionOutcome::Issued { .. }),
+            "got {outcome:?}"
+        );
+        assert_eq!(told(&mut rx), 1);
+        let terms = core.account_terms();
+        assert!(!terms["eidola"].required);
+        assert_eq!(terms["eidola"].upcoming.len(), 1);
+        assert_eq!(terms["eidola"].upcoming[0].version, 2);
+
+        let read = || {
+            core.runtime()
+                .block_on(core.account_balances("eidola"))
+                .expect("balances")
+        };
+        let requests = mock.account_service_requests();
+        assert_eq!(core.account_terms(), terms);
+        assert_eq!(mock.account_service_requests(), requests, "a local answer");
+        read();
+        assert_eq!(told(&mut rx), 0, "the same answer again");
+
+        accept_current_terms(&core);
+        assert!(core.account_terms().is_empty(), "with no balance read");
+        assert_eq!(told(&mut rx), 1);
+
+        mock.issuance_knobs().announce_terms(true);
+        read();
+        assert_eq!(core.account_terms(), terms);
+        assert_eq!(told(&mut rx), 1);
+        core.runtime()
+            .block_on(core.reset_account("eidola"))
+            .expect("reset");
+        assert!(core.account_terms().is_empty());
+        assert_eq!(told(&mut rx), 1);
+    });
+}
+
+/// A refusal at the terms gate is told too, with no balance read behind it.
+#[test]
+fn a_refused_issuance_says_terms_are_required() {
+    run(|| {
+        let (mock, core, _dir) = setup(mid_epoch());
+        with_account(&core);
+        mock.issuance_knobs().require_terms(true);
+        let mut rx = core.subscribe_changes();
+        core.runtime()
+            .block_on(core.account_allocate("eidola", 100_000))
+            .expect_err("refused at the gate");
+        assert!(core.account_terms()["eidola"].required);
+        let told = drain(&mut rx);
+        assert_eq!(told.iter().filter(|c| **c == Change::Terms).count(), 1);
+    });
+}

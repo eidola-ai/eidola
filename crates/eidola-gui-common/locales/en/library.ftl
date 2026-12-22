@@ -17,3 +17,13 @@ library-row-parent-open = Open { $parent }, the conversation this was delegated 
 # Stands in for the parent's name where that conversation has never been named.
 # A noun phrase, because it is composed into the two messages above.
 library-row-parent-untitled = an untitled conversation
+
+# A quiet strip under the Library's heading when the account has a new version
+# of the Terms of Service or Privacy Policy to accept. The first is shown while
+# nothing is refused yet, the second once conversions and purchases are.
+# TRANSLATORS: $date is an ISO date (2027-01-15) and stays as written.
+library-terms-upcoming = The { -fixed-terms-of-service } or { -fixed-privacy-policy } changed. Accept the new version before { $date } to keep converting and buying credits.
+library-terms-outstanding = The { -fixed-terms-of-service } or { -fixed-privacy-policy } changed. No more credits can be converted or bought until you accept the new version.
+# The strip's one control, which opens the pane it names.
+# TRANSLATORS: "Settings ▸ Account" stays as written in every locale.
+library-terms-review = Review in Settings ▸ Account

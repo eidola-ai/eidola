@@ -1603,6 +1603,7 @@ fn settings_account_pane_reachable_at_top_level(cx: &mut TestAppContext) {
             available: 5_000_000,
             pools: Vec::new(),
             terms_outstanding: Vec::new(),
+            terms_upcoming: Vec::new(),
         });
     });
     let (_w, view) = open_view(cx, |window, cx| {
@@ -2185,6 +2186,7 @@ fn onboarding_linking_another_account_clears_the_checkout_it_started(cx: &mut Te
                 available: 1_000_000,
                 pools: Vec::new(),
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             }),
             cx,
         )
@@ -3158,6 +3160,7 @@ fn stub_stores_with_config(cx: &mut TestAppContext) -> Stores {
             available: 5_000_000,
             pools: Vec::new(),
             terms_outstanding: Vec::new(),
+            terms_upcoming: Vec::new(),
         });
     })
 }
@@ -8544,6 +8547,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
                 available: 1,
                 pools: Vec::new(),
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             }),
             cx,
         )
@@ -8560,6 +8564,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
                 available: 1_250,
                 pools: Vec::new(),
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             }),
             cx,
         )
@@ -20450,6 +20455,119 @@ fn settings_over_counted_gateways(
         cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
     });
     (stores, backing, window, view, gateways)
+}
+
+/// **The Library's terms notice asks nothing, and leads to the account it is
+/// about.** Opening the Library over linked accounts sends no gateway
+/// anything. Its notice opens Settings on the Account pane at that gateway,
+/// which reads that gateway as any showing of the pane does, and no other;
+/// pressed again it raises the same window.
+#[gpui::test]
+fn the_library_terms_notice_opens_the_account_it_is_about(cx: &mut TestAppContext) {
+    use eidola_gui::probe;
+
+    cx.executor().allow_parking();
+    let _probes = probes_on();
+    let (core, dir, [seeded, gw_a, gw_b]) = three_counted_gateways();
+    let stores = cx.update(|cx| {
+        gpui_component::init(cx);
+        eidola_gui::theme::install(cx);
+        Stores::for_test(core.clone(), cx)
+    });
+    let _backing = Backing::with_app(core.clone(), dir, cx);
+    stores.backends.update(cx, |s, cx| s.refresh(cx));
+    wait_until(cx, "the registry is read", |cx| {
+        stores
+            .backends
+            .read_with(cx, |b, _| b.get("gw-b").is_some())
+    });
+    cx.update(|cx| eidola_gui::install_windows_for_test(&stores, Vec::new(), cx));
+    let mut changes = core.subscribe_changes();
+    core.test_learn_terms(
+        "gw-b",
+        &BalancesResult {
+            available: 1,
+            pools: Vec::new(),
+            terms_outstanding: Vec::new(),
+            terms_upcoming: vec![eidola_app_core::UpcomingTerms {
+                document: "terms_of_service".into(),
+                version: 5,
+                required_at: 0,
+            }],
+        },
+    );
+    let told = changes
+        .try_recv()
+        .expect("the core tells its windows")
+        .change;
+    assert_eq!(told, Change::Terms);
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(told), cx));
+
+    cx.update(|cx| cx.dispatch_action(&eidola_gui::actions::OpenLibrary));
+    let_requests_land(cx);
+    let library = cx.windows()[0];
+    assert_eq!(
+        (seeded.hits(), gw_a.hits(), gw_b.hits()),
+        (0, 0, 0),
+        "neither what a background read learned nor opening the Library asks a gateway anything"
+    );
+    // Knowing it is not having read the account: the next change there, a
+    // background conversion's, is no reason to ask either.
+    cx.update(|cx| {
+        stores::dispatch_change_for_test(&stores, Some(Change::Account("gw-b".into())), cx)
+    });
+    let_requests_land(cx);
+    assert_eq!(gw_b.hits(), 0);
+
+    let review = |cx: &mut TestAppContext| {
+        let id = library.window_id().as_u64();
+        probe::clear_window(id);
+        draw_frame(cx, library);
+        let (_, control) = probe::window_entries(id)
+            .into_iter()
+            .find(|(n, _)| n == "library/terms/review")
+            .expect("the notice is painted");
+        let mut vcx = VisualTestContext::from_window(library, cx);
+        vcx.simulate_click(control.bounds.center(), Modifiers::default());
+        vcx.run_until_parked();
+    };
+    review(cx);
+    let settings = cx
+        .windows()
+        .into_iter()
+        .find(|w| *w != library)
+        .expect("Settings opened");
+    stores.account.read_with(cx, |s, _| {
+        assert!(!s.has_read_for_test("eidola") && !s.has_read_for_test("gw-a"));
+        assert!(s.balances("gw-b").is_loading(), "gw-b is read as shown");
+    });
+    draw_frame(cx, settings);
+    let shown = probe::window_entries(settings.window_id().as_u64());
+    assert!(
+        shown
+            .iter()
+            .any(|(n, e)| n == "settings/content" && e.label.as_ref() == "Account settings"),
+        "on the Account pane"
+    );
+
+    review(cx);
+    assert_eq!(cx.windows().len(), 2, "the same Settings window");
+    let_requests_land(cx);
+    assert_eq!((seeded.hits(), gw_a.hits()), (0, 0));
+
+    core.runtime()
+        .block_on(core.reset_account("gw-b"))
+        .expect("reset");
+    cx.update(|cx| stores::dispatch_change_for_test(&stores, Some(Change::Terms), cx));
+    let id = library.window_id().as_u64();
+    probe::clear_window(id);
+    draw_frame(cx, library);
+    assert!(
+        !probe::window_entries(id)
+            .iter()
+            .any(|(n, _)| n.starts_with("library/terms")),
+        "the account it was about is gone"
+    );
 }
 
 /// Which gateways each pane has read: (Account, Wallet).

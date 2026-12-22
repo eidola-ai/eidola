@@ -18,14 +18,14 @@
 //!   checkout poll dies with its window). The durable write still happens
 //!   core-side and the bus still emits.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use eidola_app_core::config;
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
-    AccountCreateResult, AppCore, BalancesResult, CheckoutMint, PortalMint, PriceInfo,
-    SubscriptionInfo, TermsAcceptance, TermsDocument,
+    AccountCreateResult, AccountTerms, AppCore, BalancesResult, CheckoutMint, PortalMint,
+    PriceInfo, SubscriptionInfo, TermsAcceptance, TermsDocument, UpcomingTerms,
 };
 use gpui::{Context, Task};
 use tokio::sync::oneshot;
@@ -40,6 +40,11 @@ pub struct AccountStore {
     /// surface that has moved on to another gateway can never be handed the
     /// previous one's answer: the key is the guard.
     accounts: HashMap<String, Cells>,
+    /// What each gateway's account has to accept, as app-core last learned it
+    /// from anyone's read ([`AppCore::account_terms`]). Apart from `accounts`,
+    /// whose keys are the gateways a surface has read: one is asked again on
+    /// `Change::Account`, and knowing this is no reason to ask.
+    account_terms: BTreeMap<String, AccountTerms>,
 }
 
 /// One gateway's account surface.
@@ -64,6 +69,10 @@ struct Cells {
     /// Supersede slots — replacing cancels the predecessor. `Loading` on a
     /// cell implies its slot is `Some`.
     balances_task: Option<Task<()>>,
+    /// Whether the balance read in flight answers a surface, so its upcoming
+    /// versions' documents are read too. Kept when a `Change::Account` read
+    /// supersedes the surface's.
+    documents_wanted: bool,
     prices_task: Option<Task<()>>,
     subscription_task: Option<Task<()>>,
     terms_task: Option<Task<()>>,
@@ -86,9 +95,37 @@ struct EmptyCells {
     acceptance: Loadable<TermsAcceptance>,
 }
 
+/// Whether the documents read so far include every upcoming version.
+fn covers(terms: &Loadable<Vec<TermsDocument>>, upcoming: &[UpcomingTerms]) -> bool {
+    let documents = terms.value().map(Vec::as_slice).unwrap_or_default();
+    upcoming.iter().all(|u| {
+        documents
+            .iter()
+            .any(|d| d.document == u.document && d.version >= u.version)
+    })
+}
+
+/// Whether a balance read is followed by a read of the documents it names, so
+/// they are shown together: always while the account is refused over them.
+/// While it is not, which may go on for weeks, only when a surface asked for
+/// the balance and once per version, so a background conversion never leads
+/// to that request.
+fn needs_documents(
+    balances: &BalancesResult,
+    terms: &Loadable<Vec<TermsDocument>>,
+    for_surface: bool,
+) -> bool {
+    !balances.terms_outstanding.is_empty()
+        || (for_surface && !covers(terms, &balances.terms_upcoming))
+}
+
 impl AccountStore {
     pub fn new(app_core: Option<Arc<AppCore>>) -> Self {
         Self {
+            account_terms: app_core
+                .as_ref()
+                .map(|c| c.account_terms())
+                .unwrap_or_default(),
             app_core,
             accounts: HashMap::new(),
         }
@@ -119,6 +156,7 @@ impl AccountStore {
         };
         Self {
             app_core: None,
+            account_terms: BTreeMap::new(),
             accounts: HashMap::from([(eidola_app_core::EIDOLA_BACKEND_ID.to_string(), cells)]),
         }
     }
@@ -176,9 +214,41 @@ impl AccountStore {
         balances.is_loading() || prices.is_loading() || balances.is_stale() || prices.is_stale()
     }
 
+    /// What `backend`'s account has to accept; `None` when nothing is known.
+    pub fn account_terms(&self, backend: &str) -> Option<&AccountTerms> {
+        self.account_terms.get(backend)
+    }
+
+    /// Answer `Change::Terms`: take app-core's copy again, asking no gateway.
+    pub fn refresh_account_terms(&mut self, cx: &mut Context<Self>) {
+        if let Some(core) = &self.app_core {
+            self.account_terms = core.account_terms();
+            cx.notify();
+        }
+    }
+
+    /// Test-only: seat what `backend`'s account has to accept.
+    #[doc(hidden)]
+    pub fn set_account_terms_for_test(
+        &mut self,
+        backend: &str,
+        terms: AccountTerms,
+        cx: &mut Context<Self>,
+    ) {
+        self.account_terms.insert(backend.to_string(), terms);
+        cx.notify();
+    }
+
     // -- Refresh (fire-and-notify) -----------------------------------------
 
+    /// Re-read `backend`'s balance for a surface showing it, and the
+    /// documents of any terms it names to accept.
     pub fn refresh_balances(&mut self, backend: &str, cx: &mut Context<Self>) {
+        self.cells(backend).documents_wanted = true;
+        self.read_balances(backend, cx);
+    }
+
+    fn read_balances(&mut self, backend: &str, cx: &mut Context<Self>) {
         let Some(core) = self.app_core.clone() else {
             return;
         };
@@ -189,12 +259,11 @@ impl AccountStore {
         cells.balances_task = Some(cx.spawn(async move |this, cx| {
             let result = bridge(core, |c| async move { c.account_balances(&backend).await }).await;
             let _ = this.update(cx, |this, cx| {
-                // Outstanding terms are shown with the documents to accept,
-                // so the snapshot is read the moment they are named.
+                let cells = this.cells(&key);
+                let for_surface = std::mem::take(&mut cells.documents_wanted);
                 let review = result
                     .as_ref()
-                    .is_ok_and(|b| !b.terms_outstanding.is_empty());
-                let cells = this.cells(&key);
+                    .is_ok_and(|b| needs_documents(b, &cells.terms, for_surface));
                 cells.balances = std::mem::take(&mut cells.balances).resolve(result);
                 cells.balances_task = None;
                 if review && cells.terms_task.is_none() {
@@ -288,7 +357,7 @@ impl AccountStore {
     }
 
     /// Re-read the required documents for an existing account whose balance
-    /// read named some outstanding: the snapshot the Account pane shows and
+    /// read named some to accept: the snapshot the Account pane shows and
     /// then submits ([`AccountStore::request_accept_terms`]). Unlike
     /// [`AccountStore::refresh_terms`] it is not a step of account setup, so
     /// it enables nothing.
@@ -318,8 +387,8 @@ impl AccountStore {
 
     /// Record the owner's acceptance of `presented` — **the snapshot the
     /// surface rendered**, read from [`AccountStore::terms`] — for the account
-    /// `backend` holds, then re-read the balance, whose `terms_outstanding`
-    /// says whether anything is still owed. Acceptance is recorded exactly as
+    /// `backend` holds, then re-read the balance, which says whether anything
+    /// is still owed, now or by a date. Acceptance is recorded exactly as
     /// at account creation (`AppCore::accept_terms`), and it lets this
     /// process convert credits again.
     pub fn request_accept_terms(
@@ -356,7 +425,7 @@ impl AccountStore {
     /// when a surface asks for it.
     pub fn on_account_changed(&mut self, backend: &str, cx: &mut Context<Self>) {
         if self.accounts.contains_key(backend) {
-            self.refresh_balances(backend, cx);
+            self.read_balances(backend, cx);
         }
     }
 
@@ -679,5 +748,73 @@ impl AccountStore {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A background conversion's balance read never leads to the documents of
+    /// a version that is not required yet.
+    #[test]
+    fn only_a_surface_leads_to_reading_the_documents_of_an_upcoming_version() {
+        let balances = |outstanding: &[&str], upcoming: &[i64]| BalancesResult {
+            available: 0,
+            pools: Vec::new(),
+            terms_outstanding: outstanding.iter().map(|d| d.to_string()).collect(),
+            terms_upcoming: upcoming
+                .iter()
+                .map(|version| UpcomingTerms {
+                    document: "terms_of_service".into(),
+                    version: *version,
+                    required_at: 0,
+                })
+                .collect(),
+        };
+        let unread = Loadable::NotLoaded;
+        assert!(needs_documents(&balances(&[], &[5]), &unread, true));
+        assert!(!needs_documents(&balances(&[], &[5]), &unread, false));
+        assert!(!needs_documents(&balances(&[], &[]), &unread, true));
+        assert!(needs_documents(
+            &balances(&["privacy_policy"], &[]),
+            &unread,
+            false
+        ));
+    }
+
+    /// The documents are read again only for an upcoming version not among
+    /// them, so weeks of balance reads do not each ask for the same ones.
+    #[test]
+    fn documents_already_read_cover_the_versions_they_name() {
+        let document = |document: &str, version| TermsDocument {
+            document: document.into(),
+            version,
+            url: "https://example.invalid/".into(),
+            sha256: "c".repeat(64),
+        };
+        let upcoming = [UpcomingTerms {
+            document: "terms_of_service".into(),
+            version: 5,
+            required_at: 0,
+        }];
+        let read = |docs| Loadable::loaded(docs);
+        assert!(covers(&Loadable::NotLoaded, &[]));
+        assert!(!covers(&Loadable::NotLoaded, &upcoming));
+        assert!(!covers(
+            &read(vec![
+                document("terms_of_service", 4),
+                document("privacy_policy", 5)
+            ]),
+            &upcoming
+        ));
+        assert!(covers(
+            &read(vec![document("terms_of_service", 5)]),
+            &upcoming
+        ));
+        assert!(covers(
+            &read(vec![document("terms_of_service", 6)]),
+            &upcoming
+        ));
     }
 }

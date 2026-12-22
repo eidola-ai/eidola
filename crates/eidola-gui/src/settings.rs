@@ -253,6 +253,13 @@ impl SettingsView {
         }
     }
 
+    /// Show `gateway`'s account: where a terms notice outside this window
+    /// leads.
+    pub fn show_account(&mut self, gateway: &str, cx: &mut Context<Self>) {
+        self.account.update(cx, |v, cx| v.show_gateway(gateway, cx));
+        self.select(SettingsPane::Account, cx);
+    }
+
     /// The General pane entity — exposed for behavior tests asserting the
     /// option-reveal state.
     pub fn general(&self) -> Entity<GeneralView> {

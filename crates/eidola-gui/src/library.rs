@@ -122,7 +122,12 @@ pub struct LibraryView {
 impl LibraryView {
     pub fn new(stores: Stores, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let spaces = stores.spaces.clone();
-        let _subscriptions = vec![cx.observe(&spaces, |_, _, cx| cx.notify())];
+        let _subscriptions = vec![
+            cx.observe(&spaces, |_, _, cx| cx.notify()),
+            // The terms notice reads both ([`Self::terms_to_accept`]).
+            cx.observe(&stores.account, |_, _, cx| cx.notify()),
+            cx.observe(&stores.backends, |_, _, cx| cx.notify()),
+        ];
         spaces.update(cx, |s, cx| s.refresh(cx));
 
         let focus_handle = cx.focus_handle();
@@ -144,6 +149,30 @@ impl LibraryView {
             open_parent_requests: 0,
             _subscriptions,
         }
+    }
+
+    /// The first enabled gateway whose account has terms to accept, and what
+    /// to say of it; one already refused over them comes first.
+    ///
+    /// Read from what app-core last learned from any balance read, its own
+    /// background ones included. This window asks the account service
+    /// nothing, so opening it says nothing about when the reader is here.
+    fn terms_to_accept(&self, cx: &gpui::App) -> Option<(String, SharedString)> {
+        let account = self.stores.account.read(cx);
+        let gateways = self.stores.backends.read(cx).enabled_gateways();
+        let known = || {
+            gateways
+                .iter()
+                .filter_map(|b| Some((&b.id, account.account_terms(&b.id)?)))
+        };
+        if let Some((id, _)) = known().find(|(_, t)| t.required) {
+            return Some((id.clone(), msg::library_terms_outstanding(cx)));
+        }
+        known().find_map(|(id, t)| {
+            let first = t.upcoming.iter().min_by_key(|t| t.required_at)?;
+            let notice = msg::library_terms_upcoming(cx, first.required_date());
+            Some((id.clone(), notice))
+        })
     }
 
     /// The focus handle the view tracks. Exposed so behavior tests can
@@ -869,6 +898,46 @@ impl Render for LibraryView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.spaces.update(cx, |s, cx| s.clear_op_error(cx));
                             })),
+                    ),
+            );
+        }
+
+        // Terms to accept, in the page's own quiet colors: it is not about
+        // the listing, and nothing here waits on it. It leads to the Account
+        // pane and goes once there is nothing left to accept.
+        if let Some((gateway, notice)) = self.terms_to_accept(cx) {
+            let review = msg::library_terms_review(cx);
+            root = root.child(
+                v_flex()
+                    .id("library-terms")
+                    .mx_10()
+                    .mb_2()
+                    .px_3()
+                    .py_2()
+                    .gap_1()
+                    .text_sm()
+                    .rounded_md()
+                    .bg(theme.muted)
+                    .child(
+                        div()
+                            .id("library-terms-notice")
+                            .probe("library/terms", gpui::Role::Label, notice.clone())
+                            .child(notice),
+                    )
+                    .child(
+                        h_flex().child(
+                            div()
+                                .id("library-terms-review")
+                                .probe("library/terms/review", gpui::Role::Button, review.clone())
+                                .cursor_pointer()
+                                .text_color(theme.link)
+                                .hover(|s| s.underline())
+                                .child(review)
+                                .on_click(move |_, _, cx| {
+                                    let gateway = gateway.clone();
+                                    cx.defer(move |cx| crate::open_account_settings(cx, &gateway));
+                                }),
+                        ),
                     ),
             );
         }
