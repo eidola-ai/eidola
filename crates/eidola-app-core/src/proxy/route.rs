@@ -719,11 +719,6 @@ impl ProxyChatRequest {
         let shown = !tool_schemas.is_empty()
             && self.tool_choice.as_ref().and_then(Value::as_str) != Some("none");
         let tools = shown.then(|| Value::Array(tool_schemas.to_vec()));
-        let stop = match &self.stop {
-            Some(Value::String(_)) => true,
-            Some(Value::Array(stops)) => !stops.is_empty(),
-            _ => false,
-        };
         let continuation = match &self.continue_final_message {
             Some(Value::Bool(true)) => Some(ContinueField::Content),
             Some(Value::String(field)) if field == "content" => Some(ContinueField::Content),
@@ -737,7 +732,6 @@ impl ProxyChatRequest {
             &Conversation {
                 messages,
                 tools: tools.as_ref(),
-                stop,
                 continuation,
             },
         )?;

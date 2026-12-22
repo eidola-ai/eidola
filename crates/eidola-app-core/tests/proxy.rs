@@ -733,8 +733,8 @@ fn a_hold_past_one_denomination_is_refused_as_the_requests_problem() {
 /// (`eidola_common::prompt_rules`), read from the architecture its catalog row
 /// names (here Qwen3.5): a `system` message after the first, a conversation
 /// holding no user's query, a replayed tool call whose arguments are no
-/// object, a stop sequence or continuation the format does not do, and a
-/// thinking setting whose members disagree. Each is answered `400` naming the
+/// object, a continuation the format does not do, and a thinking setting
+/// whose members disagree. Each is answered `400` naming the
 /// member in `param`, blocking and streaming alike, with no credential issued
 /// and no completion sent, and the Record keeps it. A setting the model
 /// renders is sent, in the members the gateway reads.
@@ -874,6 +874,35 @@ fn a_request_its_models_renderer_refuses_is_refused_before_paying() {
             let sent = sent.last().expect("sent");
             assert_eq!(sent[member], value, "{sent}");
             assert!(sent.get("chat_template_kwargs").is_none(), "{sent}");
+        }
+    });
+}
+
+/// **Every hosted format honors a stop sequence**, Qwen4's (whose answers
+/// its node parses from token ids) included: a request carrying `stop` is
+/// sent with it as given.
+#[test]
+fn a_stop_sequence_is_sent_to_qwen4() {
+    run(|| {
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::OkBlocking,
+            declared_architecture: Some("Qwen4Moe35BA3B"),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        let asked = serde_json::json!([{"role": "user", "content": "hi"}]);
+        for stop in [serde_json::json!("END"), serde_json::json!(["END", "\n"])] {
+            let answer = complete(
+                &core,
+                &key,
+                &completion_body(&asked, serde_json::json!({"stop": stop})),
+            );
+            assert!(answer["choices"].is_array(), "{answer}");
+            let sent = mock.chat_bodies();
+            let sent = sent.last().expect("sent");
+            assert_eq!(sent["stop"], stop, "{sent}");
         }
     });
 }

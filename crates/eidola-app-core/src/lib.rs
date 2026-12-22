@@ -26234,17 +26234,11 @@ pub(crate) fn preflight_eidola_prompt(
         .unwrap_or(&[]);
     let shown = body.get("tool_choice").and_then(serde_json::Value::as_str) != Some("none");
     let tools = body.get("tools").filter(|_| shown);
-    let stop = request
-        .stop
-        .as_ref()
-        .is_some_and(|s| !s.as_slice().is_empty());
-
     prompt_rules::check(
         format,
         &Conversation {
             messages,
             tools,
-            stop,
             continuation: subset.continuation,
         },
     )
@@ -30080,7 +30074,6 @@ mod tests {
                 &Conversation {
                     messages: &messages,
                     tools: None,
-                    stop: false,
                     continuation: None,
                 },
             )

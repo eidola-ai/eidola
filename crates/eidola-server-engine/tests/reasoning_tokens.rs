@@ -295,10 +295,12 @@ fn no_reasoning_with_thinking_off() {
 }
 
 /// A stop sequence ends the output where it matches, its own tokens counted: inside the
-/// reasoning they are reasoning, in the answer they are not. (Qwen4 takes no stop.)
+/// reasoning they are reasoning, in the answer they are not. One that begins with the
+/// closing delimiter holds it back undecided: unmatched, the answer after it still does
+/// not count; matched, the output ends inside the reasoning and every token counts.
 #[test]
 fn a_stop_sequence_ends_the_count_where_it_matches() {
-    for format in FORMATS.into_iter().filter(|&f| f != Format::Qwen4) {
+    for format in FORMATS {
         let inside = [(format.open(), true), ("thinking", true), (" HALT", true)];
         let (mut tokens, expected) = output(format, &inside, End::Length);
         let matched = tokens.len() as u32;
@@ -325,6 +327,25 @@ fn a_stop_sequence_ends_the_count_where_it_matches() {
             (expected, matched),
             "{format:?}"
         );
+
+        let closed = [
+            (format.open(), true),
+            ("thinking", true),
+            ("</think>", true),
+            ("an answer", false),
+        ];
+        for end in [End::Eos, End::Length] {
+            let (tokens, expected) = output(format, &closed, end);
+            let got = run(format, true, false, &["</think>Z"], &tokens, end);
+            assert_eq!(
+                (got.reasoning, got.completion),
+                (expected, tokens.len() as u32),
+                "{format:?} {end:?}"
+            );
+            let got = run(format, true, false, &["</think>an"], &tokens, end);
+            assert_eq!(got.reasoning, got.completion, "{format:?} {end:?}");
+            assert!(got.completion < tokens.len() as u32, "{format:?} {end:?}");
+        }
     }
 }
 

@@ -14,7 +14,21 @@
 //! sequences (applied here, to the decoded text, since the core leaves them to its
 //! caller), then the reasoning and tool-call parsers ([`OutputParser::push_text`]).
 //! Qwen4's tokens go to its own parser as ids (`qwen4::OutputParser`), which splits at
-//! the control tokens' ids; its requests carry no stop sequences.
+//! the control tokens' ids, through the stop sequences matched over the ids' bytes
+//! ([`TokenStopMatcher`]).
+//!
+//! # Stop sequences
+//!
+//! Every format matches a request's `stop` against the whole text the model writes, in
+//! order: reasoning, the tags around it and around tool calls, and the calls' markup as
+//! the model writes them (not the JSON `arguments` they become), never the
+//! end-of-sequence token that ends the response. The first occurrence to complete ends
+//! the response there: what came before it is parsed as if the output ended there, a
+//! tag cut by the match read as text and a call left open given out as content (the
+//! parsers' rule for an unclosed block), and the sequence and anything after it are
+//! dropped. The finish reason is `stop`, or `tool_calls` when a call completed before
+//! it, never `length`, so never continuable; `usage` counts the completion tokens
+//! through the one that completed the match.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -59,6 +73,7 @@ pub struct Prepared {
     pub request: Request,
     pub prompt_tokens: u32,
     pub output: Decoding,
+    /// The request's stop sequences, for every decoding.
     pub stop: Vec<String>,
     /// The completion limit is the room left in the context window rather than the
     /// request's own `max_completion_tokens` or the node's `MAX_COMPLETION_TOKENS`: an
@@ -93,7 +108,6 @@ pub fn check_format(model: &LoadedModel, req: &ValidRequest) -> Result<(), ApiEr
     let conversation = Conversation {
         messages: req.messages.as_array().unwrap_or_default(),
         tools: req.tools.as_ref(),
-        stop: !req.stop.is_empty(),
         continuation: req.continuation,
     };
     let format = model.prompt_format();
@@ -419,9 +433,8 @@ pub fn qwen4_options(thinks: Option<Thinks>) -> Result<qwen4::EncodeOptions, Api
 
 /// Qwen4: the compiled-in encoder over the request (its tools on the first system turn),
 /// opening a new assistant turn, and its output parsed from the ids. The encoder strips a
-/// past answer's outer whitespace, so none of its answers is continuable, and its parser
-/// reads ids, where a stop sequence matched in text can end inside one: the shared rules
-/// refuse both a continuation and a stop sequence.
+/// past answer's outer whitespace, so none of its answers is continuable: the shared
+/// rules refuse a continuation.
 fn render_qwen4(
     messages: Json,
     tools: Option<Json>,
@@ -481,11 +494,18 @@ pub struct Decoder {
 /// How a [`Decoder`] reads its tokens.
 enum Reading {
     Text(Box<TextReading>),
-    /// Qwen4's parser, fed ids.
-    Qwen4 {
-        parser: qwen4::OutputParser,
-        tokenizer: Arc<Qwen4Tokenizer>,
-    },
+    Qwen4(Box<Qwen4Reading>),
+}
+
+/// Qwen4's reading: its parser, fed ids through the stop sequences.
+struct Qwen4Reading {
+    parser: qwen4::OutputParser,
+    tokenizer: Arc<Qwen4Tokenizer>,
+    stop: TokenStopMatcher,
+    /// Completion tokens the parser has read, each counted toward the reasoning by
+    /// the parser's state as it reached it. The rest (held back, cut by a match, the
+    /// ending EOS) end the output, so they count by the state it ends in.
+    parsed: u32,
 }
 
 /// The text formats' reading: detokenizer, stop sequences, parser.
@@ -510,8 +530,8 @@ struct TextReading {
 const MAX_TRACKED_ADDED: usize = 3;
 
 impl Decoder {
-    /// A decoder of `output`'s kind. `stop` applies to text only: a Qwen4 request has
-    /// none ([`Prepared`]).
+    /// A decoder of `output`'s kind, ending the response at the first of `stop`
+    /// (module docs, Stop sequences).
     ///
     /// # Panics
     ///
@@ -526,11 +546,13 @@ impl Decoder {
         let ids = PrefixedCallIds(call_prefix);
         let reading = match (output.into(), model.served()) {
             (Decoding::Qwen4 { thinks, tools }, Served::Qwen4 { tokenizer, .. }) => {
-                Reading::Qwen4 {
+                Reading::Qwen4(Box::new(Qwen4Reading {
                     parser: qwen4::OutputParser::new(tokenizer, thinks, tools, ids)
                         .expect("the pinned tokenizer has every control token"),
                     tokenizer: tokenizer.clone(),
-                }
+                    stop: TokenStopMatcher::new(stop),
+                    parsed: 0,
+                }))
             }
             (Decoding::Text(output), served) => {
                 assert!(
@@ -612,25 +634,61 @@ impl Decoder {
                 self.done = step.finish.is_some();
                 Ok(step)
             }
-            Reading::Qwen4 { parser, tokenizer } => {
+            Reading::Qwen4(reading) => {
+                let Qwen4Reading {
+                    parser,
+                    tokenizer,
+                    stop,
+                    parsed,
+                } = &mut **reading;
+                let unknown = || ApiError::Internal("the engine produced an unknown token");
+                let reasoning_tokens = &mut self.reasoning_tokens;
+                let mut parse = |parser: &mut qwen4::OutputParser, id: u32| {
+                    *reasoning_tokens += u32::from(parser.in_reasoning());
+                    *parsed += 1;
+                    parser.push_token(tokenizer, id).map_err(|_| unknown())
+                };
                 let mut step = Step::default();
+                let mut ending = None;
                 for (i, &t) in tokens.iter().enumerate() {
                     self.completion_tokens += 1;
-                    self.reasoning_tokens += u32::from(parser.in_reasoning());
                     // The EOS that ends the response is not output.
                     let last = i + 1 == tokens.len();
                     if last && finish == Some(EngineFinish::Stop) && tokenizer.is_eos(t) {
                         break;
                     }
-                    let delta = parser
-                        .push_token(tokenizer, t)
-                        .map_err(|_| ApiError::Internal("the engine produced an unknown token"))?;
-                    append(&mut step.delta, delta);
+                    let bytes = tokenizer.token_bytes(t).ok_or_else(unknown)?;
+                    let released = stop.push(t, bytes);
+                    for id in released.ids {
+                        append(&mut step.delta, parse(parser, id)?);
+                    }
+                    if let Some((id, len)) = released.partial {
+                        let bytes = tokenizer.token_bytes(id).ok_or_else(unknown)?;
+                        append(&mut step.delta, parser.push_text_bytes(&bytes[..len]));
+                    }
+                    if released.matched {
+                        ending = Some(StopCause::StopSequence);
+                        break;
+                    }
                 }
-                if let Some(f) = finish {
-                    let (tail, reason) = parser.finish(finish_cause(f)?);
+                if ending.is_none()
+                    && let Some(f) = finish
+                {
+                    ending = Some(finish_cause(f)?);
+                    // Held back as a possible stop's beginning, and none came.
+                    for id in stop.flush() {
+                        append(&mut step.delta, parse(parser, id)?);
+                    }
+                }
+                if let Some(cause) = ending {
+                    if parser.in_reasoning() {
+                        self.reasoning_tokens += self.completion_tokens - *parsed;
+                    }
+                    let (tail, reason) = parser.finish(cause);
                     append(&mut step.delta, tail);
-                    if reason == FinishReason::Length {
+                    if cause == StopCause::StopSequence {
+                        step.stopped_by_sequence = true;
+                    } else if reason == FinishReason::Length {
                         // The encoder strips a past answer's outer whitespace: no
                         // continuation is exact.
                         step.continuable = Some(false);
@@ -784,10 +842,55 @@ fn append(into: &mut ChatDelta, d: ChatDelta) {
 /// not part of the output).
 #[derive(Debug, Default)]
 pub struct StopMatcher {
-    stops: Vec<Kmp>,
+    stops: Automata,
     /// Text not yet released: always a prefix of some sequence (the longest state).
     pending: String,
     matched: bool,
+}
+
+/// The stop sequences' automata over one stream of bytes.
+#[derive(Debug, Default)]
+struct Automata(Vec<Kmp>);
+
+impl Automata {
+    /// Empty sequences are skipped (the request validation refuses them).
+    fn new(stops: &[String]) -> Self {
+        Automata(
+            stops
+                .iter()
+                .filter(|s| !s.is_empty())
+                .map(|s| Kmp::new(s))
+                .collect(),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Feeds `bytes` up to the first byte that completes a sequence: the offset in
+    /// `bytes` just past that byte and the length of the sequence (with several
+    /// completing on the same byte, the longest, which started first).
+    fn feed(&mut self, bytes: &[u8]) -> Option<(usize, usize)> {
+        for (i, &b) in bytes.iter().enumerate() {
+            let mut hit = None;
+            for stop in &mut self.0 {
+                if stop.step(b) {
+                    hit = hit.max(Some(stop.pattern.len()));
+                }
+            }
+            if let Some(len) = hit {
+                return Some((i + 1, len));
+            }
+        }
+        None
+    }
+
+    /// The length of the longest suffix of the stream that begins a sequence: what
+    /// must be held back.
+    fn held(&self) -> usize {
+        self.0.iter().map(|s| s.state).max().unwrap_or(0)
+    }
 }
 
 #[derive(Debug)]
@@ -838,11 +941,7 @@ impl StopMatcher {
     /// `stops` must be non-empty strings (the request validation guarantees it).
     pub fn new(stops: Vec<String>) -> Self {
         StopMatcher {
-            stops: stops
-                .iter()
-                .filter(|s| !s.is_empty())
-                .map(|s| Kmp::new(s))
-                .collect(),
+            stops: Automata::new(&stops),
             pending: String::new(),
             matched: false,
         }
@@ -857,29 +956,18 @@ impl StopMatcher {
         if self.stops.is_empty() {
             return (text.to_string(), false);
         }
-        for (i, &b) in text.as_bytes().iter().enumerate() {
-            let mut hit = None;
-            for stop in &mut self.stops {
-                if stop.step(b) {
-                    hit = hit.max(Some(stop.pattern.len()));
-                }
-            }
-            if let Some(len) = hit {
-                // The match ends after byte `i`; with several completing on the same
-                // byte, the longest started first.
-                let end = self.pending.len() + i + 1;
-                let start = end - len;
-                // `i + 1` ends a character: the match's last byte ends one, since the
-                // sequence is UTF-8. `start` begins one, likewise.
-                self.pending.push_str(&text[..i + 1]);
-                let mut out = std::mem::take(&mut self.pending);
-                out.truncate(start);
-                self.matched = true;
-                return (out, true);
-            }
+        if let Some((end, len)) = self.stops.feed(text.as_bytes()) {
+            let start = self.pending.len() + end - len;
+            // `end` ends a character: the match's last byte ends one, since the
+            // sequence is UTF-8. `start` begins one, likewise.
+            self.pending.push_str(&text[..end]);
+            let mut out = std::mem::take(&mut self.pending);
+            out.truncate(start);
+            self.matched = true;
+            return (out, true);
         }
         self.pending.push_str(text);
-        let hold = self.stops.iter().map(|s| s.state).max().unwrap_or(0);
+        let hold = self.stops.held();
         let cut = self.pending.len() - hold;
         let out = self.pending[..cut].to_string();
         self.pending.drain(..cut);
@@ -889,6 +977,105 @@ impl StopMatcher {
     /// Releases whatever is held back (the response ended without a match).
     pub fn flush(&mut self) -> String {
         std::mem::take(&mut self.pending)
+    }
+}
+
+/// Stop-sequence matching over generated ids, for an output parsed from ids (Qwen4).
+///
+/// The stream matched is the ids' bytes, a control token's being its name: the text the
+/// model writes, tags included, as a text format's decoded text shows them. Matching is
+/// [`StopMatcher`]'s, over bytes; ids are held back while their bytes could be the
+/// beginning of a sequence and released whole once they cannot. A match that starts
+/// inside an id releases that id's bytes before it ([`Released::partial`]), which the
+/// parser reads as text, whatever the id. A sequence is UTF-8, so its first byte never
+/// continues a character: it matches the bytes the model wrote, and never a U+FFFD that
+/// decoding puts in place of invalid ones.
+#[derive(Debug, Default)]
+pub struct TokenStopMatcher {
+    stops: Automata,
+    /// Ids not yet released, with their bytes' lengths: together at least the held
+    /// suffix of the stream.
+    pending: std::collections::VecDeque<(u32, usize)>,
+    /// The pending ids' bytes.
+    pending_len: usize,
+    matched: bool,
+}
+
+/// What [`TokenStopMatcher::push`] lets through.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Released {
+    /// Ids now safe to parse, in order.
+    pub ids: Vec<u32>,
+    /// On a match that starts inside an id: that id, and how many of its leading bytes
+    /// come before the match. They follow [`Self::ids`].
+    pub partial: Option<(u32, usize)>,
+    /// A stop sequence matched: nothing more is released.
+    pub matched: bool,
+}
+
+impl TokenStopMatcher {
+    pub fn new(stops: Vec<String>) -> Self {
+        TokenStopMatcher {
+            stops: Automata::new(&stops),
+            ..TokenStopMatcher::default()
+        }
+    }
+
+    /// Adds the id `id`, whose bytes are `bytes`.
+    pub fn push(&mut self, id: u32, bytes: &[u8]) -> Released {
+        if self.matched {
+            return Released {
+                matched: true,
+                ..Released::default()
+            };
+        }
+        if self.stops.is_empty() {
+            return Released {
+                ids: vec![id],
+                ..Released::default()
+            };
+        }
+        let hit = self.stops.feed(bytes);
+        self.pending.push_back((id, bytes.len()));
+        self.pending_len += bytes.len();
+        let mut out = Released::default();
+        match hit {
+            Some((end, len)) => {
+                // Where the match starts in the pending bytes: within them, since they
+                // hold at least the suffix that began it.
+                let start = self.pending_len - bytes.len() + end - len;
+                let mut at = 0;
+                for (id, n) in self.pending.drain(..) {
+                    if at + n <= start {
+                        out.ids.push(id);
+                    } else if at < start {
+                        out.partial = Some((id, start - at));
+                    }
+                    at += n;
+                }
+                self.pending_len = 0;
+                self.matched = true;
+                out.matched = true;
+            }
+            None => {
+                let held = self.stops.held();
+                while let Some(&(id, n)) = self.pending.front() {
+                    if self.pending_len - n < held {
+                        break;
+                    }
+                    self.pending.pop_front();
+                    self.pending_len -= n;
+                    out.ids.push(id);
+                }
+            }
+        }
+        out
+    }
+
+    /// Releases every id held back (the response ended without a match).
+    pub fn flush(&mut self) -> Vec<u32> {
+        self.pending_len = 0;
+        self.pending.drain(..).map(|(id, _)| id).collect()
     }
 }
 
@@ -1006,6 +1193,124 @@ mod tests {
         let (r, hit) = m.push("Z!");
         assert!(hit);
         assert!(r.is_empty());
+    }
+
+    /// The ids `tokens` (each a byte string) through a [`TokenStopMatcher`], pushed one
+    /// at a time: the bytes of the ids released, then of any partial id, and whether a
+    /// sequence matched.
+    fn run_ids(stops: &[&str], tokens: &[&[u8]]) -> (Vec<u8>, bool) {
+        let mut m = TokenStopMatcher::new(stops.iter().map(|s| s.to_string()).collect());
+        let mut out = Vec::new();
+        for (id, bytes) in tokens.iter().enumerate() {
+            let r = m.push(id as u32, bytes);
+            for released in r.ids {
+                out.extend_from_slice(tokens[released as usize]);
+            }
+            if let Some((partial, len)) = r.partial {
+                out.extend_from_slice(&tokens[partial as usize][..len]);
+            }
+            if r.matched {
+                assert_eq!(
+                    m.push(99, b"more"),
+                    Released {
+                        matched: true,
+                        ..Released::default()
+                    }
+                );
+                return (out, true);
+            }
+        }
+        for released in m.flush() {
+            out.extend_from_slice(tokens[released as usize]);
+        }
+        (out, false)
+    }
+
+    /// Over ids, the matcher is the text rule on their bytes: the bytes released are
+    /// the stream up to the first match, wherever ids split it, a match starting inside
+    /// an id included.
+    #[test]
+    fn ids_match_the_naive_rule_over_their_bytes() {
+        let mut rng = 0x9e37_79b9u64;
+        let mut next = || {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as usize
+        };
+        // Pieces an id can be: one character, several, a control token's name, and
+        // the halves of a two-byte character.
+        let pieces: [&[u8]; 8] = [
+            b"a",
+            b"b",
+            b"ab",
+            b"<t>",
+            "é".as_bytes(),
+            b"\xc3",
+            b"\xa9",
+            b"ba",
+        ];
+        let alphabet = ['a', 'b', 'é', '<', 't', '>'];
+        for _ in 0..5000 {
+            let n = next() % 10;
+            let tokens: Vec<&[u8]> = (0..n).map(|_| pieces[next() % pieces.len()]).collect();
+            let stops: Vec<String> = (0..1 + next() % 3)
+                .map(|_| {
+                    (0..1 + next() % 4)
+                        .map(|_| alphabet[next() % alphabet.len()])
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<&str> = stops.iter().map(String::as_str).collect();
+            let stream = tokens.concat();
+            // The earliest-ending occurrence (ties to the longest), over bytes.
+            let mut best: Option<(usize, usize)> = None;
+            for s in &stops {
+                let s = s.as_bytes();
+                if let Some(at) = stream.windows(s.len()).position(|w| w == s) {
+                    let cand = (at + s.len(), at);
+                    best = Some(best.map_or(cand, |b| b.min(cand)));
+                }
+            }
+            let expected = match best {
+                Some((_, start)) => (stream[..start].to_vec(), true),
+                None => (stream.clone(), false),
+            };
+            assert_eq!(run_ids(&refs, &tokens), expected, "{stops:?} {tokens:?}");
+        }
+    }
+
+    /// An id is held back only while its bytes could begin a sequence: one that cannot
+    /// is released as it arrives, and one that could is released once the stream departs
+    /// from every sequence.
+    #[test]
+    fn ids_that_cannot_begin_a_stop_are_released_at_once() {
+        let mut m = TokenStopMatcher::new(vec!["</think>".into()]);
+        assert_eq!(m.push(1, b"hello").ids, [1]);
+        assert!(m.push(2, b" <").ids.is_empty(), "a possible start is held");
+        assert!(m.push(3, b"/th").ids.is_empty());
+        assert_eq!(
+            m.push(4, b"ing").ids,
+            [2, 3, 4],
+            "released when it cannot be"
+        );
+        // The id whose last byte could begin one is held with everything after it.
+        assert_eq!(m.push(5, b"x <").ids, Vec::<u32>::new());
+        assert_eq!(m.push(6, b"/think").ids, Vec::<u32>::new());
+        let r = m.push(7, b">tail");
+        assert_eq!(r.ids, Vec::<u32>::new());
+        assert_eq!(r.partial, Some((5, 2)), "the match starts inside id 5");
+        assert!(r.matched);
+        // Without stop sequences every id passes straight through; empty ones are
+        // skipped, and a repeated one is the same sequence.
+        for stops in [vec![], vec![String::new()]] {
+            let mut m = TokenStopMatcher::new(stops);
+            assert_eq!(m.push(1, b"<").ids, [1]);
+        }
+        let mut m = TokenStopMatcher::new(vec!["ab".into(), "ab".into()]);
+        assert!(m.push(1, b"xa").ids.is_empty());
+        let r = m.push(2, b"b");
+        assert_eq!((r.partial, r.matched), (Some((1, 1)), true));
     }
 
     #[test]

@@ -1632,7 +1632,6 @@ mod tests {
                 &Conversation {
                     messages: &messages,
                     tools: None,
-                    stop: false,
                     continuation: None,
                 },
             )

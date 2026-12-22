@@ -76,10 +76,6 @@ pub fn check_prompt(
             message: refusal.error.to_string(),
         })?
         .continuation;
-    let stop = parsed
-        .stop
-        .as_ref()
-        .is_some_and(|s| !s.as_slice().is_empty());
     let shown = parsed
         .tool_choice
         .as_ref()
@@ -100,7 +96,6 @@ pub fn check_prompt(
         &Conversation {
             messages: &messages,
             tools: tools.as_ref().filter(|_| shown),
-            stop,
             continuation,
         },
     );
@@ -431,9 +426,14 @@ mod tests {
         };
         assert!(message.contains("system message only first"), "{message}");
         assert!(check_prompt(&mut request("", r#""hi""#), Architecture::Qwen35Dense2B).is_ok());
-        let mut stop = request(r#","stop":"x""#, r#""hi""#);
-        assert!(check_prompt(&mut stop, Architecture::Qwen4Moe35BA3B).is_err());
-        assert!(check_prompt(&mut stop, Architecture::Qwen35Dense2B).is_ok());
+        // Every format honors a stop sequence.
+        for architecture in Architecture::ALL {
+            let mut stop = request(r#","stop":"x""#, r#""hi""#);
+            assert!(
+                check_prompt(&mut stop, architecture).is_ok(),
+                "{architecture:?}"
+            );
+        }
     }
 
     /// A thinking setting is held to the same rule: one every format renders

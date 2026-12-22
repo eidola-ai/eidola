@@ -217,8 +217,6 @@ pub struct Conversation<'a, J> {
     /// The tools shown to the model: the request's `tools`, `None` when it
     /// has none or its `tool_choice` is `"none"` (a node then renders none).
     pub tools: Option<&'a J>,
-    /// Whether the request carries a stop sequence.
-    pub stop: bool,
     /// The final message's field a continuation extends
     /// ([`crate::engine_protocol::check_continuation`]), or `None`.
     pub continuation: Option<ContinueField>,
@@ -252,7 +250,6 @@ impl std::error::Error for Refusal {}
 
 const NEVER_CONTINUES: &str =
     "this model's format cannot continue a message: its answers are never continuable";
-const NO_STOP: &str = "this model takes no stop sequences: its output is parsed from token ids";
 const TOOLS_ARRAY: &str = "tools must be an array";
 const TOOL_OBJECT: &str = "a tool must be an object";
 const CALLS_ARRAY: &str = "tool_calls must be an array";
@@ -296,9 +293,6 @@ pub fn check<J: JsonView>(
 ) -> Result<(), Refusal> {
     if request.continuation.is_some() && !format.continues_messages() {
         return Err(Refusal::new("continue_final_message", NEVER_CONTINUES));
-    }
-    if request.stop && format == PromptFormat::Qwen4 {
-        return Err(Refusal::new("stop", NO_STOP));
     }
     match format {
         PromptFormat::MimoV26 => mimo(request),
@@ -1023,14 +1017,13 @@ mod tests {
     use serde_json::{Value, json};
 
     fn verdict(format: PromptFormat, messages: Value) -> Result<(), Refusal> {
-        verdict_with(format, messages, None, false, None)
+        verdict_with(format, messages, None, None)
     }
 
     fn verdict_with(
         format: PromptFormat,
         messages: Value,
         tools: Option<Value>,
-        stop: bool,
         continuation: Option<ContinueField>,
     ) -> Result<(), Refusal> {
         let messages = messages.as_array().unwrap().clone();
@@ -1039,7 +1032,6 @@ mod tests {
             &Conversation {
                 messages: &messages,
                 tools: tools.as_ref(),
-                stop,
                 continuation,
             },
         )
@@ -1067,13 +1059,12 @@ mod tests {
     }
 
     #[test]
-    fn only_mimo_continues_and_only_qwen4_refuses_a_stop() {
+    fn only_mimo_continues() {
         for format in PromptFormat::ALL {
             let continued = verdict_with(
                 format,
                 json!([user("hi"), {"role": "assistant", "content": "a"}]),
                 None,
-                false,
                 Some(ContinueField::Content),
             );
             assert_eq!(
@@ -1082,8 +1073,6 @@ mod tests {
                 "{format:?}"
             );
             assert_eq!(format.continues_messages(), continued.is_ok(), "{format:?}");
-            let stopped = verdict_with(format, json!([user("hi")]), None, true, None);
-            assert_eq!(stopped.is_ok(), format != PromptFormat::Qwen4, "{format:?}");
         }
     }
 
@@ -1206,7 +1195,6 @@ mod tests {
                 PromptFormat::DeepSeekV41,
                 json!([user("hi")]),
                 Some(json!([tool])),
-                false,
                 None,
             )
             .is_ok()
