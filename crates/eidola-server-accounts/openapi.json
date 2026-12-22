@@ -1364,7 +1364,7 @@
       },
       "TermsResponse": {
         "type": "object",
-        "description": "The latest version of every document an account must accept. Empty when no acceptance gate is configured.",
+        "description": "The latest version of every document an account must accept. Empty when no\nacceptance gate is configured.",
         "required": [
           "documents"
         ],
