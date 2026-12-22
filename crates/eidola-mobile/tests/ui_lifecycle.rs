@@ -616,6 +616,13 @@ fn a_post_refused_after_navigation_keeps_its_draft(cx: &mut TestAppContext) {
     wait_until(cx, "the post is refused", |cx| {
         shared.read_with(cx, |view, cx| view.error_for_test(cx).is_some())
     });
+    // The shared conversation speaks the phone's language, a failure included.
+    let english = shared.read_with(cx, |view, cx| view.error_for_test(cx).unwrap());
+    cx.update(|cx| eidola_mobile::ui::i18n::apply("es", cx));
+    let spanish = shared.read_with(cx, |view, cx| view.error_for_test(cx).unwrap());
+    assert_ne!(spanish, english);
+    assert!(spanish.contains("Detalles: «"), "{spanish}");
+    cx.update(|cx| eidola_mobile::ui::i18n::apply("en", cx));
     assert!(
         session
             .cache

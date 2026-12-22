@@ -844,7 +844,7 @@ impl BackendsSettingsView {
                         .child(crate::participants::load_error_panel(
                             "settings/backends/retry",
                             msg::backends_load_failed(cx),
-                            &error.to_string(),
+                            &crate::error_copy::text(error, cx),
                             msg::backends_retry(cx),
                             cx,
                             cx.listener(|this, _, window, cx| this.retry_registry(window, cx)),
@@ -1743,7 +1743,7 @@ impl BackendsSettingsView {
             ),
         ));
         if let Some(error) = self.backends.read(cx).transport_error(&backend.id) {
-            let message = network_copy::error_or_display(error, voice, cx);
+            let message = crate::error_copy::text_as(error, voice, cx);
             let band = format!("settings/backends/{}/transport/error", backend.id);
             let dismiss = format!("{band}/dismiss");
             let subject = crate::i18n::msg_in::network_backend_row(tag);
@@ -1914,9 +1914,8 @@ fn kind_label(backend: &BackendInfo, cx: &App) -> SharedString {
 }
 
 /// The words for a refused registry or local-model write: the local-model
-/// refusals in this pane's own sentences, a transport's in the network pane's,
-/// and anything else in the error's own text (app-core's English, the
-/// accepted fallback for prose it composed itself).
+/// refusals and a gateway's holdings in this pane's own sentences, and anything
+/// else in the shared ones ([`crate::error_copy`]).
 pub(crate) fn refusal_text(error: &AppError, cx: &App) -> SharedString {
     match error {
         AppError::LocalModelChanged {
@@ -1944,7 +1943,7 @@ pub(crate) fn refusal_text(error: &AppError, cx: &App) -> SharedString {
             backend.clone(),
             join_phrases(&removal::holdings_phrases(holdings, cx)),
         ),
-        other => network_copy::error_or_display(other, Voice::Active, cx),
+        other => crate::error_copy::text(other, cx),
     }
 }
 

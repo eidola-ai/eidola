@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+use eidola_app_core::error::AppError;
 use eidola_app_core::{AppCore, NewTemplateParticipant, SpaceTemplateInfo};
 use gpui::{Context, Task};
 
@@ -31,7 +32,7 @@ pub struct TemplatesStore {
     /// A refresh signalled while a mutation held the read; run once it lands.
     refresh_pending: bool,
     /// The last write error, surfaced by the pane's op-error banner.
-    op_error: Option<String>,
+    op_error: Option<AppError>,
 }
 
 impl TemplatesStore {
@@ -85,7 +86,7 @@ impl TemplatesStore {
     #[doc(hidden)]
     pub fn set_failed_for_test(&mut self, error: &str) {
         self.templates = Loadable::Failed {
-            error: eidola_app_core::error::AppError::Config {
+            error: AppError::Config {
                 message: error.to_string(),
             },
             prior: None,
@@ -96,8 +97,8 @@ impl TemplatesStore {
         self.templates.value().map(|v| v.as_slice()).unwrap_or(&[])
     }
 
-    pub fn op_error(&self) -> Option<&str> {
-        self.op_error.as_deref()
+    pub fn op_error(&self) -> Option<&AppError> {
+        self.op_error.as_ref()
     }
 
     pub fn clear_op_error(&mut self, cx: &mut Context<Self>) {
@@ -170,7 +171,7 @@ impl TemplatesStore {
     /// included, and a refresh signalled meanwhile runs once this op lands.
     fn write_then_relist<F>(&mut self, cx: &mut Context<Self>, op: F)
     where
-        F: FnOnce(Arc<AppCore>) -> crate::bridge::BoxFuture<Result<(), String>>
+        F: FnOnce(Arc<AppCore>) -> crate::bridge::BoxFuture<Result<(), AppError>>
             + crate::bridge::MaybeSend
             + 'static,
     {
@@ -250,7 +251,6 @@ impl TemplatesStore {
                     Ok(())
                 })
                 .await
-                .map_err(|e| e.to_string())
             })
         });
     }
@@ -288,7 +288,6 @@ impl TemplatesStore {
                     Ok(())
                 })
                 .await
-                .map_err(|e| e.to_string())
             })
         });
     }
@@ -299,7 +298,6 @@ impl TemplatesStore {
                 bridge(core, move |c| async move { c.remove_template(id).await })
                     .await
                     .map(|_| ())
-                    .map_err(|e| e.to_string())
             })
         });
     }
@@ -314,7 +312,6 @@ impl TemplatesStore {
                 })
                 .await
                 .map(|_| ())
-                .map_err(|e| e.to_string())
             })
         });
     }

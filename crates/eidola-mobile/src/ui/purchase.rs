@@ -213,7 +213,10 @@ impl Render for PurchaseView {
                     body = body
                         .child(error_note(
                             "purchase/error",
-                            msg::purchase_failed(cx, error.to_string()),
+                            msg::purchase_failed(
+                                cx,
+                                eidola_gui_common::error_copy::text(error, cx).to_string(),
+                            ),
                             cx,
                         ))
                         .child(div().px(GUTTER).child(pill(
@@ -326,7 +329,10 @@ impl Render for PurchaseView {
             } else if let Some(failure) = &self.failure {
                 let text = match failure {
                     CheckoutFailure::StaleMint => msg::account_stale_mint(cx),
-                    CheckoutFailure::Refused(e) => msg::account_door_failed(cx, e.to_string()),
+                    CheckoutFailure::Refused(e) => msg::account_door_failed(
+                        cx,
+                        eidola_gui_common::error_copy::text(e, cx).to_string(),
+                    ),
                     CheckoutFailure::Shell(e) => msg::account_door_failed(cx, e.clone()),
                 };
                 body = body.child(error_note("purchase/checkout-error", text, cx));
