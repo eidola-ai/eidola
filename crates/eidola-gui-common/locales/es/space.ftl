@@ -30,6 +30,7 @@ space-continue-answer-label = Continuar esta respuesta desde donde se detuvo
 space-continuing = Continuando…
 
 space-highlight-picker-group = Mensajes que citan este pasaje
+space-highlight-picker-group-post = Mensajes que citan pasajes de este mensaje
 space-highlight-picker-heading = Citado por
 space-highlight-picker-here = { $byline }: { $snippet }
 space-highlight-picker-elsewhere = { $byline }, en { $space }

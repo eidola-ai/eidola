@@ -9,7 +9,7 @@ mod a11y;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
-use eidola_app_core::AppCore;
+use eidola_app_core::{AppCore, ReferenceSpec};
 use eidola_gui_common::probe::{ProbeEntry, clear_window, set_probes_enabled, window_entries};
 use eidola_mobile::protocol::Hello;
 use eidola_mobile::ui::app::{AppView, Booted};
@@ -46,8 +46,8 @@ enum Profile {
     NoAccount,
     /// An account whose server does not answer.
     Account,
-    /// No account, and two conversations: "Tides", and one
-    /// titled by its first words.
+    /// No account, and two conversations: "Tides", whose second post
+    /// quotes its first, and one titled by its first words.
     Conversations,
 }
 
@@ -89,9 +89,27 @@ impl Phone {
                         .unwrap();
                     let titled = core.create_space(Some("Tides".into())).await.unwrap();
                     let other = core.create_space(None).await.unwrap();
-                    for space in [titled, other] {
-                        core.post("words".into(), Some(space.id)).await.unwrap();
+                    for space in [&titled, &other] {
+                        core.post("words".into(), Some(space.id.clone()))
+                            .await
+                            .unwrap();
                     }
+                    let posts = core.get_space_tree(titled.id.clone()).await.unwrap();
+                    let quoted = ReferenceSpec {
+                        antecedent_action_id: posts[0].action_id.clone(),
+                        content_block_id: Some(posts[0].blocks[0].id.clone()),
+                        range_start: Some(0),
+                        range_end: Some(5),
+                        annotation: None,
+                    };
+                    core.post_with_references(
+                        "quoting".into(),
+                        Some(titled.id),
+                        Some(posts[0].action_id.clone()),
+                        vec![quoted],
+                    )
+                    .await
+                    .unwrap();
                 }
                 Profile::Account => core
                     .set_account_credentials("eidola", "acct_test".into(), "s3cret".into())
@@ -627,4 +645,69 @@ fn the_first_run_lays_out_at_the_devices_largest_text(cx: &mut TestAppContext) {
     phone.tap("onboarding/cta/existing-account");
     phone.wait_for("onboarding/page/existing-account");
     fits(&mut phone, "onboarding");
+}
+
+/// The posts quoting a post are reached from the menu a screen reader opens on
+/// it, with no highlighted passage to tap.
+#[gpui::test]
+fn the_posts_quoting_a_post_are_reached_from_its_menu(cx: &mut TestAppContext) {
+    use gpui::accesskit::Action;
+    let mut phone = Phone::start(cx, &["es"], Profile::Conversations);
+    let window = phone.cx.update(|window, _| window.window_handle());
+    let tides = ["library/row/0", "library/row/1"]
+        .into_iter()
+        .find(|row| phone.wait_for(row).label.contains("Tides"))
+        .unwrap();
+    phone.tap(tides);
+    phone.wait_for("space/post/1");
+
+    // The index of quotes is read once the post is on show.
+    let mut offered = None;
+    for _ in 0..200 {
+        let post = phone.tree().probed("space/post/0").id;
+        phone
+            .cx
+            .simulate_accessibility_action(post, Action::ShowContextMenu, None);
+        phone.cx.run_until_parked();
+        offered = phone.find("space/context-menu/quoted-by");
+        if offered.is_some() {
+            break;
+        }
+        phone.cx.simulate_keystrokes("escape");
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let offered = offered.expect("the post is quoted");
+    assert_eq!(
+        (offered.role, offered.label.as_ref()),
+        (Role::MenuItem, "Citado por…")
+    );
+
+    let tree = phone.tree();
+    a11y::click(
+        &mut phone.cx,
+        window,
+        tree.probed("space/context-menu/quoted-by"),
+    );
+    phone.cx.run_until_parked();
+    let tree = phone.tree();
+    let row = tree.probed("space/highlight/picker/0");
+    assert_eq!(tree.focused().map(|n| n.id), Some(row.id), "{tree}");
+    assert_eq!(
+        tree.probed("space/highlight/picker").label.as_deref(),
+        Some("Mensajes que citan este pasaje")
+    );
+    let bounds = phone.wait_for("space/highlight/picker/0").bounds;
+    assert!(
+        bounds.left() >= px(0.) && bounds.right() <= px(390.),
+        "{bounds:?}"
+    );
+
+    a11y::click(&mut phone.cx, window, row);
+    phone.cx.run_until_parked();
+    let tree = phone.tree();
+    assert_eq!(
+        tree.focused().and_then(|n| n.probe.as_deref()),
+        Some("space/post/1"),
+        "{tree}"
+    );
 }

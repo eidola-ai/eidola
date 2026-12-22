@@ -2497,6 +2497,119 @@ impl SpaceView {
             .collect()
     }
 
+    /// [`Self::highlight_ranges`] of post `node_id`; none if it is not here.
+    pub(crate) fn highlights_of(
+        &self,
+        node_id: &SharedString,
+        cx: &gpui::App,
+    ) -> Vec<(Range<usize>, u64)> {
+        self.posts
+            .iter()
+            .position(|p| p.action_id.as_deref() == Some(node_id.as_ref()))
+            .map(|i| self.highlight_ranges(i, cx))
+            .unwrap_or_default()
+    }
+
+    /// Open the picker over every highlighted passage of post `node_id`: the way
+    /// to them without a pointer. `by_keyboard` puts the keyboard on the first
+    /// row, and on the post when the picker closes. One quoting post is a list
+    /// of one, so the reader hears where they would go before going.
+    pub(crate) fn open_quoted_by(
+        &mut self,
+        node_id: &SharedString,
+        by_keyboard: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let highlights = self.highlights_of(node_id, cx);
+        let Some((first, _)) = highlights.first() else {
+            return;
+        };
+        let several_passages = highlights.iter().any(|(range, _)| range != first);
+        let incoming = self.space.read(cx).incoming_references(node_id);
+        let choices: Vec<_> = highlights
+            .iter()
+            .filter_map(|(_, key)| incoming.get(*key as usize))
+            .map(|r| (r.item_id.clone(), r.ordinal))
+            .collect();
+        let rows: Vec<_> = choices.iter().map(|_| cx.focus_handle()).collect();
+        if by_keyboard && let Some(row) = rows.first() {
+            // The post is what `sync_tree_focus` goes back to.
+            self.focus_post(node_id.clone(), window, cx);
+            window.focus(row, cx);
+        }
+        self.highlight_picker = Some(super::HighlightPicker {
+            anchor_action_id: node_id.to_string(),
+            choices,
+            several_passages,
+            rows,
+        });
+        cx.notify();
+    }
+
+    /// Keep the keyboard on a row of the open picker when the row it was on is
+    /// gone: an edit elsewhere can withdraw a quote while the picker stands.
+    pub(crate) fn sync_picker_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = &self.highlight_picker else {
+            return;
+        };
+        let Some(at) = picker.rows.iter().position(|row| row.is_focused(window)) else {
+            return;
+        };
+        let last = self.picker_rows(window, cx).len().checked_sub(1);
+        if let Some(last) = last.filter(|last| at > *last) {
+            let row = picker.rows[last].clone();
+            window.focus(&row, cx);
+        }
+    }
+
+    /// The picker's keys: ↑/↓ wrap over its rows, Home/End go to the ends.
+    /// Returns whether it took the press. Enter and Space are the row's own,
+    /// Escape the view root's.
+    fn handle_picker_key(
+        &mut self,
+        ev: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(picker) = &self.highlight_picker else {
+            return false;
+        };
+        let count = self.picker_rows(window, cx).len();
+        if count == 0 || ev.keystroke.modifiers.modified() {
+            return false;
+        }
+        let at = picker.rows.iter().position(|row| row.is_focused(window));
+        let to = match (ev.keystroke.key.as_str(), at) {
+            ("home", _) | ("down", None) => 0,
+            ("end", _) | ("up", None) => count - 1,
+            ("down", Some(i)) => (i + 1) % count,
+            ("up", Some(i)) => (i + count - 1) % count,
+            _ => return false,
+        };
+        let row = picker.rows[to].clone();
+        window.focus(&row, cx);
+        cx.notify();
+        true
+    }
+
+    /// Follow a picker row. A reader who was on it with the keyboard lands on
+    /// the post it leads to when that is in this conversation.
+    fn choose_picker_row(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
+        let held = self
+            .highlight_picker
+            .as_ref()
+            .is_some_and(|p| p.rows.iter().any(|row| row.is_focused(window)));
+        let here = self
+            .posts
+            .iter()
+            .any(|p| p.action_id.as_deref() == Some(target.as_str()));
+        self.navigate_to_action(target.clone(), window, cx);
+        if held && here {
+            self.focus_post(target.into(), window, cx);
+        }
+    }
+
     /// A plain click on highlighted text in post `node_id`: one referencing
     /// post navigates straight there; several open the picker so the choice is
     /// the user's rather than a guess.
@@ -2535,6 +2648,8 @@ impl SpaceView {
                         .iter()
                         .map(|r| (r.item_id.clone(), r.ordinal))
                         .collect(),
+                    several_passages: false,
+                    rows: many.iter().map(|_| cx.focus_handle()).collect(),
                 });
                 cx.notify();
             }
@@ -2757,7 +2872,7 @@ impl SpaceView {
         window: &Window,
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
-        self.highlight_picker.as_ref()?;
+        let picker = self.highlight_picker.as_ref()?;
         // Rows come from the live index. An empty resolution is *closed* by
         // `close_highlight_picker_if_empty` before a frame that would show it;
         // this stays as the guard that no interleaving paints an empty
@@ -2772,8 +2887,17 @@ impl SpaceView {
             .probe(
                 "space/highlight/picker",
                 gpui::Role::Group,
-                msg::space_highlight_picker_group(cx),
+                if picker.several_passages {
+                    msg::space_highlight_picker_group_post(cx)
+                } else {
+                    msg::space_highlight_picker_group(cx)
+                },
             )
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if this.handle_picker_key(ev, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             // An opaque popover over the page (see `crate::overlay`): a click
             // on a row must not also land in the post beneath it.
             .contain_mouse(Overlay::Popover)
@@ -2809,6 +2933,13 @@ impl SpaceView {
                         gpui::Role::Button,
                         row.accessible,
                     )
+                    .when_some(picker.rows.get(idx), |d, focus| {
+                        d.track_focus(
+                            &focus
+                                .clone()
+                                .tab_stop(!crate::focus::tab_stops_suppressed()),
+                        )
+                    })
                     .w_full()
                     .px_1()
                     .py_0p5()
@@ -2841,7 +2972,7 @@ impl SpaceView {
                             .child(msg::space_highlight_picker_ordinal(cx, n))
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.navigate_to_action(target.clone(), window, cx);
+                        this.choose_picker_row(target.clone(), window, cx);
                     })),
             );
         }

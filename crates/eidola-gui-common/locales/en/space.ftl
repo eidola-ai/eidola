@@ -123,6 +123,9 @@ space-continuing = Continuing…
 # opens when a clicked passage was quoted by more than one post, listing each
 # so the reader chooses the target rather than the app guessing.
 space-highlight-picker-group = Posts quoting this passage
+# The same list opened from the post's own menu, when what is quoted is several
+# passages of the post.
+space-highlight-picker-group-post = Posts quoting passages in this post
 space-highlight-picker-heading = Quoted by
 # A referrer this window holds: the byline the page already shows for that post,
 # plus the opening of what it says.

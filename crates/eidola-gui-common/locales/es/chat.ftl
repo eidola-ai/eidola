@@ -82,6 +82,7 @@ chat-menu-select-all = Seleccionar todo
 chat-menu-quote = Citar
 chat-menu-quote-reply = Citar en una respuesta
 chat-menu-quote-elsewhere = Citar en otro lugar…
+chat-menu-quoted-by = Citado por…
 
 # --- The map along the window’s edge (src/space_view/minimap.rs) ---
 

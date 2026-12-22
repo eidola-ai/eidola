@@ -7,7 +7,9 @@
 //!
 //! - **A read-only post body** (settled posts, a streaming reply): *Select All*
 //!   always, and — only while that editor actually holds a selection — *Copy*,
-//!   plus *Quote* / *Quote in Reply* when the selection is a quotable one.
+//!   plus *Quote* / *Quote in Reply* when the selection is a quotable one, and
+//!   *Quoted By…* when another post quotes this one: the list a click on a
+//!   highlighted passage opens, for every passage of the post at once.
 //! - **An editable editor** (the composer, an inline Edit session): *Cut*,
 //!   *Copy*, *Paste*, *Select All* — Cut and Copy only while something is
 //!   selected, and *Paste* only while the clipboard actually holds text. The
@@ -83,6 +85,8 @@ pub(crate) struct PostContextMenu {
     pub(crate) can_copy: bool,
     pub(crate) can_paste: bool,
     pub(crate) quotable: bool,
+    /// Whether another post quotes a passage that stands highlighted in this one.
+    pub(crate) quoted: bool,
     /// Whether this reader may compose here at all (`viewer_may_act`), asked
     /// at open time like everything else on this snapshot. It separates the
     /// two quote rows that land a draft *in this conversation* from
@@ -127,6 +131,7 @@ enum ItemAction {
     Quote,
     QuoteInReply,
     QuoteElsewhere,
+    QuotedBy,
 }
 
 /// The menu's width — wide enough for "Quote in Reply" at the UI size, narrow
@@ -199,6 +204,12 @@ impl SpaceView {
             }
             _ => false,
         };
+        let quoted = match &target {
+            ContextTarget::Post {
+                node_id: Some(node_id),
+            } => !self.highlights_of(node_id, cx).is_empty(),
+            _ => false,
+        };
 
         // On a phone a press leaves the editor the keyboard: taking it would put
         // the on-screen one away.
@@ -214,6 +225,7 @@ impl SpaceView {
             can_copy,
             can_paste,
             quotable,
+            quoted,
             may_act: self.viewer_may_act(cx),
             focus,
             previous,
@@ -450,6 +462,13 @@ impl SpaceView {
                         action: ItemAction::QuoteElsewhere,
                     });
                 }
+                if menu.quoted {
+                    items.push(Item {
+                        slug: "quoted-by",
+                        label: msg::chat_menu_quoted_by,
+                        action: ItemAction::QuotedBy,
+                    });
+                }
                 items.push(Item {
                     slug: "select-all",
                     label: msg::chat_menu_select_all,
@@ -484,6 +503,16 @@ impl SpaceView {
             }
             ItemAction::QuoteElsewhere => {
                 self.quote_elsewhere(&crate::actions::QuoteElsewhere, window, cx)
+            }
+            ItemAction::QuotedBy => {
+                if let ContextTarget::Post {
+                    node_id: Some(node_id),
+                } = &menu.target
+                {
+                    // A menu worked with the pointer alone has no cursor.
+                    let by_keyboard = menu.cursor.is_some();
+                    self.open_quoted_by(node_id, by_keyboard, window, cx);
+                }
             }
         }
         cx.notify();
@@ -624,7 +653,12 @@ impl SpaceView {
                         gpui::Role::MenuItem,
                         label.clone(),
                     )
-                    .when(on_cursor, |d| d.aria_active_descendant().bg(theme.muted))
+                    .when(on_cursor, |d| {
+                        // The hover tint alone is too faint to find by day.
+                        d.aria_active_descendant()
+                            .bg(theme.muted)
+                            .shadow(crate::focus::ring_shadows(crate::focus::ring_colors()))
+                    })
                     .w_full()
                     .px_1p5()
                     .py_0p5()
