@@ -26,9 +26,11 @@ gpui-kit-assets = "=1.1.0"
 # exposes `Options::ENABLE_EMPTY_NESTED_LISTS` — we need pulldown to parse
 # `  - \n` (and similar empty-nested-item shapes) as a list item rather than
 # lazy-continuation text so the editor's chain query stays correct mid-typing
-# — plus block display math. Switch back to crates.io once the upstream PRs
-# land. `std` is required (the fork's default disables it via
-# `default-features = false`); we don't need `html` or `getopts`.
+# — plus block display math (a line holding only `$$` opens or closes a
+# display math block). Upstream pulldown-cmark has neither feature; the fork
+# can give way to the crates.io release only if it gains both.
+# `default-features = false` drops `html` and `getopts`, which we don't need,
+# so `std` is enabled explicitly.
 pulldown-cmark = { git = "https://github.com/eidola-ai/pulldown-cmark", branch = "eidola", default-features = false, features = ["std"] }
 # RaTeX — parse + lay out LaTeX math expressions into a DisplayList of
 # absolute-coordinate drawing commands. We walk the DisplayList and

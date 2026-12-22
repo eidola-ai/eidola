@@ -9320,7 +9320,7 @@ dependencies = [
 [[package]]
 name = "pulldown-cmark"
 version = "0.13.1"
-source = "git+https://github.com/eidola-ai/pulldown-cmark?branch=eidola#fe50ea3ae3e4f1b3b5ab29f6a615814e0a6305c7"
+source = "git+https://github.com/eidola-ai/pulldown-cmark?branch=eidola#87fe4041d30fa64f660137a705251cc86fca0254"
 dependencies = [
  "bitflags 2.13.2",
  "memchr",
@@ -9349,7 +9349,7 @@ checksum = "007d8adb5ddab6f8e3f491ac63566a7d5002cc7ed73901f72057943fa71ae1ae"
 [[package]]
 name = "pulldown-cmark-escape"
 version = "0.11.0"
-source = "git+https://github.com/eidola-ai/pulldown-cmark?branch=eidola#fe50ea3ae3e4f1b3b5ab29f6a615814e0a6305c7"
+source = "git+https://github.com/eidola-ai/pulldown-cmark?branch=eidola#87fe4041d30fa64f660137a705251cc86fca0254"
 
 [[package]]
 name = "pulp"
@@ -11117,7 +11117,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32824fab5e16e6c4d86dc1ba84489390419a39f97699852b66480bb87d297ed8"
 dependencies = [
  "bstr",
- "dirs 5.0.1",
+ "dirs 6.0.0",
  "os_str_bytes",
 ]
 
@@ -14656,7 +14656,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.48.0",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
