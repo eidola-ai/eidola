@@ -9,6 +9,7 @@ pub mod backends_settings;
 pub use eidola_gui_common::bridge;
 pub mod chrome;
 pub mod cli_link;
+mod copied;
 pub use eidola_gui_common::focus;
 pub mod gateway_switch;
 pub mod general;

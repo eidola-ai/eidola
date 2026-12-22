@@ -7,12 +7,6 @@
 //! gateways it can name is the registry's (`BackendsStore::enabled_gateways`),
 //! so one that is disabled or removed falls back to the first enabled one
 //! (`effective`).
-//!
-//! **Its words are pinned to English with the panes around it**
-//! (`msg_in(SOURCE_LOCALE)`): both panes are still English as a whole, and a
-//! translated row inside them is the failure the wholesale rule names. The
-//! messages are in every locale already, so the panes' extraction swaps one
-//! value.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -24,7 +18,7 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme, h_flex};
 
-use crate::i18n::{SOURCE_LOCALE, msg_in};
+use crate::i18n::msg;
 use crate::probe::Probe as _;
 use crate::stores::BackendsStore;
 
@@ -243,13 +237,19 @@ pub fn switcher(
     }
     let theme = cx.theme();
     let on_select = Rc::new(on_select);
-    let mut chips = h_flex().flex_wrap().gap_1();
-    for gateway in gateways {
+    let count = gateways.len();
+    // The row's visible name stands beside the choices; it names their group.
+    let mut chips = h_flex()
+        .id(prefix)
+        .probe(prefix, gpui::Role::Group, msg::gateway_switcher_label(cx))
+        .flex_wrap()
+        .gap_1();
+    for (idx, gateway) in gateways.into_iter().enumerate() {
         let active = gateway.id == current;
         let name = gateway.display_name.clone();
         let aria = match surface {
-            Surface::Account => msg_in::gateway_switcher_account_name(SOURCE_LOCALE, name.clone()),
-            Surface::Wallet => msg_in::gateway_switcher_wallet_name(SOURCE_LOCALE, name.clone()),
+            Surface::Account => msg::gateway_switcher_account_name(cx, name.clone()),
+            Surface::Wallet => msg::gateway_switcher_wallet_name(cx, name.clone()),
         };
         let id = gateway.id.clone();
         let on_select = on_select.clone();
@@ -259,6 +259,8 @@ pub fn switcher(
                 .track_focus(&focus.tab_stop(&gateway.id, cx))
                 .probe(format!("{prefix}/{}", gateway.id), gpui::Role::Button, aria)
                 .aria_selected(active)
+                .aria_position_in_set(idx + 1)
+                .aria_size_of_set(count)
                 .cursor_pointer()
                 .px_2()
                 .py_0p5()
@@ -288,7 +290,7 @@ pub fn switcher(
                     .flex_none()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(msg_in::gateway_switcher_label(SOURCE_LOCALE)),
+                    .child(msg::gateway_switcher_label(cx)),
             )
             .child(chips)
             .into_any_element(),
@@ -297,10 +299,10 @@ pub fn switcher(
 
 /// What the Account pane says for an added gateway with no account: where
 /// one is created or linked, since Get Started is about the seeded gateway.
-pub fn no_account_text(backends: &BackendsStore, backend: &str) -> SharedString {
+pub fn no_account_text(backends: &BackendsStore, backend: &str, cx: &App) -> SharedString {
     let name = backends
         .get(backend)
         .map(|b| b.display_name.clone())
         .unwrap_or_else(|| backend.to_string());
-    msg_in::gateway_no_account(SOURCE_LOCALE, name, backend.to_string())
+    msg::gateway_no_account(cx, name, backend.to_string())
 }
