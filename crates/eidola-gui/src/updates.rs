@@ -827,8 +827,10 @@ fn render_claims_changed(
 fn render_chain(release: &VerifiedRelease, cx: &gpui::App) -> impl IntoElement {
     let mut col = v_flex().w_full().gap_2().text_sm();
     if !release.skipped_versions.is_empty() {
-        let text =
-            crate::i18n::msg::updates_skipped_versions(cx, release.skipped_versions.join(", "));
+        let text = crate::i18n::msg::updates_skipped_versions(
+            cx,
+            crate::i18n::fmt::enumeration(cx, &release.skipped_versions),
+        );
         col = col.child(
             div()
                 .id("updates-skipped-versions")

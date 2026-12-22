@@ -61,7 +61,7 @@ Settings → General → **Command line** links `/usr/local/bin/eidola` to the r
 29. **Never clobber.** Replace the link with a regular file (`sudo rm /usr/local/bin/eidola && echo 'echo mine' | sudo tee /usr/local/bin/eidola`), then switch away from General and back. The row names the file, says Eidola won't replace it, and offers **no verb**. Repeat with a link to something else (`sudo ln -sf /bin/echo /usr/local/bin/eidola`): the row names `/bin/echo` and offers no verb. Neither is touched.
 30. **Translocation.** Download a build, leave it quarantined in `~/Downloads` and open it from there (macOS runs it from an `AppTranslocation` path). The row says macOS is running it from a temporary location and asks you to move it to Applications; there is no verb.
 31. **Development builds** (`crates/eidola-gui/build/Eidola.app`) are real bundles, so the row works there too and links to the build directory. Remember to update or remove that link afterwards.
-32. **Locale.** With `language = "fr"` in the profile's `config.toml`, the whole General pane, the command-line row included, reads in French; the Terminal command and the paths do not change.
+32. **Language.** In Settings → General ▸ Language, choose **Français**. At once, with no restart, the whole window reads in French, the General pane's command-line row included; the Terminal command and the paths do not change. So do the menu bar, the Dock icon's menu, the menu-bar glyph's menu and the title of every open window. The **Fenêtre** menu still lists the open windows and still offers the system's own window commands. Each language is offered under its own name in every language. Choose **Suivre le système** to go back, and check that the choice survives a relaunch.
 33. On Linux the General pane has no Command line section.
 
 ## The app icon
@@ -94,7 +94,7 @@ Tests drive this pane over stub stores, a real database, and a stand-in Tor netw
 49. **An external server over Tor.** Add an OpenAI-compatible server at an `http://` or LAN address, then pick **Tor** on its Network row in its detail under Settings → Backends: the choice springs back to Direct and the band under the row explains why. At an `https://` public address the choice stands and its requests go over Tor.
 50. **Another door.** With Settings → Network open, run `eidola configure --transport tor` in a terminal: the pane moves to Tor and Tor starts, without touching the window.
 51. **VoiceOver.** Each default chip reads "Default transport: …" with its selected state; each refusal band is read with the control's name first; the Mullvad switch reads its name and state.
-52. **Locale.** With `language = "fr"` (or `zh-Hans`) in `config.toml`, Settings → Network reads wholly in that language, the paths "Settings ▸ …" excepted; the Network row in each backend's detail under Settings → Backends reads in it too, with the rest of that pane.
+52. **Language.** With another language chosen in Settings → General, Settings → Network reads wholly in it, and so does each backend's detail under Settings → Backends.
 
 ## Regression sweep (nothing here should have moved)
 

@@ -34,7 +34,10 @@ impl BackendsSettingsView {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(readable(msg::backends_openai_pinned(cx, pinned.join(", "))))
+                    .child(readable(msg::backends_openai_pinned(
+                        cx,
+                        crate::i18n::fmt::enumeration(cx, &pinned),
+                    )))
                     .into_any_element(),
             );
         }

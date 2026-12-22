@@ -1651,7 +1651,6 @@ impl BackendsSettingsView {
     fn transport_row(&self, backend: &BackendInfo, cx: &Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme();
         let voice = Voice::Active;
-        let tag = voice.tag(cx);
         let default = self.default_now(cx);
         let resolves = crate::network_settings::resolution(backend, default.as_ref());
         let name = backend.display_name.clone();
@@ -1670,19 +1669,15 @@ impl BackendsSettingsView {
             let (label, aria) = match &setting {
                 TransportSetting::Fixed(t) => (
                     network_copy::name(t, voice, cx),
-                    crate::i18n::msg_in::network_backend_choice_name(
-                        tag,
+                    msg::network_backend_choice_name(
+                        cx,
                         name.clone(),
                         network_copy::route(t, voice, cx).to_string(),
                     ),
                 ),
                 _ => (
-                    crate::i18n::msg_in::network_backend_follow(tag, default_name.to_string()),
-                    crate::i18n::msg_in::network_backend_follow_name(
-                        tag,
-                        default_name.to_string(),
-                        name.clone(),
-                    ),
+                    msg::network_backend_follow(cx, default_name.to_string()),
+                    msg::network_backend_follow_name(cx, default_name.to_string(), name.clone()),
                 ),
             };
             let active = backend.transport == setting;
@@ -1719,13 +1714,13 @@ impl BackendsSettingsView {
                 }));
             chips = chips.child(chip);
         }
-        let line = crate::i18n::msg_in::network_backend_resolves(
-            tag,
+        let line = msg::network_backend_resolves(
+            cx,
             name.clone(),
             network_copy::route(&resolves, voice, cx).to_string(),
         );
         let mut col = v_flex().w_full().gap_1().child(trust_row(
-            crate::i18n::msg_in::network_backend_row(tag),
+            msg::network_backend_row(cx),
             cx,
             v_flex().flex_1().min_w_0().gap_1().child(chips).child(
                 div()
@@ -1748,7 +1743,7 @@ impl BackendsSettingsView {
             let message = crate::error_copy::text_as(error, voice, cx);
             let band = format!("settings/backends/{}/transport/error", backend.id);
             let dismiss = format!("{band}/dismiss");
-            let subject = crate::i18n::msg_in::network_backend_row(tag);
+            let subject = msg::network_backend_row(cx);
             let id = backend.id.clone();
             col = col.child(
                 h_flex()
@@ -1757,8 +1752,8 @@ impl BackendsSettingsView {
                     .probe(
                         band,
                         gpui::Role::Alert,
-                        crate::i18n::msg_in::network_error_about(
-                            tag,
+                        msg::network_error_about(
+                            cx,
                             format!("{name} · {subject}"),
                             message.to_string(),
                         ),
@@ -1773,10 +1768,7 @@ impl BackendsSettingsView {
                             .probe(
                                 dismiss,
                                 gpui::Role::Button,
-                                crate::i18n::msg_in::network_error_dismiss_name(
-                                    tag,
-                                    format!("{name} · {subject}"),
-                                ),
+                                msg::network_error_dismiss_name(cx, format!("{name} · {subject}")),
                             )
                             .cursor_pointer()
                             .text_color(theme.muted_foreground)
@@ -1938,24 +1930,15 @@ pub(crate) fn refusal_text(error: &AppError, cx: &App) -> SharedString {
         AppError::BackendHeld { backend, holdings } => msg::backends_refused_held(
             cx,
             backend.clone(),
-            join_phrases(&removal::holdings_phrases(holdings, cx)),
+            fmt::enumeration(cx, &removal::holdings_phrases(holdings, cx)),
         ),
         AppError::BackendRestorable { backend, holdings } => msg::backends_refused_restorable(
             cx,
             backend.clone(),
-            join_phrases(&removal::holdings_phrases(holdings, cx)),
+            fmt::enumeration(cx, &removal::holdings_phrases(holdings, cx)),
         ),
         other => crate::error_copy::text(other, cx),
     }
-}
-
-/// Phrases joined into one clause, for a sentence that carries a list.
-fn join_phrases(phrases: &[SharedString]) -> String {
-    phrases
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// A hash as a reader can compare it at a glance: the algorithm and its first

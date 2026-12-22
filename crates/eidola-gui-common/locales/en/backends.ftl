@@ -6,8 +6,7 @@
 # missing from another locale falls back to English at runtime; a message that
 # exists only in another locale is a build error.
 #
-# The pane's *nav* label is deliberately not here: it is an English literal
-# beside the others, and the nav row's probe name derives from it.
+# The pane's nav label is with the other panes', in menus.ftl.
 
 ## The list
 

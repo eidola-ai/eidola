@@ -1,0 +1,571 @@
+//! The app around the conversation — menus, window chrome, Settings and its
+//! panes, Updates, About, onboarding — in more than one language: what each
+//! says, what a screen reader is given of it, and where the keyboard goes.
+
+#[path = "support/panes.rs"]
+mod panes;
+
+use eidola_app_core::proxy::{LocalExposure, ProxyKeyInfo, ProxySettings};
+use eidola_app_core::updates::{
+    InstallFailure, InstallRefusal, InstallStatus, ReleaseAttestant, UpdateCheckResult,
+    UpdateCheckSnapshot, VerifiedRelease,
+};
+use eidola_app_core::{
+    BackendInfo, BackendKind, BackendTransport, ConfigState, EidolaRole, EidolaTrust,
+    LocalModelInfo, LocalModelIntegrity, LocalModelOrigin, LocalModelStatus, LocalModelsState,
+    MeasurementInfo, MeasurementPlatform, SocksPoolInfo, TorState, TransportSetting,
+};
+use eidola_gui::about::AboutView;
+use eidola_gui::chrome::ChromeRoot;
+use eidola_gui::i18n::{self, msg_in};
+use eidola_gui::onboarding::OnboardingView;
+use eidola_gui::settings::{SettingsPane, SettingsView};
+use eidola_gui::stores::{Stores, StoresStub};
+use eidola_gui::updates::UpdatesView;
+use gpui::{AnyWindowHandle, AppContext as _, Entity, MenuItem, Role, TestAppContext};
+
+use panes::*;
+
+/// English, and one language each screen is read in besides.
+const READ_IN: [&str; 2] = ["en", "fr"];
+
+/// The sentences to look for on a page, from anything readable as text.
+macro_rules! said {
+    ($($words:expr),* $(,)?) => {
+        vec![$($words.to_string()),*]
+    };
+}
+
+/// [`assert_reads`] in every language of [`READ_IN`].
+#[track_caller]
+fn assert_reads_everywhere(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    sentences: impl Fn(&'static str) -> Vec<String>,
+) {
+    for tag in READ_IN {
+        let sentences = sentences(tag);
+        let sentences: Vec<&str> = sentences.iter().map(String::as_str).collect();
+        assert_reads(cx, window, tag, &sentences);
+    }
+}
+
+fn config() -> ConfigState {
+    ConfigState {
+        default_template: "00000000-0000-7000-8000-000000000010".into(),
+        has_account: true,
+        has_account_secret: true,
+        account_id: Some("00000000-0000-7000-8000-000000000111".into()),
+        account_secret: Some("a-secret".into()),
+        domain_separator: "ACT-v1:eidola:inference:production:2026-03-05".into(),
+        appearance: eidola_app_core::config::AppearanceSetting::System,
+        time_of_day_tint: eidola_app_core::config::TimeOfDayTint::On,
+        light_character: eidola_app_core::config::LightCharacter::Neutral,
+        font_scale: 1.0,
+        language: None,
+    }
+}
+
+fn trust() -> EidolaTrust {
+    EidolaTrust {
+        base_url: "https://eidola.example/v1".into(),
+        base_url_pin: "https://eidola.example/v1".into(),
+        base_url_is_override: false,
+        trusted_measurements: Vec::new(),
+        trusted_measurements_are_override: false,
+        pinned_measurement: MeasurementInfo {
+            platform: MeasurementPlatform::SevSnp,
+            measurement: "11223344".repeat(12),
+            host_data: "aabbccdd".repeat(8),
+            guest_policy: "0x30133".into(),
+        },
+        has_hardware_root_ca: false,
+        hardware_root_ca_pem: None,
+        has_hardware_intermediate_ca: false,
+        hardware_intermediate_ca_pem: None,
+    }
+}
+
+fn backend(id: &str, kind: BackendKind, name: &str, url: Option<&str>) -> BackendInfo {
+    BackendInfo {
+        id: id.into(),
+        role: (kind == BackendKind::Eidola).then_some(EidolaRole::Gateway),
+        kind,
+        display_name: name.into(),
+        enabled: true,
+        base_url: url.map(Into::into),
+        has_api_key: false,
+        model_overrides: None,
+        transport: TransportSetting::DIRECT,
+        resolved_transport: BackendTransport::Direct,
+        created_at: 0,
+    }
+}
+
+fn furnished(s: &mut StoresStub) {
+    s.config_state = Some(config());
+    s.eidola_trust = Some(trust());
+    s.backends = vec![
+        backend("eidola", BackendKind::Eidola, "Eidola", None),
+        backend("local", BackendKind::Local, "Local", None),
+        backend(
+            "my-box",
+            BackendKind::OpenAi,
+            "My box",
+            Some("http://192.168.1.20:8000"),
+        ),
+    ];
+    s.local_models = Some(LocalModelsState {
+        engine_path: Some("/opt/llama-server".into()),
+        models: vec![LocalModelInfo {
+            id: "tiny-a@local".into(),
+            slug: "tiny-a".into(),
+            display_name: "Tiny A".into(),
+            file_name: "tiny-a.gguf".into(),
+            size_bytes: Some(3_000_000_000),
+            source_url: None,
+            status: LocalModelStatus::Available,
+            last_error: None,
+            on_disk: true,
+            spec: None,
+            origin: LocalModelOrigin::Managed,
+            path: None,
+            sha256: None,
+            integrity: Some(LocalModelIntegrity::Intact),
+        }],
+        folders: Vec::new(),
+    });
+    s.transport_default = Some(BackendTransport::Tor);
+    s.socks_pool = Some(SocksPoolInfo {
+        proxies: Vec::new(),
+        preset: None,
+        refreshed_at: None,
+    });
+    s.tor_state = Some(TorState::NotStarted);
+    s.proxy_settings = Some(ProxySettings {
+        enabled: false,
+        bind_address: "127.0.0.1".into(),
+        bind_port: 11437,
+        local_exposure: LocalExposure::Loaded,
+        backends: vec!["eidola".into()],
+        exposed_ids: vec!["eidola".into()],
+        live_key_count: 1,
+    });
+    s.proxy_keys = vec![ProxyKeyInfo {
+        id: "k-live".into(),
+        label: "My editor".into(),
+        prefix: "eid-Ab3xQ9".into(),
+        created_at: 0,
+        last_used_at: None,
+        revoked_at: None,
+        auto_prompt_cache: false,
+        strict_fields: false,
+    }];
+}
+
+fn settings(
+    cx: &mut TestAppContext,
+    pane: SettingsPane,
+) -> (AnyWindowHandle, Entity<SettingsView>, Stores) {
+    let stores = stub_stores(cx, furnished);
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| v.select(pane, cx));
+    (window, view, stores)
+}
+
+// ---------------------------------------------------------------------------
+// Menus
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn the_menus_are_in_the_readers_language(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        i18n::install(cx);
+        let names = |cx: &gpui::App| -> Vec<String> {
+            eidola_gui::app_menus(cx)
+                .iter()
+                .map(|menu| menu.name.to_string())
+                .collect()
+        };
+        let dock = |cx: &gpui::App| -> Vec<String> {
+            eidola_gui::dock_menu(cx)
+                .iter()
+                .filter_map(|item| match item {
+                    MenuItem::Action { name, .. } => Some(name.to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(names(cx), ["Eidola", "Space", "Edit", "View", "Window"]);
+        assert_eq!(dock(cx), ["New Space", "Library…"]);
+        i18n::apply("fr", cx);
+        assert_eq!(
+            names(cx),
+            ["Eidola", "Espace", "Édition", "Présentation", "Fenêtre"]
+        );
+        assert_eq!(dock(cx), ["Nouvel espace", "Bibliothèque…"]);
+        i18n::apply("zh-Hans", cx);
+        assert_eq!(names(cx)[4], "窗口");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn the_settings_nav_is_one_tab_stop_moved_by_the_arrow_keys(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _stores) = settings(cx, SettingsPane::General);
+
+    let tree = assert_reads(cx, window, "fr", &["Général", "Réseau", "Portefeuille"]);
+    let general = tree.probed("settings/nav/general");
+    assert!(general.is(Role::Tab));
+    assert_eq!(general.aria["selected"], true);
+    let general = general.clone();
+    a11y::click(cx, window, &general);
+
+    press(cx, window, "down");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.selected()),
+        SettingsPane::Backends
+    );
+    let tree = a11y::tree(cx, window);
+    assert_eq!(
+        tree.focused().and_then(|n| n.probe.as_deref()),
+        Some("settings/nav/backends"),
+        "the focus follows the selection"
+    );
+    press(cx, window, "end");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.selected()),
+        SettingsPane::Wallet
+    );
+    press(cx, window, "home");
+    assert_eq!(
+        view.read_with(cx, |v, _| v.selected()),
+        SettingsPane::General
+    );
+}
+
+#[gpui::test]
+fn every_language_is_offered_under_its_own_name(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, _view, _stores) = settings(cx, SettingsPane::General);
+    let tree = assert_reads(cx, window, "fr", &[&msg_in::general_language_note("fr")]);
+    let system = tree.probed("settings/general/language/system");
+    assert_eq!(system.aria["toggled"], "True", "nothing chosen follows it");
+    for (tag, own_name) in [
+        ("en", "English"),
+        ("es", "Español"),
+        ("fr", "Français"),
+        ("zh-Hans", "简体中文"),
+        ("zh-Hant", "繁體中文"),
+    ] {
+        let node = tree.probed(&format!("settings/general/language/{tag}"));
+        assert_eq!(
+            node.label.as_deref(),
+            Some(&*msg_in::general_language_choice("fr", own_name))
+        );
+        assert_eq!(node.aria["toggled"], "False");
+    }
+}
+
+#[gpui::test]
+fn the_general_pane_can_be_read(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, _view, _stores) = settings(cx, SettingsPane::General);
+    assert_reads_everywhere(cx, window, |tag| {
+        said![
+            msg_in::general_appearance(tag),
+            msg_in::general_day_night_note(tag),
+            msg_in::general_time_of_day_note(tag),
+            msg_in::general_light_note(tag),
+            msg_in::general_text_size_note(tag),
+            msg_in::general_language_note(tag),
+            msg_in::general_startup(tag),
+        ]
+    });
+}
+
+#[gpui::test]
+fn the_network_pane_can_be_read(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, _view, _stores) = settings(cx, SettingsPane::Network);
+    assert_reads_everywhere(cx, window, |tag| {
+        said![
+            msg_in::network_lead(tag),
+            msg_in::network_note_tor(tag),
+            msg_in::network_follows(tag),
+            msg_in::network_follows_note(tag),
+            msg_in::network_tor(tag),
+        ]
+    });
+}
+
+#[gpui::test]
+fn the_proxy_pane_can_be_read(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, _view, _stores) = settings(cx, SettingsPane::Proxy);
+    assert_reads_everywhere(cx, window, |tag| {
+        said![
+            msg_in::proxy_lead(tag),
+            msg_in::proxy_stopped(tag),
+            msg_in::proxy_backends_note(tag),
+            msg_in::proxy_exposure_note(tag),
+            msg_in::proxy_keys(tag),
+            msg_in::proxy_keys_note(tag),
+        ]
+    });
+}
+
+#[gpui::test]
+fn the_backends_pane_and_each_backend_can_be_read(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _stores) = settings(cx, SettingsPane::Backends);
+    assert_reads_everywhere(cx, window, |tag| {
+        said![msg_in::backends_lead(tag), "Eidola", "My box"]
+    });
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+
+    pane.update(cx, |v, cx| v.open_backend("eidola", cx));
+    assert_reads_everywhere(cx, window, |tag| {
+        said![msg_in::backends_eidola_subtitle(tag)]
+    });
+
+    pane.update(cx, |v, cx| v.open_backend("local", cx));
+    assert_reads_everywhere(cx, window, |tag| {
+        said![
+            msg_in::backends_local_engine(tag, "/opt/llama-server"),
+            "Tiny A",
+            i18n::fmt::rules::bytes(tag, 3_000_000_000, i18n::fmt::ByteUnits::Decimal),
+        ]
+    });
+
+    pane.update(cx, |v, cx| v.open_backend("my-box", cx));
+    assert_reads_everywhere(cx, window, |_| said!["My box"]);
+}
+
+// ---------------------------------------------------------------------------
+// About and Updates
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn about_can_be_read(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, _view) = open_view(cx, |window, cx| cx.new(|cx| AboutView::new(window, cx)));
+    assert_reads_everywhere(cx, window, |tag| {
+        said![
+            msg_in::about_purpose_lead(tag),
+            msg_in::about_purpose_attestation(tag),
+            msg_in::about_source_note(tag),
+        ]
+    });
+}
+
+fn updates(cx: &mut TestAppContext, result: UpdateCheckResult) -> (AnyWindowHandle, Stores) {
+    let stores = stub_stores(cx, |s| {
+        s.update_check = Some(UpdateCheckSnapshot {
+            checked_at_ms: eidola_app_core::now_ms(),
+            result,
+        });
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| UpdatesView::new(stores.clone(), window, cx))
+    });
+    (window, stores)
+}
+
+#[gpui::test]
+fn an_update_and_what_stopped_it_can_be_read(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, stores) = updates(
+        cx,
+        UpdateCheckResult::UpdateAvailable {
+            release: VerifiedRelease {
+                skipped_versions: Vec::new(),
+                checkpoint: false,
+                version: "0.2.0".into(),
+                tag: "v0.2.0".into(),
+                git_commit: "0".repeat(40),
+                release_url: Some("https://example.invalid/v0.2.0".into()),
+                published_at: None,
+                ci_identity: "ci".into(),
+                rekor_log_index: 1,
+                attestants: vec![ReleaseAttestant {
+                    name: "Ada".into(),
+                    jurisdiction: "California".into(),
+                    rekor_log_index: 2,
+                }],
+                manifest_sha256: "ab".repeat(32),
+                review: None,
+                claims_accepted: false,
+            },
+        },
+    );
+    assert_reads_everywhere(cx, window, |tag| {
+        said![
+            msg_in::updates_available(tag, "0.2.0"),
+            msg_in::updates_install(tag),
+        ]
+    });
+
+    let mut stands = |cx: &mut TestAppContext, status: InstallStatus| {
+        stores
+            .update
+            .update(cx, |s, cx| s.set_install_status_for_test(status, cx));
+        let entries = painted(cx, window, "fr");
+        entry(&entries, "updates/install-note").clone()
+    };
+    let failed = stands(
+        cx,
+        InstallStatus::Failed {
+            version: "0.2.0".into(),
+            cause: InstallFailure::Storage,
+            message: "No space left on device".into(),
+        },
+    );
+    assert_eq!(failed.role, Role::Alert, "a failure interrupts");
+    let words = format!("{} {}", failed.label, failed.value.unwrap_or_default());
+    assert!(
+        words.contains(&*msg_in::updates_failed_storage("fr")),
+        "{words}"
+    );
+    assert!(
+        words.contains("No space left on device"),
+        "the system's own words stay: {words}"
+    );
+    let refused = stands(
+        cx,
+        InstallStatus::NotInstallable {
+            refusal: InstallRefusal::Nix,
+            reason: "installed with Nix".into(),
+        },
+    );
+    let words = format!("{} {}", refused.label, refused.value.unwrap_or_default());
+    assert!(
+        words.contains(&*msg_in::updates_refused_nix("fr")),
+        "{words}"
+    );
+}
+
+#[gpui::test]
+fn a_release_that_does_not_verify_warns_in_every_language(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, _stores) = updates(
+        cx,
+        UpdateCheckResult::Unverifiable {
+            review: None,
+            version: "0.2.0".into(),
+            tag: "v0.2.0".into(),
+            reason: "no Rekor entry".into(),
+        },
+    );
+    for tag in ["en", "es", "fr", "zh-Hans", "zh-Hant"] {
+        let entries = painted(cx, window, tag);
+        let warning = entry(&entries, "updates/security-warning");
+        assert_eq!(warning.role, Role::Alert);
+        let words = format!(
+            "{} {}",
+            warning.label,
+            warning.value.clone().unwrap_or_default()
+        );
+        assert!(
+            words.contains(&*msg_in::updates_unverifiable(tag, "0.2.0")),
+            "{tag}: {words}"
+        );
+        assert!(!has(&entries, "updates/install"));
+    }
+    assert_reads_everywhere(cx, window, |tag| {
+        said![msg_in::updates_unverifiable_consequence(tag)]
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Onboarding
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn each_onboarding_step_takes_the_focus_and_says_which_it_is(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |_| {});
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| OnboardingView::new(stores.clone(), window, cx))
+    });
+    // Without motion a step is in place at once.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    assert_reads_everywhere(cx, window, |tag| said![msg_in::onboarding_cta_pause(tag)]);
+
+    let tree = a11y::tree(cx, window);
+    let first = tree.focused().expect("the first step has the focus");
+    assert_eq!(first.probe.as_deref(), Some("onboarding/slide/0"));
+    let label = first.label.clone().unwrap();
+    assert!(label.starts_with("Étape 1 : "), "{label}");
+
+    let go = tree
+        .named(Role::Button, &msg_in::onboarding_cta_pause("fr"))
+        .clone();
+    a11y::click(cx, window, &go);
+    cx.run_until_parked();
+    let tree = a11y::tree(cx, window);
+    let second = tree.focused().expect("the next step has the focus");
+    assert_eq!(second.probe.as_deref(), Some("onboarding/slide/1"));
+    assert!(second.label.as_deref().unwrap().starts_with("Étape 2 : "));
+
+    // The next stop is this step's own, not the first step's again.
+    press(cx, window, "tab");
+    let tree = a11y::tree(cx, window);
+    let stop = tree.focused().expect("a control").id;
+    assert!(
+        tree.probed("onboarding/slide/1")
+            .walk()
+            .iter()
+            .any(|n| n.id == stop),
+        "Tab left the step:\n{tree}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Window chrome
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn the_primary_menu_holds_the_keyboard_and_gives_it_back(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let mut about = None;
+    let (window, _chrome) = open_view(cx, |window, cx| {
+        let view = cx.new(|cx| AboutView::new(window, cx));
+        about = Some(view.clone());
+        let chrome = ChromeRoot::always(view.into(), cx);
+        chrome.downcast::<ChromeRoot>().expect("the chrome")
+    });
+    let before = about.unwrap().read_with(cx, |v, cx| {
+        use gpui::Focusable as _;
+        v.focus_handle(cx)
+    });
+    assert!(is_focused(cx, window, &before));
+
+    click(cx, window, "chrome/menu");
+    let tree = assert_reads(cx, window, "fr", &["Menu d'Eidola"]);
+    let first = tree.focused().expect("an item has the focus").clone();
+    assert!(first.is(Role::MenuItem), "{first:?}");
+    assert_eq!(first.label.as_deref(), Some("Nouvel espace"));
+    assert_eq!(first.aria["position_in_set"], 0);
+    assert_eq!(tree.probed("chrome/menu").aria["expanded"], true);
+
+    press(cx, window, "down");
+    let tree = a11y::tree(cx, window);
+    let second = tree.focused().expect("an item has the focus");
+    assert!(second.is(Role::MenuItem));
+    assert_ne!(second.label, first.label);
+
+    press(cx, window, "escape");
+    let entries = painted(cx, window, "fr");
+    assert!(!has(&entries, "chrome/menu/panel"));
+    assert!(
+        is_focused(cx, window, &before),
+        "the focus went back to where it was"
+    );
+}
