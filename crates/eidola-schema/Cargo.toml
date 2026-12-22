@@ -21,6 +21,12 @@ rustls-pki-types = "1"
 webpki-roots = "1"
 sha2 = "0.11"
 eidola-tls = { path = "../eidola-tls" }
+# The binaries' own queries, asked the same questions before and after the
+# migrations (tests/migrations.rs).
+eidola-billing = { path = "../eidola-billing" }
+eidola-server-accounts = { path = "../eidola-server-accounts" }
+deadpool-postgres = "0.14"
+uuid = "1"
 # The migration linter (README.md, Lint). 2.68.0 is the newest squawk whose
 # rust-version the toolchain meets; later ones need Rust 1.99 or newer.
 # Cargo.lock holds squawk-parser, squawk-lexer and squawk-line-index at the

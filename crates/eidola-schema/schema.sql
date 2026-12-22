@@ -665,6 +665,12 @@ COMMENT ON FUNCTION record_credential_issuance IS
     'new issuance on a closing or closed account, after the stored lookup; '
     'otherwise debits and stores the issuance in one transaction.';
 
+-- Kept for account services that still call it. Current ones decide by a
+-- query of their own (eidola_billing::issuance::resolve_issuance_key), under
+-- the same lock and on the same clock;
+-- migrations/deferred/drop_issuance_and_dispute_functions.sql drops this once
+-- no running account service calls it.
+--
 -- Decide where an issuance stands before the terms gate, under the same
 -- account lock record_credential_issuance takes, so the verdict is ordered
 -- against every attempt under the idempotency key that may still be in
@@ -731,6 +737,13 @@ COMMENT ON FUNCTION resolve_issuance_key IS
     'earlier attempt was debited, otherwise whether the named key has stopped '
     'issuing by the database clock (final: nothing can debit under it again), '
     'does not issue yet (not final), or is the one issuing now.';
+
+-- Kept for account services that still call it, whose pruning deletes a
+-- retired key's stored issuances in this one statement. Current ones prune in
+-- bounded batches by a query of their own
+-- (eidola_billing::issuance::PRUNE_ISSUANCE_BATCH), on the same deadline;
+-- migrations/deferred/drop_issuance_and_dispute_functions.sql drops this once
+-- no running account service calls it.
 
 CREATE OR REPLACE FUNCTION prune_expired_issuances(p_retain_past_accept INTERVAL)
 RETURNS BIGINT
@@ -1041,6 +1054,13 @@ RETURNS BIGINT LANGUAGE SQL STABLE AS $$
                   ELSE balance.credits - debt.credits END FROM balance, debt
 $$;
 
+-- Kept for billing binaries that still call them: billing_collect_debt,
+-- billing_set_dispute_target and billing_refresh_charge. Current account
+-- services, billing workers and support CLIs settle disputes by queries of
+-- their own (eidola-billing's debt module), step for step as these do;
+-- migrations/deferred/drop_issuance_and_dispute_functions.sql drops them once
+-- no running binary calls them.
+--
 -- Consume an outstanding cash debt using credits at each lot's own price.
 -- Integer credits are rounded down: we never take extra credits to round cash.
 CREATE FUNCTION billing_collect_debt(p_dispute TEXT)
