@@ -20731,3 +20731,239 @@ fn retries_on_a_known_prompt_format_revalidate_effective_tools_and_undeclared_bo
         });
     }
 }
+
+// ===========================================================================
+// The terms gate: told ahead of a refusal, nothing futile sent while it holds
+// ===========================================================================
+
+/// Accept the documents the account service lists, as the owner does after
+/// reading them.
+fn accept_current_terms(core: &AppCore) {
+    let docs = core
+        .runtime()
+        .block_on(core.current_terms("eidola"))
+        .expect("the required documents");
+    let standing = core
+        .runtime()
+        .block_on(core.accept_terms("eidola", docs))
+        .expect("acceptance recorded");
+    assert!(standing.is_complete(), "got {standing:?}");
+}
+
+/// **The owner hears of a terms change before a conversion is refused.** The
+/// balance read the account surfaces already make names what is outstanding,
+/// and that alone marks the backend in the owner's status, with no issuance
+/// sent. Accepting clears both.
+#[test]
+fn the_balance_read_names_outstanding_terms_before_any_conversion() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig::default());
+        with_account(&core);
+        mock.issuance_knobs().require_terms(true);
+
+        let balances = core
+            .runtime()
+            .block_on(core.account_balances("eidola"))
+            .expect("balances");
+        assert_eq!(balances.terms_outstanding, ["terms_of_service"]);
+        assert_eq!(core.terms_required_backends(), ["eidola"]);
+        assert_eq!(mock.issuance_requests(), 0, "nothing was asked to convert");
+
+        accept_current_terms(&core);
+        assert_eq!(mock.terms_accepts(), 1);
+        assert!(core.terms_required_backends().is_empty());
+        let balances = core
+            .runtime()
+            .block_on(core.account_balances("eidola"))
+            .expect("balances");
+        assert!(balances.terms_outstanding.is_empty());
+    });
+}
+
+/// **An unattended agent crosses a terms change on its buffer, then stops
+/// converting until the owner accepts.** Its held credential keeps paying
+/// after enforcement begins, with nothing sent to the account service. The
+/// first request the wallet cannot pay reads the balance, which names the
+/// terms, and is refused `TermsAcceptanceRequired` without an issuance; every
+/// request after that is refused without asking the account service at all,
+/// and provisioner passes read the standing in place of issuing. Once the
+/// owner accepts, the next request converts and is answered.
+#[test]
+fn an_agent_crosses_a_terms_change_on_its_buffer_and_resumes_after_acceptance() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            // Every turn is charged its whole hold, so a small buffer runs out.
+            settled_charge: Some(u128::MAX),
+            ..mid_epoch()
+        });
+        with_account(&core);
+        core.runtime()
+            .block_on(core.account_allocate("eidola", 30_000))
+            .expect("the buffer");
+        assert_eq!(mock.issuance_requests(), 1);
+
+        mock.issuance_knobs().require_terms(true);
+        let account_requests = mock.account_service_requests();
+        let mut answered = 0;
+        let refused = loop {
+            match core
+                .runtime()
+                .block_on(core.chat("next step".into(), MODEL.into(), None))
+            {
+                Ok(_) => answered += 1,
+                Err(e) => break e,
+            }
+            assert!(answered < 50, "the buffer never ran out");
+        };
+        assert!(
+            answered >= 1,
+            "the buffer carried the agent past the change"
+        );
+        assert!(
+            matches!(refused, AppError::TermsAcceptanceRequired { .. }),
+            "got {refused:?}"
+        );
+        assert_eq!(mock.issuance_requests(), 1, "no conversion was attempted");
+        assert_eq!(
+            mock.account_service_requests(),
+            account_requests + 1,
+            "the one balance read that named the terms"
+        );
+        assert_eq!(core.terms_required_backends(), ["eidola"]);
+
+        let account_requests = mock.account_service_requests();
+        for _ in 0..3 {
+            let err = core
+                .runtime()
+                .block_on(core.chat("again".into(), MODEL.into(), None))
+                .expect_err("still held");
+            assert!(
+                matches!(err, AppError::TermsAcceptanceRequired { .. }),
+                "got {err:?}"
+            );
+        }
+        assert_eq!(
+            mock.account_service_requests(),
+            account_requests,
+            "a held account's requests ask the account service nothing"
+        );
+        for _ in 0..3 {
+            assert_eq!(provision(&core), ProvisionOutcome::TermsRequired);
+        }
+        assert_eq!(mock.issuance_requests(), 1, "nor does the provisioner");
+
+        accept_current_terms(&core);
+        assert!(core.terms_required_backends().is_empty());
+        core.runtime()
+            .block_on(core.chat("resume".into(), MODEL.into(), None))
+            .expect("accepted: the next request converts and is answered");
+        assert_eq!(mock.issuance_requests(), 2);
+    });
+}
+
+/// **A pending issuance the terms gate refused waits for acceptance, then is
+/// answered once.** Its original never reached the debit, so the retry meets
+/// the gate; it stays pending (an original that passed the gate before the
+/// change could still land) and is not asked for again while the account is
+/// held: each pass reads the standing in its place. Acceptance on another
+/// device is learned from that read, and the next pass's retry is debited
+/// and stored once.
+#[test]
+fn a_pending_issuance_refused_at_the_terms_gate_is_retried_only_after_acceptance() {
+    run(|| {
+        let (mock, core, _dir) = setup(mid_epoch());
+        spend_from_a_small_credential(&core, 100_000);
+        core.test_set_issuance_settle_age(std::time::Duration::ZERO);
+        mock.issuance_knobs().hold_next(1);
+        core.runtime()
+            .block_on(core.test_provision_once("eidola"))
+            .expect_err("the issuance's answer never came");
+        let requests = mock.issuance_requests();
+        let debits = mock.issuance_debits();
+
+        mock.issuance_knobs().require_terms(true);
+        provision(&core);
+        assert_eq!(
+            mock.issuance_requests(),
+            requests + 1,
+            "the retry that met the gate"
+        );
+        assert_eq!(core.terms_required_backends(), ["eidola"]);
+        for _ in 0..3 {
+            assert_eq!(provision(&core), ProvisionOutcome::TermsRequired);
+        }
+        assert_eq!(
+            mock.issuance_requests(),
+            requests + 1,
+            "not asked for again while held"
+        );
+
+        // Accepted elsewhere: this profile submits nothing, and learns it.
+        mock.issuance_knobs().require_terms(false);
+        provision(&core);
+        assert!(core.terms_required_backends().is_empty());
+        assert_eq!(mock.issuance_requests(), requests + 2);
+        assert_eq!(mock.issuance_debits(), debits + 1, "debited once");
+        assert!(
+            active_credentials(&core).contains(&(DEFAULT_ALLOCATION_CREDITS, 0)),
+            "{:?}",
+            active_credentials(&core)
+        );
+    });
+}
+
+/// A paid issuance whose answer was lost is still recovered while the terms
+/// gate holds the account: the account service answers a stored issuance
+/// before its gate, so only what the gate refused waits.
+#[test]
+fn a_lost_paid_issuance_is_recovered_while_terms_are_outstanding() {
+    run(|| {
+        let (mock, core, _dir) = setup(mid_epoch());
+        spend_from_a_small_credential(&core, 100_000);
+        core.test_set_issuance_settle_age(std::time::Duration::ZERO);
+        mock.issuance_knobs().lose_next(1);
+        core.runtime()
+            .block_on(core.test_provision_once("eidola"))
+            .expect_err("the answer was lost");
+        let debits = mock.issuance_debits();
+
+        mock.issuance_knobs().require_terms(true);
+        core.runtime()
+            .block_on(core.account_balances("eidola"))
+            .expect("balances");
+        assert_eq!(core.terms_required_backends(), ["eidola"]);
+        let recovered = core
+            .runtime()
+            .block_on(core.recover_pending_issuances("eidola"))
+            .expect("recovery");
+        assert_eq!(recovered.recovered.len(), 1);
+        assert_eq!(mock.issuance_debits(), debits, "answered from the store");
+    });
+}
+
+/// **A held account is read again on every provisioner pass, however idle the
+/// wallet.** A held account's own requests can make no spend (they are
+/// refused without asking), so a hold that waited for activity would never
+/// learn of acceptance on another device. Here a profile that has never
+/// spent is held by a balance read; passes report the hold and send no
+/// issuance, and the pass after acceptance elsewhere ends it.
+#[test]
+fn an_idle_held_account_learns_of_acceptance_elsewhere() {
+    run(|| {
+        let (mock, core, _dir) = setup(mid_epoch());
+        with_account(&core);
+        mock.issuance_knobs().require_terms(true);
+        core.runtime()
+            .block_on(core.account_balances("eidola"))
+            .expect("balances");
+        assert_eq!(core.terms_required_backends(), ["eidola"]);
+
+        assert_eq!(provision(&core), ProvisionOutcome::TermsRequired);
+        assert_eq!(core.terms_required_backends(), ["eidola"]);
+
+        mock.issuance_knobs().require_terms(false);
+        assert_eq!(provision(&core), ProvisionOutcome::Idle);
+        assert!(core.terms_required_backends().is_empty());
+        assert_eq!(mock.issuance_requests(), 0);
+    });
+}

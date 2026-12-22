@@ -890,6 +890,7 @@ fn account_balance_pools_and_plan_sublines_carry_their_values(cx: &mut TestAppCo
                 // buckets have their own unit tests.
                 expires_at: None,
             }],
+            terms_outstanding: Vec::new(),
         });
         s.prices = vec![PriceInfo {
             id: "price_once".into(),
@@ -934,6 +935,94 @@ fn account_balance_pools_and_plan_sublines_carry_their_values(cx: &mut TestAppCo
         gpui::Role::ListBoxOption,
         "One-time — $5",
         "5,000,000 credits, expire one year after purchase",
+    );
+
+    probe::set_probes_enabled(false);
+}
+
+/// **Outstanding terms are announced under the balance, with the documents
+/// and the control that accepts exactly them.** The notice is an alert, each
+/// document a link named with its version, and the control's name is the
+/// sentence affirmed. With nothing outstanding there is no notice.
+#[gpui::test]
+fn outstanding_terms_are_announced_with_the_documents_to_accept(cx: &mut TestAppContext) {
+    use eidola_gui::account::AccountView;
+
+    let _guard = probes_on();
+
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.eidola_trust = Some(probe_eidola_trust());
+        s.balances = Some(BalancesResult {
+            available: 4_200_000,
+            pools: Vec::new(),
+            terms_outstanding: vec!["terms_of_service".into()],
+        });
+        s.backends = backends_fixture();
+    });
+    stores.account.update(cx, |s, cx| {
+        s.set_terms_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            eidola_gui::loadable::Loadable::loaded(vec![eidola_app_core::TermsDocument {
+                document: "terms_of_service".into(),
+                version: 3,
+                url: "https://example.invalid/terms/".into(),
+                sha256: "c".repeat(64),
+            }]),
+            cx,
+        );
+    });
+    let account = stores.account.clone();
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AccountView::new(stores, window, cx))
+    });
+
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/account/terms",
+        gpui::Role::Alert,
+        "The Terms of Service or Privacy Policy changed. Credits you already hold keep \
+         working, but no more can be converted or bought until you review and accept the \
+         current version.",
+    );
+    let link = entries
+        .iter()
+        .find(|(n, _)| n == "settings/account/terms/link/terms-of-service")
+        .map(|(_, e)| e)
+        .expect("the document is linked");
+    assert_eq!(link.role, gpui::Role::Link);
+    assert!(
+        link.label.contains('3'),
+        "named with its version: {:?}",
+        link.label
+    );
+    assert_probe(
+        &entries,
+        "settings/account/terms/accept",
+        gpui::Role::Button,
+        "I agree to the Terms of Service and Privacy Policy.",
+    );
+
+    cx.update(|cx| {
+        account.update(cx, |s, cx| {
+            s.set_balances(
+                eidola_app_core::EIDOLA_BACKEND_ID,
+                BalancesResult {
+                    available: 4_200_000,
+                    pools: Vec::new(),
+                    terms_outstanding: Vec::new(),
+                },
+                cx,
+            )
+        })
+    });
+    let entries = fresh_entries(cx, window);
+    assert!(
+        !entries
+            .iter()
+            .any(|(n, _)| n.starts_with("settings/account/terms")),
+        "nothing outstanding, no notice"
     );
 
     probe::set_probes_enabled(false);
@@ -1332,6 +1421,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
         s.balances = Some(BalancesResult {
             available: 4_200_000,
             pools: Vec::new(),
+            terms_outstanding: Vec::new(),
         });
         s.models = vec![
             ModelInfo {
@@ -3046,6 +3136,7 @@ fn account_backends_stores(cx: &mut TestAppContext) -> Stores {
         s.balances = Some(BalancesResult {
             available: 4_200_000,
             pools: Vec::new(),
+            terms_outstanding: Vec::new(),
         });
         s.prices = vec![
             PriceInfo {
@@ -4185,6 +4276,7 @@ fn a_late_answer_for_the_previous_gateway_never_lands_on_the_account_pane(cx: &m
                 BalancesResult {
                     available: 9_999_999,
                     pools: Vec::new(),
+                    terms_outstanding: Vec::new(),
                 },
                 cx,
             )

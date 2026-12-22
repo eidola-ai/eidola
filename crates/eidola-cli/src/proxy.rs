@@ -176,5 +176,12 @@ pub async fn run(session: &Session, command: Command) -> Result<(), Failure> {
     if let Some(failure) = state.failure {
         eprintln!("listener error: {failure}");
     }
+    for backend in &state.terms_required {
+        println!(
+            "terms: acceptance required at {backend} — callers get \
+             `terms_acceptance_required` once its credits run out; run \
+             `eidola account --backend {backend} accept-terms`"
+        );
+    }
     Ok(())
 }

@@ -3001,6 +3001,11 @@ fn error_copy(e: &AppError, stores: &Stores, cx: &gpui::App) -> String {
             crate::i18n::msg::space_error_hold_exceeds_denomination(cx).to_string()
         }
         AppError::SpaceArchived { .. } => crate::i18n::msg::space_error_archived(cx).to_string(),
+        // The account service's terms gate, met at a conversion this request
+        // needed: only the owner can lift it, and the Account pane is where.
+        AppError::TermsAcceptanceRequired { .. } => {
+            crate::i18n::msg::space_error_terms_required(cx).to_string()
+        }
         AppError::UncachedRetryUnfunded => {
             crate::i18n::msg::space_error_uncached_retry_unfunded(cx).to_string()
         }

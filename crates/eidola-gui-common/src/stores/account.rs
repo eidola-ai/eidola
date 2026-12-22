@@ -25,7 +25,7 @@ use eidola_app_core::config;
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
     AccountCreateResult, AppCore, BalancesResult, CheckoutMint, PortalMint, PriceInfo,
-    SubscriptionInfo, TermsDocument,
+    SubscriptionInfo, TermsAcceptance, TermsDocument,
 };
 use gpui::{Context, Task};
 use tokio::sync::oneshot;
@@ -57,12 +57,17 @@ struct Cells {
     /// `request_account_create`**, so what is agreed to is what was shown.
     /// Empty `Loaded` means the server runs no acceptance gate.
     terms: Loadable<Vec<TermsDocument>>,
+    /// The owner's acceptance of the snapshot in `terms` for an existing
+    /// account ([`AccountStore::request_accept_terms`]): in flight, or the
+    /// standing the server reported after it.
+    acceptance: Loadable<TermsAcceptance>,
     /// Supersede slots — replacing cancels the predecessor. `Loading` on a
     /// cell implies its slot is `Some`.
     balances_task: Option<Task<()>>,
     prices_task: Option<Task<()>>,
     subscription_task: Option<Task<()>>,
     terms_task: Option<Task<()>>,
+    acceptance_task: Option<Task<()>>,
     /// The last account-lifecycle write error (today: reset), or `None`.
     /// Honest-states rule: a failed Settings button must say so. Cleared at the
     /// start of the next attempt and on success; rendered by `AccountView`.
@@ -78,6 +83,7 @@ struct EmptyCells {
     prices: Loadable<Vec<PriceInfo>>,
     subscription: Loadable<SubscriptionInfo>,
     terms: Loadable<Vec<TermsDocument>>,
+    acceptance: Loadable<TermsAcceptance>,
 }
 
 impl AccountStore {
@@ -153,6 +159,15 @@ impl AccountStore {
             .unwrap_or(&EMPTY.terms)
     }
 
+    /// The owner's acceptance from an account surface. See
+    /// [`AccountStore::request_accept_terms`].
+    pub fn acceptance(&self, backend: &str) -> &Loadable<TermsAcceptance> {
+        self.accounts
+            .get(backend)
+            .map(|c| &c.acceptance)
+            .unwrap_or(&EMPTY.acceptance)
+    }
+
     /// True while either cell is doing an initial load — the panes' "Loading…"
     /// hint (replaces the old shared `busy` flag for account surfaces).
     pub fn is_loading(&self, backend: &str) -> bool {
@@ -174,9 +189,17 @@ impl AccountStore {
         cells.balances_task = Some(cx.spawn(async move |this, cx| {
             let result = bridge(core, |c| async move { c.account_balances(&backend).await }).await;
             let _ = this.update(cx, |this, cx| {
+                // Outstanding terms are shown with the documents to accept,
+                // so the snapshot is read the moment they are named.
+                let review = result
+                    .as_ref()
+                    .is_ok_and(|b| !b.terms_outstanding.is_empty());
                 let cells = this.cells(&key);
                 cells.balances = std::mem::take(&mut cells.balances).resolve(result);
                 cells.balances_task = None;
+                if review && cells.terms_task.is_none() {
+                    this.refresh_terms_snapshot(&key, cx);
+                }
                 cx.notify();
             });
         }));
@@ -259,6 +282,69 @@ impl AccountStore {
                 cells.terms = std::mem::take(&mut cells.terms).resolve(result);
                 cells.terms_task = None;
                 cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Re-read the required documents for an existing account whose balance
+    /// read named some outstanding: the snapshot the Account pane shows and
+    /// then submits ([`AccountStore::request_accept_terms`]). Unlike
+    /// [`AccountStore::refresh_terms`] it is not a step of account setup, so
+    /// it enables nothing.
+    fn refresh_terms_snapshot(&mut self, backend: &str, cx: &mut Context<Self>) {
+        let Some(core) = self.app_core.clone() else {
+            return;
+        };
+        let key = backend.to_string();
+        let backend = key.clone();
+        let cells = self.cells(&key);
+        cells.terms = std::mem::take(&mut cells.terms).to_loading();
+        cells.terms_task = Some(cx.spawn(async move |this, cx| {
+            let result = bridge(
+                core,
+                move |c| async move { c.current_terms(&backend).await },
+            )
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                let cells = this.cells(&key);
+                cells.terms = std::mem::take(&mut cells.terms).resolve(result);
+                cells.terms_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Record the owner's acceptance of `presented` — **the snapshot the
+    /// surface rendered**, read from [`AccountStore::terms`] — for the account
+    /// `backend` holds, then re-read the balance, whose `terms_outstanding`
+    /// says whether anything is still owed. Acceptance is recorded exactly as
+    /// at account creation (`AppCore::accept_terms`), and it lets this
+    /// process convert credits again.
+    pub fn request_accept_terms(
+        &mut self,
+        backend: &str,
+        presented: Vec<TermsDocument>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(core) = self.app_core.clone() else {
+            return;
+        };
+        let key = backend.to_string();
+        let backend = key.clone();
+        let cells = self.cells(&key);
+        cells.acceptance = std::mem::take(&mut cells.acceptance).to_loading();
+        cells.acceptance_task = Some(cx.spawn(async move |this, cx| {
+            let result = bridge(core, move |c| async move {
+                c.accept_terms(&backend, presented).await
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                let cells = this.cells(&key);
+                cells.acceptance = std::mem::take(&mut cells.acceptance).resolve(result);
+                cells.acceptance_task = None;
+                this.refresh_balances(&key, cx);
             });
         }));
         cx.notify();

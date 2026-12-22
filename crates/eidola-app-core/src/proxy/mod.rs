@@ -99,6 +99,11 @@ pub struct Status {
     pub settings: ProxySettings,
     pub listening: Option<std::net::SocketAddr>,
     pub failure: Option<String>,
+    /// The Eidola backends whose account has not accepted the current terms,
+    /// as this process last learned it: their conversions wait for the owner
+    /// to accept. For the owner only: a proxy caller is told no more than
+    /// `terms_acceptance_required`.
+    pub terms_required: Vec<String>,
 }
 
 use std::net::IpAddr;

@@ -1602,6 +1602,7 @@ fn settings_account_pane_reachable_at_top_level(cx: &mut TestAppContext) {
         s.balances = Some(BalancesResult {
             available: 5_000_000,
             pools: Vec::new(),
+            terms_outstanding: Vec::new(),
         });
     });
     let (_w, view) = open_view(cx, |window, cx| {
@@ -2183,6 +2184,7 @@ fn onboarding_linking_another_account_clears_the_checkout_it_started(cx: &mut Te
             Ok(eidola_app_core::BalancesResult {
                 available: 1_000_000,
                 pools: Vec::new(),
+                terms_outstanding: Vec::new(),
             }),
             cx,
         )
@@ -3155,6 +3157,7 @@ fn stub_stores_with_config(cx: &mut TestAppContext) -> Stores {
         s.balances = Some(BalancesResult {
             available: 5_000_000,
             pools: Vec::new(),
+            terms_outstanding: Vec::new(),
         });
     })
 }
@@ -8540,6 +8543,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
             Ok(eidola_app_core::BalancesResult {
                 available: 1,
                 pools: Vec::new(),
+                terms_outstanding: Vec::new(),
             }),
             cx,
         )
@@ -8555,6 +8559,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
             Ok(eidola_app_core::BalancesResult {
                 available: 1_250,
                 pools: Vec::new(),
+                terms_outstanding: Vec::new(),
             }),
             cx,
         )

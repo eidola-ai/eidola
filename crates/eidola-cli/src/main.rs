@@ -1595,6 +1595,10 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                             .unwrap_or_default();
                         println!("  {} credits ({}{})", pool.amount, pool.source, expires);
                     }
+                    if let Some(line) = terms_outstanding_line(&balances.terms_outstanding, backend)
+                    {
+                        println!("{line}");
+                    }
                     Ok(())
                 }
                 Some(AccountCommand::Allocate { credits }) => {
@@ -3256,6 +3260,23 @@ fn report_terms_standing(standing: &TermsAcceptance) {
             );
         }
     }
+}
+
+/// The status line for documents the account has not accepted at their
+/// current versions, naming the command that accepts them; `None` when
+/// nothing is outstanding. The names come from the server.
+fn terms_outstanding_line(documents: &[String], backend: Option<&str>) -> Option<String> {
+    if documents.is_empty() {
+        return None;
+    }
+    let flag = backend
+        .map(|b| format!(" --backend {b}"))
+        .unwrap_or_default();
+    Some(format!(
+        "terms: acceptance required for {} — conversions and purchases are refused until \
+         `eidola account{flag} accept-terms`",
+        terminal::out(documents.join(" and "))
+    ))
 }
 
 /// One line per document: what it is, which version, where to read it, and

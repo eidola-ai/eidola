@@ -1077,6 +1077,11 @@ struct IssuanceKnobState {
     lose_signature: std::sync::atomic::AtomicU32,
     /// When non-zero, the gateway refuses every signature with this status.
     refuse_signing_with: std::sync::atomic::AtomicU32,
+    /// The account has not accepted the current terms of service: the
+    /// balance read lists it outstanding, and every issuance not already
+    /// stored is refused `428` before anything is debited, as the account
+    /// service's gate does. Accepting [`TERMS_SHA256`] clears it.
+    terms_outstanding: std::sync::atomic::AtomicBool,
 }
 
 impl IssuanceKnobs {
@@ -1148,7 +1153,22 @@ impl IssuanceKnobs {
             status => Some(status as u16),
         }
     }
+    /// Require acceptance of the current terms (see [`IssuanceKnobState`]);
+    /// `false` is the account having accepted them.
+    pub fn require_terms(&self, on: bool) {
+        self.0.terms_outstanding.store(on, Ordering::SeqCst);
+    }
+    fn terms_outstanding(&self) -> Vec<&'static str> {
+        if self.0.terms_outstanding.load(Ordering::SeqCst) {
+            vec!["terms_of_service"]
+        } else {
+            Vec::new()
+        }
+    }
 }
+
+/// The hash of the one document `GET /v1/terms` lists.
+pub const TERMS_SHA256: &str = "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e";
 
 /// An issuer key's advertised window, as the ISO 8601 strings `/v1/keys`
 /// carries (see [`MockConfig::key_window`]).
@@ -1497,6 +1517,10 @@ impl MockServer {
     /// Issuance requests received, retries included.
     pub fn issuance_requests(&self) -> u64 {
         self.issuer.issuance_requests.load(Ordering::SeqCst)
+    }
+    /// Every `POST /v1/account/terms` received.
+    pub fn terms_accepts(&self) -> u64 {
+        self.issuer.terms_accepts.load(Ordering::SeqCst)
     }
     /// Issuances that debited the account: a retry answered from what was
     /// stored is not one.
@@ -2024,6 +2048,8 @@ struct Issuer {
     held: std::sync::Mutex<Vec<SignedIssuance>>,
     /// Every `POST /v1/account/credentials` received.
     issuance_requests: AtomicU64,
+    /// Every `POST /v1/account/terms` received.
+    terms_accepts: AtomicU64,
     /// Every authorization the account service has stored, as the gateway
     /// checks one it is presented.
     authorizations: std::sync::Mutex<std::collections::HashMap<String, Authorized>>,
@@ -2123,6 +2149,7 @@ impl Issuer {
             issuances: std::sync::Mutex::new(std::collections::HashMap::new()),
             held: std::sync::Mutex::new(Vec::new()),
             issuance_requests: AtomicU64::new(0),
+            terms_accepts: AtomicU64::new(0),
             authorizations: std::sync::Mutex::new(std::collections::HashMap::new()),
             signature_requests: AtomicU64::new(0),
             account_service_lookups: AtomicU64::new(0),
@@ -2695,6 +2722,25 @@ async fn handle_conn(
             });
             write_json(&mut stream, 200, &body.to_string()).await?;
         }
+        ("GET", "/v1/terms") => {
+            let body = serde_json::json!({ "documents": [{
+                "document": "terms_of_service",
+                "version": 2,
+                "url": "https://example.invalid/terms/",
+                "sha256": TERMS_SHA256,
+            }]});
+            write_json(&mut stream, 200, &body.to_string()).await?;
+        }
+        ("POST", "/v1/account/terms") => {
+            issuer.terms_accepts.fetch_add(1, Ordering::SeqCst);
+            let parsed: serde_json::Value =
+                serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null);
+            if parsed.get("sha256").and_then(|s| s.as_str()) != Some(TERMS_SHA256) {
+                return write_json(&mut stream, 409, &error_body("not a required version")).await;
+            }
+            config.issuance.require_terms(false);
+            write_json(&mut stream, 204, "").await?;
+        }
         ("POST", "/v1/account/checkout") => {
             let url = issuer.payment_url.lock().unwrap().clone();
             let body = serde_json::json!({ "checkout_url": url });
@@ -2728,6 +2774,7 @@ async fn handle_conn(
             let body = serde_json::json!({
                 "available": config.balance,
                 "pools": [{ "amount": config.balance, "source": "mock", "expires_at": null }],
+                "terms_outstanding": config.issuance.terms_outstanding(),
             });
             write_json(&mut stream, 200, &body.to_string()).await?;
         }
@@ -3075,6 +3122,13 @@ async fn handle_authorization(
     }
     if let Some(status) = config.issuance.refusal() {
         return write_json(stream, status, &error_body("issuance refused")).await;
+    }
+    if !config.issuance.terms_outstanding().is_empty() {
+        let body = serde_json::json!({ "error": {
+            "message": "acceptance of the current terms_of_service is required",
+            "type": "terms_acceptance_required",
+        }});
+        return write_json(stream, 428, &body.to_string()).await;
     }
     // The key listed as current — the second one once a test swapped it.
     let issuing = config.key_swap.active(issuer);
@@ -5915,6 +5969,7 @@ async fn write_json(stream: &mut TcpStream, status: u16, body: &str) -> std::io:
         402 => "Payment Required",
         404 => "Not Found",
         409 => "Conflict",
+        428 => "Precondition Required",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Status",
