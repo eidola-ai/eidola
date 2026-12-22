@@ -420,6 +420,31 @@ test-billing:
     cargo test -p eidola-billing-worker -- --ignored --test-threads=1
     cargo test -p eidola-server-accounts -- --ignored --test-threads=1
 
+# Load the paid gateway path and the account service on a disposable stack
+# (its own Postgres container, a mock engine node, optimized servers) and
+# print aggregate latencies, refusals, settlement and gateway memory. Flags go
+# to the harness: `just load --rate 8 --duration 60`, `just load --help`.
+load *args:
+    cargo build --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' \
+        -p eidola-server-gateway --features eidola-server-gateway/local-dev --example local_gateway
+    cargo build --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' \
+        -p eidola-server-accounts --bin eidola-server-accounts
+    cargo run --release --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' \
+        -p eidola-loadtest --bin eidola-load -- {{args}}
+
+# The load harness's seconds-long smoke run, as CI runs it (Docker Postgres
+# unless BILLING_TEST_DATABASE_URL names a disposable server).
+load-smoke:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "${BILLING_TEST_DATABASE_URL:-}" ] && [ -z "${DATABASE_SSL_CERT:-}" ] && [ -f .dev-certs/postgres/ca.pem ]; then
+        DATABASE_SSL_CERT="$(cat .dev-certs/postgres/ca.pem)"
+        export DATABASE_SSL_CERT
+    fi
+    cargo build -p eidola-server-gateway --features eidola-server-gateway/local-dev --example local_gateway
+    cargo build -p eidola-server-accounts --bin eidola-server-accounts
+    cargo test -p eidola-loadtest --test smoke -- --ignored --nocapture
+
 # Schema migration tests create and drop databases of their own, so the role
 # in BILLING_TEST_DATABASE_URL needs CREATEDB.
 test-schema:

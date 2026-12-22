@@ -436,4 +436,11 @@ impl OutputParser {
     pub fn calls_emitted(&self) -> usize {
         self.calls
     }
+
+    /// Whether the next id would be sampled inside the reasoning: before the
+    /// first `</think>` id of a response that thinks. That id itself is the
+    /// last reasoning token; an id after `<|im_end|>` or the finish is not.
+    pub fn in_reasoning(&self) -> bool {
+        self.state == State::Reasoning && !self.ended
+    }
 }

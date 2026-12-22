@@ -3135,6 +3135,7 @@ impl Space {
             model: String::new(),
             input_tokens: None,
             output_tokens: None,
+            reasoning_tokens: None,
             credits_charged: 0,
             response_action_id: if declined {
                 None

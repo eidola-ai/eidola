@@ -3490,6 +3490,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "eidola-loadtest"
+version = "0.1.1"
+dependencies = [
+ "anonymous-credits",
+ "axum",
+ "base64 0.23.1",
+ "bytes",
+ "ciborium",
+ "clap",
+ "eidola-billing",
+ "eidola-common",
+ "eidola-schema",
+ "eidola-server-accounts",
+ "eidola-server-gateway",
+ "eidola-tls",
+ "futures-util",
+ "hex",
+ "rand_core 0.6.4",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tinfoil-shim-mock",
+ "tokio",
+ "tokio-postgres",
+ "tokio-postgres-rustls",
+]
+
+[[package]]
 name = "eidola-mobile"
 version = "0.1.1"
 dependencies = [

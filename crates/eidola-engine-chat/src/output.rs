@@ -29,7 +29,7 @@ use crate::ChatFormat;
 use crate::args::ToolSchemas;
 use crate::deepseek::output::{DsmlParser, ReasoningSplitter};
 use crate::error::ChatError;
-use crate::reasoning::{ReasoningDelta, ReasoningParser};
+use crate::reasoning::{ReasoningDelta, ReasoningExtent, ReasoningParser};
 use crate::tokenizer::{Detokenizer, Tokenizer};
 use crate::tool_call::xml::{Markup, ToolCallParser};
 use crate::tool_call::{CallIdSource, ToolCall, ToolCallDelta};
@@ -210,6 +210,13 @@ impl Reasoning {
         match self {
             Reasoning::Think(parser) => parser.finish(),
             Reasoning::DeepSeek(splitter) => splitter.finish(),
+        }
+    }
+
+    fn extent(&self) -> ReasoningExtent {
+        match self {
+            Reasoning::Think(parser) => parser.extent(),
+            Reasoning::DeepSeek(splitter) => splitter.extent(),
         }
     }
 }
@@ -443,6 +450,12 @@ impl OutputParser {
             _ if r.is_empty() => Some((c.clone(), Vec::new())),
             _ => None,
         }
+    }
+
+    /// How far into the text fed ([`Self::push_text`]) the reasoning reaches,
+    /// for counting reasoning tokens ([`crate::reasoning::ReasoningTokens`]).
+    pub fn reasoning_extent(&self) -> ReasoningExtent {
+        self.reasoning.extent()
     }
 
     /// Feeds one generated token. An id the tokenizer does not define is refused

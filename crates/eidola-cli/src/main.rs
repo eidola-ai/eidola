@@ -3202,8 +3202,13 @@ fn chat_summary(result: &eidola_app_core::ChatResult) -> String {
             ),
         }
     }
+    // The output's reasoning share, where the backend reported one.
+    let reasoning = match result.reasoning_tokens {
+        Some(n) if n > 0 => format!(" ({n} reasoning)"),
+        _ => String::new(),
+    };
     out.push_str(&format!(
-        "---\nspace: {}  model: {}  tokens: {}/{}  credits: {}",
+        "---\nspace: {}  model: {}  tokens: {}/{}{reasoning}  credits: {}",
         result.space_id,
         result.model,
         result.input_tokens.unwrap_or(0),
@@ -3968,6 +3973,7 @@ mod tests {
             model: "kimi-k2".into(),
             input_tokens: Some(11),
             output_tokens: Some(4096),
+            reasoning_tokens: None,
             credits_charged: 320,
             response_action_id: Some("a2".into()),
             declined: None,
@@ -3992,6 +3998,28 @@ mod tests {
             cut_off.contains("---\nspace: s1  model: kimi-k2  tokens: 11/4096  credits: 320"),
             "and the footer is unchanged beneath it: {cut_off:?}"
         );
+    }
+
+    #[test]
+    fn the_footer_shows_the_outputs_reasoning_share_when_reported() {
+        let reasoned = chat_summary(&eidola_app_core::ChatResult {
+            reasoning_tokens: Some(3000),
+            ..finished_turn(false)
+        });
+        assert!(
+            reasoned.ends_with("tokens: 11/4096 (3000 reasoning)  credits: 320"),
+            "{reasoned:?}"
+        );
+        for unreported in [None, Some(0)] {
+            let plain = chat_summary(&eidola_app_core::ChatResult {
+                reasoning_tokens: unreported,
+                ..finished_turn(false)
+            });
+            assert!(
+                plain.ends_with("tokens: 11/4096  credits: 320"),
+                "{plain:?}"
+            );
+        }
     }
 
     #[test]
@@ -5166,6 +5194,7 @@ mod tests {
                 model: model.into(),
                 input_tokens: Some(1),
                 output_tokens: Some(1),
+                reasoning_tokens: None,
                 credits_charged: 2,
                 response_action_id: None,
                 declined: None,

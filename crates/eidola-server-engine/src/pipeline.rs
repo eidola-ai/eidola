@@ -31,6 +31,7 @@ use eidola_engine_chat::json::Json;
 use eidola_engine_chat::mimo::RenderOptions;
 use eidola_engine_chat::qwen;
 use eidola_engine_chat::qwen4::{self, Qwen4Tokenizer};
+use eidola_engine_chat::reasoning::ReasoningTokens;
 use eidola_engine_chat::{
     ChatDelta, ChatInput, Detokenizer, FinishReason, OutputConfig, OutputParser, PrefixedCallIds,
     Prompt, StopCause, ToolSchemas,
@@ -470,6 +471,8 @@ pub struct Step {
 pub struct Decoder {
     model: Arc<LoadedModel>,
     completion_tokens: u32,
+    /// Of those, the ones spent reasoning ([`Self::reasoning_tokens`]).
+    reasoning_tokens: u32,
     done: bool,
     window_bound: bool,
     reading: Reading,
@@ -500,6 +503,8 @@ struct TextReading {
     /// The model sampled a special token the text does not show, so nothing
     /// given out can render it back.
     dropped_token: bool,
+    /// Counts the tokens spent reasoning, placed by the text each completed.
+    reasoning: ReasoningTokens,
 }
 
 const MAX_TRACKED_ADDED: usize = 3;
@@ -537,6 +542,7 @@ impl Decoder {
                     decoded: 0,
                     added: Vec::new(),
                     dropped_token: false,
+                    reasoning: ReasoningTokens::default(),
                     detok: Detokenizer::new(output.skip_special_tokens),
                     stop: StopMatcher::new(stop),
                     parser: OutputParser::new(output, ids),
@@ -547,6 +553,7 @@ impl Decoder {
         Decoder {
             model,
             completion_tokens: 0,
+            reasoning_tokens: 0,
             done: false,
             window_bound: false,
             reading,
@@ -574,6 +581,18 @@ impl Decoder {
         self.completion_tokens
     }
 
+    /// Of [`Self::completion_tokens`], those sampled inside the reasoning: its
+    /// delimiters included, never a token of the answer or of a tool call
+    /// (`eidola_engine_chat::reasoning::ReasoningTokens` for text formats,
+    /// `qwen4::OutputParser::in_reasoning` for Qwen4). Every token when the
+    /// output ends inside the reasoning. While the response runs, a token whose
+    /// text is held back undecided (a possible delimiter, a possible stop
+    /// sequence) is counted once decided; the count is exact once finished.
+    /// Informational: nothing prices from it.
+    pub fn reasoning_tokens(&self) -> u32 {
+        self.reasoning_tokens
+    }
+
     /// Feeds one engine event's tokens and finish.
     pub fn push(&mut self, tokens: &[u32], finish: Option<EngineFinish>) -> Result<Step, ApiError> {
         if self.done {
@@ -589,6 +608,7 @@ impl Decoder {
                     tokens,
                     finish,
                 )?;
+                self.reasoning_tokens = text.reasoning.count();
                 self.done = step.finish.is_some();
                 Ok(step)
             }
@@ -596,6 +616,7 @@ impl Decoder {
                 let mut step = Step::default();
                 for (i, &t) in tokens.iter().enumerate() {
                     self.completion_tokens += 1;
+                    self.reasoning_tokens += u32::from(parser.in_reasoning());
                     // The EOS that ends the response is not output.
                     let last = i + 1 == tokens.len();
                     if last && finish == Some(EngineFinish::Stop) && tokenizer.is_eos(t) {
@@ -662,12 +683,15 @@ impl TextReading {
             // The EOS that ends the response is not text (it is usually special anyway).
             let last = i + 1 == tokens.len();
             if last && finish == Some(EngineFinish::Stop) && tokenizer.is_eos(t) {
+                self.reasoning.sampled(self.decoded..self.decoded);
                 break;
             }
             let text = self
                 .detok
                 .push(tokenizer, t)
                 .map_err(|_| ApiError::Internal("the engine produced an unknown token"))?;
+            self.reasoning
+                .sampled(self.decoded..self.decoded + text.len());
             if self.detok.is_lossy() {
                 // Invalid UTF-8 became U+FFFD: the text is not the bytes sampled,
                 // wherever in the stream that happened.
@@ -687,11 +711,13 @@ impl TextReading {
             if matched {
                 let (tail, reason) = self.parser.finish(StopCause::StopSequence);
                 append(&mut step.delta, tail);
+                self.reasoning.finish(self.parser.reasoning_extent());
                 step.finish = Some(reason);
                 step.stopped_by_sequence = true;
                 return Ok(step);
             }
         }
+        self.reasoning.settle(self.parser.reasoning_extent());
         if let Some(f) = finish {
             let memory_bound = f == EngineFinish::KvExhausted;
             let cause = finish_cause(f)?;
@@ -716,6 +742,7 @@ impl TextReading {
             };
             let (tail, reason) = self.parser.finish(cause);
             append(&mut step.delta, tail);
+            self.reasoning.finish(self.parser.reasoning_extent());
             if reason == FinishReason::Length {
                 // Continuable only where a continuation would be exact and could
                 // run: not at the context window (no room is left for one), not out

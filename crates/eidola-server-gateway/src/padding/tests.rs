@@ -9,7 +9,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::*;
-use crate::types::{ChatCompletionChunk, Usage};
+use crate::types::{ChatCompletionChunk, CompletionTokensDetails, Usage};
 
 // ---------------------------------------------------------------------------
 // Parsers a client might use
@@ -220,11 +220,15 @@ fn delta_strategy() -> impl Strategy<Value = Delta> {
 }
 
 fn usage_strategy() -> impl Strategy<Value = Usage> {
-    (0u32..100_000, 0u32..100_000).prop_map(|(p, c)| Usage {
-        prompt_tokens: p,
-        completion_tokens: c,
-        total_tokens: p + c,
-    })
+    (0u32..100_000, 0u32..100_000)
+        .prop_flat_map(|(p, c)| (Just(p), Just(c), proptest::option::of(0..=c)))
+        .prop_map(|(p, c, reasoning)| Usage {
+            prompt_tokens: p,
+            completion_tokens: c,
+            total_tokens: p + c,
+            completion_tokens_details: reasoning
+                .map(|reasoning_tokens| CompletionTokensDetails { reasoning_tokens }),
+        })
 }
 
 proptest! {
@@ -298,6 +302,7 @@ proptest! {
         prop_assert_eq!(cost(&read_back[0]), cost(&usage));
         prop_assert_eq!(read_back[0].prompt_tokens, usage.prompt_tokens);
         prop_assert_eq!(read_back[0].completion_tokens, usage.completion_tokens);
+        prop_assert_eq!(read_back[0].completion_tokens_details, usage.completion_tokens_details);
     }
 }
 
@@ -596,6 +601,7 @@ async fn each_tick_is_one_http_chunk_of_the_frame_size() {
             prompt_tokens: 3,
             completion_tokens: 4,
             total_tokens: 7,
+            completion_tokens_details: None,
         },
     );
     let release = Arc::new(Notify::new());
