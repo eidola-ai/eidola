@@ -410,7 +410,7 @@ fn day_colors() -> ThemeConfigColors {
     c.danger_foreground = some("#fefaf5");
     c.success = some("#3f7d4a");
     c.success_foreground = some("#fefaf5");
-    c.warning = some("#a3741a");
+    c.warning = some("#8f6516");
     c.warning_foreground = some("#fefaf5");
     c.info = some("#3a6f8c");
     c.info_foreground = some("#fefaf5");
@@ -518,7 +518,7 @@ fn night_colors() -> ThemeConfigColors {
     c.accent_foreground = some("#a89c88");
 
     // Status
-    c.danger = some("#d2664b");
+    c.danger = some("#d97359");
     c.danger_foreground = some("#15191e");
     c.success = some("#7eae8a");
     c.success_foreground = some("#15191e");
@@ -888,6 +888,54 @@ mod tests {
         let uniform = tinted(night_colors(), [0x4a, 0x6f, 0xa5], 0.12);
         assert_eq!(dawn.background, uniform.background);
         assert_eq!(dawn.secondary, uniform.secondary);
+    }
+
+    /// WCAG relative luminance of a `#rrggbb` color.
+    fn luminance(hex: &Option<SharedString>) -> f32 {
+        let raw = hex.as_ref().unwrap().strip_prefix('#').unwrap();
+        let channel = |i: usize| {
+            let c = u8::from_str_radix(&raw[i..i + 2], 16).unwrap() as f32 / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(0) + 0.7152 * channel(2) + 0.0722 * channel(4)
+    }
+
+    /// Every color that sets small text reaches WCAG AA (4.5:1) on the page
+    /// ground, in both families and under every tint.
+    #[test]
+    fn text_colors_meet_aa_contrast_on_the_page() {
+        for (family, colors, dark) in [
+            ("day", day_colors(), false),
+            ("night", night_colors(), true),
+        ] {
+            for character in [
+                LightCharacter::Cool,
+                LightCharacter::Neutral,
+                LightCharacter::Warm,
+            ] {
+                let c = character_colors(colors.clone(), dark, character);
+                let ground = luminance(&c.background);
+                for (field, hex) in [
+                    ("foreground", &c.foreground),
+                    ("muted_foreground", &c.muted_foreground),
+                    ("link", &c.link),
+                    ("danger", &c.danger),
+                    ("warning", &c.warning),
+                ] {
+                    let text = luminance(hex);
+                    let ratio = (text.max(ground) + 0.05) / (text.min(ground) + 0.05);
+                    assert!(
+                        ratio >= 4.5,
+                        "{family} {character:?} {field} {hex:?} is {ratio:.2}:1 on {:?}",
+                        c.background
+                    );
+                }
+            }
+        }
     }
 
     #[test]
