@@ -626,6 +626,29 @@ impl WalletView {
     }
 }
 
+/// What the wallet screen shows below its header.
+#[derive(Debug, PartialEq, Eq)]
+enum WalletBody {
+    /// No credentials: the note, the expiry summary when it has something to
+    /// say (a conversion awaiting its answer has value before any credential
+    /// exists), and the empty-wallet line.
+    Empty { expiry: bool },
+    /// A list of `count` rows: `head` of them (the note, then the expiry
+    /// summary when shown) above the credentials.
+    List { head: usize, count: usize },
+}
+
+fn wallet_body(credentials: usize, expiry: bool) -> WalletBody {
+    if credentials == 0 {
+        return WalletBody::Empty { expiry };
+    }
+    let head = 1 + usize::from(expiry);
+    WalletBody::List {
+        head,
+        count: credentials + head,
+    }
+}
+
 /// When the wallet's value must be spent by, and what expired unspent: a
 /// notice when a meaningful amount reaches its deadline within days, each
 /// deadline still ahead, and the total already lost.
@@ -838,26 +861,30 @@ impl Render for WalletView {
                 .into_any_element(),
             _ => {
                 let rows = lifecycle.value().map(Vec::len).unwrap_or(0);
-                if rows == 0 {
-                    div()
+                let expiry = self.shown_expiry(cx);
+                match wallet_body(rows, expiry.is_some()) {
+                    WalletBody::Empty { expiry: shown } => div()
                         .flex_1()
                         .child(note(msg::wallet_note(cx), cx))
+                        .when_some(expiry.filter(|_| shown), |d, expiry| {
+                            d.child(expiry_summary(&expiry, now_ms(), cx))
+                        })
                         .child(note(msg::wallet_empty(cx), cx))
+                        .into_any_element(),
+                    WalletBody::List { head, count } => {
+                        if count != self.count || head != self.head {
+                            self.head = head;
+                            self.count = count;
+                            self.list.reset(self.count);
+                        }
+                        list(
+                            self.list.clone(),
+                            cx.processor(|this, ix, _, cx| this.render_row(ix, cx)),
+                        )
+                        .flex_1()
+                        .size_full()
                         .into_any_element()
-                } else {
-                    let head = 1 + usize::from(self.shown_expiry(cx).is_some());
-                    if rows + head != self.count || head != self.head {
-                        self.head = head;
-                        self.count = rows + head;
-                        self.list.reset(self.count);
                     }
-                    list(
-                        self.list.clone(),
-                        cx.processor(|this, ix, _, cx| this.render_row(ix, cx)),
-                    )
-                    .flex_1()
-                    .size_full()
-                    .into_any_element()
                 }
             }
         };
@@ -887,6 +914,20 @@ mod tests {
         assert_eq!(format_credits(1_000), "1,000");
         assert_eq!(format_credits(5_000_000), "5,000,000");
         assert_eq!(format_credits(-12_345), "-12,345");
+    }
+
+    /// The expiry summary is shown whenever it has something to say, with
+    /// credentials or without: an unanswered first conversion holds value
+    /// before any credential exists.
+    #[test]
+    fn the_expiry_summary_shows_with_or_without_credentials() {
+        assert_eq!(wallet_body(0, true), WalletBody::Empty { expiry: true });
+        assert_eq!(wallet_body(0, false), WalletBody::Empty { expiry: false });
+        assert_eq!(wallet_body(3, true), WalletBody::List { head: 2, count: 5 });
+        assert_eq!(
+            wallet_body(3, false),
+            WalletBody::List { head: 1, count: 4 }
+        );
     }
 
     #[test]

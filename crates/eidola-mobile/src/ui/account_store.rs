@@ -552,9 +552,13 @@ impl AccountStore {
 pub struct WalletStore {
     core: Arc<AppCore>,
     lifecycle: Loadable<Vec<CredentialLifecycleInfo>>,
-    /// Read with the listing; absent when that read failed.
+    /// Read with the listing; a failed re-read keeps the last one.
     expiry: Option<WalletExpiry>,
     task: Option<Task<()>>,
+    /// Notifies at `expiry`'s next change against the clock (a deadline, or
+    /// a notice window opening), so a screen left open reclassifies without a
+    /// read. Replace = cancel.
+    tick: Option<Task<()>>,
 }
 
 impl WalletStore {
@@ -564,6 +568,7 @@ impl WalletStore {
             lifecycle: Loadable::NotLoaded,
             expiry: None,
             task: None,
+            tick: None,
         }
     }
 
@@ -594,6 +599,7 @@ impl WalletStore {
                     Err(e) => (Err(e), this.expiry.take()),
                 };
                 this.expiry = expiry;
+                this.arm_tick(cx);
                 this.lifecycle =
                     std::mem::replace(&mut this.lifecycle, Loadable::NotLoaded).resolve(lifecycle);
                 cx.notify();
@@ -601,6 +607,35 @@ impl WalletStore {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Test-only: seat an expiry summary, as a read would.
+    #[doc(hidden)]
+    pub fn set_expiry_for_test(&mut self, expiry: WalletExpiry, cx: &mut Context<Self>) {
+        self.expiry = Some(expiry);
+        self.arm_tick(cx);
+        cx.notify();
+    }
+
+    /// Notify at the expiry summary's next boundary, replacing any earlier
+    /// tick.
+    fn arm_tick(&mut self, cx: &mut Context<Self>) {
+        let now = super::now_ms();
+        self.tick = self
+            .expiry
+            .as_ref()
+            .and_then(|e| e.next_change(now))
+            .map(|at| {
+                let wait = std::time::Duration::from_millis(u64::try_from(at - now).unwrap_or(0));
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(wait).await;
+                    this.update(cx, |this, cx| {
+                        this.arm_tick(cx);
+                        cx.notify();
+                    })
+                    .ok();
+                })
+            });
     }
 
     /// Re-read only if something is on screen or was asked for.
