@@ -46,12 +46,14 @@ enum Lang {
     ZhHant,
 }
 
+/// Whether `tag` has figure, date and list rules of its own here, as every
+/// shipped locale must.
+pub fn has_rules(tag: &str) -> bool {
+    matches!(tag, SOURCE_LOCALE | "es" | "fr" | "zh-Hans" | "zh-Hant")
+}
+
 impl Lang {
     fn of(tag: &str) -> Self {
-        debug_assert!(
-            matches!(tag, SOURCE_LOCALE | "es" | "fr" | "zh-Hans" | "zh-Hant"),
-            "`{tag}` ships without its own figure, date and list rules"
-        );
         match tag {
             "es" => Self::Es,
             "fr" => Self::Fr,
@@ -382,7 +384,8 @@ impl Past {
     }
 }
 
-/// How far ahead something is, coarsely. Every count is at least 2.
+/// How far ahead something is, coarsely. Every count is at least 2, but for
+/// [`Future::Years`], which starts at 1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Future {
     Today,
@@ -649,10 +652,23 @@ mod tests {
             (13 * DAY, Some(Future::Days(13))),
             (14 * DAY, Some(Future::Weeks(2))),
             (60 * DAY, Some(Future::Months(2))),
+            (365 * DAY - 1, Some(Future::Months(12))),
+            (365 * DAY, Some(Future::Years(1))),
+            (730 * DAY - 1, Some(Future::Years(1))),
             (730 * DAY, Some(Future::Years(2))),
         ] {
             assert_eq!(Future::until(ms, 0), expected);
         }
+    }
+
+    #[test]
+    fn every_shipped_locale_has_rules_and_another_reads_as_english() {
+        for tag in LOCALES {
+            assert!(has_rules(tag), "`{tag}` has no rules");
+        }
+        assert!(!has_rules("de"));
+        assert_eq!(number("de", 1250), "1,250");
+        assert_eq!(list("en-US", &["A", "B"]), "A and B");
     }
 
     #[test]
