@@ -144,7 +144,7 @@ mod tests {
                     "fr",
                     "il y a 1 jour",
                     "il y a 2 semaines",
-                    "à l'instant",
+                    "à l’instant",
                     "dans 5 jours",
                 ),
                 ("zh-Hans", "1 天前", "2 周前", "刚刚", "5 天后"),

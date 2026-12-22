@@ -808,7 +808,7 @@ mod tests {
         let lines = engine_lines(Some(&running), &Loadable::loaded(state(vec![])));
         assert_eq!(
             lines[0].text("fr"),
-            "ghost — en cours d'exécution (fichier manquant)"
+            "ghost — en cours d’exécution (fichier manquant)"
         );
         assert_eq!(StatusCommand::Quit.title("es"), "Salir de Eidola");
         assert_eq!(StatusCommand::NewSpace.title("zh-Hans"), "新建空间");

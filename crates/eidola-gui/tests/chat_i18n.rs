@@ -207,7 +207,7 @@ fn an_open_conversation_follows_a_change_of_language(cx: &mut TestAppContext) {
         &seen,
         "space/minimap/cell/0/0",
         Role::Button,
-        "Vous : bonjour",
+        "Vous\u{a0}: bonjour",
     );
     view.read_with(cx, |v, _| {
         assert_eq!(v.window_title_for_test(), Some("Nouvel espace"))
@@ -287,7 +287,7 @@ fn a_turns_summary_is_one_message_in_every_language(cx: &mut TestAppContext) {
         (
             "fr",
             "Gemma — 2 appels d’outils · aucune réponse",
-            "Étape 1 : (outil sans nom) — non exécuté",
+            "Étape 1\u{a0}: (outil sans nom) — non exécuté",
         ),
         (
             "zh-Hant",
@@ -789,7 +789,7 @@ fn find_and_its_results_are_readable(cx: &mut TestAppContext) {
     speak(cx, "fr");
     assert_readable(
         &a11y::tree(cx, window),
-        &["1 sur 2", "Tous les résultats", "Vous : a kestrel"],
+        &["1 sur 2", "Tous les résultats", "Vous\u{a0}: a kestrel"],
     );
 }
 
@@ -1188,7 +1188,7 @@ fn a_posts_text_is_read_once_as_what_it_shows(cx: &mut TestAppContext) {
     for (locale, body, title, code) in [
         ("en", "Message text", "NOTE", "Code, rust"),
         ("fr", "Texte du message", "REMARQUE", "Code, rust"),
-        ("zh-Hans", "消息正文", "注意", "rust 代码"),
+        ("zh-Hans", "消息正文", "备注", "rust 代码"),
     ] {
         speak(cx, locale);
         let tree = a11y::tree(cx, window);

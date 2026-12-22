@@ -8388,7 +8388,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
         ),
         (
             "fr",
-            "Nous n'avons pas pu vérifier ce compte. Vérifiez l'identifiant et le secret, ou créez \
+            "Nous n’avons pas pu vérifier ce compte. Vérifiez l’identifiant et le secret, ou créez \
              plutôt un nouveau compte.",
         ),
     ] {
@@ -8434,7 +8434,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
     cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
     assert_eq!(
         view.read_with(cx, |v, cx| v.verify_message_for_test(cx)),
-        Some("Ce compte est valide et dispose d'un solde de 1\u{a0}250 crédits.".into()),
+        Some("Ce compte est valide et dispose d’un solde de 1\u{a0}250 crédits.".into()),
         "the balance already on screen follows the locale too"
     );
 
@@ -8495,7 +8495,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
         ),
         (
             "fr",
-            "Le serveur a répondu par une erreur (HTTP 503). Détails : « temporarily unavailable »",
+            "Le serveur a répondu par une erreur (HTTP 503). Détails\u{a0}: «\u{a0}temporarily unavailable\u{a0}»",
         ),
         (
             "zh-Hans",
@@ -18302,7 +18302,7 @@ async fn an_archived_conversations_refusal_is_localized(cx: &mut gpui::TestAppCo
     for (tag, expected) in [
         (
             "fr",
-            "Cette conversation est archivée : elle ne peut plus recevoir de réponses.",
+            "Cette conversation est archivée\u{a0}: elle ne peut plus recevoir de réponses.",
         ),
         ("zh-Hans", "此对话已归档，无法接收新的回复。"),
         (
@@ -18400,7 +18400,7 @@ async fn a_request_its_transport_could_not_carry_says_why_in_the_readers_languag
                 failure: TorFailure::Bootstrapping { percent: 40 },
             },
             "Tor couldn't carry this request: Tor was still starting (40%) — try again in a moment. It wasn't sent, over Tor or any other way.",
-            "Tor n'a pas pu acheminer cette requête : Tor démarrait encore (40 %)",
+            "Tor n’a pas pu acheminer cette requête\u{a0}: Tor démarrait encore (40\u{a0}%)",
         ),
         (
             AppError::Socks {
@@ -18410,7 +18410,7 @@ async fn a_request_its_transport_could_not_carry_says_why_in_the_readers_languag
                 },
             },
             "The SOCKS proxy couldn't carry this request: 10.8.0.1:1080 couldn't be reached; if it is your VPN's, check that the VPN is connected. It wasn't sent, through another proxy or any other way.",
-            "Le proxy SOCKS n'a pas pu acheminer cette requête : 10.8.0.1:1080 est injoignable",
+            "Le proxy SOCKS n’a pas pu acheminer cette requête\u{a0}: 10.8.0.1:1080 est injoignable",
         ),
         (
             AppError::TransportTargetRefused {
@@ -28375,7 +28375,7 @@ async fn a_direct_engines_refusal_says_what_happened_in_the_readers_language(
     cx.run_until_parked();
     let notice = view.read_with(cx, |v, cx| v.error_for_test(cx).expect("still shown"));
     assert!(
-        notice.contains("que cette version de l'app ne connaît pas"),
+        notice.contains("que cette version de l’application ne connaît pas"),
         "{notice}"
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));

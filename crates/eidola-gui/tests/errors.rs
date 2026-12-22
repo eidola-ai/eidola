@@ -318,7 +318,7 @@ fn what_a_server_or_a_library_said_is_quoted_as_detail() {
         ),
         (
             "fr",
-            "Une requête réseau a échoué. Détails : « raw words from elsewhere »",
+            "Une requête réseau a échoué. Détails\u{a0}: «\u{a0}raw words from elsewhere\u{a0}»",
         ),
         ("zh-Hans", "网络请求失败。详情：“raw words from elsewhere”"),
         (
@@ -444,8 +444,8 @@ fn a_refusal_on_screen_is_an_alert_that_follows_the_language(cx: &mut TestAppCon
         ),
         (
             "fr",
-            "Ada : La base de données locale a signalé une erreur. Détails : « raw words from \
-             elsewhere »",
+            "Ada\u{a0}: La base de données locale a signalé une erreur. Détails\u{a0}: «\u{a0}raw words from \
+             elsewhere\u{a0}»",
         ),
     ] {
         cx.update(|cx| i18n::apply(tag, cx));

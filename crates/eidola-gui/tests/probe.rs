@@ -2147,7 +2147,7 @@ fn the_consent_surface_speaks_the_readers_language(cx: &mut TestAppContext) {
         ),
         (
             "fr",
-            "J'accepte les Terms of Service et la Privacy Policy.",
+            "J’accepte les Terms of Service et la Privacy Policy.",
             "Créer un nouveau compte.",
             "Privacy Policy (version 7)",
         ),
@@ -2223,13 +2223,13 @@ fn the_purchase_slides_plans_speak_the_readers_language(cx: &mut TestAppContext)
             "Monthly — $10/mois",
             "10\u{a0}000\u{a0}000 crédits, expirent à la fin de chaque période de facturation — Recurring \
              top-up",
-            "5\u{a0}000\u{a0}000 crédits, expirent un an après l'achat",
+            "5\u{a0}000\u{a0}000 crédits, expirent un an après l’achat",
         ),
         (
             "zh-Hans",
             "可选方案",
             "Monthly — $10/月",
-            "10,000,000 点额度，在每个计费周期结束时过期 —— Recurring top-up",
+            "10,000,000 点额度，在每个计费周期结束时过期——Recurring top-up",
             "5,000,000 点额度，自购买之日起一年后过期",
         ),
         (
@@ -2464,14 +2464,14 @@ fn a_single_credit_reads_as_one_and_a_pending_plan_says_it_is_opening(cx: &mut T
         "onboarding/plan/0",
         gpui::Role::ListBoxOption,
         "A single credit — Ouverture du paiement…",
-        "1 crédit, expire un an après l'achat",
+        "1 crédit, expire un an après l’achat",
     );
     assert_probe_value(
         &entries,
         "onboarding/plan/1",
         gpui::Role::ListBoxOption,
         "Many — $5",
-        "2 crédits, expirent un an après l'achat",
+        "2 crédits, expirent un an après l’achat",
     );
 }
 
@@ -2558,7 +2558,7 @@ fn the_account_free_choice_reads_the_same_to_everyone(cx: &mut TestAppContext) {
         ("en", "Continue without an account — on-device models only."),
         (
             "fr",
-            "Continuer sans compte — modèles sur l'appareil uniquement.",
+            "Continuer sans compte — modèles sur l’appareil uniquement.",
         ),
     ] {
         cx.update(|cx| eidola_gui::i18n::apply(tag, cx));
@@ -2573,7 +2573,7 @@ fn the_account_free_choice_reads_the_same_to_everyone(cx: &mut TestAppContext) {
             if tag == "en" {
                 "Go to the previous slide"
             } else {
-                "Aller à la diapositive précédente"
+                "Revenir à l’étape précédente"
             }
         });
     }
@@ -4006,6 +4006,69 @@ fn removing_a_gateway_that_holds_something_shows_what_stays_and_asks_again(
         .read_with(cx, |b, _| assert!(b.get("staging").is_none()));
 }
 
+/// The credits a gateway holds agree with their count in the reader's
+/// language, and the figure is grouped as that language groups it.
+#[gpui::test]
+fn the_credits_a_gateway_holds_agree_with_their_count(cx: &mut TestAppContext) {
+    use eidola_app_core::BackendHoldings;
+    use eidola_gui::backends_settings::BackendsSettingsView;
+
+    let _guard = probes_on();
+    for (credits, expected) in [
+        (
+            1,
+            [
+                ("en", "1 credit"),
+                ("es", "1 crédito"),
+                ("fr", "1 crédit"),
+                ("zh-Hans", "1 点额度"),
+                ("zh-Hant", "1 點額度"),
+            ],
+        ),
+        (
+            12_500,
+            [
+                ("en", "12,500 credits"),
+                ("es", "12.500 créditos"),
+                ("fr", "12\u{a0}500 crédits"),
+                ("zh-Hans", "12,500 点额度"),
+                ("zh-Hant", "12,500 點額度"),
+            ],
+        ),
+    ] {
+        let stores = stub_stores(cx, |s| {
+            s.config_state = Some(probe_config_state());
+            s.backends = gateways_fixture();
+        });
+        let (window, view) = open_view(cx, |window, cx| {
+            cx.new(|cx| BackendsSettingsView::new(stores, window, cx))
+        });
+        view.update(cx, |v, cx| v.open_backend("staging", cx));
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.remove_backend("staging".into(), window, cx);
+                let held = BackendHoldings {
+                    active_credits: credits,
+                    wallet_rows: 1,
+                    ..BackendHoldings::default()
+                };
+                v.land_holdings("staging", Ok(held), window, cx);
+            })
+        })
+        .unwrap();
+        for (tag, phrase) in expected {
+            cx.update(|cx| eidola_gui::i18n::apply(tag, cx));
+            assert_probe(
+                &fresh_entries(cx, window),
+                "settings/backends/staging/removal/holding/0",
+                gpui::Role::Label,
+                phrase,
+            );
+        }
+        cx.update(|cx| eidola_gui::i18n::apply("en", cx));
+    }
+}
+
 /// **The add flow offers an Eidola gateway as a kind**, with its address
 /// optional and a sentence saying everything else follows this build.
 #[gpui::test]
@@ -4529,7 +4592,7 @@ fn the_local_detail_shows_states_hashes_detection_and_refusals(cx: &mut TestAppC
         &entries,
         "settings/backends/local/installed/0/refused",
         gpui::Role::Alert,
-        "Tiny A : Le fichier contient désormais sha256:cccccccccccc…, et non sha256:bbbbbbbbbbbb…, qui avait été accepté. Acceptez le nouveau fichier pour l'utiliser.",
+        "Tiny A\u{a0}: Le fichier contient désormais sha256:cccccccccccc…, et non sha256:bbbbbbbbbbbb…, qui avait été accepté. Acceptez le nouveau fichier pour l’utiliser.",
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 
@@ -4974,7 +5037,7 @@ fn the_backends_list_speaks_the_readers_language(cx: &mut TestAppContext) {
         "settings/backends/row/local",
         gpui::Role::Button,
         "Local",
-        "Sur cet ordinateur · 2 modèles, 1 chargé(s)",
+        "Sur cet ordinateur · 2 modèles, 1 chargé",
     );
     assert_probe(
         &entries,
@@ -5474,7 +5537,7 @@ fn space_inspector_a_local_models_updated_notice_names_its_file(cx: &mut TestApp
         &entries,
         "space/inspector/participants/agent-1/notice/0",
         gpui::Role::Label,
-        "Modèle mis à jour : llama3:latest est un autre fichier que celui de la dernière réponse de cet agent.",
+        "Modèle mis à jour\u{a0}: llama3:latest est un autre fichier que celui de la dernière réponse de cet agent.",
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 }
@@ -11782,13 +11845,13 @@ fn a_proxy_refusal_is_localized_and_follows_the_locale(cx: &mut TestAppContext) 
     for (tag, refusal_starts, listen_expected) in [
         (
             "fr",
-            "Adresse : Le proxy a besoin d'un port.",
-            "Impossible d'écouter sur 127.0.0.1:11437 — « Address already in use »",
+            "Adresse\u{a0}: Le proxy a besoin d’un port.",
+            "Impossible d’écouter sur 127.0.0.1:11437 — «\u{a0}Address already in use\u{a0}»",
         ),
         (
             "zh-Hans",
             "地址：代理需要一个端口。",
-            "无法在 127.0.0.1:11437 上监听 —— “Address already in use”",
+            "无法在 127.0.0.1:11437 上监听——“Address already in use”",
         ),
         (
             "en",
@@ -12861,7 +12924,7 @@ fn the_command_line_row_says_what_is_at_the_link_and_offers_only_what_is_safe(
     assert_eq!(
         label_of(&entries, "settings/general/cli/status").as_deref(),
         Some(
-            format!("Installée — `eidola` dans le Terminal lance cette copie d'Eidola, via {shown_link}.")
+            format!("Installée — `eidola` dans le Terminal lance cette copie d’Eidola, via {shown_link}.")
                 .as_str()
         )
     );
@@ -12940,7 +13003,7 @@ fn a_declined_install_offers_the_terminal_command_in_the_readers_language(cx: &m
         &entries,
         "settings/general/cli/manual",
         gpui::Role::Label,
-        "沒有做任何更改。若要自行安裝，請在「終端機」中執行：",
+        "沒有做任何變更。若要自行安裝，請在「終端機」中執行：",
         &command,
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
@@ -13328,7 +13391,7 @@ fn a_failed_tor_status_read_offers_a_retry(cx: &mut TestAppContext) {
         &fresh_entries(cx, window),
         "settings/network/tor/stale",
         gpui::Role::Label,
-        "Actualisation impossible — affichage de la dernière réponse.",
+        "Actualisation impossible — la dernière réponse est affichée.",
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 }
@@ -13449,7 +13512,7 @@ fn a_failed_registry_read_under_what_uses_it_offers_a_retry(cx: &mut TestAppCont
         &fresh_entries(cx, window),
         "settings/network/follows/stale",
         gpui::Role::Label,
-        "Actualisation impossible — affichage de la dernière réponse.",
+        "Actualisation impossible — la dernière réponse est affichée.",
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 
@@ -13569,16 +13632,16 @@ fn network_refusals_stand_under_their_own_controls_in_the_readers_language(
     cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
     assert_eq!(
         label(cx, "settings/network/default/error"),
-        "Par défaut : Cette version d'Eidola ne peut pas envoyer de requêtes par Tor."
+        "Par défaut\u{a0}: Cette version d’Eidola ne peut pas envoyer de requêtes par Tor."
     );
     assert_eq!(
         label(cx, "settings/network/socks/add/error"),
-        "Ajouter un proxy : nope n'est pas l'adresse d'un proxy. Écrivez-la sous la forme hôte:port."
+        "Ajouter un proxy\u{a0}: nope n’est pas l’adresse d’un proxy. Écrivez-la sous la forme hôte:port."
     );
     cx.update(|cx| eidola_gui::i18n::apply("zh-Hans", cx));
     assert_eq!(
         label(cx, "settings/network/default/error"),
-        "默认：这个版本的 Eidola 无法经由 Tor发送请求。"
+        "默认：这个版本的 Eidola 无法经由 Tor 网络发送请求。"
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 
@@ -13826,7 +13889,7 @@ fn each_backend_offers_its_own_transport_and_its_refusal_stands_under_it(cx: &mu
     assert_eq!(band.1.role, gpui::Role::Alert);
     let label = band.1.label.to_string();
     assert!(
-        label.starts_with("My server · Réseau : ") && !label.contains("Requests can't"),
+        label.starts_with("My server · Réseau\u{a0}: ") && !label.contains("Requests can't"),
         "the refusal speaks the reader's language: {label:?}"
     );
     let y = |name: &str| {
@@ -14346,7 +14409,7 @@ fn an_engines_check_is_worded_and_retry_offered_only_when_it_helps(cx: &mut Test
         .find(|(n, _)| n == "settings/backends/engine/model/error")
         .expect("the refusal stands");
     assert!(
-        alert.label.contains("L'attestation du moteur"),
+        alert.label.contains("L’attestation du moteur"),
         "the refusal follows the locale: {}",
         alert.label
     );
