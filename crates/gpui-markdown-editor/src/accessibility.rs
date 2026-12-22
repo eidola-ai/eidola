@@ -197,7 +197,7 @@ impl Frame {
         window: &mut Window,
     ) {
         for (id, press) in self.presses.borrow_mut().drain(..) {
-            let run: Box<dyn Fn(&mut Window, &mut App)> = match (press, on_link, on_embed) {
+            let run: Run = match (press, on_link, on_embed) {
                 (Press::Link(target), Some(handler), _) => {
                     let handler = handler.clone();
                     Box::new(move |window, cx| handler(&target, window, cx))
@@ -212,6 +212,8 @@ impl Frame {
         }
     }
 }
+
+type Run = Box<dyn Fn(&mut Window, &mut App)>;
 
 /// What pressing a described node does.
 #[derive(Clone)]
