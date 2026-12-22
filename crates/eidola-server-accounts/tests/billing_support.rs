@@ -625,11 +625,23 @@ async fn late_invoice_payment_records_cash_and_original_expiry_without_spendable
             .iter()
             .any(|item| item["reason"] == "paid_after_service_period")
     );
-    let row = db.pool.get().await.unwrap().query_one(
-        "SELECT paid_minor, expires_at <= purchased_at, available_balance(account_id) FROM billing_purchase WHERE id='in_late'", &[]).await.unwrap();
+    let client = db.pool.get().await.unwrap();
+    let row = client
+        .query_one(
+            "SELECT paid_minor, expires_at <= purchased_at, account_id FROM billing_purchase \
+             WHERE id='in_late'",
+            &[],
+        )
+        .await
+        .unwrap();
     assert_eq!(row.get::<_, i64>(0), 1500);
     assert!(row.get::<_, bool>(1));
-    assert_eq!(row.get::<_, i64>(2), 0);
+    assert_eq!(
+        eidola_billing::balance::available_balance(&client, row.get(2))
+            .await
+            .unwrap(),
+        0
+    );
     let response = router(db.state(None))
         .oneshot(repair_request("POST", own))
         .await

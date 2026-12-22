@@ -3542,6 +3542,9 @@ dependencies = [
 name = "eidola-schema"
 version = "0.0.0"
 dependencies = [
+ "deadpool-postgres",
+ "eidola-billing",
+ "eidola-server-accounts",
  "eidola-tls",
  "enum-iterator",
  "rustls",
@@ -3552,6 +3555,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "uuid",
  "webpki-roots",
 ]
 

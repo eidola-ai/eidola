@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use deadpool_postgres::{Client, ClientWrapper, GenericClient, Pool};
+use deadpool_postgres::{Client, ClientWrapper, GenericClient, Pool, Transaction};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_postgres::Row;
@@ -328,7 +328,7 @@ fn validate_purchase(p: &Purchase) -> Result<(), BillingError> {
 }
 
 async fn record_purchase(
-    c: &impl GenericClient,
+    c: &Transaction<'_>,
     p: &Purchase,
     applied: &mut Applied,
 ) -> Result<bool, BillingError> {
@@ -403,16 +403,14 @@ async fn record_purchase(
         .await
         .map_err(db)?;
     for d in disputes {
-        c.query_one("SELECT billing_collect_debt($1)", &[&d.get::<_, String>(0)])
-            .await
-            .map_err(db)?;
+        crate::debt::collect_debt(c, &d.get::<_, String>(0)).await?;
     }
     applied.purchases.push(p.clone());
     Ok(true)
 }
 
 async fn observe_refund(
-    c: &impl GenericClient,
+    c: &Transaction<'_>,
     r: &RefundObservation,
     account: Option<Uuid>,
     applied: &mut Applied,
@@ -586,14 +584,12 @@ async fn observe_refund(
     if r.operation_id.is_none() || binding.is_some() {
         c.execute("DELETE FROM billing_unmatched_observation WHERE kind='refund' AND id=$1 AND reason='purchase_not_verified'", &[&r.id]).await.map_err(db)?;
     }
-    c.query_one("SELECT billing_refresh_charge($1)", &[&p.id])
-        .await
-        .map_err(db)?;
+    crate::debt::refresh_charge(c, &p.id).await?;
     Ok(())
 }
 
 async fn observe_dispute(
-    c: &impl GenericClient,
+    c: &Transaction<'_>,
     d: &DisputeObservation,
     account: Option<Uuid>,
     applied: &mut Applied,
@@ -686,9 +682,7 @@ async fn observe_dispute(
         applied.disputes.push("opened");
         applied.disputes.extend(closing);
     }
-    c.query_one("SELECT billing_refresh_charge($1)", &[&p.id])
-        .await
-        .map_err(db)?;
+    crate::debt::refresh_charge(c, &p.id).await?;
     c.execute(
         "DELETE FROM billing_unmatched_observation WHERE kind='dispute' AND id=$1",
         &[&d.id],
@@ -725,7 +719,7 @@ async fn unmatched(
 }
 
 async fn apply(
-    c: &impl GenericClient,
+    c: &Transaction<'_>,
     account: Uuid,
     purchases: &[Purchase],
     refunds: &[RefundObservation],
@@ -1041,9 +1035,7 @@ impl Store {
         .map_err(db)?;
         let debts=tx.query("SELECT d.id FROM billing_dispute d JOIN billing_purchase p ON p.id=d.purchase_id WHERE p.account_id=$1 AND d.debt_minor>0", &[&op.account_id]).await.map_err(db)?;
         for d in debts {
-            tx.query_one("SELECT billing_collect_debt($1)", &[&d.get::<_, String>(0)])
-                .await
-                .map_err(db)?;
+            crate::debt::collect_debt(&tx, &d.get::<_, String>(0)).await?;
         }
         wake_closure(&tx, op.account_id).await?;
         tx.commit().await.map_err(db)
@@ -1170,9 +1162,7 @@ impl Store {
         )
         .await
         .map_err(db)?;
-        tx.query_one("SELECT billing_refresh_charge($1)", &[&op.purchase_id])
-            .await
-            .map_err(db)?;
+        crate::debt::refresh_charge(&tx, &op.purchase_id).await?;
         wake_closure(&tx, op.account_id).await?;
         tx.commit().await.map_err(db)
     }

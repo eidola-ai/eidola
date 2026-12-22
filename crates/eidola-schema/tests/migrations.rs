@@ -1327,6 +1327,267 @@ async fn a_populated_database_is_carried_through() {
     }
 }
 
+/// Accounts in use at the anchor's schema, loaded after [`FIXTURE`].
+const ACCOUNTS_IN_USE: &str = include_str!("fixtures/accounts_in_use.sql");
+
+/// The accounts of [`FIXTURE`] and [`ACCOUNTS_IN_USE`].
+const ACCOUNTS: [u128; 5] = [0x0a, 0x0b, 0xa1, 0xb1, 0xc1];
+
+impl Scratch {
+    /// A pool of connections to this database, made as the services make
+    /// theirs.
+    fn pool(&self) -> deadpool_postgres::Pool {
+        let mut config = self.config.clone();
+        config.dbname(&self.name);
+        let tls = eidola_billing::connection::tls_connector(
+            std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
+        )
+        .unwrap();
+        deadpool_postgres::Pool::builder(deadpool_postgres::Manager::new(config, tls))
+            .max_size(4)
+            .build()
+            .unwrap()
+    }
+}
+
+/// What the account service and billing answer about every account: the
+/// account, balance, lots, ledger pages, terms accepted, purchases, refunds,
+/// debts, closure, repairs, stored issuances, and where an issuance under each
+/// key stands. Only reads, and the issuance check's lock.
+async fn answers(pool: &deadpool_postgres::Pool) -> Vec<String> {
+    use eidola_server_accounts::db;
+    let store = eidola_billing::store::Store::new(pool.clone());
+    let client = db::checkout(pool).await.unwrap();
+    let mut out = Vec::new();
+    let keys: Vec<String> = client
+        .query("SELECT id FROM issuer_key ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.get(0))
+        .collect();
+    for key in &keys {
+        let separator = db::issuer_key_domain_separator(&client, key).await.unwrap();
+        out.push(format!("key {key}: {separator:?}"));
+    }
+    let documents = db::get_required_documents(&client).await.unwrap();
+    let documents: Vec<_> = documents
+        .iter()
+        .map(|d| (&d.document, d.version, &d.sha256, &d.url))
+        .collect();
+    out.push(format!("documents: {documents:?}"));
+    for account in ACCOUNTS.map(uuid::Uuid::from_u128) {
+        let a = db::get_account_by_id(pool, account).await.unwrap();
+        out.push(format!(
+            "{account}: {} {:?} {} {:?}",
+            a.secret_hash, a.stripe_customer_id, a.billing_state, a.created_at
+        ));
+        let balance = db::get_available_balance(pool, account).await.unwrap();
+        out.push(format!("{account} balance: {balance}"));
+        let (total, lots) = db::get_balance_pools(pool, account).await.unwrap();
+        let lots: Vec<_> = lots
+            .iter()
+            .map(|l| (l.expires_at, l.pool_amount, &l.source_reason))
+            .collect();
+        out.push(format!("{account} lots: {total} {lots:?}"));
+        let mut after = None;
+        loop {
+            let page = db::get_ledger_page(pool, account, after, 3)
+                .await
+                .unwrap()
+                .unwrap();
+            let Some(last) = page.last() else { break };
+            after = Some(last.id);
+            let page: Vec<_> = page
+                .iter()
+                .map(|e| {
+                    let key = &e.credential_key_id;
+                    (
+                        e.id,
+                        e.delta,
+                        &e.reason,
+                        e.expires_at,
+                        e.created_at,
+                        key,
+                        e.credential_credits,
+                    )
+                })
+                .collect();
+            out.push(format!("{account} ledger: {page:?}"));
+        }
+        let history = db::has_stripe_ledger_history(pool, account).await.unwrap();
+        out.push(format!("{account} paid: {history}"));
+        let accepted = db::get_accepted_versions(&client, account).await.unwrap();
+        out.push(format!("{account} accepted: {accepted:?}"));
+        out.push(format!(
+            "{account} purchases: {:?}",
+            store.list_purchases(account).await
+        ));
+        out.push(format!(
+            "{account} refunds: {:?}",
+            store.list_refunds(account).await
+        ));
+        out.push(format!(
+            "{account} refundable: {:?}",
+            store.list_refundable_purchases(account).await
+        ));
+        out.push(format!("{account} debts: {:?}", store.debts(account).await));
+        out.push(format!(
+            "{account} state: {:?}",
+            store.account_state(account).await
+        ));
+        out.push(format!(
+            "{account} review: {:?}",
+            store.review_issues(account).await
+        ));
+        out.push(format!(
+            "{account} repair: {:?}",
+            store.reconciliation_status(account).await
+        ));
+        let stored: Vec<Vec<u8>> = client
+            .query(
+                "SELECT idempotency_key FROM credential_issuance WHERE account_id = $1 ORDER BY 1",
+                &[&account],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        for idem in stored.iter().chain([&vec![0x5a; 32]]) {
+            let found = db::find_credential_issuance(&client, account, idem)
+                .await
+                .unwrap();
+            out.push(format!("{account} issuance {idem:02x?}: {found:?}"));
+            for key in &keys {
+                let state = db::resolve_issuance_key(&client, account, idem, key)
+                    .await
+                    .unwrap();
+                out.push(format!(
+                    "{account} issuance {idem:02x?} under {key}: {state:?}"
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// **The binaries answer the same through the migrations.** A database made
+/// at the anchor and filled with accounts in use answers the account
+/// service's and billing's queries the same after every numbered migration,
+/// and then after every deferred step; and once every step has been applied,
+/// the binaries still issue, check keys, prune and settle a dispute on it.
+#[tokio::test]
+#[ignore]
+async fn the_binaries_answer_the_same_through_the_migrations() {
+    use eidola_server_accounts::db;
+    let db = Scratch::new("upgrade").await;
+    let migrations = numbered();
+    db.migrate(0, &migrations[0]).await;
+    let owner = db.connect_as_owner().await;
+    apply(&owner, "the fixture", FIXTURE).await;
+    apply(&owner, "fixtures/accounts_in_use.sql", ACCOUNTS_IN_USE).await;
+    let pool = db.pool();
+    let before = answers(&pool).await;
+    for answer in &before {
+        assert!(!answer.contains("Err("), "{answer}");
+    }
+    assert!(before.iter().any(|a| a.contains("Stored(")));
+
+    for (number, m) in migrations.iter().enumerate().skip(1) {
+        db.migrate(number, m).await;
+    }
+    assert_eq!(
+        answers(&pool).await,
+        before,
+        "after the numbered migrations"
+    );
+    for step in deferred() {
+        let file = format!("migrations/deferred/{}", step.name);
+        apply(&db.connect().await, &file, &step.sql).await;
+        assert_eq!(answers(&pool).await, before, "after {file}");
+    }
+
+    // With every function the schema had dropped, the binaries still write.
+    let (a, b) = (uuid::Uuid::from_u128(0xa1), uuid::Uuid::from_u128(0xb1));
+    let client = db::checkout(&pool).await.unwrap();
+    let key = |seed: u8| {
+        let digest = Sha256::digest([seed]);
+        digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let (retired, issuing, next) = (key(0x1a), key(0x1b), key(0x1c));
+    let fresh = [0x42; 32];
+    assert_eq!(
+        db::resolve_issuance_key(&client, a, &fresh, &retired)
+            .await
+            .unwrap(),
+        db::IssuanceKeyState::Retired
+    );
+    assert_eq!(
+        db::resolve_issuance_key(&client, a, &fresh, &next)
+            .await
+            .unwrap(),
+        db::IssuanceKeyState::Pending
+    );
+    let issued = db::record_credential_issuance(&client, a, &fresh, &[0x43; 32], &issuing, 100)
+        .await
+        .unwrap();
+    assert!(matches!(issued, db::IssuanceRecord::Issued { .. }));
+    assert_eq!(db::get_available_balance(&pool, a).await.unwrap(), 1_950);
+
+    let prunable: i64 = client
+        .query_one(
+            "SELECT count(*) FROM credential_issuance ci JOIN issuer_key k ON k.id = ci.issuer_key_id \
+             WHERE k.accept_until < now() - interval '1 hour'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(prunable >= 1);
+    let pruned = db::prune_expired_issuances(
+        &pool,
+        std::time::Duration::from_secs(3_600),
+        std::num::NonZeroU32::MIN,
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pruned, prunable);
+    let left: Vec<(i64, i64)> = client
+        .query(
+            "SELECT (SELECT count(*) FROM credential_issuance WHERE issuer_key_id = $1), \
+                    (SELECT count(*) FROM credential_issuance_allocation WHERE issuer_key_id = $1)",
+            &[&retired],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(left, [(0, 0)]);
+
+    let store = eidola_billing::store::Store::new(pool.clone());
+    assert_eq!(db::get_available_balance(&pool, b).await.unwrap(), -900);
+    store
+        .reconcile_dispute(&eidola_billing::store::DisputeObservation {
+            id: "dp_b1".into(),
+            charge_id: "ch_b1".into(),
+            amount_minor: 999,
+            currency: "usd".into(),
+            status: "won".into(),
+        })
+        .await
+        .unwrap();
+    assert!(store.debts(b).await.unwrap().is_empty());
+    assert_eq!(db::get_available_balance(&pool, b).await.unwrap(), 100);
+    drop(client);
+    pool.close();
+}
+
 /// A migration that records itself refuses to run again, or before the one it
 /// follows, and 0003 refuses a database that has not had 0001 and 0002, or
 /// whose objects are not the migrating role's to change.
