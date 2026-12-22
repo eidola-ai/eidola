@@ -727,6 +727,115 @@ fn invalid_issuance_request() {
     );
 }
 
+/// `IssuanceRequest::verify::<L>` against `issue::<L>` for one request and
+/// amount: the same answer, and the one the amount and `proof_verifies` call
+/// for.
+fn verify_matches_issue<const L: usize>(
+    private_key: &PrivateKey,
+    params: &Params,
+    request: &IssuanceRequest,
+    c: Scalar,
+    proof_verifies: bool,
+) -> Result<(), TestCaseError> {
+    let fits = scalar_to_u128(&c).is_some_and(|v| v != 0 && (L == 128 || v < 1u128 << L));
+    let expected = if !fits {
+        Err(ErrorCode::InvalidAmount)
+    } else if !proof_verifies {
+        Err(ErrorCode::InvalidProof)
+    } else {
+        Ok(())
+    };
+    let verified = request.verify::<L>(params, c);
+    let issued = private_key
+        .issue::<L>(params, request, c, test_context(), OsRng)
+        .map(|_| ());
+    prop_assert_eq!(verified, issued);
+    prop_assert_eq!(verified, expected);
+    Ok(())
+}
+
+// Property: `verify` accepts and refuses exactly the requests and amounts
+// `issue` does, with its errors: an honest request, one with each proof
+// value tampered, an identity commitment (with a proof that holds for it),
+// a request under other parameters, and amounts of zero, at and past `L`
+// bits, and past 128 bits.
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(10))]
+    #[test]
+    fn prop_verify_is_issue_without_signing(
+        private_key in private_key_strategy(),
+        pre_issuance in pre_issuance_strategy(),
+        tamper in scalar_strategy(),
+        point in point_strategy(),
+        amount in any::<u128>(),
+    ) {
+        let params = test_params();
+        let other = Params::new("other-org", "other-service", "other-env", "2024-12-31");
+        let honest = pre_issuance.request(&params, OsRng);
+        let tamper = tamper + Scalar::ONE;
+        let requests = [
+            (honest.clone(), true),
+            (IssuanceRequest { gamma: honest.gamma + tamper, ..honest.clone() }, false),
+            (IssuanceRequest { k_bar: honest.k_bar + tamper, ..honest.clone() }, false),
+            (IssuanceRequest { r_bar: honest.r_bar + tamper, ..honest.clone() }, false),
+            (IssuanceRequest { big_k: point, ..honest.clone() }, false),
+            (IssuanceRequest { big_k: Point::identity(), ..honest.clone() }, false),
+            // K = H2*0 + H3*0 is the identity, and its proof holds.
+            (PreIssuance { r: Scalar::ZERO, k: Scalar::ZERO }.request(&params, OsRng), false),
+            (pre_issuance.request(&other, OsRng), false),
+        ];
+        let amounts = [
+            Scalar::ZERO,
+            Scalar::ONE,
+            Scalar::from(amount),
+            Scalar::from(amount & 0xFFFF_FFFF),
+            Scalar::from(u32::MAX as u64),
+            Scalar::from(1u64 << 32),
+            Scalar::from(u128::MAX),
+            Scalar::from(u128::MAX) + Scalar::ONE,
+            tamper,
+        ];
+        for (request, proof_verifies) in &requests {
+            for c in amounts {
+                verify_matches_issue::<32>(&private_key, &params, request, c, *proof_verifies)?;
+                verify_matches_issue::<128>(&private_key, &params, request, c, *proof_verifies)?;
+            }
+        }
+        // The right request under the wrong parameters.
+        verify_matches_issue::<32>(&private_key, &other, &honest, Scalar::ONE, false)?;
+    }
+}
+
+#[test]
+fn params_from_a_whole_domain_separator() {
+    let generators = |params: &Params| {
+        [&params.h1, &params.h2, &params.h3, &params.h4]
+            .map(|table| point_bytes(&G::table_point(table)))
+    };
+    let parsed = Params::from_domain_separator("ACT-v1:test-org:test-service:test-env:2024-01-01")
+        .expect("a well-formed separator");
+    let built = test_params();
+    assert_eq!(generators(&parsed), generators(&built));
+    assert_eq!(
+        parsed.transcript_base.finalize(),
+        built.transcript_base.finalize()
+    );
+    for malformed in [
+        "",
+        "ACT-v1",
+        "ACT-v1:",
+        "ACT-v2:test-org:test-service:test-env:2024-01-01",
+        "act-v1:test-org:test-service:test-env:2024-01-01",
+        " ACT-v1:test-org:test-service:test-env:2024-01-01",
+        "ACT-v1:test-org:test-service:test-env",
+        "ACT-v1:test-org:test-service:test-env:2024-01-01:extra",
+        "ACT-v1:test-org:test-service:test-env:2024-01-01:",
+        "test-org:test-service:test-env:2024-01-01",
+    ] {
+        assert!(Params::from_domain_separator(malformed).is_none(), "{malformed:?}");
+    }
+}
+
 #[test]
 fn invalid_proof_verification() {
     use rand::{Rng, thread_rng};

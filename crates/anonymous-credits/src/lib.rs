@@ -217,6 +217,25 @@ impl<G: Ciphersuite> Params<G> {
         )
     }
 
+    /// The parameters [`Params::new`] makes for a whole domain separator, if
+    /// it has the form `ACT-v1:{organization}:{service}:{deployment_id}:{version}`:
+    /// that prefix and exactly four components, none containing `:`.
+    pub fn from_domain_separator(domain_separator: &str) -> Option<Self> {
+        let mut parts = domain_separator.strip_prefix("ACT-v1:")?.split(':');
+        match (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) {
+            (Some(organization), Some(service), Some(deployment_id), Some(version), None) => {
+                Some(Self::new(organization, service, deployment_id, version))
+            }
+            _ => None,
+        }
+    }
+
     fn from_points(h1: G::Point, h2: G::Point, h3: G::Point, h4: G::Point) -> Self {
         let transcript_base = Transcript::<G>::base_hasher(&[h1, h2, h3, h4]);
         Params {
@@ -389,17 +408,55 @@ pub struct IssuanceResponse<G: Ciphersuite> {
     ctx: G::Scalar,
 }
 
+impl<G: Ciphersuite> IssuanceRequest<G> {
+    /// Whether an issuer would sign this request for `c` credits: every check
+    /// [`PrivateKey::issue`] makes, in its order and with its errors, and
+    /// nothing it does after them. `issue` signs exactly when this returns
+    /// `Ok`, under any issuer key: neither the amount nor the request's proof
+    /// depends on one.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::InvalidAmount`] if `c` is zero or does not fit `L` bits,
+    /// else [`ErrorCode::InvalidProof`] if the request does not verify under
+    /// `params`.
+    pub fn verify<const L: usize>(
+        &self,
+        params: &Params<G>,
+        c: G::Scalar,
+    ) -> Result<(), ErrorCode> {
+        const { assert!(L > 0 && L <= 128, "L must be in 1..=128") };
+
+        if bool::from(c.is_zero()) || !scalar_fits_in_bits::<G, L>(&c) {
+            return Err(ErrorCode::InvalidAmount);
+        }
+        if bool::from(self.big_k.is_identity()) {
+            return Err(ErrorCode::InvalidProof);
+        }
+
+        let k1 = params.h2(&self.k_bar) + params.h3(&self.r_bar) - G::mul(&self.big_k, &self.gamma);
+        let gamma = Transcript::with(params, b"request", |transcript| {
+            transcript.add_elements(&[self.big_k, k1]);
+        });
+        if gamma != self.gamma {
+            return Err(ErrorCode::InvalidProof);
+        }
+        Ok(())
+    }
+}
+
 impl<G: Ciphersuite> PrivateKey<G> {
     /// Signs `c` credits under context `ctx` on the client's commitment, once
-    /// the request's proof verifies.
+    /// [`IssuanceRequest::verify`] accepts the request for `c`.
     ///
     /// `ctx` is revealed in every spend and persists across refunds: give
     /// every client of one context the same value.
     ///
     /// # Errors
     ///
-    /// [`ErrorCode::InvalidProof`] if the request does not verify,
-    /// [`ErrorCode::InvalidAmount`] if `c` is zero or does not fit `L` bits.
+    /// [`IssuanceRequest::verify`]'s: [`ErrorCode::InvalidAmount`] if `c` is
+    /// zero or does not fit `L` bits, [`ErrorCode::InvalidProof`] if the
+    /// request does not verify.
     pub fn issue<const L: usize>(
         &self,
         params: &Params<G>,
@@ -408,23 +465,7 @@ impl<G: Ciphersuite> PrivateKey<G> {
         ctx: G::Scalar,
         mut rng: impl CryptoRngCore,
     ) -> Result<IssuanceResponse<G>, ErrorCode> {
-        const { assert!(L > 0 && L <= 128, "L must be in 1..=128") };
-
-        if bool::from(c.is_zero()) || !scalar_fits_in_bits::<G, L>(&c) {
-            return Err(ErrorCode::InvalidAmount);
-        }
-        if bool::from(request.big_k.is_identity()) {
-            return Err(ErrorCode::InvalidProof);
-        }
-
-        let k1 = params.h2(&request.k_bar) + params.h3(&request.r_bar)
-            - G::mul(&request.big_k, &request.gamma);
-        let gamma = Transcript::with(params, b"request", |transcript| {
-            transcript.add_elements(&[request.big_k, k1]);
-        });
-        if gamma != request.gamma {
-            return Err(ErrorCode::InvalidProof);
-        }
+        request.verify::<L>(params, c)?;
 
         // e + x == 0 has negligible probability; inversion of zero yields
         // zero and an unverifiable response, never a panic.

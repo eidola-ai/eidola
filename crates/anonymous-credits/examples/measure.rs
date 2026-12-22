@@ -46,6 +46,9 @@ fn measure<G: Ciphersuite>(name: &str) {
         pre.request(&params, OsRng);
     });
     let request = pre.request(&params, OsRng);
+    let t_check = median(|| {
+        request.verify::<L>(&params, credits).unwrap();
+    });
     let t_issue = median(|| {
         sk.issue::<L>(&params, &request, credits, ctx, OsRng)
             .unwrap();
@@ -85,6 +88,7 @@ fn measure<G: Ciphersuite>(name: &str) {
     for (step, t) in [
         ("Params::new", t_params),
         ("client: issuance request", t_request),
+        ("anyone: verify issuance request", t_check),
         ("issuer: issue", t_issue),
         ("client: verify issuance, make token", t_finalize),
         ("client: prove_spend", t_prove),
