@@ -755,8 +755,8 @@ impl AccountStore {
 mod tests {
     use super::*;
 
-    /// The documents are read again only for an upcoming version not among
-    /// them, so weeks of balance reads do not each ask for the same ones.
+    /// A background conversion's balance read never leads to the documents of
+    /// a version that is not required yet.
     #[test]
     fn only_a_surface_leads_to_reading_the_documents_of_an_upcoming_version() {
         let balances = |outstanding: &[&str], upcoming: &[i64]| BalancesResult {
@@ -783,6 +783,8 @@ mod tests {
         ));
     }
 
+    /// The documents are read again only for an upcoming version not among
+    /// them, so weeks of balance reads do not each ask for the same ones.
     #[test]
     fn documents_already_read_cover_the_versions_they_name() {
         let document = |document: &str, version| TermsDocument {
