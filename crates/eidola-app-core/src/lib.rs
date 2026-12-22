@@ -18532,7 +18532,7 @@ impl ScaledPriceInfo {
 }
 
 #[derive(Deserialize)]
-struct ModelsResponseInfo {
+pub(crate) struct ModelsResponseInfo {
     data: Vec<ModelListEntry>,
 }
 

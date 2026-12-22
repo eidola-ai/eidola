@@ -21622,3 +21622,86 @@ fn an_idle_held_account_learns_of_acceptance_elsewhere() {
         assert_eq!(mock.issuance_requests(), 0);
     });
 }
+
+/// **A turn reads its own catalog, whatever a proxied lineage keeps.** The
+/// local proxy keeps the gateway catalog on a keyed lineage's client for that
+/// lineage's next requests; a turn never sees it, and fetches the catalog over
+/// its own client as it always does.
+#[cfg(feature = "desktop")]
+#[test]
+fn a_turn_reads_its_own_catalog_beside_a_proxied_lineage_that_keeps_one() {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn proxied(core: &Arc<AppCore>, key: &str) -> u16 {
+        let body = serde_json::json!({
+            "model": MODEL,
+            "messages": [{"role": "user", "content": "hello"}],
+            "prompt_cache_key": "s",
+        })
+        .to_string();
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Authorization: Bearer {key}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let (client, server) = tokio::io::duplex(1024 * 1024);
+        let serving = tokio::spawn(eidola_app_core::proxy::http::serve_connection(
+            Arc::clone(core),
+            server,
+            eidola_app_core::ipc::Shutdown::default(),
+        ));
+        let (mut reader, mut writer) = tokio::io::split(client);
+        writer.write_all(request.as_bytes()).await.expect("write");
+        writer.flush().await.expect("flush");
+        let mut raw = Vec::new();
+        reader.read_to_end(&mut raw).await.expect("read");
+        let _ = serving.await;
+        String::from_utf8_lossy(&raw)
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("a status")
+    }
+
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            chat: ChatBehavior::OkStreaming,
+            declared_prompt_cache: Some(supported_prompt_cache()),
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let key = core.runtime().block_on(async {
+            core.set_proxy_backend_exposed("eidola".into(), true)
+                .await
+                .expect("expose");
+            core.create_proxy_key("a tool".into())
+                .await
+                .expect("mint")
+                .key
+        });
+        let core = Arc::new(core);
+        let fetches = |act: &dyn Fn()| {
+            let before = mock.models_hits();
+            act();
+            mock.models_hits() - before
+        };
+        let proxy = || assert_eq!(core.runtime().block_on(proxied(&core, &key)), 200);
+        assert_eq!(fetches(&proxy), 1, "the lineage's first request reads it");
+        let first = turn(&core, "How do tides work?", None, None);
+        assert_eq!(fetches(&proxy), 0, "the lineage keeps it");
+        assert_eq!(
+            fetches(&|| {
+                turn(
+                    &core,
+                    "And why two a day?",
+                    Some(first.space_id.clone()),
+                    None,
+                );
+            }),
+            1,
+            "a turn reads its own"
+        );
+    });
+}
