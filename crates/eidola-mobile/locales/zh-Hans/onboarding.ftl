@@ -121,7 +121,7 @@ onboarding-verify-failed = 无法核验该账户：{ $reason }
 onboarding-accept-terms-body =
     ## 同意条款
 
-    在此账户上购买，需要它同意现行的 { -fixed-terms-of-service } 和 { -fixed-privacy-policy }。请先阅读。
+    请阅读现行的 { -fixed-terms-of-service } 和 { -fixed-privacy-policy }。你的同意会记录在此账户上。
 onboarding-cta-review-terms = 查看并同意条款…
 onboarding-cta-record-agreement = 记录我的同意。
 onboarding-cta-record-agreement-pending = 正在记录你的同意…

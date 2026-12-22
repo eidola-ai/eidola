@@ -124,6 +124,8 @@ pub fn nav_row(
                 )
                 .children(detail.map(|d| {
                     div()
+                        .id(SharedString::from(format!("{name}-detail")))
+                        .probe(format!("{name}/detail"), Role::Label, d.clone())
                         .text_size(px(14.))
                         .text_color(detail_color.unwrap_or(muted))
                         .child(d)

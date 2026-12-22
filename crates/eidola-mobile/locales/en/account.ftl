@@ -109,3 +109,14 @@ wallet-spent =
     }
 wallet-expired = expired
 wallet-failed = Couldn’t read the wallet: { $reason }
+
+# The account has a new version of the Terms of Service or Privacy Policy to
+# accept, said under the balance. The first while conversions and purchases are
+# refused over it; the second while nothing is refused yet, followed by one
+# account-terms-upcoming-document line per document. The button beneath is
+# onboarding-cta-review-terms.
+account-terms-outstanding = The { -fixed-terms-of-service } or { -fixed-privacy-policy } changed. Credits you already hold keep working, but no more can be converted or bought until you review and accept the current version.
+account-terms-upcoming = A new version of the documents below is published. Nothing changes for your account before the date shown, and you can review and accept it now.
+# TRANSLATORS: $document is the document’s published title and does not
+# translate; $date is an ISO date (2027-01-15) and stays as written.
+account-terms-upcoming-document = { $document } (version { $version }): acceptance required from { $date }

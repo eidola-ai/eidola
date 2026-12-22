@@ -194,11 +194,13 @@ onboarding-create-failed = Couldn’t create the account: { $reason }
 onboarding-verify-failed = Couldn’t check that account: { $reason }
 
 # Agreeing to the terms again, for an account whose agreement the server does not
-# show as recorded (after a creation, or a checkout refused for it).
+# show as recorded (after a creation, or a checkout refused for it), or that has
+# a new version to accept by a date. It says nothing of a refusal, since there
+# may be none yet.
 onboarding-accept-terms-body =
     ## Agree to the terms
 
-    Purchases on this account need its agreement to the current { -fixed-terms-of-service } and { -fixed-privacy-policy }. Please read them.
+    Please read the current { -fixed-terms-of-service } and { -fixed-privacy-policy }. Your agreement is recorded for this account.
 onboarding-cta-review-terms = Review and agree to the terms…
 onboarding-cta-record-agreement = Record my agreement.
 onboarding-cta-record-agreement-pending = Recording your agreement…
