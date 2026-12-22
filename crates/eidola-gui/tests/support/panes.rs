@@ -184,3 +184,10 @@ pub fn assert_reads(
     }
     tree
 }
+
+/// `name` is a live region of this role, saying the whole of `sentence`: the
+/// platform speaks a node's value, so its name alone would go unsaid.
+#[track_caller]
+pub fn assert_says(entries: &[(String, ProbeEntry)], name: &str, role: Role, sentence: &str) {
+    assert_node(entries, name, role, sentence, Some(sentence));
+}

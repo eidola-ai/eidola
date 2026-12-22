@@ -15,7 +15,6 @@ pub mod host;
 pub mod i18n;
 pub mod live;
 pub mod loadable;
-pub mod motion;
 pub mod network_copy;
 pub mod overlay;
 pub mod participants;

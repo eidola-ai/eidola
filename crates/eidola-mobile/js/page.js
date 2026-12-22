@@ -36,9 +36,9 @@ export function watchVisibility(onVisible) {
   });
 }
 
-/** `onChange` runs with whether the device asks for reduced motion: now, and when that changes. */
+/** Tells `onChange` whether the reader asks for less motion: now, and whenever it changes. */
 export function watchReducedMotion(onChange) {
-  const query = window.matchMedia("(prefers-reduced-motion: reduce)");
+  const query = matchMedia("(prefers-reduced-motion: reduce)");
   onChange(query.matches);
-  query.addEventListener("change", () => onChange(query.matches));
+  query.addEventListener("change", (e) => onChange(e.matches));
 }

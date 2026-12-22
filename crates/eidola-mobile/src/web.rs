@@ -78,11 +78,21 @@ fn listen_for_back() {
     on_visible.forget();
 }
 
-/// Report the device's reduced-motion setting, for the page's lifetime.
-fn listen_for_reduced_motion() {
-    let on_change = Closure::<dyn FnMut(bool)>::new(crate::ui::motion::set_reduced);
+/// Follow the device's reduced-motion setting for the page's lifetime: gpui's
+/// own flag, which its animations and the conversation's glides obey.
+fn follow_reduced_motion(cx: &mut gpui::App) {
+    let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let on_change = Closure::<dyn FnMut(bool)>::new(move |reduce| {
+        let _ = changed.send(reduce);
+    });
     watch_reduced_motion(&on_change);
     on_change.forget();
+    cx.spawn(async move |cx| {
+        while let Some(reduce) = changes.recv().await {
+            cx.update(|cx| cx.set_reduce_motion(reduce));
+        }
+    })
+    .detach();
 }
 
 /// The page's own calls, for the interface's host.
@@ -258,7 +268,6 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
     // Panics and gpui's log to the console.
     gpui_platform::web_init();
     listen_for_back();
-    listen_for_reduced_motion();
     let transport = WebTransport::connect().map_err(|e| JsValue::from_str(&e))?;
     let boot: ui::app::Boot = Box::pin(async move {
         #[cfg(feature = "dev")]
@@ -323,6 +332,7 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
         .with_assets(ui::Icons)
         .run(move |cx| {
             ui::init(cx);
+            follow_reduced_motion(cx);
             ui::open_window(boot, languages, cx);
         });
     Ok(())

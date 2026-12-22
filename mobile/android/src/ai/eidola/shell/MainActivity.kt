@@ -43,6 +43,8 @@ import java.io.InputStream
 import org.json.JSONObject
 
 const val TAG = "EidolaShell"
+/** The resource table's package: the manifest's own `package`. */
+const val RESOURCES = "ai.eidola.app.android"
 const val ORIGIN = "https://app.eidola.invalid"
 const val ACTION_DIGEST = "ai.eidola.shell.SHOW_DIGEST"
 
@@ -175,7 +177,7 @@ class MainActivity : Activity() {
         window.insetsController?.setSystemBarsAppearance(if (night) 0 else light, light)
 
         getSystemService(ShortcutManager::class.java)?.dynamicShortcuts = listOf(
-            ShortcutInfo.Builder(this, "digest").setShortLabel("Bundle digest")
+            ShortcutInfo.Builder(this, "digest").setShortLabel(words("bundle_digest"))
                 .setIntent(Intent(ACTION_DIGEST, null, this, MainActivity::class.java)).build(),
         )
         showDigestWhenReady = intent?.action == ACTION_DIGEST
@@ -267,19 +269,30 @@ class MainActivity : Activity() {
     /** The serving bundle's version and digest, drawn natively, out of the bundle's reach. */
     fun showDigest() {
         val (s, active) = Shell.store.servingInfo()
-        val digest = s.digest ?: "(computing)"
+        val shell = packageManager.getPackageInfo(packageName, 0).versionName ?: "0"
         val text = buildString {
-            append("Version: ${s.version} (${if (s.confirmed) "confirmed" else "on trial"})\n\nSHA-256 digest:\n")
-            append(digest.chunked(16).joinToString("\n")).append("\n\n")
-            if (active != s.version) append("Next launch: $active\n")
-            append("Shell ${packageManager.getPackageInfo(packageName, 0).versionName}, contract $CONTRACT_VERSION")
+            append(words(if (s.confirmed) "version_confirmed" else "version_on_trial", s.version)).append("\n\n")
+            append(words("digest_heading")).append("\n")
+            append(s.digest?.chunked(16)?.joinToString("\n") ?: words("digest_computing")).append("\n\n")
+            if (active != s.version) append(words("next_launch", active)).append("\n")
+            append(words("shell_line", shell, CONTRACT_VERSION.toString()))
         }
         val styled = SpannableString(text)
         styled.setSpan(TypefaceSpan(Typeface.MONOSPACE), 0, text.length, 0)
-        AlertDialog.Builder(this).setTitle("Running bundle").setMessage(styled)
-            .setNeutralButton("Copy digest") { _, _ ->
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("bundle digest", s.digest))
+        val dialog = AlertDialog.Builder(this).setTitle(words("running_bundle")).setMessage(styled)
+            .setNeutralButton(words("copy_digest")) { _, _ ->
+                getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(ClipData.newPlainText(words("bundle_digest"), s.digest))
             }
-            .setPositiveButton("Done", null).show()
+            .setPositiveButton(words("done"), null).show()
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = s.digest != null
     }
+
+    /**
+     * The shell's words in the reader's language (`res/values-<language>/strings.xml`), found by name: the build
+     * generates no `R` class. [RESOURCES] rather than `packageName`, which a debug build's differs from.
+     */
+    @Suppress("DiscouragedApi")
+    private fun words(name: String, vararg values: String): String =
+        getString(resources.getIdentifier(name, "string", RESOURCES), *values)
 }

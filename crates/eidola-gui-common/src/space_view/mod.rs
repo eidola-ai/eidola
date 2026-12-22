@@ -1023,6 +1023,11 @@ impl SpaceView {
         view
     }
 
+    /// Whether the inspector is showing, for a host whose own control shows it.
+    pub fn is_inspector_open(&self) -> bool {
+        self.inspector_open
+    }
+
     /// Keep a mobile navigation session while it owns unsaved work or a turn.
     pub fn needs_keeping(&self, cx: &gpui::App) -> bool {
         let space = self.space.read(cx);
@@ -3522,7 +3527,19 @@ impl Render for SpaceView {
             // the minimap and the floating composer included.
             .children(self.render_context_menu(window, cx));
 
+        // The view holds the keyboard whenever no post, editor or panel does,
+        // opening included, so it is where a screen reader first lands: named
+        // for the conversation, as the window is.
+        let name = self.space_title(cx).unwrap_or_else(|| {
+            if self.mobile {
+                msg::chat_page_untitled(cx)
+            } else {
+                msg::chat_window_untitled(cx)
+            }
+        });
         crate::chrome::round_client_corners(div(), window)
+            .id("space-view")
+            .probe_delegating("space/view", Role::Group, name)
             .track_focus(&self.focus_handle)
             .key_context("SpaceView")
             .on_action(cx.listener(Self::submit))

@@ -25,5 +25,6 @@ appearance-text-reset = 重置
 appearance-text-reset-name = 将文字大小重置为 100%
 appearance-text-size-note = 缩放所有文字。
 appearance-language = 语言
-appearance-language-note = 如果 Eidola 支持你手机的语言，就会使用它：English、Español、Français、简体中文或繁體中文。
+appearance-language-note = “跟随系统”会使用你手机语言中第一个 Eidola 支持的语言；如果都不支持，则使用英语。
 appearance-failed = 无法保存。{ $reason }
+appearance-language-system = 跟随系统

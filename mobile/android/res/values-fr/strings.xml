@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="bundle_digest">Empreinte du paquet</string>
+    <string name="running_bundle">Paquet en cours d’exécution</string>
+    <string name="version_confirmed">Version : %1$s (confirmée)</string>
+    <string name="version_on_trial">Version : %1$s (à l’essai)</string>
+    <string name="digest_heading">Empreinte SHA-256 :</string>
+    <string name="digest_computing">(calcul en cours)</string>
+    <string name="next_launch">Prochain lancement : %1$s</string>
+    <string name="shell_line">Shell %1$s, contrat %2$s</string>
+    <string name="copy_digest">Copier l’empreinte</string>
+    <string name="done">Terminé</string>
+</resources>

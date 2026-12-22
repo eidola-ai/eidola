@@ -10,9 +10,17 @@
 //! - [`onboarding`], [`settings`], [`account_view`], [`purchase`],
 //!   [`appearance`], [`updates_view`], [`about`]: the first run, and
 //!   everything else a reader needs; [`widgets`] their shared pieces.
+//! - [`shell_copy`]: what a failed shell call says to the reader.
 //! - [`theme`], [`i18n`]: the shared Circadian look and the compile-time
 //!   locales, wired to this app.
-//! - [`probe`]: roles and labels, and the names a development bundle's UI tests use.
+//!
+//! What a screen reader is told is annotated with the shared
+//! [`Probe`](eidola_gui_common::probe::Probe): a role, a localized name, and a
+//! stable probe name. gpui's web backend mirrors the resulting tree into the
+//! page as invisible elements over the canvas, which is what VoiceOver and
+//! TalkBack read. In a development bundle (feature `dev`) the probe name is
+//! also its element's `id`, by which the UI tests find it; a release bundle
+//! carries no names.
 //!
 //! The interface is target-independent; only its entry point (`crate::web`)
 //! is wasm32.
@@ -27,12 +35,11 @@ pub mod host;
 pub mod i18n;
 pub mod library;
 pub mod loadable;
-pub mod motion;
 pub mod nav;
 pub mod onboarding;
-pub mod probe;
 pub mod purchase;
 pub mod settings;
+pub mod shell_copy;
 pub mod stores;
 pub mod theme;
 pub mod update_store;
@@ -41,13 +48,15 @@ pub mod widgets;
 
 use gpui::{App, AppContext as _, Pixels, SharedString, WindowOptions, px};
 
+use i18n::fmt;
+
 /// Side margin of the reading column and the screens' chrome.
 pub const GUTTER: Pixels = px(20.);
 /// A screen's header bar.
 pub const HEADER_HEIGHT: Pixels = px(52.);
-/// The smallest touch target (Apple's 44 pt; Android asks 48 dp of the shell's
-/// density-scaled pixels, which 44 CSS px exceeds).
-pub const TOUCH: Pixels = px(44.);
+/// The smallest touch target. A CSS pixel is one iOS point and one Android dp:
+/// Apple asks for 44, Android for 48.
+pub const TOUCH: Pixels = px(48.);
 
 // The icons the interface draws, embedded: the web build of the icon crate
 // would otherwise fetch them from a CDN, and the shell allows no other origin.
@@ -74,9 +83,9 @@ pub fn init(cx: &mut App) {
     #[cfg(feature = "dev")]
     eidola_gui_common::probe::set_probes_enabled(true);
     gpui_component::init(cx);
-    motion::install(cx);
     gpui_markdown_editor::init(cx);
     theme::install(cx);
+    widgets::install_screen_focus(cx);
     use eidola_gui_common::actions::{FindInSpace, ToggleInspector};
     use gpui_markdown_editor::secondary_key_binding;
     cx.bind_keys([
@@ -107,49 +116,40 @@ pub fn open_window(boot: app::Boot, preferred_languages: Vec<String>, cx: &mut A
     }
 }
 
-/// When a post or a conversation was last active, in the reader's local
-/// time: the time of day for today, else the date. Numbers only, so no words
-/// to localize.
-pub fn fmt_when(ms: i64) -> SharedString {
-    let (y, mo, d, h, mi) = local_parts(ms);
-    let (ty, tmo, td, _, _) = local_parts(now_ms());
-    if (y, mo, d) == (ty, tmo, td) {
-        format!("{h:02}:{mi:02}").into()
+/// A length in the screens' type scale: `size` at 100%, scaled by the reader's
+/// text size (Appearance ▸ Text size). For text and its line height; targets
+/// and icons keep their size.
+pub fn scaled(cx: &App, size: f32) -> Pixels {
+    px(size * theme::font_scale(cx))
+}
+
+/// When a conversation was last active, in the reader's local time and
+/// language: the time of day for today, else the date.
+pub fn fmt_when(cx: &App, ms: i64) -> SharedString {
+    fmt_when_at(cx, local(ms), local(now_ms()))
+}
+
+fn fmt_when_at(cx: &App, at: fmt::DateTime, now: fmt::DateTime) -> SharedString {
+    if at.date == now.date {
+        fmt::time(cx, at, fmt::Clock::Minutes).into()
     } else {
-        format!("{y:04}-{mo:02}-{d:02}").into()
+        fmt::date(cx, at.date).into()
     }
 }
 
-/// (year, month, day, hour, minute) of a unix-millis time, local on wasm32
-/// and UTC natively.
-fn local_parts(ms: i64) -> (i64, i64, i64, i64, i64) {
+/// A unix-millis time on the reader's own clock: the browser's timezone on
+/// wasm32, UTC natively.
+fn local(ms: i64) -> fmt::DateTime {
     #[cfg(target_family = "wasm")]
     {
         let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
-        (
-            i64::from(date.get_full_year()),
-            i64::from(date.get_month()) + 1,
-            i64::from(date.get_date()),
-            i64::from(date.get_hours()),
-            i64::from(date.get_minutes()),
-        )
+        // Minutes to add to local time to reach UTC, so negative east of it.
+        let offset_secs = -(date.get_timezone_offset() * 60.0) as i32;
+        fmt::DateTime::at_offset(ms, offset_secs)
     }
     #[cfg(not(target_family = "wasm"))]
     {
-        let secs = ms.div_euclid(1000);
-        let days = secs.div_euclid(86_400);
-        let rem = secs.rem_euclid(86_400);
-        // Civil from days (Howard Hinnant's algorithm).
-        let z = days + 719_468;
-        let era = z.div_euclid(146_097);
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let y = yoe + era * 400 + i64::from(m <= 2);
-        (y, m, d, rem / 3600, rem % 3600 / 60)
+        fmt::DateTime::utc(ms)
     }
 }
 
@@ -165,5 +165,27 @@ pub(crate) fn now_ms() -> i64 {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn a_time_reads_as_the_language_writes_it(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            // 2027-06-01 21:05 UTC.
+            let at = fmt::DateTime::utc(1_811_883_900_000);
+            let next_day = fmt::DateTime::utc(1_811_883_900_000 + 86_400_000);
+            for (tag, today, earlier) in [
+                ("en", "9:05 PM", "Jun 1, 2027"),
+                ("fr", "21:05", "1 juin 2027"),
+            ] {
+                i18n::apply(tag, cx);
+                assert_eq!(fmt_when_at(cx, at, at), today);
+                assert_eq!(fmt_when_at(cx, at, next_day), earlier);
+            }
+        });
     }
 }

@@ -17,7 +17,7 @@ updates-attested-by = Attested by { $names } · Manifest signed by the release w
 updates-unaffirmed = { $name } did not affirm a required claim.
 updates-signed-note = Signed note
 updates-no-note = No note provided.
-updates-insufficient = Self-update blocked. Too few complete attestations. { $reason }
+updates-insufficient = Self-update blocked. Too few complete attestations: { $complete } of the { $required } required.
 updates-attested-by-none = Attested by no one this app trusts by name.
 updates-released = Released
 # The digest the shell's own sheet will show once the update runs.
@@ -37,8 +37,8 @@ updates-claim-attested = Attested: { $value }
 updates-claim-absent = absent
 updates-accept-claims = Treat as update
 updates-claims-accepted = Its claims differ from this app’s expectations; you chose to treat it as an update.
-# $reason is exactly what failed (English).
-updates-unverifiable = Security warning: the release marked latest could not be verified. { $reason }
+# Exactly what failed is quoted after it.
+updates-unverifiable = Security warning: the release marked latest could not be verified.
 updates-unverifiable-note = This may be a fake release or a compromised update channel. Eidola won’t offer it.
 updates-check-failed = Couldn’t check for updates (offline?).
 updates-section-running = Running
@@ -53,7 +53,7 @@ updates-awaiting-reload = { $version } is installed and starts at the next launc
 # The provisional activation failed: the update never confirmed, and the shell
 # went back. $failed is that update, $version the version now running.
 updates-fell-back = Your last update ({ $failed }) didn’t start; you’re back on version { $version }.
-updates-report-failed = Couldn’t read the shell’s bundle state: { $reason }
+updates-report-failed = Couldn’t read the shell’s bundle state. { $reason }
 updates-revert = Go back to the built-in version
 updates-revert-note = The app can always go back to the version built into it, and restarts into it.
 updates-reverting = Going back…
@@ -62,3 +62,7 @@ updates-revert-failed = Couldn’t go back. { $reason }
 # Every verified intermediate release is listed, oldest first.
 updates-skipped-versions = Verified versions skipped: { $versions }
 updates-checkpoint = Install this version before continuing to newer releases.
+
+# Under a check that could not reach the release feed. $reason is what the
+# network reported (English), quoted as it came.
+updates-check-detail = Details: “{ $reason }”

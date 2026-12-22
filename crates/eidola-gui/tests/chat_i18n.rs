@@ -1048,3 +1048,45 @@ fn the_posts_quoting_a_passage_are_readable(cx: &mut TestAppContext) {
         "{tree}"
     );
 }
+
+/// Opening a conversation puts a screen reader on it, by name, and its keys
+/// work from there.
+#[gpui::test]
+fn an_opened_conversation_is_where_the_reader_lands(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, stores) = open(cx, vec![post("a1", None, None, "words")]);
+    let landed = |cx: &mut TestAppContext| {
+        let tree = a11y::tree(cx, window);
+        let node = tree.focused().unwrap_or_else(|| panic!("{tree}"));
+        assert_eq!(node.probe.as_deref(), Some("space/view"), "{tree}");
+        assert!(node.is(Role::Group));
+        assert_eq!(node.value, None, "its posts are read as posts");
+        node.label.clone().expect("a name")
+    };
+    assert_eq!(landed(cx), "New Space");
+    speak(cx, "fr");
+    assert_eq!(landed(cx), "Nouvel espace");
+
+    let titled = eidola_app_core::SpaceInfo {
+        id: "s".into(),
+        title: Some("Tides and the moon".into()),
+        snippet: None,
+        created_at: 0,
+        last_activity_at: 0,
+        message_count: 1,
+        archived_at: None,
+        parent: None,
+    };
+    cx.update(|cx| {
+        stores.spaces.update(cx, |spaces, cx| {
+            spaces.settle_for_test(None, Ok(vec![titled]), None, cx)
+        })
+    });
+    assert_eq!(landed(cx), "Tides and the moon");
+
+    press(cx, window, "down");
+    draw(cx, window);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.tree_focus_for_test(), Some(("a1".to_string(), None)))
+    });
+}

@@ -1,0 +1,518 @@
+//! What the phone's screens tell assistive technology, in the reader's
+//! language: the app boots over a real core, is driven by taps, and is read
+//! back through the accessibility tree a screen reader gets (gpui itself
+//! panics here on a tree no platform could take) and through its focus.
+
+#[path = "../../eidola-gui/tests/support/a11y.rs"]
+mod a11y;
+
+use std::rc::Rc;
+use std::sync::{Mutex, MutexGuard};
+
+use eidola_app_core::AppCore;
+use eidola_gui_common::probe::{ProbeEntry, clear_window, set_probes_enabled, window_entries};
+use eidola_mobile::protocol::Hello;
+use eidola_mobile::ui::app::{AppView, Booted};
+use eidola_mobile::ui::host::{Page, ShellHost};
+use eidola_mobile::ui::i18n::msg;
+use eidola_mobile::ui::widgets::screen_focus;
+use gpui::{
+    App, AppContext as _, Modifiers, Role, SharedString, TestAppContext, VisualTestContext, px,
+    size,
+};
+
+struct NoShell;
+
+impl eidola_mobile::client::Transport for NoShell {
+    fn call(
+        &self,
+        _: u64,
+        _: String,
+    ) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
+        Box::pin(async { Err("no shell in this test".into()) })
+    }
+}
+
+/// One of the app's messages, in the language it speaks.
+type Sentence = fn(&App) -> SharedString;
+
+/// The profile the app opens.
+#[derive(Clone, Copy, PartialEq)]
+enum Profile {
+    /// New: the first run opens.
+    New,
+    /// The reader went on without an account: the Library opens.
+    NoAccount,
+    /// An account whose server does not answer.
+    Account,
+    /// No account, and two conversations: "Tides", and one
+    /// titled by its first words.
+    Conversations,
+}
+
+/// Held by each test: the probes of every thread share one registry, keyed by
+/// window ids that each test numbers from the same start.
+static PROBES: Mutex<()> = Mutex::new(());
+
+struct Phone {
+    cx: VisualTestContext,
+    _probes: MutexGuard<'static, ()>,
+    _profile: tempfile::TempDir,
+}
+
+impl Phone {
+    /// The app on `profile`, its first screen up.
+    fn start(cx: &mut TestAppContext, languages: &[&str], profile: Profile) -> Self {
+        // The core's runtime is real: declare it to the test scheduler.
+        cx.executor().allow_parking();
+        let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+        cx.update(eidola_mobile::ui::init);
+        let probes = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        set_probes_enabled(true);
+        let dir = tempfile::tempdir().unwrap();
+        let core = AppCore::new(dir.path().into(), dir.path().join("data")).unwrap();
+        core.runtime().block_on(async {
+            // Nothing answers here.
+            core.set_base_url("eidola", "https://127.0.0.1:1".into())
+                .await
+                .unwrap();
+            match profile {
+                Profile::New => {}
+                Profile::NoAccount => core
+                    .set_backend_enabled("eidola".into(), false)
+                    .await
+                    .unwrap(),
+                Profile::Conversations => {
+                    core.set_backend_enabled("eidola".into(), false)
+                        .await
+                        .unwrap();
+                    let titled = core.create_space(Some("Tides".into())).await.unwrap();
+                    let other = core.create_space(None).await.unwrap();
+                    for space in [titled, other] {
+                        core.post("words".into(), Some(space.id)).await.unwrap();
+                    }
+                }
+                Profile::Account => core
+                    .set_account_credentials("eidola", "acct_test".into(), "s3cret".into())
+                    .await
+                    .unwrap(),
+            }
+        });
+        let host = Rc::new(ShellHost::new(
+            eidola_mobile::client::ShellClient::new(NoShell),
+            Hello {
+                contract: 2,
+                platform: "test".into(),
+                shell: "none".into(),
+                methods: vec![],
+            },
+            Page {
+                reload: Box::new(|| {}),
+                fetch_text: Box::new(|_| Box::pin(async { Err("no bundle".into()) })),
+            },
+        ));
+        let boot = Box::pin(async move {
+            Ok(Booted {
+                core,
+                host,
+                confirm: Box::new(|| Box::pin(async { Ok(()) })),
+            })
+        });
+        let languages = languages.iter().map(|l| l.to_string()).collect();
+        let window = cx.add_window(|window, cx| {
+            let view = cx.new(|cx| AppView::new(boot, languages, window, cx));
+            gpui_component::Root::new(view, window, cx)
+        });
+        let cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(size(px(390.), px(1600.)));
+        let mut phone = Self {
+            cx,
+            _probes: probes,
+            _profile: dir,
+        };
+        let first = if profile == Profile::New {
+            "onboarding/title"
+        } else {
+            "library/title"
+        };
+        phone.wait_for(first);
+        phone
+    }
+
+    fn entries(&mut self) -> Vec<(String, ProbeEntry)> {
+        self.cx.run_until_parked();
+        // Only what the next frame paints: the registry keeps what left the
+        // screen, and what an earlier test drew.
+        let id = self.cx.update(|window, _| {
+            let id = window.window_handle().window_id().as_u64();
+            clear_window(id);
+            window.refresh();
+            id
+        });
+        self.cx.run_until_parked();
+        window_entries(id)
+    }
+
+    fn find(&mut self, name: &str) -> Option<ProbeEntry> {
+        self.entries()
+            .into_iter()
+            .find_map(|(n, entry)| (n == name).then_some(entry))
+    }
+
+    fn wait_for(&mut self, name: &str) -> ProbeEntry {
+        for _ in 0..400 {
+            if let Some(entry) = self.find(name) {
+                return entry;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let names: Vec<_> = self.entries().into_iter().map(|(n, _)| n).collect();
+        panic!("{name} never appeared among {names:?}");
+    }
+
+    fn tap(&mut self, name: &str) {
+        let entry = self.wait_for(name);
+        self.cx
+            .simulate_click(entry.bounds.center(), Modifiers::default());
+        self.cx.run_until_parked();
+    }
+
+    fn tree(&mut self) -> a11y::Tree {
+        let window = self.cx.update(|window, _| window.window_handle());
+        a11y::tree(&mut self.cx, window)
+    }
+
+    /// The screen on show, checked whole: `sentences` are in its tree, every
+    /// control has a name, and none says its own words twice.
+    fn read(&mut self, screen: &str, sentences: &[Sentence]) {
+        self.wait_for(&format!("{screen}/title"));
+        let mut tree = self.tree();
+        for sentence in sentences {
+            let sentence = self.cx.update(|_, cx| sentence(cx));
+            // What the core is still reading arrives in its own time.
+            for _ in 0..200 {
+                if says(&tree, &sentence) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                tree = self.tree();
+            }
+            assert!(
+                says(&tree, &sentence),
+                "{screen} does not say {sentence:?}:\n{tree}"
+            );
+        }
+        let controls = [
+            Role::Button,
+            Role::RadioButton,
+            Role::CheckBox,
+            Role::Link,
+            Role::TextInput,
+        ];
+        for node in tree.root.walk() {
+            if !controls.iter().any(|role| node.is(*role)) {
+                continue;
+            }
+            assert!(
+                node.label.as_ref().is_some_and(|l| !l.is_empty()),
+                "a control on {screen} has no name:\n{tree}"
+            );
+            assert!(
+                !node.children.iter().any(|child| child.is(Role::Label)),
+                "{:?} on {screen} is said twice:\n{tree}",
+                node.label
+            );
+        }
+    }
+
+    /// Whether focus is on what the screen on show gives it to.
+    fn screen_has_focus(&mut self) -> bool {
+        self.cx
+            .update(|window, cx| screen_focus(cx).is_some_and(|f| f.is_focused(window)))
+    }
+}
+
+fn says(tree: &a11y::Tree, sentence: &str) -> bool {
+    tree.root.walk().iter().any(|node| {
+        [&node.label, &node.value]
+            .into_iter()
+            .flatten()
+            .any(|words| words == sentence)
+    })
+}
+
+#[gpui::test]
+fn a_new_screen_takes_focus_to_its_title(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["en"], Profile::NoAccount);
+    assert!(phone.screen_has_focus());
+
+    for (tap, title, words) in [
+        ("library/settings", "settings/title", "Settings"),
+        ("settings/appearance", "appearance/title", "Appearance"),
+    ] {
+        phone.cx.update(|window, cx| window.blur(cx));
+        phone.tap(tap);
+        let entry = phone.wait_for(title);
+        assert_eq!((entry.role, entry.label.as_ref()), (Role::Label, words));
+        assert!(phone.screen_has_focus(), "{title}");
+    }
+
+    phone.cx.update(|window, cx| window.blur(cx));
+    phone.tap("appearance/back");
+    phone.wait_for("settings/title");
+    assert!(phone.screen_has_focus(), "back to Settings");
+}
+
+/// The screens reached below, whole: nothing is left in English.
+#[gpui::test]
+fn choosing_a_language_changes_every_label(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["de", "es-MX"], Profile::NoAccount);
+    assert_eq!(
+        phone.wait_for("library/settings").label.as_ref(),
+        "Ajustes",
+        "the first of the phone's languages the app speaks"
+    );
+    phone.tap("library/settings");
+    phone.tap("settings/appearance");
+    let group = phone.wait_for("appearance/language");
+    assert_eq!(
+        (group.role, group.label.as_ref()),
+        (Role::RadioGroup, "Idioma")
+    );
+    let system = phone.wait_for("appearance/language/system");
+    assert_eq!(
+        (system.role, system.label.as_ref()),
+        (Role::RadioButton, "Seguir el sistema")
+    );
+
+    phone.tap("appearance/language/zh-Hant");
+    for _ in 0..200 {
+        if phone.wait_for("appearance/language").label != group.label {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(phone.wait_for("appearance/language").label.as_ref(), "語言");
+    // Every language keeps its own name, whichever the app speaks.
+    assert_eq!(
+        phone.wait_for("appearance/language/fr").label.as_ref(),
+        "Français"
+    );
+    assert_eq!(
+        phone.wait_for("appearance/text-size").label.as_ref(),
+        "100%"
+    );
+}
+
+#[gpui::test]
+fn turning_a_page_of_the_first_run_moves_focus_to_its_words(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["fr"], Profile::New);
+    let about = phone.wait_for("onboarding/page/about");
+    assert_eq!(about.role, Role::Article);
+    let words = about.value.unwrap();
+    assert!(!about.label.is_empty() && !words.is_empty());
+    for text in [&about.label, &words] {
+        assert!(
+            !text.contains(['#', '*']),
+            "a markdown mark is read: {text}"
+        );
+    }
+    assert!(phone.screen_has_focus());
+
+    // The page is said once: what draws it adds nothing beneath.
+    let tree = phone.tree();
+    let page = tree.probed("onboarding/page/about");
+    assert!(page.children.is_empty(), "{tree}");
+
+    phone.cx.update(|window, cx| window.blur(cx));
+    phone.tap("onboarding/cta/understood");
+    let next = phone.wait_for("onboarding/page/responsibility");
+    assert_ne!(next.label, about.label);
+    assert!(phone.screen_has_focus());
+}
+
+#[gpui::test]
+fn every_control_on_the_first_screens_is_named_and_large_enough(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["fr"], Profile::NoAccount);
+    let mut seen = 0;
+    let mut check = |phone: &mut Phone| {
+        for (name, entry) in phone.entries() {
+            assert!(!entry.label.is_empty(), "{name} has no name");
+            if matches!(
+                entry.role,
+                Role::Button | Role::RadioButton | Role::CheckBox | Role::Link
+            ) {
+                seen += 1;
+                let least = entry.bounds.size.width.min(entry.bounds.size.height);
+                assert!(least >= px(48.), "{name} is {:?}", entry.bounds.size);
+            }
+        }
+    };
+    check(&mut phone);
+    phone.tap("library/settings");
+    phone.wait_for("settings/title");
+    check(&mut phone);
+    phone.tap("settings/appearance");
+    phone.wait_for("appearance/title");
+    check(&mut phone);
+    assert!(seen > 15, "only {seen} controls were looked at");
+}
+
+/// Every sentence a reader sees is one a screen reader finds.
+fn read_every_screen(cx: &mut TestAppContext, language: &str) {
+    let mut phone = Phone::start(cx, &[language], Profile::NoAccount);
+    phone.read(
+        "library",
+        &[|cx| msg::library_title(cx), |cx| msg::library_empty(cx)],
+    );
+    phone.tap("library/settings");
+    phone.read("settings", &[|cx| msg::settings_title(cx)]);
+    let screens: [(&str, &[Sentence]); 5] = [
+        (
+            "appearance",
+            &[
+                |cx| msg::appearance_day_night(cx),
+                |cx| msg::appearance_language(cx),
+                |cx| msg::appearance_language_note(cx),
+            ],
+        ),
+        (
+            "updates",
+            &[
+                |cx| msg::updates_check_failed(cx),
+                |cx| msg::updates_section_running(cx),
+            ],
+        ),
+        ("account", &[|cx| msg::account_none(cx)]),
+        (
+            "wallet",
+            &[|cx| msg::wallet_note(cx), |cx| msg::wallet_empty(cx)],
+        ),
+        (
+            "about",
+            &[
+                |cx| msg::about_name(cx),
+                |cx| msg::about_purpose_lead(cx),
+                |cx| msg::about_sheet_pointer(cx),
+            ],
+        ),
+    ];
+    for (screen, sentences) in screens {
+        phone.tap(&format!("settings/{screen}"));
+        phone.read(screen, sentences);
+        if screen == "about" {
+            phone.tap("about/licences");
+            phone.read("licences", &[|cx| msg::licences_title(cx)]);
+        } else {
+            phone.tap(&format!("{screen}/back"));
+        }
+    }
+}
+
+#[gpui::test]
+fn every_screen_reads_whole_in_english(cx: &mut TestAppContext) {
+    read_every_screen(cx, "en");
+}
+
+#[gpui::test]
+fn every_screen_reads_whole_in_traditional_chinese(cx: &mut TestAppContext) {
+    read_every_screen(cx, "zh-TW");
+}
+
+/// The form's error reaches the fields it is about, not only the line below.
+#[gpui::test]
+fn a_field_that_was_left_empty_says_what_is_wrong(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["es"], Profile::New);
+    phone.tap("onboarding/cta/understood");
+    phone.tap("onboarding/cta/understood");
+    phone.tap("onboarding/cta/existing-account");
+    phone.wait_for("onboarding/page/existing-account");
+    phone.tap("onboarding/cta/verify");
+    phone.wait_for("onboarding/error/verify");
+    phone.read("onboarding", &[]);
+    let wrong = phone
+        .cx
+        .update(|_, cx| msg::onboarding_verify_missing_credentials(cx));
+    let tree = phone.tree();
+    for field in [
+        "onboarding/input/account-id",
+        "onboarding/input/account-secret",
+    ] {
+        let node = tree.probed(field);
+        assert_eq!(node.aria["description"], wrong.as_ref(), "{field}");
+    }
+}
+
+/// The secret is masked to a screen reader as to the eye, and copying it says
+/// so without saying it.
+#[gpui::test]
+fn an_accounts_screens_read_whole_and_keep_its_secret(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["fr"], Profile::Account);
+    phone.tap("library/settings");
+    phone.tap("settings/account");
+    phone.read(
+        "account",
+        &[
+            |cx| msg::account_section_credentials(cx),
+            |cx| msg::account_secret_note(cx),
+            |cx| msg::account_subscription_failed(cx),
+        ],
+    );
+    let tree = phone.tree();
+    let secret = tree.probed("account/secret/value");
+    assert_eq!(secret.label.as_deref(), Some("Secret du compte : masqué"));
+    phone.tap("account/secret/copy");
+    let copied = phone.wait_for("account/secret/copied");
+    assert_eq!(
+        (copied.role, copied.label.as_ref()),
+        (Role::Status, "Copié")
+    );
+    assert!(!phone.tree().root.walk().iter().any(|node| {
+        [&node.label, &node.value]
+            .into_iter()
+            .flatten()
+            .any(|words| words.contains("s3cret"))
+    }));
+
+    phone.tap("account/purchase");
+    phone.read(
+        "purchase",
+        &[
+            |cx| msg::purchase_intro(cx),
+            |cx| msg::purchase_checkout_note(cx),
+            |cx| msg::plans_list(cx),
+        ],
+    );
+    phone.wait_for("purchase/error");
+}
+
+/// A conversation puts a screen reader on it, by name, when it is opened from
+/// the Library and when the reader comes back to it.
+#[gpui::test]
+fn an_opened_conversation_says_which_it_is(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["fr"], Profile::Conversations);
+    let mut names = Vec::new();
+    for row in ["library/row/0", "library/row/1"] {
+        phone.tap(row);
+        phone.wait_for("space/post/0");
+        let tree = phone.tree();
+        let page = tree.focused().unwrap_or_else(|| panic!("{tree}"));
+        assert_eq!(page.probe.as_deref(), Some("space/view"), "{tree}");
+        assert!(page.is(Role::Group), "{tree}");
+        assert_eq!(page.value, None, "its posts are read as posts");
+        assert_eq!(page.label, tree.probed("conversation/title").label);
+        names.extend(page.label.clone());
+        phone.tap("conversation/back");
+        phone.wait_for("library/title");
+    }
+    names.sort();
+    assert_eq!(names, ["Tides", "words"]);
+
+    phone.tap("library/new");
+    phone.wait_for("space/view");
+    let tree = phone.tree();
+    let untitled = phone.cx.update(|_, cx| msg::conversation_untitled(cx));
+    for name in ["conversation/title", "space/view"] {
+        assert_eq!(tree.probed(name).label.as_deref(), Some(untitled.as_ref()));
+    }
+}

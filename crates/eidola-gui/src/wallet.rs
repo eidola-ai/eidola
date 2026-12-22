@@ -15,8 +15,9 @@
 //! the gateway just left lands in that gateway's cell, never on this page.
 
 use eidola_app_core::CredentialLifecycleInfo;
+use eidola_app_core::error::AppError;
 use gpui::{
-    Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder as _,
     text,
 };
@@ -25,7 +26,7 @@ use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
-    notification::Notification,
+    notification::{Notification, NotificationType},
     v_flex,
 };
 
@@ -125,15 +126,7 @@ impl WalletView {
         let backend = self.backend(cx);
         self.wallet.update(cx, |s, cx| {
             s.recover(&backend, cx, move |_, recovered, cx| {
-                let notice = match recovered {
-                    Ok(recovered) => {
-                        Notification::info(msg::wallet_pane_recovered(cx, recovered.len() as i64))
-                    }
-                    Err(e) => Notification::error(msg::wallet_pane_recover_failed(
-                        cx,
-                        error_copy::text(&e, cx).to_string(),
-                    )),
-                };
+                let notice = recovery_notice(&recovered, cx);
                 let _ = weak_window.update(cx, |_, window, cx| {
                     window.push_notification(notice, cx);
                 });
@@ -214,6 +207,37 @@ impl WalletView {
         }
         row
     }
+}
+
+/// What a recovery came to. The notification's own card has no words to a
+/// screen reader, so the sentence in it is a node: a result is a status, and a failure an alert.
+#[doc(hidden)]
+pub fn recovery_notice(recovered: &Result<Vec<String>, AppError>, cx: &App) -> Notification {
+    let (kind, role, words) = match recovered {
+        Ok(recovered) => (
+            NotificationType::Info,
+            gpui::Role::Status,
+            msg::wallet_pane_recovered(cx, recovered.len() as i64),
+        ),
+        Err(e) => (
+            NotificationType::Error,
+            gpui::Role::Alert,
+            msg::wallet_pane_recover_failed(cx, error_copy::text(e, cx).to_string()),
+        ),
+    };
+    Notification::new().with_type(kind).content(move |_, _, _| {
+        div()
+            .id("wallet-recovery")
+            .probe_value(
+                "settings/wallet/recovery",
+                role,
+                words.clone(),
+                words.clone(),
+            )
+            .text_sm()
+            .child(words.clone())
+            .into_any_element()
+    })
 }
 
 impl Render for WalletView {
@@ -374,7 +398,12 @@ impl Render for WalletView {
             col = col.child(
                 div()
                     .id("wallet-error")
-                    .probe("settings/wallet/error", gpui::Role::Alert, err.clone())
+                    .probe_value(
+                        "settings/wallet/error",
+                        gpui::Role::Alert,
+                        err.clone(),
+                        err.clone(),
+                    )
                     .text_sm()
                     .text_color(theme.danger)
                     .child(err),
