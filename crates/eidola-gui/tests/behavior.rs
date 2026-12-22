@@ -12771,9 +12771,9 @@ fn space_post_context_menu_offers_select_all_then_the_selection_verbs(cx: &mut T
     let at = point_in_post(&view, &vcx, "a1");
 
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec!["Select All".to_string()]),
             "an unselected read-only post offers only Select All"
         );
@@ -12782,9 +12782,9 @@ fn space_post_context_menu_offers_select_all_then_the_selection_verbs(cx: &mut T
     // Escape closes it (the composer's key handler consumes the first press).
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_none(),
+            v.context_menu_items_for_test(cx).is_none(),
             "Escape dismisses the menu"
         );
     });
@@ -12808,7 +12808,7 @@ fn space_post_context_menu_offers_select_all_then_the_selection_verbs(cx: &mut T
             "a press outside the selection places the caret there, got {sel:?}"
         );
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec!["Select All".to_string()]),
             "and the menu that opens is the unselected one"
         );
@@ -12821,9 +12821,9 @@ fn space_post_context_menu_offers_select_all_then_the_selection_verbs(cx: &mut T
     vcx.run_until_parked();
     select_whole_post(&view, &mut vcx, "a1");
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec![
                 "Copy".to_string(),
                 "Quote".to_string(),
@@ -12877,9 +12877,9 @@ fn space_post_context_menu_copies_and_selects_through_the_editor(cx: &mut TestAp
         let item = cx.read_from_clipboard().expect("Copy wrote the clipboard");
         assert_eq!(item.text().as_deref(), Some("the quick brown fox"));
     });
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_none(),
+            v.context_menu_items_for_test(cx).is_none(),
             "choosing a row closes the menu"
         );
     });
@@ -12960,9 +12960,9 @@ fn space_composer_context_menu_offers_the_editable_verbs(cx: &mut TestAppContext
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasteable".to_string()));
     });
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec!["Paste".to_string(), "Select All".to_string()]),
             "with a collapsed caret, Cut and Copy have nothing to act on"
         );
@@ -12983,9 +12983,9 @@ fn space_composer_context_menu_offers_the_editable_verbs(cx: &mut TestAppContext
     });
     vcx.run_until_parked();
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec![
                 "Cut".to_string(),
                 "Copy".to_string(),
@@ -13030,9 +13030,9 @@ fn space_edit_session_escape_dismisses_the_menu_before_cancelling(cx: &mut TestA
     let at = point_in_post(&view, &vcx, "a1");
 
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_some(),
+            v.context_menu_items_for_test(cx).is_some(),
             "a right-click inside the session opens a menu over its editor"
         );
     });
@@ -13040,9 +13040,9 @@ fn space_edit_session_escape_dismisses_the_menu_before_cancelling(cx: &mut TestA
     // First Escape: the menu goes, the session and its typing stay.
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_none(),
+            v.context_menu_items_for_test(cx).is_none(),
             "the first Escape dismisses the menu"
         );
         assert_eq!(
@@ -13094,9 +13094,9 @@ fn space_composer_context_menu_offers_paste_only_when_there_is_text_to_paste(
 
     // Nothing on the clipboard: no Paste row.
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec!["Select All".to_string()]),
             "an empty clipboard affords no Paste"
         );
@@ -13109,9 +13109,9 @@ fn space_composer_context_menu_offers_paste_only_when_there_is_text_to_paste(
         cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasteable".to_string()));
     });
     right_click(&mut vcx, at);
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec!["Paste".to_string(), "Select All".to_string()]),
             "text on the clipboard affords Paste"
         );
@@ -13829,18 +13829,18 @@ fn space_escape_yields_to_the_context_menu_before_the_focus_levels(cx: &mut Test
     let at = point_in_post(&view, &vcx, "a1");
     right_click(&mut vcx, at);
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_some(),
+            v.context_menu_items_for_test(cx).is_some(),
             "the menu is open"
         );
     });
 
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.context_menu_items_for_test().is_none(),
+            v.context_menu_items_for_test(cx).is_none(),
             "the first Escape closes the menu"
         );
         assert_eq!(
@@ -16661,9 +16661,9 @@ fn space_quoting_elsewhere_names_who_will_see_the_passage(cx: &mut TestAppContex
         });
     })
     .unwrap();
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         assert_eq!(
-            v.quote_destination_for_test(),
+            v.quote_destination_for_test(cx),
             Some(None),
             "the picker opens on the list of conversations, with nothing said yet"
         );
@@ -16676,7 +16676,7 @@ fn space_quoting_elsewhere_names_who_will_see_the_passage(cx: &mut TestAppContex
     })
     .unwrap();
     let statement = view
-        .read_with(cx, |v, _| v.quote_destination_for_test())
+        .read_with(cx, |v, cx| v.quote_destination_for_test(cx))
         .expect("still open")
         .expect("a destination is armed");
     assert!(
@@ -16736,9 +16736,9 @@ fn space_quoting_elsewhere_names_who_will_see_the_passage(cx: &mut TestAppContex
             "the transcript landed, so the window that opened on it took the offer"
         );
     });
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         assert!(
-            v.quote_destination_for_test().is_none(),
+            v.quote_destination_for_test(cx).is_none(),
             "the picker closed"
         );
         assert!(
@@ -17394,7 +17394,7 @@ fn space_a_denied_follow_says_so_without_naming_the_conversation(cx: &mut TestAp
     .unwrap();
 
     let notice = view
-        .read_with(cx, |v, _| v.reference_notice_for_test())
+        .read_with(cx, |v, cx| v.reference_notice_for_test(cx))
         .expect("the reader is told the follow went nowhere");
     assert!(
         notice.contains("don't take part in"),
@@ -17417,8 +17417,11 @@ fn space_a_denied_follow_says_so_without_naming_the_conversation(cx: &mut TestAp
         view.update(cx, |v, cx| v.dismiss_reference_notice(window, cx));
     })
     .unwrap();
-    view.read_with(cx, |v, _| {
-        assert!(v.reference_notice_for_test().is_none(), "and it dismisses");
+    view.read_with(cx, |v, cx| {
+        assert!(
+            v.reference_notice_for_test(cx).is_none(),
+            "and it dismisses"
+        );
     });
 }
 
@@ -17862,7 +17865,7 @@ fn space_the_quote_picker_roves_a_cursor_over_its_whole_index(cx: &mut TestAppCo
     vcx.simulate_keystrokes("enter");
     vcx.run_until_parked();
     let statement = view
-        .read_with(&vcx, |v, _| v.quote_destination_for_test())
+        .read_with(&vcx, |v, cx| v.quote_destination_for_test(cx))
         .expect("still open")
         .expect("a destination is armed");
     assert!(
@@ -17898,9 +17901,9 @@ fn space_the_quote_pickers_cursor_leaves_escape_alone(cx: &mut TestAppContext) {
     })
     .unwrap();
     draw_window(cx, window);
-    view.read_with(cx, |v, _| {
+    view.read_with(cx, |v, cx| {
         assert!(
-            v.quote_destination_for_test().is_some(),
+            v.quote_destination_for_test(cx).is_some(),
             "the picker is open"
         );
     });
@@ -17908,9 +17911,9 @@ fn space_the_quote_pickers_cursor_leaves_escape_alone(cx: &mut TestAppContext) {
     let mut vcx = VisualTestContext::from_window(window, cx);
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.quote_destination_for_test().is_none(),
+            v.quote_destination_for_test(cx).is_none(),
             "Escape still closes it — the cursor took no rung of the chain"
         );
     });
@@ -19070,9 +19073,9 @@ fn a_watching_reader_may_quote_elsewhere_but_not_here(cx: &mut TestAppContext) {
     select_whole_post(&view, &mut vcx, "a1");
     right_click(&mut vcx, at);
 
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert_eq!(
-            v.context_menu_items_for_test(),
+            v.context_menu_items_for_test(cx),
             Some(vec![
                 "Copy".to_string(),
                 "Quote Elsewhere…".to_string(),
@@ -26966,7 +26969,7 @@ fn space_opening_the_find_overlay_dismisses_what_it_would_cover(cx: &mut TestApp
     });
     vcx.run_until_parked();
     assert_eq!(
-        view.read_with(&vcx, |v, _| v.quote_destination_for_test()),
+        view.read_with(&vcx, |v, cx| v.quote_destination_for_test(cx)),
         Some(None),
         "precondition: a picker stands over the conversation"
     );
@@ -26976,7 +26979,7 @@ fn space_opening_the_find_overlay_dismisses_what_it_would_cover(cx: &mut TestApp
     });
     vcx.run_until_parked();
     assert_eq!(
-        view.read_with(&vcx, |v, _| v.quote_destination_for_test()),
+        view.read_with(&vcx, |v, cx| v.quote_destination_for_test(cx)),
         None,
         "the surface about to cover it dismissed it"
     );
@@ -27067,7 +27070,7 @@ fn space_an_open_find_overlay_withholds_the_quote_verbs(cx: &mut TestAppContext)
     });
     vcx.run_until_parked();
     assert_eq!(
-        view.read_with(&vcx, |v, _| v.quote_destination_for_test()),
+        view.read_with(&vcx, |v, cx| v.quote_destination_for_test(cx)),
         None,
         "no destination picker is mounted behind the overlay"
     );
@@ -27092,7 +27095,7 @@ fn space_an_open_find_overlay_withholds_the_quote_verbs(cx: &mut TestAppContext)
     vcx.update(|window, cx| root.dispatch_action(&eidola_gui::actions::QuoteElsewhere, window, cx));
     vcx.run_until_parked();
     assert_eq!(
-        view.read_with(&vcx, |v, _| v.quote_destination_for_test()),
+        view.read_with(&vcx, |v, cx| v.quote_destination_for_test(cx)),
         Some(None),
         "with the overlay gone the same dispatch opens the picker on its list"
     );

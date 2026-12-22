@@ -291,7 +291,9 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
 
 impl<T: StatefulInteractiveElement + ParentElement + Sized> Probe for T {}
 
-/// How a role is announced when it appears or its words change, if it is.
+/// How a role is announced when it appears or its words change, if it is. An
+/// `aria_live` after the probe overrides it. Only a changed announcement is
+/// spoken, so one that may repeat itself needs a new element id each time.
 ///
 /// Set by role so that no call site can leave an alert silent. What is inside
 /// one — its text, its Dismiss button — is not announced along with it: gpui

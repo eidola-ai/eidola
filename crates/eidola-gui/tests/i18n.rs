@@ -192,10 +192,8 @@ fn a_locale_change_notifies_global_observers(cx: &mut TestAppContext) {
 /// **A bundle is built once per locale, not once per lookup.**
 ///
 /// Building one re-parses every embedded FTL resource — the source locale's and
-/// the requested one's. That was affordable while `format_in`'s only caller was
-/// the startup alert; it stopped being affordable when a *rendered* surface
-/// began naming its locale (`plans::PlanLabels` under Settings ▸ Account, once
-/// per label per row per frame). The resources are compile-time constants, so a
+/// the requested one's — too much for a rendered surface that names its locale
+/// (`network_copy`, once per message per frame). The resources are compile-time constants, so a
 /// built bundle can never go stale and the cache is never invalidated.
 #[gpui::test]
 fn an_explicit_locale_builds_its_bundle_once(cx: &mut TestAppContext) {
