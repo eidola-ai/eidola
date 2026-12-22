@@ -881,6 +881,7 @@ const CORPUS: &[&str] = &[
     "> [!TIP]\n> \n> mind\n\nend",
     "| a | *b* |  |\n| --- | :-: | --- |\n|  | \u{5f37}\u{8abf} | `x` |\n| \u{1f642} |  |  |\n\nend",
     "before\n\n| a |\n| --- |\n|  |\n\nend",
+    "| a long cell of words that wraps over more than the one row, *twice* or so | b |\n| --- | --- |\n| c | d |\n\nend",
     "so $x^2$ holds, ![a cat](c.png) too\n\n![alone](d.png)\n\nend",
     "- ![in a list](d.png)\n\n> $$a+b$$\n\n- - $$c$$\n\nend",
     "$$\nx^2\n+y\n$$\n\n{{ embed 3 }}\n\nend",
