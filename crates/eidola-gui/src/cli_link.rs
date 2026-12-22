@@ -337,6 +337,8 @@ pub enum InstallFailure {
     Declined,
     /// Something that is not an Eidola link is at the path. Nothing changed.
     Refused,
+    /// The install stopped without an answer. Whether it finished is unknown.
+    Interrupted,
     /// Anything else, in the words of whatever failed.
     Failed(String),
 }

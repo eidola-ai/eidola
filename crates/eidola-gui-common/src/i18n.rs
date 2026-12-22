@@ -301,9 +301,8 @@ pub fn wire_config(config: &Entity<ConfigStore>, cx: &mut App) {
     .detach();
 }
 
-/// The language preference carried by a config snapshot, resolved against this
-/// machine's OS languages — what a Settings picker will render as its current
-/// value once one exists.
+/// The language preference carried by a config snapshot — what Settings ▸
+/// General shows as the current choice.
 pub fn preference_of(state: &ConfigState) -> LanguagePreference {
     preference(state.language.as_deref())
 }

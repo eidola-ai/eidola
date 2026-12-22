@@ -17,11 +17,12 @@
 //! `menuNeedsUpdate:` deliberately does **not**. It runs while AppKit is
 //! opening the menu, and re-entering gpui there would put a `borrow_mut` of
 //! the app cell inside an AppKit callback whose nesting we do not control.
-//! Instead the rows are mirrored into an `Rc<RefCell<…>>` by a gpui observer
-//! on the `LocalModelsStore` — refreshed by the store's own notify, so it is
-//! the store's truth and not a snapshot taken at install time — and
-//! `menuNeedsUpdate:` only materialises `NSMenuItem`s from it. Rebuilding at
-//! open rather than on every notify also keeps a download's ~2.5 Hz progress
+//! Instead the rows and the active locale are mirrored into an
+//! `Rc<RefCell<…>>` by gpui observers. The rows follow the
+//! `LocalModelsStore`'s own notify, so they are the store's truth and not a
+//! snapshot taken at install time, and `menuNeedsUpdate:` only words them and
+//! materialises `NSMenuItem`s. Rebuilding at open rather than on every notify
+//! also keeps a download's ~2.5 Hz progress
 //! stream out of AppKit entirely.
 
 use std::cell::RefCell;
@@ -38,6 +39,7 @@ use objc2_app_kit::{
 use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
 
 use super::{ActivationPolicy, QuitIntent, StatusCommand, StatusRow, menu_rows, quit_intent};
+use crate::i18n;
 use crate::lifecycle::LaunchOptions;
 use crate::stores::Stores;
 
@@ -48,13 +50,19 @@ use crate::stores::Stores;
 const GLYPH_SYMBOL: &str = "circle.hexagongrid";
 const GLYPH_FALLBACK: &str = "Eidola";
 
-/// The rows the next `menuNeedsUpdate:` will build, kept current by the
-/// store observer.
-type RowMirror = Rc<RefCell<Vec<StatusRow>>>;
+/// What the next `menuNeedsUpdate:` will build: the rows, kept current by the
+/// store observer, and the locale to word them in, kept current by the locale
+/// observer.
+struct Mirror {
+    rows: Vec<StatusRow>,
+    locale: &'static str,
+}
+
+type RowMirror = Rc<RefCell<Mirror>>;
 
 struct Ivars {
     app: AsyncApp,
-    rows: RowMirror,
+    mirror: RowMirror,
 }
 
 define_class!(
@@ -94,14 +102,14 @@ define_class!(
             // SAFETY: the delegate is main-thread-only, so AppKit only ever
             // calls this on the main thread.
             let mtm = unsafe { MainThreadMarker::new_unchecked() };
-            rebuild(menu, &self.ivars().rows.borrow(), self, mtm);
+            rebuild(menu, &self.ivars().mirror.borrow(), self, mtm);
         }
     }
 );
 
 impl Target {
-    fn new(app: AsyncApp, rows: RowMirror, mtm: MainThreadMarker) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(Ivars { app, rows });
+    fn new(app: AsyncApp, mirror: RowMirror, mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars { app, mirror });
         unsafe { objc2::msg_send![super(this), init] }
     }
 }
@@ -131,8 +139,11 @@ pub fn install(stores: &Stores, opts: &LaunchOptions, cx: &mut App) {
         let running = core.as_ref().map(|c| c.running_engines());
         menu_rows(running.as_deref(), stores.local_models.read(cx).state())
     };
-    let rows: RowMirror = Rc::new(RefCell::new(initial));
-    let Some((item, target)) = build(rows.clone(), cx, mtm) else {
+    let mirror: RowMirror = Rc::new(RefCell::new(Mirror {
+        rows: initial,
+        locale: i18n::active_locale(cx),
+    }));
+    let Some((item, target)) = build(mirror.clone(), cx, mtm) else {
         // No door was built, so none is claimed: without the global,
         // `quit_or_retire` sees `status_item_present = false` and ⌘Q stays
         // the full shutdown it has always been — the wave-2 shape, which is
@@ -159,10 +170,18 @@ pub fn install(stores: &Stores, opts: &LaunchOptions, cx: &mut App) {
     // transition — so the live half of the readout is refreshed by exactly
     // the events that move it, even when the store's own snapshot refresh
     // failed.
+    let rows = mirror.clone();
     cx.observe(&stores.local_models, move |store, cx| {
         let listed = store.read(cx).state();
         let running = core.as_ref().map(|c| c.running_engines());
-        *rows.borrow_mut() = menu_rows(running.as_deref(), listed);
+        rows.borrow_mut().rows = menu_rows(running.as_deref(), listed);
+    })
+    .detach();
+
+    // The menu is worded as it opens, so following the reader's language is a
+    // matter of knowing which one it is.
+    cx.observe_global::<i18n::Localization>(move |cx| {
+        mirror.borrow_mut().locale = i18n::active_locale(cx);
     })
     .detach();
 
@@ -204,11 +223,11 @@ pub fn install(stores: &Stores, opts: &LaunchOptions, cx: &mut App) {
 /// `open -a`, same pid). So the failure mode is "hard to see", not
 /// "unquittable".
 fn build(
-    rows: RowMirror,
+    mirror: RowMirror,
     cx: &mut App,
     mtm: MainThreadMarker,
 ) -> Option<(Retained<NSStatusItem>, Retained<Target>)> {
-    let target = Target::new(cx.to_async(), rows.clone(), mtm);
+    let target = Target::new(cx.to_async(), mirror.clone(), mtm);
 
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Eidola"));
     // Deterministic enablement: the info rows are labels and must stay grey,
@@ -216,7 +235,7 @@ fn build(
     // auto-enabling walks the responder chain and would disable both).
     menu.setAutoenablesItems(false);
     menu.setDelegate(Some(ProtocolObject::from_ref(&*target)));
-    rebuild(&menu, &rows.borrow(), &target, mtm);
+    rebuild(&menu, &mirror.borrow(), &target, mtm);
 
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(NSVariableStatusItemLength);
@@ -336,14 +355,14 @@ fn dispatch(command: StatusCommand, cx: &mut App) {
 }
 
 /// Materialise the rows as `NSMenuItem`s, replacing whatever was there.
-fn rebuild(menu: &NSMenu, rows: &[StatusRow], target: &Target, mtm: MainThreadMarker) {
+fn rebuild(menu: &NSMenu, mirror: &Mirror, target: &Target, mtm: MainThreadMarker) {
     menu.removeAllItems();
-    for row in rows {
+    for row in &mirror.rows {
         let item = match row {
             StatusRow::Separator => NSMenuItem::separatorItem(mtm),
-            StatusRow::Info(text) => {
+            StatusRow::Info(line) => {
                 let item = new_item(
-                    &NSString::from_str(text),
+                    &NSString::from_str(&line.text(mirror.locale)),
                     None,
                     &NSString::from_str(""),
                     mtm,
@@ -353,7 +372,7 @@ fn rebuild(menu: &NSMenu, rows: &[StatusRow], target: &Target, mtm: MainThreadMa
             }
             StatusRow::Command(command) => {
                 let item = new_item(
-                    &NSString::from_str(command.title()),
+                    &NSString::from_str(&command.title(mirror.locale)),
                     Some(sel!(eidolaStatusMenuCommand:)),
                     &NSString::from_str(command.key_equivalent()),
                     mtm,
