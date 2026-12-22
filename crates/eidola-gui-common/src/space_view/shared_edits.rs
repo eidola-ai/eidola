@@ -185,10 +185,8 @@ impl SpaceView {
     ) -> Option<EditingPost> {
         let editing = self.editing.take()?;
         self.release_edit_focus(&editing, window, cx);
-        if let Some(editor) = self.bodies.get(&editing.node_id).cloned() {
-            if restore {
-                editor.update(cx, |e, cx| e.set_value(editing.original.clone(), cx));
-            }
+        if restore && let Some(editor) = self.bodies.get(&editing.node_id).cloned() {
+            editor.update(cx, |e, cx| e.set_value(editing.original.clone(), cx));
         }
         cx.notify();
         Some(editing)

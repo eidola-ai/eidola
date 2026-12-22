@@ -2897,10 +2897,8 @@ impl SpaceView {
         }
         // An edit session whose post vanished (transcript reshaped under it)
         // has nothing to commit into — drop it with the editor.
-        if let Some(ed) = &self.editing
-            && !live.contains(&ed.node_id)
-        {
-            self.editing = None;
+        if let Some(ed) = self.editing.take_if(|ed| !live.contains(&ed.node_id)) {
+            self.release_edit_focus(&ed, window, cx);
         }
         // Keep height-cache entries for live posts, live drafts, and any
         // in-flight streaming turn (their ids share the streaming prefix).
@@ -3156,6 +3154,7 @@ impl Render for SpaceView {
         self.sync_tree_focus(window, cx);
         self.sync_picker_focus(window, cx);
         self.sync_quote_destination_focus(window, cx);
+        self.sync_band_focus(window, cx);
         self.sync_reasoning_focus(window, cx);
         self.ensure_affordance_slots(cx);
 
@@ -4524,6 +4523,25 @@ impl SpaceView {
     /// is about to stop being painted.
     fn band_holds_focus(&self, slot: usize, window: &Window, cx: &gpui::App) -> bool {
         self.band_focus[slot].contains_focused(window, cx)
+    }
+
+    /// A notice can go with nobody dismissing it: what failed is recovered from,
+    /// or a more urgent notice takes its place. One that had the keyboard gives
+    /// it back.
+    fn sync_band_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let error = self.error.is_some();
+        let gone = [
+            (Self::BAND_ERROR, !error),
+            (Self::BAND_REFERENCE, error || !self.reference_notice),
+            (
+                Self::BAND_CASCADE,
+                error || self.reference_notice || self.cascade_notice.is_none(),
+            ),
+        ];
+        let held = gone
+            .into_iter()
+            .any(|(slot, gone)| gone && self.band_holds_focus(slot, window, cx));
+        self.hand_back_focus(held, window, cx);
     }
 
     /// Close a band's inline menu, and say whether one was open. The "+" it

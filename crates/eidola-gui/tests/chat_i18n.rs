@@ -1736,6 +1736,34 @@ fn an_edits_own_buttons_leave_the_keyboard_on_its_post(cx: &mut TestAppContext) 
     }
 }
 
+/// A notice can be taken away, or covered by a more urgent one, while the
+/// keyboard is on its Dismiss.
+#[gpui::test]
+fn a_notice_that_goes_by_itself_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "question")]);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    let lost = || eidola_app_core::error::AppError::Network {
+        message: "connection reset".into(),
+    };
+
+    cx.update(|cx| {
+        space.update(cx, |s, cx| {
+            s.emit_cascade_paused_for_test(4, 4, "a1".into(), cx)
+        })
+    });
+    draw(cx, window);
+    tab_to(cx, window, "space/cascade/dismiss");
+    cx.update(|cx| space.update(cx, |s, cx| s.apply_chat_failure_for_test(lost(), cx)));
+    draw(cx, window);
+    assert_eq!(focused_probe(cx, window), "space/view", "covered");
+
+    tab_to(cx, window, "space/error/dismiss");
+    cx.update(|cx| space.update(cx, |s, cx| s.finish_save_for_test(cx)));
+    draw(cx, window);
+    assert_eq!(focused_probe(cx, window), "space/view", "recovered from");
+}
+
 /// The list of conversations to quote into can empty under the keyboard, and
 /// what it then says is heard.
 #[gpui::test]
