@@ -71,7 +71,7 @@ pub fn copied_line(
     let name = name.into();
     div()
         .id((name.clone(), copy))
-        .probe_value(name, Role::Status, words.clone(), words.clone())
+        .probe(name, Role::Status, words.clone())
         .text_xs()
         .text_color(cx.theme().muted_foreground)
         .child(words)

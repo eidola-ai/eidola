@@ -19,7 +19,8 @@
 use gpui::{
     Context, EventEmitter, InteractiveElement as _, IntoElement, ListAlignment, ListState,
     MouseButton, ParentElement as _, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Task, Window, div, list, px,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, list,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use serde::Deserialize;
@@ -392,8 +393,11 @@ impl Render for LicencesView {
             .child(
                 div()
                     .id("licences-list")
-                    .role(Role::List)
-                    .aria_label(msg::licences_title(cx))
+                    // Only rows make a list: not a status, nor a failure.
+                    .when(
+                        matches!(&self.licences, Some(Ok(l)) if !l.components.is_empty()),
+                        |d| d.role(Role::List).aria_label(msg::licences_title(cx)),
+                    )
                     .flex_1()
                     .min_h_0()
                     .flex()

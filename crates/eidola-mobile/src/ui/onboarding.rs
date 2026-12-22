@@ -109,8 +109,11 @@ pub struct OnboardingView {
     pages: Vec<Page>,
     prose: Entity<Prose>,
     scroll: ScrollHandle,
-    /// The page turned since the last frame: focus follows it there.
+    /// The page turned, or lost its form, since the last frame: focus goes to
+    /// its words.
     page_turned: bool,
+    /// The last link's account was verified, as of the store's last change.
+    linked: bool,
     /// The `(document, sha256)` pairs on screen when the box was ticked.
     agreed_to: Option<Vec<(String, String)>>,
     /// This screen asked for the creation the store is running, and moves
@@ -166,6 +169,12 @@ impl OnboardingView {
             {
                 this.secret_field.update(cx, |f, cx| f.clear(cx));
             }
+            let linked = matches!(account.read(cx).link_outcome(), Some(Ok(_)));
+            if linked && !this.linked && this.page() == Page::ExistingAccount {
+                // The form goes, and the focus it held with it.
+                this.page_turned = true;
+            }
+            this.linked = linked;
             if this.awaiting_create && matches!(account.read(cx).create_outcome(), Some(Ok(_))) {
                 this.awaiting_create = false;
                 // The new account's credentials, wherever in the account
@@ -199,6 +208,7 @@ impl OnboardingView {
             pages: vec![first],
             scroll: ScrollHandle::new(),
             page_turned: false,
+            linked: false,
             agreed_to: None,
             // A creation still running from an earlier visit lands here.
             awaiting_create: creating,
@@ -1095,6 +1105,7 @@ fn terms_standing(standing: &TermsAcceptance, cx: &App) -> Option<SharedString> 
 impl Render for OnboardingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if std::mem::take(&mut self.page_turned) {
+            window.dismiss_virtual_keyboard();
             focus_screen(window, cx);
         }
         let text = self.body_text(cx);

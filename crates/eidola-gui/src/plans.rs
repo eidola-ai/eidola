@@ -158,10 +158,9 @@ pub fn plan_rows(
                                 // the row's own name changes too, but a name is
                                 // only read when the reader comes back to it.
                                 .when(opening, |el| {
-                                    el.probe_value(
+                                    el.probe(
                                         format!("{name_prefix}/plan/{idx}/opening"),
                                         Role::Status,
-                                        price_line.clone(),
                                         price_line.clone(),
                                     )
                                 })

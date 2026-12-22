@@ -186,9 +186,23 @@ pub fn assert_reads(
     tree
 }
 
-/// `name` is a live region of this role, saying the whole of `sentence`: the
-/// platform speaks a node's value, so its name alone would go unsaid.
+/// `name` is a live region of this role whose name is the whole of `sentence`,
+/// which is all of it that is spoken.
 #[track_caller]
 pub fn assert_says(entries: &[(String, ProbeEntry)], name: &str, role: Role, sentence: &str) {
-    assert_node(entries, name, role, sentence, Some(sentence));
+    assert_node(entries, name, role, sentence, None);
+}
+
+/// The node probed as `name` is a first-level heading saying `words`.
+#[track_caller]
+pub fn assert_heading(tree: &a11y::Tree, name: &str, words: &str) {
+    use gpui_markdown_editor::accessibility::roles::HEADING;
+    let node = tree.probed(name);
+    assert!(node.is(HEADING), "{name} is a {}", node.role);
+    assert_eq!(node.label.as_deref(), Some(words));
+    assert_eq!(node.aria["level"].as_u64(), Some(1));
+    if HEADING != Role::Heading {
+        // Where the role is a stand-in, the level is read from the value.
+        assert_eq!(node.aria["numeric_value"].as_f64(), Some(1.));
+    }
 }

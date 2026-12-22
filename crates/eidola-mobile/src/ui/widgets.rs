@@ -490,6 +490,7 @@ pub struct TextField {
 impl TextField {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| MarkdownEditorState::new(window, cx));
+        // Kept by the handle's id, which the editor's own handle shares.
         let _ = editor.focus_handle(cx).tab_index(0).tab_stop(true);
         let subscription = cx.subscribe(&editor, |_, _, _: &MarkdownEditorEvent, cx| cx.notify());
         Self {

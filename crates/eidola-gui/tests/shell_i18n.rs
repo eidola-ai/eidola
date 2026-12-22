@@ -999,3 +999,84 @@ fn a_failed_download_or_load_is_worded_and_quotes_the_rest(cx: &mut TestAppConte
         }
     }
 }
+
+/// A step chosen with the keyboard is glided to: the focus going ahead to it
+/// does not cut the glide short.
+#[gpui::test]
+fn a_step_chosen_with_the_keyboard_is_glided_to(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |_| {});
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| OnboardingView::new(stores.clone(), window, cx))
+    });
+    cx.update(|cx| assert!(!cx.reduce_motion()));
+    let on = |cx: &mut TestAppContext| {
+        a11y::tree(cx, window)
+            .focused()
+            .and_then(|n| n.probe.clone())
+    };
+    while on(cx).as_deref() != Some("onboarding/cta/pause") {
+        press(cx, window, "tab");
+    }
+    press(cx, window, "enter");
+    assert_eq!(on(cx).as_deref(), Some("onboarding/slide/1"));
+    painted(cx, window, "en");
+    let top = cx
+        .update_window(window, |_, window, cx| {
+            view.read(cx).slide_tops_for_test(window)[1]
+        })
+        .unwrap();
+    assert_eq!(
+        view.read_with(cx, |v, _| v.pinned_y_for_test()),
+        Some(-top),
+        "the glide still owns the page and is bound for the step"
+    );
+}
+
+/// A check made days ago says how many, in every language.
+#[gpui::test]
+fn an_old_check_never_reads_as_just_now(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    for days in [1, 3, 45, 400] {
+        for failed in [false, true] {
+            let result = if failed {
+                UpdateCheckResult::CheckFailed {
+                    message: "offline".into(),
+                }
+            } else {
+                UpdateCheckResult::UpToDate {
+                    latest_version: None,
+                }
+            };
+            let stores = stub_stores(cx, |s| {
+                s.update_check = Some(UpdateCheckSnapshot {
+                    checked_at_ms: eidola_app_core::now_ms() - days * DAY,
+                    result,
+                });
+            });
+            let (window, _view) = open_view(cx, |window, cx| {
+                cx.new(|cx| UpdatesView::new(stores.clone(), window, cx))
+            });
+            for tag in ["en", "es", "fr", "zh-Hans", "zh-Hant"] {
+                let line = |unit, count| {
+                    if failed {
+                        msg_in::updates_last_attempt(tag, unit, count)
+                    } else {
+                        msg_in::updates_last_checked(tag, unit, count)
+                    }
+                };
+                assert_ne!(line("days", days), line("now", 0));
+                assert_reads(cx, window, tag, &[line("days", days).as_ref()]);
+            }
+        }
+    }
+}
+
+/// The wordmark is the page's heading, on whatever platform it is read.
+#[gpui::test]
+fn abouts_wordmark_is_a_heading(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, _view) = open_view(cx, |window, cx| cx.new(|cx| AboutView::new(window, cx)));
+    assert_heading(&a11y::tree(cx, window), "about/title", "Eidola");
+}

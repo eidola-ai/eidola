@@ -14,6 +14,7 @@ pub use eidola_gui_common::error_copy;
 pub use eidola_gui_common::focus;
 pub mod gateway_switch;
 pub mod general;
+mod heading;
 pub use eidola_gui_common::i18n;
 /// The local control socket. Unix-only: the transport is a Unix domain socket,
 /// and the platforms this app ships on are macOS and Linux (a Windows port
@@ -479,13 +480,20 @@ fn register_window_menu() {
         return;
     };
     let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
-    let menu = app
-        .mainMenu()
-        .and_then(|bar| bar.itemAtIndex(WINDOW_MENU_INDEX as isize))
-        .and_then(|item| item.submenu());
-    if let Some(menu) = menu {
+    if let Some(menu) = app.mainMenu().and_then(|bar| window_menu(&bar)) {
         app.setWindowsMenu(Some(&menu));
     }
+}
+
+/// The Window menu of `bar`, if the bar reaches that far.
+#[cfg(target_os = "macos")]
+fn window_menu(bar: &objc2_app_kit::NSMenu) -> Option<objc2::rc::Retained<objc2_app_kit::NSMenu>> {
+    let index = WINDOW_MENU_INDEX as isize;
+    // AppKit raises on an index past the last item, which would end the app.
+    if index >= bar.numberOfItems() {
+        return None;
+    }
+    bar.itemAtIndex(index)?.submenu()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1407,4 +1415,30 @@ fn install_host_services_with_args(cx: &mut App, relaunch_args: Vec<String>) {
         keeps_space: std::rc::Rc::new(open_windows::keeps_space),
         save_all: std::rc::Rc::new(lifecycle::save_all),
     });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod window_menu_tests {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSMenu, NSMenuItem};
+
+    use super::{WINDOW_MENU_INDEX, window_menu};
+
+    /// AppKit raises, which ends the process, on an index past the last item.
+    #[test]
+    fn a_menu_bar_too_short_for_a_window_menu_has_none() {
+        // SAFETY: these menus belong to this test alone and are never installed
+        // or shown, so no other thread can reach them.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let bar = NSMenu::new(mtm);
+        for _ in 0..WINDOW_MENU_INDEX {
+            assert!(window_menu(&bar).is_none());
+            bar.addItem(&NSMenuItem::new(mtm));
+        }
+        assert!(window_menu(&bar).is_none());
+        let item = NSMenuItem::new(mtm);
+        item.setSubmenu(Some(&NSMenu::new(mtm)));
+        bar.addItem(&item);
+        assert!(window_menu(&bar).is_some());
+    }
 }
