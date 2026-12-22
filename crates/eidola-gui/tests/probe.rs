@@ -210,7 +210,12 @@ fn library_failed_refresh_keeps_its_rows_and_offers_a_retry(cx: &mut TestAppCont
         gpui::Role::ListItem,
         "Tides and the moon",
     );
-    assert_probe(&entries, "library/retry", gpui::Role::Button, "Retry");
+    assert_probe(
+        &entries,
+        "library/retry",
+        gpui::Role::Button,
+        "Couldn't refresh — retry",
+    );
 
     probe::set_probes_enabled(false);
 }
