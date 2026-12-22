@@ -132,7 +132,7 @@ But ordinary "automatic cache discounts" break anonymous billing in two ways:
 
 **How Eidola solves it.** The app uses the model's published limits, prices, prompt format and the request itself to choose the output ceiling. Your wallet balance and spending settings never determine the ceiling sent to the server.
 
-- **Models that can resume an answer**, such as MiMo-V2.6, start on a public ladder of output limits. The first rung is 8,192 tokens, doubling up to the model's maximum. The rung depends on prompt length, prices and how much of the answer has already been generated. The app also uses this ladder when it doesn't recognize the model's format.
+- **Models that can resume an answer**, such as MiMo-V2.6 and DeepSeek-V4.1, start on a public ladder of output limits. The first rung is 8,192 tokens, doubling up to the model's maximum. The rung depends on prompt length, prices and how much of the answer has already been generated. The app also uses this ladder when it doesn't recognize the model's format.
 - **Models that cannot resume an answer**, including Qwen3.8 and Qwen4, get a single request for the full output limit. This can reserve more credit up front. The engine still caps output at the remaining context, and a completed request settles against reported usage. If the answer reaches the limit, the app keeps it and marks it as truncated.
 
 In both cases, if the hold exceeds one standard $1.00 token, the app steps down the ladder until the hold fits or it reaches the lowest rung. A model with a lower maximum always uses that lower limit. The usual spending checks still apply.

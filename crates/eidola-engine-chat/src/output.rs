@@ -85,7 +85,8 @@ pub struct OutputConfig {
     /// Drop special tokens from the text (the OpenAI-compatible default).
     pub skip_special_tokens: bool,
     /// The final message's field the prompt ended inside
-    /// ([`crate::mimo::RenderOptions::continue_final_message`]), so the output
+    /// ([`crate::mimo::RenderOptions::continue_final_message`],
+    /// [`crate::deepseek::EncodeOptions::continue_final_message`]), so the output
     /// continues it: `reasoning_content` starts inside the reasoning, any other
     /// field in the answer. `None` for a new assistant turn.
     pub continuing: Option<&'static str>,
@@ -331,18 +332,20 @@ impl OutputParser {
     /// **Whether this response can be continued from what it gave out**, read
     /// after [`Self::finish`]: true exactly when the reasoning and content it
     /// emitted, sent back as a continued final message (the answer once there
-    /// is any, the reasoning before), make the template render precisely the
-    /// text the model generated after the prompt — nothing dropped, nothing
-    /// added. A tool call, a tool-call block begun (past one the parser no
-    /// longer reads as a resumed one would), a token skipped by `push_token`,
-    /// lossy UTF-8 anywhere (invalid bytes
-    /// mid-stream or a final character left incomplete), a repeated or missing `<think>`, reasoning ended
-    /// by `<tool_call>` instead of `</think>`, a `</think>` with no answer after
-    /// it, an ending inside a possible delimiter (`</thi`, `<tool_`: text
-    /// byte-exact, but a resumed parser would not know it is mid-delimiter), or
-    /// a splitter in another mode than a resumed one starts in (still at the
-    /// start, right after a lone `<think>`) each make it false — so a resumed parse of the rest splits exactly as an
-    /// uninterrupted one would.
+    /// is any, the reasoning before), make the template (MiMo-V2.6) or encoder
+    /// (DeepSeek-V4.1) render precisely the text the model generated after the
+    /// prompt — nothing dropped, nothing added. A tool call, a tool-call block
+    /// begun (past one the parser no longer reads as a resumed one would), a
+    /// token skipped by `push_token`, lossy UTF-8 anywhere (invalid bytes
+    /// mid-stream or a final character left incomplete), nothing given out at
+    /// all, a repeated or missing `<think>` (MiMo; DeepSeek's prompt writes the
+    /// opening one), reasoning ended by a tool-call block instead of
+    /// `</think>`, a `</think>` with no answer after it, an ending inside a
+    /// possible delimiter (`</thi`, `<tool_`, `<｜DSML｜`: text byte-exact, but a
+    /// resumed parser would not know it is mid-delimiter), or a splitter in
+    /// another mode than a resumed one starts in (still at the start, right
+    /// after a lone `<think>`) each make it false — so a resumed parse of the
+    /// rest splits exactly as an uninterrupted one would.
     pub fn resumes_exactly(&self) -> bool {
         self.continued_text()
             .is_some_and(|(expected, _)| expected == self.raw)
@@ -352,9 +355,10 @@ impl OutputParser {
     /// same text**. `added` is where in the text fed in the model sampled an
     /// added token (`<think>`, `</think>`, `<tool_call>`, …): the byte range of
     /// each one's text, in order. A continued prompt encodes an added token only
-    /// where the template writes one, the `<think>` and `</think>` around the
-    /// reasoning, and everything given out as reasoning or content is request
-    /// data there, which spells none ([`crate::mimo::MimoTokenizer::encode_prompt`]).
+    /// where the template or encoder writes one, the `<think>` (MiMo only) and
+    /// `</think>` around the reasoning, and everything given out as reasoning or
+    /// content is request data there, which spells none
+    /// ([`crate::mimo::MimoTokenizer::encode_prompt`], [`Tokenizer::encode_prompt`]).
     /// So the verdict is true only when the model sampled exactly those tags as
     /// tokens and no other: a sampled added token that reached the text, or a tag
     /// the model wrote out of ordinary tokens, would come back as a different
@@ -371,11 +375,12 @@ impl OutputParser {
     }
 
     /// Whether the verdict can still come out true, so the texts it compares
-    /// are worth keeping: only for MiMo-V2.6's format, and never again once a
-    /// tool call, a lossy character or an ending inside a delimiter has been
-    /// seen (each is final, and [`Self::continued_text`] refuses it).
+    /// are worth keeping: only for the formats that continue a message
+    /// (MiMo-V2.6 and DeepSeek-V4.1), and never again once a tool call, a lossy
+    /// character or an ending inside a delimiter has been seen (each is final,
+    /// and [`Self::continued_text`] refuses it).
     fn tracking(&self) -> bool {
-        self.format == ChatFormat::MimoV2_6
+        matches!(self.format, ChatFormat::MimoV2_6 | ChatFormat::DeepSeekV4_1)
             && !self.tool_calls_emitted
             && !self.lossy
             && !self.cut_in_delimiter
@@ -398,32 +403,43 @@ impl OutputParser {
         }
     }
 
-    /// What the template renders after the prompt when the reasoning and
-    /// content given out come back as a continued final message, and where in it
-    /// the template's own `<think>` and `</think>` are. `None` where no
+    /// What the template or encoder renders after the prompt when the reasoning
+    /// and content given out come back as a continued final message, and where
+    /// in it the format's own `<think>` and `</think>` are. `None` where no
     /// continuation would resume this parse.
     fn continued_text(&self) -> Option<(String, Vec<Range<usize>>)> {
-        // Only MiMo-V2.6's continued final message is rendered as the text the
-        // model generated: the DeepSeek-V4.1 encoder has none, and Qwen3.8's
-        // template trims the reasoning and the answer it continues.
-        let (ChatFormat::MimoV2_6, Reasoning::Think(reasoning)) = (self.format, &self.reasoning)
-        else {
-            return None;
+        // Only MiMo-V2.6's template and DeepSeek-V4.1's encoder render a
+        // continued final message as the text the model generated; Qwen3.8's
+        // and Qwen3.5's templates trim the reasoning and the answer they
+        // continue. A new MiMo turn's output opens its reasoning with `<think>`;
+        // DeepSeek's prompt has already written it.
+        let (in_reasoning, in_content, open) = match (self.format, &self.reasoning) {
+            (ChatFormat::MimoV2_6, Reasoning::Think(reasoning)) => {
+                (reasoning.in_reasoning(), reasoning.in_content(), "<think>")
+            }
+            (ChatFormat::DeepSeekV4_1, Reasoning::DeepSeek(splitter)) => {
+                (splitter.in_reasoning(), splitter.in_content(), "")
+            }
+            _ => return None,
         };
         if self.tool_calls_emitted || self.lossy || self.cut_in_delimiter {
             return None;
         }
         let (r, c) = (&self.emitted_reasoning, &self.emitted_content);
+        // Nothing given out is no point to resume from: a client would send an
+        // empty message back, as the reasoning, whatever mode the prompt was in.
+        if r.is_empty() && c.is_empty() {
+            return None;
+        }
         // **The splitter must be in the mode a resumed one starts in**: the
         // answer once there is any (a resumed parser in content), the reasoning
         // before (a resumed parser inside the reasoning). Right after a lone
         // `<think>` the splitter is still at the start, where a further `<think>`
-        // is a tag to strip, and with thinking off it is in the answer although
-        // nothing has been said: neither is where a continuation would resume.
+        // is a tag to strip: not where a continuation would resume.
         let resumed_mode = if c.is_empty() {
-            reasoning.in_reasoning()
+            in_reasoning
         } else {
-            reasoning.in_content()
+            in_content
         };
         if !resumed_mode {
             return None;
@@ -443,7 +459,7 @@ impl OutputParser {
             (text, tags)
         };
         match self.continuing {
-            None if self.thinking => Some(after_reasoning("<think>")),
+            None if self.thinking => Some(after_reasoning(open)),
             Some("reasoning_content") => Some(after_reasoning("")),
             // Thinking disabled, or the answer continued: the prompt already
             // holds any reasoning, so all the output is answer.
@@ -566,12 +582,11 @@ mod tests {
 
     /// The texts the continuation verdict compares are kept only while it can still
     /// be true: never for a format whose responses are never continuable, and not
-    /// past MiMo's first tool call; MiMo's verdict is unchanged.
+    /// past MiMo's or DeepSeek's first tool call; the verdict is unchanged.
     #[test]
     fn output_is_kept_only_while_a_continuation_could_resume_it() {
         let long = "word ".repeat(10_000);
         for config in [
-            OutputConfig::deepseek_v4_1(true, None),
             OutputConfig::qwen3_8(None, None),
             OutputConfig::qwen3_5(Some(true), None),
         ] {
@@ -601,6 +616,36 @@ mod tests {
         assert!(kept(&p) >= 2 * long.len());
         p.push_text(
             "</think><tool_call><function=get_weather><parameter=city>Oslo</parameter></function></tool_call>",
+        );
+        assert_eq!(kept(&p), 0);
+        p.push_text(&long);
+        p.finish(StopCause::MaxTokens);
+        assert_eq!(kept(&p), 0);
+        assert!(!p.resumes_exactly());
+
+        // DeepSeek's prompt opens the reasoning, so a `<think>` it writes is text.
+        let mut p = OutputParser::new(
+            OutputConfig::deepseek_v4_1(true, None),
+            PrefixedCallIds("call_".into()),
+        );
+        run(
+            &mut p,
+            &["<think>", &long, "</think>", &long],
+            StopCause::MaxTokens,
+        );
+        assert!(kept(&p) >= 4 * long.len());
+        assert!(p.resumes_exactly());
+        let weather = ToolSchemas::from_tools(
+            &json::parse(r#"[{"type":"function","function":{"name":"get_weather"}}]"#).unwrap(),
+        );
+        let mut p = OutputParser::new(
+            OutputConfig::deepseek_v4_1(true, Some(weather)),
+            PrefixedCallIds("call_".into()),
+        );
+        p.push_text(&long);
+        assert!(kept(&p) >= 2 * long.len());
+        p.push_text(
+            "</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>",
         );
         assert_eq!(kept(&p), 0);
         p.push_text(&long);
@@ -823,6 +868,99 @@ mod tests {
         assert!(resumed("reasoning_content", &[" more</think>An answer"]));
         assert!(!resumed("reasoning_content", &[" more</think>"]));
         assert!(resumed("content", &[" and the rest"]));
+        // Nothing given out: a client would send back an empty message.
+        assert!(!resumed("reasoning_content", &[""]));
+        assert!(!resumed("content", &[""]));
+    }
+
+    /// DeepSeek-V4.1's prompt already ends with `<think>` (thinking) or
+    /// `</think>` (chat), so its cuts are judged without an opening tag: the
+    /// reasoning from the first byte, then the answer after `</think>`.
+    #[test]
+    fn a_deepseek_cut_resumes_exactly_only_where_nothing_was_dropped() {
+        let weather = || {
+            ToolSchemas::from_tools(
+                &json::parse(r#"[{"type":"function","function":{"name":"get_weather"}}]"#).unwrap(),
+            )
+        };
+        let judged = |thinking: bool, continuing: Option<&'static str>, tools: bool, text: &str| {
+            let mut p = OutputParser::new(
+                OutputConfig::deepseek_v4_1(thinking, tools.then(weather))
+                    .continuing_in(continuing),
+                PrefixedCallIds("call_".into()),
+            );
+            run(&mut p, &[text], StopCause::MaxTokens);
+            let tags: Vec<Range<usize>> = text
+                .match_indices("</think>")
+                .map(|(at, tag)| at..at + tag.len())
+                .take(1)
+                .collect();
+            (p.resumes_exactly(), p.resumes_exactly_as_tokens(&tags))
+        };
+        let ends = |thinking, tools, text| judged(thinking, None, tools, text).0;
+        for tools in [false, true] {
+            // Inside the reasoning, inside the answer, and an answer in chat mode.
+            assert!(ends(true, tools, "weighing the"));
+            assert!(ends(true, tools, "weighed</think>The sky is"));
+            assert!(ends(true, tools, "</think>Straight to it"));
+            assert!(ends(false, tools, "The sky is"));
+            // A `<think>` is text: the prompt opened the reasoning.
+            assert!(ends(true, tools, "<think>twice"));
+            // A `</think>` with no answer after it, and nothing said at all.
+            assert!(!ends(true, tools, "done</think>"));
+            assert!(!ends(true, tools, ""));
+            assert!(!ends(false, tools, ""));
+            // Inside a delimiter written out of ordinary tokens.
+            assert!(!ends(true, tools, "plan</thi"));
+            // In chat mode, `</think>` is answer text.
+            assert!(ends(false, tools, "a</think>b"));
+        }
+        // With tools, a possible calls block is held back, and one begun is past.
+        assert!(!ends(false, true, "Hi\n\n<｜DSML｜ ca"));
+        assert!(!ends(false, true, "Hi <｜DSML｜ calls>"));
+        assert!(!ends(true, true, "plan\n\n<｜DSML｜ calls>"));
+        assert!(!ends(
+            false,
+            true,
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+        ));
+        // Without tools the markup is text, and the cut is exact.
+        assert!(ends(false, false, "Hi <｜DSML｜ calls>"));
+        assert!(ends(true, false, "plan\n\n<｜DSML｜ calls>"));
+
+        // The tags a continued prompt writes: one `</think>` after the reasoning
+        // and none before it.
+        assert_eq!(judged(true, None, false, "a</think>b"), (true, true));
+        assert_eq!(judged(true, None, false, "thinking"), (true, true));
+        let mut p = OutputParser::new(
+            OutputConfig::deepseek_v4_1(true, None),
+            PrefixedCallIds("call_".into()),
+        );
+        run(&mut p, &["a</think>b"], StopCause::MaxTokens);
+        assert!(
+            !p.resumes_exactly_as_tokens(&[]),
+            "`</think>` spelled as text"
+        );
+        assert!(!p.resumes_exactly_as_tokens(&[1..9, 1..9]));
+        assert!(
+            !p.resumes_exactly_as_tokens(std::slice::from_ref(&(0..8))),
+            "a tag where none was written"
+        );
+
+        // Continuations, judged from where their prompt ended.
+        let resumed = |thinking, field, text| judged(thinking, Some(field), false, text);
+        assert_eq!(resumed(true, "reasoning_content", " more"), (true, true));
+        assert_eq!(
+            resumed(true, "reasoning_content", " more</think>An answer"),
+            (true, true)
+        );
+        assert!(!resumed(true, "reasoning_content", " more</think>").0);
+        assert_eq!(resumed(true, "content", " and the rest"), (true, true));
+        assert_eq!(resumed(false, "content", " and the rest"), (true, true));
+        // The answer continued holds `</think>` as text.
+        assert_eq!(resumed(true, "content", " a</think>b"), (true, false));
+        assert!(!resumed(true, "content", "").0);
+        assert!(!resumed(true, "reasoning_content", "").0);
     }
 
     #[test]

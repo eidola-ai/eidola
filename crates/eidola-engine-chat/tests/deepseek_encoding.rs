@@ -49,6 +49,7 @@ fn options(case: &serde_json::Value) -> EncodeOptions {
         thinking: case["thinking"].as_bool().unwrap(),
         reasoning_effort,
         drop_thinking: case["drop_thinking"].as_bool().unwrap(),
+        continue_final_message: None,
     }
 }
 

@@ -19902,10 +19902,12 @@ impl TurnPrep {
     /// The `reasoning_effort` this round's request carries: the responding
     /// participant's, except where it cannot apply.
     fn sent_reasoning_effort(&self) -> Option<serde_json::Value> {
-        // A continuation renders no setting (its prompt ends inside the final
-        // message), and its node refuses one that turns reasoning off while
-        // the reasoning is what is continued: an answer begun under another
-        // setting is continued without it.
+        // A continuation carries the setting its answer runs under: MiMo's
+        // template renders none on a continuation (its prompt ends inside the
+        // final message), while DeepSeek's encoder still picks the generation
+        // header by it. Either node refuses one that turns reasoning off while
+        // the reasoning is what is continued, so such a continuation is sent
+        // without a setting.
         let continues_reasoning = self.continuation.as_ref().map(|c| c.field)
             == Some(eidola_common::engine_protocol::ContinueField::ReasoningContent);
         self.reasoning_effort
@@ -29635,9 +29637,9 @@ mod tests {
             );
         }
 
-        // Continuation: accepted on MiMo-V2.6, refused on all other formats;
-        // turning off reasoning while continuing reasoning_content is refused
-        // even on MiMo-V2.6.
+        // Continuation: accepted on MiMo-V2.6 and DeepSeek-V4.1, refused on
+        // the Qwen formats; turning off reasoning while continuing
+        // reasoning_content is refused on both that accept one.
         let continued = build(
             &[
                 json!({"role": "user", "content": "hi"}),
@@ -29646,25 +29648,45 @@ mod tests {
             &[],
             Some(ContinueField::ReasoningContent),
         );
-        assert!(preflight_eidola_prompt(PromptFormat::MimoV26, &continued).is_ok());
+        for format in [PromptFormat::MimoV26, PromptFormat::DeepSeekV41] {
+            assert!(
+                preflight_eidola_prompt(format, &continued).is_ok(),
+                "{format:?}"
+            );
+            let mut continued_off = continued.clone();
+            continued_off["reasoning_effort"] = json!("none");
+            let err = preflight_eidola_prompt(format, &continued_off)
+                .expect_err("cannot disable reasoning while continuing reasoning_content");
+            assert!(
+                err.to_string().contains("reasoning_effort"),
+                "{format:?}: {err}"
+            );
+        }
         for format in [
             PromptFormat::Qwen35,
             PromptFormat::Qwen38,
             PromptFormat::Qwen4,
-            PromptFormat::DeepSeekV41,
         ] {
-            let err = preflight_eidola_prompt(format, &continued)
-                .expect_err("non-MiMo refuses continuation");
+            let err =
+                preflight_eidola_prompt(format, &continued).expect_err("Qwen refuses continuation");
             assert!(
                 err.to_string().contains("continue_final_message"),
                 "{format:?}: {err}"
             );
         }
-        let mut continued_off = continued.clone();
-        continued_off["reasoning_effort"] = json!("none");
-        let err = preflight_eidola_prompt(PromptFormat::MimoV26, &continued_off)
-            .expect_err("cannot disable reasoning while continuing reasoning_content");
-        assert!(err.to_string().contains("reasoning_effort"), "{err}");
+        // DeepSeek continues only a message right after the turn it opens.
+        let not_after_a_user = build(
+            &[
+                json!({"role": "system", "content": "sys"}),
+                json!({"role": "assistant", "reasoning_content": "thought", "content": ""}),
+            ],
+            &[],
+            Some(ContinueField::ReasoningContent),
+        );
+        assert!(preflight_eidola_prompt(PromptFormat::MimoV26, &not_after_a_user).is_ok());
+        let err = preflight_eidola_prompt(PromptFormat::DeepSeekV41, &not_after_a_user)
+            .expect_err("DeepSeek opens no turn after a leading system message");
+        assert!(err.to_string().contains("messages"), "{err}");
 
         // Effective tools and privacy-safe diagnostics: a secret in content,
         // tool name, or malformed tool arguments must never appear in the

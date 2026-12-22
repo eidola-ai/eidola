@@ -19,6 +19,7 @@
 **Decisions that differ from the reference stacks:**
 
 - **Exact triangular decoder replay.** On a prefix-cache hit, decoder layer `20 + j` recomputes positions `t − 128 − (19 − j)·127 … t`. That is bit-identical to the full forward, so cached and uncached requests give the same output. Shipped stacks replay a 128–140-token rectangle instead and say it is approximate.
+- **Exact continuation.** The reference encoder has no `continue_final_message`. Eidola's encoder adds one: it writes the continued reasoning or answer verbatim after the generation header and leaves the turn open. The node reports a `length` ending continuable only where continuing it reproduces the same text and control tokens, so the client continues bounded output as it does on MiMo-V2.6.
 - **Deterministic rules where the reference leaves the result unspecified:** exact 32-wide block dot products rounded once, total-order top-k (score, then lower index), and one canonical attention slot layout.
 - **Agreement with the reference** is judged three ways:
   - exact against the reference with those operations pinned;
@@ -83,9 +84,7 @@ Also outstanding:
   - choose a price and a maximum output length;
   - build and measure the node image;
   - cover two GPUs in confidential mode (encrypted NVLink or host staging, and attestation of both GPUs).
-- **Decisions open for a product:**
-  - answers are never continuable, while the client continues bounded output;
-  - draft ids and boundary activations cross devices through the VM's host memory.
+- **Decision open for a product:** draft ids and boundary activations cross devices through the VM's host memory.
 - **Not exercised on rented hardware:** the executor's memory scenarios on two physical GPUs (the containers' memory-lock limit was 8 MiB).
 - **1214 on real weights:** the GPU levels of [How it is verified](#how-it-is-verified), the truncation re-pack hashes and the health figures, all measured on 1017, are to be repeated on 1214. No reply is publicly reported for 1214 to replace 1017's `hello` check.
 - **Not implemented:** vision. The vision grounding markers are encoded as text (`eidola-engine-chat`'s `src/deepseek/mod.rs`).
