@@ -28,8 +28,8 @@ use gpui_component::{
     v_flex,
 };
 
+use crate::error_copy;
 use crate::i18n::{fmt, msg};
-use crate::network_copy::{Voice, error_or_display};
 use crate::plans::format_credits;
 use crate::probe::Probe as _;
 use crate::stores::{BackendsStore, WalletStore};
@@ -130,7 +130,7 @@ impl WalletView {
                     }
                     Err(e) => Notification::error(msg::wallet_pane_recover_failed(
                         cx,
-                        error_or_display(&e, Voice::Active, cx).to_string(),
+                        error_copy::text(&e, cx).to_string(),
                     )),
                 };
                 let _ = weak_window.update(cx, |_, window, cx| {
@@ -233,7 +233,7 @@ impl Render for WalletView {
         let error = store
             .lifecycle(&backend)
             .error()
-            .map(|e| error_or_display(e, Voice::Active, cx));
+            .map(|e| error_copy::text(e, cx));
         let answered = store.lifecycle(&backend).has_value();
         let rows = store.lifecycle_rows(&backend).to_vec();
         let any_spending = rows.iter().any(|r| r.state == "spending");

@@ -28,10 +28,10 @@ use gpui_component::{
 };
 
 use crate::actions::CloseWindow;
+use crate::error_copy;
 use crate::focus::TabRegion as _;
 use crate::i18n::fmt::{self, Grain};
 use crate::i18n::msg;
-use crate::network_copy::{Voice, error_or_display};
 use crate::participants::load_error_panel;
 use crate::probe::Probe as _;
 use crate::stores::{SpacesStore, Stores};
@@ -815,15 +815,17 @@ impl Render for LibraryView {
         // than silently discarded by its owning store task. **One banner**: the
         // Library is the window over the whole index, and a second strip for a
         // second verb would only make the page shout.
-        let op_error = self.spaces.read(cx).op_error().map(str::to_string);
+        let op_error = self
+            .spaces
+            .read(cx)
+            .op_error()
+            .map(|e| error_copy::space_refusal(e, cx));
         // The *read's* error is a different question from a write's refusal
         // (STATE.md), so it gets its own two answers below rather than sharing
         // the banner: "we couldn't load your spaces" and "we couldn't refresh
         // them" are the reader's cue to retry, not to acknowledge.
         let index = self.spaces.read(cx).index();
-        let load_error = index
-            .error()
-            .map(|e| error_or_display(e, Voice::Active, cx));
+        let load_error = index.error().map(|e| error_copy::text(e, cx));
         let has_listing = index.has_value();
 
         let mut root = crate::chrome::round_client_corners(v_flex(), window)
@@ -862,8 +864,7 @@ impl Render for LibraryView {
         );
 
         // A refused create / rename / archive — a dismissible strip. The store
-        // words the sentence (it knows which verb was refused); the banner just
-        // says it, quietly.
+        // knows which verb was refused; the banner words it, quietly.
         if let Some(err) = op_error {
             root = root.child(
                 h_flex()
@@ -884,7 +885,7 @@ impl Render for LibraryView {
                             .min_w_0()
                             .text_sm()
                             .text_color(theme.danger)
-                            .child(SharedString::from(err.clone())),
+                            .child(err),
                     )
                     .child(
                         div()

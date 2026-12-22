@@ -35,6 +35,7 @@ Native gpui client. Read root `AGENTS.md`, `crates/eidola-app-core/AGENTS.md`, a
 - **Compile-time Fluent only — never runtime-loaded.** The shared crate's `build.rs` embeds its `locales/<tag>/*.ftl` as typed `i18n::msg::*` accessors (security boundary: binary hash is trust root).
 - `eidola-i18n` validates FTL, canonical tags, IDs, variables, cycles, and Fluent's 100-placeable limit; `-fixed-` terms cannot be overridden.
 - Every message ships in every locale: `# untranslated: <reason>` in the English comment is the only exception. `tests/hardcoded_strings.rs` refuses English in app source unless `// not localized: <reason>` marks it; figures, dates, relative times, and lists go through `i18n::fmt`.
+- **Errors:** stores and views hold the typed `AppError`; render words it with `error_copy::text` (`crates/eidola-gui-common/src/error_copy.rs`), never `to_string()`.
 
 ## macOS UX & `.app` bundling
 

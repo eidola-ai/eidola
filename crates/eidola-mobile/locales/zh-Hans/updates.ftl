@@ -22,7 +22,7 @@ updates-install-note = 安装会下载更新，根据已签名的发布逐一核
 updates-install = 安装更新
 updates-installing = 正在下载并核对…
 updates-restarting = 正在以 v{ $version } 重启…
-updates-install-failed = 到 v{ $version } 的更新未安装：{ $reason }。没有任何改变。
+updates-install-failed = 到 v{ $version } 的更新未安装。没有任何改变。{ $reason }
 updates-claims-changed = 发布 v{ $version } 已通过验证——但其声明发生了变化。
 updates-claims-changed-note = 该发布的签名是真实的，但它所证明的内容与本应用的预期不同。除非你接受这一变化，否则不会将其视为更新。
 updates-claims-matching = 清单中 { $total } 项预期声明有 { $matching } 项一致。
@@ -47,7 +47,7 @@ updates-report-failed = 无法读取外壳的包状态：{ $reason }
 updates-revert = 回到内置版本
 updates-revert-note = 应用随时可以回到其内置的版本，并以该版本重启。
 updates-reverting = 正在回退…
-updates-revert-failed = 无法回退：{ $reason }
+updates-revert-failed = 无法回退。{ $reason }
 
 # Every verified intermediate release is listed, oldest first.
 updates-skipped-versions = 已验证并跳过的版本：{ $versions }

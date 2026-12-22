@@ -16,9 +16,6 @@ record-empty-attestations = 還沒有記錄任何證明。
 record-empty-requests = 還沒有記錄任何請求。
 record-empty-spending = 還沒有任何花費。
 
-record-no-attestation = 「紀錄」中沒有證明 { $hash }。
-record-no-request = 「紀錄」中沒有請求 { $id }。
-
 record-attestation-name = 證明 { $hash }
 record-pcr = pcr { $digest }
 record-no-pcr = 無 pcr 摘要

@@ -323,7 +323,9 @@ impl Render for UpdatesView {
         let busy = checking || store.installing() || store.reverting();
         let report = store.report().cloned();
         let can_revert = store.can_revert();
-        let revert_error = store.revert_error().map(|e| e.to_string());
+        let revert_error = store
+            .revert_error()
+            .map(|e| eidola_gui_common::error_copy::text(e, cx).to_string());
         let reverting = store.reverting();
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
 
@@ -367,7 +369,7 @@ impl Render for UpdatesView {
                     msg::updates_install_failed(
                         cx,
                         offer.summary.version.clone(),
-                        error.to_string(),
+                        eidola_gui_common::error_copy::text(error, cx).to_string(),
                     ),
                     cx,
                 ))

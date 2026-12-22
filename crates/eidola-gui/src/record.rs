@@ -42,10 +42,10 @@ use gpui_component::{
 use crate::actions::CloseWindow;
 use crate::bridge;
 use crate::copied::{Copied, copied_line};
+use crate::error_copy;
 use crate::focus::TabRegion as _;
 use crate::i18n::fmt::{self, ByteUnits};
 use crate::i18n::msg;
-use crate::network_copy::{Voice, error_or_display};
 use crate::probe::Probe as _;
 use crate::stores::Stores;
 
@@ -121,9 +121,9 @@ pub enum RecordError {
 /// The words for a [`RecordError`], in the reader's language.
 pub fn record_error_copy(error: &RecordError, cx: &App) -> SharedString {
     match error {
-        RecordError::Failed(error) => error_or_display(error, Voice::Active, cx),
-        RecordError::NoAttestation { hash } => msg::record_no_attestation(cx, hash.clone()),
-        RecordError::NoRequest { id } => msg::record_no_request(cx, id.clone()),
+        RecordError::Failed(error) => error_copy::text(error, cx),
+        RecordError::NoAttestation { hash } => msg::error_record_no_attestation(cx, hash.clone()),
+        RecordError::NoRequest { id } => msg::error_record_no_request(cx, id.clone()),
     }
 }
 
@@ -2164,11 +2164,13 @@ fn raw_section(payload: &CachedPayload, copied: bool, cx: &Context<RecordView>) 
     let theme = cx.theme();
     let (id, token) = (payload.kind.id(), payload.kind.token());
     let title = msg::record_payload(cx, token);
-    let heading = div()
-        .text_sm()
-        .font_medium()
-        .text_color(theme.muted_foreground)
-        .child(title.clone());
+    let heading = || {
+        div()
+            .text_sm()
+            .font_medium()
+            .text_color(theme.muted_foreground)
+            .child(title.clone())
+    };
     let content = |value: SharedString| {
         div()
             .id(SharedString::from(format!("payload-{id}")))
@@ -2182,7 +2184,7 @@ fn raw_section(payload: &CachedPayload, copied: bool, cx: &Context<RecordView>) 
             .text_size(px(12.))
     };
     let absent = |words: SharedString| {
-        v_flex().w_full().pt_4().gap_1().child(heading).child(
+        v_flex().w_full().pt_4().gap_1().child(heading()).child(
             content(words.clone())
                 .text_color(theme.muted_foreground)
                 .child(words),
@@ -2205,7 +2207,7 @@ fn raw_section(payload: &CachedPayload, copied: bool, cx: &Context<RecordView>) 
             .w_full()
             .justify_between()
             .items_baseline()
-            .child(heading)
+            .child(heading())
             .child(
                 h_flex()
                     .gap_2()

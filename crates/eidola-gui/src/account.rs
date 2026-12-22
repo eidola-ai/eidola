@@ -34,9 +34,9 @@ use gpui_component::{
 };
 
 use crate::copied::{Copied, copied_line};
+use crate::error_copy;
 use crate::i18n::fmt::{self, Future};
 use crate::i18n::msg;
-use crate::network_copy::{Voice, error_or_display};
 use crate::onboarding::{CheckoutFailure, checkout_error_copy};
 use crate::plans::{self, format_credits};
 use crate::probe::Probe as _;
@@ -133,11 +133,7 @@ impl AccountView {
             // answered, a notice accepted, a retry that worked) leaves it on
             // the pane rather than nowhere.
             cx.on_focus_lost(window, |this, window, cx| {
-                if this.selection.is_active()
-                    && window
-                        .focused(cx)
-                        .is_none_or(|h| !h.contains_focused(window, cx))
-                {
+                if this.selection.is_active() {
                     window.focus(&this.root_focus, cx);
                 }
             }),
@@ -541,10 +537,7 @@ impl Render for AccountView {
             .unwrap_or_default();
         let busy = account.is_loading(&backend);
         let subscription = account.subscription(&backend).value().cloned();
-        // Every error this pane shows goes through the transport's words
-        // first — an account read over Tor or the SOCKS pool fails in their
-        // terms.
-        let words = |e: &AppError| error_or_display(e, Voice::Active, cx);
+        let words = |e: &AppError| error_copy::text(e, cx);
         let subscription_error = account.subscription(&backend).error().map(words);
         let subscription_loading = account.subscription(&backend).is_loading();
         // The documents a terms notice shows and then submits, and the

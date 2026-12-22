@@ -289,12 +289,7 @@ impl RenderOnce for CreateAccount {
             extras = extras
                 .child(error_line(
                     "terms",
-                    crate::network_copy::error_or_display(
-                        &err,
-                        crate::network_copy::Voice::Active,
-                        cx,
-                    )
-                    .to_string(),
+                    crate::error_copy::text(&err, cx).to_string(),
                     cx,
                 ))
                 .child(

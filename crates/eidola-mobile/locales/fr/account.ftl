@@ -47,7 +47,7 @@ account-expires-years =
        *[other] expire dans { $count } ans
     }
 account-balance-loading = Chargement…
-account-balance-failed = Impossible de lire le solde : { $reason }
+account-balance-failed = Impossible de lire le solde. { $reason }
 account-balance-stale = Impossible de relire le solde — le dernier est affiché. { $reason }
 account-refresh = Actualiser
 account-retry = Réessayer
@@ -68,13 +68,13 @@ account-billing = Facturation et reçus
 account-check-again = Vérifier à nouveau
 account-opening = Ouverture…
 account-stale-mint = Le compte a changé pendant la préparation, rien n'a donc été ouvert. Réessayez.
-account-door-failed = Impossible d'ouvrir : { $reason }
+account-door-failed = Impossible d'ouvrir. { $reason }
 account-section-reset = Réinitialiser
 account-reset = Réinitialiser le compte…
 account-reset-warning = Cela oublie les clés du compte sur cet appareil. Le solde restant devient inaccessible ; l'historique local de ce qui a été dépensé reste sur cet appareil.
 account-reset-confirm = Réinitialiser le compte
 account-reset-keep = Garder le compte
-account-op-failed = Impossible de modifier le compte : { $reason }
+account-op-failed = Impossible de modifier le compte. { $reason }
 wallet-title = Portefeuille
 wallet-note = Les identifiants de dépense anonymes se constituent d'eux-mêmes à partir de votre solde — le serveur ne peut pas les relier à votre compte.
 wallet-empty = Aucun identifiant pour l'instant — ils apparaissent quand vous commencez à discuter.
@@ -90,6 +90,6 @@ wallet-spent =
        *[other] dépensé — { $credits } crédits facturés
     }
 wallet-expired = expiré
-wallet-failed = Impossible de lire le portefeuille : { $reason }
+wallet-failed = Impossible de lire le portefeuille. { $reason }
 account-id = Identifiant du compte
 account-secret = Secret du compte

@@ -223,7 +223,10 @@ impl AccountView {
                 col = col
                     .child(error_note(
                         "account/balance/error",
-                        msg::account_balance_failed(cx, error.to_string()),
+                        msg::account_balance_failed(
+                            cx,
+                            eidola_gui_common::error_copy::text(error, cx).to_string(),
+                        ),
                         cx,
                     ))
                     .child(div().px(GUTTER).child(pill(
@@ -276,7 +279,10 @@ impl AccountView {
                 if let Loadable::Failed { error, .. } = &balances {
                     col = col.child(error_note(
                         "account/balance/stale",
-                        msg::account_balance_stale(cx, error.to_string()),
+                        msg::account_balance_stale(
+                            cx,
+                            eidola_gui_common::error_copy::text(error, cx).to_string(),
+                        ),
                         cx,
                     ));
                 }
@@ -357,7 +363,10 @@ impl AccountView {
         if let Some(failure) = &self.portal_error {
             let text = match failure {
                 DoorFailure::StaleMint => msg::account_stale_mint(cx),
-                DoorFailure::Refused(e) => msg::account_door_failed(cx, e.to_string()),
+                DoorFailure::Refused(e) => msg::account_door_failed(
+                    cx,
+                    eidola_gui_common::error_copy::text(e, cx).to_string(),
+                ),
                 DoorFailure::Shell(e) => msg::account_door_failed(cx, e.clone()),
             };
             col = col.child(error_note("account/billing/error", text, cx));
@@ -442,7 +451,9 @@ impl Render for AccountView {
             .has_account()
             .then(|| identity(&self.stores, cx))
             .flatten();
-        let op_error = account.op_error().map(|e| e.to_string());
+        let op_error = account
+            .op_error()
+            .map(|e| eidola_gui_common::error_copy::text(e, cx).to_string());
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
         let mut body = div()
             .id("account-body")
@@ -685,7 +696,10 @@ impl Render for WalletView {
                 .flex_1()
                 .child(error_note(
                     "wallet/error",
-                    msg::wallet_failed(cx, error.to_string()),
+                    msg::wallet_failed(
+                        cx,
+                        eidola_gui_common::error_copy::text(error, cx).to_string(),
+                    ),
                     cx,
                 ))
                 .into_any_element(),

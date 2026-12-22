@@ -340,7 +340,6 @@ impl std::fmt::Display for TransportSetting {
 /// direct connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-#[non_exhaustive]
 pub enum TransportTargetRefusal {
     /// Its URL is not `https`: the transport's exit is a party of its own,
     /// and nothing but TLS keeps the prompt and the API key from it.

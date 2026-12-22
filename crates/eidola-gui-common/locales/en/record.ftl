@@ -27,10 +27,6 @@ record-empty-attestations = No attestations recorded yet.
 record-empty-requests = No requests recorded yet.
 record-empty-spending = Nothing spent yet.
 
-# An entry that was asked for is not in the database.
-record-no-attestation = The Record has no attestation { $hash }.
-record-no-request = The Record has no request { $id }.
-
 # -- Rows --------------------------------------------------------------------
 
 # An attestation's name to a screen reader. $hash is its first few characters.

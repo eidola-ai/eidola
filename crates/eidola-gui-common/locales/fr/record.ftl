@@ -16,9 +16,6 @@ record-empty-attestations = Aucune attestation enregistrée pour l'instant.
 record-empty-requests = Aucune requête enregistrée pour l'instant.
 record-empty-spending = Rien de dépensé pour l'instant.
 
-record-no-attestation = Le Registre ne contient aucune attestation { $hash }.
-record-no-request = Le Registre ne contient aucune requête { $id }.
-
 record-attestation-name = Attestation { $hash }
 record-pcr = pcr { $digest }
 record-no-pcr = aucune empreinte pcr

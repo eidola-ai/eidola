@@ -449,7 +449,7 @@ impl Render for NetworkSettingsView {
                     .child(load_error_panel(
                         "settings/network/retry",
                         msg::network_failed(cx),
-                        &network_copy::error_or_display(error, Voice::Active, cx),
+                        &crate::error_copy::text(error, cx),
                         msg::network_retry(cx),
                         cx,
                         cx.listener(|this, _, window, cx| this.refresh(RETRY_SLOT, window, cx)),
@@ -501,7 +501,7 @@ impl Render for NetworkSettingsView {
                         .child(load_error_panel(
                             "settings/network/follows/retry",
                             msg::network_follows_failed(cx),
-                            &network_copy::error_or_display(error, Voice::Active, cx),
+                            &crate::error_copy::text(error, cx),
                             msg::network_retry(cx),
                             cx,
                             cx.listener(|this, _, window, cx| {
@@ -580,7 +580,7 @@ impl Render for NetworkSettingsView {
                             .child(load_error_panel(
                                 "settings/network/tor/retry",
                                 msg::network_tor_failed(cx),
-                                &network_copy::error_or_display(error, Voice::Active, cx),
+                                &crate::error_copy::text(error, cx),
                                 msg::network_retry(cx),
                                 cx,
                                 cx.listener(|this, _, window, cx| {
@@ -631,7 +631,7 @@ impl Render for NetworkSettingsView {
                         .child(load_error_panel(
                             "settings/network/socks/retry",
                             msg::network_pool_failed(cx),
-                            &network_copy::error_or_display(error, Voice::Active, cx),
+                            &crate::error_copy::text(error, cx),
                             msg::network_retry(cx),
                             cx,
                             cx.listener(|this, _, window, cx| {

@@ -26,4 +26,4 @@ appearance-text-reset-name = Restablecer el tamaño del texto al 100 %
 appearance-text-size-note = Escala todo el texto.
 appearance-language = Idioma
 appearance-language-note = Eidola habla el idioma de tu teléfono cuando lo tiene: English, Español, Français, 简体中文 o 繁體中文.
-appearance-failed = No se pudo guardar: { $reason }
+appearance-failed = No se pudo guardar. { $reason }

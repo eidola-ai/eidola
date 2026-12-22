@@ -29,7 +29,6 @@ use super::eidola::{measurement_summary, trust_warning_band};
 use super::{BackendsSettingsView, CaKind, copy_verb, quiet_verb, short_hash, trust_row};
 use crate::i18n::msg;
 use crate::loadable::Loadable;
-use crate::network_copy::{self, Voice};
 use crate::probe::Probe as _;
 use crate::stores::config::{EngineControl, EngineWriteError};
 
@@ -1088,15 +1087,12 @@ pub(crate) fn check_is_retryable(error: &AppError) -> bool {
     }
 }
 
-/// A check's refusal, in the detail's words: a transport's in the network
-/// pane's, an engine's in its own, anything else in the error's own text.
+/// A check's refusal, in the detail's words: an engine's in its own sentences,
+/// anything else in the shared ones ([`crate::error_copy`]).
 fn check_refusal_text(error: &AppError, cx: &App) -> SharedString {
-    if let Some(text) = network_copy::transport_error(error, Voice::Active, cx) {
-        return text;
-    }
     match refusal_token(error) {
         Some((token, hash, words)) => msg::engines_refused(cx, token, hash, words),
-        None => msg::engines_refused(cx, "other", String::new(), error.to_string()),
+        None => crate::error_copy::text(error, cx),
     }
 }
 

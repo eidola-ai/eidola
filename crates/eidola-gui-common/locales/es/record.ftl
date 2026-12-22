@@ -16,9 +16,6 @@ record-empty-attestations = Aún no hay atestaciones registradas.
 record-empty-requests = Aún no hay solicitudes registradas.
 record-empty-spending = Aún no se ha gastado nada.
 
-record-no-attestation = El Registro no tiene ninguna atestación { $hash }.
-record-no-request = El Registro no tiene ninguna solicitud { $id }.
-
 record-attestation-name = Atestación { $hash }
 record-pcr = pcr { $digest }
 record-no-pcr = sin resumen pcr
