@@ -24,16 +24,18 @@ use gpui::{
 use gpui_component::ActiveTheme as _;
 use serde::Deserialize;
 
-use super::GUTTER;
-use super::i18n::msg;
+use super::i18n::{fmt, msg};
 use super::nav::{Dest, NavEvent};
-use super::probe::Probe as _;
+use super::shell_copy;
 use super::stores::Stores;
 use super::widgets::{
-    Pill, error_note, grouped_digest, header, keep_keyboard, nav_row, note, pill, section,
-    value_row,
+    Pill, error_note, grouped_digest, header, keep_keyboard, nav_row, note, pill, readable,
+    section, status_note, value_row,
 };
+use super::{GUTTER, scaled};
+use crate::protocol::ShellError;
 use eidola_app_core::updater::mobile::EMBEDDED;
+use eidola_gui_common::probe::Probe as _;
 
 /// The source repository.
 pub const REPO_URL: &str = "https://github.com/eidola-ai/eidola";
@@ -42,7 +44,7 @@ pub struct AboutView {
     stores: Stores,
     scroll: ScrollHandle,
     open_task: Option<Task<()>>,
-    open_error: Option<String>,
+    open_error: Option<ShellError>,
 }
 
 impl EventEmitter<NavEvent> for AboutView {}
@@ -118,7 +120,7 @@ impl Render for AboutView {
             Some(Err(e)) => {
                 bundle = bundle.child(error_note(
                     "about/bundle-error",
-                    msg::updates_report_failed(cx, e),
+                    msg::updates_report_failed(cx, shell_copy::text(&e, cx).to_string()),
                     cx,
                 ));
             }
@@ -143,8 +145,8 @@ impl Render for AboutView {
                             .px(GUTTER)
                             .pt(px(18.))
                             .font_family(eidola_theme::FONT_FAMILY)
-                            .text_size(px(28.))
-                            .child(msg::about_name(cx)),
+                            .text_size(scaled(cx, 28.))
+                            .child(readable(msg::about_name(cx))),
                     )
                     .child(note(msg::about_purpose_lead(cx), cx))
                     .child(note(msg::about_purpose_attestation(cx), cx))
@@ -189,8 +191,12 @@ impl Render for AboutView {
                         Box::new(cx.listener(|this, _, _, cx| this.open_source(cx))),
                         cx,
                     )))
-                    .children(self.open_error.clone().map(|e| {
-                        error_note("about/source-error", msg::account_door_failed(cx, e), cx)
+                    .children(self.open_error.as_ref().map(|e| {
+                        error_note(
+                            "about/source-error",
+                            msg::account_door_failed(cx, shell_copy::text(e, cx).to_string()),
+                            cx,
+                        )
                     })),
             )
     }
@@ -222,6 +228,7 @@ pub struct Component {
 pub const LICENCES_PATH: &str = "licences.json";
 
 pub struct LicencesView {
+    /// An error is what the page or the parser reported, in its own words.
     licences: Option<Result<Licences, String>>,
     _load: Task<()>,
     list: ListState,
@@ -292,7 +299,12 @@ impl LicencesView {
             "shell" => msg::licences_kind_shell(cx),
             _ => msg::licences_kind_other(cx),
         };
+        // One row of the list, the texts it opens with it.
         let mut row = div()
+            .id(("licence", ix))
+            .role(Role::ListItem)
+            .aria_position_in_set(ix)
+            .aria_size_of_set(licences.components.len())
             .flex()
             .flex_col()
             .border_b_1()
@@ -303,8 +315,12 @@ impl LicencesView {
                     .probe(
                         format!("licences/row/{ix}"),
                         Role::Button,
-                        format!("{title}, {}", component.licence),
+                        fmt::enumeration(
+                            cx,
+                            &[title.as_str(), component.licence.as_str(), kind.as_ref()],
+                        ),
                     )
+                    .aria_expanded(open)
                     .px(GUTTER)
                     .py(px(10.))
                     .min_h(px(52.))
@@ -314,25 +330,25 @@ impl LicencesView {
                     .active(|s| s.bg(theme.secondary))
                     .on_mouse_down(MouseButton::Left, keep_keyboard)
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
-                    .child(div().text_size(px(16.)).child(title))
+                    .child(div().text_size(scaled(cx, 16.)).child(title))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(scaled(cx, 13.))
                             .text_color(theme.muted_foreground)
                             .child(format!("{} · {kind}", component.licence)),
                     ),
             );
         if open {
-            for &text in &component.texts {
-                if let Some(text) = licences.texts.get(text) {
+            for &text_ix in &component.texts {
+                if let Some(text) = licences.texts.get(text_ix) {
                     row = row.child(
                         div()
                             .px(GUTTER)
                             .pb(px(12.))
-                            .text_size(px(12.))
-                            .line_height(px(17.))
+                            .text_size(scaled(cx, 12.))
+                            .line_height(scaled(cx, 17.))
                             .text_color(theme.muted_foreground)
-                            .child(SharedString::from(text.clone())),
+                            .child(gpui::text!(id = ("licence-text", text_ix), text.clone())),
                     );
                 }
             }
@@ -345,9 +361,15 @@ impl Render for LicencesView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
         let body = match &self.licences {
-            None => note(msg::licences_loading(cx), cx).into_any_element(),
-            Some(Err(e)) => error_note("licences/error", msg::licences_failed(cx, e.clone()), cx)
-                .into_any_element(),
+            None => {
+                status_note("licences/loading", msg::licences_loading(cx), cx).into_any_element()
+            }
+            Some(Err(e)) => error_note(
+                "licences/error",
+                shell_copy::quoting(msg::licences_failed(cx), e, cx),
+                cx,
+            )
+            .into_any_element(),
             Some(Ok(_)) => list(
                 self.list.clone(),
                 cx.processor(|this, ix, _, cx| this.render_row(ix, cx)),
@@ -367,6 +389,16 @@ impl Render for LicencesView {
                 None,
                 cx,
             ))
-            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
+            .child(
+                div()
+                    .id("licences-list")
+                    .role(Role::List)
+                    .aria_label(msg::licences_title(cx))
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(body),
+            )
     }
 }

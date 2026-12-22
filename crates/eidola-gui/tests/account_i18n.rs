@@ -14,8 +14,9 @@ use eidola_gui::account::AccountView;
 use eidola_gui::i18n;
 use eidola_gui::loadable::Loadable;
 use eidola_gui::stores::Stores;
-use eidola_gui::wallet::WalletView;
+use eidola_gui::wallet::{WalletView, recovery_notice};
 use gpui::{AnyWindowHandle, AppContext as _, Entity, Role, TestAppContext};
+use gpui_component::WindowExt as _;
 
 use panes::*;
 
@@ -193,13 +194,12 @@ fn a_reset_is_confirmed_and_kept_from_the_keyboard(cx: &mut TestAppContext) {
     click(cx, window, "settings/account/reset");
     assert!(view.read_with(cx, |v, _| v.reset_armed()));
     let entries = painted(cx, window, "fr");
-    assert_node(
+    assert_says(
         &entries,
         "settings/account/reset-warning",
         Role::Alert,
         "Cela oublie les clés du compte sur cet appareil. Le solde restant devient inaccessible ; \
          la trace locale de ce qui a été dépensé reste dans le Registre.",
-        None,
     );
 
     // The keyboard is on the answer that keeps the account, and answering puts
@@ -240,12 +240,11 @@ fn copying_a_credential_says_so_and_then_stops(cx: &mut TestAppContext) {
     ));
     click(cx, window, "settings/account/secret/copy");
     let entries = painted(cx, window, "es");
-    assert_node(
+    assert_says(
         &entries,
         "settings/account/secret/copied",
-        Role::Alert,
+        Role::Status,
         "Secreto de la cuenta copiado",
-        None,
     );
     assert!(
         !has(&entries, "settings/account/id/copied"),
@@ -272,12 +271,11 @@ fn a_checkout_under_way_and_a_stale_one_are_both_announced(cx: &mut TestAppConte
 
     view.update(cx, |v, cx| v.begin_checkout("price_once".into(), cx));
     let entries = painted(cx, window, "fr");
-    assert_node(
+    assert_says(
         &entries,
         "settings/account/plan/0/opening",
-        Role::Alert,
+        Role::Status,
         "Ouverture du paiement…",
-        None,
     );
 
     view.update(cx, |v, cx| {
@@ -290,12 +288,11 @@ fn a_checkout_under_way_and_a_stale_one_are_both_announced(cx: &mut TestAppConte
         )
     });
     let en = painted(cx, window, "en");
-    assert_node(
+    assert_says(
         &en,
         "settings/account/checkout-error",
         Role::Alert,
         "The account changed while that was being prepared, so nothing was opened. Try again.",
-        None,
     );
     let fr = painted(cx, window, "fr");
     assert_ne!(
@@ -564,5 +561,88 @@ fn each_standing_and_each_expiry_says_what_it_is(cx: &mut TestAppContext) {
             entry(&en, "settings/account/pool/0").value.as_deref(),
             Some(format!("purchase — 1 credit · {pool}").as_str())
         );
+    }
+}
+
+/// Copying again is said again, though the words are the same: the line is a
+/// node of its own each time.
+#[gpui::test]
+fn a_second_copy_is_a_second_announcement(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = funded(cx);
+    let (window, _view) = account(cx, stores);
+    // The painted id tells the copies apart, and probes would name it instead.
+    eidola_gui::probe::set_probes_enabled(false);
+    let mut lines = Vec::new();
+    for _ in 0..2 {
+        let tree = a11y::tree(cx, window);
+        let copy = tree.named(Role::Button, "Copy Account Secret").clone();
+        a11y::click(cx, window, &copy);
+        let tree = a11y::tree(cx, window);
+        lines.push(tree.named(Role::Status, "Account Secret copied").id);
+    }
+    assert_ne!(lines[0], lines[1]);
+}
+
+/// A result waits its turn and a failure does not. Each says all of it.
+#[gpui::test]
+fn a_recovery_says_what_it_came_to(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let failed = || AppError::Network {
+        message: "connection reset".into(),
+    };
+    for (outcome, role, en, fr) in [
+        (
+            Ok(vec!["nonce".to_string()]),
+            Role::Status,
+            "Recovered 1 credential.",
+            "1 identifiant récupéré.",
+        ),
+        (
+            Err(failed()),
+            Role::Alert,
+            "Couldn't recover the credentials in flight.",
+            "Impossible de récupérer",
+        ),
+    ] {
+        for (tag, expected) in [("en", en), ("fr", fr)] {
+            let stores = wallet_stores(cx);
+            let (window, _view) = open_view(cx, |window, cx| {
+                cx.new(|cx| WalletView::new(stores, window, cx))
+            });
+            cx.update(|cx| i18n::apply(tag, cx));
+            cx.update_window(window, |_, window, cx| {
+                let notice = recovery_notice(&outcome, cx);
+                window.push_notification(notice, cx);
+            })
+            .unwrap();
+            let entries = painted(cx, window, tag);
+            let said = entry(&entries, "settings/wallet/recovery");
+            assert_eq!(said.role, role);
+            let value = said.value.as_deref().expect("spoken from its value");
+            assert!(value.starts_with(expected), "{value}");
+        }
+    }
+}
+
+/// Terms that changed are owed for as long as the notice stands, so it is said
+/// without interrupting.
+#[gpui::test]
+fn owed_terms_are_a_standing_notice(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(config());
+        s.balances = Some(BalancesResult {
+            available: 1,
+            pools: Vec::new(),
+            terms_outstanding: vec!["terms_of_service".into()],
+        });
+    });
+    let (window, _view) = account(cx, stores);
+    for tag in TAGS {
+        let entries = painted(cx, window, tag);
+        let notice = entry(&entries, "settings/account/terms");
+        assert_eq!(notice.role, Role::Status);
+        assert_eq!(notice.value.as_deref(), Some(notice.label.as_ref()));
     }
 }

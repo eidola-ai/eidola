@@ -38,5 +38,8 @@ library-failed = Couldn't load your spaces.
 library-retry = Retry
 # A failed refresh over a list that stays on screen; pressing it tries again.
 library-stale-retry = Couldn't refresh — retry
+# The same failure said in full to a screen reader. $reason is what went wrong, a
+# sentence of its own.
+library-refresh-failed = Couldn't refresh your spaces. { $reason }
 # Closes the message about a rename, an archive or a new space that was refused.
 library-error-dismiss = Dismiss

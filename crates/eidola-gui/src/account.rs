@@ -601,8 +601,8 @@ impl Render for AccountView {
                         copy: msg::account_id_copy(cx),
                         copied: self
                             .copied
-                            .is(ACCOUNT_ID)
-                            .then(|| msg::account_id_copied(cx)),
+                            .latest(ACCOUNT_ID)
+                            .map(|copy| (copy, msg::account_id_copied(cx))),
                         state: &self.account_id_input,
                         value: account_id,
                         reveal: None,
@@ -618,8 +618,8 @@ impl Render for AccountView {
                         copy: msg::account_secret_copy(cx),
                         copied: self
                             .copied
-                            .is(ACCOUNT_SECRET)
-                            .then(|| msg::account_secret_copied(cx)),
+                            .latest(ACCOUNT_SECRET)
+                            .map(|copy| (copy, msg::account_secret_copied(cx))),
                         state: &self.account_secret_input,
                         value: account_secret,
                         reveal: Some(self.account_secret_revealed),
@@ -636,9 +636,10 @@ impl Render for AccountView {
                         .child(
                             div()
                                 .id("reset-warning")
-                                .probe(
+                                .probe_value(
                                     "settings/account/reset-warning",
                                     gpui::Role::Alert,
+                                    msg::account_reset_warning(cx),
                                     msg::account_reset_warning(cx),
                                 )
                                 .text_sm()
@@ -791,7 +792,12 @@ impl Render for AccountView {
             col = col.child(
                 div()
                     .id("account-error")
-                    .probe("settings/account/error", gpui::Role::Alert, err.clone())
+                    .probe_value(
+                        "settings/account/error",
+                        gpui::Role::Alert,
+                        err.clone(),
+                        err.clone(),
+                    )
                     .child(error_banner(err, cx)),
             );
         }
@@ -1077,9 +1083,10 @@ impl Render for AccountView {
                     col = col.child(
                         div()
                             .id("manage-subscription-error")
-                            .probe(
+                            .probe_value(
                                 "settings/account/manage-error",
                                 gpui::Role::Alert,
+                                err.clone(),
                                 err.clone(),
                             )
                             .text_sm()
@@ -1095,9 +1102,10 @@ impl Render for AccountView {
                     col = col.child(
                         div()
                             .id("subscription-stale")
-                            .probe(
+                            .probe_value(
                                 "settings/account/subscription-stale",
                                 gpui::Role::Alert,
+                                msg::account_subscription_stale(cx),
                                 msg::account_subscription_stale(cx),
                             )
                             .pt_1()
@@ -1177,9 +1185,10 @@ impl Render for AccountView {
             col = col.child(
                 div()
                     .id("account-checkout-error")
-                    .probe(
+                    .probe_value(
                         "settings/account/checkout-error",
                         gpui::Role::Alert,
+                        err.clone(),
                         err.clone(),
                     )
                     .text_sm()
@@ -1192,9 +1201,10 @@ impl Render for AccountView {
             col = col.child(
                 div()
                     .id("account-read-error")
-                    .probe(
+                    .probe_value(
                         "settings/account/read-error",
                         gpui::Role::Alert,
+                        err.clone(),
                         err.clone(),
                     )
                     .child(error_banner(err, cx)),
@@ -1300,8 +1310,9 @@ struct CredentialField<'a> {
     id_prefix: &'static str,
     label: SharedString,
     copy: SharedString,
-    /// What to say while this field's copy button has just copied.
-    copied: Option<SharedString>,
+    /// While this field's copy button has just copied: which copy it was, and
+    /// what to say.
+    copied: Option<(usize, SharedString)>,
     state: &'a Entity<InputState>,
     value: SharedString,
     /// Whether the value is shown in the clear, for a field that can hide it.
@@ -1334,9 +1345,9 @@ fn account_credential_input(
                         .text_color(theme.muted_foreground)
                         .child(label.clone()),
                 )
-                .children(
-                    copied.map(|words| copied_line(format!("{id_prefix}/copied"), words, cx)),
-                ),
+                .children(copied.map(|(copy, words)| {
+                    copied_line(copy, format!("{id_prefix}/copied"), words, cx)
+                })),
         )
         .child(
             div()
@@ -1448,7 +1459,14 @@ fn terms_notice(
     let mut col = v_flex().id("account-terms").pt_2().gap_2().child(
         div()
             .id("account-terms-notice")
-            .probe("settings/account/terms", gpui::Role::Alert, notice.clone())
+            // A standing notice: it is there for as long as the terms are owed,
+            // so it is said without interrupting.
+            .probe_value(
+                "settings/account/terms",
+                gpui::Role::Status,
+                notice.clone(),
+                notice.clone(),
+            )
             .child(notice),
     );
     match documents.as_deref() {
@@ -1501,9 +1519,10 @@ fn terms_notice(
         col = col.child(
             div()
                 .id("account-terms-read-error")
-                .probe(
+                .probe_value(
                     "settings/account/terms/read-error",
                     gpui::Role::Alert,
+                    err.clone(),
                     err.clone(),
                 )
                 .child(error_banner(err, cx)),
@@ -1552,9 +1571,10 @@ fn terms_notice(
         col = col.child(
             div()
                 .id("account-terms-error")
-                .probe(
+                .probe_value(
                     "settings/account/terms/error",
                     gpui::Role::Alert,
+                    err.clone(),
                     err.clone(),
                 )
                 .child(error_banner(err, cx)),

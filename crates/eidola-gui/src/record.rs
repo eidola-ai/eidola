@@ -1238,7 +1238,12 @@ impl RecordView {
             let words = record_error_copy(error, cx);
             div()
                 .id("record-error")
-                .probe("record/error", gpui::Role::Alert, words.clone())
+                .probe_value(
+                    "record/error",
+                    gpui::Role::Alert,
+                    words.clone(),
+                    words.clone(),
+                )
                 .flex_none()
                 .px_6()
                 .pt_3()
@@ -2071,7 +2076,7 @@ impl RecordView {
         cache
             .payloads
             .iter()
-            .map(|p| raw_section(p, self.copied.is(p.kind.id()), cx))
+            .map(|p| raw_section(p, self.copied.latest(p.kind.id()), cx))
             .collect()
     }
 
@@ -2161,7 +2166,7 @@ fn bytes(cx: &App, n: u64) -> SharedString {
 /// and the markdown is parsed exactly once (see the parse-caching note in
 /// `AGENTS.md`). A payload with nothing in it says which nothing, and offers no
 /// copy of it.
-fn raw_section(payload: &CachedPayload, copied: bool, cx: &Context<RecordView>) -> Div {
+fn raw_section(payload: &CachedPayload, copied: Option<usize>, cx: &Context<RecordView>) -> Div {
     let theme = cx.theme();
     let (id, token) = (payload.kind.id(), payload.kind.token());
     let title = msg::record_payload(cx, token);
@@ -2208,8 +2213,9 @@ fn raw_section(payload: &CachedPayload, copied: bool, cx: &Context<RecordView>) 
                 h_flex()
                     .gap_2()
                     .items_baseline()
-                    .children(copied.then(|| {
+                    .children(copied.map(|copy| {
                         copied_line(
+                            copy,
                             format!("record/detail/copied/{id}"),
                             msg::record_payload_copied(cx, token),
                             cx,

@@ -16,4 +16,5 @@ library-empty = Aún no hay nada aquí: { $chord } abre un espacio nuevo.
 library-failed = No se pudieron cargar tus espacios.
 library-retry = Reintentar
 library-stale-retry = No se pudo actualizar: reintentar
+library-refresh-failed = No se pudieron actualizar tus espacios. { $reason }
 library-error-dismiss = Descartar

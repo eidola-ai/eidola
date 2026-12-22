@@ -33,60 +33,31 @@ use super::i18n::{fmt, msg};
 use super::loadable::Loadable;
 use super::nav::{Dest, NavEvent};
 use super::now_ms;
-use super::probe::Probe as _;
+use super::shell_copy;
 use super::stores::Stores;
 use super::widgets::{
-    Pill, copy_row, error_note, header, keep_keyboard, note, pill, section, value_row,
+    Pill, copy_row, copy_row_spoken, error_note, header, keep_keyboard, note, pill, section,
+    spoken_status, status_note, value_row,
 };
-use super::{GUTTER, TOUCH};
+use super::{GUTTER, TOUCH, scaled};
+use crate::protocol::ShellError;
+use eidola_gui_common::probe::Probe as _;
 
 /// Credits grouped for reading, as the reader's language groups them ("1,250").
 pub fn format_credits(cx: &App, credits: i64) -> String {
     fmt::number(cx, credits)
 }
 
-/// How far ahead a moment is, in the desktop's coarse buckets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ahead {
-    Past,
-    Today,
-    Tomorrow,
-    Days(i64),
-    Weeks(i64),
-    Months(i64),
-    Years(i64),
-}
-
-pub fn ahead(then_ms: i64, now_ms: i64) -> Ahead {
-    const DAY: i64 = 24 * 60 * 60_000;
-    let delta = then_ms - now_ms;
-    if delta < 0 {
-        Ahead::Past
-    } else if delta < DAY {
-        Ahead::Today
-    } else if delta < 2 * DAY {
-        Ahead::Tomorrow
-    } else if delta < 14 * DAY {
-        Ahead::Days(delta / DAY)
-    } else if delta < 60 * DAY {
-        Ahead::Weeks(delta / (7 * DAY))
-    } else if delta < 365 * DAY {
-        Ahead::Months(delta / (30 * DAY))
-    } else {
-        Ahead::Years(delta / (365 * DAY))
-    }
-}
-
 /// A pool's expiry, in words.
 pub fn expiry_words(expires_ms: i64, cx: &App) -> SharedString {
-    match ahead(expires_ms, now_ms()) {
-        Ahead::Past => msg::account_expired(cx),
-        Ahead::Today => msg::account_expires_today(cx),
-        Ahead::Tomorrow => msg::account_expires_tomorrow(cx),
-        Ahead::Days(n) => msg::account_expires_days(cx, n),
-        Ahead::Weeks(n) => msg::account_expires_weeks(cx, n),
-        Ahead::Months(n) => msg::account_expires_months(cx, n),
-        Ahead::Years(n) => msg::account_expires_years(cx, n),
+    match fmt::Future::until(expires_ms, now_ms()) {
+        None => msg::account_expired(cx),
+        Some(fmt::Future::Today) => msg::account_expires_today(cx),
+        Some(fmt::Future::Tomorrow) => msg::account_expires_tomorrow(cx),
+        Some(fmt::Future::Days(n)) => msg::account_expires_days(cx, n),
+        Some(fmt::Future::Weeks(n)) => msg::account_expires_weeks(cx, n),
+        Some(fmt::Future::Months(n)) => msg::account_expires_months(cx, n),
+        Some(fmt::Future::Years(n)) => msg::account_expires_years(cx, n),
     }
 }
 
@@ -97,7 +68,7 @@ enum DoorFailure {
     StaleMint,
     Refused(AppError),
     /// The shell could not hand the link to the browser.
-    Shell(String),
+    Shell(ShellError),
 }
 
 pub struct AccountView {
@@ -217,7 +188,11 @@ impl AccountView {
         let mut col = div().flex().flex_col();
         match &balances {
             Loadable::NotLoaded | Loadable::Loading => {
-                col = col.child(note(msg::account_balance_loading(cx), cx));
+                col = col.child(status_note(
+                    "account/balance/loading",
+                    msg::account_balance_loading(cx),
+                    cx,
+                ));
             }
             Loadable::Failed { prior: None, error } => {
                 col = col
@@ -271,7 +246,7 @@ impl AccountView {
                             .probe(format!("account/pool/{idx}"), Role::Label, line.clone())
                             .px(GUTTER)
                             .py(px(2.))
-                            .text_size(px(14.))
+                            .text_size(scaled(cx, 14.))
                             .text_color(cx.theme().muted_foreground)
                             .child(line),
                     );
@@ -329,7 +304,13 @@ impl AccountView {
                     cx,
                 ));
             }
-            None => col = col.child(note(msg::account_subscription_checking(cx), cx)),
+            None => {
+                col = col.child(status_note(
+                    "account/subscription/checking",
+                    msg::account_subscription_checking(cx),
+                    cx,
+                ))
+            }
             Some(info) => {
                 match info.state {
                     SubscriptionState::Active => {
@@ -360,6 +341,9 @@ impl AccountView {
                 }
             }
         }
+        if opening {
+            col = col.child(spoken_status("account/opening", msg::account_opening(cx)));
+        }
         if let Some(failure) = &self.portal_error {
             let text = match failure {
                 DoorFailure::StaleMint => msg::account_stale_mint(cx),
@@ -367,7 +351,9 @@ impl AccountView {
                     cx,
                     eidola_gui_common::error_copy::text(e, cx).to_string(),
                 ),
-                DoorFailure::Shell(e) => msg::account_door_failed(cx, e.clone()),
+                DoorFailure::Shell(e) => {
+                    msg::account_door_failed(cx, shell_copy::text(e, cx).to_string())
+                }
             };
             col = col.child(error_note("account/billing/error", text, cx));
         }
@@ -467,6 +453,11 @@ impl Render for AccountView {
             Some((id, secret)) => {
                 let theme = cx.theme().clone();
                 let reveal = self.reveal_secret;
+                let spoken_secret: SharedString = if reveal {
+                    secret.clone().into()
+                } else {
+                    msg::account_secret_hidden(cx)
+                };
                 let shown_secret: SharedString = if reveal {
                     secret.clone().into()
                 } else {
@@ -490,10 +481,11 @@ impl Render for AccountView {
                         div()
                             .flex()
                             .items_end()
-                            .child(div().flex_1().min_w_0().child(copy_row(
+                            .child(div().flex_1().min_w_0().child(copy_row_spoken(
                                 "account/secret",
                                 msg::account_secret(cx),
                                 shown_secret,
+                                spoken_secret,
                                 // The secret itself, masked or not: the mask
                                 // is for the screen, not the clipboard.
                                 secret,
@@ -623,7 +615,7 @@ fn wallet_row(ix: usize, cred: &CredentialLifecycleInfo, cx: &App) -> impl IntoE
         ),
         "expired" => (msg::wallet_expired(cx), theme.muted_foreground),
         other => (
-            SharedString::from(other.to_string()),
+            msg::wallet_other(cx, other.to_string()),
             theme.muted_foreground,
         ),
     };
@@ -634,7 +626,7 @@ fn wallet_row(ix: usize, cred: &CredentialLifecycleInfo, cx: &App) -> impl IntoE
         .probe(
             format!("wallet/row/{ix}"),
             Role::Label,
-            format!("{credits}, {state_line}"),
+            fmt::enumeration(cx, &[&credits, &state_line]),
         )
         .px(GUTTER)
         .py(px(10.))
@@ -653,16 +645,21 @@ fn wallet_row(ix: usize, cred: &CredentialLifecycleInfo, cx: &App) -> impl IntoE
                 .child(
                     div()
                         .font_family(super::theme::MONO_FAMILY)
-                        .text_size(px(14.))
+                        .text_size(scaled(cx, 14.))
                         .when(settled, |d| d.text_color(theme.muted_foreground))
                         .child(format!("{nonce}…")),
                 )
-                .child(div().text_size(px(13.)).text_color(color).child(state_line)),
+                .child(
+                    div()
+                        .text_size(scaled(cx, 13.))
+                        .text_color(color)
+                        .child(state_line),
+                ),
         )
         .child(
             div()
                 .flex_none()
-                .text_size(px(15.))
+                .text_size(scaled(cx, 15.))
                 .when(settled, |d| d.text_color(theme.muted_foreground))
                 .child(credits),
         )
@@ -679,7 +676,7 @@ impl Render for WalletView {
             .px(px(12.))
             .flex()
             .items_center()
-            .text_size(px(15.))
+            .text_size(scaled(cx, 15.))
             .text_color(cx.theme().link)
             .on_mouse_down(MouseButton::Left, keep_keyboard)
             .on_click(
@@ -690,7 +687,11 @@ impl Render for WalletView {
         let body = match &lifecycle {
             Loadable::NotLoaded | Loadable::Loading => div()
                 .flex_1()
-                .child(note(msg::account_balance_loading(cx), cx))
+                .child(status_note(
+                    "wallet/loading",
+                    msg::account_balance_loading(cx),
+                    cx,
+                ))
                 .into_any_element(),
             Loadable::Failed { prior: None, error } => div()
                 .flex_1()
@@ -738,23 +739,5 @@ impl Render for WalletView {
                 cx,
             ))
             .child(div().flex_1().min_h_0().flex().flex_col().child(body))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expiry_buckets_as_on_the_desktop() {
-        const DAY: i64 = 24 * 60 * 60_000;
-        let now = 1_900_000_000_000;
-        assert_eq!(ahead(now - 1, now), Ahead::Past);
-        assert_eq!(ahead(now + DAY / 2, now), Ahead::Today);
-        assert_eq!(ahead(now + DAY + 1, now), Ahead::Tomorrow);
-        assert_eq!(ahead(now + 5 * DAY, now), Ahead::Days(5));
-        assert_eq!(ahead(now + 21 * DAY, now), Ahead::Weeks(3));
-        assert_eq!(ahead(now + 90 * DAY, now), Ahead::Months(3));
-        assert_eq!(ahead(now + 400 * DAY, now), Ahead::Years(1));
     }
 }

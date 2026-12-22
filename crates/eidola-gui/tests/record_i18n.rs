@@ -209,12 +209,11 @@ fn copying_a_payload_says_which(cx: &mut TestAppContext) {
     });
     painted(cx, window, "fr");
     click(cx, window, "record/detail/copy/attestation-doc");
-    assert_node(
+    assert_says(
         &painted(cx, window, "fr"),
         "record/detail/copied/attestation-doc",
-        Role::Alert,
+        Role::Status,
         "Document copié",
-        None,
     );
     assert_eq!(
         cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
@@ -319,12 +318,11 @@ fn a_failure_is_announced_over_the_rows_it_left(cx: &mut TestAppContext) {
     });
     let entries = painted(cx, window, "en");
     assert!(has(&entries, "record/request/0"));
-    assert_node(
+    assert_says(
         &entries,
         "record/error",
         Role::Alert,
         "The Record has no request req-9.",
-        None,
     );
 }
 
@@ -577,4 +575,28 @@ fn a_library_that_would_not_load_is_announced_once(cx: &mut TestAppContext) {
         said.push(alert.label.clone());
     }
     assert_ne!(said[0], said[1]);
+}
+
+/// A refresh that failed over a list still on screen says what failed and why.
+#[gpui::test]
+fn a_failed_refresh_is_said_in_full(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |s| s.spaces = vec![space("s1", Some("Tides"), 0)]);
+    stores.spaces.update(cx, |s, cx| {
+        s.settle_for_test(None, Err("database is locked"), None, cx)
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| LibraryView::new(stores, window, cx))
+    });
+    for (tag, starts) in [
+        ("en", "Couldn't refresh your spaces. "),
+        ("es", "No se pudieron actualizar tus espacios. "),
+    ] {
+        let entries = painted(cx, window, tag);
+        let said = entry(&entries, "library/refresh-error");
+        assert_eq!(said.role, Role::Alert);
+        let value = said.value.as_deref().unwrap();
+        assert!(value.starts_with(starts), "{value}");
+        assert!(value.contains("database is locked"), "{value}");
+    }
 }
