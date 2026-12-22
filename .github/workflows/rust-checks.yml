@@ -513,7 +513,7 @@ jobs:
             (cd "$dir" && "$executable" < /dev/null)
           done < "$tests"
 
-      - name: Test schema migrations, billing transactions and recovery with PostgreSQL
+      - name: Test schema migrations, billing transactions, recovery and the load harness with PostgreSQL
         # Runs the test executables the workspace test build made, from the
         # listing above, rather than `cargo test -p <crate>`, which would
         # compile its own variant of the shared dependencies. The database
@@ -525,7 +525,7 @@ jobs:
           # Each package's test executables, as "<package dir><TAB><executable>".
           tests="$RUNNER_TEMP/billing-tests.tsv"
           : > "$tests"
-          for package in eidola-schema eidola-billing eidola-billing-worker eidola-server-accounts eidola-server-gateway; do
+          for package in eidola-schema eidola-billing eidola-billing-worker eidola-server-accounts eidola-server-gateway eidola-loadtest; do
             id="$(cargo metadata --no-deps --format-version 1 \
               | jq -r --arg name "$package" '.packages[] | select(.name == $name) | .id')"
             jq -r --arg id "$id" \
