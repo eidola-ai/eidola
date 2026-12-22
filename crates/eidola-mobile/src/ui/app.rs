@@ -238,6 +238,15 @@ impl AppView {
         }
     }
 
+    /// The booted app's stores.
+    #[cfg(feature = "dev")]
+    pub fn stores_for_test(&self) -> Option<Stores> {
+        match &self.state {
+            AppState::Ready { stores, .. } => Some(stores.as_ref().clone()),
+            _ => None,
+        }
+    }
+
     fn open_external(&mut self, url: String, cx: &mut Context<Self>) {
         let AppState::Ready { stores, .. } = &self.state else {
             return;

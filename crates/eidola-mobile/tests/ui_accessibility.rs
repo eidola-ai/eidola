@@ -552,10 +552,7 @@ fn an_accounts_screens_read_whole_and_keep_its_secret(cx: &mut TestAppContext) {
     );
     let tree = phone.tree();
     let secret = tree.probed("account/secret/value");
-    assert_eq!(
-        secret.label.as_deref(),
-        Some("Secret du compte\u{a0}: masqué")
-    );
+    assert_eq!(secret.name(), Some("Secret du compte\u{a0}: masqué"));
     phone.tap("account/secret/copy");
     let copied = phone.wait_for("account/secret/copied");
     assert_eq!(
@@ -595,7 +592,10 @@ fn an_opened_conversation_says_which_it_is(cx: &mut TestAppContext) {
         assert_eq!(page.probe.as_deref(), Some("space/view"), "{tree}");
         assert!(page.is(Role::Group), "{tree}");
         assert_eq!(page.value, None, "its posts are read as posts");
-        assert_eq!(page.label, tree.probed("conversation/title").label);
+        assert_eq!(
+            page.label.as_deref(),
+            tree.probed("conversation/title").name()
+        );
         names.extend(page.label.clone());
         phone.tap("conversation/back");
         phone.wait_for("library/title");
@@ -608,7 +608,7 @@ fn an_opened_conversation_says_which_it_is(cx: &mut TestAppContext) {
     let tree = phone.tree();
     let untitled = phone.cx.update(|_, cx| msg::conversation_untitled(cx));
     for name in ["conversation/title", "space/view"] {
-        assert_eq!(tree.probed(name).label.as_deref(), Some(untitled.as_ref()));
+        assert_eq!(tree.probed(name).name(), Some(untitled.as_ref()));
     }
 }
 
@@ -900,4 +900,86 @@ fn the_library_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
     let mut phone = Phone::start(cx, &["en"], Profile::ManyConversations);
     phone.wait_for("library/row/0");
     tab_through(&mut phone, "library", 22);
+}
+
+/// The first run's form for an account the reader already has.
+fn existing_account(cx: &mut TestAppContext) -> Phone {
+    let mut phone = Phone::start(cx, &["en"], Profile::New);
+    phone.tap("onboarding/cta/understood");
+    phone.tap("onboarding/cta/understood");
+    phone.tap("onboarding/cta/existing-account");
+    phone.wait_for("onboarding/page/existing-account");
+    phone
+}
+
+#[gpui::test]
+fn a_hardware_keyboard_reaches_both_account_fields(cx: &mut TestAppContext) {
+    let mut phone = existing_account(cx);
+    let (id, secret) = (
+        "onboarding/input/account-id",
+        "onboarding/input/account-secret",
+    );
+    let focused = |phone: &mut Phone| {
+        let tree = phone.tree();
+        tree.focused().and_then(|node| node.probe.clone())
+    };
+    phone.tap(id);
+    assert_eq!(focused(&mut phone).as_deref(), Some(id));
+    for (key, reached) in [
+        ("tab", secret),
+        ("tab", "onboarding/cta/verify"),
+        ("shift-tab", secret),
+        ("shift-tab", id),
+    ] {
+        phone.cx.simulate_keystrokes(key);
+        assert_eq!(focused(&mut phone).as_deref(), Some(reached), "{key}");
+    }
+}
+
+/// The form leaves the screen once its account is verified, and the focus
+/// it held goes to the page.
+#[gpui::test]
+fn verifying_an_account_leaves_focus_on_the_page(cx: &mut TestAppContext) {
+    let mut phone = existing_account(cx);
+    for (field, words) in [
+        ("onboarding/input/account-id", "acct_test"),
+        ("onboarding/input/account-secret", "s3cret"),
+    ] {
+        phone.tap(field);
+        phone.cx.simulate_input(words);
+    }
+    phone.tap("onboarding/cta/verify");
+    let stores = phone.cx.update(|window, cx| {
+        let root = window.root::<gpui_component::Root>().unwrap().unwrap();
+        let app = root.read(cx).view().clone().downcast::<AppView>().unwrap();
+        app.read(cx).stores_for_test().unwrap()
+    });
+    stores.account.update(&mut phone.cx, |account, cx| {
+        account.land_link_for_test(
+            Ok(eidola_app_core::BalancesResult {
+                available: 10,
+                pools: Vec::new(),
+                terms_outstanding: Vec::new(),
+            }),
+            cx,
+        )
+    });
+    phone.wait_for("onboarding/verified");
+    assert!(phone.find("onboarding/input/account-secret").is_none());
+    assert!(phone.screen_has_focus());
+}
+
+/// A list is one only while it has rows: a failure is not an entry of it.
+#[gpui::test]
+fn licences_that_cannot_be_read_are_no_list(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["en"], Profile::NoAccount);
+    for name in ["library/settings", "settings/about", "about/licences"] {
+        phone.tap(name);
+    }
+    phone.wait_for("licences/error");
+    let tree = phone.tree();
+    assert!(
+        !tree.root.walk().iter().any(|node| node.is(Role::List)),
+        "{tree}"
+    );
 }

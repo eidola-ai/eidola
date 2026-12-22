@@ -9526,7 +9526,7 @@ fn space_quote_destination_reads_the_index_states_apart(cx: &mut TestAppContext)
     assert_probe_value(
         &unanswered,
         "space/quote-destination/empty",
-        gpui::Role::Label,
+        gpui::Role::Status,
         "Conversations",
         "Loading…",
     );
@@ -9548,7 +9548,7 @@ fn space_quote_destination_reads_the_index_states_apart(cx: &mut TestAppContext)
     assert_probe_value(
         &failed,
         "space/quote-destination/empty",
-        gpui::Role::Label,
+        gpui::Role::Status,
         "Conversations",
         "Couldn't load your conversations.",
     );
@@ -9570,7 +9570,7 @@ fn space_quote_destination_reads_the_index_states_apart(cx: &mut TestAppContext)
     assert_probe_value(
         &empty,
         "space/quote-destination/empty",
-        gpui::Role::Label,
+        gpui::Role::Status,
         "Conversations",
         "No other conversations yet.",
     );

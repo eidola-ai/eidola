@@ -944,8 +944,8 @@ impl SpaceView {
         // alone: that panel is a column beside the pane and stays visible.
         self.close_context_menu(window, cx);
         self.close_quote_destination(window, cx);
-        self.band_menu = None;
-        self.highlight_picker = None;
+        self.close_band_menu(window, cx);
+        self.close_highlight_picker(window, cx);
         let session = self.find.as_mut().expect("checked");
         session.overlay.open = true;
         // **A surface that takes the window takes the keyboard.** The results

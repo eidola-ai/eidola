@@ -133,9 +133,11 @@ fn alerts_and_statuses_are_announced_once(cx: &mut TestAppContext) {
     assert_eq!(paused.live(), Some("Assertive"));
     assert_eq!(tree.named(Role::Status, "Saved").live(), Some("Polite"));
 
-    let balance = tree.named(Role::Label, "Balance");
+    // Plain text is its value alone: macOS says a label in place of a value,
+    // and Linux and Windows the reverse.
+    let balance = tree.named(Role::Label, "Balance\n12");
     assert_eq!(balance.live(), None);
-    assert_eq!(balance.value.as_deref(), Some("12"));
+    assert_eq!(balance.label, None);
 
     // A new message is a new label, which is announced again.
     window

@@ -173,14 +173,15 @@ impl SpaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Any other transient popover yields to it (one open thing at a time),
+        // and has given the keyboard back before anything asks who has it.
+        self.close_band_menu(window, cx);
+        self.close_highlight_picker(window, cx);
         // A menu opened over a standing one hands back to what the first did.
         let previous = match self.context_menu.take() {
             Some(open) => open.previous,
             None => window.focused(cx),
         };
-        // Any other transient popover yields to it (one open thing at a time).
-        self.band_menu = None;
-        self.highlight_picker = None;
 
         // Ask the editor itself what each command could do — never re-derive
         // the conditions here, or the menu will one day offer a verb the

@@ -852,13 +852,15 @@ impl Render for LibraryView {
                 .pb_2()
                 .child(div().h(px(1.)).flex_1().bg(theme.border))
                 .child(
-                    div()
-                        .id("library-title")
-                        .probe("library/title", gpui::Role::Label, msg::library_title(cx))
-                        .text_sm()
-                        .italic()
-                        .text_color(theme.muted_foreground)
-                        .child(msg::library_title(cx)),
+                    crate::heading::title(
+                        div().id("library-title"),
+                        "library/title",
+                        msg::library_title(cx),
+                    )
+                    .text_sm()
+                    .italic()
+                    .text_color(theme.muted_foreground)
+                    .child(msg::library_title(cx)),
                 )
                 .child(div().h(px(1.)).flex_1().bg(theme.border)),
         );
@@ -869,12 +871,7 @@ impl Render for LibraryView {
             root = root.child(
                 h_flex()
                     .id("library-op-error")
-                    .probe_value(
-                        "library/op-error",
-                        gpui::Role::Alert,
-                        err.clone(),
-                        err.clone(),
-                    )
+                    .probe("library/op-error", gpui::Role::Alert, err.clone())
                     .mx_10()
                     .mb_2()
                     .px_3()
@@ -949,10 +946,9 @@ impl Render for LibraryView {
             root = root.child(
                 h_flex()
                     .id("library-refresh-error")
-                    .probe_value(
+                    .probe(
                         "library/refresh-error",
                         gpui::Role::Alert,
-                        msg::library_refresh_failed(cx, err.to_string()),
                         msg::library_refresh_failed(cx, err.to_string()),
                     )
                     .w_full()

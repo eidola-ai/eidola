@@ -55,17 +55,26 @@ impl Node {
         self.aria["live"].as_str()
     }
 
+    /// Its name, which for plain text is its value.
+    pub fn name(&self) -> Option<&str> {
+        if self.is(Role::Label) {
+            self.value.as_deref()
+        } else {
+            self.label.as_deref()
+        }
+    }
+
     pub fn is(&self, role: Role) -> bool {
         self.role == format!("{role:?}")
     }
 }
 
 impl Tree {
-    /// The one node with this role and label.
+    /// The one node with this role and name.
     #[track_caller]
     pub fn named(&self, role: Role, label: &str) -> &Node {
         self.only(&format!("{role:?} named {label:?}"), |node| {
-            node.is(role) && node.label.as_deref() == Some(label)
+            node.is(role) && node.name() == Some(label)
         })
     }
 
@@ -101,7 +110,7 @@ impl Tree {
 impl std::fmt::Display for Tree {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         fn outline(node: &Node, depth: usize, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            let label = node.label.as_deref().unwrap_or_default();
+            let label = node.name().unwrap_or_default();
             writeln!(f, "{:1$}{2} {label:?}", "", depth * 2, node.role)?;
             node.children
                 .iter()

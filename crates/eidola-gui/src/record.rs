@@ -1036,6 +1036,8 @@ impl Render for RecordView {
             .bg(bg)
             .text_color(fg)
             .child(self.render_strip(window, cx))
+            // Above the body, which may be a list, and a list holds only rows.
+            .children(self.error_line(cx))
             // A `relative` column spanning the scroll viewport holds the body
             // and the overlay indicator as siblings (the indicator must never
             // be a child of the scrolling element, or it scrolls away).
@@ -1056,7 +1058,6 @@ impl Render for RecordView {
                     .flex_1()
                     .w_full()
                     .min_h_0()
-                    .children(self.error_line(cx))
                     .child(body)
                     .child(scrollbar),
             )
@@ -1238,12 +1239,7 @@ impl RecordView {
             let words = record_error_copy(error, cx);
             div()
                 .id("record-error")
-                .probe_value(
-                    "record/error",
-                    gpui::Role::Alert,
-                    words.clone(),
-                    words.clone(),
-                )
+                .probe("record/error", gpui::Role::Alert, words.clone())
                 .flex_none()
                 .px_6()
                 .pt_3()

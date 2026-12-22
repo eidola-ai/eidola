@@ -628,7 +628,8 @@ struct Picker<'a> {
 /// chosen option (the first, when none is); ↑ ↓ Home and End move between
 /// options and Enter picks one; and when the list closes over an option that
 /// held the keyboard — by a pick, or by whichever surface owns Escape — focus
-/// goes back to the button. The list is one tab stop, at the option the
+/// goes back to the button. A list that shrinks past that option passes focus to
+/// its last one. The list is one tab stop, at the option the
 /// keyboard is on. A list opened while something else holds the keyboard takes
 /// nothing from it.
 fn picker<V: 'static>(
@@ -724,6 +725,15 @@ fn picker<V: 'static>(
         Some(option_focus[chosen].clone())
     } else if !open && was_open && focused.is_some() {
         Some(button_focus.clone())
+    } else if open && focused.is_some_and(|at| at >= count) {
+        // The list is shorter than it was: a backend or its models went.
+        match count.checked_sub(1) {
+            Some(last) => {
+                scroll.scroll_to_item(rows[last]);
+                Some(option_focus[last].clone())
+            }
+            None => Some(button_focus.clone()),
+        }
     } else {
         None
     };

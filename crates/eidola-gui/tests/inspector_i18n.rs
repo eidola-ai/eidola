@@ -480,6 +480,47 @@ fn the_inspectors_picker_gives_the_keyboard_back_on_escape(cx: &mut TestAppConte
     probe::set_probes_enabled(false);
 }
 
+/// A list can shrink while the keyboard is in it: a backend is removed, or its
+/// models are read again. The keyboard goes to the last option left, or to the
+/// button when none is.
+#[gpui::test]
+fn a_shrinking_model_list_keeps_the_keyboard(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    const PICKER: &str = "settings/templates/editor/router";
+    let mut held = None;
+    let (window, view) = open(cx, "en", |stores, window, cx| {
+        held = Some(stores.clone());
+        cx.new(|cx| TemplatesSettingsView::new(stores, window, cx))
+    });
+    let stores = held.expect("the view was built");
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.begin_edit("t-kyoto", window, cx))
+    })
+    .unwrap();
+    let focused = |cx: &mut TestAppContext| {
+        entries(cx, window);
+        a11y::tree(cx, window)
+            .focused()
+            .and_then(|n| n.probe.clone())
+    };
+    click(cx, window, PICKER);
+    press(cx, window, "end");
+    assert_eq!(
+        focused(cx).as_deref(),
+        Some("settings/templates/editor/router/option/0/1")
+    );
+    cx.update(|cx| {
+        stores
+            .models
+            .update(cx, |s, cx| s.reconcile_for_test(Vec::new(), cx))
+    });
+    assert_eq!(
+        focused(cx).as_deref(),
+        Some("settings/templates/editor/router/option/off")
+    );
+    probe::set_probes_enabled(false);
+}
+
 /// A stepper button carries the value it moves, and one that has reached its
 /// limit keeps the keyboard rather than dropping it.
 #[gpui::test]
@@ -808,4 +849,87 @@ fn the_inspector_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
         bounds.top() >= gpui::px(0.) && bounds.bottom() <= height
     });
     assert!(seen.len() >= 5, "{seen:?}");
+}
+
+/// Escape with the keyboard inside an open list closes it and puts the keyboard
+/// back on its button, for the pickers the Agents and Templates panes own.
+#[gpui::test]
+fn escape_in_a_panes_picker_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (agents, view) = open_agents(cx, "en");
+    cx.update_window(agents, |_, window, cx| {
+        view.update(cx, |v, cx| v.toggle_edit("a-ada", window, cx))
+    })
+    .unwrap();
+    let (templates, view) = open_templates(cx, "en");
+    cx.update_window(templates, |_, window, cx| {
+        view.update(cx, |v, cx| v.begin_edit("t-kyoto", window, cx))
+    })
+    .unwrap();
+    for (window, button) in [
+        (agents, "settings/agents/editor/model"),
+        (templates, "settings/templates/editor/router"),
+    ] {
+        let menu = format!("{button}/menu");
+        let is_open = |cx: &mut TestAppContext| entries(cx, window).iter().any(|(n, _)| *n == menu);
+        click(cx, window, button);
+        assert!(is_open(cx), "{button}");
+        let tree = a11y::tree(cx, window);
+        assert!(
+            tree.focused().is_some_and(|n| n.is(Role::ListBoxOption)),
+            "{button}: the keyboard is in the list"
+        );
+        press(cx, window, "escape");
+        assert!(!is_open(cx), "{button}: closed");
+        let tree = a11y::tree(cx, window);
+        assert_eq!(
+            tree.focused().and_then(|n| n.probe.as_deref()),
+            Some(button)
+        );
+    }
+    probe::set_probes_enabled(false);
+}
+
+/// A name that has been given stops being refused, whatever else the same save
+/// is refused for.
+#[gpui::test]
+fn a_given_name_is_not_refused_along_with_a_seed(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view) = open_agents(cx, "en");
+    let refusals = |cx: &mut TestAppContext| -> Vec<String> {
+        entries(cx, window)
+            .iter()
+            .filter(|(_, e)| e.role == Role::Alert)
+            .map(|(n, _)| n.clone())
+            .collect()
+    };
+    let save_named = |cx: &mut TestAppContext, name: &'static str| {
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                let label = v.editing_label_state().expect("open");
+                label.update(cx, |s, cx| s.set_value(name, window, cx));
+                v.save_edit(window, cx);
+            })
+        })
+        .unwrap()
+    };
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.toggle_edit("a-ada", window, cx);
+            let seed = v.editing_seed_state().expect("open");
+            seed.update(cx, |s, cx| s.set_value("not a number", window, cx));
+        })
+    })
+    .unwrap();
+    save_named(cx, "");
+    let refused = refusals(cx);
+    assert!(refused.iter().any(|n| n.ends_with("/name/refused")));
+    save_named(cx, "Ada");
+    let refused = refusals(cx);
+    assert!(view.read_with(cx, |v, _| v.editing_seed_refused()));
+    assert!(
+        !refused.iter().any(|n| n.ends_with("/name/refused")),
+        "{refused:?}"
+    );
+    probe::set_probes_enabled(false);
 }
