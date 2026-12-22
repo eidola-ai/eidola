@@ -52,7 +52,8 @@ enum Profile {
     /// No account, and two conversations: "Tides", whose second post
     /// quotes its first, and one titled by its first words.
     Conversations,
-    /// No account, and more conversations than a screen holds.
+    /// No account, more conversations than a screen holds, and a bundle that
+    /// has its licences file.
     ManyConversations,
 }
 
@@ -94,6 +95,7 @@ impl Phone {
         set_probes_enabled(true);
         let dir = tempfile::tempdir().unwrap();
         let core = AppCore::new(dir.path().into(), dir.path().join("data")).unwrap();
+        let long = matches!(profile, Profile::ManyConversations);
         core.runtime().block_on(async {
             // Nothing answers here.
             core.set_base_url("eidola", "https://127.0.0.1:1".into())
@@ -158,10 +160,10 @@ impl Phone {
             },
             Page {
                 reload: Box::new(|| {}),
-                fetch_text: Box::new(|path| {
+                fetch_text: Box::new(move |path| {
                     Box::pin(async move {
                         match path {
-                            LICENCES_PATH => Ok(licences()),
+                            LICENCES_PATH if long => Ok(licences()),
                             _ => Err("no bundle".into()),
                         }
                     })
@@ -842,10 +844,6 @@ fn settings_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
         tab_through(&mut phone, screen, controls);
         phone.tap(&format!("{screen}/back"));
     }
-    phone.tap("settings/about");
-    phone.tap("about/licences");
-    phone.wait_for("licences/row/0");
-    tab_through(&mut phone, "licences", 21);
 }
 
 #[gpui::test]
@@ -896,10 +894,15 @@ fn the_first_run_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_library_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+fn the_long_lists_scroll_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
     let mut phone = Phone::start(cx, &["en"], Profile::ManyConversations);
     phone.wait_for("library/row/0");
     tab_through(&mut phone, "library", 22);
+    for name in ["library/settings", "settings/about", "about/licences"] {
+        phone.tap(name);
+    }
+    phone.wait_for("licences/row/0");
+    tab_through(&mut phone, "licences", 21);
 }
 
 /// The first run's form for an account the reader already has.
