@@ -3402,12 +3402,14 @@ dependencies = [
 name = "eidola-gui"
 version = "0.1.1"
 dependencies = [
+ "ashpd",
  "eidola-app-core",
  "eidola-common",
  "eidola-gui-common",
  "eidola-i18n",
  "eidola-theme",
  "eidola-tls",
+ "futures-util",
  "gpui-base",
  "gpui-component",
  "gpui-kit-assets",

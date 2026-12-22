@@ -91,6 +91,13 @@ objc2-app-kit = { version = "0.3", features = [
 objc2-foundation = { version = "0.3", features = ["NSError", "NSString"] }
 objc2-service-management = { version = "0.3", features = ["SMAppService"] }
 
+# The desktop's "reduce motion" setting (`src/reduce_motion.rs`), over the
+# settings portal. gpui's Linux backend already links this client, with these
+# features, for the light or dark appearance; it does not pass this setting on.
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
+futures-util = { version = "0.3", default-features = false }
+
 [dev-dependencies]
 # app-core's test seams for behavior tests over a real core (a fixture model
 # catalog, `AppCore::test_set_model_catalog`). Dev-only, so no release build
