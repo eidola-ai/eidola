@@ -4,7 +4,11 @@
 //! No account credentials, ACT proofs, nullifiers or inference data belong here.
 //! Database transactions own credit effects; Stripe observations reconcile them.
 
+pub mod balance;
 pub mod connection;
+mod debt;
+#[cfg(test)]
+mod equivalence;
 pub mod error;
 pub mod issuance;
 pub mod metrics;

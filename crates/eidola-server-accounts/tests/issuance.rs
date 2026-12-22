@@ -684,9 +684,14 @@ async fn stored_issuances_are_pruned_on_their_keys_deadline() {
         .await
         .unwrap();
     assert!(
-        db::prune_expired_issuances(&db.pool, RETENTION_PAST_ACCEPT)
-            .await
-            .unwrap()
+        db::prune_expired_issuances(
+            &db.pool,
+            RETENTION_PAST_ACCEPT,
+            std::num::NonZeroU32::MIN,
+            Duration::ZERO
+        )
+        .await
+        .unwrap()
             >= 1
     );
     assert!(

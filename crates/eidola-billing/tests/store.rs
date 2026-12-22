@@ -1,9 +1,14 @@
 //! Real PostgreSQL tests. Each test creates a unique schema in the explicitly
 //! supplied disposable database; none reads or changes another schema's data.
 
+use std::num::NonZeroU32;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deadpool_postgres::{Manager, Pool};
+use eidola_billing::issuance::{
+    IssuanceRecord, PruneBatch, prune_issuance_batch, prune_retired_issuances,
+    record_credential_issuance,
+};
 use eidola_billing::store::{
     DisputeObservation, Purchase, RefundObservation, RefundRequest, Store,
 };
@@ -112,28 +117,30 @@ fn dispute(p: &Purchase, amount: i64, status: &str) -> DisputeObservation {
 }
 
 async fn balance(f: &Fixture) -> i64 {
-    f.pool
-        .get()
+    eidola_billing::balance::available_balance(&f.pool.get().await.unwrap(), f.account)
         .await
         .unwrap()
-        .query_one("SELECT available_balance($1)", &[&f.account])
-        .await
-        .unwrap()
-        .get(0)
 }
 
-async fn issue(f: &Fixture, amount: i64, id: u8) -> String {
-    f.pool
-        .get()
-        .await
-        .unwrap()
-        .query_one(
-            "SELECT outcome FROM record_credential_issuance($1,$2,$3,$4,$5)",
-            &[&f.account, &vec![id; 32], &vec![id; 32], &f.key, &amount],
-        )
-        .await
-        .unwrap()
-        .get(0)
+async fn issue(f: &Fixture, amount: i64, id: u8) -> &'static str {
+    match record_credential_issuance(
+        &f.pool.get().await.unwrap(),
+        f.account,
+        &[id; 32],
+        &[id; 32],
+        &f.key,
+        amount,
+    )
+    .await
+    .unwrap()
+    {
+        IssuanceRecord::Issued { .. } => "issued",
+        IssuanceRecord::Stored(_) => "stored",
+        IssuanceRecord::Retired => "retired",
+        IssuanceRecord::Pending => "pending",
+        IssuanceRecord::Closed => "closed",
+        IssuanceRecord::Insufficient => "insufficient",
+    }
 }
 
 #[tokio::test]
@@ -200,14 +207,17 @@ async fn an_issuance_records_every_allocation_and_retries_and_prunes_as_one() {
     )
     .await
     .unwrap();
-    let other_debits: Vec<Uuid> = c
-        .query_one(
-            "SELECT debit_account($1,100,'credential_issuance',NULL,$2,TRUE)",
+    // An issuance debit of the other account that funds nothing yet.
+    let other_debits: Vec<Uuid> = vec![
+        c.query_one(
+            "INSERT INTO credit_ledger(account_id,delta,reason,credential_key_id,credential_credits) \
+             VALUES($1,-100,'credential_issuance',$2,100) RETURNING id",
             &[&other, &f.key],
         )
         .await
         .unwrap()
-        .get(0);
+        .get(0),
+    ];
     for allocation_account in [f.account, other] {
         let err = c
             .execute(
@@ -223,12 +233,9 @@ async fn an_issuance_records_every_allocation_and_retries_and_prunes_as_one() {
     }
     // A failed issuance insert rolls back the debit as well as its allocation.
     assert!(
-        c.query_one(
-            "SELECT * FROM record_credential_issuance($1,$2,$3,$4,100)",
-            &[&f.account, &vec![8_u8; 32], &vec![0_u8; 31], &f.key]
-        )
-        .await
-        .is_err()
+        record_credential_issuance(&c, f.account, &[8; 32], &[0; 31], &f.key, 100)
+            .await
+            .is_err()
     );
     assert_eq!(balance(&f).await, 500);
     assert_eq!(c.query(read, &[&f.account]).await.unwrap().len(), 2);
@@ -240,11 +247,14 @@ async fn an_issuance_records_every_allocation_and_retries_and_prunes_as_one() {
     )
     .await
     .unwrap();
-    let pruned: i64 = c
-        .query_one("SELECT prune_expired_issuances(interval '1 hour')", &[])
-        .await
-        .unwrap()
-        .get(0);
+    let pruned = prune_retired_issuances(
+        &f.pool,
+        Duration::from_secs(3600),
+        NonZeroU32::MIN,
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
     assert_eq!(pruned, 1);
     assert_eq!(
         c.query_one("SELECT count(*) FROM credential_issuance_allocation", &[])
@@ -1218,4 +1228,202 @@ async fn the_backlog_is_read_in_aggregate() {
     );
     assert_eq!(backlog.jobs_needing_review, 0);
     assert!(backlog.unmatched.is_empty());
+}
+
+/// Issuance pruning walks the table in batches of a bounded number of heap
+/// blocks, sparing live keys' rows, and one account service at a time: while
+/// another session holds the pruning lock, a pass does nothing. Prunes as a
+/// role granted only what the account service's pruning needs (`SELECT` on
+/// `issuer_key`'s public columns, `SELECT` and `DELETE` on
+/// `credential_issuance`); the allocations go through their foreign key.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn issuance_pruning_runs_in_bounded_batches_one_session_at_a_time() {
+    let f = fixture().await;
+    let admin = f.pool.get().await.unwrap();
+    let schema: String = admin
+        .query_one("SELECT current_schema()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let role = format!("{schema}_accounts");
+    admin
+        .batch_execute(&format!(
+            "CREATE ROLE {role} NOLOGIN; GRANT {role} TO CURRENT_USER; \
+             GRANT USAGE ON SCHEMA {schema} TO {role}; \
+             GRANT SELECT (id, domain_separator, issue_from, issue_until, accept_until) \
+                 ON {schema}.issuer_key TO {role}; \
+             GRANT SELECT, DELETE ON {schema}.credential_issuance TO {role}"
+        ))
+        .await
+        .unwrap();
+    let url = std::env::var("BILLING_TEST_DATABASE_URL").unwrap();
+    let tls = eidola_billing::connection::tls_connector(
+        std::env::var("DATABASE_SSL_CERT").ok().as_deref(),
+    )
+    .unwrap();
+    let mut config = eidola_billing::connection::parse_database_url(&url).unwrap();
+    config.options(format!("-c search_path={schema} -c role={role}"));
+    let accounts = Pool::builder(Manager::new(config, tls))
+        .max_size(2)
+        .build()
+        .unwrap();
+
+    // A retired key and a live one, their issuances interleaved in the heap.
+    let retired: String = admin
+        .query_one(
+            "INSERT INTO issuer_key(id,private_key_enc,public_key,domain_separator,issue_from,issue_until,accept_until) \
+             VALUES(encode(sha256('retired key'::BYTEA),'hex'),'\\x01','retired key'::BYTEA,'test', \
+             now()-interval '9 days',now()-interval '8 days',now()-interval '7 days') RETURNING id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    const PER_KEY: i64 = 300;
+    let seed = |from: i64| {
+        let (admin, account, keys) = (&admin, f.account, [retired.clone(), f.key.clone()]);
+        async move {
+            admin
+                .execute(
+                    "WITH spec AS MATERIALIZED ( \
+                         SELECT key, gen_random_uuid() AS ledger, gen_random_uuid() AS issuance \
+                         FROM generate_series($3::BIGINT, $3 + $4 - 1) AS n, unnest($2::TEXT[]) AS key), \
+                     entries AS ( \
+                         INSERT INTO credit_ledger(id,account_id,delta,reason,credential_key_id,credential_credits) \
+                         SELECT ledger,$1,-1,'credential_issuance',key,1 FROM spec), \
+                     issuances AS ( \
+                         INSERT INTO credential_issuance(account_id,idempotency_key,request_digest,issuer_key_id,credits,issuance_id) \
+                         SELECT $1,sha256(convert_to(issuance::TEXT,'UTF8')),sha256(convert_to(ledger::TEXT,'UTF8')),key,1,issuance FROM spec) \
+                     INSERT INTO credential_issuance_allocation(issuance_id,account_id,issuer_key_id,ledger_entry_id) \
+                     SELECT issuance,$1,key,ledger FROM spec",
+                    &[&account, &keys.to_vec(), &from, &PER_KEY],
+                )
+                .await
+                .unwrap();
+        }
+    };
+    seed(0).await;
+    let count = |key: String| {
+        let admin = &admin;
+        async move {
+            let row = admin
+                .query_one(
+                    "SELECT (SELECT count(*) FROM credential_issuance WHERE issuer_key_id=$1), \
+                            (SELECT count(*) FROM credential_issuance_allocation WHERE issuer_key_id=$1)",
+                    &[&key],
+                )
+                .await
+                .unwrap();
+            (row.get::<_, i64>(0), row.get::<_, i64>(1))
+        }
+    };
+    const RETAIN: Duration = Duration::from_secs(3600);
+    const ONE: NonZeroU32 = NonZeroU32::MIN;
+
+    // While another session holds the lock, neither a batch nor a pass
+    // touches anything.
+    let mut holder = f.pool.get().await.unwrap();
+    let held = holder.transaction().await.unwrap();
+    held.execute(
+        "SELECT pg_advisory_xact_lock(hashtext('eidola-issuance-prune'), \
+         'credential_issuance'::regclass::oid::INTEGER)",
+        &[],
+    )
+    .await
+    .unwrap();
+    let client = accounts.get().await.unwrap();
+    assert_eq!(
+        prune_issuance_batch(&client, RETAIN, 0, ONE).await.unwrap(),
+        PruneBatch::Busy
+    );
+    assert_eq!(
+        prune_retired_issuances(&accounts, RETAIN, ONE, Duration::ZERO)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(count(retired.clone()).await, (PER_KEY, PER_KEY));
+    held.rollback().await.unwrap();
+
+    // One block at a time: every batch prunes only part of the retired
+    // cohort, and the pass ends once it reaches the end of the table.
+    let mut batches = Vec::new();
+    let mut from_block = 0;
+    loop {
+        match prune_issuance_batch(&client, RETAIN, from_block, ONE)
+            .await
+            .unwrap()
+        {
+            PruneBatch::Busy => panic!("nothing else holds the lock"),
+            PruneBatch::Pruned { pruned, next_block } => {
+                batches.push(pruned);
+                match next_block {
+                    Some(next) => {
+                        assert_eq!(next, from_block + 1);
+                        from_block = next;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+    assert!(batches.len() > 1);
+    assert!(batches.iter().all(|&pruned| pruned < PER_KEY));
+    assert_eq!(batches.iter().sum::<i64>(), PER_KEY);
+    assert_eq!(count(retired.clone()).await, (0, 0));
+    assert_eq!(count(f.key.clone()).await, (PER_KEY, PER_KEY));
+
+    // A pass that meets the lock after its first batch waits and carries on
+    // from where it was.
+    seed(PER_KEY).await;
+    let pass = tokio::spawn({
+        let accounts = accounts.clone();
+        async move { prune_retired_issuances(&accounts, RETAIN, ONE, Duration::from_millis(200)).await }
+    });
+    let contend = async {
+        while count(retired.clone()).await.0 == PER_KEY {
+            if pass.is_finished() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let held = holder.transaction().await.unwrap();
+        held.execute(
+            "SELECT pg_advisory_xact_lock(hashtext('eidola-issuance-prune'), \
+             'credential_issuance'::regclass::oid::INTEGER)",
+            &[],
+        )
+        .await
+        .unwrap();
+        let remaining = count(retired.clone()).await;
+        assert!(remaining.0 > 0, "the lock was taken before the pass ended");
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(count(retired.clone()).await, remaining);
+        assert!(!pass.is_finished(), "a pass waits out a busy batch");
+        held.rollback().await.unwrap();
+    };
+    contend.await;
+    assert_eq!(pass.await.unwrap().unwrap(), PER_KEY);
+    assert_eq!(count(retired.clone()).await, (0, 0));
+    assert_eq!(count(f.key.clone()).await, (2 * PER_KEY, 2 * PER_KEY));
+
+    // With nothing left to prune, a pass ends at its first batch.
+    assert_eq!(
+        prune_issuance_batch(&client, RETAIN, 0, ONE).await.unwrap(),
+        PruneBatch::Pruned {
+            pruned: 0,
+            next_block: None
+        }
+    );
+    drop(client);
+    drop(holder);
+    accounts.close();
+    admin
+        .batch_execute(&format!(
+            "REVOKE ALL ON ALL TABLES IN SCHEMA {schema} FROM {role}; \
+             REVOKE USAGE ON SCHEMA {schema} FROM {role}; DROP ROLE {role}"
+        ))
+        .await
+        .unwrap();
 }

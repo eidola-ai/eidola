@@ -11,3 +11,8 @@
 
 /// The whole schema, for a fresh database.
 pub const SCHEMA: &str = include_str!("../schema.sql");
+
+/// The schema exactly as v0.1.0 released it (`migrations/0000_v0.1.0.sql`,
+/// frozen). Tests hold the queries that replace its functions to the
+/// functions' own text here, which outlives their removal from [`SCHEMA`].
+pub const ANCHOR: &str = include_str!("../migrations/0000_v0.1.0.sql");

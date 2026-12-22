@@ -475,6 +475,15 @@ async fn issue(
 const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 const PRUNE_JITTER_SECS: u64 = 300;
 
+/// Heap blocks one pruning batch walks: about 2.4 MiB of the issuance table,
+/// so one batch's transaction, and the WAL it writes, stay small however
+/// large the cohort a key retires with. Each issuance deleted takes its
+/// allocations with it, so a block costs several times a nullifier block.
+const PRUNE_BATCH_BLOCKS: std::num::NonZeroU32 = std::num::NonZeroU32::new(300).unwrap();
+
+/// Pause between pruning batches, spreading a pass's writes out.
+const PRUNE_BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// The retention past a key's `accept_until` stored issuances are kept for:
 /// the deadline the gateway prunes the key's nullifiers on.
 pub const RETENTION_PAST_ACCEPT: std::time::Duration =
@@ -489,7 +498,14 @@ pub fn spawn_issuance_pruning(pool: deadpool_postgres::Pool) {
         loop {
             let jitter = rand_core::OsRng.next_u64() % PRUNE_JITTER_SECS;
             tokio::time::sleep(PRUNE_INTERVAL + std::time::Duration::from_secs(jitter)).await;
-            match db::prune_expired_issuances(&pool, RETENTION_PAST_ACCEPT).await {
+            match db::prune_expired_issuances(
+                &pool,
+                RETENTION_PAST_ACCEPT,
+                PRUNE_BATCH_BLOCKS,
+                PRUNE_BATCH_PAUSE,
+            )
+            .await
+            {
                 Ok(0) => {}
                 Ok(n) => tracing::info!("pruned {n} stored issuance(s) of retired issuer keys"),
                 Err(e) => tracing::warn!("issuance pruning failed: {e}"),

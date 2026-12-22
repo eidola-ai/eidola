@@ -218,14 +218,9 @@ impl Fixture {
     }
 
     async fn balance(&self) -> i64 {
-        self.pool
-            .get()
+        eidola_billing::balance::available_balance(&self.pool.get().await.unwrap(), self.account)
             .await
             .unwrap()
-            .query_one("SELECT available_balance($1)", &[&self.account])
-            .await
-            .unwrap()
-            .get(0)
     }
 
     async fn close(self) {

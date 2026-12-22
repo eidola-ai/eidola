@@ -313,22 +313,7 @@ pub async fn get_accepted_versions(
 
 // --- Credential issuance ---
 
-pub use eidola_billing::issuance::{IssuanceRecord, StoredIssuance};
-
-/// What [`resolve_issuance_key`] found: the stored issuance under the
-/// idempotency key, or where the named key stands by the database clock.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum IssuanceKeyState {
-    /// An earlier attempt under this idempotency key was debited.
-    Stored(StoredIssuance),
-    /// Nothing is stored and the named key has stopped issuing (or is
-    /// unknown), so nothing can ever be debited under this idempotency key.
-    Retired,
-    /// Nothing is stored and the named key does not issue yet.
-    Pending,
-    /// Nothing is stored and the named key is the one issuing now.
-    Issuing,
-}
+pub use eidola_billing::issuance::{IssuanceKeyState, IssuanceRecord, StoredIssuance};
 
 /// The issuance stored under `(account_id, idempotency_key)`, if any. A
 /// lock-free read, used only to answer a retry early; the decision that
@@ -362,7 +347,8 @@ pub async fn find_credential_issuance(
 /// Where an issuance stands before anything is decided on its behalf: under
 /// the account lock [`record_credential_issuance`] takes, on the same
 /// database clock, so a refusal is ordered against every attempt under the
-/// idempotency key still in flight.
+/// idempotency key still in flight
+/// (`eidola_billing::issuance::resolve_issuance_key`).
 pub async fn resolve_issuance_key(
     client: &Object,
     account_id: Uuid,
@@ -375,25 +361,15 @@ pub async fn resolve_issuance_key(
             otel.status_code = tracing::field::Empty
         ),
         async {
-            let row = client
-                .query_one(
-                    "SELECT outcome, request_digest, issuer_key_id, credits, issuance_id \
-                     FROM resolve_issuance_key($1, $2, $3)",
-                    &[&account_id, &idempotency_key, &issuer_key_id],
-                )
-                .await
-                .map_err(failed("credential issuance key check"))?;
-            let outcome: String = row.get("outcome");
-            Ok(match outcome.as_str() {
-                "stored" => IssuanceKeyState::Stored(StoredIssuance::from_row(&row)),
-                "retired" => IssuanceKeyState::Retired,
-                "pending" => IssuanceKeyState::Pending,
-                "issuing" => IssuanceKeyState::Issuing,
-                other => {
-                    return Err(ServerError::Internal(format!(
-                        "unexpected issuance key outcome {other:?}"
-                    )));
-                }
+            eidola_billing::issuance::resolve_issuance_key(
+                client,
+                account_id,
+                idempotency_key,
+                issuer_key_id,
+            )
+            .await
+            .map_err(|e| {
+                ServerError::Internal(format!("credential issuance key check failed: {e}"))
             })
         },
     )
@@ -457,53 +433,23 @@ pub async fn issuer_key_domain_separator(
     .await
 }
 
-/// Delete the stored issuances of every key retired at least
-/// `retain_past_accept` ago: the deadline the gateway prunes nullifiers on.
+/// Prune the stored issuances of every key retired at least
+/// `retain_past_accept` ago, the deadline the gateway prunes nullifiers on, in
+/// batches of `blocks` heap blocks with `pause` between them
+/// (`eidola_billing::issuance::prune_retired_issuances`). Returns how many
+/// were pruned.
 pub async fn prune_expired_issuances(
     pool: &Pool,
     retain_past_accept: std::time::Duration,
+    blocks: std::num::NonZeroU32,
+    pause: std::time::Duration,
 ) -> Result<i64, ServerError> {
-    in_span(
-        tracing::info_span!(
-            "db.prune_expired_issuances",
-            otel.status_code = tracing::field::Empty
-        ),
-        async {
-            let retain_secs = retain_past_accept.as_secs_f64();
-            Ok(checkout(pool)
-                .await?
-                .query_one(
-                    "SELECT prune_expired_issuances(make_interval(secs => $1)) AS pruned",
-                    &[&retain_secs],
-                )
-                .await
-                .map_err(failed("prune_expired_issuances"))?
-                .get("pruned"))
-        },
-    )
-    .await
+    eidola_billing::issuance::prune_retired_issuances(pool, retain_past_accept, blocks, pause)
+        .await
+        .map_err(|e| ServerError::Internal(format!("issuance pruning failed: {e}")))
 }
 
 // --- Balances and ledger ---
-
-/// An account's available balance: its unexpired credits, read as two
-/// index ranges over `idx_ledger_account_lots` so expired history is never
-/// read. Cash debt from lost disputes is money in its original currency,
-/// never an at-par overdraft, so its credit equivalent is shown only when no
-/// positive credits remain.
-const AVAILABLE_BALANCE: &str = "\
-WITH balance AS (
-    SELECT COALESCE(SUM(delta), 0)::BIGINT AS credits
-    FROM (SELECT delta FROM credit_ledger WHERE account_id = $1 AND expires_at > now()
-          UNION ALL
-          SELECT delta FROM credit_ledger WHERE account_id = $1 AND expires_at IS NULL) live
-), debt AS (
-    SELECT COALESCE(SUM(CEIL(d.debt_minor * p.credits / NULLIF(p.paid_minor, 0))), 0)::BIGINT AS credits
-    FROM billing_dispute d JOIN billing_purchase p ON p.id = d.purchase_id
-    WHERE p.account_id = $1
-) SELECT CASE WHEN balance.credits > 0 THEN balance.credits
-              ELSE balance.credits - debt.credits END AS balance
-FROM balance, debt";
 
 /// Current balance, including the shared billing ledger's outstanding debt.
 pub async fn get_available_balance(pool: &Pool, account_id: Uuid) -> Result<i64, ServerError> {
@@ -515,7 +461,7 @@ pub async fn get_available_balance(pool: &Pool, account_id: Uuid) -> Result<i64,
         async {
             Ok(checkout(pool)
                 .await?
-                .query_one(AVAILABLE_BALANCE, &[&account_id])
+                .query_one(eidola_billing::balance::AVAILABLE_BALANCE, &[&account_id])
                 .await
                 .map_err(failed("balance query"))?
                 .get("balance"))
