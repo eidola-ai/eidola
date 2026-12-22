@@ -260,7 +260,7 @@ impl BackendsSettingsView {
                         .child(crate::participants::load_error_panel(
                             "settings/backends/local/retry",
                             msg::backends_local_load_failed(cx),
-                            &error.to_string(),
+                            &crate::error_copy::text(error, cx),
                             msg::backends_retry(cx),
                             cx,
                             cx.listener(|this, _, window, cx| this.retry_local_state(window, cx)),
@@ -795,7 +795,10 @@ impl BackendsSettingsView {
                     .min_w_0()
                     .text_sm()
                     .text_color(theme.danger)
-                    .child(msg::backends_local_detect_failed(cx, error.to_string())),
+                    .child(msg::backends_local_detect_failed(
+                        cx,
+                        crate::error_copy::text(error, cx).to_string(),
+                    )),
             )
             .child(
                 quiet_verb("models-find-retry", msg::backends_retry(cx), cx)

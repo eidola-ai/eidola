@@ -67,6 +67,7 @@ use gpui_component::{
 use gpui_markdown_editor::MarkdownEditorState;
 
 use crate::actions::CloseWindow;
+use crate::network_copy::Voice;
 use crate::plans;
 use crate::space_view::TITLE_BAR_RESERVE;
 use crate::space_view::nav::{ease_out_cubic, proximity_snap_target, snap_duration};
@@ -382,7 +383,11 @@ impl OnboardingView {
     /// locale.
     #[doc(hidden)]
     pub fn checkout_message_for_test(&self, cx: &App) -> Option<SharedString> {
-        Some(checkout_error_copy(self.checkout_error.as_ref()?, cx))
+        Some(checkout_error_copy(
+            self.checkout_error.as_ref()?,
+            Voice::Active,
+            cx,
+        ))
     }
 
     /// What the reader is told about a refused account creation, in the active
@@ -1241,11 +1246,8 @@ impl OnboardingView {
 ///
 /// The server collapses "no such account" and "wrong secret" into one `401`
 /// (so the endpoint cannot be used to discover which account ids exist), so
-/// those are indistinguishable here and share one message. Everything else
-/// surfaces the typed error's own text, which is written for a log and is
-/// English in every locale — the same accepted residual `SpaceView::error_copy`
-/// carries, and for the same reason: app-core is locale-free, and inventing a
-/// sentence per variant is a decision this surface does not get to make alone.
+/// those are indistinguishable here and share one message. Everything else is
+/// worded by the shared copy ([`crate::error_copy`]).
 pub(crate) fn verify_error_copy(failure: &VerifyFailure, cx: &App) -> SharedString {
     match failure {
         VerifyFailure::MissingCredentials => {
@@ -1254,29 +1256,20 @@ pub(crate) fn verify_error_copy(failure: &VerifyFailure, cx: &App) -> SharedStri
         VerifyFailure::Refused(AppError::Server {
             status: 401 | 403, ..
         }) => crate::i18n::msg::onboarding_verify_unverifiable(cx),
-        // A transport's refusal has words of its own (`network_copy`): the
-        // account calls go over Tor or the SOCKS pool when the Eidola service
-        // is set to.
-        VerifyFailure::Refused(other) => {
-            crate::network_copy::error_or_display(other, crate::network_copy::Voice::Active, cx)
-        }
+        VerifyFailure::Refused(other) => crate::error_copy::text(other, cx),
     }
 }
 
-/// What a refused account creation says, in the reader's locale where this
-/// surface has the words. An account the server created but this profile could
-/// not keep gets its own sentence (the rows beneath it hold the credential);
-/// every other refusal is the typed error's own text, the recorded residual at
-/// the app-core boundary.
+/// What a refused account creation says, in the reader's locale. An account the
+/// server created but this profile could not keep gets its own sentence (the
+/// rows beneath it hold the credential); every other refusal is worded by the
+/// shared copy.
 pub(super) fn create_error_copy(error: &AppError, cx: &App) -> String {
     match error {
         AppError::AccountNotSaved { reason, .. } => {
             crate::i18n::msg::onboarding_create_not_saved(cx, reason.as_str()).to_string()
         }
-        other => {
-            crate::network_copy::error_or_display(other, crate::network_copy::Voice::Active, cx)
-                .to_string()
-        }
+        other => crate::error_copy::text(other, cx).to_string(),
     }
 }
 
@@ -1294,15 +1287,18 @@ pub(super) fn create_recovery_file_copy(error: &AppError, cx: &App) -> Option<Sh
     ))
 }
 
-/// Turn a refused checkout into the sentence a reader sees. Same shape, same
-/// residual as [`verify_error_copy`]: the one case this layer has words of its
-/// own for is the stale mint, which is a decision *this* surface made rather
-/// than a failure app-core reported.
-pub(crate) fn checkout_error_copy(failure: &CheckoutFailure, cx: &App) -> SharedString {
+/// Turn a refused checkout, or a refused billing portal, into the sentence a
+/// reader sees. The stale mint has words of its own: it is a decision the
+/// surface made rather than a failure app-core reported.
+pub(crate) fn checkout_error_copy(
+    failure: &CheckoutFailure,
+    voice: Voice,
+    cx: &App,
+) -> SharedString {
     match failure {
-        CheckoutFailure::StaleMint => crate::i18n::msg::onboarding_checkout_stale_mint(cx),
-        CheckoutFailure::Refused(e) => {
-            crate::network_copy::error_or_display(e, crate::network_copy::Voice::Active, cx)
+        CheckoutFailure::StaleMint => {
+            crate::i18n::msg_in::onboarding_checkout_stale_mint(voice.tag(cx))
         }
+        CheckoutFailure::Refused(e) => crate::error_copy::text_as(e, voice, cx),
     }
 }

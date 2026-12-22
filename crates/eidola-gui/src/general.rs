@@ -343,7 +343,9 @@ impl Render for GeneralView {
         let theme = cx.theme();
         let store = self.config.read(cx);
         let state = store.state().cloned();
-        let error = store.error().map(|e| e.to_string());
+        let error = store
+            .error()
+            .map(|e| crate::error_copy::text(e, cx).to_string());
 
         let mut col = v_flex()
             .id("general-pane")

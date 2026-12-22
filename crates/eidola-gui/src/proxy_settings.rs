@@ -29,7 +29,7 @@
 use eidola_app_core::BackendInfo;
 use eidola_app_core::error::AppError;
 use eidola_app_core::proxy::{
-    LocalExposure, ProxyKeyInfo, ProxyRefusal, ProxySettings, parse_bind_address, parse_bind_port,
+    LocalExposure, ProxyKeyInfo, ProxySettings, parse_bind_address, parse_bind_port,
 };
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, Focusable, InteractiveElement,
@@ -48,6 +48,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
+use crate::error_copy;
 use crate::i18n::msg;
 use crate::participants::{ghost_button, ghost_button_labeled, load_error_panel};
 use crate::probe::Probe as _;
@@ -396,7 +397,7 @@ impl ProxySettingsView {
         subject: SharedString,
         cx: &Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        let message = refusal_copy(self.proxy.read(cx).op_error(&op)?, cx);
+        let message = error_copy::text(self.proxy.read(cx).op_error(&op)?, cx);
         let theme = cx.theme();
         let band = format!("{probe_base}/error");
         let dismiss = format!("{band}/dismiss");
@@ -448,7 +449,7 @@ impl Render for ProxySettingsView {
         let store = self.proxy.read(cx);
         let settings = store.settings().clone();
         // Words chosen here, from the typed values the store holds — never a
-        // sentence cached there (see `refusal_copy`). Each control's own
+        // sentence cached there (see [`error_copy`]). Each control's own
         // refusal is read where that control is drawn (`refusal_band`).
         let listen_error = store.listen_error().map(|f| listen_copy(&f, cx));
         let address = store.address().map(|a| a.to_string());
@@ -490,7 +491,7 @@ impl Render for ProxySettingsView {
                     .child(load_error_panel(
                         "settings/proxy/retry",
                         msg::proxy_failed(cx),
-                        &error.to_string(),
+                        &error_copy::text(error, cx),
                         msg::proxy_retry(cx),
                         cx,
                         cx.listener(|this, _, window, cx| this.refresh(RETRY_SLOT, window, cx)),
@@ -631,7 +632,7 @@ impl Render for ProxySettingsView {
                         .child(load_error_panel(
                             "settings/proxy/backends/retry",
                             msg::proxy_backends_failed(cx),
-                            &error.to_string(),
+                            &error_copy::text(error, cx),
                             msg::proxy_retry(cx),
                             cx,
                             cx.listener(|this, _, window, cx| this.refresh_backends(window, cx)),
@@ -764,7 +765,7 @@ impl Render for ProxySettingsView {
                         .child(load_error_panel(
                             "settings/proxy/keys/retry",
                             msg::proxy_keys_failed(cx),
-                            &error.to_string(),
+                            &error_copy::text(error, cx),
                             msg::proxy_retry(cx),
                             cx,
                             cx.listener(|this, _, window, cx| this.refresh(RETRY_SLOT, window, cx)),
@@ -912,45 +913,20 @@ pub fn binding_text(settings: &ProxySettings) -> SharedString {
     }
 }
 
-/// The pane's sentence for a refused operation, chosen from the typed error
-/// **at render** — so a locale change repaints a refusal already on screen.
-///
-/// Every `ProxyRefusal` has words of its own: those are the refusals this pane
-/// can actually provoke (an address that is not an IP literal, port 0, text
-/// that is no port at all, a key
-/// with no name, a bind the OS refused), and each variant carries what its
-/// sentence needs. **Anything else shows the typed error's own text**, which is
-/// English — stated rather than silent, and for the same reason the startup
-/// alert keeps its body: app-core is locale-free, and a store failure or an
-/// unexpected variant carries no payload a sentence of ours could honestly say
-/// more with.
-pub fn refusal_copy(error: &AppError, cx: &App) -> SharedString {
-    match error {
-        AppError::ProxyRefused { refusal } => match refusal {
-            ProxyRefusal::NotAnAddress { value } => {
-                msg::proxy_error_not_an_address(cx, value.clone())
-            }
-            ProxyRefusal::NoPort => msg::proxy_error_no_port(cx),
-            ProxyRefusal::NotAPort { value } => msg::proxy_error_not_a_port(cx, value.clone()),
-            ProxyRefusal::KeyNeedsName => msg::proxy_error_key_needs_name(cx),
-            ProxyRefusal::CannotListen { address, reason } => {
-                msg::proxy_error_cannot_listen(cx, address.clone(), reason.clone())
-            }
-        },
-        other => SharedString::from(other.to_string()),
-    }
-}
-
 /// The listen band's sentence: a typed refusal reads as itself, the loop
 /// giving up has its own words, and anything else is introduced by the
-/// listen-failed sentence around the error's own text.
+/// listen-failed sentence.
 pub fn listen_copy(failure: &ListenFailure, cx: &App) -> SharedString {
     match failure {
         ListenFailure::StoppedAccepting(reason) => {
             msg::proxy_error_stopped_accepting(cx, reason.clone())
         }
-        ListenFailure::Refused(error @ AppError::ProxyRefused { .. }) => refusal_copy(error, cx),
-        ListenFailure::Refused(other) => msg::proxy_listen_failed(cx, other.to_string()),
+        ListenFailure::Refused(error @ AppError::ProxyRefused { .. }) => {
+            error_copy::text(error, cx)
+        }
+        ListenFailure::Refused(other) => {
+            msg::proxy_listen_failed(cx, error_copy::text(other, cx).to_string())
+        }
     }
 }
 

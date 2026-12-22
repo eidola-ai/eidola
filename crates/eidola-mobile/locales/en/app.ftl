@@ -2,7 +2,7 @@
 
 # Shown while the app opens its profile.
 app-starting = Opening…
-# The profile could not be opened; $reason is the error's own text.
+# The profile could not be opened; $reason is why, in whole sentences.
 app-start-failed = Eidola couldn’t open its data on this device.
 app-start-failed-detail = { $reason }
 

@@ -50,7 +50,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use eidola_app_core::error::{AppError, IssuerKeyRefusal};
+use eidola_app_core::error::AppError;
 use gpui::{
     AnyElement, AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, IntoElement, IsZero, Overflow, ParentElement, Pixels, Render, Role,
@@ -2972,90 +2972,11 @@ fn collect_scrollers(
     }
 }
 
-/// Window-facing copy for a typed submit failure (Phase 1 minimal surface;
-/// onboarding is a later, separate window).
-///
-/// **`SpaceArchived` is the first arm read from the localization resources**,
-/// and it is the pattern the rest of this function is waiting for: match the
-/// typed variant, and answer with a message the reader's locale defines. It
-/// takes `cx` for no other reason.
-///
-/// The two arms above it are English literals and the fallback prints
-/// `AppError`'s own `Display`, which is written for a log rather than for a
-/// reader and is English in every locale. That is a **known, accepted
-/// residual** owned by the localization extraction sweep, not something this
-/// arm is exempt from — app-core ships no user-facing strings by doctrine, so
-/// every one of these belongs here eventually. See the localization section of
-/// this crate's AGENTS.md.
+/// The recovery notice's words for a refused turn: the shared error copy, in
+/// the reader's language ([`crate::error_copy`]), except for one case only
+/// this window can tell apart.
 fn error_copy(e: &AppError, stores: &Stores, cx: &gpui::App) -> String {
     match e {
-        AppError::NoAccount => "No account yet — create one to start a conversation.".to_string(),
-        AppError::InsufficientBalance { .. } => {
-            "Not enough credits to send. Add credits to continue.".to_string()
-        }
-        // Not a balance problem, and the copy must not send the reader to buy
-        // credit that would not help: the request's worst case is past what
-        // this app pays without issuing a credential sized to it, so what
-        // lifts it is a smaller request. No figures.
-        AppError::HoldExceedsDenomination { .. } => {
-            crate::i18n::msg::space_error_hold_exceeds_denomination(cx).to_string()
-        }
-        AppError::SpaceArchived { .. } => crate::i18n::msg::space_error_archived(cx).to_string(),
-        // The account service's terms gate, met at a conversion this request
-        // needed: only the owner can lift it, and the Account pane is where.
-        AppError::TermsAcceptanceRequired { .. } => {
-            crate::i18n::msg::space_error_terms_required(cx).to_string()
-        }
-        AppError::UncachedRetryUnfunded => {
-            crate::i18n::msg::space_error_uncached_retry_unfunded(cx).to_string()
-        }
-        AppError::NotJoined { .. } => crate::i18n::msg::space_error_not_joined(cx).to_string(),
-        // The model this turn would have used has left its backend's catalog.
-        // The variant carries the selection and no sentence, so the copy is
-        // built here — and it names the model, because the reader's only way
-        // out is to change it, and says nothing answered in its place, because
-        // that is the promise the refusal exists to keep.
-        AppError::ModelUnavailable { model } => {
-            crate::i18n::msg::space_error_model_unavailable(cx, model.clone()).to_string()
-        }
-        // Still listed, with nothing serving it now: the same promise, and
-        // waiting is a way out as well as choosing another model.
-        AppError::ModelNotServing { model } => {
-            crate::i18n::msg::space_error_model_not_serving(cx, model.clone()).to_string()
-        }
-        // An on-device model this profile has not added, one whose file went
-        // away, and one whose file changed: each says what is true now and
-        // that nothing was sent.
-        AppError::LocalModelNotDownloaded { model } => {
-            crate::i18n::msg::space_error_local_model_not_added(cx, model.clone()).to_string()
-        }
-        AppError::LocalModelMissing { model, path } => {
-            crate::i18n::msg::space_error_local_model_missing(cx, model.clone(), path.clone())
-                .to_string()
-        }
-        AppError::LocalModelChanged { model, .. } => {
-            crate::i18n::msg::space_error_local_model_changed(cx, model.clone()).to_string()
-        }
-        // The server's issuer key failed a check this client makes for
-        // itself. Worded as what the reader needs: they were protected,
-        // nothing was charged, held credits still work, and (for a second
-        // key) waiting for the next epoch is what clears it.
-        AppError::IssuerKeyRefused { refusal } => match refusal {
-            IssuerKeyRefusal::NotOnCalendar => {
-                crate::i18n::msg::space_error_issuer_key_off_calendar(cx).to_string()
-            }
-            IssuerKeyRefusal::SecondKeyForEpoch { .. } => {
-                crate::i18n::msg::space_error_issuer_key_second_for_epoch(cx).to_string()
-            }
-            IssuerKeyRefusal::OneKeyForSeveralEpochs { .. } => {
-                crate::i18n::msg::space_error_issuer_key_reused(cx).to_string()
-            }
-        },
-        // A direct engine that refused the turn, or whose answer this app
-        // refused: what happened, that nothing was answered, and where in
-        // Settings the reader can act on it.
-        AppError::EngineRefused { .. } => crate::network_copy::engine_space_error_copy(e, true, cx)
-            .unwrap_or_else(|| e.to_string()),
         // A direct engine that is off holds no account or wallet, so the
         // gateway's sentence about them is not its own.
         AppError::BackendDisabled { backend }
@@ -3065,16 +2986,9 @@ fn error_copy(e: &AppError, stores: &Stores, cx: &gpui::App) -> String {
                 .get(backend)
                 .is_some_and(crate::stores::models::is_engine) =>
         {
-            crate::network_copy::engine_space_error_copy(e, true, cx)
-                .unwrap_or_else(|| e.to_string())
+            crate::network_copy::engine_disabled(backend, cx).to_string()
         }
-        // A request its transport could not carry — Tor, the SOCKS pool, or
-        // an external server the chosen transport cannot reach — has words of
-        // its own, shared with every surface that can meet one.
-        other => {
-            crate::network_copy::error_or_display(other, crate::network_copy::Voice::Active, cx)
-                .to_string()
-        }
+        other => crate::error_copy::text(other, cx).to_string(),
     }
 }
 

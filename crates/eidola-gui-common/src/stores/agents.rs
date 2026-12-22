@@ -26,6 +26,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use eidola_app_core::error::AppError;
 use eidola_app_core::{AppCore, GlobalAgentInfo, ParticipantUpdate};
 use gpui::{Context, Task};
 
@@ -55,7 +56,7 @@ pub struct AgentsStore {
     /// The last write error **per agent** — keyed exactly as the slots are,
     /// because a per-row band reading a store-wide slot could not tell "no
     /// refusal" from "another agent's refusal replaced mine".
-    op_errors: HashMap<String, String>,
+    op_errors: HashMap<String, AppError>,
 }
 
 impl AgentsStore {
@@ -98,7 +99,7 @@ impl AgentsStore {
     #[doc(hidden)]
     pub fn set_failed_for_test(&mut self, error: &str) {
         self.agents = Loadable::Failed {
-            error: eidola_app_core::error::AppError::Config {
+            error: AppError::Config {
                 message: error.to_string(),
             },
             prior: None,
@@ -109,14 +110,13 @@ impl AgentsStore {
     /// leaves one — the stub stores have no backend, so this is how a view test
     /// reaches the per-row band (`SpacesStore::settle_for_test`'s reason).
     #[doc(hidden)]
-    pub fn set_op_error_for_test(&mut self, participant_id: &str, message: &str) {
-        self.op_errors
-            .insert(participant_id.to_string(), message.to_string());
+    pub fn set_op_error_for_test(&mut self, participant_id: &str, error: AppError) {
+        self.op_errors.insert(participant_id.to_string(), error);
     }
 
     /// The standing refusal for one agent's last write, if any.
-    pub fn op_error(&self, participant_id: &str) -> Option<&str> {
-        self.op_errors.get(participant_id).map(String::as_str)
+    pub fn op_error(&self, participant_id: &str) -> Option<&AppError> {
+        self.op_errors.get(participant_id)
     }
 
     /// Whether any refusal stands (the pane's cheap "is there a band anywhere"
@@ -217,7 +217,7 @@ impl AgentsStore {
     /// refused.
     fn write_then_settle<F>(&mut self, participant_id: String, cx: &mut Context<Self>, op: F)
     where
-        F: FnOnce(Arc<AppCore>) -> crate::bridge::BoxFuture<Result<(), String>>
+        F: FnOnce(Arc<AppCore>) -> crate::bridge::BoxFuture<Result<(), AppError>>
             + crate::bridge::MaybeSend
             + 'static,
     {
@@ -259,8 +259,8 @@ impl AgentsStore {
                             return;
                         }
                         this.op_tasks.remove(&key);
-                        if let Err(message) = op_result {
-                            this.op_errors.insert(key.clone(), message);
+                        if let Err(error) = op_result {
+                            this.op_errors.insert(key.clone(), error);
                         }
                         if this.op_tasks.is_empty() {
                             this.refresh(cx);
@@ -297,7 +297,6 @@ impl AgentsStore {
                     .await
                 })
                 .await
-                .map_err(|e| e.to_string())
             })
         });
     }
@@ -314,7 +313,6 @@ impl AgentsStore {
                     c.retire_participant(participant_id).await
                 })
                 .await
-                .map_err(|e| e.to_string())
             })
         });
     }

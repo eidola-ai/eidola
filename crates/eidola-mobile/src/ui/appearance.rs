@@ -289,7 +289,10 @@ impl Render for AppearanceView {
         if let Some(error) = &self.error {
             body = body.child(error_note(
                 "appearance/error",
-                msg::appearance_failed(cx, error.to_string()),
+                msg::appearance_failed(
+                    cx,
+                    eidola_gui_common::error_copy::text(error, cx).to_string(),
+                ),
                 cx,
             ));
         }

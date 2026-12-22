@@ -209,11 +209,10 @@ impl Render for WalletView {
         );
         let store = self.wallet.read(cx);
         let busy = store.is_loading(&backend);
-        // A recovery over Tor or the SOCKS pool fails in their terms; the page
-        // is English, so their words are pinned to English with it.
+        // The page is English, so the error's words are pinned to English with
+        // it.
         let error = store.lifecycle(&backend).error().map(|e| {
-            crate::network_copy::error_or_display(e, crate::network_copy::Voice::english(), cx)
-                .to_string()
+            crate::error_copy::text_as(e, crate::network_copy::Voice::english(), cx).to_string()
         });
         let rows = store.lifecycle_rows(&backend).to_vec();
         let any_spending = rows.iter().any(|r| r.state == "spending");

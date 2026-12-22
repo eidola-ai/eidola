@@ -801,8 +801,8 @@ fn refresh_everything(stores: &Stores, cx: &mut App) {
 pub(crate) fn settle_mutation<T>(
     cell: &mut crate::loadable::Loadable<T>,
     list: Result<T, eidola_app_core::error::AppError>,
-    op: Result<(), String>,
-) -> Option<String>
+    op: Result<(), eidola_app_core::error::AppError>,
+) -> Option<eidola_app_core::error::AppError>
 where
     T: Default,
 {
@@ -826,7 +826,7 @@ mod tests {
     fn a_successful_relist_loads_the_cell_and_records_no_error() {
         let mut cell: Loadable<Vec<u8>> = Loadable::NotLoaded.to_loading();
         let recorded = settle_mutation(&mut cell, Ok(vec![1, 2]), Ok(()));
-        assert_eq!(recorded, None);
+        assert!(recorded.is_none());
         assert_eq!(cell.value(), Some(&vec![1, 2]));
         assert!(!cell.is_stale(), "a settled re-list is fresh, not stale");
     }
@@ -836,8 +836,11 @@ mod tests {
         // The partial-failure case the unconditional re-list exists for: the
         // listing must show what was in fact created, beside the error.
         let mut cell: Loadable<Vec<u8>> = Loadable::loaded(vec![1]);
-        let recorded = settle_mutation(&mut cell, Ok(vec![1, 2]), Err("refused".into()));
-        assert_eq!(recorded.as_deref(), Some("refused"));
+        let recorded = settle_mutation(&mut cell, Ok(vec![1, 2]), Err(err("refused")));
+        assert_eq!(
+            recorded.map(|e| e.to_string()),
+            Some(err("refused").to_string())
+        );
         assert_eq!(cell.value(), Some(&vec![1, 2]));
     }
 
@@ -851,13 +854,12 @@ mod tests {
             cell.is_loading(),
             "precondition: the cancelled refresh's cell"
         );
-        let recorded =
-            settle_mutation(&mut cell, Err(err("db read failed")), Err("refused".into()));
+        let recorded = settle_mutation(&mut cell, Err(err("db read failed")), Err(err("refused")));
         assert!(!cell.is_loading(), "the cell must never be left Loading");
         assert!(cell.error().is_some(), "the read failure is visible");
         assert_eq!(
-            recorded.as_deref(),
-            Some("refused"),
+            recorded.map(|e| e.to_string()),
+            Some(err("refused").to_string()),
             "the write's error still wins the op-error slot"
         );
     }
@@ -866,7 +868,7 @@ mod tests {
     fn a_failed_relist_keeps_prior_data_visible() {
         let mut cell: Loadable<Vec<u8>> = Loadable::loaded(vec![7]).to_loading();
         let recorded = settle_mutation(&mut cell, Err(err("db read failed")), Ok(()));
-        assert_eq!(recorded, None);
+        assert!(recorded.is_none());
         assert_eq!(
             cell.value(),
             Some(&vec![7]),

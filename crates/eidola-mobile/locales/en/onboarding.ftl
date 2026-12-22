@@ -191,9 +191,9 @@ onboarding-cta-skip-account = Continue without an account.
 # On the add-credit page: opens the plans.
 onboarding-cta-plans = Choose a plan…
 # A refused creation or check, other than the ones with words of their own;
-# $reason is the error's own text (English).
-onboarding-create-failed = Couldn’t create the account: { $reason }
-onboarding-verify-failed = Couldn’t check that account: { $reason }
+# $reason is why, one or two sentences in the reader's language.
+onboarding-create-failed = Couldn’t create the account. { $reason }
+onboarding-verify-failed = Couldn’t check that account. { $reason }
 
 # Agreeing to the terms again, for an account whose agreement the server does not
 # show as recorded (after a creation, or a checkout refused for it).
@@ -206,6 +206,6 @@ onboarding-cta-record-agreement = Record my agreement.
 onboarding-cta-record-agreement-pending = Recording your agreement…
 onboarding-terms-recorded = Your agreement is recorded.
 onboarding-cta-continue = Continue.
-onboarding-accept-failed = Couldn’t record the agreement: { $reason }
+onboarding-accept-failed = Couldn’t record the agreement. { $reason }
 onboarding-terms-outstanding = The account’s agreement to { $documents } isn’t recorded, so purchases on it will be refused until it is.
-onboarding-terms-unknown = Whether the account’s agreement to the terms was recorded couldn’t be confirmed ({ $reason }), so a purchase may be refused.
+onboarding-terms-unknown = Whether the account’s agreement to the terms was recorded couldn’t be confirmed, so a purchase may be refused. { $reason }

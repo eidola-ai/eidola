@@ -51,7 +51,30 @@ use crate::loadable::Loadable;
 use crate::space::Space;
 use crate::stores::Stores;
 
-/// A refused space operation: the sentence to show, plus the space it was about
+/// Why a window reopened onto a space that was being disposed of has nothing to
+/// show: the whole message of [`SpacesStore::discarded_error`], which
+/// [`is_discarded`] recognizes so it can be said in the reader's language.
+const DISCARDED: &str = "This conversation was empty and untouched, so it was discarded when its \
+                         last window closed.";
+
+/// Whether `error` says a conversation was discarded unused.
+pub(crate) fn is_discarded(error: &AppError) -> bool {
+    matches!(error, AppError::NotConfigured { message } if message == DISCARDED)
+}
+
+/// Which change to the Library was refused, and why. Worded at render, in the
+/// reader's language, by [`crate::error_copy::space_refusal`].
+#[derive(Clone, Debug)]
+pub enum SpaceRefusal {
+    /// A new conversation, blank or from a template, was not created.
+    Create(AppError),
+    Rename(AppError),
+    Archive(AppError),
+    /// The conversation to archive had already left the Library.
+    AlreadyArchived,
+}
+
+/// A refused space operation: the refusal, plus the space it was about
 /// (`None` for a create — there is no space yet).
 ///
 /// The tag is what keeps one honest banner per window from lying: the Library
@@ -61,7 +84,7 @@ use crate::stores::Stores;
 /// space's title field.
 struct SpaceOpError {
     space_id: Option<String>,
-    message: String,
+    refusal: SpaceRefusal,
 }
 
 /// How many standing refusals are kept (see [`SpacesStore::op_errors`]). One per
@@ -242,11 +265,11 @@ impl SpacesStore {
         &mut self,
         space_id: Option<String>,
         listing: Result<Vec<SpaceInfo>, &str>,
-        refusal: Option<&str>,
+        refusal: Option<SpaceRefusal>,
         cx: &mut Context<Self>,
     ) {
         if let Some(refusal) = refusal {
-            self.record_op_error(space_id, refusal.to_string());
+            self.record_op_error(space_id, refusal);
         }
         let list = listing.map_err(|e| eidola_app_core::error::AppError::Internal {
             message: e.to_string(),
@@ -377,7 +400,7 @@ impl SpacesStore {
             .and_then(|weak| weak.upgrade());
         self.record_op_error(
             Some(space_id.to_string()),
-            format!("Couldn't create the space: {error}"),
+            SpaceRefusal::Create(error.clone()),
         );
         if let Some(space) = entity {
             space.update(cx, |space, cx| space.row_is_gone(error, cx));
@@ -490,9 +513,7 @@ impl SpacesStore {
     /// a row for an empty conversation that was already on its way out.
     fn discarded_error() -> AppError {
         AppError::NotConfigured {
-            message: "This conversation was empty and untouched, so it was \
-                      discarded when its last window closed."
-                .into(),
+            message: DISCARDED.into(),
         }
     }
 
@@ -736,19 +757,19 @@ impl SpacesStore {
 
     /// The most recent refusal, whatever it was about — the Library's banner,
     /// which is the window over the whole index.
-    pub fn op_error(&self) -> Option<&str> {
-        self.op_errors.last().map(|e| e.message.as_str())
+    pub fn op_error(&self) -> Option<&SpaceRefusal> {
+        self.op_errors.last().map(|e| &e.refusal)
     }
 
     /// The standing refusal **about `space_id`** — what a per-space surface (the
     /// space inspector) shows, so a rename refused in one space never surfaces
     /// under another space's title field, and never goes unreported because
     /// another space was refused after it.
-    pub fn op_error_for(&self, space_id: &str) -> Option<&str> {
+    pub fn op_error_for(&self, space_id: &str) -> Option<&SpaceRefusal> {
         self.op_errors
             .iter()
             .find(|e| e.space_id.as_deref() == Some(space_id))
-            .map(|e| e.message.as_str())
+            .map(|e| &e.refusal)
     }
 
     /// Dismiss the refusal the Library is showing — **that one**, not all of
@@ -763,9 +784,9 @@ impl SpacesStore {
     /// Record a refusal, replacing any standing one for the same key (a fresh
     /// refusal about a space supersedes that space's stale one) and keeping the
     /// list recency-ordered and bounded.
-    fn record_op_error(&mut self, space_id: Option<String>, message: String) {
+    fn record_op_error(&mut self, space_id: Option<String>, refusal: SpaceRefusal) {
         self.op_errors.retain(|e| e.space_id != space_id);
-        self.op_errors.push(SpaceOpError { space_id, message });
+        self.op_errors.push(SpaceOpError { space_id, refusal });
         if self.op_errors.len() > MAX_STANDING_OP_ERRORS {
             self.op_errors.remove(0);
         }
@@ -835,7 +856,7 @@ impl SpacesStore {
                     }
                     Err(e) => {
                         let _ = this.update(cx, |this, cx| {
-                            this.record_op_error(None, format!("Couldn't create the space: {e}"));
+                            this.record_op_error(None, SpaceRefusal::Create(e));
                             cx.notify();
                         });
                     }
@@ -986,8 +1007,8 @@ impl SpacesStore {
                     // was accepted; a refused one has nothing to say.
                     let accepted = !matches!(op_result, WriteVerdict::Refused(_));
                     let settled = settle_index_mutation(&mut this.index, undo, op_result);
-                    if let Some(message) = settled.message {
-                        this.record_op_error(Some(space_id), message);
+                    if let Some(refusal) = settled.refusal {
+                        this.record_op_error(Some(space_id), refusal);
                     }
                     if let Some(unapplied) = settled.unapplied {
                         this.deferred_undos.push(unapplied);
@@ -1061,7 +1082,7 @@ impl SpacesStore {
                     .await
                     {
                         Ok(()) => WriteVerdict::Applied,
-                        Err(e) => WriteVerdict::Refused(format!("Couldn't rename this space: {e}")),
+                        Err(e) => WriteVerdict::Refused(SpaceRefusal::Rename(e)),
                     }
                 })
             },
@@ -1091,16 +1112,11 @@ impl SpacesStore {
                         // archived, or is not there at all — so the removal was
                         // not this operation's to *claim*, and is right all the
                         // same: the row does not belong in the Library either
-                        // way. Reported, therefore, and not undone. The sentence
+                        // way. Reported, therefore, and not undone. The refusal
                         // says exactly that, and putting the row back
                         // contradicted it (see [`WriteVerdict`]).
-                        Ok(false) => WriteVerdict::AlreadySo(
-                            "Couldn't archive this space — it is no longer in your library."
-                                .to_string(),
-                        ),
-                        Err(e) => {
-                            WriteVerdict::Refused(format!("Couldn't archive this space: {e}"))
-                        }
+                        Ok(false) => WriteVerdict::AlreadySo(SpaceRefusal::AlreadyArchived),
+                        Err(e) => WriteVerdict::Refused(SpaceRefusal::Archive(e)),
                     }
                 })
             },
@@ -1390,10 +1406,10 @@ enum WriteVerdict {
     /// The write changed nothing because the world already agreed with the
     /// edit. The edit stands — but the reader asked for something this
     /// operation did not do, so it is still told.
-    AlreadySo(String),
+    AlreadySo(SpaceRefusal),
     /// The write was refused. The edit was a promise this operation cannot
     /// keep, so it takes it back and says why.
-    Refused(String),
+    Refused(SpaceRefusal),
 }
 
 /// Settle an index mutation: the write's outcome, the re-list's outcome, the
@@ -1449,11 +1465,11 @@ fn settle_index_mutation(
         WriteVerdict::Applied => Settled::default(),
         // The edit was right and stays; only the report is owed. See
         // [`WriteVerdict`] for why this is not an undo.
-        WriteVerdict::AlreadySo(message) => Settled {
-            message: Some(message),
+        WriteVerdict::AlreadySo(refusal) => Settled {
+            refusal: Some(refusal),
             unapplied: None,
         },
-        WriteVerdict::Refused(message) => {
+        WriteVerdict::Refused(refusal) => {
             // Only where a value is present to be wrong: a cell holding no rows
             // is showing no optimistic edit either.
             let landed = match index.value_mut() {
@@ -1461,7 +1477,7 @@ fn settle_index_mutation(
                 None => true,
             };
             Settled {
-                message: Some(message),
+                refusal: Some(refusal),
                 unapplied: (!landed).then_some(undo),
             }
         }
@@ -1473,14 +1489,34 @@ fn settle_index_mutation(
 /// [`UndoEdit`]). Both are optional and independent of each other.
 #[derive(Default)]
 struct Settled {
-    message: Option<String>,
+    refusal: Option<SpaceRefusal>,
     unapplied: Option<UndoEdit>,
 }
 #[cfg(test)]
 mod tests {
-    use super::{Optimism, RedoEdit, SpaceInfo, UndoEdit, WriteVerdict, settle_index_mutation};
+    use super::{
+        Optimism, RedoEdit, SpaceInfo, SpaceRefusal, UndoEdit, WriteVerdict, settle_index_mutation,
+    };
     use crate::loadable::Loadable;
     use eidola_app_core::error::AppError;
+
+    /// Why a write was refused, where the reason does not matter to the test.
+    fn refused() -> SpaceRefusal {
+        SpaceRefusal::Rename(AppError::Internal {
+            message: "refused".into(),
+        })
+    }
+
+    #[test]
+    fn a_discarded_conversation_is_told_in_the_readers_language() {
+        let error = super::SpacesStore::discarded_error();
+        let english = crate::error_copy::parts_in(&error, "en");
+        assert_eq!(english.sentence, super::DISCARDED);
+        assert!(english.detail.is_none());
+        let french = crate::error_copy::parts_in(&error, "fr");
+        assert_ne!(french.sentence, english.sentence);
+        assert!(french.detail.is_none());
+    }
 
     /// A listing row. `at` is `last_activity_at`, the key `list_spaces` orders
     /// by (descending) — the fixtures carry real ones because the archive undo
@@ -1596,7 +1632,7 @@ mod tests {
 
         // …and the inverse takes all of them back, in the quadrant where
         // nothing else can: refused write, failed re-list.
-        settle_index_mutation(&mut cell, undo, WriteVerdict::Refused("refused".into()));
+        settle_index_mutation(&mut cell, undo, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Err(read_err()));
         assert_eq!(
             titles(&cell),
@@ -1644,8 +1680,8 @@ mod tests {
             } else {
                 (undo_rename, undo_archive)
             };
-            settle_index_mutation(&mut cell, first, WriteVerdict::Refused("refused".into()));
-            settle_index_mutation(&mut cell, second, WriteVerdict::Refused("refused".into()));
+            settle_index_mutation(&mut cell, first, WriteVerdict::Refused(refused()));
+            settle_index_mutation(&mut cell, second, WriteVerdict::Refused(refused()));
             resolving_read(&mut cell, Err(read_err()));
 
             assert_eq!(
@@ -1698,7 +1734,7 @@ mod tests {
 
         // …and a refusal puts every one of them back where the listing's order
         // seats it.
-        settle_index_mutation(&mut cell, undo, WriteVerdict::Refused("refused".into()));
+        settle_index_mutation(&mut cell, undo, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Err(read_err()));
         assert_eq!(
             titles(&cell),
@@ -1753,16 +1789,8 @@ mod tests {
         let undo_archive = archive(&mut cell, "s2");
         assert_eq!(titles(&cell), vec!["Nile".to_string()]);
 
-        settle_index_mutation(
-            &mut cell,
-            undo_rename,
-            WriteVerdict::Refused("refused".into()),
-        );
-        settle_index_mutation(
-            &mut cell,
-            undo_archive,
-            WriteVerdict::Refused("refused".into()),
-        );
+        settle_index_mutation(&mut cell, undo_rename, WriteVerdict::Refused(refused()));
+        settle_index_mutation(&mut cell, undo_archive, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Err(read_err()));
         assert_eq!(
             titles(&cell),
@@ -1811,11 +1839,7 @@ mod tests {
 
             // The parent's transaction commits and closes both rows; the
             // child's then finds nothing left to close.
-            let already = || {
-                WriteVerdict::AlreadySo(
-                    "Couldn't archive this space — it is no longer in your library.".to_string(),
-                )
-            };
+            let already = || WriteVerdict::AlreadySo(SpaceRefusal::AlreadyArchived);
             let (first, first_verdict, second, second_verdict) = if child_settles_first {
                 (undo_child, already(), undo_parent, WriteVerdict::Applied)
             } else {
@@ -1832,7 +1856,7 @@ mod tests {
                  (child first: {child_settles_first})"
             );
             assert!(
-                a.message.is_some() || b.message.is_some(),
+                a.refusal.is_some() || b.refusal.is_some(),
                 "and the reader is still told the archive was not this operation's"
             );
         }
@@ -1851,11 +1875,7 @@ mod tests {
             },
         ]);
         let undo = archive(&mut cell, "s1");
-        settle_index_mutation(
-            &mut cell,
-            undo,
-            WriteVerdict::Refused("Couldn't archive this space: disk on fire".into()),
-        );
+        settle_index_mutation(&mut cell, undo, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Err(read_err()));
         assert_eq!(
             titles(&cell),
@@ -1917,8 +1937,7 @@ mod tests {
 
             let mut owed: Vec<UndoEdit> = Vec::new();
             let settle = |cell: &mut Loadable<Vec<SpaceInfo>>, undo, owed: &mut Vec<UndoEdit>| {
-                let settled =
-                    settle_index_mutation(cell, undo, WriteVerdict::Refused("refused".into()));
+                let settled = settle_index_mutation(cell, undo, WriteVerdict::Refused(refused()));
                 if let Some(unapplied) = settled.unapplied {
                     owed.push(unapplied);
                 }
@@ -1968,11 +1987,8 @@ mod tests {
         let undo_archive = archive(&mut cell, "s1");
 
         let mut owed: Vec<UndoEdit> = Vec::new();
-        let settled = settle_index_mutation(
-            &mut cell,
-            undo_rename,
-            WriteVerdict::Refused("refused".into()),
-        );
+        let settled =
+            settle_index_mutation(&mut cell, undo_rename, WriteVerdict::Refused(refused()));
         if let Some(unapplied) = settled.unapplied {
             owed.push(unapplied);
         }
@@ -2028,14 +2044,14 @@ mod tests {
                         redos.push(owed);
                     }
                 };
-            let settle_archive =
-                |cell: &mut Loadable<Vec<SpaceInfo>>, undo, undos: &mut Vec<UndoEdit>| {
-                    let settled =
-                        settle_index_mutation(cell, undo, WriteVerdict::Refused("refused".into()));
-                    if let Some(unapplied) = settled.unapplied {
-                        undos.push(unapplied);
-                    }
-                };
+            let settle_archive = |cell: &mut Loadable<Vec<SpaceInfo>>,
+                                  undo,
+                                  undos: &mut Vec<UndoEdit>| {
+                let settled = settle_index_mutation(cell, undo, WriteVerdict::Refused(refused()));
+                if let Some(unapplied) = settled.unapplied {
+                    undos.push(unapplied);
+                }
+            };
             if rename_settles_first {
                 settle_rename(&mut cell, renamed, &mut redos);
                 settle_archive(&mut cell, undo_archive, &mut undos);
@@ -2072,18 +2088,12 @@ mod tests {
         ]);
         let undo_archive = archive(&mut cell, "s1");
         let renamed = rename_op(&mut cell, "s2", "Soundings");
-        let settled = settle_index_mutation(
-            &mut cell,
-            renamed.undo,
-            WriteVerdict::Refused("refused".into()),
-        );
-        assert!(settled.message.is_some());
+        let settled =
+            settle_index_mutation(&mut cell, renamed.undo, WriteVerdict::Refused(refused()));
+        assert!(settled.refusal.is_some());
         // The write was refused, so its owed edit is not carried at all.
-        let settled = settle_index_mutation(
-            &mut cell,
-            undo_archive,
-            WriteVerdict::Refused("refused".into()),
-        );
+        let settled =
+            settle_index_mutation(&mut cell, undo_archive, WriteVerdict::Refused(refused()));
         assert!(settled.unapplied.is_none());
         finish_batch(&mut cell, Vec::new(), Vec::new());
         resolving_read(&mut cell, Err(read_err()));
@@ -2117,11 +2127,8 @@ mod tests {
         let settled = settle_index_mutation(&mut cell, child.undo, WriteVerdict::Applied);
         assert!(settled.unapplied.is_none());
         let redos: Vec<RedoEdit> = child.owed.into_iter().collect();
-        let settled = settle_index_mutation(
-            &mut cell,
-            undo_ancestor,
-            WriteVerdict::Refused("refused".into()),
-        );
+        let settled =
+            settle_index_mutation(&mut cell, undo_ancestor, WriteVerdict::Refused(refused()));
         assert!(settled.unapplied.is_none());
 
         finish_batch(&mut cell, Vec::new(), redos);
@@ -2143,11 +2150,7 @@ mod tests {
     fn a_refused_write_whose_read_also_fails_shows_the_pre_edit_rows() {
         let mut cell = Loadable::loaded(vec![row("s1", "Tides")]);
         let undo = rename(&mut cell, "s1", "Nile");
-        let recorded = settle_index_mutation(
-            &mut cell,
-            undo,
-            WriteVerdict::Refused("Couldn't rename this space: space not found: s1".into()),
-        );
+        let recorded = settle_index_mutation(&mut cell, undo, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Err(read_err()));
         assert_eq!(
             titles(&cell),
@@ -2159,7 +2162,7 @@ mod tests {
             "the read's failure still resolves the cell"
         );
         assert!(
-            recorded.message.is_some(),
+            recorded.refusal.is_some(),
             "and the write's refusal still gets reported"
         );
     }
@@ -2173,7 +2176,7 @@ mod tests {
             row_at("s2", "Bergamot", 200),
         ]);
         let undo = archive(&mut cell, "s1");
-        settle_index_mutation(&mut cell, undo, WriteVerdict::Refused("refused".into()));
+        settle_index_mutation(&mut cell, undo, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Err(read_err()));
         assert_eq!(
             titles(&cell),
@@ -2202,8 +2205,8 @@ mod tests {
         let undo_b = archive(&mut cell, "b");
         assert_eq!(titles(&cell), vec!["C".to_string()], "both rows are gone");
 
-        settle_index_mutation(&mut cell, undo_a, WriteVerdict::Refused("refused".into()));
-        settle_index_mutation(&mut cell, undo_b, WriteVerdict::Refused("refused".into()));
+        settle_index_mutation(&mut cell, undo_a, WriteVerdict::Refused(refused()));
+        settle_index_mutation(&mut cell, undo_b, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Err(read_err()));
         assert_eq!(
             titles(&cell),
@@ -2224,8 +2227,8 @@ mod tests {
         let undo_a = archive(&mut cell, "a");
         let undo_b = archive(&mut cell, "b");
 
-        settle_index_mutation(&mut cell, undo_b, WriteVerdict::Refused("refused".into()));
-        settle_index_mutation(&mut cell, undo_a, WriteVerdict::Refused("refused".into()));
+        settle_index_mutation(&mut cell, undo_b, WriteVerdict::Refused(refused()));
+        settle_index_mutation(&mut cell, undo_a, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Err(read_err()));
         assert_eq!(
             titles(&cell),
@@ -2247,8 +2250,8 @@ mod tests {
         let undo_a = archive(&mut cell, "a");
         let undo_b = rename(&mut cell, "b", "Bergamot");
 
-        settle_index_mutation(&mut cell, undo_b, WriteVerdict::Refused("refused".into()));
-        settle_index_mutation(&mut cell, undo_a, WriteVerdict::Refused("refused".into()));
+        settle_index_mutation(&mut cell, undo_b, WriteVerdict::Refused(refused()));
+        settle_index_mutation(&mut cell, undo_a, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Err(read_err()));
         assert_eq!(
             titles(&cell),
@@ -2264,7 +2267,7 @@ mod tests {
     fn the_resolving_read_supersedes_the_undo() {
         let mut cell = Loadable::loaded(vec![row("s1", "Tides")]);
         let undo = rename(&mut cell, "s1", "Nile");
-        settle_index_mutation(&mut cell, undo, WriteVerdict::Refused("refused".into()));
+        settle_index_mutation(&mut cell, undo, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Ok(vec![row("s1", "Renamed in another window")]));
         assert_eq!(
             titles(&cell),
@@ -2287,7 +2290,7 @@ mod tests {
             vec!["Nile".to_string()],
             "the rename persisted — showing it is the truth, not optimism"
         );
-        assert_eq!(recorded.message, None);
+        assert!(recorded.refusal.is_none());
     }
 
     // -- Sibling mutations over the one shared cell --------------------------
@@ -2332,7 +2335,7 @@ mod tests {
         let undo_a = rename(&mut cell, "a", "Anemone");
         let undo_b = rename(&mut cell, "b", "Bergamot");
 
-        settle_index_mutation(&mut cell, undo_a, WriteVerdict::Refused("refused".into()));
+        settle_index_mutation(&mut cell, undo_a, WriteVerdict::Refused(refused()));
         assert_eq!(
             titles(&cell),
             vec!["A".to_string(), "Bergamot".to_string()],
@@ -2358,8 +2361,8 @@ mod tests {
         let undo_a = rename(&mut cell, "a", "Anemone");
         let undo_b = rename(&mut cell, "b", "Bergamot");
 
-        settle_index_mutation(&mut cell, undo_a, WriteVerdict::Refused("refused".into()));
-        settle_index_mutation(&mut cell, undo_b, WriteVerdict::Refused("refused".into()));
+        settle_index_mutation(&mut cell, undo_a, WriteVerdict::Refused(refused()));
+        settle_index_mutation(&mut cell, undo_b, WriteVerdict::Refused(refused()));
         resolving_read(&mut cell, Err(read_err()));
         assert_eq!(
             titles(&cell),
@@ -2375,8 +2378,7 @@ mod tests {
     fn every_settle_reports_its_refusal() {
         let mut cell = Loadable::loaded(vec![row("s1", "Tides")]);
         let undo = rename(&mut cell, "s1", "Nile");
-        let recorded =
-            settle_index_mutation(&mut cell, undo, WriteVerdict::Refused("refused".into()));
-        assert_eq!(recorded.message.as_deref(), Some("refused"));
+        let recorded = settle_index_mutation(&mut cell, undo, WriteVerdict::Refused(refused()));
+        assert!(matches!(recorded.refusal, Some(SpaceRefusal::Rename(_))));
     }
 }

@@ -22,7 +22,7 @@ updates-install-note = 安裝會下載更新，根據已簽署的發布逐一核
 updates-install = 安裝更新
 updates-installing = 正在下載並核對…
 updates-restarting = 正在以 v{ $version } 重新啟動…
-updates-install-failed = 到 v{ $version } 的更新未安裝：{ $reason }。沒有任何改變。
+updates-install-failed = 到 v{ $version } 的更新未安裝。沒有任何改變。{ $reason }
 updates-claims-changed = 發布 v{ $version } 已通過驗證——但其聲明發生了變化。
 updates-claims-changed-note = 該發布的簽署是真實的，但它所證明的內容與本應用程式的預期不同。除非你接受這一變化，否則不會將其視為更新。
 updates-claims-matching = 清單中 { $total } 項預期聲明有 { $matching } 項一致。
@@ -47,7 +47,7 @@ updates-report-failed = 無法讀取外殼的套件狀態：{ $reason }
 updates-revert = 回到內建版本
 updates-revert-note = 應用程式隨時可以回到其內建的版本，並以該版本重新啟動。
 updates-reverting = 正在回復…
-updates-revert-failed = 無法回復：{ $reason }
+updates-revert-failed = 無法回復。{ $reason }
 
 # Every verified intermediate release is listed, oldest first.
 updates-skipped-versions = 已驗證並略過的版本：{ $versions }
