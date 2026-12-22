@@ -1547,7 +1547,7 @@ fn terms_notice(
                         gpui::Role::Button,
                         consent.clone(),
                     )
-                    .when(accepting, |el| el.tab_stop(false))
+                    .probe_disabled(accepting)
                     .when(!accepting, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
                             let presented = presented.clone();

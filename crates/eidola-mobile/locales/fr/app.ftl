@@ -8,7 +8,6 @@ nav-copy-label = Copier { $label }
 app-confirm-failed = Le shell autour de cette application n’a pas confirmé cette version : rien de ce que vous feriez maintenant ne serait conservé. { $reason }
 nav-copied = Copié
 nav-labelled = { $label } : { $value }
-nav-unavailable = Indisponible pour l’instant
 shell-refused =
     { $kind ->
         [io] Le shell n’a pas pu lire ou écrire ses fichiers.

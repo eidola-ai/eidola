@@ -54,8 +54,8 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use gpui::{
-    Bounds, Live, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled,
-    canvas,
+    Bounds, Invalid, Live, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement,
+    Styled, canvas,
 };
 
 /// One recorded element: its a11y metadata plus the bounds it painted at.
@@ -202,6 +202,29 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
         label: impl Into<SharedString>,
     ) -> Self {
         self.probe_inner(name, role, label.into(), None, false)
+    }
+
+    /// A control that is painted but does nothing now: said to be unavailable,
+    /// and out of the tab order. Its role and name stay, so a reader still
+    /// learns that it is there. The call site leaves out the listener.
+    ///
+    /// A control whose own press disables it keeps its tab stop, so that the
+    /// keyboard is not lost, and calls `aria_disabled` alone.
+    fn probe_disabled(self, disabled: bool) -> Self {
+        if disabled {
+            self.aria_disabled(true).tab_stop(false)
+        } else {
+            self
+        }
+    }
+
+    /// A field whose value is not acceptable, and what is wrong with it. The
+    /// words are the description too: macOS and Linux have no such state.
+    fn probe_invalid(self, wrong: Option<SharedString>) -> Self {
+        match wrong {
+            Some(wrong) => self.aria_invalid(Invalid::True).aria_description(wrong),
+            None => self,
+        }
     }
 
     /// Record the driver selector + painted bounds under `name` — exactly

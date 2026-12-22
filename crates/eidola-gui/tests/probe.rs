@@ -10,6 +10,8 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+#[path = "support/a11y.rs"]
+mod a11y;
 #[path = "support/backing.rs"]
 mod backing;
 use backing::Backing;
@@ -11363,18 +11365,20 @@ fn space_find_with_no_results_says_so_and_offers_no_steps(cx: &mut TestAppContex
         "No results",
     );
     // The arrows still paint (a bar losing controls under the reader's hand is
-    // worse than inert ones) — but they stop being *buttons*. This rev has no
-    // `aria_disabled`, and AccessKit answers a click action by synthesizing a
-    // press, so a `Role::Button` with no listener is a control VoiceOver
-    // offers and activates to no effect. `Role::Label` keeps the name
-    // readable and claims nothing about pressing it.
-    assert_probe(
-        &entries,
-        "space/find/previous",
-        gpui::Role::Label,
-        "Previous match",
-    );
-    assert_probe(&entries, "space/find/next", gpui::Role::Label, "Next match");
+    // worse than inert ones), and say that they are disabled.
+    let steps = |cx: &mut TestAppContext, disabled| {
+        let tree = a11y::tree(cx, window);
+        for (name, label) in [
+            ("space/find/previous", "Previous match"),
+            ("space/find/next", "Next match"),
+        ] {
+            let step = tree.probed(name);
+            assert!(step.is(gpui::Role::Button), "{name}");
+            assert_eq!(step.label.as_deref(), Some(label));
+            assert_eq!(step.disabled, disabled, "{name}");
+        }
+    };
+    steps(cx, true);
 
     // And a query that matches gives the buttons back.
     cx.update_window(window, |_, window, cx| {
@@ -11387,19 +11391,7 @@ fn space_find_with_no_results_says_so_and_offers_no_steps(cx: &mut TestAppContex
     })
     .unwrap();
     cx.run_until_parked();
-    let entries = fresh_entries(cx, window);
-    assert_probe(
-        &entries,
-        "space/find/previous",
-        gpui::Role::Button,
-        "Previous match",
-    );
-    assert_probe(
-        &entries,
-        "space/find/next",
-        gpui::Role::Button,
-        "Next match",
-    );
+    steps(cx, false);
 
     probe::set_probes_enabled(false);
 }
