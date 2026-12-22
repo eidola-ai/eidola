@@ -13,7 +13,14 @@
 //! - [`shell_copy`]: what a failed shell call says to the reader.
 //! - [`theme`], [`i18n`]: the shared Circadian look and the compile-time
 //!   locales, wired to this app.
-//! - [`probe`]: roles and labels, and the names a development bundle's UI tests use.
+//!
+//! What a screen reader is told is annotated with the shared
+//! [`Probe`](eidola_gui_common::probe::Probe): a role, a localized name, and a
+//! stable probe name. gpui's web backend mirrors the resulting tree into the
+//! page as invisible elements over the canvas, which is what VoiceOver and
+//! TalkBack read. In a development bundle (feature `dev`) the probe name is
+//! also its element's `id`, by which the UI tests find it; a release bundle
+//! carries no names.
 //!
 //! The interface is target-independent; only its entry point (`crate::web`)
 //! is wasm32.
@@ -30,7 +37,6 @@ pub mod library;
 pub mod loadable;
 pub mod nav;
 pub mod onboarding;
-pub mod probe;
 pub mod purchase;
 pub mod settings;
 pub mod shell_copy;

@@ -339,9 +339,11 @@ impl Render for AppearanceView {
                         msg::appearance_text_reset_name(cx),
                     )
                     .min_h(TOUCH)
+                    .min_w(TOUCH)
                     .px(px(12.))
                     .flex()
                     .items_center()
+                    .justify_center()
                     .text_size(scaled(cx, 15.))
                     .text_color(theme.link)
                     .on_mouse_down(MouseButton::Left, keep_keyboard)

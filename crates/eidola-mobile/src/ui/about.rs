@@ -29,8 +29,8 @@ use super::nav::{Dest, NavEvent};
 use super::shell_copy;
 use super::stores::Stores;
 use super::widgets::{
-    Pill, error_note, grouped_digest, header, keep_keyboard, nav_row, note, pill, section,
-    status_note, value_row,
+    Pill, error_note, grouped_digest, header, keep_keyboard, nav_row, note, pill, readable,
+    section, status_note, value_row,
 };
 use super::{GUTTER, scaled};
 use crate::protocol::ShellError;
@@ -142,14 +142,11 @@ impl Render for AboutView {
                     .pb(px(32.))
                     .child(
                         div()
-                            .id("about-name")
-                            .role(Role::Label)
-                            .aria_label(msg::about_name(cx))
                             .px(GUTTER)
                             .pt(px(18.))
                             .font_family(eidola_theme::FONT_FAMILY)
                             .text_size(scaled(cx, 28.))
-                            .child(msg::about_name(cx)),
+                            .child(readable(msg::about_name(cx))),
                     )
                     .child(note(msg::about_purpose_lead(cx), cx))
                     .child(note(msg::about_purpose_attestation(cx), cx))
@@ -346,15 +343,12 @@ impl LicencesView {
                 if let Some(text) = licences.texts.get(text_ix) {
                     row = row.child(
                         div()
-                            .id(("licence-text", text_ix))
-                            .role(Role::Label)
-                            .aria_label(text.clone())
                             .px(GUTTER)
                             .pb(px(12.))
                             .text_size(scaled(cx, 12.))
                             .line_height(scaled(cx, 17.))
                             .text_color(theme.muted_foreground)
-                            .child(SharedString::from(text.clone())),
+                            .child(gpui::text!(id = ("licence-text", text_ix), text.clone())),
                     );
                 }
             }

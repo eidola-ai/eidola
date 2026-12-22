@@ -16,8 +16,8 @@ use std::time::Duration;
 
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable, Global,
-    Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement, Styled as _, Subscription, Task, Window, div,
+    Hsla, InteractiveElement as _, IntoElement, MouseButton, ParentElement, Render, Role,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::{ActiveTheme as _, Icon};
@@ -221,6 +221,7 @@ pub fn pill(
         .id(name.clone())
         .probe(name, Role::Button, label.clone())
         .min_h(TOUCH)
+        .min_w(TOUCH)
         .px(px(20.))
         .flex()
         .items_center()
@@ -238,24 +239,25 @@ pub fn pill(
 
 /// A small heading over a group of rows.
 pub fn section(label: SharedString, cx: &App) -> impl IntoElement {
-    readable(label.clone())
+    div()
         .px(GUTTER)
         .pt(px(22.))
         .pb(px(6.))
         .text_size(scaled(cx, 13.))
         .text_color(cx.theme().muted_foreground)
-        .child(label)
+        .child(readable(label))
 }
 
 /// A paragraph of quiet explanation.
 pub fn note(text: SharedString, cx: &App) -> impl IntoElement {
-    quiet(readable(text.clone()), text, cx)
+    quiet(div(), readable(text), cx)
 }
 
-/// Text a screen reader reads as it stands. The words are the element's id, so
-/// no two of the same may stand side by side.
-fn readable(text: SharedString) -> gpui::Stateful<gpui::Div> {
-    div().id(text.clone()).role(Role::Label).aria_label(text)
+/// Text with a node of its own, which a screen reader reads as it stands
+/// (a plain string child has none). The words are its id, so no two of the same
+/// may stand side by side.
+pub fn readable(text: SharedString) -> gpui::Text {
+    gpui::text!(id = text.clone(), text)
 }
 
 /// A [`note`] that appears or changes by itself (loading, done), so a screen
@@ -272,7 +274,11 @@ pub fn status_note(
     quiet(element, text, cx)
 }
 
-fn quiet(element: gpui::Stateful<gpui::Div>, text: SharedString, cx: &App) -> impl IntoElement {
+fn quiet(
+    element: impl Styled + ParentElement + IntoElement,
+    text: impl IntoElement,
+    cx: &App,
+) -> impl IntoElement {
     element
         .px(GUTTER)
         .py(px(6.))
