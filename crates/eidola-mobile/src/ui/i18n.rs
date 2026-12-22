@@ -125,6 +125,10 @@ pub fn apply(tag: &str, cx: &mut App) {
         return;
     }
     cx.set_global(Localization::for_locale(tag));
+    // What the page's elements say is in this language, whatever the page's
+    // own is: a screen reader picks its voice by it.
+    #[cfg(target_family = "wasm")]
+    crate::web::set_document_language(tag);
     for handle in cx.windows() {
         handle.update(cx, |_, window, _| window.refresh()).ok();
     }

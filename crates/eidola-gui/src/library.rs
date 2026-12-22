@@ -629,7 +629,7 @@ impl LibraryView {
             )
             // `uniform_list` renders only the visible window, so without the
             // set metadata AT sees "6 spaces" in a library of six hundred.
-            .aria_position_in_set(idx + 1)
+            .aria_position_in_set(idx)
             .aria_size_of_set(total)
             .aria_selected(is_keyboard_row)
             // The active-descendant half of the roving pattern: the focused

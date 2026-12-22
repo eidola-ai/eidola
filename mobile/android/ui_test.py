@@ -8,9 +8,10 @@ relaunch, and the update approved, fallen back from and reverted.
 
   ui_test.py ADB_SERIAL PACKAGE OUT
 
-A development bundle mirrors its probes into the page as labelled, touch-transparent
-elements; each one's bounds come from the dump, and a tap at its centre lands on the
-canvas beneath. Screenshots go to OUT. Exits non-zero on the first failed step.
+The page mirrors the accessibility tree as elements over the app's canvas, and a
+development bundle gives each its probe name as a resource id; each one's bounds come
+from the dump, and a tap at its centre reaches the canvas. Screenshots go to OUT. Exits
+non-zero on the first failed step.
 """
 
 import re
@@ -49,8 +50,7 @@ def dump(rectangles=False):
     for node in root.iter("node"):
         if node.get("package", "").endswith("inputmethod.latin"):
             keyboard = True
-        # A mirrored text field reports its name as its hint.
-        name = node.get("content-desc") or node.get("text") or node.get("hint") or ""
+        name = node.get("resource-id") or ""
         bounds = re.findall(r"-?\d+", node.get("bounds", ""))
         if name and len(bounds) == 4:
             x1, y1, x2, y2 = map(int, bounds)

@@ -1276,13 +1276,16 @@ impl RecordView {
     /// `has_more` there are more rows behind the load-more affordance and
     /// gpui offers no way to say "unknown". The loaded count is what the list
     /// actually contains, which is the honest answer available.
+    ///
+    /// Positions count from zero, as AccessKit's do; each platform's adapter
+    /// makes them one-based where that is its convention.
     fn row_set_metadata(&self, section: RecordSection, row_index: usize) -> (usize, usize) {
         let loaded = match section {
             RecordSection::Attestations => self.attestations.rows.len(),
             RecordSection::Requests => self.requests.rows.len(),
             RecordSection::Spending => self.spending.rows.len(),
         };
-        (row_index + 1, loaded)
+        (row_index, loaded)
     }
 
     /// Test-only: the `(position, size)` every data row of the current
