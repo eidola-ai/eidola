@@ -33,6 +33,9 @@ impl eidola_mobile::client::Transport for NoShell {
     }
 }
 
+/// One of the app's messages, in the language it speaks.
+type Sentence = fn(&App) -> SharedString;
+
 /// The profile the app opens.
 #[derive(Clone, Copy, PartialEq)]
 enum Profile {
@@ -168,7 +171,7 @@ impl Phone {
 
     /// The screen on show, checked whole: `sentences` are in its tree, every
     /// control has a name, and none says its own words twice.
-    fn read(&mut self, screen: &str, sentences: &[fn(&App) -> SharedString]) {
+    fn read(&mut self, screen: &str, sentences: &[Sentence]) {
         self.wait_for(&format!("{screen}/title"));
         let mut tree = self.tree();
         for sentence in sentences {
@@ -351,7 +354,7 @@ fn read_every_screen(cx: &mut TestAppContext, language: &str) {
     );
     phone.tap("library/settings");
     phone.read("settings", &[|cx| msg::settings_title(cx)]);
-    let screens: [(&str, &[fn(&App) -> SharedString]); 5] = [
+    let screens: [(&str, &[Sentence]); 5] = [
         (
             "appearance",
             &[
