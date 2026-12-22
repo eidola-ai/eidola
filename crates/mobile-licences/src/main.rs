@@ -61,7 +61,7 @@ struct Fork {
 
 const GPUI_COMPONENT: &str = "773b147ba241d4b57b745eec08692c03554e2935";
 const GPUI: &str = "48a847a8b965c0c8d6d5618abe262e7cca7ebe4c";
-const PULLDOWN_CMARK: &str = "fe50ea3ae3e4f1b3b5ab29f6a615814e0a6305c7";
+const PULLDOWN_CMARK: &str = "87fe4041d30fa64f660137a705251cc86fca0254";
 const TURSO: &str = "7dbb25cecbf776b290347c016189fb75d2654ba2";
 
 /// Every crate the bundle builds from a git source. A fork that moves fails
@@ -157,7 +157,7 @@ const FORKS: &[Fork] = &[
         commit: PULLDOWN_CMARK,
         changes: Some(
             "Eidola, Inc. changed src/firstpass.rs, src/lib.rs and src/scanners.rs of \
-             pulldown-cmark at upstream commit 5cc24e8: an option parses empty nested list \
+             pulldown-cmark at upstream commit a9dc6d9: an option parses empty nested list \
              items (Options::ENABLE_EMPTY_NESTED_LISTS), and $$ lines delimit display math \
              blocks.",
         ),
