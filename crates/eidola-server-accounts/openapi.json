@@ -691,7 +691,7 @@
             }
           },
           "409": {
-            "description": "Not the currently required version",
+            "description": "Not the latest version",
             "content": {
               "application/json": {
                 "schema": {
@@ -744,12 +744,12 @@
         "tags": [
           "Public"
         ],
-        "summary": "GET /v1/terms — the document versions whose acceptance is required.",
+        "summary": "GET /v1/terms — the latest version of every document to accept.",
         "description": "Public, and necessarily so: a client fetches this *before* it has an\naccount, to learn what it must accept. It takes no credential and returns\nno account-specific data. (Accepting them is `POST /v1/account/terms`,\nwhich is on the linked surface.)",
         "operationId": "get_terms",
         "responses": {
           "200": {
-            "description": "Currently required document versions",
+            "description": "Latest document versions",
             "content": {
               "application/json": {
                 "schema": {
@@ -766,7 +766,7 @@
     "schemas": {
       "AcceptTermsRequest": {
         "type": "object",
-        "description": "Acceptance of one currently required document version.",
+        "description": "Acceptance of the latest version of one document.",
         "required": [
           "document",
           "sha256"
@@ -778,7 +778,7 @@
           },
           "sha256": {
             "type": "string",
-            "description": "Hex-encoded SHA-256 of the document text being accepted; must match\nthe currently required version from `GET /v1/terms`."
+            "description": "Hex-encoded SHA-256 of the document text being accepted; must match\nthe version from `GET /v1/terms`."
           }
         }
       },
@@ -815,7 +815,8 @@
           "available",
           "pools",
           "debts",
-          "terms_outstanding"
+          "terms_outstanding",
+          "terms_upcoming"
         ],
         "properties": {
           "available": {
@@ -842,7 +843,14 @@
             "items": {
               "type": "string"
             },
-            "description": "The required documents (`terms_of_service`, `privacy_policy`) this\naccount has not accepted at their current versions. While any is\nlisted, purchases and credential issuance answer `428`; accept them\nthrough `GET /v1/terms` and `POST /v1/account/terms`."
+            "description": "The documents (`terms_of_service`, `privacy_policy`) this account must\naccept now. While any is listed, purchases and credential issuance\nanswer `428`; accept them through `GET /v1/terms` and\n`POST /v1/account/terms`."
+          },
+          "terms_upcoming": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UpcomingDocument"
+            },
+            "description": "The documents with a newer version this account has not accepted and\nneed not until `required_at`. Nothing is refused over them before\nthen; they are accepted the same way. No document is in both lists."
           }
         }
       },
@@ -1293,7 +1301,7 @@
       },
       "RequiredDocument": {
         "type": "object",
-        "description": "A document whose current version must be accepted before purchases or\ncredential issuance. `sha256` identifies the exact text (the markdown\nsource, retrievable at `{url}source.md`), so acceptance binds to\nprecise words rather than a mutable URL; `version` is the document's\nmonotonically increasing front-matter version, which orders releases\n(accepting version N satisfies any requirement ≤ N).",
+        "description": "The latest version of a document: what a new account must accept before\npurchases or credential issuance, and an existing one by the deadline its\nbalances report. `sha256` identifies the exact text (the markdown\nsource, retrievable at `{url}source.md`), so acceptance binds to\nprecise words rather than a mutable URL; `version` is the document's\nmonotonically increasing front-matter version, which orders releases\n(accepting version N satisfies any requirement ≤ N).",
         "required": [
           "document",
           "version",
@@ -1356,7 +1364,7 @@
       },
       "TermsResponse": {
         "type": "object",
-        "description": "The documents (and versions) whose acceptance the server currently\nrequires. Empty when no acceptance gate is configured.",
+        "description": "The latest version of every document an account must accept. Empty when no\nacceptance gate is configured.",
         "required": [
           "documents"
         ],
@@ -1366,6 +1374,30 @@
             "items": {
               "$ref": "#/components/schemas/RequiredDocument"
             }
+          }
+        }
+      },
+      "UpcomingDocument": {
+        "type": "object",
+        "description": "A document whose latest version the account will have to accept.",
+        "required": [
+          "document",
+          "version",
+          "required_at"
+        ],
+        "properties": {
+          "document": {
+            "type": "string",
+            "description": "`terms_of_service` or `privacy_policy`."
+          },
+          "required_at": {
+            "type": "string",
+            "description": "When this account's purchases and credential issuance start to be\nrefused unless it has accepted, ISO-8601. Earlier than the latest\nversion's own date if the account also skipped a version due sooner."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The latest version, the one to accept."
           }
         }
       }

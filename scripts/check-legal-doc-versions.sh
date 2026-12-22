@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Enforce the legal-document versioning contract (see AGENTS.md,
-# "terms-acceptance"): the published legal documents are accepted by the
-# SHA-256 of their exact bytes, ordered by a front-matter `version`
-# integer that the server's acceptance gate compares with `>=`. That
+# Enforce the legal-document versioning contract (see
+# crates/eidola-server-accounts/src/terms.rs): the published legal documents
+# are accepted by the SHA-256 of their exact bytes, ordered by a front-matter
+# `version` integer that the server's acceptance gate compares. That
 # ordering is only trustworthy if the bytes can never change without the
 # version incrementing — which is exactly what this script checks:
 #
@@ -15,6 +15,11 @@
 #   * a document new in this change (or gaining a version for the first
 #     time) must start at version 1
 #   * legal documents must never be deleted
+#   * a document may declare `required_from = "YYYY-MM-DD"`, the date existing
+#     accounts must accept the version from. It must be a real date, written
+#     exactly so: the account service refuses to record anything else
+#     (`parse_front_matter_required_from`), and a recorded date is permanent.
+#     It is checked whether or not the file changed.
 #
 # Usage: check-legal-doc-versions.sh <base-ref-or-sha>
 set -euo pipefail
@@ -26,6 +31,28 @@ DOCS=(www/pages/terms.md www/pages/privacy.md)
 version_of() {
     # Front-matter `version = N` (the terms_feed parser's narrow contract).
     sed -n 's/^version[[:space:]]*=[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -1
+}
+
+# Whether the document on stdin has no `required_from`, or one valid one. Any
+# other front-matter line that mentions the key fails, so a date that cannot be
+# read never passes for no date.
+required_from_ok() {
+    local lines pattern year month day days
+    lines=$(awk 'NR > 1 && index($0, "+++") == 1 { exit } index($0, "required_from")')
+    [ -z "$lines" ] && return 0
+    pattern='^required_from[[:blank:]]*=[[:blank:]]*"(20[0-9][0-9])-([0-9][0-9])-([0-9][0-9])"[[:blank:]]*$'
+    [[ "$lines" =~ $pattern ]] || return 1
+    # Base 10, whatever the leading zeros.
+    year=$((10#${BASH_REMATCH[1]}))
+    month=$((10#${BASH_REMATCH[2]}))
+    day=$((10#${BASH_REMATCH[3]}))
+    case "$month" in
+        1 | 3 | 5 | 7 | 8 | 10 | 12) days=31 ;;
+        4 | 6 | 9 | 11) days=30 ;;
+        2) days=$((year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) ? 29 : 28)) ;;
+        *) return 1 ;;
+    esac
+    [ "$day" -ge 1 ] && [ "$day" -le "$days" ]
 }
 
 fail=0
@@ -41,6 +68,11 @@ for f in "${DOCS[@]}"; do
         echo "ERROR: $f has no front-matter 'version = N'"
         fail=1
         continue
+    fi
+
+    if ! required_from_ok < "$f"; then
+        echo "ERROR: $f must write required_from as one real date: required_from = \"YYYY-MM-DD\""
+        fail=1
     fi
 
     if ! git cat-file -e "$base:$f" 2> /dev/null; then

@@ -1,4 +1,4 @@
-//! Background resolver for the currently required legal-document versions.
+//! Background resolver for the current legal-document versions.
 //!
 //! The terms of service and privacy policy govern billing, support, and
 //! privacy practices that exist independently of any client/server release,
@@ -7,8 +7,13 @@
 //! published website is the source of truth: this module polls each
 //! document's exact source bytes (`/terms/source.md`, `/privacy/source.md`
 //! — published by the site builder alongside the rendered page), computes
-//! the SHA-256 of those bytes itself, parses the front-matter `version`,
-//! and advances the shared `required_document_version` table.
+//! the SHA-256 of those bytes itself, parses the front-matter `version` and
+//! optional `required_from`, and advances the shared `required_document_version` table.
+//!
+//! A version is required of new accounts, and can be accepted, as soon as it
+//! is recorded. Existing accounts are held to it from `required_from`, at
+//! [`REQUIRED_FROM_HOUR_UTC`], or at once without one
+//! (`db::get_unaccepted_documents`).
 //!
 //! Ordering and failure semantics:
 //! - Advancement is **monotonic** (requirements select the highest version
@@ -17,6 +22,9 @@
 //!   can only pause its advancement. CI enforces that a document's bytes
 //!   never change without a version increment, which is what makes the
 //!   integer ordering trustworthy.
+//! - A recorded date is permanent, so a `required_from` that cannot be read
+//!   fails that poll and records nothing. It never counts as no date, which
+//!   would require the version of every account at once.
 //! - Because the table is shared by every account service instance, one instance
 //!   observing a new version converges the whole cluster's acceptance
 //!   gates immediately; per-instance polling lag only delays *discovery*,
@@ -25,13 +33,18 @@
 //!   enforcing the last known requirement. There is no fail-closed path —
 //!   the gate is a legal formality, not a security boundary.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deadpool_postgres::Pool;
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use crate::db::{self, RequiredDocumentRow};
+use crate::helpers::unix_to_iso;
+
+/// The hour of the `required_from` day from which existing accounts are held
+/// to a version: late enough that every US time zone's calendar shows the day.
+const REQUIRED_FROM_HOUR_UTC: i64 = 12;
 
 /// The gated documents: (document name, source path, rendered-page path).
 /// Paths are joined onto the feed base URL.
@@ -57,14 +70,60 @@ pub fn parse_front_matter_version(src: &str) -> Option<i64> {
     None
 }
 
-/// Fetch one document's source and turn it into a required-document row.
+/// Extract the optional front-matter `required_from = "YYYY-MM-DD"`, as the
+/// instant it takes effect. Any other front-matter line that mentions the key
+/// is an error, as `scripts/check-legal-doc-versions.sh` also has it.
+pub fn parse_front_matter_required_from(src: &str) -> Result<Option<SystemTime>, String> {
+    let Some((raw, _)) = src
+        .strip_prefix("+++")
+        .and_then(|rest| rest.split_once("\n+++"))
+    else {
+        return Err("no front matter".into());
+    };
+    let mut lines = raw.lines().filter(|line| line.contains("required_from"));
+    let Some(line) = lines.next() else {
+        return Ok(None);
+    };
+    line.trim()
+        .strip_prefix("required_from")
+        .and_then(|rest| rest.trim_start().strip_prefix('='))
+        .and_then(|value| value.trim().strip_prefix('"')?.strip_suffix('"'))
+        .and_then(required_from_instant)
+        .filter(|_| lines.next().is_none())
+        .map(Some)
+        .ok_or_else(|| "`required_from` is not one \"YYYY-MM-DD\" date".into())
+}
+
+/// The instant a `YYYY-MM-DD` date in this century takes effect. Formatting
+/// the instant must give the date back, which no malformed or impossible one
+/// does.
+fn required_from_instant(date: &str) -> Option<SystemTime> {
+    if date.len() != 10 || !date.starts_with("20") {
+        return None;
+    }
+    let mut parts = date.split('-').map(|part| part.parse::<i64>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    // Years counted from March, so a leap day ends one.
+    let (y, m) = if month > 2 {
+        (year, month - 3)
+    } else {
+        (year - 1, month + 9)
+    };
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + day - 1 - 719_468;
+    let secs = days * 86_400 + REQUIRED_FROM_HOUR_UTC * 3600;
+    (unix_to_iso(secs) == format!("{date}T{REQUIRED_FROM_HOUR_UTC:02}:00:00Z"))
+        .then(|| UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs()))
+}
+
+/// Fetch one document's source and turn it into a required-document row and
+/// the instant existing accounts are held to it, if it names one.
 async fn resolve_document(
     client: &reqwest::Client,
     base_url: &str,
     document: &str,
     source_path: &str,
     page_path: &str,
-) -> Result<RequiredDocumentRow, String> {
+) -> Result<(RequiredDocumentRow, Option<SystemTime>), String> {
     let url = format!("{base_url}{source_path}");
     let resp = client
         .get(&url)
@@ -78,14 +137,19 @@ async fn resolve_document(
     let text = std::str::from_utf8(&bytes).map_err(|e| format!("{url}: not utf-8: {e}"))?;
     let version = parse_front_matter_version(text)
         .ok_or_else(|| format!("{url}: no front-matter `version = N`"))?;
+    let required_from =
+        parse_front_matter_required_from(text).map_err(|e| format!("{url}: {e}"))?;
     let sha256 = hex::encode(Sha256::digest(&bytes));
 
-    Ok(RequiredDocumentRow {
-        document: document.to_string(),
-        version,
-        sha256,
-        url: format!("{base_url}{page_path}"),
-    })
+    Ok((
+        RequiredDocumentRow {
+            document: document.to_string(),
+            version,
+            sha256,
+            url: format!("{base_url}{page_path}"),
+        },
+        required_from,
+    ))
 }
 
 /// One poll pass over every gated document. Failures are per-document and
@@ -93,9 +157,11 @@ async fn resolve_document(
 pub async fn poll_once(pool: &Pool, client: &reqwest::Client, base_url: &str) {
     use db::RecordRequiredOutcome;
     for (document, source_path, page_path) in DOCUMENTS {
-        let outcome =
-            match resolve_document(client, base_url, document, source_path, page_path).await {
-                Ok(row) => match db::record_required_document(pool, &row).await {
+        let outcome = match resolve_document(client, base_url, document, source_path, page_path)
+            .await
+        {
+            Ok((row, required_from)) => {
+                match db::record_required_document(pool, &row, required_from).await {
                     Ok(RecordRequiredOutcome::Recorded) => {
                         info!(
                             "terms feed: recorded {} version {} ({})",
@@ -119,12 +185,13 @@ pub async fn poll_once(pool: &Pool, client: &reqwest::Client, base_url: &str) {
                         warn!("terms feed: recording {} failed: {}", row.document, e);
                         "record_failed"
                     }
-                },
-                Err(e) => {
-                    warn!("terms feed: {}", e);
-                    "fetch_failed"
                 }
-            };
+            }
+            Err(e) => {
+                warn!("terms feed: {}", e);
+                "fetch_failed"
+            }
+        };
         crate::telemetry::metrics::TERMS_FEED_POLLS.add(
             1,
             &[
@@ -153,7 +220,7 @@ pub fn spawn_terms_feed_task(pool: Pool, base_url: String, refresh: Duration) {
 /// The static terms pin, a development and test alternative to the feed:
 /// `TERMS_OF_SERVICE_SHA256` / `PRIVACY_POLICY_SHA256`, each with an optional
 /// `_VERSION` (default 1) and `_URL`. Seeded once at startup through the same
-/// monotonic upsert the poller uses.
+/// monotonic upsert the poller uses, and required of every account at once.
 pub fn seed_from_env(env: &eidola_common::env::Env) -> Result<Vec<RequiredDocumentRow>, String> {
     let mut seed = Vec::new();
     for (document, hash_var, version_var, url_var, default_url) in [
@@ -231,6 +298,60 @@ mod tests {
         // `versionish = 9` must not parse as `version`.
         let src = "+++\nversionish = 9\nversion = 2\n+++\n";
         assert_eq!(parse_front_matter_version(src), Some(2));
+    }
+
+    fn required_from(line: &str) -> Result<Option<SystemTime>, String> {
+        parse_front_matter_required_from(&format!(
+            "+++\nversion = 2\n{line}\n+++\n\nrequired_from = body text\n"
+        ))
+    }
+
+    #[test]
+    fn required_from_is_noon_utc_on_the_date() {
+        for (date, unix) in [
+            ("2027-01-01", 1_798_804_800),
+            ("2027-02-28", 1_803_816_000),
+            ("2028-02-29", 1_835_438_400),
+            ("2028-12-31", 1_861_876_800),
+            ("2000-03-01", 951_912_000),
+        ] {
+            assert_eq!(
+                required_from(&format!("required_from = \"{date}\"")),
+                Ok(Some(UNIX_EPOCH + Duration::from_secs(unix))),
+                "{date}"
+            );
+        }
+        assert_eq!(required_from("title = \"T\""), Ok(None));
+    }
+
+    #[test]
+    fn a_required_from_that_cannot_be_read_is_an_error() {
+        for line in [
+            "required_from = \"2027-02-29\"",
+            "required_from = \"2027-00-10\"",
+            "required_from = \"2027-13-01\"",
+            "required_from = \"2027-04-31\"",
+            "required_from = \"2027-04-00\"",
+            "required_from = \"2027-4-1\"",
+            "required_from = \"2027-004-1\"",
+            "required_from = \"2027-01-01-\"",
+            "required_from = \"2027/01/01\"",
+            "required_from = \"0227-01-01\"",
+            "required_from = \"2027-01-01T00:00:00Z\"",
+            "required_from = \"20é7-01-1\"",
+            "required_from = \"\"",
+            "required_from = \"",
+            "required_from =",
+            "required_from",
+            "required_from = 2027-01-01",
+            "required_from = '2027-01-01'",
+            "required_from = \"2027-01-01\" # note",
+            "# required_from = \"2027-01-01\"",
+            "\"required_from\" = \"2027-01-01\"",
+            "required_from = \"2027-01-01\"\nrequired_from = \"2027-01-01\"",
+        ] {
+            assert!(required_from(line).is_err(), "{line}");
+        }
     }
 
     #[test]

@@ -107,6 +107,13 @@ fn auth(account: Uuid) -> String {
     )
 }
 
+async fn accepted_versions(fixture: &TestDb, account: Uuid) -> Vec<i64> {
+    let read = "SELECT version FROM account_acceptance WHERE account_id=$1 ORDER BY version";
+    let c = fixture.pool.get().await.unwrap();
+    let rows = c.query(read, &[&account]).await.unwrap();
+    rows.iter().map(|r| r.get(0)).collect()
+}
+
 #[tokio::test]
 #[ignore = "requires BILLING_TEST_DATABASE_URL"]
 async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
@@ -120,7 +127,7 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
         sha256: "a".repeat(64),
         url: "https://example.test/terms".into(),
     };
-    db::record_required_document(&fixture.pool, &first)
+    db::record_required_document(&fixture.pool, &first, None)
         .await
         .unwrap();
     for (document, version, hash) in [
@@ -134,12 +141,7 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
                 .is_err()
         );
     }
-    assert!(
-        db::get_accepted_versions(&db::checkout(&fixture.pool).await.unwrap(), account)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(accepted_versions(&fixture, account).await.is_empty());
     let app = router(fixture.state(None));
     // The balance read is how an owner learns of a requirement before a
     // conversion is refused: it names what is outstanding, and nothing else.
@@ -202,7 +204,7 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
         sha256: "b".repeat(64),
         ..first.clone()
     };
-    db::record_required_document(&fixture.pool, &second)
+    db::record_required_document(&fixture.pool, &second, None)
         .await
         .unwrap();
     assert_eq!(outstanding().await, json!(["terms_of_service"]));
@@ -223,12 +225,7 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
         StatusCode::NO_CONTENT
     );
     assert_eq!(outstanding().await, json!([]));
-    assert_eq!(
-        db::get_accepted_versions(&db::checkout(&fixture.pool).await.unwrap(), account)
-            .await
-            .unwrap(),
-        [("terms_of_service".into(), 2)]
-    );
+    assert_eq!(accepted_versions(&fixture, account).await, [1, 2]);
     assert_eq!(
         c.query_one(read, &[&account])
             .await
@@ -676,4 +673,183 @@ async fn late_invoice_payment_records_cash_and_original_expiry_without_spendable
     assert_eq!(again["completed_generation"], 1);
     assert_eq!(again["report"], status["report"]);
     db.finish().await;
+}
+
+/// The account's `terms_outstanding` and `terms_upcoming`.
+async fn terms_lists(app: &axum::Router, account: Uuid) -> (Value, Value) {
+    let request = Request::builder()
+        .uri("/v1/account/balances")
+        .header("authorization", auth(account))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let balances = response_json(response, StatusCode::OK).await;
+    (
+        balances["terms_outstanding"].clone(),
+        balances["terms_upcoming"].clone(),
+    )
+}
+
+/// Existing accounts are held to a version from the date it names, and to the
+/// earliest date among the versions they skipped, while new accounts are held
+/// to the latest at once. The gate and the balance read agree throughout.
+#[tokio::test]
+#[ignore = "requires BILLING_TEST_DATABASE_URL"]
+async fn a_dated_version_holds_existing_accounts_from_the_earliest_date_they_skipped() {
+    use eidola_server_accounts::{db, terms};
+    use sha2::Digest;
+
+    let fixture = TestDb::new().await;
+    let (stripe, _provider) = stripe(checkout_provider()).await;
+    let app = router(fixture.state(Some(stripe)));
+    let c = fixture.pool.get().await.unwrap();
+
+    // The site: only the terms are published there.
+    let site = Arc::new(Mutex::new(String::new()));
+    let served = site.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let route = axum::routing::get(move || async move { served.lock().unwrap().clone() });
+    let server = axum::Router::new().route("/terms/source.md", route);
+    tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let http = reqwest::Client::new();
+    // Publish a version, poll, and return the hash that accepts it.
+    let publish = async |version: i64, front_matter: &str| {
+        let source = format!("+++\nversion = {version}\n{front_matter}\n+++\n\n# Terms\n");
+        *site.lock().unwrap() = source.clone();
+        terms::poll_once(&fixture.pool, &http, &base).await;
+        hex::encode(sha2::Sha256::digest(source))
+    };
+    let accept = async |account: Uuid, sha256: &str| {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/account/terms")
+            .header("authorization", auth(account))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"document":"terms_of_service","sha256":sha256}).to_string(),
+            ))
+            .unwrap();
+        app.clone().oneshot(request).await.unwrap().status()
+    };
+    let checkout = async |account: Uuid| {
+        let response = app.clone().oneshot(checkout_request(account)).await;
+        response.unwrap().status()
+    };
+    let recorded = async || -> i64 {
+        let count = "SELECT count(*) FROM required_document_version";
+        c.query_one(count, &[]).await.unwrap().get(0)
+    };
+    let outstanding = (json!(["terms_of_service"]), json!([]));
+    let clear = (json!([]), json!([]));
+    let upcoming = |version: i64, required_at: &str| {
+        let document =
+            json!({"document":"terms_of_service","version":version,"required_at":required_at});
+        (json!([]), json!([document]))
+    };
+
+    // Undated: required of everyone on sight.
+    let prompt = fixture.account("cus_prompt", "open").await;
+    let late = fixture.account("cus_late", "open").await;
+    let v1 = publish(1, "").await;
+    for account in [prompt, late] {
+        assert_eq!(terms_lists(&app, account).await, outstanding);
+        assert_eq!(checkout(account).await, StatusCode::PRECONDITION_REQUIRED);
+        assert_eq!(accept(account, &v1).await, StatusCode::NO_CONTENT);
+        assert_eq!(terms_lists(&app, account).await, clear);
+    }
+
+    // Dated: only an account that has accepted nothing is blocked before it.
+    let v2 = publish(2, "required_from = \"2090-01-01\"").await;
+    let grace = upcoming(2, "2090-01-01T12:00:00Z");
+    assert_eq!(terms_lists(&app, late).await, grace);
+    assert_eq!(checkout(late).await, StatusCode::OK);
+    let fresh = fixture.account("cus_fresh", "open").await;
+    assert_eq!(terms_lists(&app, fresh).await, outstanding);
+    assert_eq!(checkout(fresh).await, StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(accept(fresh, &v2).await, StatusCode::NO_CONTENT);
+    assert_eq!(terms_lists(&app, fresh).await, clear);
+
+    // A date that cannot be read records nothing.
+    for bad in ["\"2090-02-29\"", "\"soon\"", "2089-01-01", ""] {
+        publish(3, &format!("required_from = {bad}")).await;
+        assert_eq!(recorded().await, 2, "{bad}");
+    }
+    assert_eq!(terms_lists(&app, late).await, grace);
+
+    // A newer version shortens the deadline, and never extends it.
+    let v3 = publish(3, "required_from = \"2089-01-01\"").await;
+    let shortened = upcoming(3, "2089-01-01T12:00:00Z");
+    assert_eq!(terms_lists(&app, late).await, shortened);
+    let v4 = publish(4, "required_from = \"2095-01-01\"").await;
+    let kept = upcoming(4, "2089-01-01T12:00:00Z");
+    assert_eq!(terms_lists(&app, late).await, kept);
+    // An account that skipped nothing sooner has the newest version's date.
+    let current = fixture.account("cus_current", "open").await;
+    db::insert_acceptance(&fixture.pool, current, "terms_of_service", 3, &v3)
+        .await
+        .unwrap();
+    let own = upcoming(4, "2095-01-01T12:00:00Z");
+    assert_eq!(terms_lists(&app, current).await, own);
+
+    // Version 3's date passes, with version 4 already out and not yet due.
+    c.execute(
+        "UPDATE required_document_version SET first_required_at=now() WHERE version=3",
+        &[],
+    )
+    .await
+    .unwrap();
+    for account in [prompt, late] {
+        assert_eq!(terms_lists(&app, account).await, outstanding);
+        assert_eq!(checkout(account).await, StatusCode::PRECONDITION_REQUIRED);
+    }
+    assert_eq!(terms_lists(&app, current).await, own);
+    assert_eq!(accept(prompt, &v3).await, StatusCode::CONFLICT);
+    assert_eq!(accept(prompt, &v4).await, StatusCode::NO_CONTENT);
+    assert_eq!(terms_lists(&app, prompt).await, clear);
+    assert_eq!(checkout(prompt).await, StatusCode::OK);
+
+    // A version published after the date has passed does not reopen it.
+    let v5 = publish(5, "required_from = \"2096-01-01\"").await;
+    let next = upcoming(5, "2096-01-01T12:00:00Z");
+    assert_eq!(terms_lists(&app, prompt).await, next);
+    assert_eq!(terms_lists(&app, late).await, outstanding);
+    assert_eq!(accept(late, &v5).await, StatusCode::NO_CONTENT);
+    assert_eq!(terms_lists(&app, late).await, clear);
+
+    // Each document stands on its own, and a first version's date spares no
+    // one, since every account has accepted nothing before it.
+    let privacy = db::RequiredDocumentRow {
+        document: "privacy_policy".into(),
+        version: 1,
+        sha256: "c".repeat(64),
+        url: "https://example.test/privacy".into(),
+    };
+    let tomorrow = SystemTime::now() + std::time::Duration::from_secs(86_400);
+    db::record_required_document(&fixture.pool, &privacy, Some(tomorrow))
+        .await
+        .unwrap();
+    assert_eq!(
+        terms_lists(&app, prompt).await,
+        (json!(["privacy_policy"]), next.1)
+    );
+
+    // A date already past means from the moment of recording.
+    publish(6, "required_from = \"2020-01-01\"").await;
+    let since: bool = c
+        .query_one(
+            "SELECT first_required_at BETWEEN now() - interval '1 minute' AND now() \
+             FROM required_document_version WHERE version=6",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(since);
+    assert_eq!(
+        terms_lists(&app, prompt).await,
+        (json!(["privacy_policy", "terms_of_service"]), json!([]))
+    );
+    drop(c);
+    fixture.finish().await;
 }
