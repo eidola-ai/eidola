@@ -156,7 +156,7 @@ pub async fn set_stripe_customer_id(
 
 // --- Required documents and acceptance ---
 
-/// The currently required version of one legal document.
+/// The latest version of one legal document.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RequiredDocumentRow {
     pub document: String,
@@ -180,10 +180,13 @@ pub enum RecordRequiredOutcome {
 
 /// Record that a document version was observed as published. Append-only:
 /// one row per (document, version), first observation wins, so the current
-/// requirement (the highest version per document) never regresses.
+/// version (the highest per document) never regresses. The version is required
+/// of existing accounts from `required_from`, or from now if that is `None` or
+/// already past.
 pub async fn record_required_document(
     pool: &Pool,
     doc: &RequiredDocumentRow,
+    required_from: Option<SystemTime>,
 ) -> Result<RecordRequiredOutcome, ServerError> {
     in_span(
         tracing::info_span!("db.record_required_document", otel.status_code = tracing::field::Empty),
@@ -191,10 +194,17 @@ pub async fn record_required_document(
             let client = checkout(pool).await?;
             let rows = client
                 .execute(
-                    "INSERT INTO required_document_version (document, version, sha256, url) \
-                     VALUES ($1, $2, $3, $4) \
+                    "INSERT INTO required_document_version \
+                         (document, version, sha256, url, first_required_at) \
+                     VALUES ($1, $2, $3, $4, GREATEST(now(), $5::timestamptz)) \
                      ON CONFLICT (document, version) DO NOTHING",
-                    &[&doc.document, &doc.version, &doc.sha256, &doc.url],
+                    &[
+                        &doc.document,
+                        &doc.version,
+                        &doc.sha256,
+                        &doc.url,
+                        &required_from,
+                    ],
                 )
                 .await
                 .map_err(failed("record required_document_version"))?;
@@ -219,8 +229,9 @@ pub async fn record_required_document(
     .await
 }
 
-/// The currently required version of every gated document: the highest
-/// recorded version per document. Empty when the gate is off.
+/// The latest version of every gated document: the highest recorded per
+/// document, which new accounts must accept and the only one anyone can.
+/// Empty when the gate is off.
 pub async fn get_required_documents(
     client: &Object,
 ) -> Result<Vec<RequiredDocumentRow>, ServerError> {
@@ -283,28 +294,56 @@ pub async fn insert_acceptance(
     .await
 }
 
-/// The highest version of each document the account has ever accepted.
-pub async fn get_accepted_versions(
+/// A document whose latest version an account has not accepted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnacceptedDocument {
+    pub document: String,
+    /// The latest version, the only one that can be accepted.
+    pub version: i64,
+    /// This account's deadline: the earliest `first_required_at` among the
+    /// versions newer than the highest one it has accepted.
+    pub required_at: SystemTime,
+    /// Whether the account is refused purchases and issuance over this
+    /// document now: its deadline has passed, or it has accepted no version.
+    pub blocking: bool,
+}
+
+/// Every document whose latest version the account has not accepted, and
+/// whether each blocks it yet, by the database's clock. Taking the earliest
+/// deadline means a newer version can bring one forward and never put it off.
+pub async fn get_unaccepted_documents(
     client: &Object,
     account_id: Uuid,
-) -> Result<Vec<(String, i64)>, ServerError> {
+) -> Result<Vec<UnacceptedDocument>, ServerError> {
     in_span(
         tracing::info_span!(
-            "db.get_accepted_versions",
+            "db.get_unaccepted_documents",
             otel.status_code = tracing::field::Empty
         ),
         async {
             let rows = client
                 .query(
-                    "SELECT document, MAX(version) AS version \
-                     FROM account_acceptance WHERE account_id = $1 GROUP BY document",
+                    "SELECT r.document, MAX(r.version) AS version, \
+                            MIN(r.first_required_at) AS required_at, \
+                            a.version IS NULL OR MIN(r.first_required_at) <= now() AS blocking \
+                     FROM required_document_version r \
+                     LEFT JOIN (SELECT document, MAX(version) AS version \
+                                FROM account_acceptance WHERE account_id = $1 \
+                                GROUP BY document) a ON a.document = r.document \
+                     WHERE a.version IS NULL OR r.version > a.version \
+                     GROUP BY r.document, a.version ORDER BY r.document",
                     &[&account_id],
                 )
                 .await
-                .map_err(failed("query acceptances"))?;
+                .map_err(failed("query unaccepted documents"))?;
             Ok(rows
                 .iter()
-                .map(|r| (r.get("document"), r.get("version")))
+                .map(|r| UnacceptedDocument {
+                    document: r.get("document"),
+                    version: r.get("version"),
+                    required_at: r.get("required_at"),
+                    blocking: r.get("blocking"),
+                })
                 .collect())
         },
     )

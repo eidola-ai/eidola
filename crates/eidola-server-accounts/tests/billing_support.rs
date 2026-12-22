@@ -120,7 +120,7 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
         sha256: "a".repeat(64),
         url: "https://example.test/terms".into(),
     };
-    db::record_required_document(&fixture.pool, &first)
+    db::record_required_document(&fixture.pool, &first, None)
         .await
         .unwrap();
     for (document, version, hash) in [
@@ -202,7 +202,7 @@ async fn acceptance_is_bound_to_the_exact_document_version_and_keeps_history() {
         sha256: "b".repeat(64),
         ..first.clone()
     };
-    db::record_required_document(&fixture.pool, &second)
+    db::record_required_document(&fixture.pool, &second, None)
         .await
         .unwrap();
     assert_eq!(outstanding().await, json!(["terms_of_service"]));

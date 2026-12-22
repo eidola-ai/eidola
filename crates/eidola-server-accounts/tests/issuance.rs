@@ -270,7 +270,9 @@ fn an_issuance_checks_out_one_connection_per_phase() {
                 sha256: "ab".repeat(32),
                 url: "https://example.invalid/terms".to_string(),
             };
-            db::record_required_document(&db.pool, &row).await.unwrap();
+            db::record_required_document(&db.pool, &row, None)
+                .await
+                .unwrap();
             db::insert_acceptance(&db.pool, account, document, 1, &row.sha256)
                 .await
                 .unwrap();
