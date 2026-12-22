@@ -178,6 +178,20 @@ impl FieldText {
     /// caret put between two stands between them.
     #[cfg(debug_assertions)]
     fn check(&self) {
+        // A row that no separator comes before is a line's second or later,
+        // and a caret there may stand at the end of the row above.
+        for (at, run) in self.runs.iter().enumerate().skip(1) {
+            let first = run.characters.start;
+            if run.continues || run.characters.is_empty() || self.characters[first - 1].separates {
+                continue;
+            }
+            assert!(run.wrapped, "run {at} of {:?}", self.text);
+            let offset = self.characters[first].source.start;
+            if self.character_at(offset) == first {
+                assert_eq!(self.run_at(offset, false), Some((at - 1, first)));
+                assert_eq!(self.run_at(offset, true), Some((at, first)));
+            }
+        }
         let mut before = 0;
         for (at, character) in self.characters.iter().enumerate() {
             let Range { start, end } = character.source;
@@ -528,7 +542,8 @@ impl FieldText {
             .partition_point(|character| character.source.start < offset)
     }
 
-    fn position(&self, offset: usize, downstream: bool) -> Option<TextPosition> {
+    /// The run a caret at `offset` stands in, and the character it is before.
+    fn run_at(&self, offset: usize, downstream: bool) -> Option<(usize, usize)> {
         let character = self.character_at(offset);
         let mut run = self
             .runs
@@ -543,6 +558,11 @@ impl FieldText {
         {
             run -= 1;
         }
+        Some((run, character))
+    }
+
+    fn position(&self, offset: usize, downstream: bool) -> Option<TextPosition> {
+        let (run, character) = self.run_at(offset, downstream)?;
         Some(TextPosition {
             node: *self.nodes.get(run)?,
             character_index: character - self.runs[run].characters.start,
@@ -667,7 +687,7 @@ impl FieldText {
         } else if same == end {
             // What cannot be written just inside a delimiter goes outside it.
             let mut caret = self.caret(same);
-            let mut places = vec![caret..caret];
+            let mut places = Vec::from([caret..caret]);
             for construct in constructs.iter().rev() {
                 if caret == construct.inner.end {
                     caret = construct.outer.end;
