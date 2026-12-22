@@ -483,3 +483,86 @@ fn both_pages_read_whole(cx: &mut TestAppContext) {
         &["2500 créditos · en curso: 1 crédito retenido"],
     );
 }
+
+/// Every standing a subscription can be in, and every distance to an expiry,
+/// says exactly what it is. An unfamiliar status is reported, not dressed up.
+#[gpui::test]
+fn each_standing_and_each_expiry_says_what_it_is(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let now = eidola_app_core::now_ms();
+    // Half a day over each boundary, so the test's own time does not cross one.
+    let half = DAY / 2;
+    for (status, end, expires, summary, pool) in [
+        (
+            Some("active"),
+            None,
+            now - DAY,
+            "Your subscription is active.",
+            "expired",
+        ),
+        (
+            Some("trialing"),
+            Some(now + half),
+            now + half,
+            "Your subscription is in its trial period. The current billing period ends today.",
+            "expires today",
+        ),
+        (
+            Some("grace"),
+            Some(now + DAY + half),
+            now + DAY + half,
+            "Your subscription is in force, reported as “grace”. \
+             The current billing period ends tomorrow.",
+            "expires tomorrow",
+        ),
+        (
+            None,
+            Some(now - DAY),
+            now + 21 * DAY + half,
+            "Your subscription is in force. The current billing period has ended.",
+            "expires in 3w",
+        ),
+        (
+            Some("active"),
+            Some(now + 90 * DAY + half),
+            now + 90 * DAY + half,
+            "Your subscription is active. The current billing period ends in 3mo.",
+            "expires in 3mo",
+        ),
+        (
+            Some("active"),
+            Some(now + 400 * DAY),
+            now + 400 * DAY,
+            "Your subscription is active. The current billing period ends in 1y.",
+            "expires in 1y",
+        ),
+    ] {
+        let stores = stub_stores(cx, |s| {
+            s.config_state = Some(config());
+            s.balances = Some(BalancesResult {
+                available: 1,
+                pools: vec![BalancePoolInfo {
+                    amount: 1,
+                    source: "purchase".into(),
+                    expires_at: Some(expires),
+                }],
+                terms_outstanding: Vec::new(),
+            });
+            s.subscription = Some(SubscriptionInfo {
+                state: SubscriptionState::Active,
+                status: status.map(String::from),
+                current_period_end: end,
+            });
+        });
+        let (window, _view) = account(cx, stores);
+        let en = painted(cx, window, "en");
+        assert_eq!(
+            entry(&en, "settings/account/subscription").value.as_deref(),
+            Some(summary)
+        );
+        assert_eq!(
+            entry(&en, "settings/account/pool/0").value.as_deref(),
+            Some(format!("purchase — 1 credit · {pool}").as_str())
+        );
+    }
+}
