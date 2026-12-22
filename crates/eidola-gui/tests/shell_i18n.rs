@@ -6,6 +6,8 @@
 mod backing;
 #[path = "support/panes.rs"]
 mod panes;
+#[path = "support/tab.rs"]
+mod tab;
 
 use std::sync::Arc;
 
@@ -811,9 +813,8 @@ fn a_picked_language_is_kept_and_renames_the_open_windows(cx: &mut TestAppContex
 // Following the keyboard
 // ---------------------------------------------------------------------------
 
-/// Tab through a window too short for its page, forward and then back, and
-/// find each control under `prefix` whole on screen below `top`. Returns how
-/// many controls that was.
+/// [`tab::tab_through`] a window too short for its page, whose first `top` is
+/// painted over.
 #[track_caller]
 fn tab_through(
     cx: &mut TestAppContext,
@@ -823,36 +824,10 @@ fn tab_through(
 ) -> usize {
     const HEIGHT: gpui::Pixels = px(300.);
     cx.simulate_window_resize(window, size(px(760.), HEIGHT));
-    let mut seen = std::collections::BTreeSet::new();
-    for key in ["tab", "shift-tab"] {
-        for _ in 0..40 {
-            press(cx, window, key);
-            let tree = a11y::tree(cx, window);
-            let Some(focused) = tree.focused() else {
-                continue;
-            };
-            // A text field is named by the wrapper that knows where it is.
-            let entries = painted(cx, window, "en");
-            let Some((name, entry)) = entries.iter().find(|(name, entry)| {
-                focused.probe.as_ref().map_or_else(
-                    || focused.label.as_deref() == Some(&*entry.label),
-                    |probe| probe == name,
-                )
-            }) else {
-                continue;
-            };
-            if !name.starts_with(prefix) {
-                continue;
-            }
-            let bounds = entry.bounds;
-            assert!(
-                bounds.top() >= top && bounds.bottom() <= HEIGHT,
-                "{key} went to {name}, out of sight at {bounds:?}"
-            );
-            seen.insert(name.clone());
-        }
-    }
-    seen.len()
+    tab::tab_through(cx, window, prefix, &[], |_, bounds| {
+        bounds.top() >= top && bounds.bottom() <= HEIGHT
+    })
+    .len()
 }
 
 #[gpui::test]

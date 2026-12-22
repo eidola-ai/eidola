@@ -60,7 +60,8 @@ pub(crate) fn answers<E: InteractiveElement + ParentElement>(el: E) -> E {
 }
 
 /// Make `el`, the container `handle` tracks, scroll to keep the keyboard's
-/// focus in view. It adds no child, so the handle's items stay the caller's. `top_inset` is how much of its top something else is painted over.
+/// focus in view. It adds no child, so the handle's items stay the caller's.
+/// `top_inset` is how much of its top something else is painted over.
 /// `scrolled` runs after each such move, for a surface that keeps scroll state
 /// of its own.
 pub fn follow_focus(

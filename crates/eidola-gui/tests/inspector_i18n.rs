@@ -4,6 +4,8 @@
 
 #[path = "support/a11y.rs"]
 mod a11y;
+#[path = "support/tab.rs"]
+mod tab;
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -759,4 +761,18 @@ fn a_screen_reader_gets_every_sentence_of_the_inspector(cx: &mut TestAppContext)
         }
     }
     probe::set_probes_enabled(false);
+}
+
+/// The three surfaces that edit participants, each in a window too short for
+/// it: Tab reaches every control and brings it into sight.
+#[gpui::test]
+fn the_participant_surfaces_scroll_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let height = gpui::px(320.);
+    let (window, _view) = open_inspector(cx, "en");
+    cx.simulate_window_resize(window, gpui::size(gpui::px(1100.), height));
+    let seen = tab::tab_through(cx, window, "space/inspector/", &[], |_, bounds| {
+        bounds.top() >= gpui::px(0.) && bounds.bottom() <= height
+    });
+    assert!(seen.len() >= 5, "{seen:?}");
 }

@@ -5,6 +5,8 @@
 
 #[path = "../../eidola-gui/tests/support/a11y.rs"]
 mod a11y;
+#[path = "../../eidola-gui/tests/support/tab.rs"]
+mod tab;
 
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
@@ -751,4 +753,84 @@ fn the_account_fields_hold_what_is_written(cx: &mut TestAppContext) {
             secret.aria
         );
     }
+}
+
+/// Tab through `screen` on a phone too short for it: below the bar with its
+/// title, and above whatever stands at the bottom.
+fn tab_through(phone: &mut Phone, screen: &str, controls: usize) {
+    const HEIGHT: gpui::Pixels = px(360.);
+    phone.wait_for(&format!("{screen}/title"));
+    phone.cx.simulate_resize(size(px(390.), HEIGHT));
+    let bar = phone.wait_for(&format!("{screen}/title")).bounds.bottom();
+    let window = phone.cx.update(|window, _| window.window_handle());
+    let in_bar = [
+        format!("{screen}/back"),
+        format!("{screen}/settings"),
+        format!("{screen}/new"),
+    ];
+    let seen = tab::tab_through(
+        &mut phone.cx,
+        window,
+        &format!("{screen}/"),
+        &[],
+        |name, bounds| {
+            let top = if in_bar.iter().any(|own| own == name) {
+                px(0.)
+            } else {
+                bar
+            };
+            bounds.top() >= top && bounds.bottom() <= HEIGHT
+        },
+    );
+    assert!(seen.len() >= controls, "{screen}: only {seen:?}");
+    phone.cx.simulate_resize(size(px(390.), px(1600.)));
+}
+
+#[gpui::test]
+fn settings_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["en"], Profile::Account);
+    tab_through(&mut phone, "library", 2);
+    phone.tap("library/settings");
+    tab_through(&mut phone, "settings", 5);
+    for (screen, controls) in [
+        ("appearance", 10),
+        ("updates", 1),
+        ("wallet", 1),
+        ("about", 2),
+    ] {
+        phone.tap(&format!("settings/{screen}"));
+        tab_through(&mut phone, screen, controls);
+        phone.tap(&format!("{screen}/back"));
+    }
+}
+
+#[gpui::test]
+fn the_account_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["en"], Profile::Account);
+    phone.tap("library/settings");
+    phone.tap("settings/account");
+    tab_through(&mut phone, "account", 4);
+    phone.tap("account/purchase");
+    tab_through(&mut phone, "purchase", 2);
+}
+
+#[gpui::test]
+fn the_first_run_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["en"], Profile::New);
+    for page in ["about", "responsibility"] {
+        phone.wait_for(&format!("onboarding/page/{page}"));
+        tab_through(&mut phone, "onboarding", 1);
+        phone.tap("onboarding/cta/understood");
+    }
+    phone.wait_for("onboarding/page/get-started");
+    tab_through(&mut phone, "onboarding", 3);
+    phone.tap("onboarding/cta/existing-account");
+    phone.wait_for("onboarding/page/existing-account");
+    tab_through(&mut phone, "onboarding", 3);
+}
+
+#[gpui::test]
+fn the_library_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["en"], Profile::Conversations);
+    tab_through(&mut phone, "library", 4);
 }

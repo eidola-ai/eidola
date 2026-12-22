@@ -3,6 +3,8 @@
 
 #[path = "support/panes.rs"]
 mod panes;
+#[path = "support/tab.rs"]
+mod tab;
 
 use eidola_app_core::{
     AttestationDetail, AttestationInfo, RequestDetail, RequestInfo, SpaceInfo, SpendTrailEntry,
@@ -598,5 +600,27 @@ fn a_failed_refresh_is_said_in_full(cx: &mut TestAppContext) {
         let value = said.value.as_deref().unwrap();
         assert!(value.starts_with(starts), "{value}");
         assert!(value.contains("database is locked"), "{value}");
+    }
+}
+
+/// An entry longer than the window scrolls to where the keyboard goes.
+#[gpui::test]
+fn an_open_entry_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view) = record(cx);
+    view.update(cx, |v, _| {
+        let mut detail = request_detail();
+        detail.request_body = Some(vec![b'x'; 200]);
+        detail.response_headers = Some("content-type: text/plain".into());
+        v.set_detail_for_test(Some(RecordDetail::Request(Box::new(detail))))
+    });
+    let height = gpui::px(300.);
+    cx.simulate_window_resize(window, gpui::size(gpui::px(760.), height));
+    let seen = tab::tab_through(cx, window, "record/", &["record/tab/"], |_, bounds| {
+        bounds.top() >= gpui::px(0.) && bounds.bottom() <= height
+    });
+    for payload in ["req-headers", "req-body", "resp-headers", "resp-body"] {
+        let copy = format!("record/detail/copy/{payload}");
+        assert!(seen.contains(&copy), "{copy} was not reached: {seen:?}");
     }
 }
