@@ -256,7 +256,7 @@ impl BackendsSettingsView {
                 out.push(
                     div()
                         .w_full()
-                        .track_focus(&self.row_focus(STATE_RETRY_KEY, cx))
+                        .track_focus(&self.row_focus(STATE_RETRY_KEY, cx).tab_stop(false))
                         .child(crate::participants::load_error_panel(
                             "settings/backends/local/retry",
                             msg::backends_local_load_failed(cx),
