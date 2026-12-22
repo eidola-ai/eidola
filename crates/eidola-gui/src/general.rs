@@ -537,8 +537,14 @@ impl Render for GeneralView {
                             gpui::Role::Button,
                             msg::general_text_size_smaller_name(cx, percent.to_string()),
                         )
-                        .when(at_min, |el| el.opacity(0.4).tab_stop(false))
-                        .on_click(cx.listener(|this, _, _, cx| this.zoom_out(cx))),
+                        .probe_disabled(at_min)
+                        .map(|el| {
+                            if at_min {
+                                el.opacity(0.4)
+                            } else {
+                                el.on_click(cx.listener(|this, _, _, cx| this.zoom_out(cx)))
+                            }
+                        }),
                 )
                 .child(
                     choice_chip("text-size-larger", "A+".into(), false, cx)
@@ -547,8 +553,14 @@ impl Render for GeneralView {
                             gpui::Role::Button,
                             msg::general_text_size_larger_name(cx, percent.to_string()),
                         )
-                        .when(at_max, |el| el.opacity(0.4).tab_stop(false))
-                        .on_click(cx.listener(|this, _, _, cx| this.zoom_in(cx))),
+                        .probe_disabled(at_max)
+                        .map(|el| {
+                            if at_max {
+                                el.opacity(0.4)
+                            } else {
+                                el.on_click(cx.listener(|this, _, _, cx| this.zoom_in(cx)))
+                            }
+                        }),
                 )
                 .child(
                     choice_chip(

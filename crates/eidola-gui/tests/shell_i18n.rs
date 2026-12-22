@@ -526,6 +526,50 @@ fn each_onboarding_step_takes_the_focus_and_says_which_it_is(cx: &mut TestAppCon
     );
 }
 
+/// The controls that wait for something say so, and are out of the tab order.
+#[gpui::test]
+fn a_control_that_does_nothing_now_says_it_is_unavailable(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |s| {
+        furnished(s);
+        s.config_state = Some(ConfigState {
+            font_scale: eidola_app_core::config::FONT_SCALE_MIN,
+            ..config()
+        });
+        s.update_checking = true;
+    });
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    let tree = a11y::tree(cx, window);
+    assert!(tree.probed("settings/general/text-size/smaller").disabled);
+    assert!(!tree.probed("settings/general/text-size/larger").disabled);
+    // A test binary is not an app macOS can open at login.
+    assert!(
+        tree.named(Role::Switch, &msg_in::general_login_item_name("en"))
+            .disabled
+    );
+
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| UpdatesView::new(stores.clone(), window, cx))
+    });
+    assert!(a11y::tree(cx, window).probed("updates/check").disabled);
+
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| OnboardingView::new(stores.clone(), window, cx))
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for cta in ["pause", "tool", "control", "responsibility", "new-account"] {
+        click(cx, window, &format!("onboarding/cta/{cta}"));
+    }
+    let tree = a11y::tree(cx, window);
+    assert!(
+        tree.probed("onboarding/agree").disabled,
+        "there is no document yet to agree to"
+    );
+    assert!(tree.probed("onboarding/cta/create").disabled);
+}
+
 // ---------------------------------------------------------------------------
 // Window chrome
 // ---------------------------------------------------------------------------

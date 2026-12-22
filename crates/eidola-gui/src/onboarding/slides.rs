@@ -338,7 +338,7 @@ impl RenderOnce for CreateAccount {
                             let next = !self.agreed;
                             d.on_click(move |_, window, cx| toggle(&next, window, cx))
                         } else {
-                            d.tab_stop(false)
+                            d.probe_disabled(true)
                         }
                     })
                     .child(
@@ -415,7 +415,7 @@ impl RenderOnce for CreateAccount {
                 if enabled {
                     d.on_click(self.on_create)
                 } else {
-                    d.tab_stop(false)
+                    d.probe_disabled(true)
                 }
             })
             .child(
@@ -821,7 +821,7 @@ fn cta_button_when(
             if enabled {
                 d.on_click(on_click)
             } else {
-                d.tab_stop(false)
+                d.probe_disabled(true)
             }
         })
         .child(

@@ -352,7 +352,7 @@ impl Render for UpdatesView {
                     // click either way.)
                     .map(|d| {
                         if checking {
-                            d.tab_stop(false)
+                            d.probe_disabled(true)
                         } else {
                             d.on_click(cx.listener(|this, _, _, cx| this.check_now(cx)))
                         }
@@ -593,7 +593,7 @@ fn render_update_available(
                 this.update.update(cx, |store, cx| store.install(cx));
             }));
         } else {
-            wrap = wrap.tab_stop(false);
+            wrap = wrap.probe_disabled(true);
         }
         buttons = buttons.child(
             wrap.child(
