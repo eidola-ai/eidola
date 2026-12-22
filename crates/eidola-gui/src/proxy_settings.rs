@@ -35,13 +35,13 @@ use gpui::{
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
     div, prelude::FluentBuilder, px,
 };
+use gpui_component::h_flex;
 use gpui_component::{
     ActiveTheme, Sizable, StyledExt,
     input::{Input, InputState},
     switch::Switch,
     v_flex,
 };
-use gpui_component::{h_flex, label::Label};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -470,7 +470,11 @@ impl Render for ProxySettingsView {
             .track_focus(&self.focus_handle)
             // A handback target must carry a role, or the adapter has no node
             // to report focus on (`settings/backends/pane`'s rule).
-            .probe("settings/proxy/pane", gpui::Role::Region, "Proxy")
+            .probe(
+                "settings/proxy/pane",
+                gpui::Role::Region,
+                msg::settings_proxy(cx),
+            )
             .px_6()
             .py_5()
             .gap_4()

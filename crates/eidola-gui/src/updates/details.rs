@@ -19,6 +19,12 @@ use super::UpdatesView;
 use crate::i18n::msg_in;
 use crate::probe::Probe as _;
 
+/// An entry of the Rekor transparency log, by its index.
+fn rekor(index: impl std::fmt::Display) -> String {
+    // not localized: the log's name and an identifier in it.
+    format!("Rekor #{index}")
+}
+
 /// What a row says about a value, and the value on the line under it.
 fn titled(title: SharedString, value: &str) -> String {
     format!("{title}\n{value}")
@@ -187,7 +193,7 @@ impl<'a> UpdateDetails<'a> {
         let mut claims = BTreeMap::<&str, Vec<String>>::new();
         let mut present = BTreeSet::new();
         for a in &self.attestations {
-            let mut signer = format!("{} · {}\nRekor #{}", a.name, a.jurisdiction, a.rekor);
+            let mut signer = format!("{} · {}\n{}", a.name, a.jurisdiction, rekor(a.rekor));
             if let Some(key) = a.key {
                 present.insert(key);
                 signer.push('\n');
@@ -265,7 +271,7 @@ impl<'a> UpdateDetails<'a> {
                     &ci.source_commit,
                 ))
                 .row(titled(msg_in::updates_runner(tag), &ci.environment))
-                .row(format!("Rekor #{}", ci.rekor_log_index))
+                .row(rekor(ci.rekor_log_index))
                 .row(titled(
                     msg_in::updates_manifest_sha256(tag),
                     &ci.manifest_sha256,
@@ -291,7 +297,7 @@ impl<'a> UpdateDetails<'a> {
                         msg_in::updates_manifest_signer(tag),
                         &release.ci_identity,
                     ))
-                    .row(format!("Rekor #{}", release.rekor_log_index))
+                    .row(rekor(release.rekor_log_index))
                     .row(titled(
                         msg_in::updates_manifest_sha256(tag),
                         &release.manifest_sha256,

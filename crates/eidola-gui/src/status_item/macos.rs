@@ -240,6 +240,7 @@ fn build(
     let bar = NSStatusBar::systemStatusBar();
     let item = bar.statusItemWithLength(NSVariableStatusItemLength);
     // Without an autosave name macOS forgets where the user dragged the item.
+    // not localized: a preference key.
     item.setAutosaveName(Some(&NSString::from_str("EidolaStatusItem")));
 
     let Some(button) = item.button(mtm) else {

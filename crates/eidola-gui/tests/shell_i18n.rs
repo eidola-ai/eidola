@@ -282,7 +282,6 @@ fn the_general_pane_can_be_read(cx: &mut TestAppContext) {
             msg_in::general_appearance(tag),
             msg_in::general_day_night_note(tag),
             msg_in::general_time_of_day_note(tag),
-            msg_in::general_light_note(tag),
             msg_in::general_text_size_note(tag),
             msg_in::general_language_note(tag),
             msg_in::general_startup(tag),
@@ -412,7 +411,7 @@ fn an_update_and_what_stopped_it_can_be_read(cx: &mut TestAppContext) {
         ]
     });
 
-    let mut stands = |cx: &mut TestAppContext, status: InstallStatus| {
+    let stands = |cx: &mut TestAppContext, status: InstallStatus| {
         stores
             .update
             .update(cx, |s, cx| s.set_install_status_for_test(status, cx));
@@ -422,7 +421,7 @@ fn an_update_and_what_stopped_it_can_be_read(cx: &mut TestAppContext) {
     let failed = stands(
         cx,
         InstallStatus::Failed {
-            version: "0.2.0".into(),
+            version: Some("0.2.0".into()),
             cause: InstallFailure::Storage,
             message: "No space left on device".into(),
         },
@@ -541,10 +540,7 @@ fn the_primary_menu_holds_the_keyboard_and_gives_it_back(cx: &mut TestAppContext
         let chrome = ChromeRoot::always(view.into(), cx);
         chrome.downcast::<ChromeRoot>().expect("the chrome")
     });
-    let before = about.unwrap().read_with(cx, |v, cx| {
-        use gpui::Focusable as _;
-        v.focus_handle(cx)
-    });
+    let before = about.unwrap().read_with(cx, |v, _| v.focus_handle());
     assert!(is_focused(cx, window, &before));
 
     click(cx, window, "chrome/menu");

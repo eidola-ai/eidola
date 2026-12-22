@@ -11776,7 +11776,7 @@ fn a_proxy_refusal_is_localized_and_follows_the_locale(cx: &mut TestAppContext) 
     assert!(!refusal.contains("config error"), "{refusal}");
     assert_eq!(
         listen,
-        "Couldn't listen on 127.0.0.1:11437 — Address already in use"
+        "Couldn't listen on 127.0.0.1:11437 — “Address already in use”"
     );
 
     // Nothing is re-emitted between these — only the locale changes.
@@ -11784,17 +11784,17 @@ fn a_proxy_refusal_is_localized_and_follows_the_locale(cx: &mut TestAppContext) 
         (
             "fr",
             "Adresse : Le proxy a besoin d'un port.",
-            "Impossible d'écouter sur 127.0.0.1:11437 — Address already in use",
+            "Impossible d'écouter sur 127.0.0.1:11437 — « Address already in use »",
         ),
         (
             "zh-Hans",
             "地址：代理需要一个端口。",
-            "无法在 127.0.0.1:11437 上监听 —— Address already in use",
+            "无法在 127.0.0.1:11437 上监听 —— “Address already in use”",
         ),
         (
             "en",
             "Address: The proxy needs a port.",
-            "Couldn't listen on 127.0.0.1:11437 — Address already in use",
+            "Couldn't listen on 127.0.0.1:11437 — “Address already in use”",
         ),
     ] {
         cx.update(|cx| eidola_gui::i18n::apply(tag, cx));

@@ -748,7 +748,7 @@ fn slide_frame(
         .disabled(true);
     // The editor paints glyphs and no text node, so its container says what
     // the prose does.
-    let spoken = spoken_text(&prose_state.read(cx).value(), &[]);
+    let spoken = spoken_text(prose_state.read(cx).value(), &[]);
     let prose = div()
         .id("onboarding-prose")
         .role(Role::Label)
