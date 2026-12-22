@@ -124,6 +124,43 @@ impl ThemeColor {
     }
 }
 
+/// The words an alert's title row shows in place of its `[!KIND]` tag:
+/// English, as GitHub prints them, unless a localized host sets its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AlertTitles {
+    pub note: SharedString,
+    pub tip: SharedString,
+    pub important: SharedString,
+    pub warning: SharedString,
+    pub caution: SharedString,
+}
+
+impl AlertTitles {
+    pub fn of(&self, kind: crate::syntax::AlertKind) -> &SharedString {
+        use crate::syntax::AlertKind;
+        match kind {
+            AlertKind::Note => &self.note,
+            AlertKind::Tip => &self.tip,
+            AlertKind::Important => &self.important,
+            AlertKind::Warning => &self.warning,
+            AlertKind::Caution => &self.caution,
+        }
+    }
+}
+
+impl Default for AlertTitles {
+    fn default() -> Self {
+        use crate::syntax::AlertKind;
+        Self {
+            note: AlertKind::Note.title().into(),
+            tip: AlertKind::Tip.title().into(),
+            important: AlertKind::Important.title().into(),
+            warning: AlertKind::Warning.title().into(),
+            caution: AlertKind::Caution.title().into(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct MarkdownStyle {
     pub font_family: SharedString,
@@ -319,6 +356,9 @@ pub struct MarkdownStyle {
     pub alert_warning_color: Hsla,
     pub alert_caution_color: Hsla,
 
+    /// What an alert's title row says, by kind.
+    pub alert_titles: AlertTitles,
+
     /// Which theme-derived colors the caller set explicitly, one bit per
     /// [`ThemeColor`]. [`MarkdownStyle::refresh_theme_colors`] re-derives the
     /// rest every frame, so an override survives a Day/Night flip and
@@ -395,6 +435,7 @@ impl MarkdownStyle {
             alert_important_color: color(ThemeColor::AlertImportant),
             alert_warning_color: color(ThemeColor::AlertWarning),
             alert_caution_color: color(ThemeColor::AlertCaution),
+            alert_titles: AlertTitles::default(),
 
             color_overrides: 0,
         }
@@ -542,6 +583,18 @@ impl MarkdownStyle {
         }
     }
 
+    /// Give each alert's title row in `blocks` this style's words. A title
+    /// showing its source (the caret is on it) keeps it.
+    pub(crate) fn title_alerts(&self, blocks: &mut [crate::render_spec::RenderBlock]) {
+        for block in blocks {
+            if let crate::render_spec::BlockKind::AlertTitle { kind } = block.kind {
+                for title in &mut block.substitutions {
+                    title.display = self.alert_titles.of(kind).to_string();
+                }
+            }
+        }
+    }
+
     /// The color of an alert of `kind`: its bar and its title.
     pub fn alert_color(&self, kind: crate::syntax::AlertKind) -> Hsla {
         use crate::syntax::AlertKind;
@@ -612,6 +665,7 @@ impl MarkdownStyle {
             alert_important_color,
             alert_warning_color,
             alert_caution_color,
+            alert_titles,
             color_overrides,
             heading_font_size: _,
             heading_weight: _,
@@ -666,6 +720,7 @@ impl MarkdownStyle {
             && *alert_important_color == other.alert_important_color
             && *alert_warning_color == other.alert_warning_color
             && *alert_caution_color == other.alert_caution_color
+            && *alert_titles == other.alert_titles
             && *color_overrides == other.color_overrides
     }
 

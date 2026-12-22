@@ -687,6 +687,102 @@ mod driver {
                 },
             },
             Scene {
+                name: "space_cascade_paused",
+                description: "Space view: agents reached the conversation's cascade limit — the paused notice, floating over the posts",
+                default_size: size(px(760.), px(680.)),
+                build: |window, cx| {
+                    let stores = ready_stores(cx);
+                    let view = cx.new(|cx| {
+                        SpaceView::new(
+                            stores.clone(),
+                            Some("demo".into()),
+                            WindowInput::new(cx),
+                            window,
+                            cx,
+                        )
+                    });
+                    let space = view.read(cx).space().clone();
+                    space.update(cx, |s, cx| {
+                        s.set_post_tree_for_test(fixtures::kitchen_sink_posts(), cx)
+                    });
+                    space.update(cx, |s, cx| {
+                        s.emit_cascade_paused_for_test(4, 4, "a2".into(), cx)
+                    });
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "space_drafts_unsaved",
+                description: "Space view: drafts the disk refused — the strip that says so, floating over the posts",
+                default_size: size(px(760.), px(680.)),
+                build: |window, cx| {
+                    let stores = ready_stores(cx);
+                    let view = cx.new(|cx| {
+                        SpaceView::new(
+                            stores.clone(),
+                            Some("demo".into()),
+                            WindowInput::new(cx),
+                            window,
+                            cx,
+                        )
+                    });
+                    let space = view.read(cx).space().clone();
+                    space.update(cx, |s, cx| {
+                        s.set_post_tree_for_test(fixtures::kitchen_sink_posts(), cx)
+                    });
+                    stores.drafts.update(cx, |d, cx| {
+                        d.fail_for_test("demo", eidola_gui::stores::DraftsFailure::Save, cx)
+                    });
+                    root(view, window, cx)
+                },
+            },
+            Scene {
+                name: "space_highlight_picker",
+                description: "Space view: a passage quoted from two other conversations — click its first words for the picker of the posts quoting it",
+                default_size: size(px(760.), px(680.)),
+                build: |window, cx| {
+                    let stores = ready_stores(cx);
+                    let view = cx.new(|cx| {
+                        SpaceView::new(
+                            stores.clone(),
+                            Some("demo".into()),
+                            WindowInput::new(cx),
+                            window,
+                            cx,
+                        )
+                    });
+                    let space = view.read(cx).space().clone();
+                    space.update(cx, |s, cx| {
+                        let posts = fixtures::kitchen_sink_posts();
+                        let quoted = posts[0].blocks[0].id.clone();
+                        let action = posts[0].action_id.clone();
+                        s.set_post_tree_for_test(posts, cx);
+                        let quote = |n: usize, author: &str, title: &str| {
+                            eidola_app_core::IncomingReference {
+                                action_id: format!("q{n}"),
+                                item_id: format!("q{n}-item"),
+                                space_id: format!("elsewhere-{n}"),
+                                ordinal: 1,
+                                content_block_id: Some(quoted.clone()),
+                                range_start: Some(0),
+                                range_end: Some(8),
+                                annotation: None,
+                                created_at: 0,
+                                author_label: author.into(),
+                                author_kind: "agent".into(),
+                                space_title: Some(title.into()),
+                            }
+                        };
+                        let quotes = vec![
+                            quote(1, "Sofia", "Spring tides"),
+                            quote(2, "Mara", "The moon"),
+                        ];
+                        s.seed_incoming_references_for_test(&action, quotes);
+                    });
+                    root(view, window, cx)
+                },
+            },
+            Scene {
                 name: "space_branches",
                 description: "Space view: a branched post tree with docked tail drafts (kitchen-sink fixture)",
                 default_size: size(px(900.), px(700.)),

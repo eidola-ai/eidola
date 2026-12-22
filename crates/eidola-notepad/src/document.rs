@@ -17,8 +17,8 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme, menu::ContextMenuExt};
 use gpui_markdown_editor::{
-    Copy, Cut, EditorCommand, MarkdownEditor, MarkdownEditorEvent, MarkdownEditorState, Paste,
-    SelectAll,
+    Accessibility, Copy, Cut, EditorCommand, MarkdownEditor, MarkdownEditorEvent,
+    MarkdownEditorState, Paste, SelectAll,
 };
 
 use crate::actions::{CloseWindow, RevertToSaved, Save, SaveAs, ShowInFinder};
@@ -60,10 +60,6 @@ pub struct DocumentView {
     dirty: bool,
     /// When this process last read or wrote the file.
     disk_stamp: Option<SystemTime>,
-    /// The accessible value: the text as it stood when the editor last
-    /// settled (opened, saved, or lost focus) — never per keystroke, which
-    /// would have a screen reader re-read the whole note on every character.
-    settled_text: SharedString,
     scroll: ScrollHandle,
     reveal_caret: Rc<Cell<bool>>,
     /// An unsaved-changes sheet is up, so a second ⌘W does not stack another.
@@ -115,7 +111,6 @@ impl DocumentView {
             path,
             untitled,
             format,
-            settled_text: text.clone().into(),
             saved_text: text,
             dirty: false,
             editor,
@@ -175,7 +170,6 @@ impl DocumentView {
         self.path = Some(path);
         self.untitled = 0;
         self.format = format;
-        self.settled_text = text.clone().into();
         self.saved_text = text;
         self.dirty = false;
         self.scroll.set_offset(point(px(0.), px(0.)));
@@ -204,11 +198,9 @@ impl DocumentView {
                 self.reveal_caret.set(true);
                 cx.notify();
             }
-            MarkdownEditorEvent::Blur => {
-                self.settled_text = editor.read(cx).value().to_string().into();
-                cx.notify();
-            }
-            MarkdownEditorEvent::Focus | MarkdownEditorEvent::PressEnter { .. } => {}
+            MarkdownEditorEvent::Focus
+            | MarkdownEditorEvent::Blur
+            | MarkdownEditorEvent::PressEnter { .. } => {}
         }
     }
 
@@ -351,7 +343,6 @@ impl DocumentView {
         self.path = Some(path);
         self.untitled = 0;
         self.dirty = self.editor.read(cx).value() != text;
-        self.settled_text = text.clone().into();
         self.saved_text = text;
         self.sync_window(window);
         cx.notify();
@@ -601,7 +592,7 @@ impl DocumentView {
                     .truncate()
                     .text_xs()
                     .text_color(muted)
-                    .child(title),
+                    .child(gpui::text!(title)),
             );
         eidola_gui::titlebar::make_draggable(band, "notepad-title-band", window, cx)
     }
@@ -630,16 +621,16 @@ impl Render for DocumentView {
             .id("notepad-body")
             .w_full()
             .max_w(BODY_MAX_WIDTH)
-            .probe_value(
+            .probe_bounds(
                 "notepad/document",
-                gpui::Role::TextInput,
-                label,
-                self.settled_text.clone(),
+                gpui::Role::MultilineTextInput,
+                label.clone(),
             )
             .child(
                 MarkdownEditor::new(&editor)
                     .style(prose_style(cx))
                     .min_height(px(fill))
+                    .accessible(Accessibility::new(label).id("notepad/document"))
                     // Registering the gesture is what has the editor place
                     // the caret under a right-click before the menu opens.
                     .on_context_menu(|_, _, _| {}),

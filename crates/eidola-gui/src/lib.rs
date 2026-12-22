@@ -25,6 +25,7 @@ pub mod lifecycle;
 pub use eidola_gui_common::loadable;
 pub mod login_item;
 pub use eidola_gui_common::network_copy;
+mod motion;
 pub mod network_settings;
 pub mod onboarding;
 pub mod open_windows;
@@ -38,7 +39,6 @@ pub use eidola_gui_common::probe;
 pub use eidola_gui_common::proxy;
 pub mod proxy_settings;
 pub mod record;
-mod reduce_motion;
 pub use eidola_gui_common::scrollbar;
 pub mod settings;
 pub mod solar;
@@ -203,8 +203,8 @@ pub fn run_with(opts: LaunchOptions) {
         // server-decorated window (every macOS window) that border is a
         // pass-through, so the opt-out needs no platform gate.
         gpui_component::set_window_border_enabled(false, cx);
-        reduce_motion::follow_system(cx);
         theme::install(cx);
+        motion::install(cx);
         // The source locale until `i18n::wire_config` below resolves the real
         // one — the same install-then-wire shape the theme uses.
         i18n::install(cx);

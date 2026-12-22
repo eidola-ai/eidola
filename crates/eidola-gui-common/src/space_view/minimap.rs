@@ -116,8 +116,7 @@ const LABEL_MAX_CHARS: usize = 56;
 /// assistive technology, and they were `content.chars().take(56)` — raw. So
 /// VoiceOver read the wire format aloud ("You: That's the sentence I keep
 /// snagging on: {{ embed 1 }} If") and cut mid-word with no ellipsis. Post
-/// bodies now carry their own text ([`spoken_text`], wave C); this stays the
-/// map's short form.
+/// bodies carry their own text; this is the map's short form.
 ///
 /// Deliberately *not* a markdown renderer: it drops the delimiters that are
 /// pure punctuation to the ear (block markers at a line's head, emphasis runs,
@@ -141,9 +140,8 @@ pub(crate) fn spoken_snippet(
 }
 
 /// A settled post's **whole** text as a screen reader should hear it — the
-/// same pipeline as [`spoken_snippet`] with no truncation. This is what a post
-/// row carries as its `aria_value` (wave C), so the conversation is readable
-/// rather than merely enumerable.
+/// same pipeline as [`spoken_snippet`] with no truncation. A post row carries
+/// it as its `aria_value` while it has no editor to say its text.
 ///
 /// Two consequences worth knowing, both deliberate: line structure folds to
 /// single spaces (an accessible value is one string, and the snippet pipeline
