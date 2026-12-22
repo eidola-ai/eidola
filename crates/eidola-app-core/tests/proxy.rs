@@ -2405,10 +2405,11 @@ async fn until(what: &str, done: impl Fn() -> bool) {
     .unwrap_or_else(|_| panic!("{what}"));
 }
 
-/// REGRESSION: **a caller that hangs up still holds its slot**, because its
-/// turn is still running and paying. Counting sockets let a client open a
-/// stream, hang up and open another for as long as its wallet lasted. Past
-/// the cap the proxy answers `503` with `Retry-After` and sends nothing
+/// REGRESSION: **a caller that hangs up is still counted**, because its turn
+/// is still running and paying. Counting sockets let a client open a stream,
+/// hang up and open another for as long as its wallet lasted. With no room
+/// among the turns settling for departed callers, the turn keeps its slot;
+/// past the cap the proxy answers `503` with `Retry-After` and sends nothing
 /// upstream; the slot comes back when the turn and its settlement end.
 #[test]
 fn a_completion_past_the_cap_is_told_to_come_back() {
@@ -2423,6 +2424,7 @@ fn a_completion_past_the_cap_is_told_to_come_back() {
         let key = armed(&core);
         let core = Arc::new(core);
         core.proxy_work().set_limit_for_test(1);
+        core.proxy_work().set_settling_limit_for_test(0);
         let runtime = core.runtime();
 
         let refused = runtime.block_on(async {
@@ -3104,6 +3106,195 @@ fn a_billed_turn_whose_recovery_stalls_still_frees_its_slot() {
         });
         assert!(mock.refund_hits() >= 1, "recovery was asked");
         assert_eq!(spending(&core), 1, "the hold is left for a later recovery");
+        hold.release();
+    });
+}
+
+/// A billed completion asked of `MODEL`, blocking or streamed.
+fn billed_post(key: &str, stream: bool) -> String {
+    post(
+        "/v1/chat/completions",
+        key,
+        &format!(
+            r#"{{"model":"{MODEL}","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+        ),
+    )
+}
+
+/// What the wallet holds `spending`, from inside the core's runtime.
+async fn spending_now(core: &AppCore) -> usize {
+    core.wallet_spending_credentials("eidola")
+        .await
+        .expect("wallet")
+        .len()
+}
+
+/// REGRESSION: **a billed turn whose caller has gone holds no slot while it
+/// waits to settle.** A gateway that stops before its head is waited on for
+/// the request's whole bound (past the gateway's own half-hour deadline: the
+/// head of a declared prefix may legitimately wait that long, and the hold
+/// settles only once the request has ended), and held against the cap a
+/// handful of those turned every new completion away for that long. The
+/// caller's departure moves the turn to the count of turns settling for
+/// departed callers, so its slot serves the next caller at once, on either
+/// transport; the wait itself is unchanged, and once the gateway ends the
+/// request the hold settles through recovery.
+#[test]
+fn a_billed_turn_left_before_its_head_gives_its_slot_back() {
+    run(|| {
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::Silent,
+            stream_hold: hold.clone(),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        core.proxy_work().set_limit_for_test(1);
+
+        core.runtime().block_on(async {
+            for (n, stream) in [false, true].into_iter().enumerate() {
+                // The one slot: the first turn's, given back, is the second's.
+                let (serving, client) = asking(&core, &billed_post(&key, stream)).await;
+                until("the gateway has the request", || hold.waiting() == n + 1).await;
+                assert_eq!(core.proxy_work().serving(), 1);
+                leave(serving, client).await;
+                until("the slot goes back with the caller", || {
+                    core.proxy_work().serving() == 0
+                })
+                .await;
+                assert_eq!(
+                    core.proxy_work().settling(),
+                    n + 1,
+                    "the turn still runs, outside the cap (stream: {stream})"
+                );
+                assert_eq!(spending_now(&core).await, n + 1, "its hold is in flight");
+            }
+            assert_eq!(hold.abandoned(), 0, "no request was dropped for nobody");
+
+            hold.release();
+            until("the turns end once the gateway ends their requests", || {
+                core.proxy_work().running() == 0
+            })
+            .await;
+            assert_eq!(spending_now(&core).await, 0, "both holds settled");
+        });
+        assert!(mock.refund_hits() >= 2, "settled through recovery");
+    });
+}
+
+/// The turns settling for departed callers are a stated number too. With
+/// that count full, a turn whose caller goes keeps its slot, so what departed
+/// callers can leave running stays bounded, and a newcomer past the cap is
+/// told to come back; both settle once their gateway ends their requests.
+#[test]
+fn a_departed_callers_turn_keeps_its_slot_while_the_settling_count_is_full() {
+    run(|| {
+        let hold = chat_harness::StreamHold::default();
+        let (mock, core, _dir) = core_for(MockConfig {
+            chat: ChatBehavior::Silent,
+            stream_hold: hold.clone(),
+            ..Default::default()
+        });
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+        core.proxy_work().set_limit_for_test(1);
+        core.proxy_work().set_settling_limit_for_test(1);
+
+        let refused = core.runtime().block_on(async {
+            let (serving, client) = asking(&core, &billed_post(&key, true)).await;
+            until("the gateway has the first request", || hold.waiting() == 1).await;
+            leave(serving, client).await;
+            until("the first turn leaves the cap", || {
+                core.proxy_work().settling() == 1
+            })
+            .await;
+
+            let (serving, client) = asking(&core, &billed_post(&key, true)).await;
+            until("the gateway has the second request", || hold.waiting() == 2).await;
+            leave(serving, client).await;
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert_eq!(core.proxy_work().serving(), 1, "no room: the slot is kept");
+            assert_eq!(core.proxy_work().settling(), 1);
+
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                exchange_text(&core, &billed_post(&key, true)),
+            )
+            .await
+            .expect("refused at once rather than admitted")
+        });
+        assert!(refused.starts_with("HTTP/1.1 503"), "{refused}");
+        assert!(refused.contains("proxy_overloaded"), "{refused}");
+        assert_eq!(
+            mock.chat_hits(),
+            2,
+            "the refused request never went upstream"
+        );
+
+        hold.release();
+        core.runtime().block_on(until("both turns settle", || {
+            core.proxy_work().running() == 0
+        }));
+        assert_eq!(spending(&core), 0);
+    });
+}
+
+/// A turn settling for a departed caller is still running when the full
+/// shutdown's drain ends: it is left with the rest, its hold `spending`, and
+/// the next process recovers that hold through the stranded-hold recovery.
+#[test]
+fn a_turn_settling_for_a_departed_caller_is_recovered_after_a_restart() {
+    run(|| {
+        let hold = chat_harness::StreamHold::default();
+        let config = MockConfig {
+            chat: ChatBehavior::Silent,
+            stream_hold: hold.clone(),
+            ..Default::default()
+        };
+        // The upstream runs on a runtime of its own so it outlives the core.
+        let mock_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("mock runtime");
+        let mock = mock_rt.block_on(chat_harness::start(config.clone()));
+        let (_unused, core, dir) = core_for(config);
+        core.runtime()
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
+            .expect("point at the lasting upstream");
+        with_account(&core);
+        let key = armed(&core);
+        let core = Arc::new(core);
+
+        let drained = core.runtime().block_on(async {
+            let (serving, client) = asking(&core, &billed_post(&key, true)).await;
+            until("the gateway has the request", || hold.waiting() == 1).await;
+            leave(serving, client).await;
+            until("the turn leaves the cap", || {
+                core.proxy_work().settling() == 1
+            })
+            .await;
+            core.drain_proxy(std::time::Duration::from_millis(300))
+                .await
+        });
+        assert_eq!(drained.completions_running, 1, "{drained:?}");
+        assert_eq!(spending(&core), 1, "the hold is in flight");
+
+        let core = Arc::try_unwrap(core)
+            .ok()
+            .expect("nothing left running holds the core itself");
+        drop(core);
+
+        let core = chat_harness::reopen_core(&dir, &mock.base_url);
+        assert_eq!(spending(&core), 1, "the next process finds the hold");
+        let recovered = core
+            .runtime()
+            .block_on(core.recover_spending_credentials("eidola"))
+            .expect("recovery");
+        assert_eq!(recovered.len(), 1, "and recovers it");
+        assert_eq!(spending(&core), 0);
         hold.release();
     });
 }

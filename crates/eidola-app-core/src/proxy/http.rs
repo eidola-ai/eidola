@@ -660,8 +660,9 @@ async fn completions_response(
     }
     // **Admission is counted on the work, not the socket**, and the ticket
     // travels into the task that runs the turn on the core's runtime: a caller
-    // that hangs up stops its delivery, never the turn, so only the turn's own
-    // end can return the slot (`super::work`). Taken here, with nothing
+    // that hangs up stops its delivery, never the turn, so only the turn can
+    // return the slot — at its end, or when it is left only settling for a
+    // caller that has gone (`super::work`). Taken here, with nothing
     // awaited before either dispatch, for the latch's reason.
     let ticket = match core.proxy_work.admit() {
         Ok(ticket) => ticket,
