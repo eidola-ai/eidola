@@ -1235,3 +1235,179 @@ fn the_composer_is_a_text_field_holding_the_draft(cx: &mut TestAppContext) {
     }
     probe::set_probes_enabled(false);
 }
+
+/// How many times the conversation says `text`, in a label or a value. The
+/// map beside it, whose places are named by how each message opens, is not
+/// counted.
+fn times_said(tree: &a11y::Tree, text: &str) -> usize {
+    let nodes = tree.root.walk();
+    nodes
+        .iter()
+        .find(|node| node.is(Role::Main))
+        .expect("the page has a conversation")
+        .walk()
+        .into_iter()
+        .flat_map(|node| [node.label.as_deref(), node.value.as_deref()])
+        .flatten()
+        .map(|said| said.matches(text).count())
+        .sum()
+}
+
+/// A found passage is read once, to its end, by the card the list points at.
+#[gpui::test]
+fn a_find_result_says_the_whole_passage_once(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let passage = format!("a kestrel {} at last", "over the field ".repeat(20).trim());
+    let (window, view, _) = open(cx, vec![post("a1", None, None, &passage)]);
+    let focus = view.read_with(cx, |v, _| v.focus_handle());
+    cx.update_window(window, |_, window, cx| {
+        focus.dispatch_action(&eidola_gui::actions::FindInSpace, window, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for key in ["k", "e", "s"] {
+        press(cx, window, key);
+    }
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.toggle_find_overlay(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    for (locale, name) in [("en", "You: "), ("zh-Hans", "你：")] {
+        speak(cx, locale);
+        let tree = a11y::tree(cx, window);
+        let results = tree.probed("space/find/results");
+        let card = tree.probed("space/find/result/0");
+        assert_eq!(card.label, Some(format!("{name}{passage}")));
+        let said = results
+            .walk()
+            .into_iter()
+            .flat_map(|node| [node.label.as_deref(), node.value.as_deref()])
+            .flatten()
+            .filter(|said| said.contains("at last"))
+            .count();
+        assert_eq!(said, 1, "{locale}:\n{tree}");
+    }
+    probe::set_probes_enabled(false);
+}
+
+/// A draft that is not being written is read once, by the control that opens
+/// it.
+#[gpui::test]
+fn a_draft_left_on_a_branch_is_read_once(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "question")]);
+    let editor = view
+        .read_with(cx, |v, _| v.tail_draft_state_for_test())
+        .expect("a draft stands at the end");
+    cx.update(|cx| editor.update(cx, |e, cx| e.set_value("half a **thought**", cx)));
+    let inactive = |tree: &a11y::Tree| {
+        tree.root
+            .walk()
+            .into_iter()
+            .find(|n| {
+                n.probe
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("space/draft/inactive/"))
+            })
+            .cloned()
+    };
+    // Its place is on show once nothing is being written in it.
+    cx.update(|cx| view.update(cx, |v, cx| v.retire_draft_for_test(cx)));
+    for (locale, name) in [
+        ("en", "Draft — open to edit: half a thought"),
+        ("fr", "Brouillon, ouvrir pour modifier : half a thought"),
+    ] {
+        speak(cx, locale);
+        let tree = a11y::tree(cx, window);
+        let draft = inactive(&tree).unwrap_or_else(|| panic!("no draft:\n{tree}"));
+        assert!(draft.is(Role::Button));
+        assert_eq!(draft.label.as_deref(), Some(name));
+        assert_eq!(times_said(&tree, "half a thought"), 1, "{locale}:\n{tree}");
+    }
+    probe::set_probes_enabled(false);
+}
+
+/// A reply can be read while it is written, a finished paragraph at a time, and
+/// every paragraph is said once: as it arrives, as it ends, and once it is a
+/// message like the others.
+#[gpui::test]
+fn a_reply_is_readable_as_it_arrives_and_once_it_settles(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let question = post("a1", None, None, "question");
+    let (window, view, _) = open(cx, vec![question.clone()]);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    let seq = cx.update(|cx| {
+        space.update(cx, |s, cx| {
+            s.push_streaming_turn_for_test(
+                Some("gemma".into()),
+                Some("a1".into()),
+                StreamingResponse {
+                    reasoning: "Weigh it.\nThen dec".into(),
+                    expanded: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        })
+    });
+    let reply = ["First thought.", "Second thought.", "Last thought."];
+    let said = |cx: &mut TestAppContext| {
+        let tree = a11y::tree(cx, window);
+        reply.map(|text| times_said(&tree, text))
+    };
+    let streaming = format!("space/streaming/{seq}");
+
+    assert_eq!(said(cx), [0, 0, 0]);
+    let mut text = String::new();
+    for (delta, expected) in [
+        ("First ", [0, 0, 0]),
+        ("thought.", [0, 0, 0]),
+        ("\n\nSec", [1, 0, 0]),
+        ("ond thought.\n\nLast", [1, 1, 0]),
+        (" thought.", [1, 1, 0]),
+    ] {
+        text += delta;
+        cx.update(|cx| space.update(cx, |s, cx| s.push_content_delta_for_test(seq, delta, cx)));
+        cx.run_until_parked();
+        assert_eq!(said(cx), expected, "after {text:?}");
+        let tree = a11y::tree(cx, window);
+        // Nothing of it is announced by itself.
+        for node in tree.probed(&streaming).walk() {
+            assert_eq!(node.live(), None, "{node:?}");
+        }
+        assert_eq!(times_said(&tree, "Weigh it."), 1, "{tree}");
+        assert_eq!(times_said(&tree, "Then dec"), 0, "{tree}");
+    }
+    for (locale, body) in [("en", "Message text"), ("es", "Texto del mensaje")] {
+        speak(cx, locale);
+        a11y::tree(cx, window).probed(&streaming);
+        let tree = a11y::tree(cx, window);
+        assert!(
+            tree.probed(&streaming)
+                .walk()
+                .iter()
+                .any(|n| n.is(Role::Document) && n.label.as_deref() == Some(body)),
+            "{tree}"
+        );
+    }
+
+    let settled = post("a2", Some("a1"), Some("Gemma"), &text);
+    cx.update(|cx| {
+        space.update(cx, |s, cx| {
+            s.apply_turn_success_for_test(seq, vec![question, settled], false, cx)
+        })
+    });
+    // From the first frame that shows it.
+    assert_eq!(said(cx), [1, 1, 1]);
+    let tree = a11y::tree(cx, window);
+    assert!(
+        !tree
+            .root
+            .walk()
+            .iter()
+            .any(|n| n.probe.as_deref() == Some(&streaming)),
+        "{tree}"
+    );
+    probe::set_probes_enabled(false);
+}

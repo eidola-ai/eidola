@@ -20,9 +20,10 @@
 //! Nothing here runs while accessibility is inactive, and nothing here affects
 //! layout or paint: nodes are synthetic, built once the blocks are laid out.
 //!
-//! A host leaves an editor whose text is streaming unannounced, by not opting
-//! it in until the text has settled: each frame's tree is compared with the
-//! last, and every difference is reported.
+//! Each frame's tree is compared with the last and every difference reported, so
+//! a host whose text is still arriving says so ([`Accessibility::growing`]):
+//! the block being written then waits until it is finished, and what has been
+//! described does not change under a reader.
 
 mod field;
 mod outline;
@@ -90,7 +91,8 @@ pub mod roles {
 /// [module docs](self) and [`crate::MarkdownEditor::accessible`].
 #[derive(Clone)]
 pub struct Accessibility {
-    /// Names the editor: what is written in it, or what it shows.
+    /// Names the editor: what is written in it, or what it shows. Empty where
+    /// what holds a read-only document already names it.
     pub label: SharedString,
     /// The identifier assistive technology and UI automation find it by.
     pub id: Option<SharedString>,
@@ -98,6 +100,12 @@ pub struct Accessibility {
     pub placeholder: Option<SharedString>,
     /// The words the editor says itself.
     pub words: AccessibilityWords,
+    /// Whether an editable field holds a single line.
+    pub single_line: bool,
+    /// What is wrong with an editable field's text, if anything is.
+    pub invalid: Option<SharedString>,
+    /// Whether a read-only document's text is still arriving at its end.
+    pub growing: bool,
 }
 
 impl Accessibility {
@@ -107,6 +115,9 @@ impl Accessibility {
             id: None,
             placeholder: None,
             words: AccessibilityWords::default(),
+            single_line: false,
+            invalid: None,
+            growing: false,
         }
     }
 
@@ -122,6 +133,21 @@ impl Accessibility {
 
     pub fn words(mut self, words: AccessibilityWords) -> Self {
         self.words = words;
+        self
+    }
+
+    pub fn single_line(mut self) -> Self {
+        self.single_line = true;
+        self
+    }
+
+    pub fn invalid(mut self, wrong: Option<SharedString>) -> Self {
+        self.invalid = wrong;
+        self
+    }
+
+    pub fn growing(mut self) -> Self {
+        self.growing = true;
         self
     }
 }
@@ -237,11 +263,16 @@ pub(crate) struct Document {
     /// The selection, and whether its caret at a wrap opens the lower row,
     /// for an editable editor.
     pub(crate) field: Option<(Selection, bool)>,
+    /// Whether the last block may still be being written.
+    pub(crate) growing: bool,
 }
 
 impl Document {
     /// Describe the document as children of the node being built.
-    pub(crate) fn describe(self, builder: &mut A11ySubtreeBuilder) {
+    pub(crate) fn describe(mut self, builder: &mut A11ySubtreeBuilder) {
+        if self.growing {
+            outline::drop_unfinished(&mut self.tree);
+        }
         let blocks = self.frame.blocks.take();
         let outline = outline::Outline {
             source: &self.source,

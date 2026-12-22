@@ -2,6 +2,7 @@
 
 editor-post-body = 消息正文
 editor-post-edit = 编辑消息
+editor-draft-open = 草稿——打开以编辑：{ $text }
 editor-code = 代码
 editor-code-in = { $language } 代码
 editor-quote = 引用

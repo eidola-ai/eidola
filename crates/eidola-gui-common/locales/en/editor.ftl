@@ -7,6 +7,9 @@
 editor-post-body = Message text
 # The spoken name of the same text while the reader is changing it. A command.
 editor-post-edit = Edit message
+# The spoken name of an unsent message shown among the others. Activating it puts
+# the reader back to writing it. $text is what it says so far.
+editor-draft-open = Draft — open to edit: { $text }
 
 # What a screen reader says of formatted text that is otherwise only seen.
 

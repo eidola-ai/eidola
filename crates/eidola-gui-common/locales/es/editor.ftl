@@ -2,6 +2,7 @@
 
 editor-post-body = Texto del mensaje
 editor-post-edit = Editar mensaje
+editor-draft-open = Borrador, abrir para editar: { $text }
 editor-code = Código
 editor-code-in = Código, { $language }
 editor-quote = Cita

@@ -2,6 +2,7 @@
 
 editor-post-body = 訊息內文
 editor-post-edit = 編輯訊息
+editor-draft-open = 草稿——打開以編輯：{ $text }
 editor-code = 程式碼
 editor-code-in = { $language } 程式碼
 editor-quote = 引用

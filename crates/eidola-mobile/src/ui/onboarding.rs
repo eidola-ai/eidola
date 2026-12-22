@@ -1099,12 +1099,12 @@ impl Render for OnboardingView {
         }
         let text = self.body_text(cx);
         self.prose.update(cx, |p, cx| p.sync(text, cx));
-        let (heading, words) = self.prose.read(cx).spoken();
+        let title = self.prose.read(cx).title();
         // Named by its page, so that turning one is a move to another element.
         let page = format!("onboarding/page/{}", self.page().key());
         let words = div()
             .id(SharedString::from(page.clone()))
-            .probe_value(page, Role::Article, heading, words)
+            .probe(page, Role::Article, title)
             .when_some(screen_focus(cx), |d, focus| d.track_focus(&focus))
             .child(self.prose.clone());
         let back = self.can_go_back().then(|| {

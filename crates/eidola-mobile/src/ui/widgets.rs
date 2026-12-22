@@ -27,6 +27,7 @@ use gpui_markdown_editor::{MarkdownEditor, MarkdownEditorEvent, MarkdownEditorSt
 use super::i18n::msg;
 use super::theme;
 use super::{GUTTER, HEADER_HEIGHT, TOUCH, scaled};
+use eidola_gui_common::editor_words;
 use eidola_gui_common::probe::Probe as _;
 
 pub type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -483,28 +484,17 @@ pub fn grouped_digest(digest: &str) -> SharedString {
 /// inside the field asks for the keyboard.
 pub struct TextField {
     editor: Entity<MarkdownEditorState>,
-    /// The value as assistive technology is told it: taken when the field is
-    /// left or cleared, so typing does not make it read the whole again. While
-    /// the field is edited, the page's own text control says what is typed.
-    spoken: SharedString,
-    _subscriptions: [Subscription; 2],
+    _subscription: Subscription,
 }
 
 impl TextField {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| MarkdownEditorState::new(window, cx));
-        let handle = editor.focus_handle(cx).tab_index(0).tab_stop(true);
-        let subscriptions = [
-            cx.subscribe(&editor, |_, _, _: &MarkdownEditorEvent, cx| cx.notify()),
-            cx.on_blur(&handle, window, |this, _, cx| {
-                this.spoken = this.value(cx).into();
-                cx.notify();
-            }),
-        ];
+        let _ = editor.focus_handle(cx).tab_index(0).tab_stop(true);
+        let subscription = cx.subscribe(&editor, |_, _, _: &MarkdownEditorEvent, cx| cx.notify());
         Self {
             editor,
-            spoken: SharedString::default(),
-            _subscriptions: subscriptions,
+            _subscription: subscription,
         }
     }
 
@@ -531,7 +521,6 @@ impl TextField {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.editor.update(cx, |e, cx| e.set_value("", cx));
-        self.spoken = SharedString::default();
     }
 }
 
@@ -578,12 +567,8 @@ pub fn text_field(
         .child(
             div()
                 .id(name)
-                .probe(name, Role::TextInput, label)
-                .aria_placeholder(placeholder.clone())
-                .when(!state.spoken.is_empty(), |d| {
-                    d.aria_value(state.spoken.clone())
-                })
-                .probe_invalid(error)
+                // The editor is the field a screen reader finds.
+                .probe_bounds(name, Role::TextInput, label.clone())
                 // A one-line value has no use for a tab character: the key
                 // moves between the fields, as everywhere else.
                 .capture_action(|_: &gpui_markdown_editor::editor::Tab, window, cx| {
@@ -603,7 +588,15 @@ pub fn text_field(
                 .border_color(border)
                 .bg(theme.background)
                 .capture_any_mouse_down(|_, window, _| window.request_virtual_keyboard())
-                .child(MarkdownEditor::new(&state.editor).style(style))
+                .child(
+                    MarkdownEditor::new(&state.editor).style(style).accessible(
+                        editor_words::accessibility(label, cx)
+                            .id(name)
+                            .placeholder(placeholder.clone())
+                            .single_line()
+                            .invalid(error),
+                    ),
+                )
                 .when(empty, |d| {
                     d.child(
                         div()
@@ -628,7 +621,7 @@ impl Render for TextField {
 
 /// A read-only block of markdown in the prose style (an onboarding page's
 /// words). The text is the host's to push each render, so a locale change
-/// reads in the new language.
+/// reads in the new language. The host names what holds it, as [`Self::title`].
 pub struct Prose {
     editor: Entity<MarkdownEditorState>,
     shown: SharedString,
@@ -651,26 +644,14 @@ impl Prose {
         }
     }
 
-    /// The words without their markdown marks, for a screen reader: the first
-    /// heading, and what follows it.
-    pub fn spoken(&self) -> (SharedString, SharedString) {
-        spoken_markdown(&self.shown)
+    /// What the page is called: its first line, which is a heading.
+    pub fn title(&self) -> SharedString {
+        eidola_gui_common::space_view::minimap::spoken_text(
+            self.shown.lines().next().unwrap_or_default(),
+            &[],
+        )
+        .into()
     }
-}
-
-/// The app's own pages mark headings, emphasis and bullets, and nothing else.
-fn spoken_markdown(markdown: &str) -> (SharedString, SharedString) {
-    let mut lines = markdown
-        .lines()
-        .map(|line| {
-            line.trim_start_matches(['#', '-'])
-                .replace('*', "")
-                .trim()
-                .to_owned()
-        })
-        .filter(|line| !line.is_empty());
-    let heading = lines.next().unwrap_or_default();
-    (heading.into(), lines.collect::<Vec<_>>().join("\n").into())
 }
 
 impl Render for Prose {
@@ -678,20 +659,8 @@ impl Render for Prose {
         div().px(GUTTER).child(
             MarkdownEditor::new(&self.editor)
                 .style(theme::prose_style(cx))
-                .disabled(true),
+                .disabled(true)
+                .accessible(editor_words::accessibility(SharedString::default(), cx)),
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_page_is_spoken_without_its_marks() {
-        let (heading, rest) =
-            spoken_markdown("## *Your* control\n\nYou decide:\n\n- **Only you** can — read.\n");
-        assert_eq!(heading, "Your control");
-        assert_eq!(rest, "You decide:\nOnly you can — read.");
     }
 }

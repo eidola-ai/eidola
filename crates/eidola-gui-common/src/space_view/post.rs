@@ -81,7 +81,7 @@ impl SpaceView {
         // `article` below.
         let mut article: Option<(usize, SharedString, Option<SharedString>)> = None;
         // A reply still being written is an article too, named for who is
-        // writing it and with no value: its text changes with every token.
+        // writing it and with no value: its editor says the text.
         let mut streaming_leaf: Option<(u64, SharedString)> = None;
 
         let (byline, byline_backend, time, body): (
@@ -268,10 +268,10 @@ impl SpaceView {
         // `Article` (`AXGroup` + `AXDocumentArticle`) named for its author and
         // time. **Its text is the editor's to say** (`render_post_body` opts
         // it in), as structure under this node; the value stands in only while
-        // the post has no editor. Text that mutates every token is neither: it
-        // would be re-read in full on every change, which is less usable than
-        // silence. A post being revised keeps the node and its name — the row
-        // is already on screen and may hold the keyboard.
+        // the post has no editor. A reply still arriving is its editor's to say
+        // too, a finished block at a time (`render_streaming_body`). A post
+        // being revised keeps the node and its name — the row is already on
+        // screen and may hold the keyboard.
         .when_some(streaming_leaf, |d, (seq, label)| {
             d.probe_delegating(format!("space/streaming/{seq}"), gpui::Role::Group, label)
         })
@@ -1170,14 +1170,10 @@ impl SpaceView {
         let screen_top = doc_y + self.clamped_scroll_y();
         let visible = self.warm_remaining.get() > 0
             || (screen_top + h > -VIRT_MARGIN && screen_top < window_h.as_f32() + VIRT_MARGIN);
-        let editor = self
-            .drafts
-            .iter()
-            .find(|d| d.id == node.id)
-            .map(|d| d.editor.clone());
-        let Some(editor) = editor else {
+        let Some(draft) = self.drafts.iter().find(|d| d.id == node.id) else {
             return div().w(page_width).h(px(h)).flex_none().into_any_element();
         };
+        let editor = draft.editor.clone();
         if !visible {
             return div().w(page_width).h(px(h)).flex_none().into_any_element();
         }
@@ -1249,7 +1245,18 @@ impl SpaceView {
         .probe(
             format!("space/draft/inactive/{}", node.id),
             gpui::Role::Button,
-            msg::chat_draft_open(cx),
+            // The draft's words are in its name, since a control is read by
+            // that alone; its quotes are read in the rail below them.
+            {
+                let embeds = gpui_markdown_editor::EmbedMap::new(draft.embed_map());
+                let text = super::references::strip_embeds(editor.read(cx).value(), &embeds);
+                let text = super::minimap::spoken_text(&text, &[]);
+                if text.is_empty() {
+                    msg::chat_draft_open(cx)
+                } else {
+                    msg::editor_draft_open(cx, text)
+                }
+            },
         )
         // Re-activate on click (byline/gutter clicks that miss the editor);
         // `on_click` (mouse-up) so the focus sticks — focusing during
@@ -1401,6 +1408,16 @@ impl SpaceView {
             if streaming.expanded {
                 col = col.child(
                     div()
+                        .id(SharedString::from(format!("space-reasoning-text-{seq}")))
+                        // Read by finished lines, as the reply is by finished
+                        // blocks: a value changing with every token would
+                        // never be read through.
+                        .when_some(
+                            streaming.reasoning.rfind('\n').map(|end| {
+                                SharedString::from(streaming.reasoning[..end].trim().to_owned())
+                            }),
+                            |d, finished| d.role(gpui::Role::Label).aria_value(finished),
+                        )
                         .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(SharedString::from(streaming.reasoning.clone())),
@@ -1417,6 +1434,9 @@ impl SpaceView {
                     .style(prose_style(cx))
                     .disabled(true)
                     .hide_frontmatter(true)
+                    .accessible(
+                        crate::editor_words::accessibility(msg::editor_post_body(cx), cx).growing(),
+                    )
                     // A streaming reply's links open as a settled post's do;
                     // with no post behind it yet there is nothing to scroll
                     // within, so an in-post target waits for the post.

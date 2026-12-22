@@ -745,15 +745,13 @@ fn slide_frame(
     // push and the pruning; this only renders what it is handed.
     let prose = MarkdownEditor::new(prose_state)
         .style(prose_style(cx))
-        .disabled(true);
-    // The editor paints glyphs and no text node, so its container says what
-    // the prose does.
-    let spoken = spoken_text(prose_state.read(cx).value(), &[]);
-    let prose = div()
-        .id("onboarding-prose")
-        .role(Role::Label)
-        .aria_value(spoken)
-        .child(prose);
+        .disabled(true)
+        // The step around it is named by the heading it opens with.
+        .accessible(eidola_gui_common::editor_words::accessibility(
+            SharedString::default(),
+            cx,
+        ));
+    let prose = div().child(prose);
 
     // The narrative reading column: prose then extras, left-aligned, capped to
     // a comfortable measure and centered as a unit; the CTA group sits below it
