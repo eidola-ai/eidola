@@ -19,6 +19,7 @@
 //!   (active, in flight, spent, expired).
 
 use eidola_app_core::error::AppError;
+use eidola_app_core::wallet_expiry::{EXPIRY_NOTICE_WINDOW_MS, WalletExpiry, deadline_utc};
 use eidola_app_core::{CredentialLifecycleInfo, PortalMint, SubscriptionState};
 use gpui::{
     App, Context, EventEmitter, InteractiveElement as _, IntoElement, ListAlignment, ListState,
@@ -571,6 +572,9 @@ pub struct WalletView {
     stores: Stores,
     list: ListState,
     count: usize,
+    /// Rows above the credentials when `count` was set: the note, and the
+    /// expiry summary when it has something to say.
+    head: usize,
 }
 
 impl EventEmitter<NavEvent> for WalletView {}
@@ -583,12 +587,29 @@ impl WalletView {
             stores,
             list: ListState::new(0, ListAlignment::Top, px(600.)),
             count: 0,
+            head: 1,
         }
+    }
+
+    /// The expiry summary, when there is a deadline ahead or value lost.
+    fn shown_expiry(&self, cx: &App) -> Option<WalletExpiry> {
+        self.stores
+            .wallet
+            .read(cx)
+            .expiry()
+            .filter(|e| !e.keys.is_empty())
+            .cloned()
     }
 
     fn render_row(&mut self, ix: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         if ix == 0 {
             return note(msg::wallet_note(cx), cx).into_any_element();
+        }
+        if self.head == 2 && ix == 1 {
+            return match self.shown_expiry(cx) {
+                Some(expiry) => expiry_summary(&expiry, now_ms(), cx).into_any_element(),
+                None => div().into_any_element(),
+            };
         }
         let Some(cred) = self
             .stores
@@ -596,13 +617,127 @@ impl WalletView {
             .read(cx)
             .lifecycle()
             .value()
-            .and_then(|rows| rows.get(ix - 1))
+            .and_then(|rows| rows.get(ix - self.head))
             .cloned()
         else {
             return div().into_any_element();
         };
-        wallet_row(ix - 1, &cred, cx).into_any_element()
+        wallet_row(ix - self.head, &cred, cx).into_any_element()
     }
+}
+
+/// When the wallet's value must be spent by, and what expired unspent: a
+/// notice when a meaningful amount reaches its deadline within days, each
+/// deadline still ahead, and the total already lost.
+fn expiry_summary(expiry: &WalletExpiry, now: i64, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let mut lines: Vec<SharedString> = Vec::new();
+    let mut col = div()
+        .id("wallet-expiry")
+        .px(GUTTER)
+        .py(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .border_b_1()
+        .border_color(theme.border);
+    if let Some(n) = expiry.notice(now) {
+        let text = msg::wallet_expiry_notice(
+            cx,
+            n.credits,
+            format_credits(n.credits),
+            EXPIRY_NOTICE_WINDOW_MS / 86_400_000,
+            deadline_utc(n.first_deadline),
+        );
+        col = col.child(
+            div()
+                .id("wallet-expiry-notice")
+                .probe("wallet/expiry/notice", Role::Alert, text.clone())
+                .px(px(12.))
+                .py(px(10.))
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.warning)
+                .text_size(px(14.))
+                .text_color(theme.warning)
+                .child(text),
+        );
+    }
+    for key in expiry.upcoming(now) {
+        let held = key.held();
+        let line = msg::wallet_expiry_row(
+            cx,
+            held,
+            format_credits(held),
+            deadline_utc(key.spend_until),
+            expiry_words(key.spend_until, cx).to_string(),
+        );
+        lines.push(line.clone());
+        col = col.child(div().text_size(px(14.)).child(line));
+        let mut details = Vec::new();
+        if key.settling > 0 {
+            details.push(msg::wallet_expiry_settling(
+                cx,
+                key.settling,
+                format_credits(key.settling),
+            ));
+        }
+        if key.converting > 0 {
+            details.push(msg::wallet_expiry_converting(
+                cx,
+                key.converting,
+                format_credits(key.converting),
+            ));
+        }
+        for detail in details {
+            lines.push(detail.clone());
+            col = col.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme.muted_foreground)
+                    .child(detail),
+            );
+        }
+    }
+    let lapsed = expiry.lapsed_total(now);
+    if let Some(last) = lapsed.last_deadline {
+        let mut lost = vec![msg::wallet_expired_total(
+            cx,
+            lapsed.credits,
+            format_credits(lapsed.credits),
+            deadline_utc(last),
+        )];
+        if lapsed.converting > 0 {
+            lost.push(msg::wallet_expired_converting(
+                cx,
+                lapsed.converting,
+                format_credits(lapsed.converting),
+            ));
+        }
+        for line in lost {
+            lines.push(line.clone());
+            col = col.child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(theme.muted_foreground)
+                    .child(line),
+            );
+        }
+    }
+    // The summary's lines are its accessible name, as a credential row's are.
+    col.probe(
+        "wallet/expiry",
+        Role::Label,
+        format!(
+            "{}: {}",
+            msg::wallet_expiry_heading(cx),
+            lines
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    )
 }
 
 fn wallet_row(ix: usize, cred: &CredentialLifecycleInfo, cx: &App) -> impl IntoElement {
@@ -710,8 +845,10 @@ impl Render for WalletView {
                         .child(note(msg::wallet_empty(cx), cx))
                         .into_any_element()
                 } else {
-                    if rows + 1 != self.count {
-                        self.count = rows + 1;
+                    let head = 1 + usize::from(self.shown_expiry(cx).is_some());
+                    if rows + head != self.count || head != self.head {
+                        self.head = head;
+                        self.count = rows + head;
                         self.list.reset(self.count);
                     }
                     list(

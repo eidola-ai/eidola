@@ -3191,6 +3191,128 @@ fn wallet_pane_probes_cover_refresh(cx: &mut TestAppContext) {
     probe::set_probes_enabled(false);
 }
 
+/// The wallet pane's expiry summary: a notice for a meaningful amount within
+/// three days of its deadline, each deadline still ahead with what it holds
+/// (change still settling and unanswered conversions said apart), and what
+/// already expired unspent. A pane left open past a deadline is notified by
+/// the store's tick and moves that value from "spend by" to "expired".
+#[gpui::test]
+fn wallet_pane_shows_expiring_and_expired_value(cx: &mut TestAppContext) {
+    use eidola_app_core::wallet_expiry::{KeyValue, WalletExpiry, deadline_utc};
+    use eidola_gui::loadable::Loadable;
+    const DAY: i64 = 86_400_000;
+    let _guard = probes_on();
+
+    let stores = ready_stores(cx);
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| WalletView::new(stores.clone(), window, cx))
+    });
+    let now = eidola_app_core::now_ms();
+    let soon = now + 2 * DAY + DAY / 2;
+    let later = now + 9 * DAY + DAY / 2;
+    let lost = now - DAY;
+    // Lands a moment from now, so the tick has something to move.
+    let imminent = now + 1_500;
+    let key = |id: &str, spend_until, unspent, settling, converting| KeyValue {
+        issuer_key_id: id.into(),
+        spend_until,
+        unspent,
+        settling,
+        converting,
+    };
+    let expiry = WalletExpiry {
+        keys: vec![
+            key("lost", lost, 120_000, 3_000, 1_000_000),
+            key("imminent", imminent, 7, 0, 0),
+            key("soon", soon, 700_000, 150_000, 0),
+            key("later", later, 1_000_000, 0, 1_000_000),
+        ],
+    };
+    stores.wallet.update(cx, |w, cx| {
+        w.set_expiry_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            Loadable::loaded(expiry),
+            cx,
+        )
+    });
+
+    let entries = fresh_entries(cx, window);
+    assert_probe(
+        &entries,
+        "settings/wallet/expiry/notice",
+        gpui::Role::Alert,
+        &format!(
+            "850,007 credits expire within 3 days, the first at {}. \
+             Credit unspent at its deadline is lost.",
+            deadline_utc(imminent)
+        ),
+    );
+    assert_probe_value(
+        &entries,
+        "settings/wallet/expiry/1",
+        gpui::Role::Label,
+        "Deadline 2",
+        &format!(
+            "850,000 credits · spend by {} (in 2 days); \
+             including at least 150,000 credits still settling",
+            deadline_utc(soon)
+        ),
+    );
+    assert_probe_value(
+        &entries,
+        "settings/wallet/expiry/2",
+        gpui::Role::Label,
+        "Deadline 3",
+        &format!(
+            "1,000,000 credits · spend by {} (in 9 days); \
+             plus 1,000,000 credits if a conversion awaiting its answer went through",
+            deadline_utc(later)
+        ),
+    );
+    assert_probe_value(
+        &entries,
+        "settings/wallet/expired",
+        gpui::Role::Label,
+        "Expired unspent",
+        &format!(
+            "123,000 credits expired unspent, most recently at {}. \
+             Up to 1,000,000 more credits were in conversions still unanswered at their deadline.",
+            deadline_utc(lost)
+        ),
+    );
+
+    // Past the imminent deadline, the store's tick notifies the pane without
+    // a read, and the value moves into what expired.
+    let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+    let _watch = cx.update(|cx| {
+        let notified = notified.clone();
+        cx.observe(&stores.wallet, move |_, _| notified.set(notified.get() + 1))
+    });
+    std::thread::sleep(std::time::Duration::from_millis(1_600));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(1_600));
+    cx.run_until_parked();
+    assert!(notified.get() > 0, "the deadline passed without a notify");
+    let entries = fresh_entries(cx, window);
+    assert!(
+        !entries.iter().any(|(n, _)| n == "settings/wallet/expiry/2"),
+        "the lapsed deadline is still listed as ahead"
+    );
+    assert_probe_value(
+        &entries,
+        "settings/wallet/expired",
+        gpui::Role::Label,
+        "Expired unspent",
+        &format!(
+            "123,007 credits expired unspent, most recently at {}. \
+             Up to 1,000,000 more credits were in conversions still unanswered at their deadline.",
+            deadline_utc(imminent)
+        ),
+    );
+
+    probe::set_probes_enabled(false);
+}
+
 #[gpui::test]
 fn general_pane_probes_cover_appearance_and_startup(cx: &mut TestAppContext) {
     let _guard = probes_on();

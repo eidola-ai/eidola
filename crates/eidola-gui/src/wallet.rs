@@ -9,12 +9,20 @@
 //! key lapsed). No active/in-flight split into separate lists; one history,
 //! newest first, hairline rules between rows.
 //!
+//! Above the listing, an **expiry summary** (`eidola_app_core::wallet_expiry`):
+//! what each deadline still ahead holds, a notice when a meaningful amount
+//! reaches its deadline within days, and what already expired unspent. It is
+//! read from this device alone and classified against the clock at render.
+//! The page is English, so its words are pinned to the source locale until
+//! the page is localized as a whole.
+//!
 //! **One gateway's wallet at a time**, chosen as the Account pane chooses
 //! (`crate::gateway_switch`): no switcher with one gateway enabled, a quiet
 //! one with more. The store keys its cells by gateway, so a listing read for
 //! the gateway just left lands in that gateway's cell, never on this page.
 
 use eidola_app_core::CredentialLifecycleInfo;
+use eidola_app_core::wallet_expiry::{EXPIRY_NOTICE_WINDOW_MS, WalletExpiry, deadline_utc};
 use gpui::{
     Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder as _,
@@ -28,6 +36,8 @@ use gpui_component::{
     v_flex,
 };
 
+use crate::i18n::msg_in;
+use crate::network_copy::Voice;
 use crate::plans::format_credits;
 use crate::probe::Probe as _;
 use crate::stores::{BackendsStore, WalletStore};
@@ -194,6 +204,169 @@ impl WalletView {
     }
 }
 
+/// How long until `deadline`, in the coarsest whole unit that is at least one:
+/// days, else hours, else minutes (never "in 0 minutes").
+fn time_left(tag: &str, deadline: i64, now: i64) -> SharedString {
+    const MINUTE: i64 = 60_000;
+    let left = (deadline - now).max(0);
+    match left {
+        l if l >= 24 * 60 * MINUTE => msg_in::wallet_expiry_in_days(tag, l / (24 * 60 * MINUTE)),
+        l if l >= 60 * MINUTE => msg_in::wallet_expiry_in_hours(tag, l / (60 * MINUTE)),
+        l => msg_in::wallet_expiry_in_minutes(tag, (l / MINUTE).max(1)),
+    }
+}
+
+/// The expiry summary for `expiry` at `now`: a notice when a meaningful amount
+/// reaches its deadline soon, each deadline still ahead with what it holds,
+/// and what already expired unspent.
+fn render_expiry(expiry: &WalletExpiry, now: i64, cx: &gpui::App) -> impl IntoElement {
+    let theme = cx.theme();
+    let tag = Voice::english().tag(cx);
+    let mut col = v_flex()
+        .w_full()
+        .gap_1p5()
+        .child(
+            div()
+                .text_sm()
+                .font_medium()
+                .text_color(theme.muted_foreground)
+                .child(msg_in::wallet_expiry_heading(tag)),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(msg_in::wallet_expiry_explainer(tag)),
+        );
+
+    if let Some(notice) = expiry.notice(now) {
+        let text = msg_in::wallet_expiry_notice(
+            tag,
+            notice.credits,
+            format_credits(notice.credits),
+            EXPIRY_NOTICE_WINDOW_MS / 86_400_000,
+            deadline_utc(notice.first_deadline),
+        );
+        col = col.child(
+            div()
+                .id("wallet-expiry-notice")
+                .probe(
+                    "settings/wallet/expiry/notice",
+                    gpui::Role::Alert,
+                    text.clone(),
+                )
+                .w_full()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.warning)
+                .text_sm()
+                .text_color(theme.warning)
+                .child(text),
+        );
+    }
+
+    let mut any_ahead = false;
+    for (idx, key) in expiry.upcoming(now).enumerate() {
+        any_ahead = true;
+        let held = key.held();
+        let line = msg_in::wallet_expiry_row(
+            tag,
+            held,
+            format_credits(held),
+            deadline_utc(key.spend_until),
+            time_left(tag, key.spend_until, now).to_string(),
+        );
+        let mut details = Vec::new();
+        if key.settling > 0 {
+            details.push(msg_in::wallet_expiry_settling(
+                tag,
+                key.settling,
+                format_credits(key.settling),
+            ));
+        }
+        if key.converting > 0 {
+            details.push(msg_in::wallet_expiry_converting(
+                tag,
+                key.converting,
+                format_credits(key.converting),
+            ));
+        }
+        let spoken = std::iter::once(line.clone())
+            .chain(details.iter().cloned())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut row = v_flex()
+            .id(("wallet-expiry-row", idx))
+            // The deadline's line and its qualifications are one value; the
+            // index keeps repeated rows distinguishable by name.
+            .probe_value(
+                format!("settings/wallet/expiry/{idx}"),
+                gpui::Role::Label,
+                format!("Deadline {}", idx + 1),
+                SharedString::from(spoken),
+            )
+            .w_full()
+            .child(div().text_sm().child(line));
+        for detail in details {
+            row = row.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(detail),
+            );
+        }
+        col = col.child(row);
+    }
+    if !any_ahead {
+        col = col.child(
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(msg_in::wallet_expiry_nothing_held(tag)),
+        );
+    }
+
+    let lapsed = expiry.lapsed_total(now);
+    let mut lost = vec![match lapsed.last_deadline {
+        Some(last) => msg_in::wallet_expired_total(
+            tag,
+            lapsed.credits,
+            format_credits(lapsed.credits),
+            deadline_utc(last),
+        ),
+        None => msg_in::wallet_expired_none(tag),
+    }];
+    if lapsed.converting > 0 {
+        lost.push(msg_in::wallet_expired_converting(
+            tag,
+            lapsed.converting,
+            format_credits(lapsed.converting),
+        ));
+    }
+    let spoken = lost
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut lost_el = v_flex()
+        .id("wallet-expired")
+        .probe_value(
+            "settings/wallet/expired",
+            gpui::Role::Label,
+            "Expired unspent",
+            SharedString::from(spoken),
+        )
+        .w_full()
+        .text_xs()
+        .text_color(theme.muted_foreground);
+    for line in lost {
+        lost_el = lost_el.child(line);
+    }
+    col.child(lost_el)
+}
+
 impl Render for WalletView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -217,6 +390,7 @@ impl Render for WalletView {
         });
         let rows = store.lifecycle_rows(&backend).to_vec();
         let any_spending = rows.iter().any(|r| r.state == "spending");
+        let expiry = store.expiry(&backend).value().cloned();
 
         let mut col = v_flex()
             .track_focus(&self.root_focus)
@@ -226,6 +400,9 @@ impl Render for WalletView {
             .w_full();
         if let Some(switcher) = switcher {
             col = col.child(switcher);
+        }
+        if let Some(expiry) = &expiry {
+            col = col.child(render_expiry(expiry, eidola_app_core::now_ms(), cx));
         }
 
         let mut header = h_flex().w_full().justify_between().items_center().child(

@@ -33,6 +33,7 @@
 use std::sync::Arc;
 
 use eidola_app_core::error::AppError;
+use eidola_app_core::wallet_expiry::WalletExpiry;
 use eidola_app_core::{
     AppCore, BalancesResult, CheckoutMint, ConfigState, CredentialLifecycleInfo, PortalMint,
     PriceInfo, SubscriptionInfo, TermsAcceptance, TermsDocument,
@@ -546,10 +547,13 @@ impl AccountStore {
     }
 }
 
-/// The wallet's credentials and where each stands (read-only).
+/// The wallet's credentials and where each stands, and its value by
+/// deadline (read-only).
 pub struct WalletStore {
     core: Arc<AppCore>,
     lifecycle: Loadable<Vec<CredentialLifecycleInfo>>,
+    /// Read with the listing; absent when that read failed.
+    expiry: Option<WalletExpiry>,
     task: Option<Task<()>>,
 }
 
@@ -558,6 +562,7 @@ impl WalletStore {
         Self {
             core,
             lifecycle: Loadable::NotLoaded,
+            expiry: None,
             task: None,
         }
     }
@@ -566,15 +571,31 @@ impl WalletStore {
         &self.lifecycle
     }
 
+    /// The wallet's value by issuer key and deadline, once read.
+    pub fn expiry(&self) -> Option<&WalletExpiry> {
+        self.expiry.as_ref()
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.lifecycle = std::mem::replace(&mut self.lifecycle, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();
         self.task = Some(cx.spawn(async move |this, cx| {
-            let result = core.wallet_lifecycle(EIDOLA_BACKEND).await;
+            let result = match core.wallet_lifecycle(EIDOLA_BACKEND).await {
+                Ok(lifecycle) => core
+                    .wallet_expiry(EIDOLA_BACKEND)
+                    .await
+                    .map(|expiry| (lifecycle, expiry)),
+                Err(e) => Err(e),
+            };
             this.update(cx, |this, cx| {
                 this.task = None;
+                let (lifecycle, expiry) = match result {
+                    Ok((lifecycle, expiry)) => (Ok(lifecycle), Some(expiry)),
+                    Err(e) => (Err(e), this.expiry.take()),
+                };
+                this.expiry = expiry;
                 this.lifecycle =
-                    std::mem::replace(&mut this.lifecycle, Loadable::NotLoaded).resolve(result);
+                    std::mem::replace(&mut this.lifecycle, Loadable::NotLoaded).resolve(lifecycle);
                 cx.notify();
             })
             .ok();

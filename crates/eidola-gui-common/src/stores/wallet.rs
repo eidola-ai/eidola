@@ -6,9 +6,13 @@
 //!   spending / spent / expired), the Wallet pane's listing.
 //! - `credentials` — the active (spendable) credentials, which the chat
 //!   onboarding stage consults to decide whether to show the plans page.
+//! - `expiry` — the wallet's value by issuer key and deadline
+//!   (`eidola_app_core::wallet_expiry`), the pane's expiry summary. It is
+//!   classified against the clock at render, and a tick slot notifies at its
+//!   next deadline or notice window, so a pane left open moves value from
+//!   "spend by" to "expired" without a read.
 //!
-//! Both are refreshed together (one `wallet_lifecycle` + one
-//! `wallet_credentials` call, local reads) on `Change::Wallet(backend)`, for
+//! All are refreshed together (local reads) on `Change::Wallet(backend)`, for
 //! that gateway only, and at startup for the seeded one. A read lands in the cell of
 //! the gateway it was issued for, so a pane that has switched gateways is
 //! never handed the previous one's listing.
@@ -16,6 +20,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use eidola_app_core::wallet_expiry::WalletExpiry;
 use eidola_app_core::{AppCore, CredentialInfo, CredentialLifecycleInfo};
 use gpui::{Context, Task};
 
@@ -31,6 +36,10 @@ pub struct WalletStore {
 struct Cells {
     lifecycle: Loadable<Vec<CredentialLifecycleInfo>>,
     credentials: Loadable<Vec<CredentialInfo>>,
+    expiry: Loadable<WalletExpiry>,
+    /// Notifies at `expiry`'s next change against the clock (replace =
+    /// cancel).
+    tick: Option<Task<()>>,
     /// Supersede slot for the combined refresh.
     task: Option<Task<()>>,
     /// Slot for an in-flight recovery (its own slot so it doesn't cancel a
@@ -39,6 +48,8 @@ struct Cells {
 }
 
 static NOT_LOADED: std::sync::LazyLock<Loadable<Vec<CredentialLifecycleInfo>>> =
+    std::sync::LazyLock::new(|| Loadable::NotLoaded);
+static EXPIRY_NOT_LOADED: std::sync::LazyLock<Loadable<WalletExpiry>> =
     std::sync::LazyLock::new(|| Loadable::NotLoaded);
 
 impl WalletStore {
@@ -92,6 +103,14 @@ impl WalletStore {
             .unwrap_or(&[])
     }
 
+    /// `backend`'s value by issuer key and deadline.
+    pub fn expiry(&self, backend: &str) -> &Loadable<WalletExpiry> {
+        self.wallets
+            .get(backend)
+            .map(|c| &c.expiry)
+            .unwrap_or(&EXPIRY_NOT_LOADED)
+    }
+
     /// The active (spendable) credentials as a slice.
     pub fn credentials(&self, backend: &str) -> &[CredentialInfo] {
         self.wallets
@@ -125,6 +144,37 @@ impl WalletStore {
         cx.notify();
     }
 
+    /// Test-only: seat `backend`'s expiry summary, as a read would.
+    #[doc(hidden)]
+    pub fn set_expiry_for_test(
+        &mut self,
+        backend: &str,
+        expiry: Loadable<WalletExpiry>,
+        cx: &mut Context<Self>,
+    ) {
+        self.cells(backend).expiry = expiry;
+        self.arm_tick(backend, cx);
+        cx.notify();
+    }
+
+    /// Notify at `backend`'s next expiry boundary, replacing any earlier tick.
+    fn arm_tick(&mut self, backend: &str, cx: &mut Context<Self>) {
+        let now = eidola_app_core::now_ms();
+        let cells = self.cells(backend);
+        let next = cells.expiry.value().and_then(|e| e.next_change(now));
+        let key = backend.to_string();
+        cells.tick = next.map(|at| {
+            let wait = std::time::Duration::from_millis(u64::try_from(at - now).unwrap_or(0));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |this, cx| {
+                    this.arm_tick(&key, cx);
+                    cx.notify();
+                });
+            })
+        });
+    }
+
     // -- Refresh ------------------------------------------------------------
 
     /// Refresh `backend`'s lifecycle listing and active-credential list in
@@ -138,27 +188,33 @@ impl WalletStore {
         let cells = self.cells(&key);
         cells.lifecycle = std::mem::take(&mut cells.lifecycle).to_loading();
         cells.credentials = std::mem::take(&mut cells.credentials).to_loading();
+        cells.expiry = std::mem::take(&mut cells.expiry).to_loading();
         cells.task = Some(cx.spawn(async move |this, cx| {
             let result = bridge(core, |c| async move {
                 let lifecycle = c.wallet_lifecycle(&backend).await?;
                 let active = c.wallet_credentials(&backend).await?;
-                Ok((lifecycle, active))
+                let expiry = c.wallet_expiry(&backend).await?;
+                Ok((lifecycle, active, expiry))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 let cells = this.cells(&key);
                 match result {
-                    Ok((lifecycle, active)) => {
+                    Ok((lifecycle, active, expiry)) => {
                         cells.lifecycle = Loadable::loaded(lifecycle);
                         cells.credentials = Loadable::loaded(active);
+                        cells.expiry = Loadable::loaded(expiry);
                     }
                     Err(e) => {
                         cells.lifecycle =
                             std::mem::take(&mut cells.lifecycle).resolve(Err(e.clone()));
-                        cells.credentials = std::mem::take(&mut cells.credentials).resolve(Err(e));
+                        cells.credentials =
+                            std::mem::take(&mut cells.credentials).resolve(Err(e.clone()));
+                        cells.expiry = std::mem::take(&mut cells.expiry).resolve(Err(e));
                     }
                 }
                 cells.task = None;
+                this.arm_tick(&key, cx);
                 cx.notify();
             });
         }));
@@ -211,15 +267,18 @@ impl WalletStore {
                 let recovered = c.recover_spending_credentials(&backend).await?;
                 let lifecycle = c.wallet_lifecycle(&backend).await?;
                 let active = c.wallet_credentials(&backend).await?;
-                Ok((recovered, lifecycle, active))
+                let expiry = c.wallet_expiry(&backend).await?;
+                Ok((recovered, lifecycle, active, expiry))
             })
             .await;
             let _ = this.update(cx, |this, cx| {
                 let cells = this.cells(&key);
                 cells.recover_task = None;
-                if let Ok((recovered, lifecycle, active)) = result {
+                if let Ok((recovered, lifecycle, active, expiry)) = result {
                     cells.lifecycle = Loadable::loaded(lifecycle);
                     cells.credentials = Loadable::loaded(active);
+                    cells.expiry = Loadable::loaded(expiry);
+                    this.arm_tick(&key, cx);
                     cx.notify();
                     on_done(this, recovered, cx);
                 } else {

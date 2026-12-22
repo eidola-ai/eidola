@@ -833,6 +833,13 @@ async fn answer(
                 .map_err(failed)?;
             ok(super::WalletLifecycleResult { credentials })
         }
+        Call::WalletExpiry { backend } => {
+            let expiry = core
+                .wallet_expiry(backend_or_default(backend.as_deref()))
+                .await
+                .map_err(failed)?;
+            ok(super::WalletExpiryResult { expiry })
+        }
         Call::WalletRecover { backend } => {
             let recovered = core
                 .recover_spending_credentials(backend_or_default(backend.as_deref()))

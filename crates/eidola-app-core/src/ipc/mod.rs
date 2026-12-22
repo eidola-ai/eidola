@@ -301,6 +301,11 @@ pub enum Call {
     WalletLifecycle {
         backend: Option<String>,
     },
+    /// `AppCore::wallet_expiry` — the wallet's value by issuer key and
+    /// deadline, from local rows.
+    WalletExpiry {
+        backend: Option<String>,
+    },
     /// `AppCore::recover_spending_credentials`.
     WalletRecover {
         backend: Option<String>,
@@ -468,6 +473,7 @@ pub const VERBS: &[&str] = &[
     "wallet.credentials",
     "wallet.spending",
     "wallet.lifecycle",
+    "wallet.expiry",
     "wallet.recover",
     "wallet.timings",
     "backend.list",
@@ -669,6 +675,7 @@ impl Call {
             Call::WalletCredentials { .. } => "wallet.credentials",
             Call::WalletSpending { .. } => "wallet.spending",
             Call::WalletLifecycle { .. } => "wallet.lifecycle",
+            Call::WalletExpiry { .. } => "wallet.expiry",
             Call::WalletRecover { .. } => "wallet.recover",
             Call::WalletTimings { .. } => "wallet.timings",
             Call::BackendList => "backend.list",
@@ -716,6 +723,7 @@ impl Call {
             | Call::WalletCredentials { backend }
             | Call::WalletSpending { backend }
             | Call::WalletLifecycle { backend }
+            | Call::WalletExpiry { backend }
             | Call::WalletRecover { backend }
             | Call::WalletTimings { backend } => serde_json::to_value(AccountBackendParams {
                 backend: backend.clone(),
@@ -877,6 +885,7 @@ impl Call {
             | "wallet.credentials"
             | "wallet.spending"
             | "wallet.lifecycle"
+            | "wallet.expiry"
             | "wallet.recover"
             | "wallet.timings" => {
                 // An object or nothing, as for a verb with no parameters;
@@ -891,6 +900,7 @@ impl Call {
                     "wallet.credentials" => Call::WalletCredentials { backend },
                     "wallet.spending" => Call::WalletSpending { backend },
                     "wallet.lifecycle" => Call::WalletLifecycle { backend },
+                    "wallet.expiry" => Call::WalletExpiry { backend },
                     "wallet.timings" => Call::WalletTimings { backend },
                     _ => Call::WalletRecover { backend },
                 })
@@ -1194,6 +1204,12 @@ pub struct WalletSpendingResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WalletLifecycleResult {
     pub credentials: Vec<crate::CredentialLifecycleInfo>,
+}
+
+/// The `end` payload of `wallet.expiry`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WalletExpiryResult {
+    pub expiry: crate::wallet_expiry::WalletExpiry,
 }
 
 /// The `end` payload of `wallet.timings`.
@@ -2400,6 +2416,9 @@ mod tests {
                 backend: Some("gateway-2".into()),
             },
             Call::WalletLifecycle { backend: None },
+            Call::WalletExpiry {
+                backend: Some("gateway-2".into()),
+            },
             Call::WalletRecover { backend: None },
             Call::WalletTimings {
                 backend: Some("gateway-2".into()),
