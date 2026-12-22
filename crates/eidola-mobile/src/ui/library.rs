@@ -13,7 +13,7 @@ use gpui_kit_assets::IconName;
 
 use super::i18n::msg;
 use super::stores::Stores;
-use super::widgets::{keep_keyboard, screen_focus, spoken_status};
+use super::widgets::{Pill, keep_keyboard, pill, screen_focus, spoken_status};
 use super::{GUTTER, HEADER_HEIGHT, TOUCH, fmt_when, scaled};
 use eidola_gui_common::loadable::Loadable;
 use eidola_gui_common::probe::Probe as _;
@@ -158,8 +158,10 @@ impl Render for LibraryView {
             .min_h(HEADER_HEIGHT)
             .flex_none()
             .flex()
+            // Large text leaves the buttons no room beside the title: they
+            // take a line of their own.
+            .flex_wrap()
             .items_center()
-            .justify_between()
             .pl(GUTTER)
             .pr(px(8.))
             .child(
@@ -168,45 +170,52 @@ impl Render for LibraryView {
                     .probe("library/title", Role::Label, msg::library_title(cx))
                     .when_some(screen_focus(cx), |d, focus| d.track_focus(&focus))
                     .font_family(eidola_theme::FONT_FAMILY)
+                    .max_w_full()
+                    .truncate()
                     .text_size(scaled(cx, 28.))
                     .line_height(scaled(cx, 36.))
                     .child(msg::library_title(cx)),
             )
-            .child(div().flex_1())
             .child(
                 div()
-                    .id("library-settings")
-                    .probe("library/settings", Role::Button, msg::library_settings(cx))
-                    .size(TOUCH)
+                    .flex_none()
+                    .ml_auto()
                     .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .active(|s| s.bg(theme.secondary))
-                    .on_mouse_down(MouseButton::Left, keep_keyboard)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::Settings)))
                     .child(
-                        Icon::new(IconName::Settings)
-                            .size(px(22.))
-                            .text_color(theme.foreground),
-                    ),
-            )
-            .child(
-                div()
-                    .id("library-new")
-                    .probe("library/new", Role::Button, msg::library_new(cx))
-                    .size(TOUCH)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_full()
-                    .active(|s| s.bg(theme.secondary))
-                    .on_mouse_down(MouseButton::Left, keep_keyboard)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::New)))
+                        div()
+                            .id("library-settings")
+                            .probe("library/settings", Role::Button, msg::library_settings(cx))
+                            .size(TOUCH)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .active(|s| s.bg(theme.secondary))
+                            .on_mouse_down(MouseButton::Left, keep_keyboard)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::Settings)))
+                            .child(
+                                Icon::new(IconName::Settings)
+                                    .size(px(22.))
+                                    .text_color(theme.foreground),
+                            ),
+                    )
                     .child(
-                        Icon::new(IconName::SquarePen)
-                            .size(px(22.))
-                            .text_color(theme.foreground),
+                        div()
+                            .id("library-new")
+                            .probe("library/new", Role::Button, msg::library_new(cx))
+                            .size(TOUCH)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .active(|s| s.bg(theme.secondary))
+                            .on_mouse_down(MouseButton::Left, keep_keyboard)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(LibraryEvent::New)))
+                            .child(
+                                Icon::new(IconName::SquarePen)
+                                    .size(px(22.))
+                                    .text_color(theme.foreground),
+                            ),
                     ),
             );
 
@@ -278,7 +287,7 @@ impl Render for LibraryView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.stores.spaces.update(cx, |s, cx| s.refresh(cx));
                         }))
-                        .child(msg::library_refresh_failed(cx)),
+                        .child(div().min_w_0().child(msg::library_refresh_failed(cx))),
                 )
             })
             .child(
@@ -319,6 +328,7 @@ fn centered(
         .child(
             div()
                 .id("library-line")
+                .max_w_full()
                 .probe("library/line", role, line.clone())
                 .font_family(eidola_theme::FONT_FAMILY)
                 .text_size(scaled(cx, 19.))
@@ -327,19 +337,7 @@ fn centered(
                 .child(line),
         )
         .children(verb.map(|(name, label, on_click)| {
-            div()
-                .id(name)
-                .probe(name, Role::Button, label.clone())
-                .min_h(TOUCH)
-                .px(px(20.))
-                .flex()
-                .items_center()
-                .rounded_full()
-                .bg(theme.primary)
-                .text_color(theme.primary_foreground)
-                .text_size(scaled(cx, 16.))
-                .on_click(on_click)
-                .child(label)
+            pill(name, label, Pill::Primary, true, Box::new(on_click), cx)
         }))
         .into_any_element()
 }

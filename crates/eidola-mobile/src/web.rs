@@ -41,6 +41,8 @@ extern "C" {
     fn watch_visibility(on_visible: &Closure<dyn FnMut()>);
     #[wasm_bindgen(js_name = watchReducedMotion)]
     fn watch_reduced_motion(on_change: &Closure<dyn FnMut(bool)>);
+    #[wasm_bindgen(js_name = watchTextSize)]
+    fn watch_text_size(on_change: &Closure<dyn FnMut(f32)>);
 }
 
 #[wasm_bindgen(module = "/js/nav.js")]
@@ -90,6 +92,27 @@ fn follow_reduced_motion(cx: &mut gpui::App) {
     cx.spawn(async move |cx| {
         while let Some(reduce) = changes.recv().await {
             cx.update(|cx| cx.set_reduce_motion(reduce));
+        }
+    })
+    .detach();
+}
+
+/// Follow the device's text size for the page's lifetime
+/// ([`ui::theme::set_system_text_size`]).
+fn follow_text_size(cx: &mut gpui::App) {
+    let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let on_change = Closure::<dyn FnMut(f32)>::new(move |size| {
+        let _ = changed.send(size);
+    });
+    watch_text_size(&on_change);
+    on_change.forget();
+    // The size at launch, before the first frame.
+    while let Ok(size) = changes.try_recv() {
+        ui::theme::set_system_text_size(size, cx);
+    }
+    cx.spawn(async move |cx| {
+        while let Some(size) = changes.recv().await {
+            cx.update(|cx| ui::theme::set_system_text_size(size, cx));
         }
     })
     .detach();
@@ -333,6 +356,7 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
         .run(move |cx| {
             ui::init(cx);
             follow_reduced_motion(cx);
+            follow_text_size(cx);
             ui::open_window(boot, languages, cx);
         });
     Ok(())
