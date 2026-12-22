@@ -5434,8 +5434,8 @@ fn space_inspector_a_participants_model_notices_are_on_its_row(cx: &mut TestAppC
     for (i, label) in [
         "Model updated: gemma4-31b now names newer weights.",
         "Newer weights are available as gemma4-31b. This agent stays on the ones it is pinned to.",
-        "These weights retire after 2027-06-01.",
-        "These weights were due to retire on 2026-01-01. Choose another model.",
+        "These weights retire after Jun 1, 2027.",
+        "These weights were due to retire on Jan 1, 2026. Choose another model.",
         "These weights are retired. Choose another model.",
     ]
     .into_iter()
@@ -6314,6 +6314,14 @@ fn agents_pane_failed_load_shows_retry_not_an_empty_library(cx: &mut TestAppCont
         !names.contains(&"settings/agents/empty".to_string()),
         "a failed load must not read as an empty library: {names:?}"
     );
+    let entries = fresh_entries(cx, window);
+    let (_, said) = entries
+        .iter()
+        .find(|(n, _)| n == "settings/agents/retry/message")
+        .expect("the failure is said, not only drawn");
+    assert_eq!(said.role, gpui::Role::Alert);
+    assert_eq!(said.label.as_ref(), "Couldn't load your shared agents.");
+    assert!(said.value.is_some(), "with what went wrong");
 
     probe::set_probes_enabled(false);
 }
@@ -6376,7 +6384,7 @@ fn templates_pane_router_probes_and_remote_cost_note(cx: &mut TestAppContext) {
     assert_probe(
         &entries,
         "settings/templates/editor/router/option/off",
-        gpui::Role::Button,
+        gpui::Role::ListBoxOption,
         "Off",
     );
 
@@ -6387,7 +6395,8 @@ fn templates_pane_router_probes_and_remote_cost_note(cx: &mut TestAppContext) {
         &entries,
         "settings/templates/editor/router/cost",
         gpui::Role::Label,
-        eidola_gui::templates_settings::ROUTER_REMOTE_COST_NOTE,
+        "Every post in spaces from this template is routed through this model, billed per call. \
+         Local models route free.",
     );
 
     // A local reference routes free — no note.
@@ -6903,13 +6912,13 @@ fn model_picker_options_name_their_backend(cx: &mut TestAppContext) {
     assert_probe(
         &entries,
         "settings/templates/editor/router/option/0/0",
-        gpui::Role::Button,
+        gpui::Role::ListBoxOption,
         "gemma4-31b · Local",
     );
     assert_probe(
         &entries,
         "settings/templates/editor/router/option/1/0",
-        gpui::Role::Button,
+        gpui::Role::ListBoxOption,
         "gemma4-31b · Via Eidola",
     );
 
@@ -6926,13 +6935,13 @@ fn model_picker_options_name_their_backend(cx: &mut TestAppContext) {
     assert_probe(
         &entries,
         "space/inspector/participants/add/model/option/0/0",
-        gpui::Role::Button,
+        gpui::Role::ListBoxOption,
         "gemma4-31b · Local",
     );
     assert_probe(
         &entries,
         "space/inspector/participants/add/model/option/1/0",
-        gpui::Role::Button,
+        gpui::Role::ListBoxOption,
         "gemma4-31b · Via Eidola",
     );
 
@@ -9045,7 +9054,8 @@ fn space_inspector_router_cost_note_is_exactly_remote_conditional(cx: &mut TestA
         &entries,
         "space/inspector/router/cost",
         gpui::Role::Label,
-        eidola_gui::space_view::inspector::ROUTER_REMOTE_COST_NOTE,
+        "Every post in this space is routed through this model, billed per call. Local models \
+         route free.",
     );
 
     probe::set_probes_enabled(false);

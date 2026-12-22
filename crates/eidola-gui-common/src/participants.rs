@@ -1,79 +1,90 @@
 //! **Participant field helpers** — the shared vocabulary every surface that
 //! edits participants speaks.
 //!
-//! There are three of them: the space inspector's Participants section
-//! (`space_view::inspector_participants`, which is where the standalone
-//! Participants window went in wave 26.3), the Space Templates settings pane,
-//! and the inspector's Space section (for the router picker alone). They share
-//! one voice and one set of controls so a model picked in one place reads the
-//! same as a model picked in another — and so the two router pickers cannot
-//! drift on the thing they must not get wrong (the per-call cost of a remote
-//! router).
+//! There are four of them: the space inspector's Participants section
+//! (`space_view::inspector_participants`), the Agents and Space Templates
+//! settings panes, and the inspector's Space section (for the router picker and
+//! the cascade stepper alone). They share one voice and one set of controls so a
+//! model picked in one place reads the same as a model picked in another — and
+//! so the two router pickers cannot drift on the thing they must not get wrong
+//! (the per-call cost of a remote router).
 //!
 //! What lives here: the notify-policy vocabulary, the default agent charter,
-//! the reasoning field, the model/router picker fields (with their grouped catalogs and accessible
-//! names), the chips and ghost buttons, and the two error surfaces
-//! (`load_error_panel` for a failed read, `error_banner` for a refused write).
+//! the reasoning field, the model/router picker fields (with their grouped
+//! catalogs, accessible names and keyboard model), the cascade stepper, the
+//! chips and ghost buttons, and the two error surfaces (`load_error_panel` for a
+//! failed read, `error_banner` for a refused write).
 //!
-//! **What is localized here, and what is deliberately not.** The words the
-//! pickers render themselves come from `locales/*/participants.ftl` — the two
-//! field names, their dropdown names, the unset placeholder, the empty state
-//! and the router's **Off**. Four things stay English on purpose:
-//!
-//! - **Caller-supplied labels** (`field_label`, `ghost_button`,
-//!   `load_error_panel`'s headline/detail/retry, `error_banner`'s message,
-//!   `mode_chip`'s label, `RouterField`'s `cost_note`/`help`). A shared default
-//!   would translate one word of a panel whose sentence is still the caller's;
-//!   each moves when its own surface does.
-//! - **The notify-policy vocabulary** ([`NOTIFY_POLICIES`], [`notify_label`]).
-//!   Nothing here renders it: its three read sites compose it into sentences
-//!   (`"Responds {}"`, `"Responds: …"`) owned by the Settings and inspector
-//!   surfaces, so translating the fragment alone would put a localized word
-//!   inside an English sentence — and those sentences are concatenations their
-//!   own extraction has to fix rather than translate.
-//! - **The backend display names** `"Eidola"` / `"Local"` / `"Via <gateway>"`.
-//!   The first two stand in for a registry row's `display_name` column, which
-//!   is data rather than copy; the third names the same backend in a group
-//!   header. Whether a backend's *name* localizes is one question, answered in
-//!   one place, and it is not this batch's to answer.
-//! - **[`DEFAULT_AGENT_SYSTEM_PROMPT`]** — a prompt sent to a model, where
-//!   translating changes behavior rather than presentation.
-//!
-//! [`picker_value`]'s `name · backend` join is likewise left alone: it carries
-//! no words, only a separator, and its other consumer is a Settings row that
-//! composes it into an English sentence.
+//! **What is localized here.** The words these helpers render themselves, and
+//! the ones their callers repeat (Name, Save, Remove …), come from
+//! `locales/*/participants.ftl`. Labels a caller passes in (`field_label`,
+//! `ghost_button`, `mode_chip`, `load_error_panel`, [`RouterField`]'s two notes)
+//! are the caller's messages. Two things are never translated: a backend's
+//! registered name, which is data, and [`DEFAULT_AGENT_SYSTEM_PROMPT`], which a
+//! model reads.
 
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    Context, FocusHandle, InteractiveElement, IntoElement, ParentElement, ScrollHandle,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{ActiveTheme, h_flex, label::Label, v_flex};
 
+use crate::i18n::msg;
 use crate::probe::Probe as _;
 use crate::stores::Stores;
 
-/// The three notify-policy values with their human labels. The stored value is
-/// the schema enum (`explicit`/`human`/`all`); the label is what a person reads
-/// ("Responds: …").
-pub const NOTIFY_POLICIES: [(&str, &str); 3] = [
-    ("explicit", "when asked"),
-    ("human", "to people"),
-    ("all", "to everything"),
-];
+/// The three notify-policy values, as the schema stores them, in the order the
+/// choice is offered. [`notify_label`] says what each reads as.
+pub const NOTIFY_POLICIES: [&str; 3] = ["explicit", "human", "all"];
 
 /// The system prompt a newly created agent participant starts from — a short,
 /// general-purpose charter rather than a persona, so the field arrives filled
 /// with something honest that a person can edit down or replace. Shared so
 /// every participant-creating surface offers the same starting point.
+// not localized: a prompt a model reads
 pub const DEFAULT_AGENT_SYSTEM_PROMPT: &str = "You are a participant in a shared conversation. Answer plainly, say when \
      you are unsure, and keep replies as short as the question allows.";
 
-pub fn notify_label(policy: &str) -> &'static str {
-    NOTIFY_POLICIES
-        .iter()
-        .find(|(v, _)| *v == policy)
-        .map(|(_, l)| *l)
-        .unwrap_or("when asked")
+/// What a notify policy reads as on its own chip, after "Responds". A sentence
+/// that says when somebody responds is its own message, selecting on the policy.
+/// An unknown policy reads as the most restrained one.
+pub fn notify_label(policy: &str, cx: &gpui::App) -> SharedString {
+    match policy {
+        "human" => msg::participants_notify_human(cx),
+        "all" => msg::participants_notify_all(cx),
+        _ => msg::participants_notify_explicit(cx),
+    }
+}
+
+/// The **Responds** choice: the three policies as a named row of chips.
+pub fn notify_field<V: 'static>(
+    current: &str,
+    id_prefix: &str,
+    probe_prefix: &str,
+    cx: &Context<V>,
+    on_pick: impl Fn(&'static str, &mut V, &mut Context<V>) + Clone + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let mut row = h_flex()
+        .id(SharedString::from(format!("{id_prefix}-notify")))
+        .probe(
+            SharedString::from(format!("{probe_prefix}/notify")),
+            gpui::Role::Group,
+            msg::participants_responds(cx),
+        )
+        .gap_1()
+        .flex_wrap();
+    for value in NOTIFY_POLICIES {
+        let on_pick = on_pick.clone();
+        row = row.child(mode_chip(
+            SharedString::from(format!("{id_prefix}-notify-{value}")),
+            SharedString::from(format!("{probe_prefix}/notify/{value}")),
+            notify_label(value, cx),
+            current == value,
+            cx,
+            cx.listener(move |this, _, _, cx| on_pick(value, this, cx)),
+        ));
+    }
+    row
 }
 
 /// The catalog row a model selection names, where a fetched catalog lists
@@ -130,7 +141,6 @@ pub fn reasoning_label_text(
     label: Option<eidola_app_core::ReasoningLabel>,
     cx: &gpui::App,
 ) -> SharedString {
-    use crate::i18n::msg;
     use eidola_app_core::ReasoningLabel as L;
     match label {
         None => msg::participants_reasoning_default(cx),
@@ -141,6 +151,81 @@ pub fn reasoning_label_text(
         Some(L::High) => msg::participants_reasoning_high(cx),
         Some(L::ExtraHigh) => msg::participants_reasoning_extra_high(cx),
     }
+}
+
+/// Why a text field's value was refused, beneath the field: an `Alert`, so it
+/// is announced as the refusal it is.
+pub fn field_refusal(
+    id: SharedString,
+    probe_name: SharedString,
+    text: SharedString,
+    cx: &gpui::App,
+) -> impl IntoElement + use<> {
+    div()
+        .id(id)
+        .probe(probe_name, gpui::Role::Alert, text.clone())
+        .text_xs()
+        .text_color(cx.theme().danger)
+        .child(text)
+}
+
+/// A text field's accessible name: its label, joined by what is wrong with its
+/// value while that is refused. The input widget takes a name and no
+/// description, so this is what ties the two together for a reader who comes
+/// back to the field.
+pub fn field_name(
+    label: SharedString,
+    refusal: Option<&SharedString>,
+    cx: &gpui::App,
+) -> SharedString {
+    match refusal {
+        Some(problem) => {
+            msg::participants_field_refused(cx, label.to_string(), problem.to_string())
+        }
+        None => label,
+    }
+}
+
+/// A participant's (or template's) name field: the label, the input, and, after
+/// a Save refused because it is blank (`refused`), why. The refusal goes once
+/// there is something in the field.
+pub fn name_field<V: 'static>(
+    state: &gpui::Entity<gpui_component::input::InputState>,
+    label: SharedString,
+    refused: bool,
+    id: &str,
+    probe_name: &str,
+    cx: &Context<V>,
+) -> gpui::Div {
+    let refusal = (refused && state.read(cx).value().trim().is_empty())
+        .then(|| msg::participants_name_required(cx));
+    let name = field_name(label.clone(), refusal.as_ref(), cx);
+    v_flex()
+        .w_full()
+        .gap_2()
+        .child(field_label(&label, cx))
+        .child(
+            div()
+                .id(SharedString::from(id.to_string()))
+                .probe_bounds(
+                    SharedString::from(probe_name.to_string()),
+                    gpui::Role::TextInput,
+                    name.clone(),
+                )
+                .child(
+                    gpui_component::input::Input::new(state)
+                        .aria_label(name)
+                        .py(crate::theme::INPUT_PY),
+                ),
+        )
+        .when_some(refusal, |el, text| {
+            el.child(field_refusal(
+                SharedString::from(format!("{id}-refused")),
+                SharedString::from(format!("{probe_name}/refused")),
+                text,
+                cx,
+            ))
+        })
 }
 
 /// An agent's seed field: a labelled input holding the seed as typed (blank
@@ -155,20 +240,13 @@ pub fn seed_field<V: 'static>(
     cx: &Context<V>,
 ) -> gpui::AnyElement {
     let muted = cx.theme().muted_foreground;
-    let label = crate::i18n::msg::participants_seed_label(cx);
-    let note = |suffix: &str, text: SharedString, color| {
-        div()
-            .id(SharedString::from(format!("{id_prefix}-seed-{suffix}")))
-            .probe(
-                SharedString::from(format!("{probe_prefix}/seed/{suffix}")),
-                gpui::Role::Label,
-                text.clone(),
-            )
-            .text_xs()
-            .text_color(color)
-            .child(text)
-    };
-    let mut field = v_flex()
+    let label = msg::participants_seed_label(cx);
+    let refusal = refused.then(|| {
+        msg::participants_seed_invalid(cx, eidola_app_core::MAX_PARTICIPANT_SEED.to_string())
+    });
+    let name = field_name(label.clone(), refusal.as_ref(), cx);
+    let help = msg::participants_seed_help(cx);
+    v_flex()
         .w_full()
         .gap_1()
         .child(field_label(&label, cx))
@@ -178,28 +256,111 @@ pub fn seed_field<V: 'static>(
                 .probe_bounds(
                     SharedString::from(format!("{probe_prefix}/seed")),
                     gpui::Role::TextInput,
-                    label.clone(),
+                    name.clone(),
                 )
                 .child(
                     gpui_component::input::Input::new(state)
-                        .aria_label(label)
+                        .aria_label(name)
                         .py(crate::theme::INPUT_PY),
                 ),
-        );
-    if refused {
-        let refusal = crate::i18n::msg::participants_seed_invalid(
-            cx,
-            eidola_app_core::MAX_PARTICIPANT_SEED.to_string(),
-        );
-        field = field.child(note("refused", refusal, cx.theme().danger));
-    }
-    field
-        .child(note(
-            "help",
-            crate::i18n::msg::participants_seed_help(cx),
-            muted.opacity(0.8),
-        ))
+        )
+        .when_some(refusal, |el, text| {
+            el.child(field_refusal(
+                SharedString::from(format!("{id_prefix}-seed-refused")),
+                SharedString::from(format!("{probe_prefix}/seed/refused")),
+                text,
+                cx,
+            ))
+        })
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-seed-help")))
+                .probe(
+                    SharedString::from(format!("{probe_prefix}/seed/help")),
+                    gpui::Role::Label,
+                    help.clone(),
+                )
+                .text_xs()
+                .text_color(muted.opacity(0.8))
+                .child(help),
+        )
         .into_any_element()
+}
+
+/// The narrowest and widest cascade limit the stepper reaches.
+pub const CASCADE_LIMITS: std::ops::RangeInclusive<i64> = 1..=99;
+
+/// The **cascade limit** as a small −/+ stepper: the value on a node of its
+/// own, between two buttons that each carry the value too. A press moves the
+/// value of the button that holds the keyboard, which is what assistive
+/// technology reads out again; the number beside it is not focused, so its own
+/// change would go unsaid.
+///
+/// At a limit the button past it is dimmed, says so in its description, and
+/// does nothing — but stays focusable, so the press that reached the limit does
+/// not take the keyboard with it.
+pub fn cascade_stepper<V: 'static>(
+    limit: i64,
+    id_prefix: &str,
+    probe_prefix: &str,
+    cx: &Context<V>,
+    on_step: impl Fn(i64, &mut V, &mut Context<V>) + Clone + 'static,
+) -> impl IntoElement {
+    let shown = SharedString::from(crate::i18n::fmt::number(cx, limit));
+    let button = |suffix: &str, glyph: &'static str, name, delta: i64, at_limit: bool, why| {
+        let on_step = on_step.clone();
+        ghost_button_with(
+            SharedString::from(format!("{id_prefix}-{suffix}")),
+            SharedString::from(format!("{probe_prefix}/{suffix}")),
+            glyph,
+            name,
+            Some(shown.clone()),
+            false,
+            cx,
+            cx.listener(move |this, _, _, cx| {
+                if !at_limit {
+                    on_step(delta, this, cx)
+                }
+            }),
+        )
+        .when(at_limit, |el| el.opacity(0.4).aria_description(why))
+    };
+    h_flex()
+        .gap_1()
+        .items_center()
+        .child(button(
+            "dec",
+            "−",
+            msg::participants_cascade_decrease(cx),
+            -1,
+            limit <= *CASCADE_LIMITS.start(),
+            msg::participants_cascade_lowest(cx),
+        ))
+        .child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-value")))
+                .probe_value(
+                    SharedString::from(probe_prefix.to_string()),
+                    gpui::Role::Label,
+                    msg::participants_cascade(cx),
+                    shown.clone(),
+                )
+                .aria_numeric_value(limit as f64)
+                .aria_min_numeric_value(*CASCADE_LIMITS.start() as f64)
+                .aria_max_numeric_value(*CASCADE_LIMITS.end() as f64)
+                .min_w(px(24.))
+                .text_center()
+                .text_sm()
+                .child(shown.clone()),
+        )
+        .child(button(
+            "inc",
+            "+",
+            msg::participants_cascade_increase(cx),
+            1,
+            limit >= *CASCADE_LIMITS.end(),
+            msg::participants_cascade_highest(cx),
+        ))
 }
 
 /// The **Reasoning** field: a labeled row of choices, **Default** first, for
@@ -222,7 +383,7 @@ pub fn reasoning_field<V: 'static>(
 ) -> Option<gpui::AnyElement> {
     let (model, choices) = reasoning_choices(stores, model_ref, cx)?;
     let shown = current.and_then(|e| model.reasoning_label(e));
-    let name = crate::i18n::msg::participants_reasoning_label(cx);
+    let name = msg::participants_reasoning_label(cx);
     let options =
         std::iter::once((None, None)).chain(choices.into_iter().map(|(e, l)| (Some(e), Some(l))));
     let mut row = h_flex()
@@ -289,7 +450,7 @@ pub fn model_display(
         .map(|b| b.display_name.clone())
         .unwrap_or_else(|| match mref.backend_id.as_str() {
             eidola_app_core::EIDOLA_BACKEND_ID => "Eidola".to_string(),
-            eidola_app_core::LOCAL_BACKEND_ID => "Local".to_string(),
+            eidola_app_core::LOCAL_BACKEND_ID => msg::participants_backend_local(cx).to_string(),
             other => other.to_string(),
         });
     // An Eidola pin reads as its tag and the weights it holds to, never as
@@ -298,7 +459,7 @@ pub fn model_display(
         eidola_app_core::model_reference::ModelReference::parse(&mref.model)
     {
         return (
-            crate::i18n::msg::participants_model_pinned(cx, tag.to_string(), short_hash(sha256)),
+            msg::participants_model_pinned(cx, tag.to_string(), short_hash(sha256)),
             backend_name.into(),
         );
     }
@@ -325,7 +486,7 @@ pub fn model_groups(stores: &Stores, cx: &gpui::App) -> Vec<(String, Vec<(String
             let header = backends
                 .get(eidola_app_core::LOCAL_BACKEND_ID)
                 .map(|b| b.display_name.clone())
-                .unwrap_or_else(|| "Local".into());
+                .unwrap_or_else(|| msg::participants_backend_local(cx).to_string());
             groups.push((
                 header,
                 selectable
@@ -338,7 +499,7 @@ pub fn model_groups(stores: &Stores, cx: &gpui::App) -> Vec<(String, Vec<(String
     for catalog in stores.models.read(cx).catalogs() {
         // An Eidola gateway's models come *via* it; a server's are its own.
         let header = if catalog.backend.kind == eidola_app_core::BackendKind::Eidola {
-            format!("Via {}", catalog.backend.display_name)
+            msg::participants_model_via(cx, catalog.backend.display_name.clone()).to_string()
         } else {
             catalog.backend.display_name.clone()
         };
@@ -357,7 +518,7 @@ pub fn model_groups(stores: &Stores, cx: &gpui::App) -> Vec<(String, Vec<(String
                     if m.listed_available() {
                         text
                     } else {
-                        crate::i18n::msg::participants_model_unavailable(cx, text).to_string()
+                        msg::participants_model_unavailable(cx, text).to_string()
                     }
                 };
                 options.push((m.id.clone(), label(m.id.clone())));
@@ -381,12 +542,8 @@ pub fn model_groups(stores: &Stores, cx: &gpui::App) -> Vec<(String, Vec<(String
                     options.push((
                         pin,
                         label(
-                            crate::i18n::msg::participants_model_pinned(
-                                cx,
-                                tag.clone(),
-                                short_hash(sha256),
-                            )
-                            .to_string(),
+                            msg::participants_model_pinned(cx, tag.clone(), short_hash(sha256))
+                                .to_string(),
                         ),
                     ));
                 }
@@ -426,39 +583,160 @@ pub fn option_label(display: &SharedString, backend: &SharedString) -> SharedStr
     picker_value(display, Some(backend))
 }
 
-/// A model-picker dropdown field shared by the inspector's Participants section
-/// and the Templates pane: a button showing the current model, plus (when `open`) a grouped list
-/// of selectable models. `on_pick` receives the chosen model id.
-// Distinct, non-groupable params (data, open-state, the picker's scroll handle,
-// two callbacks) — a config struct would obscure more than it'd tidy.
-#[allow(clippy::too_many_arguments)]
-pub fn model_field<V: 'static>(
-    stores: &Stores,
-    current: Option<&str>,
+/// The keyboard half of one open-or-closed picker, kept between frames under
+/// the picker's own element id: the button's focus handle, one per option, and
+/// whether the last frame showed the list.
+struct PickerFocus {
+    button: FocusHandle,
+    options: Vec<FocusHandle>,
     open: bool,
+}
+
+/// One option of a [`picker`]. `id` is `None` for the router's **Off**.
+struct PickerOption {
+    /// Appended to the picker's element-id and probe prefixes.
+    key: (String, String),
+    id: Option<String>,
+    display: SharedString,
+    label: SharedString,
+    selected: bool,
+}
+
+/// What a [`picker`] shows, and where.
+struct Picker<'a> {
+    id_prefix: SharedString,
     probe_prefix: SharedString,
-    picker_scroll: &ScrollHandle,
-    cx: &Context<V>,
+    label: SharedString,
+    list_label: SharedString,
+    /// The chosen model and its backend, as the resting button shows them.
+    name: SharedString,
+    backend: Option<SharedString>,
+    open: bool,
+    /// An option before the first group, for the picker that has one.
+    leading: Option<PickerOption>,
+    selection: Option<&'a str>,
+    scroll: &'a ScrollHandle,
+    scrollbar_id: &'static str,
+}
+
+/// **The dropdown both model pickers are**: a button that says what is chosen,
+/// and while `open` a list of the choices under it.
+///
+/// The keyboard follows the list. Opening it from the button moves focus to the
+/// chosen option (the first, when none is); ↑ ↓ Home and End move between
+/// options and Enter picks one; and when the list closes over an option that
+/// held the keyboard — by a pick, or by whichever surface owns Escape — focus
+/// goes back to the button. The list is one tab stop, at the option the
+/// keyboard is on. A list opened while something else holds the keyboard takes
+/// nothing from it.
+fn picker<V: 'static>(
+    stores: &Stores,
+    spec: Picker<'_>,
+    window: &mut Window,
+    cx: &mut Context<V>,
     on_toggle: impl Fn(&mut V, &gpui::ClickEvent, &mut Window, &mut Context<V>) + 'static,
-    on_pick: impl Fn(&str, &mut V, &mut Context<V>) + Clone + 'static,
-) -> gpui::AnyElement {
-    let theme = cx.theme();
-    let (name, backend) = match current {
-        Some(sel) if !sel.is_empty() => {
-            let (n, b) = model_display(stores, sel, cx);
-            (n, Some(b))
-        }
-        _ => (crate::i18n::msg::participants_model_unset(cx), None),
+    on_pick: impl Fn(Option<&str>, &mut V, &mut Context<V>) + Clone + 'static,
+) -> gpui::Div {
+    let Picker {
+        id_prefix,
+        probe_prefix,
+        label,
+        list_label,
+        name,
+        backend,
+        open,
+        leading,
+        selection,
+        scroll,
+        scrollbar_id,
+    } = spec;
+    let groups = if open {
+        model_groups(stores, cx)
+    } else {
+        Vec::new()
     };
+    // Each run of options under its header; the leading option has none.
+    let mut runs: Vec<(Option<SharedString>, Vec<PickerOption>)> = Vec::new();
+    if open && let Some(leading) = leading {
+        runs.push((None, vec![leading]));
+    }
+    for (gi, (header, models)) in groups.into_iter().enumerate() {
+        // The header has no node of its own, so an option's accessible name
+        // carries the backend (see `option_label`).
+        let group = SharedString::from(header);
+        let options = models
+            .into_iter()
+            .enumerate()
+            .map(|(mi, (id, display))| {
+                let display = SharedString::from(display);
+                PickerOption {
+                    key: (format!("{gi}-{mi}"), format!("{gi}/{mi}")),
+                    label: option_label(&display, &group),
+                    selected: selection == Some(id.as_str()),
+                    id: Some(id),
+                    display,
+                }
+            })
+            .collect();
+        runs.push((Some(group), options));
+    }
+    let count: usize = runs.iter().map(|(_, options)| options.len()).sum();
+    // Where each option sits among the list's children, headers included: what
+    // the scroll handle counts in.
+    let mut rows = Vec::with_capacity(count);
+    let mut child = 0;
+    for (header, options) in &runs {
+        child += usize::from(header.is_some());
+        for _ in options {
+            rows.push(child);
+            child += 1;
+        }
+    }
+    let chosen = runs
+        .iter()
+        .flat_map(|(_, options)| options)
+        .position(|o| o.selected)
+        .unwrap_or(0);
+
+    let state = window.use_keyed_state(
+        SharedString::from(format!("{id_prefix}-picker-focus")),
+        cx,
+        |_, cx| PickerFocus {
+            button: cx.focus_handle(),
+            options: Vec::new(),
+            open: false,
+        },
+    );
+    let (button_focus, option_focus, was_open) = state.update(cx, |s, cx| {
+        let was_open = std::mem::replace(&mut s.open, open);
+        // A closed picker keeps last frame's handles until the check below has
+        // asked them, and the next open mints what it is short of.
+        while s.options.len() < count {
+            s.options.push(cx.focus_handle());
+        }
+        (s.button.clone(), s.options.clone(), was_open)
+    });
+    let focused = option_focus.iter().position(|h| h.is_focused(window));
+    let move_to = if open && !was_open && count > 0 && button_focus.is_focused(window) {
+        scroll.scroll_to_item(rows[chosen]);
+        Some(option_focus[chosen].clone())
+    } else if !open && was_open && focused.is_some() {
+        Some(button_focus.clone())
+    } else {
+        None
+    };
+    if let Some(target) = move_to {
+        window.defer(cx, move |window, cx| window.focus(&target, cx));
+    }
+
     let value = picker_value(&name, backend.as_ref());
+    let covered = crate::focus::tab_stops_suppressed();
+    let theme = cx.theme();
     let button = h_flex()
-        .id(SharedString::from(format!("{probe_prefix}-button")))
-        .probe_value(
-            probe_prefix.clone(),
-            gpui::Role::Button,
-            crate::i18n::msg::participants_model_label(cx),
-            value,
-        )
+        .id(SharedString::from(format!("{id_prefix}-button")))
+        .probe_value(probe_prefix.clone(), gpui::Role::Button, label, value)
+        .aria_expanded(open)
+        .track_focus(&button_focus.tab_index(0).tab_stop(!covered))
         .w_full()
         .px_2()
         .py_1()
@@ -492,45 +770,76 @@ pub fn model_field<V: 'static>(
         )
         .on_click(cx.listener(on_toggle));
 
-    let mut col = v_flex().w_full().gap_1().child(button);
-    if open {
-        let groups = model_groups(stores, cx);
-        let mut menu = v_flex()
-            .id(SharedString::from(format!("{probe_prefix}-menu")))
-            .probe(
-                format!("{probe_prefix}/menu"),
-                gpui::Role::ListBox,
-                crate::i18n::msg::participants_model_list(cx),
-            )
-            .w_full()
-            .max_h(px(220.))
-            .overflow_y_scroll()
-            .track_scroll(picker_scroll)
-            // Keep a model picker's wheel inside the bounded list instead of
-            // also moving the settings/inspector pane behind it.
-            .on_scroll(cx.listener(|_, _: &gpui::ScrollEvent, _, cx| {
-                cx.stop_propagation();
-            }))
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.background);
-        if groups.is_empty() {
-            menu = menu.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(crate::i18n::msg::participants_model_list_empty(cx)),
-            );
-        }
-        for (gi, (header, models)) in groups.into_iter().enumerate() {
-            // The group header is a node-less `div`, so it exists only for the
-            // eye — an option's accessible name has to carry the backend itself
-            // (see `option_label`).
-            let group = SharedString::from(header);
+    let col = v_flex().w_full().gap_1().child(button);
+    if !open {
+        return col;
+    }
+
+    let key_focus = option_focus.clone();
+    let key_scroll = scroll.clone();
+    let mut menu = v_flex()
+        .id(SharedString::from(format!("{id_prefix}-menu")))
+        .probe(
+            format!("{probe_prefix}/menu"),
+            gpui::Role::ListBox,
+            list_label,
+        )
+        .w_full()
+        .max_h(px(220.))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        // Keep a model picker's wheel inside the bounded list instead of
+        // also moving the settings/inspector pane behind it.
+        .on_scroll(cx.listener(|_, _: &gpui::ScrollEvent, _, cx| {
+            cx.stop_propagation();
+        }))
+        .on_key_down(move |ev: &gpui::KeyDownEvent, window, cx| {
+            if ev.keystroke.modifiers.modified() {
+                return;
+            }
+            let Some(at) = key_focus.iter().position(|h| h.is_focused(window)) else {
+                return;
+            };
+            let last = rows.len().saturating_sub(1);
+            let to = match ev.keystroke.key.as_str() {
+                "up" => at.saturating_sub(1),
+                "down" => (at + 1).min(last),
+                "home" => 0,
+                "end" => last,
+                _ => return,
+            };
+            cx.stop_propagation();
+            key_scroll.scroll_to_item(rows[to]);
+            window.focus(&key_focus[to], cx);
+        })
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background);
+    if count == 0 {
+        let empty = msg::participants_model_list_empty(cx);
+        menu = menu.child(
+            div()
+                .id(SharedString::from(format!("{id_prefix}-empty")))
+                .probe(
+                    format!("{probe_prefix}/empty"),
+                    gpui::Role::Label,
+                    empty.clone(),
+                )
+                .px_3()
+                .py_2()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(empty),
+        );
+    }
+    // The list's one tab stop: the option holding the keyboard, else the one a
+    // keyboard arriving here should land on.
+    let stop = focused.filter(|i| *i < count).unwrap_or(chosen);
+    let mut index = 0;
+    for (header, options) in runs {
+        if let Some(header) = header {
             menu = menu.child(
                 div()
                     .px_3()
@@ -538,40 +847,109 @@ pub fn model_field<V: 'static>(
                     .pb_1()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(group.clone()),
+                    .child(header),
             );
-            for (mi, (id, display)) in models.into_iter().enumerate() {
-                let selected = current == Some(id.as_str());
-                let pick_id = id.clone();
-                let on_pick = on_pick.clone();
-                let display = SharedString::from(display);
-                menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!("{probe_prefix}-opt-{gi}-{mi}")))
-                        .probe(
-                            format!("{probe_prefix}/option/{gi}/{mi}"),
-                            gpui::Role::Button,
-                            option_label(&display, &group),
-                        )
-                        .px_3()
-                        .py_1()
-                        .cursor_pointer()
-                        .text_sm()
-                        .hover(|s| s.bg(theme.secondary.opacity(0.6)))
-                        .when(selected, |el| el.text_color(theme.link))
-                        .child(display)
-                        .on_click(cx.listener(move |this, _, _, cx| on_pick(&pick_id, this, cx))),
-                );
-            }
         }
-        // The dropdown overflows its max-height with enough models, scrolling
-        // independently of the roster body — so it carries its own overlay
-        // indicator, a sibling of the scroll container inside a `relative`
-        // wrapper (a bounded popover, so no window-corner clearance).
-        col = col.child(div().relative().w_full().child(menu).child(
-            crate::scrollbar::vertical_floating("model-picker-scrollbar", picker_scroll),
-        ));
+        for option in options {
+            let PickerOption {
+                key: (id_key, probe_key),
+                id,
+                display,
+                label,
+                selected,
+            } = option;
+            let on_pick = on_pick.clone();
+            let focus = option_focus[index]
+                .clone()
+                .tab_index(0)
+                .tab_stop(index == stop && !covered);
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-opt-{id_key}")))
+                    .probe(
+                        format!("{probe_prefix}/option/{probe_key}"),
+                        gpui::Role::ListBoxOption,
+                        label,
+                    )
+                    .aria_selected(selected)
+                    .aria_position_in_set(index)
+                    .aria_size_of_set(count)
+                    .track_focus(&focus)
+                    .px_3()
+                    .py_1()
+                    .cursor_pointer()
+                    .text_sm()
+                    .hover(|s| s.bg(theme.secondary.opacity(0.6)))
+                    .when(selected, |el| el.text_color(theme.link))
+                    .child(display)
+                    .on_click(cx.listener(move |this, _, _, cx| on_pick(id.as_deref(), this, cx))),
+            );
+            index += 1;
+        }
     }
+    // The dropdown overflows its max-height with enough models, scrolling
+    // independently of the pane around it — so it carries its own overlay
+    // indicator, a sibling of the scroll container inside a `relative`
+    // wrapper (a bounded popover, so no window-corner clearance).
+    col.child(
+        div()
+            .relative()
+            .w_full()
+            .child(menu)
+            .child(crate::scrollbar::vertical_floating(scrollbar_id, scroll)),
+    )
+}
+
+/// A model-picker dropdown field shared by the inspector's Participants section
+/// and the Agents and Templates panes: a button showing the current model, plus
+/// (when `open`) a grouped list of selectable models. `on_pick` receives the
+/// chosen model id.
+// Distinct, non-groupable params (data, open-state, the picker's scroll handle,
+// two callbacks) — a config struct would obscure more than it'd tidy.
+#[allow(clippy::too_many_arguments)]
+pub fn model_field<V: 'static>(
+    stores: &Stores,
+    current: Option<&str>,
+    open: bool,
+    probe_prefix: SharedString,
+    picker_scroll: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    on_toggle: impl Fn(&mut V, &gpui::ClickEvent, &mut Window, &mut Context<V>) + 'static,
+    on_pick: impl Fn(&str, &mut V, &mut Context<V>) + Clone + 'static,
+) -> gpui::AnyElement {
+    let (name, backend) = match current {
+        Some(sel) if !sel.is_empty() => {
+            let (n, b) = model_display(stores, sel, cx);
+            (n, Some(b))
+        }
+        _ => (msg::participants_model_unset(cx), None),
+    };
+    let mut col = picker(
+        stores,
+        Picker {
+            id_prefix: probe_prefix.clone(),
+            probe_prefix: probe_prefix.clone(),
+            label: msg::participants_model_label(cx),
+            list_label: msg::participants_model_list(cx),
+            name,
+            backend,
+            open,
+            leading: None,
+            selection: current,
+            scroll: picker_scroll,
+            scrollbar_id: "model-picker-scrollbar",
+        },
+        window,
+        cx,
+        on_toggle,
+        move |id, this: &mut V, cx| {
+            if let Some(id) = id {
+                on_pick(id, this, cx)
+            }
+        },
+    );
+    let theme = cx.theme();
     // The chosen Eidola model's identity, always visible under the picker: its
     // weights hash and where the weights come from, and where to learn how to
     // check them without trusting this app. From the catalog compiled into
@@ -623,8 +1001,8 @@ pub fn model_identity_lines(
         &identity.revision[..identity.revision.len().min(7)]
     );
     Some((
-        crate::i18n::msg::participants_model_weights(cx, short, source),
-        crate::i18n::msg::participants_model_verify(cx, identity.doc_url),
+        msg::participants_model_weights(cx, short, source),
+        msg::participants_model_verify(cx, identity.doc_url),
     ))
 }
 
@@ -638,22 +1016,22 @@ pub fn model_notice_text(
     use eidola_app_core::model_catalog::ModelNotice;
     match notice {
         ModelNotice::Updated { tag, .. } if local => {
-            crate::i18n::msg::participants_model_updated_local(cx, tag.clone())
+            msg::participants_model_updated_local(cx, tag.clone())
         }
-        ModelNotice::Updated { tag, .. } => {
-            crate::i18n::msg::participants_model_updated(cx, tag.clone())
-        }
-        ModelNotice::NewerAvailable { tag, .. } => {
-            crate::i18n::msg::participants_model_newer(cx, tag.clone())
-        }
+        ModelNotice::Updated { tag, .. } => msg::participants_model_updated(cx, tag.clone()),
+        ModelNotice::NewerAvailable { tag, .. } => msg::participants_model_newer(cx, tag.clone()),
         ModelNotice::Retiring { retire_after, past } => {
+            // A date this build cannot read is shown as the catalog wrote it.
+            let date = crate::i18n::fmt::Date::parse_iso(retire_after)
+                .map(|d| crate::i18n::fmt::date(cx, d))
+                .unwrap_or_else(|| retire_after.clone());
             if *past {
-                crate::i18n::msg::participants_model_retiring_past(cx, retire_after.clone())
+                msg::participants_model_retiring_past(cx, date)
             } else {
-                crate::i18n::msg::participants_model_retiring(cx, retire_after.clone())
+                msg::participants_model_retiring(cx, date)
             }
         }
-        ModelNotice::Retired => crate::i18n::msg::participants_model_retired(cx),
+        ModelNotice::Retired => msg::participants_model_retired(cx),
     }
 }
 
@@ -685,9 +1063,9 @@ pub struct RouterField<'a> {
     /// The mandatory per-call cost copy for a **remote** selection. Its wording
     /// is the surface's (a template's spaces vs this space), the rule is not:
     /// it is always visible whenever a remote reference is chosen.
-    pub cost_note: &'static str,
+    pub cost_note: SharedString,
     /// One quiet line saying what the router does, under the row.
-    pub help: &'static str,
+    pub help: SharedString,
     pub picker_scroll: &'a ScrollHandle,
     /// Element id for the dropdown's overlay scroll indicator.
     pub scrollbar_id: &'static str,
@@ -706,11 +1084,11 @@ pub struct RouterField<'a> {
 pub fn router_field<V: 'static>(
     stores: &Stores,
     spec: RouterField<'_>,
-    cx: &Context<V>,
+    window: &mut Window,
+    cx: &mut Context<V>,
     on_toggle: impl Fn(&mut V, &gpui::ClickEvent, &mut Window, &mut Context<V>) + 'static,
     on_pick: impl Fn(Option<&str>, &mut V, &mut Context<V>) + Clone + 'static,
 ) -> gpui::AnyElement {
-    let theme = cx.theme();
     let RouterField {
         id_prefix,
         probe_prefix,
@@ -721,151 +1099,44 @@ pub fn router_field<V: 'static>(
         picker_scroll,
         scrollbar_id,
     } = spec;
+    // One reading of the word for the resting label, the option's accessible
+    // name and the option's own text: the three are the same choice.
+    let off = msg::participants_router_off(cx);
     let (name, backend) = match selection {
         Some(sel) => {
             let (n, b) = model_display(stores, sel, cx);
             (n, Some(b))
         }
-        None => (crate::i18n::msg::participants_router_off(cx), None),
+        None => (off.clone(), None),
     };
-    // One reading of the word for the resting label, the option's accessible
-    // name and the option's own text: the three are the same choice, and a
-    // locale that spelled them apart would name it three ways in one picker.
-    let off = crate::i18n::msg::participants_router_off(cx);
-    // The picker's *content* is which router is chosen — settled (it moves only
-    // on a click) and otherwise unreachable to a screen reader, which would hear
-    // "Router model" whether the space bills per post or not. Same shape as the
-    // participant model field, deliberately.
-    let value = picker_value(&name, backend.as_ref());
-
-    let button = h_flex()
-        .id(SharedString::from(format!("{id_prefix}-button")))
-        .probe_value(
-            probe_prefix,
-            gpui::Role::Button,
-            crate::i18n::msg::participants_router_label(cx),
-            value,
-        )
-        .w_full()
-        .px_2()
-        .py_1()
-        .gap_2()
-        .items_center()
-        .justify_between()
-        .rounded_md()
-        .border_1()
-        .border_color(theme.border)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.secondary.opacity(0.5)))
-        .child(
-            h_flex()
-                .gap_1p5()
-                .items_baseline()
-                .child(div().text_sm().child(name))
-                .when_some(backend, |el, b| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(SharedString::from(format!("· {b}"))),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(crate::theme::disclosure(true)),
-        )
-        .on_click(cx.listener(on_toggle));
-
-    let mut col = v_flex().w_full().gap_1().child(button);
-
-    if open {
-        let off_pick = on_pick.clone();
-        let mut menu = v_flex()
-            .id(SharedString::from(format!("{id_prefix}-menu")))
-            .probe(
-                format!("{probe_prefix}/menu"),
-                gpui::Role::ListBox,
-                crate::i18n::msg::participants_router_list(cx),
-            )
-            .w_full()
-            .max_h(px(220.))
-            .overflow_y_scroll()
-            .track_scroll(picker_scroll)
-            // Keep a router picker's wheel inside the bounded list instead of
-            // also moving the settings/inspector pane behind it.
-            .on_scroll(cx.listener(|_, _: &gpui::ScrollEvent, _, cx| {
-                cx.stop_propagation();
-            }))
-            .py_1()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.background)
+    let mut col = picker(
+        stores,
+        Picker {
+            id_prefix: id_prefix.into(),
+            probe_prefix: probe_prefix.into(),
+            label: msg::participants_router_label(cx),
+            list_label: msg::participants_router_list(cx),
+            name,
+            backend,
+            open,
             // Off leads the list: it is the default, and it is a choice.
-            .child(
-                div()
-                    .id(SharedString::from(format!("{id_prefix}-opt-off")))
-                    .probe(
-                        format!("{probe_prefix}/option/off"),
-                        gpui::Role::Button,
-                        off.clone(),
-                    )
-                    .px_3()
-                    .py_1()
-                    .cursor_pointer()
-                    .text_sm()
-                    .hover(|s| s.bg(theme.secondary.opacity(0.6)))
-                    .when(selection.is_none(), |el| el.text_color(theme.link))
-                    .child(off)
-                    .on_click(cx.listener(move |this, _, _, cx| off_pick(None, this, cx))),
-            );
-        for (gi, (header, models)) in model_groups(stores, cx).into_iter().enumerate() {
-            // The header is node-less chrome; the backend has to ride each
-            // option's own name (see `option_label`) — and here it is also the
-            // billing difference.
-            let group = SharedString::from(header);
-            menu = menu.child(
-                div()
-                    .px_3()
-                    .pt_2()
-                    .pb_1()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(group.clone()),
-            );
-            for (mi, (id, display)) in models.into_iter().enumerate() {
-                let selected = selection == Some(id.as_str());
-                let pick_id = id.clone();
-                let on_pick = on_pick.clone();
-                let display = SharedString::from(display);
-                menu = menu.child(
-                    div()
-                        .id(SharedString::from(format!("{id_prefix}-opt-{gi}-{mi}")))
-                        .probe(
-                            format!("{probe_prefix}/option/{gi}/{mi}"),
-                            gpui::Role::Button,
-                            option_label(&display, &group),
-                        )
-                        .px_3()
-                        .py_1()
-                        .cursor_pointer()
-                        .text_sm()
-                        .hover(|s| s.bg(theme.secondary.opacity(0.6)))
-                        .when(selected, |el| el.text_color(theme.link))
-                        .child(display)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| on_pick(Some(&pick_id), this, cx)),
-                        ),
-                );
-            }
-        }
-        col = col.child(div().relative().w_full().child(menu).child(
-            crate::scrollbar::vertical_floating(scrollbar_id, picker_scroll),
-        ));
-    }
+            leading: Some(PickerOption {
+                key: ("off".into(), "off".into()),
+                id: None,
+                display: off.clone(),
+                label: off,
+                selected: selection.is_none(),
+            }),
+            selection,
+            scroll: picker_scroll,
+            scrollbar_id,
+        },
+        window,
+        cx,
+        on_toggle,
+        on_pick,
+    );
+    let theme = cx.theme();
 
     // The cost note is exactly remote-conditional, and always visible when it
     // applies (a cost a person only discovers on hover is not disclosed).
@@ -873,7 +1144,11 @@ pub fn router_field<V: 'static>(
         col = col.child(
             div()
                 .id(SharedString::from(format!("{id_prefix}-cost")))
-                .probe(format!("{probe_prefix}/cost"), gpui::Role::Label, cost_note)
+                .probe(
+                    format!("{probe_prefix}/cost"),
+                    gpui::Role::Label,
+                    cost_note.clone(),
+                )
                 .text_xs()
                 .text_color(theme.warning)
                 .child(cost_note),
@@ -882,12 +1157,77 @@ pub fn router_field<V: 'static>(
 
     col.child(
         div()
+            .id(SharedString::from(format!("{id_prefix}-help")))
+            .probe(
+                format!("{probe_prefix}/help"),
+                gpui::Role::Label,
+                help.clone(),
+            )
             .text_xs()
             .text_color(theme.muted_foreground.opacity(0.8))
             .child(help),
     )
     .into_any_element()
 }
+
+/// One quiet line of settled text, on a node of its own so that it is read
+/// where it stands. The probe name doubles as the element id.
+pub fn quiet_line(
+    probe_name: impl Into<SharedString>,
+    text: SharedString,
+    cx: &gpui::App,
+) -> gpui::Stateful<gpui::Div> {
+    let probe_name = probe_name.into();
+    div()
+        .id(probe_name.clone())
+        .probe(probe_name, gpui::Role::Label, text.clone())
+        .text_xs()
+        .text_color(cx.theme().muted_foreground.opacity(0.8))
+        .child(text)
+}
+
+/// Keep an open field's placeholder in the reader's language. It lives in the
+/// field's own state, so a form that is already open when the language changes
+/// is the one place its words would not follow.
+pub fn sync_placeholder<S: PlaceholderField>(
+    state: &gpui::Entity<S>,
+    text: SharedString,
+    window: &mut Window,
+    cx: &mut gpui::App,
+) {
+    if state.read(cx).shown_placeholder() != text {
+        state.update(cx, |s, cx| s.show_placeholder(text, window, cx));
+    }
+}
+
+/// The two field states [`sync_placeholder`] reaches, one line and several.
+pub trait PlaceholderField: Sized + 'static {
+    fn shown_placeholder(&self) -> SharedString;
+    fn show_placeholder(&mut self, text: SharedString, window: &mut Window, cx: &mut Context<Self>);
+}
+
+macro_rules! placeholder_field {
+    ($($state:ty),*) => {$(
+        impl PlaceholderField for $state {
+            fn shown_placeholder(&self) -> SharedString {
+                self.presentation().placeholder().clone()
+            }
+            fn show_placeholder(
+                &mut self,
+                text: SharedString,
+                window: &mut Window,
+                cx: &mut Context<Self>,
+            ) {
+                self.set_placeholder(text, window, cx);
+            }
+        }
+    )*};
+}
+
+placeholder_field!(
+    gpui_component::input::InputState,
+    gpui_component::input::TextareaState
+);
 
 pub fn field_label(label: &str, cx: &gpui::App) -> impl IntoElement {
     let theme = cx.theme();
@@ -957,15 +1297,29 @@ pub fn ghost_button_labeled(
     cx: &gpui::App,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    ghost_button_with(id, probe_name, label, aria, None, primary, cx, on_click)
+}
+
+/// [`ghost_button_labeled`], with the accessible value of a button that has
+/// one (a stepper's, which reads out what a press changed).
+#[allow(clippy::too_many_arguments)]
+fn ghost_button_with(
+    id: SharedString,
+    probe_name: SharedString,
+    label: impl Into<SharedString>,
+    aria: impl Into<SharedString>,
+    value: Option<SharedString>,
+    primary: bool,
+    cx: &gpui::App,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
     let theme = cx.theme();
-    let el = div()
-        .id(id)
-        .probe(probe_name, gpui::Role::Button, aria)
-        .cursor_pointer()
-        .px_2p5()
-        .py_1()
-        .rounded_md()
-        .text_sm();
+    let el = div().id(id);
+    let el = match value {
+        Some(value) => el.probe_value(probe_name, gpui::Role::Button, aria, value),
+        None => el.probe(probe_name, gpui::Role::Button, aria),
+    };
+    let el = el.cursor_pointer().px_2p5().py_1().rounded_md().text_sm();
     let label = label.into();
     let el = if primary {
         el.bg(theme.primary)
@@ -998,12 +1352,8 @@ pub fn ghost_button_labeled(
 /// the id from the probe makes every present and future caller distinct by
 /// construction. Regression: `each_failed_section_gets_a_retry_of_its_own`.
 ///
-/// `headline` and `retry_label` are `SharedString`s rather than `&'static str`
-/// because a localized surface has neither at compile time (the message is
-/// formatted per locale); the callers still on English literals pass them
-/// unchanged. **The retry label is the caller's** for the same reason: a shared
-/// default here would translate one word of a panel whose headline is still
-/// English, which reads worse than a consistently English one.
+/// The headline is an `Alert` with the detail as its value, so the failure is
+/// said and not only drawn.
 pub fn load_error_panel(
     retry_probe: &'static str,
     headline: impl Into<SharedString>,
@@ -1014,6 +1364,8 @@ pub fn load_error_panel(
 ) -> impl IntoElement {
     let theme = cx.theme();
     let retry_label = retry_label.into();
+    let headline = headline.into();
+    let detail = SharedString::from(detail.to_string());
     v_flex()
         .w_full()
         .py_8()
@@ -1021,9 +1373,16 @@ pub fn load_error_panel(
         .items_center()
         .child(
             div()
+                .id(SharedString::from(format!("{retry_probe}-message")))
+                .probe_value(
+                    SharedString::from(format!("{retry_probe}/message")),
+                    gpui::Role::Alert,
+                    headline.clone(),
+                    detail.clone(),
+                )
                 .text_sm()
                 .text_color(theme.foreground)
-                .child(headline.into()),
+                .child(headline),
         )
         .child(
             div()
@@ -1031,7 +1390,7 @@ pub fn load_error_panel(
                 .text_center()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(SharedString::from(detail.to_string())),
+                .child(detail),
         )
         .child(ghost_button(
             SharedString::from(retry_probe),
