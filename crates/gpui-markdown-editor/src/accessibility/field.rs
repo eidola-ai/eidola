@@ -687,16 +687,16 @@ impl FieldText {
         } else if same == end {
             // What cannot be written just inside a delimiter goes outside it.
             let mut caret = self.caret(same);
-            let mut places = Vec::from([caret..caret]);
+            let mut places = vec![caret];
             for construct in constructs.iter().rev() {
                 if caret == construct.inner.end {
                     caret = construct.outer.end;
                 } else if caret == construct.inner.start {
                     caret = construct.outer.start;
                 }
-                places.push(caret..caret);
+                places.push(caret);
             }
-            places
+            places.into_iter().map(|at| at..at).collect()
         } else if self.parts_a_block(same..end) {
             Vec::new()
         } else {
