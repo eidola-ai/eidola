@@ -552,6 +552,9 @@ fn the_first_run_lays_out_at_the_devices_largest_text(cx: &mut TestAppContext) {
     }
     phone.wait_for("onboarding/page/get-started");
     fits(&mut phone, "onboarding");
+    // A line longer than the screen wraps rather than running off it.
+    let link = phone.wait_for("onboarding/link/unlinkability").bounds;
+    assert!(link.size.height > px(60.), "{link:?}");
     phone.tap("onboarding/cta/existing-account");
     phone.wait_for("onboarding/page/existing-account");
     fits(&mut phone, "onboarding");

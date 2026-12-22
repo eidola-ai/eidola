@@ -287,7 +287,7 @@ impl Render for LibraryView {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.stores.spaces.update(cx, |s, cx| s.refresh(cx));
                         }))
-                        .child(msg::library_refresh_failed(cx)),
+                        .child(div().min_w_0().child(msg::library_refresh_failed(cx))),
                 )
             })
             .child(
