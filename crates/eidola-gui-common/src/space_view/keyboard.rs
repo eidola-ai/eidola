@@ -964,7 +964,7 @@ impl SpaceView {
     ///
     /// **A transient overlay borrows the keyboard; it does not end the level.**
     /// A context menu, a band menu or the highlight picker takes the window's
-    /// focus while it is open — and, at this pin, does *not* hand it back when
+    /// focus while it is open, and leaves it to this method to hand back when
     /// it closes. Reading that as "the conversation lost focus" would silently
     /// consume a rung of the decided Escape chain (the menu answers the first
     /// press, the focus levels the ones after). So the observation parks while

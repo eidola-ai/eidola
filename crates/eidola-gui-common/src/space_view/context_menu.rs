@@ -97,8 +97,9 @@ pub(crate) struct PostContextMenu {
     pub(crate) cursor: Option<usize>,
 }
 
-/// One menu row: the message its label is, its probe slug, and what it runs. Every row that
-/// is built is live — see the module docs on why nothing is greyed.
+/// One menu row: the message its label is, its probe slug, and what it runs.
+/// Every row that is built is live — see the module docs on why nothing is
+/// greyed.
 struct Item {
     slug: &'static str,
     label: fn(&App) -> SharedString,
@@ -230,15 +231,25 @@ impl SpaceView {
         let Some(menu) = self.context_menu.take() else {
             return false;
         };
-        Self::return_menu_focus(&menu, window, cx);
+        self.return_menu_focus(&menu, window, cx);
         cx.notify();
         true
     }
 
     /// Give the keyboard back to what had it — only if the menu still does, so
     /// a press that closed the menu by landing elsewhere keeps what it took.
-    fn return_menu_focus(menu: &PostContextMenu, window: &mut Window, cx: &mut Context<Self>) {
-        if menu.focus.is_focused(window)
+    ///
+    /// A keyboard level inside the conversation is left to
+    /// [`SpaceView::sync_tree_focus`], which returns to the post or verb it was
+    /// on: `previous` is then the body the right-click landed in.
+    fn return_menu_focus(
+        &self,
+        menu: &PostContextMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tree_focus.is_none()
+            && menu.focus.is_focused(window)
             && let Some(previous) = &menu.previous
         {
             window.focus(previous, cx);
@@ -375,7 +386,7 @@ impl SpaceView {
         };
         // Before the verb runs: a quote moves the keyboard to the draft it
         // lands in, and that has to be the last word.
-        Self::return_menu_focus(&menu, window, cx);
+        self.return_menu_focus(&menu, window, cx);
         match action {
             ItemAction::Command(command) => {
                 menu.editor

@@ -1894,7 +1894,6 @@ impl SpaceView {
             .text_color(fg)
             .hover(move |s| s.text_color(fg_hover).bg(bg_hover))
             .child(msg::chat_composer_post(cx))
-            // not localized: key symbols
             .when(hint && !self.mobile, |d| d.child(kbd_hint("⌘↩", hint_fg)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(id) = activate.clone() {
@@ -1940,7 +1939,6 @@ impl SpaceView {
             .text_color(fg)
             .hover(move |s| s.text_color(fg_hover).bg(bg_hover))
             .child(msg::chat_composer_post_quiet(cx))
-            // not localized: key symbols
             .when(hint && !self.mobile, |d| d.child(kbd_hint("⇧⌘↩", hint_fg)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(id) = activate.clone() {

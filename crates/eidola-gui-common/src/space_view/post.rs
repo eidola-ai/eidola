@@ -198,10 +198,10 @@ impl SpaceView {
                         "space-post-{}-metadata-author",
                         node.id
                     )))
-                    // not localized: named in the driver's listing alone
                     .probe_bounds(
                         format!("{probe_base}/author"),
                         gpui::Role::Label,
+                        // not localized: named in the driver's listing alone
                         "Post author metadata",
                     ),
             );
@@ -212,10 +212,10 @@ impl SpaceView {
                         "space-post-{}-metadata-backend",
                         node.id
                     )))
-                    // not localized: named in the driver's listing alone
                     .probe_bounds(
                         format!("{probe_base}/backend"),
                         gpui::Role::Label,
+                        // not localized: named in the driver's listing alone
                         "Post backend metadata",
                     )
                     .text_xs()
@@ -232,10 +232,10 @@ impl SpaceView {
                     "space-post-{}-metadata-time",
                     node.id
                 )))
-                // not localized: named in the driver's listing alone
                 .probe_bounds(
                     format!("{probe_base}/time"),
                     gpui::Role::Label,
+                    // not localized: named in the driver's listing alone
                     "Post time metadata",
                 )
                 .text_xs()
@@ -269,7 +269,7 @@ impl SpaceView {
         // revised keeps the node and its name, and goes quiet on the value
         // alone — the row is already on screen and may hold the keyboard.
         .when_some(streaming_leaf, |d, (seq, label)| {
-            d.probe_delegating(format!("space/streaming/{seq}"), gpui::Role::Article, label)
+            d.probe_delegating(format!("space/streaming/{seq}"), gpui::Role::Group, label)
         })
         .when_some(article, |d, (i, label, value)| {
             let name = format!("space/post/{i}");

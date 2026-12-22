@@ -166,9 +166,10 @@ fn speak(cx: &mut TestAppContext, tag: &str) {
     cx.run_until_parked();
 }
 
-fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &'static str) {
+    let key = gpui::Keystroke::parse(key).unwrap();
     cx.update_window(window, |_, window, cx| {
-        window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+        window.dispatch_keystroke(key, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -465,8 +466,10 @@ fn the_context_menu_takes_the_keyboard_and_gives_it_back(cx: &mut TestAppContext
     });
     assert_eq!(
         view.read_with(cx, |v, cx| {
-            v.post_body_editor_for_test("a1")
-                .map(|e| e.read(cx).selection_range())
+            v.post_body_editor_for_test("a1").map(|e| {
+                let s = e.read(cx).selection();
+                s.anchor().min(s.head())..s.anchor().max(s.head())
+            })
         }),
         Some(0.."words to copy".len()),
         "Select All was the row under the cursor"
@@ -504,11 +507,51 @@ fn the_ask_menu_keeps_the_keyboard_through_opening_and_escape(cx: &mut TestAppCo
             .is_none()
     );
     assert_eq!(held(&mut vcx), menu, "the \"+\" has the keyboard again");
-    vcx.simulate_keystrokes("enter");
+    // A button answers a whole press, the key coming up included.
+    let enter = gpui::Keystroke::parse("enter").unwrap();
+    vcx.simulate_event(gpui::KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    vcx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
     vcx.run_until_parked();
     assert!(
         view.read_with(&vcx, |v, _| v.band_menu_for_test())
             .is_some(),
         "and answers Enter"
     );
+}
+
+/// Leaving an edit takes its editor off the page, so a reader working from the
+/// keyboard is put back on the post they were editing.
+#[gpui::test]
+fn leaving_an_edit_returns_the_keyboard_to_its_post(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "words")]);
+    let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    let enter = gpui::Keystroke::parse("enter").unwrap();
+    vcx.simulate_event(gpui::KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    vcx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+    vcx.run_until_parked();
+    assert_eq!(
+        view.read_with(&vcx, |v, _| v.editing_action_id_for_test()),
+        Some("a1".to_string()),
+        "Enter on Edit opens the post for editing"
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    view.read_with(&vcx, |v, _| {
+        assert_eq!(v.editing_action_id_for_test(), None);
+        assert_eq!(
+            v.tree_focus_for_test().map(|(id, _)| id),
+            Some("a1".to_string())
+        );
+    });
 }

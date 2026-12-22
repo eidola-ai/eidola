@@ -2528,7 +2528,6 @@ impl SpaceView {
             .unwrap_or_else(|| match mref.backend_id.as_str() {
                 // The singletons' seeded names, for scenes where the
                 // registry snapshot hasn't loaded (or stub fixtures).
-                // not localized: the product's name
                 eidola_app_core::EIDOLA_BACKEND_ID => "Eidola".to_string(),
                 eidola_app_core::LOCAL_BACKEND_ID => msg::chat_backend_local(cx).to_string(),
                 other => other.to_string(),

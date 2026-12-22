@@ -762,8 +762,8 @@ fn a_stale_read_strip_stands_clear_of_the_find_bar(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_streaming_reply_is_not_an_article(cx: &mut TestAppContext) {
     // The §4 trap: a value bound to streaming text makes assistive technology
-    // restart the whole reply on every token. A stream therefore contributes
-    // no node at all until it finalizes into a settled post.
+    // restart the whole reply on every token. A stream is therefore a
+    // group named for its author, with no value, until it settles into a post.
     let _guard = probes_on();
 
     let stores = ready_stores(cx);
@@ -798,6 +798,15 @@ fn a_streaming_reply_is_not_an_article(cx: &mut TestAppContext) {
         articles,
         vec!["space/post/0"],
         "only the settled post is an article while a reply streams"
+    );
+    let (_, stream) = entries
+        .iter()
+        .find(|(n, _)| n == "space/streaming/1")
+        .expect("the reply in progress is in the tree");
+    assert_eq!(stream.role, gpui::Role::Group);
+    assert!(
+        stream.value.is_none(),
+        "and its text is not re-read per token"
     );
 
     probe::set_probes_enabled(false);
@@ -11030,7 +11039,7 @@ fn the_find_overlay_probes_its_map_and_its_results(cx: &mut TestAppContext) {
         &entries,
         "space/find/result/0",
         gpui::Role::ListItem,
-        "You：a kestrel hovers",
+        "你：a kestrel hovers",
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 

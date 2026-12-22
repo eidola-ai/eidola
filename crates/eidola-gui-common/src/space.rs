@@ -382,7 +382,6 @@ impl Author {
     pub fn name(&self, cx: &App) -> Option<SharedString> {
         Some(match self {
             Self::You => msg::chat_author_you(cx),
-            // not localized: the product's name
             Self::Eidola => "Eidola".into(),
             Self::System => msg::chat_author_system(cx),
             Self::Error => msg::chat_author_error(cx),
