@@ -373,7 +373,8 @@ impl HoldingProxy {
         }
     }
 
-    /// A connection string for the database through this proxy.
+    /// A connection string for the database through this proxy: to the
+    /// proxy's address, with the database's host name for TLS.
     pub(crate) fn url(&self) -> String {
         let host = match &self.upstream.get_hosts()[0] {
             tokio_postgres::config::Host::Tcp(host) => host.clone(),
@@ -381,7 +382,7 @@ impl HoldingProxy {
             tokio_postgres::config::Host::Unix(_) => unreachable!(),
         };
         let mut url = format!(
-            "host={host} port={} user={} dbname={} sslmode=require",
+            "host={host} hostaddr=127.0.0.1 port={} user={} dbname={} sslmode=require",
             self.port,
             self.upstream.get_user().unwrap(),
             self.upstream
