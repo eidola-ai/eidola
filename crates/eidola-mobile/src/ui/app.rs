@@ -37,10 +37,11 @@ use super::appearance::AppearanceView;
 use super::conversation_view::{ConversationSessions, ConversationView, ConversationViewEvent};
 use super::host::Host;
 use super::i18n::{self, msg};
+use crate::boot::BootError;
+
 use super::library::{LibraryEvent, LibraryView};
 use super::nav::{self, Dest, NavEvent};
 use super::onboarding::{OnboardingStart, OnboardingView};
-use super::probe;
 use super::purchase::PurchaseView;
 use super::settings::SettingsView;
 use super::stores::{self, Stores};
@@ -49,8 +50,8 @@ use super::updates_view::UpdatesView;
 
 /// Confirms the bundle with its shell (`bundle.confirm`). An error means
 /// nothing more can be kept in this session
-/// ([`crate::boot::BootError::ends_session`]); it is shown as a failed start.
-pub type Confirm = Box<dyn FnOnce() -> LocalBoxFuture<'static, Result<(), String>>>;
+/// ([`BootError::ends_session`]); it is shown as a failed start.
+pub type Confirm = Box<dyn FnOnce() -> LocalBoxFuture<'static, Result<(), BootError>>>;
 
 /// What a successful boot hands the interface.
 pub struct Booted {
@@ -60,8 +61,8 @@ pub struct Booted {
 }
 
 /// The boot, as the window's first task runs it: the shell, the profile, the
-/// database. An error is the text the failure screen shows.
-pub type Boot = LocalBoxFuture<'static, Result<Booted, String>>;
+/// database. An error is what the failure screen words.
+pub type Boot = LocalBoxFuture<'static, Result<Booted, BootError>>;
 
 /// One screen of the stack.
 enum Screen {
@@ -96,9 +97,19 @@ impl Screen {
     }
 }
 
+/// Why the app did not start, in the reader's language where the profile is
+/// what failed. What the shell reports is its own text.
+fn start_failure(error: &BootError, cx: &gpui::App) -> SharedString {
+    let reason = match error {
+        BootError::Profile(error) => eidola_gui_common::error_copy::text(error, cx).to_string(),
+        BootError::Shell(_) | BootError::Confirm(_) => error.to_string(),
+    };
+    msg::app_start_failed_detail(cx, reason)
+}
+
 enum AppState {
     Starting,
-    Failed(SharedString),
+    Failed(BootError),
     /// Booted; the first screen waits for the account check.
     Ready {
         stores: Box<Stores>,
@@ -151,6 +162,8 @@ impl AppView {
             }),
             ..Default::default()
         });
+        // Until the profile is open and its language is known, the phone's own.
+        i18n::apply(i18n::resolve(None, &preferred_languages), cx);
         let boot_task = cx.spawn(async move |this, cx| {
             let result = boot.await;
             this.update(cx, |this, cx| this.booted(result, preferred_languages, cx))
@@ -225,7 +238,7 @@ impl AppView {
 
     fn booted(
         &mut self,
-        result: Result<Booted, String>,
+        result: Result<Booted, BootError>,
         preferred_languages: Vec<String>,
         cx: &mut Context<Self>,
     ) {
@@ -233,7 +246,7 @@ impl AppView {
         match result {
             Err(reason) => {
                 log::error!("boot failed: {reason}");
-                self.state = AppState::Failed(reason.into());
+                self.state = AppState::Failed(reason);
             }
             Ok(booted) => {
                 let core = Arc::new(booted.core);
@@ -497,16 +510,6 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        probe::begin_frame();
-        #[cfg(feature = "dev")]
-        eidola_gui_common::probe::clear_window(window.window_handle().window_id().as_u64());
-        window.on_next_frame(|window, _| {
-            #[cfg(feature = "dev")]
-            probe::mirror::record_shared(window.window_handle().window_id().as_u64());
-            #[cfg(not(feature = "dev"))]
-            let _ = window;
-            probe::flush();
-        });
         for navigation in std::mem::take(&mut self.pending_navigation) {
             self.navigate(navigation, window, cx);
         }
@@ -529,7 +532,7 @@ impl Render for AppView {
             AppState::Starting => status(msg::app_starting(cx), None, cx).into_any_element(),
             AppState::Failed(reason) => status(
                 msg::app_start_failed(cx),
-                Some(msg::app_start_failed_detail(cx, reason.to_string())),
+                Some(start_failure(reason, cx)),
                 cx,
             )
             .into_any_element(),
@@ -549,7 +552,7 @@ impl Render for AppView {
                                 };
                                 log::error!("bundle.confirm failed: {reason}");
                                 this.update(cx, |this, cx| {
-                                    this.state = AppState::Failed(reason.into());
+                                    this.state = AppState::Failed(reason);
                                     cx.notify();
                                 })
                                 .ok();
@@ -771,5 +774,43 @@ mod tests {
                 shared.update(cx, |view, cx| view.close_find(window, cx));
             });
         }
+    }
+
+    /// The app starts in the phone's language, before the profile that holds
+    /// the reader's choice is open; so a profile that will not open says why
+    /// in that language, with the raw cause quoted.
+    #[gpui::test]
+    fn a_failed_start_is_told_in_the_phones_language(cx: &mut TestAppContext) {
+        cx.update(super::super::init);
+        let mut app = None;
+        cx.add_window(|window, cx| {
+            let view = cx.new(|cx| {
+                AppView::new(
+                    Box::pin(async {
+                        Err(BootError::Profile(
+                            eidola_app_core::error::AppError::Database {
+                                message: "disk I/O error".into(),
+                            },
+                        ))
+                    }),
+                    vec!["fr-CA".into()],
+                    window,
+                    cx,
+                )
+            });
+            app = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        cx.run_until_parked();
+        app.unwrap().read_with(cx, |app, cx| {
+            assert_eq!(msg::app_starting(cx), "Ouverture…");
+            let AppState::Failed(error) = &app.state else {
+                panic!("the boot failed");
+            };
+            assert_eq!(
+                start_failure(error, cx),
+                "La base de données locale a signalé une erreur. Détails : « disk I/O error »"
+            );
+        });
     }
 }

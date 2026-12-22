@@ -23,6 +23,8 @@ extern "C" {
     fn open_android(on_reply: &Closure<dyn FnMut(String)>) -> Result<(), JsValue>;
     #[wasm_bindgen(js_name = postAndroid, catch)]
     fn post_android(text: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_name = setDocumentLanguage)]
+    pub(crate) fn set_document_language(tag: &str);
     #[wasm_bindgen(js_name = preferredLanguages)]
     fn preferred_languages_json() -> String;
 }
@@ -88,19 +90,6 @@ fn page() -> ui::host::Page {
             })
         }),
     }
-}
-
-#[cfg(feature = "dev")]
-#[wasm_bindgen(module = "/js/probes.js")]
-extern "C" {
-    #[wasm_bindgen(js_name = syncProbes)]
-    fn sync_probes_js(json: &str);
-}
-
-/// Mirror the frame's probes into the page (`crate::ui::probe`).
-#[cfg(feature = "dev")]
-pub(crate) fn sync_probes(json: &str) {
-    sync_probes_js(json);
 }
 
 #[wasm_bindgen]
@@ -272,9 +261,7 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
         };
         #[cfg(not(feature = "dev"))]
         let options = BootOptions::default();
-        let prepared = boot::prepare(ShellClient::new(transport), options)
-            .await
-            .map_err(|e| e.to_string())?;
+        let prepared = boot::prepare(ShellClient::new(transport), options).await?;
         log(&format!(
             "booted on the {} shell {} (contract {})",
             prepared.hello.platform, prepared.hello.shell, prepared.hello.contract
@@ -283,10 +270,8 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
         if let Some(config) = &dev {
             crate::dev::seed(&prepared.core, config)
                 .await
-                .map_err(|e| format!("development server: {e}"))?;
-            boot::settle(&prepared.profile)
-                .await
-                .map_err(|e| e.to_string())?;
+                .map_err(boot::BootError::Profile)?;
+            boot::settle(&prepared.profile).await?;
         }
         #[cfg(not(feature = "dev"))]
         let _ = dev;
@@ -303,7 +288,7 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
             Box::pin(async move {
                 match boot::confirm(&client, &profile).await {
                     Ok(_) => log("bundle confirmed after its first frame"),
-                    Err(e) if e.ends_session(&profile) => return Err(e.to_string()),
+                    Err(e) if e.ends_session(&profile) => return Err(e),
                     Err(e) => log(&format!("bundle.confirm failed: {e}")),
                 }
                 Ok(())

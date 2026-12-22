@@ -711,14 +711,16 @@ impl SpaceView {
             .spaces
             .read(cx)
             .op_error_for(&space_id)
-            .map(str::to_string);
+            .map(|e| crate::error_copy::space_refusal(e, cx).to_string());
         let op_error = self
             .stores
             .space_settings
             .read(cx)
             .op_error(&space_id)
-            .map(str::to_string);
-        let load_error = cell.error().map(|e| e.to_string());
+            .map(|e| crate::error_copy::text(e, cx).to_string());
+        let load_error = cell
+            .error()
+            .map(|e| crate::error_copy::text(e, cx).to_string());
 
         // Title first: it is the space's name, and renaming works whether or
         // not the settings row loaded (it is the Library index's field).
@@ -737,6 +739,9 @@ impl SpaceView {
                     el.child(
                         Input::new(state)
                             .aria_label("Space title")
+                            .when(crate::probe::probes_enabled(), |input| {
+                                input.accessibility_id("space/inspector/title")
+                            })
                             .py(crate::theme::INPUT_PY),
                     )
                 }),

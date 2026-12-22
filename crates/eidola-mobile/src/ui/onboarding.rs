@@ -668,7 +668,7 @@ impl OnboardingView {
             out.push(
                 error_note(
                     "onboarding/error/terms",
-                    SharedString::from(e.to_string()),
+                    eidola_gui_common::error_copy::text(e, cx),
                     cx,
                 )
                 .into_any_element(),
@@ -809,7 +809,10 @@ impl OnboardingView {
             Some(e) => out.push(
                 error_note(
                     "onboarding/error/create",
-                    msg::onboarding_create_failed(cx, e.to_string()),
+                    msg::onboarding_create_failed(
+                        cx,
+                        eidola_gui_common::error_copy::text(e, cx).to_string(),
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -919,7 +922,10 @@ impl OnboardingView {
                     AppError::Server {
                         status: 401 | 403, ..
                     } => msg::onboarding_verify_unverifiable(cx),
-                    other => msg::onboarding_verify_failed(cx, other.to_string()),
+                    other => msg::onboarding_verify_failed(
+                        cx,
+                        eidola_gui_common::error_copy::text(other, cx).to_string(),
+                    ),
                 };
                 out.push(error_note("onboarding/error/verify", text, cx).into_any_element());
             }
@@ -993,7 +999,10 @@ impl OnboardingView {
             Some(Err(e)) => out.push(
                 error_note(
                     "onboarding/error/accept",
-                    msg::onboarding_accept_failed(cx, e.to_string()),
+                    msg::onboarding_accept_failed(
+                        cx,
+                        eidola_gui_common::error_copy::text(e, cx).to_string(),
+                    ),
                     cx,
                 )
                 .into_any_element(),
@@ -1020,9 +1029,10 @@ fn terms_standing(standing: &TermsAcceptance, cx: &App) -> Option<SharedString> 
                 .collect();
             Some(msg::onboarding_terms_outstanding(cx, names.join(", ")))
         }
-        TermsAcceptance::Unknown { error } => {
-            Some(msg::onboarding_terms_unknown(cx, error.to_string()))
-        }
+        TermsAcceptance::Unknown { error } => Some(msg::onboarding_terms_unknown(
+            cx,
+            eidola_gui_common::error_copy::text(error, cx).to_string(),
+        )),
     }
 }
 

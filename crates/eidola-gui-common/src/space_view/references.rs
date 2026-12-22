@@ -1381,22 +1381,22 @@ impl SpaceView {
         // re-read only on a bus signal or an `OpenLibrary`.
         let (load_error, has_listing) = {
             let cell = self.stores.spaces.read(cx).index();
-            (cell.error().map(|e| e.to_string()), cell.has_value())
+            (cell.error().is_some(), cell.has_value())
         };
         let destinations = self.quote_destination_count(&here, cx);
 
         if destinations == 0 {
-            let (line, retry) = match (&load_error, has_listing) {
+            let (line, retry) = match (load_error, has_listing) {
                 // A failed *initial* read: say so, and offer the door back. The
                 // quiet retry line rather than the full `load_error_panel` — a
                 // 320px popover is the Library's "couldn't refresh" idiom, not
                 // its centred panel.
-                (Some(_), false) => (msg::chat_quote_into_failed(cx), true),
+                (true, false) => (msg::chat_quote_into_failed(cx), true),
                 // Nothing has answered yet. A read in flight knows nothing, and
                 // an unanswered index is not an empty one.
-                (None, false) => (msg::chat_quote_into_loading(cx), false),
+                (false, false) => (msg::chat_quote_into_loading(cx), false),
                 // Genuinely empty (or empty-but-stale, which the retry says).
-                _ => (msg::chat_quote_into_empty(cx), load_error.is_some()),
+                _ => (msg::chat_quote_into_empty(cx), load_error),
             };
             col = col.child(
                 div()
@@ -1480,7 +1480,7 @@ impl SpaceView {
         // A failed *refresh* over a listing we still hold keeps the rows — they
         // are honest as of the last read — and says the last read is no longer
         // the last word.
-        if load_error.is_some() {
+        if load_error {
             col = col.child(self.quote_destination_retry(cx));
         }
         Some(col.into_any_element())
@@ -1667,7 +1667,7 @@ impl SpaceView {
                     // **Set position on a virtualized row**: AT sees six of six
                     // hundred otherwise, and the index is over the *data* rows
                     // (there are no other kinds here).
-                    .aria_position_in_set(i + 1)
+                    .aria_position_in_set(i)
                     .aria_size_of_set(total)
                     // The a11y state is not modality-gated: the cursor is where
                     // the keyboard is whether or not the last press was one.

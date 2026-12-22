@@ -33,15 +33,10 @@ use gpui_component::{
     v_flex,
 };
 
+use crate::onboarding::{CheckoutFailure, checkout_error_copy};
 use crate::plans::{self, format_credits};
 use crate::probe::Probe as _;
 use crate::stores::{AccountStore, BackendsStore, ConfigStore};
-
-/// Shown when a checkout or portal link comes back for an account that is no
-/// longer the configured one. The link is discarded, and saying so beats a
-/// button that quietly did nothing.
-pub(crate) const STALE_MINT: &str =
-    "The account changed while that was being prepared, so nothing was opened. Try again.";
 
 pub struct AccountView {
     config: Entity<ConfigStore>,
@@ -61,7 +56,7 @@ pub struct AccountView {
     confirm_reset: bool,
     /// Price id of an in-flight checkout-session request, if any.
     checkout_pending: Option<String>,
-    checkout_error: Option<String>,
+    checkout_error: Option<CheckoutFailure>,
     /// View-owned checkout task (the awaitable `request_checkout` is awaited
     /// here, in the view's own slot — it dies with the window).
     checkout_task: Option<gpui::Task<()>>,
@@ -69,7 +64,7 @@ pub struct AccountView {
     /// click, so it is a real request with its own in-flight marker, its own
     /// error, and its own view-owned slot — the checkout shape exactly.
     manage_pending: bool,
-    manage_error: Option<String>,
+    manage_error: Option<CheckoutFailure>,
     manage_task: Option<gpui::Task<()>>,
     account_id_input: Entity<InputState>,
     account_secret_input: Entity<InputState>,
@@ -256,8 +251,8 @@ impl AccountView {
         self.checkout_pending.as_deref()
     }
 
-    pub fn checkout_error(&self) -> Option<&str> {
-        self.checkout_error.as_deref()
+    pub fn checkout_error(&self) -> Option<&CheckoutFailure> {
+        self.checkout_error.as_ref()
     }
 
     pub fn begin_checkout(&mut self, price_id: String, cx: &mut Context<Self>) {
@@ -313,22 +308,10 @@ impl AccountView {
                 if self.mint_is_current(&mint.minted_for, cx) {
                     cx.open_url(&mint.url);
                 } else {
-                    self.checkout_error = Some(STALE_MINT.to_string());
+                    self.checkout_error = Some(CheckoutFailure::StaleMint);
                 }
             }
-            // The page is English, so the transport's words are pinned to
-            // English with it (`network_copy::Voice::english`) — held as a
-            // string here only because the whole page still is.
-            Err(e) => {
-                self.checkout_error = Some(
-                    crate::network_copy::error_or_display(
-                        &e,
-                        crate::network_copy::Voice::english(),
-                        cx,
-                    )
-                    .to_string(),
-                )
-            }
+            Err(e) => self.checkout_error = Some(CheckoutFailure::Refused(e)),
         }
         cx.notify();
     }
@@ -339,8 +322,8 @@ impl AccountView {
         self.manage_pending
     }
 
-    pub fn manage_error(&self) -> Option<&str> {
-        self.manage_error.as_deref()
+    pub fn manage_error(&self) -> Option<&CheckoutFailure> {
+        self.manage_error.as_ref()
     }
 
     /// Open the billing portal. The portal link is a short-lived session, so
@@ -386,23 +369,14 @@ impl AccountView {
                 if self.mint_is_current(&mint.minted_for, cx) {
                     cx.open_url(&mint.url);
                 } else {
-                    self.manage_error = Some(STALE_MINT.to_string());
+                    self.manage_error = Some(CheckoutFailure::StaleMint);
                 }
             }
             // The server refuses a portal for an account with no payment
             // relationship, which is not a state this door is offered in —
             // so anything landing here is the mint itself failing, and the
             // error says so.
-            Err(e) => {
-                self.manage_error = Some(
-                    crate::network_copy::error_or_display(
-                        &e,
-                        crate::network_copy::Voice::english(),
-                        cx,
-                    )
-                    .to_string(),
-                )
-            }
+            Err(e) => self.manage_error = Some(CheckoutFailure::Refused(e)),
         }
         cx.notify();
     }
@@ -537,14 +511,13 @@ impl Render for AccountView {
             .unwrap_or_default();
         let busy = account.is_loading(&backend);
         let subscription = account.subscription(&backend).value().cloned();
-        // Every error this pane shows goes through the transport's words
-        // first — an account read over Tor or the SOCKS pool fails in their
-        // terms — pinned to English with the rest of the page.
+        // Every error this pane shows is worded by the shared copy, pinned to
+        // English with the rest of the page.
         let english = crate::network_copy::Voice::english();
         let subscription_error = account
             .subscription(&backend)
             .error()
-            .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
+            .map(|e| crate::error_copy::text_as(e, english, cx).to_string());
         let subscription_loading = account.subscription(&backend).is_loading();
         // The documents a terms notice shows and then submits, and the
         // acceptance in flight or refused.
@@ -552,12 +525,12 @@ impl Render for AccountView {
         let terms_error = account
             .terms(&backend)
             .error()
-            .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
+            .map(|e| crate::error_copy::text_as(e, english, cx).to_string());
         let accepting = account.acceptance(&backend).is_loading();
         let acceptance_error = account
             .acceptance(&backend)
             .error()
-            .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
+            .map(|e| crate::error_copy::text_as(e, english, cx).to_string());
         // Only an answered *and* affirmative read filters the plans. An
         // unanswered or failed one leaves every plan offered: the server is
         // the authority on whether a second subscription is allowed, and it
@@ -570,12 +543,12 @@ impl Render for AccountView {
             .balances(&backend)
             .error()
             .or_else(|| account.prices(&backend).error())
-            .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
+            .map(|e| crate::error_copy::text_as(e, english, cx).to_string());
         // The last account create/reset failure, if any — surfaced so the
         // Settings button never silently does nothing (honest-states rule).
         let account_op_error = account
             .account_op_error(&backend)
-            .map(|e| crate::network_copy::error_or_display(e, english, cx).to_string());
+            .map(|e| crate::error_copy::text_as(e, english, cx).to_string());
 
         let mut col = v_flex()
             .track_focus(&self.root_focus)
@@ -1025,7 +998,11 @@ impl Render for AccountView {
                         );
                 }
 
-                if let Some(err) = self.manage_error.as_deref() {
+                if let Some(err) = self
+                    .manage_error
+                    .as_ref()
+                    .map(|f| checkout_error_copy(f, english, cx))
+                {
                     col = col.child(
                         div()
                             .id("manage-subscription-error")
@@ -1117,7 +1094,11 @@ impl Render for AccountView {
                 cx,
             ));
         }
-        if let Some(err) = self.checkout_error.as_deref() {
+        if let Some(err) = self
+            .checkout_error
+            .as_ref()
+            .map(|f| checkout_error_copy(f, english, cx))
+        {
             col = col.child(
                 div()
                     .id("account-checkout-error")

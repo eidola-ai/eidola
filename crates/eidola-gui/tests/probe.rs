@@ -116,12 +116,15 @@ fn library_op_error_banner_is_an_alert_with_a_dismiss(cx: &mut TestAppContext) {
     let stores = stub_stores(cx, |s| {
         s.spaces = vec![space_info("s1", Some("Tides and the moon"))];
     });
-    let refusal = "Couldn't rename this space: space not found: s1";
     stores.spaces.update(cx, |s, cx| {
         s.settle_for_test(
             Some("s1".into()),
             Ok(vec![space_info("s1", Some("Tides and the moon"))]),
-            Some(refusal),
+            Some(eidola_gui::stores::spaces::SpaceRefusal::Rename(
+                eidola_app_core::error::AppError::NotConfigured {
+                    message: "space not found: s1".into(),
+                },
+            )),
             cx,
         )
     });
@@ -131,7 +134,12 @@ fn library_op_error_banner_is_an_alert_with_a_dismiss(cx: &mut TestAppContext) {
     });
 
     let entries = fresh_entries(cx, window);
-    assert_probe(&entries, "library/op-error", gpui::Role::Alert, refusal);
+    assert_probe(
+        &entries,
+        "library/op-error",
+        gpui::Role::Alert,
+        "Couldn't rename this space. Something this needs is missing or isn't set up. Details: “space not found: s1”",
+    );
     assert_probe(
         &entries,
         "library/op-error/dismiss",
@@ -871,7 +879,7 @@ fn space_failure_and_cascade_notices_are_alerts(cx: &mut TestAppContext) {
         "space/error",
         gpui::Role::Alert,
         "Request failed",
-        "network error: connection reset",
+        "A network request failed. Details: “connection reset”",
     );
     assert!(
         !entries.iter().any(|(n, _)| n == "space/cascade"),
@@ -1318,14 +1326,11 @@ fn fresh_names(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> 
 /// Like [`fresh_names`], but keeping each recorded entry so a test can assert
 /// the **role** and **label** a probe applied — not merely that it exists.
 ///
-/// This is as deep as the regression gate reaches at the current gpui pin:
-/// `Window`'s emitted AccessKit `TreeUpdate` is crate-private, so nothing here
-/// (or in the driver) can observe tree *shape*, node parentage, or the aria
+/// The registry enumerates the probed nodes with their roles, names and
+/// **values**. It says nothing of tree *shape*, node parentage, or the aria
 /// attributes that don't pass through `.probe()` / `.probe_value()` —
-/// `aria_position_in_set`, `aria_size_of_set`, `aria_selected`. The probe
-/// registry is a faithful enumeration of the node set with its roles, names and
-/// (since wave C) **values**, and that is the whole seam. See `AGENTS.md` →
-/// Accessibility for the removal trigger.
+/// `aria_position_in_set`, `aria_size_of_set`, `aria_selected`. A test of those
+/// reads the accessibility tree itself (`tests/support/a11y.rs`).
 fn fresh_entries(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
@@ -2675,11 +2680,11 @@ fn listing_rows_are_positioned_among_data_rows_only(cx: &mut TestAppContext) {
         );
     });
     view.read_with(cx, |v, _| {
-        assert_eq!(v.row_set_metadata_for_test(), vec![(1, 2), (2, 2)]);
+        assert_eq!(v.row_set_metadata_for_test(), vec![(0, 2), (1, 2)]);
     });
 
     // Spending groups by credential: two nonces means two interleaved headers,
-    // and the data rows must still read 1..=N contiguously.
+    // and the data rows must still be numbered contiguously.
     view.update(cx, |v, cx| {
         v.select_section(RecordSection::Spending, cx);
         let mut second = stub_spend("req-2");
@@ -2689,7 +2694,7 @@ fn listing_rows_are_positioned_among_data_rows_only(cx: &mut TestAppContext) {
         v.set_spending_for_test(vec![stub_spend("req-1"), second, third], true);
     });
     view.read_with(cx, |v, _| {
-        assert_eq!(v.row_set_metadata_for_test(), vec![(1, 3), (2, 3), (3, 3)]);
+        assert_eq!(v.row_set_metadata_for_test(), vec![(0, 3), (1, 3), (2, 3)]);
     });
 
     probe::set_probes_enabled(false);
@@ -4303,7 +4308,7 @@ fn a_late_answer_for_the_previous_gateway_never_lands_on_the_account_pane(cx: &m
         )
     });
     view.read_with(cx, |v, _| {
-        assert_eq!(v.checkout_error(), None, "it landed nowhere")
+        assert!(v.checkout_error().is_none(), "it landed nowhere")
     });
     let entries = fresh_entries(cx, window);
     let balance = entries
@@ -6006,16 +6011,21 @@ fn agents_pane_probes_cover_rows_editor_and_retire(cx: &mut TestAppContext) {
         view.update(cx, |v, cx| v.cancel_edit(window, cx));
     })
     .unwrap();
-    let refusal = "Couldn't save: notify policy must be explicit, human or all";
-    stores
-        .agents
-        .update(cx, |s, _| s.set_op_error_for_test("agent-ada", refusal));
+    stores.agents.update(cx, |s, _| {
+        s.set_op_error_for_test(
+            "agent-ada",
+            eidola_app_core::error::AppError::Config {
+                message: "notify policy must be explicit, human or all".into(),
+            },
+        )
+    });
     let entries = fresh_entries(cx, window);
     assert_probe(
         &entries,
         "settings/agents/agent-ada/error",
         gpui::Role::Alert,
-        &format!("Ada: {refusal}"),
+        "Ada: There's a problem with a setting or a value. Details: “notify policy must be \
+         explicit, human or all”",
     );
     assert_probe(
         &entries,
@@ -8821,8 +8831,7 @@ fn record_spend_group_header_is_a_readable_node(cx: &mut TestAppContext) {
 ///   `Switch`: `.accessibility_label(..)`) and the wrapper is a bounds-only
 ///   probe (`probe_bounds`, no node).
 ///
-/// The emitted AccessKit `TreeUpdate` is crate-private, so neither invariant
-/// can be asserted against the tree itself; this scan is the gate.
+/// The scan covers every call site, whether or not a test renders it.
 #[test]
 fn self_annotating_widgets_opt_out_of_their_own_a11y_nodes() {
     let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -9233,7 +9242,12 @@ fn space_inspector_shows_a_title_refusal_beside_a_standing_settings_one(cx: &mut
     });
     // An older settings refusal, standing (nothing has cleared it)…
     stores.space_settings.update(cx, |s, _| {
-        s.set_op_error_for_test("s", "Couldn't set the cascade limit: below the floor")
+        s.set_op_error_for_test(
+            "s",
+            eidola_app_core::error::AppError::Config {
+                message: "cascade limit below the floor".into(),
+            },
+        )
     });
     // …and then a rename this space refused, which is what the reader just
     // watched undo itself in the title field.
@@ -9241,7 +9255,11 @@ fn space_inspector_shows_a_title_refusal_beside_a_standing_settings_one(cx: &mut
         s.settle_for_test(
             Some("s".into()),
             Ok(vec![space_info("s", Some("Tides"))]),
-            Some("Couldn't rename this space: space not found: s"),
+            Some(eidola_gui::stores::spaces::SpaceRefusal::Rename(
+                eidola_app_core::error::AppError::NotConfigured {
+                    message: "space not found: s".into(),
+                },
+            )),
             cx,
         )
     });
@@ -9269,13 +9287,13 @@ fn space_inspector_shows_a_title_refusal_beside_a_standing_settings_one(cx: &mut
         &entries,
         "space/inspector/title-error",
         gpui::Role::Alert,
-        "Couldn't rename this space: space not found: s",
+        "Couldn't rename this space. Something this needs is missing or isn't set up. Details: “space not found: s”",
     );
     assert_probe(
         &entries,
         "space/inspector/error",
         gpui::Role::Alert,
-        "Couldn't set the cascade limit: below the floor",
+        "There's a problem with a setting or a value. Details: “cascade limit below the floor”",
     );
     // Each is acknowledged on its own — the × says "I have read this", and the
     // other fact stays on screen.
@@ -9306,7 +9324,7 @@ fn space_inspector_shows_a_title_refusal_beside_a_standing_settings_one(cx: &mut
         &entries,
         "space/inspector/error",
         gpui::Role::Alert,
-        "Couldn't set the cascade limit: below the floor",
+        "There's a problem with a setting or a value. Details: “cascade limit below the floor”",
     );
 
     probe::set_probes_enabled(false);

@@ -456,12 +456,20 @@ impl Render for TemplatesSettingsView {
         let theme = cx.theme();
         let templates = self.templates(cx);
         let default_id = self.default_template_id(cx);
-        let op_error = self.templates_store.read(cx).op_error().map(str::to_string);
+        let op_error = self
+            .templates_store
+            .read(cx)
+            .op_error()
+            .map(|e| crate::error_copy::text(e, cx).to_string());
         // A failed initial registry load must not read as a plausible-empty
         // registry (Default "missing") — `op_error` only covers writes.
         let (load_error, has_value) = {
             let cell = self.templates_store.read(cx).templates();
-            (cell.error().map(|e| e.to_string()), cell.has_value())
+            (
+                cell.error()
+                    .map(|e| crate::error_copy::text(e, cx).to_string()),
+                cell.has_value(),
+            )
         };
         let load_failed_blank = load_error.is_some() && !has_value && self.draft.is_none();
 

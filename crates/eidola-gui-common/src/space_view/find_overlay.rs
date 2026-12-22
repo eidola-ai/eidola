@@ -2780,7 +2780,7 @@ impl SpaceView {
             )
             // Set position over the **data rows** — the fragments, which are
             // the only kind of row the count is about.
-            .aria_position_in_set(index + 1)
+            .aria_position_in_set(index)
             .aria_size_of_set(total)
             .aria_selected(on_cursor)
             .when(on_cursor, |d| d.aria_active_descendant())

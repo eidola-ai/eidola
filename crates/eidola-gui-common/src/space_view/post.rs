@@ -372,12 +372,12 @@ impl SpaceView {
                 })),
             );
             if post.reasoning_expanded {
-                col = col.child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.muted_foreground)
-                        .child(reasoning),
-                );
+                col = col.child(div().text_sm().text_color(theme.muted_foreground).child(
+                    gpui::text!(
+                        id = SharedString::from(format!("space-post-reasoning-text-{}", node.id)),
+                        reasoning
+                    ),
+                ));
             }
         }
         if let Some(editor) = self.bodies.get(&node.id) {
@@ -999,11 +999,13 @@ impl SpaceView {
     /// draft has it — to the post that was edited for a reader working from the
     /// keyboard, so the next arrow moves from there.
     fn leave_edit(&mut self, node_id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        // A draft can be docked while the keyboard is still in the edited post.
-        let held = self
-            .bodies
-            .get(&node_id)
-            .is_some_and(|e| e.read(cx).focus_handle.is_focused(window));
+        // A draft can be docked while the keyboard is in the edited post, or on
+        // the view root where closing the edit put it.
+        let held = self.focus_handle.is_focused(window)
+            || self
+                .bodies
+                .get(&node_id)
+                .is_some_and(|e| e.read(cx).focus_handle.is_focused(window));
         if window.last_input_was_keyboard() && (held || self.active_draft.is_none()) {
             self.tree_focus = Some(super::keyboard::TreeFocus {
                 node_id,

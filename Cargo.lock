@@ -5067,7 +5067,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.15"
-source = "git+https://github.com/eidola-ai/zed?branch=eidola-gpui-pre-0.3.15#b6ca071170da00ad488a74e9c67dbd331e882646"
+source = "git+https://github.com/eidola-ai/zed?branch=eidola-gpui-pre-0.3.15-a11y#e92a61a6d65a263e9a3585bf93994526f71000e2"
 dependencies = [
  "accesskit 0.25.2",
  "anyhow",
@@ -5254,7 +5254,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-linux"
 version = "0.3.15"
-source = "git+https://github.com/eidola-ai/zed?branch=eidola-gpui-pre-0.3.15#b6ca071170da00ad488a74e9c67dbd331e882646"
+source = "git+https://github.com/eidola-ai/zed?branch=eidola-gpui-pre-0.3.15-a11y#e92a61a6d65a263e9a3585bf93994526f71000e2"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_unix",
@@ -5294,7 +5294,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-macos"
 version = "0.3.15"
-source = "git+https://github.com/eidola-ai/zed?branch=eidola-gpui-pre-0.3.15#b6ca071170da00ad488a74e9c67dbd331e882646"
+source = "git+https://github.com/eidola-ai/zed?branch=eidola-gpui-pre-0.3.15-a11y#e92a61a6d65a263e9a3585bf93994526f71000e2"
 dependencies = [
  "accesskit 0.25.2",
  "accesskit_macos",
@@ -5334,7 +5334,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-macros"
 version = "0.3.15"
-source = "git+https://github.com/eidola-ai/zed?branch=eidola-gpui-pre-0.3.15#b6ca071170da00ad488a74e9c67dbd331e882646"
+source = "git+https://github.com/eidola-ai/zed?branch=eidola-gpui-pre-0.3.15-a11y#e92a61a6d65a263e9a3585bf93994526f71000e2"
 dependencies = [
  "heck 0.5.0",
  "proc-macro-crate",
@@ -5473,7 +5473,7 @@ dependencies = [
 [[package]]
 name = "gpui-pre-web"
 version = "0.3.15"
-source = "git+https://github.com/eidola-ai/zed?branch=eidola-gpui-pre-0.3.15#b6ca071170da00ad488a74e9c67dbd331e882646"
+source = "git+https://github.com/eidola-ai/zed?branch=eidola-gpui-pre-0.3.15-a11y#e92a61a6d65a263e9a3585bf93994526f71000e2"
 dependencies = [
  "anyhow",
  "async-channel",

@@ -3,6 +3,9 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+#[path = "support/a11y.rs"]
+mod a11y;
+
 use eidola_app_core::{
     ParticipantInfo, PostBlock, PostNode, PostParticipant, PostTrace, TraceEntry,
 };
@@ -554,4 +557,154 @@ fn leaving_an_edit_returns_the_keyboard_to_its_post(cx: &mut TestAppContext) {
             Some("a1".to_string())
         );
     });
+}
+
+/// Every sentence on the page is in the tree a screen reader gets, every
+/// control there has a name, and no control's text is a second stop inside it.
+#[track_caller]
+fn assert_readable(tree: &a11y::Tree, sentences: &[&str]) {
+    let nodes = tree.root.walk();
+    for sentence in sentences {
+        assert!(
+            nodes.iter().any(|n| {
+                n.label.as_deref().is_some_and(|l| l.contains(sentence))
+                    || n.value.as_deref().is_some_and(|v| v.contains(sentence))
+            }),
+            "{sentence:?} reaches no node:\n{tree}"
+        );
+    }
+    for node in nodes {
+        let control = [
+            Role::Button,
+            Role::MenuItem,
+            Role::ListItem,
+            Role::MultilineTextInput,
+            Role::TextInput,
+        ]
+        .into_iter()
+        .any(|role| node.is(role));
+        if !control {
+            continue;
+        }
+        let label = node.label.as_deref().unwrap_or_default();
+        assert!(!label.is_empty(), "{node:?} has no name");
+        for inner in &node.walk()[1..] {
+            assert!(
+                inner.label.as_deref() != Some(label) && inner.value.as_deref() != Some(label),
+                "{label:?} is read twice:\n{tree}"
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn the_whole_conversation_is_readable(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let mut answer = post("a2", Some("a1"), Some("Gemma"), "the answer");
+    answer.truncated = true;
+    answer.blocks.insert(
+        0,
+        PostBlock {
+            id: "thought".into(),
+            block_type: "thinking".into(),
+            text: Some("weighing it up".into()),
+            tool_name: None,
+            tool_call_id: None,
+            data: None,
+        },
+    );
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "the question"), answer]);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    cx.update(|cx| {
+        space.update(cx, |s, cx| {
+            s.toggle_message_reasoning(1, cx);
+            s.seed_traces_for_test(vec![PostTrace {
+                id: "turn".into(),
+                anchor_action_id: "a2".into(),
+                participant_label: "Gemma".into(),
+                unanswered: false,
+                entries: vec![TraceEntry::Tool {
+                    action_id: "call".into(),
+                    request_id: None,
+                    call_id: "call".into(),
+                    name: "web_search".into(),
+                    arguments: "{\"q\":\"tides\"}".into(),
+                    result: Some("two results".into()),
+                }],
+            }]);
+            s.toggle_trace("turn", cx);
+            s.emit_cascade_paused_for_test(4, 4, "a2".into(), cx);
+        });
+    });
+    cx.run_until_parked();
+    assert_readable(
+        &a11y::tree(cx, window),
+        &[
+            "You · 9:05 PM",
+            "the question",
+            "the answer",
+            "weighing it up",
+            "1 tool call",
+            "web_search",
+            "two results",
+            "Paused after 4",
+        ],
+    );
+    speak(cx, "es");
+    assert_readable(
+        &a11y::tree(cx, window),
+        &[
+            "Tú · 21:05",
+            "the question",
+            "the answer",
+            "weighing it up",
+            "1 llamada a herramienta",
+            "two results",
+        ],
+    );
+}
+
+/// The menu and the "quote into" picker, each over the page it opens on.
+#[gpui::test]
+fn the_menus_over_a_conversation_are_readable(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "words to quote")]);
+    for (tag, menu, copy, picker, empty) in [
+        (
+            "en",
+            "Post menu",
+            "Copy",
+            "Quote into another conversation",
+            "No other conversations yet.",
+        ),
+        (
+            "fr",
+            "Menu du message",
+            "Copier",
+            "Citer dans une autre conversation",
+            "Aucune autre conversation pour l’instant.",
+        ),
+    ] {
+        speak(cx, tag);
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.select_in_post_for_test("a1", 0..5, cx);
+                v.open_context_menu_for_test("a1", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let tree = a11y::tree(cx, window);
+        assert_readable(&tree, &[copy]);
+        let elsewhere = tree
+            .named(Role::Menu, menu)
+            .children
+            .iter()
+            .find(|n| n.label.as_deref().is_some_and(|l| l.ends_with('…')))
+            .expect("a selection can be quoted elsewhere")
+            .clone();
+        a11y::click(cx, window, &elsewhere);
+        assert_readable(&a11y::tree(cx, window), &[picker, empty]);
+        press(cx, window, "escape");
+    }
 }

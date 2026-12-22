@@ -22,7 +22,7 @@ updates-install-note = L'installation télécharge la mise à jour, vérifie cha
 updates-install = Installer la mise à jour
 updates-installing = Téléchargement et vérification…
 updates-restarting = Redémarrage sur v{ $version }…
-updates-install-failed = La mise à jour vers v{ $version } n'a pas été installée : { $reason }. Rien n'a changé.
+updates-install-failed = La mise à jour vers v{ $version } n'a pas été installée. Rien n'a changé. { $reason }
 updates-claims-changed = La version v{ $version } est vérifiée — mais ses affirmations ont changé.
 updates-claims-changed-note = La version est authentiquement signée, mais ce qu'elle atteste diffère de ce qu'attend cette application. Elle n'est pas traitée comme une mise à jour à moins que vous n'acceptiez le changement.
 updates-claims-matching = { $matching } des { $total } déclarations attendues du manifeste correspondent.
@@ -47,7 +47,7 @@ updates-report-failed = Impossible de lire l'état du paquet auprès du shell : 
 updates-revert = Revenir à la version intégrée
 updates-revert-note = L'application peut toujours revenir à la version qu'elle intègre, et redémarre dessus.
 updates-reverting = Retour en cours…
-updates-revert-failed = Impossible de revenir : { $reason }
+updates-revert-failed = Impossible de revenir. { $reason }
 
 # Every verified intermediate release is listed, oldest first.
 updates-skipped-versions = Versions vérifiées sautées : { $versions }

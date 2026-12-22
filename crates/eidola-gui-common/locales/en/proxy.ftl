@@ -95,9 +95,7 @@ proxy-loading = Loading…
 proxy-stale = Couldn't refresh — showing the last answer.
 
 # Why a proxy setting or key was refused — one sentence per typed refusal
-# (`ProxyRefusal`). Any other failure shows the error's own text, which is
-# English: app-core is locale-free, and those variants carry nothing more for a
-# sentence of ours to say.
+# (`ProxyRefusal`). Any other failure's words are in errors.ftl.
 proxy-error-not-an-address = { $value } is not an IP address. The proxy listens on an address, not a name.
 proxy-error-no-port = The proxy needs a port. Port 0 would take whatever happened to be free, which is not an address a tool can be told about.
 proxy-error-not-a-port = { $value } is not a port. A port is a whole number from 1 to 65535.

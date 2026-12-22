@@ -629,7 +629,7 @@ impl LibraryView {
             )
             // `uniform_list` renders only the visible window, so without the
             // set metadata AT sees "6 spaces" in a library of six hundred.
-            .aria_position_in_set(idx + 1)
+            .aria_position_in_set(idx)
             .aria_size_of_set(total)
             .aria_selected(is_keyboard_row)
             // The active-descendant half of the roving pattern: the focused
@@ -788,13 +788,19 @@ impl Render for LibraryView {
         // than silently discarded by its owning store task. **One banner**: the
         // Library is the window over the whole index, and a second strip for a
         // second verb would only make the page shout.
-        let op_error = self.spaces.read(cx).op_error().map(str::to_string);
+        let op_error = self
+            .spaces
+            .read(cx)
+            .op_error()
+            .map(|e| crate::error_copy::space_refusal(e, cx).to_string());
         // The *read's* error is a different question from a write's refusal
         // (STATE.md), so it gets its own two answers below rather than sharing
         // the banner: "we couldn't load your spaces" and "we couldn't refresh
         // them" are the reader's cue to retry, not to acknowledge.
         let index = self.spaces.read(cx).index();
-        let load_error = index.error().map(|e| e.to_string());
+        let load_error = index
+            .error()
+            .map(|e| crate::error_copy::text(e, cx).to_string());
         let has_listing = index.has_value();
 
         let mut root = crate::chrome::round_client_corners(v_flex(), window)
@@ -834,8 +840,7 @@ impl Render for LibraryView {
         );
 
         // A refused create / rename / archive — a dismissible strip. The store
-        // words the sentence (it knows which verb was refused); the banner just
-        // says it, quietly.
+        // knows which verb was refused; the banner words it, quietly.
         if let Some(err) = op_error {
             root = root.child(
                 h_flex()

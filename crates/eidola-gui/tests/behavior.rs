@@ -332,8 +332,7 @@ fn a_refused_space_creation_says_so_instead_of_showing_a_blank_page(cx: &mut Tes
     assert!(
         stores
             .spaces
-            .read_with(cx, |s, _| s.op_error_for(&space_id).map(str::to_string))
-            .is_some(),
+            .read_with(cx, |s, _| s.op_error_for(&space_id).is_some()),
         "and the refusal stands for the Library banner too"
     );
 }
@@ -2259,10 +2258,7 @@ fn a_reset_disowns_a_pending_link_before_the_bus_catches_up(cx: &mut TestAppCont
         "a portal for the account just reset must not open, cache lag or not"
     );
     view.read_with(cx, |v, _| {
-        assert!(
-            v.manage_error()
-                .is_some_and(|e| e.contains("account changed"))
-        );
+        assert!(matches!(v.manage_error(), Some(CheckoutFailure::StaleMint)));
     });
 }
 
@@ -2323,8 +2319,7 @@ fn a_payment_link_minted_for_a_replaced_account_is_never_opened(cx: &mut TestApp
     );
     view.read_with(cx, |v, _| {
         assert!(
-            v.manage_error()
-                .is_some_and(|e| e.contains("account changed")),
+            matches!(v.manage_error(), Some(CheckoutFailure::StaleMint)),
             "the refusal must be said out loud, not swallowed"
         );
     });
@@ -2345,10 +2340,10 @@ fn a_payment_link_minted_for_a_replaced_account_is_never_opened(cx: &mut TestApp
         "a checkout funding the replaced account must not open"
     );
     view.read_with(cx, |v, _| {
-        assert!(
-            v.checkout_error()
-                .is_some_and(|e| e.contains("account changed"))
-        );
+        assert!(matches!(
+            v.checkout_error(),
+            Some(CheckoutFailure::StaleMint)
+        ));
     });
 }
 
@@ -2429,10 +2424,10 @@ fn a_payment_link_minted_for_an_account_swapped_away_and_back_is_never_opened(
         "a checkout signed under an account swapped away and back must not open"
     );
     view.read_with(cx, |v, _| {
-        assert!(
-            v.checkout_error()
-                .is_some_and(|e| e.contains("account changed"))
-        );
+        assert!(matches!(
+            v.checkout_error(),
+            Some(CheckoutFailure::StaleMint)
+        ));
     });
 
     view.update(cx, |v, cx| {
@@ -2450,10 +2445,7 @@ fn a_payment_link_minted_for_an_account_swapped_away_and_back_is_never_opened(
         "a portal signed under an account swapped away and back must not open"
     );
     view.read_with(cx, |v, _| {
-        assert!(
-            v.manage_error()
-                .is_some_and(|e| e.contains("account changed"))
-        );
+        assert!(matches!(v.manage_error(), Some(CheckoutFailure::StaleMint)));
     });
 
     // (2) Reset and reconfigured with the *same id* under a different secret.
@@ -4537,8 +4529,7 @@ fn space_window_is_named_after_its_space(cx: &mut TestAppContext) {
     // its notify schedules, rather than from inside `render` — is **not
     // testable at this pin**: `App::flush_effects` draws every dirty window
     // inside the same update under `test-support`, so both placements look
-    // identical from here, and the thing that would actually distinguish them
-    // (the AccessKit root label built in `a11y.begin_frame`) is crate-private.
+    // identical from here, the AccessKit root label included.
     // See `sync_window_title` for why the placement still matters in
     // production.
     let stores = stub_stores(cx, |s| {
@@ -8613,14 +8604,9 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
         );
     }
 
-    // -- And the boundary this extraction deliberately leaves alone --------
+    // -- And a refusal app-core reported ------------------------------------
     //
-    // A creation refusal carries no copy of ours, so what the reader is shown
-    // is the typed error's own text: English in every locale, because app-core
-    // is locale-free and the payload a faithful translation would need is not
-    // in the variant to read. Pinned so it stays a decision rather than an
-    // oversight. One variant has earned a sentence: `AccountNotSaved`, pinned in
-    // `onboarding_an_unsaved_account_is_told_in_the_readers_language`.
+    // The sentence is the reader's; what the server said is quoted after it.
     view.update(cx, |v, cx| {
         v.set_create_error_for_test(
             AppError::Server {
@@ -8630,19 +8616,31 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
             cx,
         )
     });
-    let english = view.read_with(cx, |v, cx| v.create_message_for_test(cx));
-    for tag in ["fr", "zh-Hans"] {
+    for (tag, expected) in [
+        (
+            "en",
+            "The server answered with an error (HTTP 503). Details: “temporarily unavailable”",
+        ),
+        (
+            "fr",
+            "Le serveur a répondu par une erreur (HTTP 503). Détails : « temporarily unavailable »",
+        ),
+        (
+            "zh-Hans",
+            "服务器返回了错误（HTTP 503）。详情：“temporarily unavailable”",
+        ),
+    ] {
         cx.update(|cx| eidola_gui::i18n::apply(tag, cx));
         assert_eq!(
-            view.read_with(cx, |v, cx| v.create_message_for_test(cx)),
-            english,
-            "the typed error's own words are what this surface still shows in {tag}"
+            view.read_with(cx, |v, cx| v.create_message_for_test(cx))
+                .as_deref(),
+            Some(expected),
+            "{tag}"
         );
     }
 }
 
-/// **An account created but not saved has a sentence of its own.** Every
-/// other creation refusal shows the typed error's English text; this one
+/// **An account created but not saved has a sentence of its own.** It
 /// carries the only copy of a secret, so the reader is told in their language
 /// what happened and what to do with the rows beneath it.
 #[gpui::test]
@@ -10758,8 +10756,7 @@ fn agents_pane_retires_behind_a_confirm(cx: &mut TestAppContext) {
     assert!(
         stores
             .agents
-            .read_with(cx, |s, _| s.op_error(&agent).map(str::to_string))
-            .is_none(),
+            .read_with(cx, |s, _| s.op_error(&agent).is_none()),
         "the retirement was accepted"
     );
     // The notebook went with it (archived in the same transaction).
@@ -16375,7 +16372,11 @@ fn space_inspector_a_refused_rename_restores_the_stored_title(cx: &mut TestAppCo
         s.settle_for_test(
             Some("s1".into()),
             Ok(vec![stub_space("s1", Some("Tides"), None, 0)]),
-            Some("Couldn't rename this space: space not found: s1"),
+            Some(eidola_gui::stores::spaces::SpaceRefusal::Rename(
+                AppError::NotConfigured {
+                    message: "space not found: s1".into(),
+                },
+            )),
             cx,
         )
     });
