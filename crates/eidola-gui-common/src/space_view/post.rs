@@ -999,16 +999,19 @@ impl SpaceView {
     /// draft has it — to the post that was edited for a reader working from the
     /// keyboard, so the next arrow moves from there.
     fn leave_edit(&mut self, node_id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_draft.is_none() {
-            if window.last_input_was_keyboard() {
-                self.tree_focus = Some(super::keyboard::TreeFocus {
-                    node_id,
-                    level: super::keyboard::FocusLevel::Post,
-                });
-                window.focus(&self.post_focus, cx);
-            } else {
-                window.focus(&self.focus_handle, cx);
-            }
+        // A draft can be docked while the keyboard is still in the edited post.
+        let held = self
+            .bodies
+            .get(&node_id)
+            .is_some_and(|e| e.read(cx).focus_handle.is_focused(window));
+        if window.last_input_was_keyboard() && (held || self.active_draft.is_none()) {
+            self.tree_focus = Some(super::keyboard::TreeFocus {
+                node_id,
+                level: super::keyboard::FocusLevel::Post,
+            });
+            window.focus(&self.post_focus, cx);
+        } else if self.active_draft.is_none() {
+            window.focus(&self.focus_handle, cx);
         }
         cx.notify();
     }
