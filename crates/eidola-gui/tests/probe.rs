@@ -1003,7 +1003,7 @@ fn outstanding_terms_are_announced_with_the_documents_to_accept(cx: &mut TestApp
     assert_probe(
         &entries,
         "settings/account/terms",
-        gpui::Role::Alert,
+        gpui::Role::Status,
         "The Terms of Service or Privacy Policy changed. Credits you already hold keep \
          working, but no more can be converted or bought until you review and accept the \
          current version.",

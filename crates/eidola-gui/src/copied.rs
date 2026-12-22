@@ -1,8 +1,8 @@
 //! What a copy button says once it has copied: a line beside it, for a moment.
 //!
 //! The clipboard is invisible, so a button that only wrote to it leaves every
-//! reader guessing, and one using a screen reader most of all. The line is an
-//! alert, so it is spoken as it appears; it goes away by itself, and copying
+//! reader guessing, and one using a screen reader most of all. The line is a
+//! status, so it is spoken as it appears, without interrupting; it goes away by itself, and copying
 //! something else moves it there.
 
 use std::time::Duration;
@@ -23,6 +23,9 @@ const STANDS_FOR: Duration = Duration::from_secs(3);
 #[derive(Default)]
 pub struct Copied {
     key: Option<SharedString>,
+    /// Counts the copies, so that each paints a line of its own: a line that
+    /// stayed the same would not be spoken for a second copy.
+    count: usize,
     expiry: Option<Task<()>>,
 }
 
@@ -36,6 +39,7 @@ impl Copied {
         slot: fn(&mut V) -> &mut Copied,
     ) {
         self.key = Some(key.into());
+        self.count += 1;
         self.expiry = Some(cx.spawn(async move |view, cx| {
             cx.background_executor().timer(STANDS_FOR).await;
             let _ = view.update(cx, |view, cx| {
@@ -46,22 +50,28 @@ impl Copied {
         cx.notify();
     }
 
-    /// Whether the button named `key` is the one that just copied.
-    pub fn is(&self, key: &str) -> bool {
-        self.key.as_ref().is_some_and(|k| k == key)
+    /// Which copy this was, if the button named `key` is the one that just
+    /// copied: what [`copied_line`] asks for.
+    pub fn latest(&self, key: &str) -> Option<usize> {
+        self.key
+            .as_ref()
+            .is_some_and(|k| k == key)
+            .then_some(self.count)
     }
 }
 
-/// The line itself, under the probe name `name`.
+/// The line itself, for the copy [`Copied::latest`] numbered, under the probe
+/// name `name`.
 pub fn copied_line(
+    copy: usize,
     name: impl Into<SharedString>,
     words: SharedString,
     cx: &App,
 ) -> impl IntoElement {
     let name = name.into();
     div()
-        .id(name.clone())
-        .probe(name, Role::Alert, words.clone())
+        .id((name.clone(), copy))
+        .probe_value(name, Role::Status, words.clone(), words.clone())
         .text_xs()
         .text_color(cx.theme().muted_foreground)
         .child(words)
