@@ -78,9 +78,9 @@ pub use eidola_common::model_reference;
 pub use eidola_common::prompt_rules::ReasoningEffort;
 use error::{AppError, IssuerKeyRefusal};
 pub use local_models::{
-    DetectedLocalModel, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin, LocalModelSource,
-    LocalModelSpec, LocalModelStatus, LocalModelsState, ModelDownloadTarget, RunningEngine,
-    resolve_model_download,
+    DetectedLocalModel, LocalModelFailure, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin,
+    LocalModelSource, LocalModelSpec, LocalModelStatus, LocalModelsState, ModelDownloadTarget,
+    RunningEngine, SaveStep, resolve_model_download,
 };
 pub use socks::{
     SocksCredentials, SocksEndpoint, SocksFailure, SocksPoolInfo, SocksPreset, SocksProvider,

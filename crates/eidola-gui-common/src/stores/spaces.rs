@@ -224,10 +224,10 @@ impl SpacesStore {
     }
 
     /// A stub store with a fixture listing (tests).
-    pub fn stub(spaces: Vec<SpaceInfo>) -> Self {
+    pub fn stub(spaces: Vec<SpaceInfo>, listed: bool) -> Self {
         Self {
             app_core: None,
-            index: if spaces.is_empty() {
+            index: if spaces.is_empty() && !listed {
                 Loadable::NotLoaded
             } else {
                 Loadable::loaded(spaces)

@@ -171,6 +171,28 @@ backends-local-refused-changed = El archivo contiene ahora { $found }, no el ace
 backends-local-refused-missing = Ya no hay nada en { $path }.
 backends-local-refused-not-added = { $model } no es uno de los modelos añadidos aquí.
 
+backends-local-failure-download = No se pudo descargar el modelo.
+backends-local-failure-status = No se pudo descargar el modelo: el servidor respondió HTTP { $code }.
+backends-local-failure-interrupted = La descarga se cortó a medias.
+backends-local-failure-stalled =
+    La descarga se detuvo: no llegó nada durante { $seconds ->
+        [one] 1 segundo
+       *[other] { $seconds } segundos
+    }.
+backends-local-failure-save = No se pudo guardar la descarga.
+backends-local-failure-name-taken = Durante la descarga apareció otro archivo llamado { $file } en la carpeta de modelos. Se dejó como está y la descarga se descartó.
+backends-local-failure-not-added = El modelo se descargó, pero no se pudo añadir.
+backends-local-failure-start = No se pudo iniciar el motor.
+backends-local-failure-exited-loading = El motor se detuvo mientras cargaba el modelo.
+backends-local-failure-timeout =
+    El motor seguía sin estar listo después de { $seconds ->
+        [one] 1 segundo
+       *[other] { $seconds } segundos
+    }, así que se detuvo.
+backends-local-failure-exited = El motor se detuvo inesperadamente.
+backends-local-failure-unguarded = El motor respondió sin pedir su clave, así que otras cuentas de este ordenador podrían haberlo usado. Se detuvo.
+backends-local-failure-key = El motor rechazó la clave con la que se inició, así que se detuvo.
+
 ## Detección
 
 backends-local-detected = En este ordenador

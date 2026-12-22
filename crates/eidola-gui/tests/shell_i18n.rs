@@ -2,8 +2,12 @@
 //! panes, Updates, About, onboarding — in more than one language: what each
 //! says, what a screen reader is given of it, and where the keyboard goes.
 
+#[path = "support/backing.rs"]
+mod backing;
 #[path = "support/panes.rs"]
 mod panes;
+
+use std::sync::Arc;
 
 use eidola_app_core::proxy::{LocalExposure, ProxyKeyInfo, ProxySettings};
 use eidola_app_core::updates::{
@@ -11,18 +15,24 @@ use eidola_app_core::updates::{
     UpdateCheckSnapshot, VerifiedRelease,
 };
 use eidola_app_core::{
-    BackendInfo, BackendKind, BackendTransport, ConfigState, EidolaRole, EidolaTrust,
-    LocalModelInfo, LocalModelIntegrity, LocalModelOrigin, LocalModelStatus, LocalModelsState,
-    MeasurementInfo, MeasurementPlatform, SocksPoolInfo, TorState, TransportSetting,
+    AppCore, BackendInfo, BackendKind, BackendTransport, ConfigState, EidolaRole, EidolaTrust,
+    LocalModelFailure, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin, LocalModelStatus,
+    LocalModelsState, MeasurementInfo, MeasurementPlatform, SocksPoolInfo, TorState,
+    TransportSetting,
 };
 use eidola_gui::about::AboutView;
+use eidola_gui::actions::{About, GetStarted, NewSpace, OpenLibrary, OpenRecord, OpenSettings};
 use eidola_gui::chrome::ChromeRoot;
 use eidola_gui::i18n::{self, msg_in};
 use eidola_gui::onboarding::OnboardingView;
 use eidola_gui::settings::{SettingsPane, SettingsView};
 use eidola_gui::stores::{Stores, StoresStub};
 use eidola_gui::updates::UpdatesView;
-use gpui::{AnyWindowHandle, AppContext as _, Entity, MenuItem, Role, TestAppContext};
+use gpui::{
+    Action, AnyWindowHandle, AppContext as _, Entity, InteractiveElement as _, IntoElement,
+    MenuItem, ParentElement as _, Role, Styled as _, TestAppContext, VisualTestContext, div, px,
+    size,
+};
 
 use panes::*;
 
@@ -126,6 +136,7 @@ fn furnished(s: &mut StoresStub) {
             source_url: None,
             status: LocalModelStatus::Available,
             last_error: None,
+            failure: None,
             on_disk: true,
             spec: None,
             origin: LocalModelOrigin::Managed,
@@ -364,6 +375,28 @@ fn about_can_be_read(cx: &mut TestAppContext) {
     });
 }
 
+fn available_release() -> VerifiedRelease {
+    VerifiedRelease {
+        skipped_versions: Vec::new(),
+        checkpoint: false,
+        version: "0.2.0".into(),
+        tag: "v0.2.0".into(),
+        git_commit: "0".repeat(40),
+        release_url: Some("https://example.invalid/v0.2.0".into()),
+        published_at: None,
+        ci_identity: "ci".into(),
+        rekor_log_index: 1,
+        attestants: vec![ReleaseAttestant {
+            name: "Ada".into(),
+            jurisdiction: "California".into(),
+            rekor_log_index: 2,
+        }],
+        manifest_sha256: "ab".repeat(32),
+        review: None,
+        claims_accepted: false,
+    }
+}
+
 fn updates(cx: &mut TestAppContext, result: UpdateCheckResult) -> (AnyWindowHandle, Stores) {
     let stores = stub_stores(cx, |s| {
         s.update_check = Some(UpdateCheckSnapshot {
@@ -383,25 +416,7 @@ fn an_update_and_what_stopped_it_can_be_read(cx: &mut TestAppContext) {
     let (window, stores) = updates(
         cx,
         UpdateCheckResult::UpdateAvailable {
-            release: VerifiedRelease {
-                skipped_versions: Vec::new(),
-                checkpoint: false,
-                version: "0.2.0".into(),
-                tag: "v0.2.0".into(),
-                git_commit: "0".repeat(40),
-                release_url: Some("https://example.invalid/v0.2.0".into()),
-                published_at: None,
-                ci_identity: "ci".into(),
-                rekor_log_index: 1,
-                attestants: vec![ReleaseAttestant {
-                    name: "Ada".into(),
-                    jurisdiction: "California".into(),
-                    rekor_log_index: 2,
-                }],
-                manifest_sha256: "ab".repeat(32),
-                review: None,
-                claims_accepted: false,
-            },
+            release: available_release(),
         },
     );
     assert_reads_everywhere(cx, window, |tag| {
@@ -673,4 +688,308 @@ fn the_primary_menu_holds_the_keyboard_and_gives_it_back(cx: &mut TestAppContext
         is_focused(cx, window, &before),
         "the focus went back to where it was"
     );
+}
+
+/// A picked item does what it says to the window the keyboard came from.
+#[gpui::test]
+fn a_menu_item_is_picked_with_the_keyboard(cx: &mut TestAppContext) {
+    struct Page {
+        focus: gpui::FocusHandle,
+        new_spaces: usize,
+    }
+    impl gpui::Render for Page {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .size_full()
+                .track_focus(&self.focus)
+                .on_action(cx.listener(|this, _: &NewSpace, _, _| this.new_spaces += 1))
+                .child("page") // not localized: a test page
+        }
+    }
+
+    let _guard = probes_on();
+    let mut page = None;
+    let (window, _chrome) = open_view(cx, |window, cx| {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let view = cx.new(|_| Page {
+            focus,
+            new_spaces: 0,
+        });
+        page = Some(view.clone());
+        let chrome = ChromeRoot::always(view.into(), cx);
+        chrome.downcast::<ChromeRoot>().expect("the chrome")
+    });
+    let page = page.unwrap();
+    let before = page.read_with(cx, |page, _| page.focus.clone());
+
+    click(cx, window, "chrome/menu");
+    let tree = a11y::tree(cx, window);
+    let item = tree.focused().expect("an item has the focus");
+    assert_eq!(item.probe.as_deref(), Some("chrome/menu/new-space"));
+    press(cx, window, "enter");
+
+    assert_eq!(page.read_with(cx, |page, _| page.new_spaces), 1);
+    let entries = painted(cx, window, "en");
+    assert!(!has(&entries, "chrome/menu/panel"), "the menu closed");
+    assert!(is_focused(cx, window, &before));
+}
+
+// ---------------------------------------------------------------------------
+// The chosen language
+// ---------------------------------------------------------------------------
+
+/// Picking a language writes it to the profile and renames every open window.
+#[gpui::test]
+fn a_picked_language_is_kept_and_renames_the_open_windows(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    cx.executor().allow_parking();
+    let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
+    let dir = tempfile::tempdir().unwrap();
+    let (config, data) = (dir.path().to_path_buf(), dir.path().join("data"));
+    let core = Arc::new(AppCore::new(config.clone(), data).expect("core"));
+    let stores = cx.update(|cx| {
+        cx.set_quit_mode(gpui::QuitMode::Explicit);
+        gpui_component::init(cx);
+        eidola_gui::theme::install(cx);
+        gpui_markdown_editor::init(cx);
+        Stores::for_test(core.clone(), cx)
+    });
+    let backing = backing::Backing::with_app(core.clone(), dir, cx);
+    cx.update(|cx| {
+        i18n::install(cx);
+        core.set_language(Some("en".into())).unwrap();
+        stores.config.update(cx, |config, cx| config.refresh(cx));
+        i18n::wire_config(&stores.config, cx);
+        eidola_gui::install_windows_for_test(&stores, Vec::new(), cx);
+    });
+    backing.settle();
+
+    let open = |action: &dyn Action| {
+        cx.update(|cx| cx.dispatch_action(action));
+        cx.run_until_parked();
+        cx.update(|cx| *cx.windows().last().expect("a window"))
+    };
+    let windows = [
+        (open(&About), msg_in::about_window_title as fn(&str) -> _),
+        (open(&GetStarted), msg_in::onboarding_window_title),
+        (open(&OpenLibrary), msg_in::window_title_library),
+        (open(&OpenRecord), msg_in::window_title_record),
+        (open(&OpenSettings), msg_in::window_title_settings),
+    ];
+    let titled = |tag: &str, cx: &mut TestAppContext| {
+        for (window, title) in &windows {
+            let shown = VisualTestContext::from_window(*window, cx).window_title();
+            assert_eq!(shown.as_deref(), Some(&*title(tag)));
+        }
+    };
+    titled("en", cx);
+
+    let settings = windows[4].0;
+    click(cx, settings, "settings/general/language/fr");
+    backing.settle();
+    assert_eq!(core.config_state().language.as_deref(), Some("fr"));
+    assert_eq!(cx.update(|cx| i18n::active_locale(cx)), "fr");
+    titled("fr", cx);
+
+    // The next launch reads the same choice.
+    let next = AppCore::new(config.clone(), config.join("other-data")).expect("core");
+    assert_eq!(next.config_state().language.as_deref(), Some("fr"));
+}
+
+// ---------------------------------------------------------------------------
+// Following the keyboard
+// ---------------------------------------------------------------------------
+
+/// Tab through a window too short for its page, forward and then back, and
+/// find each control under `prefix` whole on screen below `top`. Returns how
+/// many controls that was.
+#[track_caller]
+fn tab_through(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    prefix: &str,
+    top: gpui::Pixels,
+) -> usize {
+    const HEIGHT: gpui::Pixels = px(300.);
+    cx.simulate_window_resize(window, size(px(760.), HEIGHT));
+    let mut seen = std::collections::BTreeSet::new();
+    for key in ["tab", "shift-tab"] {
+        for _ in 0..40 {
+            press(cx, window, key);
+            let tree = a11y::tree(cx, window);
+            let Some(focused) = tree.focused() else {
+                continue;
+            };
+            // A text field is named by the wrapper that knows where it is.
+            let entries = painted(cx, window, "en");
+            let Some((name, entry)) = entries.iter().find(|(name, entry)| {
+                focused.probe.as_ref().map_or_else(
+                    || focused.label.as_deref() == Some(&*entry.label),
+                    |probe| probe == name,
+                )
+            }) else {
+                continue;
+            };
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let bounds = entry.bounds;
+            assert!(
+                bounds.top() >= top && bounds.bottom() <= HEIGHT,
+                "{key} went to {name}, out of sight at {bounds:?}"
+            );
+            seen.insert(name.clone());
+        }
+    }
+    seen.len()
+}
+
+#[gpui::test]
+fn settings_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    for (pane, prefix, controls) in [
+        (SettingsPane::General, "settings/general/", 6),
+        (SettingsPane::Network, "settings/network/", 3),
+        (SettingsPane::Proxy, "settings/proxy/", 4),
+        (SettingsPane::Backends, "settings/backends/", 4),
+    ] {
+        let (window, _view, _stores) = settings(cx, pane);
+        let seen = tab_through(cx, window, prefix, eidola_gui::titlebar::DRAG_BAND_HEIGHT);
+        assert!(seen >= controls, "{prefix}: only {seen} controls had focus");
+    }
+    let (window, view, _stores) = settings(cx, SettingsPane::Backends);
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    pane.update(cx, |v, cx| v.open_backend("eidola", cx));
+    let bar = eidola_gui::titlebar::DRAG_BAND_HEIGHT;
+    let seen = tab_through(cx, window, "settings/backends/", bar);
+    assert!(
+        seen >= 6,
+        "a backend's page: only {seen} controls had focus"
+    );
+}
+
+#[gpui::test]
+fn updates_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, _stores) = updates(
+        cx,
+        UpdateCheckResult::UpdateAvailable {
+            release: available_release(),
+        },
+    );
+    let seen = tab_through(cx, window, "updates/", px(0.));
+    assert!(seen >= 2, "only {seen} controls had focus");
+}
+
+#[gpui::test]
+fn onboarding_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |_| {});
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| OnboardingView::new(stores.clone(), window, cx))
+    });
+    cx.update(|cx| cx.set_reduce_motion(true));
+    for cta in ["pause", "tool", "control", "responsibility"] {
+        click(cx, window, &format!("onboarding/cta/{cta}"));
+    }
+    let seen = tab_through(cx, window, "onboarding/cta/", px(0.));
+    assert!(seen >= 3, "only {seen} controls had focus");
+}
+
+// ---------------------------------------------------------------------------
+// On-device models
+// ---------------------------------------------------------------------------
+
+/// What failed is said in the reader's language, with the system's or the
+/// engine's own words quoted.
+#[gpui::test]
+fn a_failed_download_or_load_is_worded_and_quotes_the_rest(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let row = |slug: &str, failure: Option<LocalModelFailure>, last_error: &str| LocalModelInfo {
+        id: format!("{slug}@local"),
+        slug: slug.into(),
+        display_name: slug.into(),
+        file_name: format!("{slug}.gguf"),
+        size_bytes: None,
+        source_url: None,
+        status: LocalModelStatus::Available,
+        last_error: Some(last_error.into()),
+        failure,
+        on_disk: false,
+        spec: None,
+        origin: LocalModelOrigin::Managed,
+        path: None,
+        sha256: None,
+        integrity: None,
+    };
+    let typed = |slug: &str, failure: LocalModelFailure| {
+        let english = failure.to_string();
+        row(slug, Some(failure), &english)
+    };
+    let stores = stub_stores(cx, |s| {
+        furnished(s);
+        s.local_models.as_mut().unwrap().models = vec![
+            typed(
+                "reset",
+                LocalModelFailure::DownloadInterrupted {
+                    detail: "connection reset by peer".into(),
+                },
+            ),
+            typed("gone", LocalModelFailure::DownloadRefused { status: 404 }),
+            typed(
+                "crashed",
+                LocalModelFailure::EngineExited {
+                    status: Some(1),
+                    output: "loading\nout of memory\n".into(),
+                },
+            ),
+            row("untyped", None, "HTTP 500"),
+        ];
+    });
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| SettingsView::new(stores.clone(), window, cx))
+    });
+    view.update(cx, |v, cx| v.select(SettingsPane::Backends, cx));
+    let pane = view.read_with(cx, |v, _| v.backends_pane());
+    pane.update(cx, |v, cx| v.open_backend("local", cx));
+    for tag in ["en", "fr", "zh-Hant"] {
+        let entries = painted(cx, window, tag);
+        let quoted = |sentence: gpui::SharedString, detail: &str| {
+            msg_in::error_with_detail(tag, sentence.to_string(), detail).to_string()
+        };
+        for (row, (slug, said)) in [
+            (
+                "reset",
+                quoted(
+                    msg_in::backends_local_failure_interrupted(tag),
+                    "connection reset by peer",
+                ),
+            ),
+            (
+                "gone",
+                msg_in::backends_local_failure_status(tag, "404").to_string(),
+            ),
+            (
+                "crashed",
+                quoted(msg_in::backends_local_failure_exited(tag), "out of memory"),
+            ),
+            (
+                "untyped",
+                quoted(msg_in::error_local_model(tag), "HTTP 500"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("settings/backends/local/installed/{row}/error");
+            let alert = entry(&entries, &name);
+            assert_eq!(alert.role, Role::Alert);
+            assert_eq!(alert.label.as_ref(), said, "{tag}: {slug}");
+        }
+    }
 }

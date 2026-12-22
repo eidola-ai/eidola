@@ -49,44 +49,62 @@ fn watch_system(_: &App) -> watch::Receiver<bool> {
     rx
 }
 
-/// The desktop portal's `reduced-motion`, or GNOME's "Animations" switch on a
-/// desktop whose portal has no such setting. No portal means no preference.
+/// The desktop portal's `reduced-motion` and GNOME's "Animations" switch. A
+/// portal that is missing or slow leaves animations running meanwhile.
 #[cfg(target_os = "linux")]
 fn watch_system(cx: &App) -> watch::Receiver<bool> {
-    use ashpd::desktop::settings::{ReducedMotion, Settings};
-    use futures::StreamExt as _;
-
-    const GNOME: (&str, &str) = ("org.gnome.desktop.interface", "enable-animations");
-
     let (tx, rx) = watch::channel(false);
     cx.background_executor()
         .spawn(async move {
-            let Ok(settings) = Settings::new().await else {
-                return;
-            };
-            if let Ok(motion) = settings.reduced_motion().await {
-                tx.send_replace(motion == ReducedMotion::ReducedMotion);
-                if let Ok(mut changes) = settings.receive_reduced_motion_changed().await {
-                    while let Some(motion) = changes.next().await {
-                        tx.send_replace(motion == ReducedMotion::ReducedMotion);
-                    }
-                }
-            } else if let Ok(animations) = settings.read::<bool>(GNOME.0, GNOME.1).await {
-                tx.send_replace(!animations);
-                if let Ok(mut changes) = settings
-                    .receive_setting_changed_with_args::<bool>(GNOME.0, GNOME.1)
-                    .await
-                {
-                    while let Some(animations) = changes.next().await {
-                        if let Ok(animations) = animations {
-                            tx.send_replace(!animations);
-                        }
-                    }
-                }
+            if let Err(error) = watch_portal(tx).await {
+                eprintln!("eidola-gui: the desktop's motion setting is not available: {error}");
             }
         })
         .detach();
     rx
+}
+
+#[cfg(target_os = "linux")]
+async fn watch_portal(tx: watch::Sender<bool>) -> ashpd::Result<()> {
+    use ashpd::desktop::settings::{
+        APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY, ReducedMotion, Settings,
+    };
+    use futures_util::StreamExt as _;
+
+    const GNOME: (&str, &str) = ("org.gnome.desktop.interface", "enable-animations");
+
+    let read = async |settings: &Settings| {
+        let preferred = settings.reduced_motion().await.ok();
+        let animations = settings.read::<bool>(GNOME.0, GNOME.1).await.ok();
+        if let Some(reduce) = reduces(
+            preferred.map(|motion| motion == ReducedMotion::ReducedMotion),
+            animations,
+        ) {
+            tx.send_replace(reduce);
+        }
+    };
+    let settings = Settings::new().await?;
+    // Subscribed before the first read, so no change falls between them.
+    let mut changes = settings.receive_setting_changed().await?;
+    read(&settings).await;
+    while let Some(change) = changes.next().await {
+        let key = (change.namespace(), change.key());
+        if key == (APPEARANCE_NAMESPACE, REDUCED_MOTION_KEY) || key == GNOME {
+            read(&settings).await;
+        }
+    }
+    Ok(())
+}
+
+/// Whether to reduce motion, given what each of a Linux desktop's two settings
+/// says. Either one asking is enough: a desktop has one, or both, and need not
+/// keep them together. `None` when neither can be read.
+#[cfg(any(target_os = "linux", test))]
+fn reduces(prefers_less: Option<bool>, animations: Option<bool>) -> Option<bool> {
+    if prefers_less.is_none() && animations.is_none() {
+        return None;
+    }
+    Some(prefers_less == Some(true) || animations == Some(false))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -96,6 +114,18 @@ fn watch_system(_: &App) -> watch::Receiver<bool> {
 
 #[cfg(test)]
 mod tests {
+    use super::reduces;
+
+    #[test]
+    fn either_linux_setting_asks_for_less_motion() {
+        assert_eq!(reduces(None, None), None);
+        assert_eq!(reduces(Some(true), None), Some(true));
+        assert_eq!(reduces(None, Some(false)), Some(true));
+        assert_eq!(reduces(Some(false), Some(false)), Some(true));
+        assert_eq!(reduces(Some(true), Some(true)), Some(true));
+        assert_eq!(reduces(Some(false), Some(true)), Some(false));
+    }
+
     #[gpui::test]
     fn the_setting_is_followed_from_the_first_value(cx: &mut gpui::TestAppContext) {
         let (tx, rx) = tokio::sync::watch::channel(true);

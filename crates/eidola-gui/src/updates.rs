@@ -407,13 +407,18 @@ impl Render for UpdatesView {
                     .w_full()
                     .min_h_0()
                     .child(
-                        div()
-                            .id("updates-body")
-                            .flex_1()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.body_scroll)
-                            .child(body),
+                        crate::reveal::follow_focus(
+                            div(),
+                            &self.body_scroll,
+                            gpui::px(0.),
+                            |_, _| {},
+                        )
+                        .id("updates-body")
+                        .flex_1()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.body_scroll)
+                        .child(body),
                     )
                     // Overlay indicator — sibling of the scroll container.
                     .child(crate::scrollbar::vertical(
@@ -426,13 +431,21 @@ impl Render for UpdatesView {
     }
 }
 
+/// A line under a check's outcome.
+enum OutcomeLine {
+    /// What the check found or is doing.
+    Note(SharedString),
+    /// When it ran, or what went wrong underneath: smaller.
+    Aside(SharedString),
+}
+
 /// A check's outcome that is not about a release: what happened, announced as
 /// it changes, and lines about it. The time in a line is not part of what is
 /// announced, so a passing minute says nothing.
 fn render_outcome(
     sentence: SharedString,
     quiet: bool,
-    lines: impl IntoIterator<Item = SharedString>,
+    lines: impl IntoIterator<Item = OutcomeLine>,
     cx: &gpui::App,
 ) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
@@ -457,9 +470,11 @@ fn render_outcome(
                 .child(sentence),
         )
         .children(lines.into_iter().enumerate().map(|(i, line)| {
-            div()
-                .text_sm()
-                .text_center()
+            let (line, size) = match line {
+                OutcomeLine::Note(line) => (line, div().text_sm()),
+                OutcomeLine::Aside(line) => (line, div().text_xs()),
+            };
+            size.text_center()
                 .text_color(muted)
                 .child(gpui::text!(id = ("updates-status-line", i), line))
         }))
@@ -469,7 +484,7 @@ fn render_checking(cx: &gpui::App) -> impl IntoElement {
     render_outcome(
         msg::updates_checking(cx),
         false,
-        [msg::updates_checking_note(cx)],
+        [OutcomeLine::Note(msg::updates_checking_note(cx))],
         cx,
     )
 }
@@ -491,7 +506,10 @@ fn render_up_to_date(
     render_outcome(
         msg::updates_up_to_date(cx),
         false,
-        [latest, msg::updates_last_checked(cx, unit, count)],
+        [
+            OutcomeLine::Note(latest),
+            OutcomeLine::Aside(msg::updates_last_checked(cx, unit, count)),
+        ],
         cx,
     )
 }
@@ -503,8 +521,8 @@ fn render_check_failed(message: &str, checked_at_ms: i64, cx: &gpui::App) -> imp
         msg::updates_check_failed(cx),
         true,
         [
-            msg::updates_reported(cx, message),
-            msg::updates_last_attempt(cx, unit, count),
+            OutcomeLine::Aside(msg::updates_reported(cx, message)),
+            OutcomeLine::Aside(msg::updates_last_attempt(cx, unit, count)),
         ],
         cx,
     )

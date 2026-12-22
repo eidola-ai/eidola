@@ -230,7 +230,7 @@ impl Stores {
             cx.new(|_| AccountStore::stub(fixture.balances, fixture.prices, fixture.subscription));
         let wallet =
             cx.new(|_| WalletStore::stub(fixture.credential_lifecycle, fixture.credentials));
-        let spaces = cx.new(|_| SpacesStore::stub(fixture.spaces));
+        let spaces = cx.new(|_| SpacesStore::stub(fixture.spaces, fixture.spaces_listed));
         let drafts = cx.new(|_| DraftsStore::new(None));
         #[cfg(feature = "desktop")]
         let update = cx.new(|_| UpdateStore::stub(fixture.update_check, fixture.update_checking));
@@ -391,6 +391,9 @@ pub struct StoresStub {
     pub credentials: Vec<eidola_app_core::CredentialInfo>,
     pub credential_lifecycle: Vec<eidola_app_core::CredentialLifecycleInfo>,
     pub spaces: Vec<eidola_app_core::SpaceInfo>,
+    /// The listing answered, though `spaces` is empty. Without it an empty
+    /// `spaces` leaves the cell `NotLoaded`.
+    pub spaces_listed: bool,
     #[cfg(feature = "desktop")]
     pub update_check: Option<eidola_app_core::updates::UpdateCheckSnapshot>,
     #[cfg(feature = "desktop")]

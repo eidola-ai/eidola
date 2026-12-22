@@ -3410,7 +3410,7 @@ dependencies = [
  "eidola-i18n",
  "eidola-theme",
  "eidola-tls",
- "futures",
+ "futures-util",
  "gpui-base",
  "gpui-component",
  "gpui-kit-assets",

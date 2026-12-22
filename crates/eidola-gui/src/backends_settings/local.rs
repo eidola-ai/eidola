@@ -18,8 +18,8 @@
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
-    BackendInfo, DetectedLocalModel, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin,
-    LocalModelSource, LocalModelSpec, LocalModelStatus,
+    BackendInfo, DetectedLocalModel, LocalModelFailure, LocalModelInfo, LocalModelIntegrity,
+    LocalModelOrigin, LocalModelSource, LocalModelSpec, LocalModelStatus,
 };
 use gpui::{
     App, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
@@ -256,7 +256,7 @@ impl BackendsSettingsView {
                 out.push(
                     div()
                         .w_full()
-                        .track_focus(&self.row_focus(STATE_RETRY_KEY, cx))
+                        .track_focus(&self.row_focus(STATE_RETRY_KEY, cx).tab_stop(false))
                         .child(crate::participants::load_error_panel(
                             "settings/backends/local/retry",
                             msg::backends_local_load_failed(cx),
@@ -646,19 +646,14 @@ impl BackendsSettingsView {
             );
         }
 
-        if let Some(err) = &model.last_error {
-            let first_line = err.lines().next().unwrap_or(err).to_string();
+        if let Some(failed) = failure_text(model, cx) {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("model-error-{id}")))
-                    .probe(
-                        format!("{base}/error"),
-                        gpui::Role::Alert,
-                        first_line.clone(),
-                    )
+                    .probe(format!("{base}/error"), gpui::Role::Alert, failed.clone())
                     .text_sm()
                     .text_color(theme.danger)
-                    .child(SharedString::from(first_line)),
+                    .child(failed),
             );
         }
 
@@ -1150,7 +1145,7 @@ impl BackendsSettingsView {
         let theme = cx.theme();
         div()
             .id(probe_name)
-            .track_focus(&self.row_focus(focus_key, cx))
+            .track_focus(&self.verb_focus(focus_key, cx))
             .probe(probe_name, gpui::Role::Button, msg::backends_stale(cx))
             .cursor_pointer()
             .text_xs()
@@ -1290,6 +1285,71 @@ fn local_band_key(op: &LocalOp) -> String {
     format!("local-error:{op:?}")
 }
 
+/// The words for a model's last failed download or load, with what the system,
+/// the server or the engine said quoted after them. Of an engine's output that
+/// is its last line. A `last_error` that comes with no
+/// [`LocalModelInfo::failure`] is quoted whole.
+fn failure_text(model: &LocalModelInfo, cx: &App) -> Option<SharedString> {
+    use LocalModelFailure as F;
+    let last_line = |output: &str| {
+        let line = output.lines().rev().find(|line| !line.trim().is_empty());
+        line.map(|line| line.trim().to_string())
+    };
+    let (sentence, detail) = match (&model.failure, &model.last_error) {
+        (Some(failure), _) => match failure {
+            F::DownloadFailed { detail } => (
+                msg::backends_local_failure_download(cx),
+                Some(detail.clone()),
+            ),
+            F::DownloadRefused { status } => (
+                msg::backends_local_failure_status(cx, status.to_string()),
+                None,
+            ),
+            F::DownloadInterrupted { detail } => (
+                msg::backends_local_failure_interrupted(cx),
+                Some(detail.clone()),
+            ),
+            F::DownloadStalled { seconds } => (
+                msg::backends_local_failure_stalled(cx, *seconds as i64),
+                None,
+            ),
+            F::DownloadNotSaved { detail, .. } => {
+                (msg::backends_local_failure_save(cx), Some(detail.clone()))
+            }
+            F::DownloadNameTaken { file_name } => (
+                msg::backends_local_failure_name_taken(cx, file_name.clone()),
+                None,
+            ),
+            F::DownloadNotAdded { detail } => (
+                msg::backends_local_failure_not_added(cx),
+                Some(detail.clone()),
+            ),
+            F::EngineNotStarted { detail } => {
+                (msg::backends_local_failure_start(cx), Some(detail.clone()))
+            }
+            F::EngineExitedLoading { output, .. } => (
+                msg::backends_local_failure_exited_loading(cx),
+                last_line(output),
+            ),
+            F::EngineTimedOut { seconds, output } => (
+                msg::backends_local_failure_timeout(cx, *seconds as i64),
+                last_line(output),
+            ),
+            F::EngineExited { output, .. } => {
+                (msg::backends_local_failure_exited(cx), last_line(output))
+            }
+            F::EngineUnguarded { .. } => (msg::backends_local_failure_unguarded(cx), None),
+            F::EngineRefusedKey { .. } => (msg::backends_local_failure_key(cx), None),
+        },
+        (None, Some(said)) => (msg::error_local_model(cx), Some(said.trim().to_string())),
+        (None, None) => return None,
+    };
+    Some(match detail.filter(|detail| !detail.is_empty()) {
+        Some(detail) => msg::error_with_detail(cx, sentence.to_string(), detail),
+        None => sentence,
+    })
+}
+
 /// Whether this row is a **standing failure with nothing behind it** — the row
 /// app-core synthesizes for a download that failed and left no file.
 ///
@@ -1326,6 +1386,7 @@ mod tests {
             source_url: None,
             status,
             last_error: last_error.map(str::to_string),
+            failure: None,
             on_disk,
             spec: None,
             origin: LocalModelOrigin::Managed,

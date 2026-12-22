@@ -1014,88 +1014,106 @@ impl Render for OnboardingView {
                 // The scroll container *is* the slide column: the slides are its
                 // direct children so `page_scroll` tracks a per-slide child
                 // bound (the boundary offsets the proximity snap reads).
-                div()
-                    .id("onboarding-scroll")
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .items_stretch()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.page_scroll)
-                    // While the finger is down the page scrolls natively; at
-                    // lift we make a *proximity* decision: a rest near a slide
-                    // boundary (or a flick beside one) is driven home by our own
-                    // decaying glide with the trailing OS momentum suppressed
-                    // (each momentum `Moved` re-asserted back onto the glide so
-                    // it can't drift the page); a rest deep in a slide's content
-                    // simply releases to the native momentum so the reader keeps
-                    // their place. A fresh `Started` releases ownership.
-                    .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, window, cx| {
-                        match ev.touch_phase {
-                            TouchPhase::Started => {
+                crate::reveal::follow_focus(
+                    div(),
+                    &self.page_scroll,
+                    TITLE_BAR_RESERVE,
+                    // The page rests where the keyboard took it, so nothing
+                    // may pull it back to a slide's edge.
+                    {
+                        let view = cx.entity().downgrade();
+                        move |_, cx| {
+                            view.update(cx, |this, cx| {
                                 this.owning = false;
                                 this.pinned_y = None;
                                 this.snap = None;
-                                this.last_dy = px(0.);
-                            }
-                            TouchPhase::Moved => {
-                                if this.owning {
-                                    // Post-lift momentum after a *snap* — keep the
-                                    // page on our glide/pin instead of drifting.
-                                    cx.stop_propagation();
-                                    this.reassert_scroll();
-                                } else {
-                                    // Active finger drag (or momentum after a
-                                    // *release*): let it scroll, and remember the
-                                    // release velocity for the flick decision.
-                                    let dy = ev.delta.pixel_delta(window.line_height()).y;
-                                    if !dy.is_zero() {
-                                        this.last_dy = dy;
-                                    }
-                                }
-                            }
-                            TouchPhase::Ended => {
-                                // Finger lifted: proximity decision. Near a
-                                // boundary (or a flick beside one) → glide onto
-                                // it, owning the scroll to suppress OS momentum;
-                                // deep in content → release, leaving the page to
-                                // rest under native momentum where the reader is.
-                                let content_h = crate::chrome::content_size(window).height.as_f32();
-                                if content_h > 0.0 {
-                                    let tops = this.slide_tops(window);
-                                    let viewport_top = -this.page_scroll.offset().y.as_f32();
-                                    let proximity = content_h * SNAP_PROXIMITY_FRACTION;
-                                    match proximity_snap_target(
-                                        &tops,
-                                        viewport_top,
-                                        this.last_dy.as_f32(),
-                                        proximity,
-                                    ) {
-                                        Some(idx) => this.glide_to_index(idx, window, cx),
-                                        None => {
-                                            // Stay put — release to native momentum.
-                                            this.owning = false;
-                                            this.pinned_y = None;
-                                            this.snap = None;
-                                            cx.notify();
-                                        }
-                                    }
-                                }
-                            }
-                            TouchPhase::Cancelled => {
-                                // The system took the gesture; it never
-                                // committed, so unwind rather than snap —
-                                // the same release the "stay put" decision
-                                // above performs, minus the proximity choice.
-                                this.owning = false;
-                                this.pinned_y = None;
-                                this.snap = None;
-                                this.last_dy = px(0.);
                                 cx.notify();
+                            })
+                            .ok();
+                        }
+                    },
+                )
+                .id("onboarding-scroll")
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_stretch()
+                .overflow_y_scroll()
+                .track_scroll(&self.page_scroll)
+                // While the finger is down the page scrolls natively; at
+                // lift we make a *proximity* decision: a rest near a slide
+                // boundary (or a flick beside one) is driven home by our own
+                // decaying glide with the trailing OS momentum suppressed
+                // (each momentum `Moved` re-asserted back onto the glide so
+                // it can't drift the page); a rest deep in a slide's content
+                // simply releases to the native momentum so the reader keeps
+                // their place. A fresh `Started` releases ownership.
+                .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, window, cx| {
+                    match ev.touch_phase {
+                        TouchPhase::Started => {
+                            this.owning = false;
+                            this.pinned_y = None;
+                            this.snap = None;
+                            this.last_dy = px(0.);
+                        }
+                        TouchPhase::Moved => {
+                            if this.owning {
+                                // Post-lift momentum after a *snap* — keep the
+                                // page on our glide/pin instead of drifting.
+                                cx.stop_propagation();
+                                this.reassert_scroll();
+                            } else {
+                                // Active finger drag (or momentum after a
+                                // *release*): let it scroll, and remember the
+                                // release velocity for the flick decision.
+                                let dy = ev.delta.pixel_delta(window.line_height()).y;
+                                if !dy.is_zero() {
+                                    this.last_dy = dy;
+                                }
                             }
                         }
-                    }))
-                    .children(slides),
+                        TouchPhase::Ended => {
+                            // Finger lifted: proximity decision. Near a
+                            // boundary (or a flick beside one) → glide onto
+                            // it, owning the scroll to suppress OS momentum;
+                            // deep in content → release, leaving the page to
+                            // rest under native momentum where the reader is.
+                            let content_h = crate::chrome::content_size(window).height.as_f32();
+                            if content_h > 0.0 {
+                                let tops = this.slide_tops(window);
+                                let viewport_top = -this.page_scroll.offset().y.as_f32();
+                                let proximity = content_h * SNAP_PROXIMITY_FRACTION;
+                                match proximity_snap_target(
+                                    &tops,
+                                    viewport_top,
+                                    this.last_dy.as_f32(),
+                                    proximity,
+                                ) {
+                                    Some(idx) => this.glide_to_index(idx, window, cx),
+                                    None => {
+                                        // Stay put — release to native momentum.
+                                        this.owning = false;
+                                        this.pinned_y = None;
+                                        this.snap = None;
+                                        cx.notify();
+                                    }
+                                }
+                            }
+                        }
+                        TouchPhase::Cancelled => {
+                            // The system took the gesture; it never
+                            // committed, so unwind rather than snap —
+                            // the same release the "stay put" decision
+                            // above performs, minus the proximity choice.
+                            this.owning = false;
+                            this.pinned_y = None;
+                            this.snap = None;
+                            this.last_dy = px(0.);
+                            cx.notify();
+                        }
+                    }
+                }))
+                .children(slides),
             )
             // A right-edge scroll indicator that appears only while scrolling
             // (`ScrollbarMode::Scrolling`) — the built-in gpui-component

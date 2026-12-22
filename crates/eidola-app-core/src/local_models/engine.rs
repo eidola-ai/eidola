@@ -275,15 +275,15 @@ pub(crate) type EngineKey = (String, String);
 /// row itself cannot otherwise remember. It is `None` for an engine-load
 /// failure, whose `.gguf` is on disk and whose retry is an ordinary Load.
 pub(crate) struct EngineFailure {
-    pub(crate) message: String,
+    pub(crate) failure: LocalModelFailure,
     pub(crate) source_url: Option<String>,
 }
 
 impl EngineFailure {
     /// A failure with no way back to a download — every load-side failure.
-    fn load(message: impl Into<String>) -> Self {
+    fn load(failure: LocalModelFailure) -> Self {
         Self {
-            message: message.into(),
+            failure,
             source_url: None,
         }
     }
@@ -670,13 +670,13 @@ impl LocalRuntime {
     /// gets the message over its own channel (`ready_tx`), and a second caller
     /// that joined the load reads "the engine load was cancelled" from
     /// [`Inner::await_engine_ready`] — which is what actually happened.
-    fn fail_instance(&self, key: &EngineKey, instance: EngineInstance, message: String) {
+    fn fail_instance(&self, key: &EngineKey, instance: EngineInstance, failure: LocalModelFailure) {
         self.if_still_registered(key, instance, |entry| {
             entry.remove();
             self.failures
                 .lock()
                 .expect("failures lock")
-                .insert(key.clone(), EngineFailure::load(message));
+                .insert(key.clone(), EngineFailure::load(failure));
         });
     }
 
@@ -1501,13 +1501,15 @@ impl Inner {
                         add_downloaded_row(&conn, &dir, &file_name, &slug_task, &entry, sha256)
                             .await
                             .map_err(|e| EngineFailure {
-                                message: format!("downloaded, but could not be added: {e}"),
+                                failure: LocalModelFailure::DownloadNotAdded {
+                                    detail: e.to_string(),
+                                },
                                 source_url: None,
                             })
                     }
                     Ok(None) => Ok(()),
-                    Err(e) => Err(EngineFailure {
-                        message: e.to_string(),
+                    Err(failure) => Err(EngineFailure {
+                        failure,
                         source_url: Some(retry_url),
                     }),
                 };
@@ -1947,7 +1949,7 @@ impl Inner {
                     .lock()
                     .expect("failures lock")
                     .get(key)
-                    .map(|f| f.message.clone())
+                    .map(|f| f.failure.to_string())
                     .unwrap_or_else(|| "the engine load was cancelled".into());
                 return Err(AppError::LocalModel { message });
             }
@@ -2129,16 +2131,18 @@ async fn run_download(
     file_name: &str,
     entry: &DownloadEntry,
     bus: &BroadcastSource,
-) -> Result<Option<String>, AppError> {
+) -> Result<Option<String>, LocalModelFailure> {
     use futures_util::StreamExt;
     use sha2::Digest;
     use tokio::io::AsyncWriteExt;
 
+    let not_saved = |step: SaveStep, e: std::io::Error| LocalModelFailure::DownloadNotSaved {
+        step,
+        detail: e.to_string(),
+    };
     tokio::fs::create_dir_all(dir)
         .await
-        .map_err(|e| AppError::LocalModel {
-            message: format!("failed to create models directory: {e}"),
-        })?;
+        .map_err(|e| not_saved(SaveStep::CreateFolder, e))?;
     let part_path = dir.join(format!("{file_name}.part"));
     let final_path = dir.join(file_name);
 
@@ -2147,11 +2151,8 @@ async fn run_download(
         Cancelled,
         Stalled,
     }
-    let stalled = || AppError::LocalModel {
-        message: format!(
-            "download stalled: nothing received for {}s",
-            DOWNLOAD_STALL_TIMEOUT.as_secs()
-        ),
+    let stalled = || LocalModelFailure::DownloadStalled {
+        seconds: DOWNLOAD_STALL_TIMEOUT.as_secs(),
     };
     let mut cancelled = entry.cancel.subscribe();
 
@@ -2162,19 +2163,19 @@ async fn run_download(
         sent = client.get(url).send() => Ok(sent),
     };
     let response = match sent {
-        Ok(sent) => sent.map_err(|e| AppError::LocalModel {
+        Ok(sent) => sent.map_err(|e| LocalModelFailure::DownloadFailed {
             // Never `{e}`: a request-phase `crate::transport::Error` prints the URL it
             // was fetching, and this one carries the caller's authorization —
             // see [`crate::error::request_error_text`].
-            message: format!("download failed: {}", crate::error::request_error_text(e)),
+            detail: crate::error::request_error_text(e).to_string(),
         })?,
         // Nothing was created yet, so there is nothing to clean up.
         Err(Interrupted::Cancelled) => return Ok(None),
         Err(Interrupted::Stalled) => return Err(stalled()),
     };
     if !response.status().is_success() {
-        return Err(AppError::LocalModel {
-            message: format!("download failed: HTTP {}", response.status().as_u16()),
+        return Err(LocalModelFailure::DownloadRefused {
+            status: response.status().as_u16(),
         });
     }
     if let Some(len) = response.content_length() {
@@ -2188,9 +2189,7 @@ async fn run_download(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(AppError::LocalModel {
-                message: format!("failed to create file: {e}"),
-            });
+            return Err(not_saved(SaveStep::CreateFile, e));
         }
     }
     let mut file = tokio::fs::OpenOptions::new()
@@ -2198,9 +2197,7 @@ async fn run_download(
         .create_new(true)
         .open(&part_path)
         .await
-        .map_err(|e| AppError::LocalModel {
-            message: format!("failed to create file: {e}"),
-        })?;
+        .map_err(|e| not_saved(SaveStep::CreateFile, e))?;
 
     let mut stream = response.bytes_stream();
     let mut hasher = sha2::Sha256::new();
@@ -2234,11 +2231,8 @@ async fn run_download(
             Err(e) => {
                 drop(file);
                 remove_partial(&part_path).await;
-                return Err(AppError::LocalModel {
-                    message: format!(
-                        "download interrupted: {}",
-                        crate::error::request_error_text(e)
-                    ),
+                return Err(LocalModelFailure::DownloadInterrupted {
+                    detail: crate::error::request_error_text(e).to_string(),
                 });
             }
         };
@@ -2246,9 +2240,7 @@ async fn run_download(
         if let Err(e) = file.write_all(&bytes).await {
             drop(file);
             remove_partial(&part_path).await;
-            return Err(AppError::LocalModel {
-                message: format!("failed to write file: {e}"),
-            });
+            return Err(not_saved(SaveStep::Write, e));
         }
         entry
             .received
@@ -2262,9 +2254,7 @@ async fn run_download(
     if let Err(e) = file.sync_all().await {
         drop(file);
         remove_partial(&part_path).await;
-        return Err(AppError::LocalModel {
-            message: format!("failed to flush file: {e}"),
-        });
+        return Err(not_saved(SaveStep::Flush, e));
     }
     drop(file);
 
@@ -2272,18 +2262,13 @@ async fn run_download(
     // download's to replace.
     if tokio::fs::symlink_metadata(&final_path).await.is_ok() {
         remove_partial(&part_path).await;
-        return Err(AppError::LocalModel {
-            message: format!(
-                "`{file_name}` appeared in the models directory while it downloaded — it was \
-                 left as it is"
-            ),
+        return Err(LocalModelFailure::DownloadNameTaken {
+            file_name: file_name.to_string(),
         });
     }
     tokio::fs::rename(&part_path, &final_path)
         .await
-        .map_err(|e| AppError::LocalModel {
-            message: format!("failed to finalize download: {e}"),
-        })?;
+        .map_err(|e| not_saved(SaveStep::Finalize, e))?;
     Ok(Some(detect::hex(&hasher.finalize())))
 }
 
@@ -2335,8 +2320,8 @@ async fn supervise_engine(
     // registered its engine under the same `(backend, slug)`, and a stale
     // supervisor must not mark that replacement ready or delete it while
     // reporting its own child's death. See [`EngineInstance`].
-    let fail = |message: &str| {
-        local.fail_instance(&key, instance, message.to_string());
+    let fail = |failure: &LocalModelFailure| {
+        local.fail_instance(&key, instance, failure.clone());
     };
 
     // **Every** emission in this supervisor goes through here, and it is
@@ -2385,10 +2370,12 @@ async fn supervise_engine(
     let mut child = match spawned {
         Ok(c) => c,
         Err(e) => {
-            let message = format!("failed to start llama-server: {e}");
-            fail(&message);
+            let failure = LocalModelFailure::EngineNotStarted {
+                detail: e.to_string(),
+            };
+            fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(message));
+            let _ = ready_tx.send(Err(failure.to_string()));
             return;
         }
     };
@@ -2429,7 +2416,7 @@ async fn supervise_engine(
         Shutdown,
         Exited(Option<i32>),
         TimedOut,
-        Unguarded(String),
+        Unguarded(LocalModelFailure),
     }
     let end = loop {
         let slept = tokio::select! {
@@ -2482,7 +2469,7 @@ async fn supervise_engine(
         match ready {
             Ok(true) => break LoadEnd::Ready,
             Ok(false) => {}
-            Err(message) => break LoadEnd::Unguarded(message),
+            Err(failure) => break LoadEnd::Unguarded(failure),
         }
     };
     // The engine read its key while starting, before it answered anything.
@@ -2499,34 +2486,33 @@ async fn supervise_engine(
             return;
         }
         LoadEnd::Exited(code) => {
-            let message = format!(
-                "llama-server exited during load (status {code:?}). Last output:\n{}",
-                tail_text(),
-            );
-            fail(&message);
+            let failure = LocalModelFailure::EngineExitedLoading {
+                status: code,
+                output: tail_text(),
+            };
+            fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(message));
+            let _ = ready_tx.send(Err(failure.to_string()));
             return;
         }
         LoadEnd::TimedOut => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            let message = format!(
-                "llama-server did not become ready within {}s. Last output:\n{}",
-                ready_timeout.as_secs(),
-                tail_text(),
-            );
-            fail(&message);
+            let failure = LocalModelFailure::EngineTimedOut {
+                seconds: ready_timeout.as_secs(),
+                output: tail_text(),
+            };
+            fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(message));
+            let _ = ready_tx.send(Err(failure.to_string()));
             return;
         }
-        LoadEnd::Unguarded(message) => {
+        LoadEnd::Unguarded(failure) => {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            fail(&message);
+            fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(message));
+            let _ = ready_tx.send(Err(failure.to_string()));
             return;
         }
     }
@@ -2560,11 +2546,11 @@ async fn supervise_engine(
         }
         Some(exit) => {
             let code = exit.ok().and_then(|s| s.code());
-            let message = format!(
-                "llama-server exited unexpectedly (status {code:?}). Last output:\n{}",
-                tail_text(),
-            );
-            fail(&message);
+            let failure = LocalModelFailure::EngineExited {
+                status: code,
+                output: tail_text(),
+            };
+            fail(&failure);
             emit();
         }
     }
@@ -2621,17 +2607,16 @@ async fn check_engine_key(
     client: &crate::transport::Client,
     port: u16,
     secret: &EngineSecret,
-) -> Result<bool, String> {
+) -> Result<bool, LocalModelFailure> {
     let url = format!("http://127.0.0.1:{port}/props");
     let Ok(anonymous) = client.get(&url).off_record(READINESS_POLL).send().await else {
         return Ok(false);
     };
     let status = anonymous.status();
     if status != http::StatusCode::UNAUTHORIZED {
-        return Err(format!(
-            "llama-server answered a request without its API key (status {status}); \
-             not serving from an engine other accounts on this machine could use"
-        ));
+        return Err(LocalModelFailure::EngineUnguarded {
+            status: status.to_string(),
+        });
     }
     let keyed = crate::with_authorization(
         client.get(&url).off_record(READINESS_POLL),
@@ -2644,9 +2629,9 @@ async fn check_engine_key(
     };
     let status = keyed.status();
     if !status.is_success() {
-        return Err(format!(
-            "llama-server refused the API key it was started with (status {status})"
-        ));
+        return Err(LocalModelFailure::EngineRefusedKey {
+            status: status.to_string(),
+        });
     }
     Ok(true)
 }
@@ -3074,7 +3059,14 @@ mod tests {
         );
 
         // ...and then its child's death is reported.
-        runtime.fail_instance(&key, first, "llama-server exited".into());
+        runtime.fail_instance(
+            &key,
+            first,
+            LocalModelFailure::EngineExited {
+                status: Some(1),
+                output: String::new(),
+            },
+        );
         assert!(
             runtime.engine_present(&key),
             "a stale instance may not delete the engine that replaced it"
@@ -3103,7 +3095,14 @@ mod tests {
             runtime.ready_engine(&key.0, &key.1),
             Some(("http://127.0.0.1:5002".to_string(), LOCAL_CONTEXT_TOKENS))
         );
-        runtime.fail_instance(&key, second, "llama-server exited".into());
+        runtime.fail_instance(
+            &key,
+            second,
+            LocalModelFailure::EngineExited {
+                status: Some(1),
+                output: String::new(),
+            },
+        );
         assert!(!runtime.engine_present(&key));
         assert!(
             runtime
@@ -3211,7 +3210,14 @@ mod tests {
         // The user unloads: the entry goes, and nothing takes its place.
         assert!(runtime.take_engine(&key).is_some());
 
-        runtime.fail_instance(&key, instance, "llama-server exited unexpectedly".into());
+        runtime.fail_instance(
+            &key,
+            instance,
+            LocalModelFailure::EngineExited {
+                status: Some(1),
+                output: String::new(),
+            },
+        );
         assert!(
             !runtime
                 .failures
@@ -3234,15 +3240,27 @@ mod tests {
         let other_backend = ("my-box".to_string(), "engine".to_string());
         {
             let mut failures = runtime.failures.lock().expect("failures lock");
-            failures.insert(engine_failed.clone(), EngineFailure::load("exited"));
+            failures.insert(
+                engine_failed.clone(),
+                EngineFailure::load(LocalModelFailure::EngineExited {
+                    status: Some(1),
+                    output: String::new(),
+                }),
+            );
             failures.insert(
                 download_failed.clone(),
                 EngineFailure {
-                    message: "download failed".into(),
+                    failure: LocalModelFailure::DownloadRefused { status: 500 },
                     source_url: Some("https://example.com/x.gguf".into()),
                 },
             );
-            failures.insert(other_backend.clone(), EngineFailure::load("exited"));
+            failures.insert(
+                other_backend.clone(),
+                EngineFailure::load(LocalModelFailure::EngineExited {
+                    status: Some(1),
+                    output: String::new(),
+                }),
+            );
         }
 
         let (entries, reports) = runtime.take_backend_engines("local");
@@ -3572,10 +3590,10 @@ mod tests {
 
         let open = props_server(false, secret.expose().to_string()).await;
         let err = check_engine_key(&client, open, &secret).await.unwrap_err();
-        assert!(err.contains("without its API key"), "{err}");
+        assert!(err.to_string().contains("without its API key"), "{err}");
 
         let other = props_server(true, EngineSecret::generate().expose().to_string()).await;
         let err = check_engine_key(&client, other, &secret).await.unwrap_err();
-        assert!(err.contains("refused the API key"), "{err}");
+        assert!(err.to_string().contains("refused the API key"), "{err}");
     }
 }

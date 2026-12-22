@@ -344,7 +344,7 @@ fn wait_for_backends(
 /// conversations, each with its own id from birth.
 #[gpui::test]
 fn spaces_registry_joins_existing_and_new_spaces_are_distinct(cx: &mut TestAppContext) {
-    let store = cx.update(|cx| cx.new(|_| SpacesStore::stub(Vec::new())));
+    let store = cx.update(|cx| cx.new(|_| SpacesStore::stub(Vec::new(), false)));
 
     let (a1, a2, b, new1, new2) = store.update(cx, |s, cx| {
         (

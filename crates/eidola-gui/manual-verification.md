@@ -102,3 +102,8 @@ Tests drive this pane over stub stores, a real database, and a stand-in Tor netw
 54. Dock right-click → New Space / Library… still works while a window is open.
 55. `--windowless` still runs with no window and quits on `SIGTERM`. On macOS it starts retired (`UIElement`) with a status item, and its status-menu Quit is a full shutdown.
 56. **Linux is unchanged:** no tray, the windowed app quits with its last window / Ctrl+Q (a full shutdown), and the background layer is `eidola service` + `--windowless`.
+
+## Reduced motion
+
+57. **macOS.** With Eidola running, turn on System Settings → Accessibility → Display → Reduce motion, then press a step's button in Get Started: the next step is in place at once, without a glide.
+58. **Linux.** With Eidola running, turn animations off on the desktop (GNOME: Settings → Accessibility → Seeing → Reduce Animation; or `gsettings set org.gnome.desktop.interface enable-animations false`): the same step change stops gliding without a restart, and glides again once it is back on. Started without a settings portal, Eidola prints one line saying the setting is not available, and glides.

@@ -14,9 +14,9 @@ use crate::error::AppError;
 use crate::local_models::detect::{self, Candidate, Roots};
 use crate::local_models::rows::{self, FileStat, LocalModelRow, Observation};
 use crate::local_models::{
-    DetectedLocalModel, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin, LocalModelSource,
-    LocalModelSpec, LocalModelStatus, LocalModelsState, engine_key_for_id, engine_model_id,
-    resolve_local_engine,
+    DetectedLocalModel, LocalModelFailure, LocalModelInfo, LocalModelIntegrity, LocalModelOrigin,
+    LocalModelSource, LocalModelSpec, LocalModelStatus, LocalModelsState, engine_key_for_id,
+    engine_model_id, resolve_local_engine,
 };
 
 /// What passed the change gate: the row, its file as it stands, and the
@@ -214,6 +214,7 @@ impl Inner {
                     .unwrap_or(LocalModelStatus::Available)
             });
             let path = Path::new(&row.accepted.stat.path);
+            let failure = self.failure(&key);
             models.push(LocalModelInfo {
                 id: engine_model_id(LOCAL_BACKEND_ID, &row.slug),
                 slug: row.slug.clone(),
@@ -228,7 +229,8 @@ impl Inner {
                 ),
                 source_url: row.source_url.clone(),
                 status,
-                last_error: self.failure_message(&key),
+                last_error: failure.as_ref().map(ToString::to_string),
+                failure,
                 on_disk: integrity != LocalModelIntegrity::Missing,
                 spec: Some(row.spec.clone()),
                 origin: row.spec.source.origin(),
@@ -291,7 +293,8 @@ impl Inner {
                     // can afford a retry: it is the only thing left of an
                     // attempt that put nothing on disk.
                     source_url: failure.source_url.clone(),
-                    last_error: Some(failure.message.clone()),
+                    last_error: Some(failure.failure.to_string()),
+                    failure: Some(failure.failure.clone()),
                     ..unadded(slug, &prettify_stem(slug), LocalModelOrigin::Managed)
                 });
             }
@@ -333,13 +336,13 @@ impl Inner {
         })
     }
 
-    fn failure_message(&self, key: &super::EngineKey) -> Option<String> {
+    fn failure(&self, key: &super::EngineKey) -> Option<LocalModelFailure> {
         self.local
             .failures
             .lock()
             .expect("failures lock")
             .get(key)
-            .map(|f| f.message.clone())
+            .map(|f| f.failure.clone())
     }
 
     /// Every GGUF model on this machine that detection can see — Ollama's,
@@ -884,6 +887,7 @@ fn unadded(slug: &str, display_name: &str, origin: LocalModelOrigin) -> LocalMod
         source_url: None,
         status: LocalModelStatus::Available,
         last_error: None,
+        failure: None,
         on_disk: false,
         spec: None,
         origin,

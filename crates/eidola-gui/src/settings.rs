@@ -490,13 +490,18 @@ impl Render for SettingsView {
                     .h_full()
                     .min_w_0()
                     .child(
-                        div()
-                            .id("settings-body")
-                            .w_full()
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.body_scroll)
-                            .child(body),
+                        crate::reveal::follow_focus(
+                            div(),
+                            &self.body_scroll,
+                            NAV_TOP_RESERVE,
+                            |_, _| {},
+                        )
+                        .id("settings-body")
+                        .w_full()
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.body_scroll)
+                        .child(body),
                     )
                     // Overlay indicator: a sibling of the scroll container, so
                     // it tracks the viewport's right edge without scrolling off.
