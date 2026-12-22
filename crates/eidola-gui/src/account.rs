@@ -37,6 +37,7 @@ use crate::copied::{Copied, copied_line};
 use crate::error_copy;
 use crate::i18n::fmt::{self, Future};
 use crate::i18n::msg;
+use crate::loadable::Loadable;
 use crate::onboarding::{CheckoutFailure, checkout_error_copy};
 use crate::plans::{self, format_credits};
 use crate::probe::Probe as _;
@@ -553,7 +554,7 @@ impl Render for AccountView {
         let subscription_loading = account.subscription(&backend).is_loading();
         // The documents a terms notice shows and then submits, and the
         // acceptance in flight or refused.
-        let terms_documents = account.terms(&backend).value().cloned();
+        let terms_documents = account.terms(&backend).clone();
         let terms_error = account.terms(&backend).error().map(words);
         let accepting = account.acceptance(&backend).is_loading();
         let acceptance_error = account.acceptance(&backend).error().map(words);
@@ -885,7 +886,7 @@ impl Render for AccountView {
                     col = col.child(terms_notice(
                         &backend,
                         b,
-                        terms_documents.clone(),
+                        &terms_documents,
                         terms_error.clone(),
                         accepting,
                         acceptance_error.clone(),
@@ -1469,7 +1470,7 @@ fn terms_document_slug(document: &str) -> String {
 fn terms_notice(
     backend: &str,
     balances: &eidola_app_core::BalancesResult,
-    documents: Option<Vec<eidola_app_core::TermsDocument>>,
+    documents: &Loadable<Vec<eidola_app_core::TermsDocument>>,
     documents_error: Option<SharedString>,
     accepting: bool,
     acceptance_error: Option<SharedString>,
@@ -1521,7 +1522,7 @@ fn terms_notice(
             );
         }
     }
-    match documents.as_deref() {
+    match documents.value() {
         Some(docs) => {
             for doc in docs {
                 let name = terms_document_name(&doc.document, cx);
@@ -1544,6 +1545,9 @@ fn terms_notice(
                 );
             }
         }
+        // Not being read either: the version was named by a background read,
+        // and the Refresh above reads the documents.
+        None if !documents.is_loading() => {}
         None => {
             let loading = msg::account_terms_loading(cx);
             col = col.child(
@@ -1573,7 +1577,7 @@ fn terms_notice(
     }
     // The sentence affirmed is the control's label and accessible name, and
     // the control exists only once the documents it agrees to are on screen.
-    if let Some(presented) = documents.filter(|d| !d.is_empty()) {
+    if let Some(presented) = documents.value().filter(|d| !d.is_empty()).cloned() {
         // While the acceptance is on its way the control says so instead.
         let consent = if accepting {
             msg::account_terms_accepting(cx)

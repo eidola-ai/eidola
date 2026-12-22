@@ -139,6 +139,11 @@ pub enum Change {
     /// no other. Not a durable write, and at most one per backend per
     /// interval however many refusals there were (`catalog_notice`).
     Catalog(String),
+    /// What an account has to accept moved. Subscribers re-read
+    /// `AppCore::account_terms`, a local read. Not a durable write, and apart
+    /// from [`Change::Account`] because that is answered by asking the
+    /// account service, and this is emitted by reads the provisioner times.
+    Terms,
 }
 
 /// Identifies a single conversation space.  String form matches the UUIDs
