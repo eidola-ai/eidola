@@ -303,6 +303,11 @@ fn turning_a_page_of_the_first_run_moves_focus_to_its_words(cx: &mut TestAppCont
     }
     assert!(phone.screen_has_focus());
 
+    // The page is said once: what draws it adds nothing beneath.
+    let tree = phone.tree();
+    let page = tree.probed("onboarding/page/about");
+    assert!(page.children.is_empty(), "{tree}");
+
     phone.cx.update(|window, cx| window.blur(cx));
     phone.tap("onboarding/cta/understood");
     let next = phone.wait_for("onboarding/page/responsibility");
