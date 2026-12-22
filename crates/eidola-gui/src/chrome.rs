@@ -52,12 +52,14 @@
 //! no-ops on macOS / SSD / tiled edges, so views apply them unconditionally.
 
 use gpui::{
-    AnyView, App, AppContext, Context, CursorStyle, Decorations, Div, Hsla, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, Tiling, Window, div, prelude::FluentBuilder, px,
+    Action, AnyView, App, AppContext, Context, CursorStyle, Decorations, Div, FocusHandle, Hsla,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Subscription, Tiling, Window, div,
+    prelude::FluentBuilder, px,
 };
 use gpui_component::{ActiveTheme, Icon, IconName, Root, Sizable, ThemeStyled as _, h_flex};
 
+use crate::i18n::msg;
 use crate::probe::Probe;
 
 pub use eidola_gui_common::chrome::*;
@@ -84,9 +86,30 @@ pub fn themed_root(view: AnyView, window: &mut Window, cx: &mut Context<Root>) -
 /// the CSD frame and the primary menu.
 pub struct ChromeRoot {
     child: AnyView,
-    /// Whether the primary-menu popover is open. Lives here (not on views)
-    /// because the menu is window chrome — every window gets the same one.
-    menu_open: bool,
+    /// The primary menu while it is open. Lives here (not on views) because
+    /// the menu is window chrome — every window gets the same one.
+    menu: Option<OpenMenu>,
+}
+
+/// The open primary menu, which holds the keyboard: one tab stop, moved by the
+/// arrow keys.
+struct OpenMenu {
+    /// What had the keyboard before the menu took it, and gets it back.
+    previous: Option<FocusHandle>,
+    panel: FocusHandle,
+    /// One per row, in order.
+    rows: Vec<FocusHandle>,
+    active: usize,
+    /// Focus leaving the menu by any road closes it.
+    _focus_out: Subscription,
+}
+
+/// One command of the primary menu.
+struct MenuRow {
+    slug: SharedString,
+    label: SharedString,
+    chord: Option<String>,
+    action: Box<dyn Action>,
 }
 
 impl ChromeRoot {
@@ -96,11 +119,13 @@ impl ChromeRoot {
         if cfg!(target_os = "macos") {
             return child;
         }
-        cx.new(|_| ChromeRoot {
-            child,
-            menu_open: false,
-        })
-        .into()
+        Self::always(child, cx)
+    }
+
+    /// [`Self::wrap`] on every platform, for the tests of the chrome itself.
+    #[doc(hidden)]
+    pub fn always(child: AnyView, cx: &mut App) -> AnyView {
+        cx.new(|_| ChromeRoot { child, menu: None }).into()
     }
 }
 
@@ -123,11 +148,11 @@ impl Render for ChromeRoot {
                     .relative()
                     .size_full()
                     .bg(cx.theme().background)
-                    .on_action(
-                        cx.listener(|this, _: &TogglePrimaryMenu, _, cx| this.toggle_menu(cx)),
-                    )
+                    .on_action(cx.listener(|this, _: &TogglePrimaryMenu, window, cx| {
+                        this.toggle_menu(window, cx)
+                    }))
                     .child(self.child.clone())
-                    .children(self.menu_layer(window, cx))
+                    .children(self.menu_layer(cx))
                     .into_any_element()
             }
             Decorations::Client { tiling } => {
@@ -141,14 +166,14 @@ impl Render for ChromeRoot {
 
 impl ChromeRoot {
     fn render_client_frame(
-        &self,
+        &mut self,
         tiling: Tiling,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let theme = cx.theme();
-        let border = theme.border;
-        let background = theme.background;
+        let border = cx.theme().border;
+        let background = cx.theme().background;
+        let menu = self.menu_layer(cx);
 
         div()
             .id("window-backdrop")
@@ -168,7 +193,9 @@ impl ChromeRoot {
                     window.start_window_resize(edge);
                 }
             })
-            .on_action(cx.listener(|this, _: &TogglePrimaryMenu, _, cx| this.toggle_menu(cx)))
+            .on_action(
+                cx.listener(|this, _: &TogglePrimaryMenu, window, cx| this.toggle_menu(window, cx)),
+            )
             .child(
                 // The inner frame. Chrome overlays (controls, primary menu)
                 // live *inside* it so their absolute positions resolve
@@ -216,7 +243,7 @@ impl ChromeRoot {
                         window_controls(window, cx)
                             .map(|controls| gpui::deferred(controls).with_priority(100)),
                     )
-                    .children(self.menu_layer(window, cx)),
+                    .children(menu),
             )
             // Resize cursors: declarative zones over the hit band. Placed
             // after the inner frame so they sit above content at the edges.
@@ -346,8 +373,63 @@ fn resize_cursor_zones(tiling: Tiling) -> Vec<gpui::AnyElement> {
 }
 
 impl ChromeRoot {
-    fn toggle_menu(&mut self, cx: &mut Context<Self>) {
-        self.menu_open = !self.menu_open;
+    fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.is_some() {
+            return self.close_menu(window, cx);
+        }
+        let panel = cx.focus_handle();
+        let rows: Vec<_> = menu_rows(cx)
+            .iter()
+            .flatten()
+            .map(|_| cx.focus_handle())
+            .collect();
+        let previous = window.focused(cx);
+        rows[0].focus(window, cx);
+        let _focus_out = cx.on_focus_out(&panel, window, |this, _, _, cx| {
+            this.menu = None;
+            cx.notify();
+        });
+        self.menu = Some(OpenMenu {
+            previous,
+            panel,
+            rows,
+            active: 0,
+            _focus_out,
+        });
+        cx.notify();
+    }
+
+    /// Close the menu and give the keyboard back to what had it.
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = self.menu.take() {
+            if let Some(previous) = menu.previous {
+                previous.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Run a command as if from where the reader was: a command about a view
+    /// is answered on the way up from that view's focus.
+    fn choose(&mut self, action: Box<dyn Action>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_menu(window, cx);
+        window.dispatch_action(action, cx);
+    }
+
+    fn menu_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" {
+            cx.stop_propagation();
+            return self.close_menu(window, cx);
+        }
+        let Some(menu) = &mut self.menu else { return };
+        let Some(next) =
+            crate::focus::roving_target(&event.keystroke, menu.active, menu.rows.len())
+        else {
+            return;
+        };
+        cx.stop_propagation();
+        menu.active = next;
+        menu.rows[next].focus(window, cx);
         cx.notify();
     }
 
@@ -362,17 +444,17 @@ impl ChromeRoot {
     ///
     /// Dismissal: click-out, a second click on the wordmark, F10 (the
     /// desktop-standard primary-menu key, bound in `install_keybindings`),
-    /// or selecting an item. Keyboard navigation inside the popover is
-    /// deliberately absent in v1 — every item shows its direct chord.
-    fn menu_layer(&self, window: &Window, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
-        if cfg!(target_os = "macos") {
-            return Vec::new();
-        }
+    /// Escape, tabbing away, or selecting an item. The menu takes the keyboard
+    /// while it is open and gives it back when it closes.
+    fn menu_layer(&mut self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        let open = self.menu.is_some();
+        let panel = open.then(|| self.render_menu_panel(cx));
         let theme = cx.theme();
 
         let wordmark = div()
             .id("chrome-menu")
-            .probe("chrome/menu", gpui::Role::Button, "Eidola menu")
+            .probe("chrome/menu", gpui::Role::Button, msg::chrome_menu(cx))
+            .aria_expanded(open)
             .absolute()
             .top_0()
             .left_0()
@@ -383,7 +465,7 @@ impl ChromeRoot {
             .text_sm()
             .italic()
             .cursor_pointer()
-            .text_color(if self.menu_open {
+            .text_color(if open {
                 theme.foreground
             } else {
                 theme.muted_foreground
@@ -394,9 +476,9 @@ impl ChromeRoot {
                 window.prevent_default();
                 cx.stop_propagation();
             })
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 cx.stop_propagation();
-                this.toggle_menu(cx);
+                this.toggle_menu(window, cx);
             }))
             .child("Eidola");
 
@@ -406,60 +488,27 @@ impl ChromeRoot {
                 .into_any_element(),
         ];
 
-        if self.menu_open {
-            layer.push(
-                gpui::deferred(self.render_menu_panel(window, cx))
-                    .with_priority(101)
-                    .into_any_element(),
-            );
-        }
+        layer
+            .extend(panel.map(|panel| gpui::deferred(panel).with_priority(101).into_any_element()));
         layer
     }
 
-    fn render_menu_panel(&self, _window: &Window, cx: &Context<Self>) -> Stateful<Div> {
-        use crate::actions::{
-            About, ActualSize, CheckForUpdates, FindInSpace, NewSpace, NewSpaceFromTemplate,
-            OpenLibrary, OpenRecord, OpenSettings, Quit, Quote, QuoteElsewhere, QuoteInReply,
-            ToggleInspector, ToggleProxy, ZoomIn, ZoomOut, primary_alt_chord, primary_chord,
-            primary_shift_chord,
-        };
+    fn render_menu_panel(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let groups = menu_rows(cx);
+        let len = groups.iter().map(Vec::len).sum();
+        // The registry of templates can change while the menu is open.
+        let menu = self.menu.as_mut().expect("the menu is open");
+        menu.rows.resize_with(len, || cx.focus_handle());
+        menu.active = menu.active.min(len - 1);
+        let (rows, active) = (menu.rows.clone(), menu.active);
+        let panel = menu.panel.clone();
+
         let theme = cx.theme();
-
-        let separator = || div().my_1().h(px(1.)).w_full().bg(theme.border);
-
-        // The live template registry (the macOS "New Space from Template ▸"
-        // submenu, flattened into the popover's space-scoped group). Read at
-        // render time: the popover re-renders on every open, so a template
-        // created/renamed/removed in Settings is reflected the next time the
-        // menu opens. Empty until the registry loads.
-        let template_rows: Vec<Stateful<Div>> = cx
-            .try_global::<crate::AppGlobal>()
-            .map(|g| g.stores.templates.read(cx).list().to_vec())
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let template_id = t.id.clone();
-                menu_item(
-                    SharedString::from(format!("template/{i}")),
-                    SharedString::from(format!("New Space from “{}”", t.title)),
-                    None,
-                    move |w, cx| {
-                        w.dispatch_action(
-                            Box::new(NewSpaceFromTemplate {
-                                template_id: template_id.clone(),
-                            }),
-                            cx,
-                        )
-                    },
-                    cx,
-                )
-            })
-            .collect();
-
+        let mut place = 0;
         gpui_component::v_flex()
             .id("chrome-menu-panel")
-            .probe("chrome/menu/panel", gpui::Role::Group, "Eidola menu")
+            .track_focus(&panel)
+            .probe("chrome/menu/panel", gpui::Role::Menu, msg::chrome_menu(cx))
             .occlude()
             .absolute()
             .top(CONTROL_HEIGHT)
@@ -467,164 +516,191 @@ impl ChromeRoot {
             .w(px(260.))
             .popover_style(cx)
             .py_1()
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.menu_open = false;
-                cx.notify();
+            .on_key_down(cx.listener(Self::menu_key))
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_menu(window, cx)))
+            .children(groups.into_iter().enumerate().flat_map(|(group, items)| {
+                let separator = (group > 0).then(|| {
+                    div()
+                        .my_1()
+                        .h(px(1.))
+                        .w_full()
+                        .bg(theme.border)
+                        .into_any_element()
+                });
+                let items: Vec<_> = items
+                    .into_iter()
+                    .map(|row| {
+                        let at = place;
+                        place += 1;
+                        menu_item(row, &rows[at], at, len, at == active, cx).into_any_element()
+                    })
+                    .collect();
+                separator.into_iter().chain(items)
             }))
-            // The space-scoped group (the macOS "Space" menu): New Space, the
-            // per-template creators, and the inspector toggle (a no-op without
-            // a focused space window, matching the greyed macOS item). The zoom
-            // trio is the macOS "View" menu, its own group next. Library/Record
-            // are app-level and group with Settings below — mirroring the
-            // macOS move of Library/Record up into the Eidola app menu.
-            .child(menu_item(
-                "new-space",
-                "New Space",
-                Some(primary_chord("N")),
-                |w, cx| w.dispatch_action(Box::new(NewSpace), cx),
-                cx,
-            ))
-            .children(template_rows)
-            // The space inspector's other door (the space itself carries no
-            // visual toggle) — a no-op without a focused space window.
-            .child(menu_item(
-                "inspector",
-                "Show/Hide Inspector",
-                Some(primary_alt_chord("I")),
-                |w, cx| w.dispatch_action(Box::new(ToggleInspector), cx),
-                cx,
-            ))
-            // Find in the focused conversation — the macOS Edit menu's Find,
-            // which Linux has no Edit menu for.
-            .child(menu_item(
-                "find",
-                "Find in Conversation",
-                Some(primary_chord("F")),
-                |w, cx| w.dispatch_action(Box::new(FindInSpace), cx),
-                cx,
-            ))
-            // The selection-scoped verbs (the macOS "Edit" menu's quote pair).
-            // Linux has no Edit menu here — Undo/Cut/Copy/Paste are keyboard
-            // only — but Quote has no chord, so the popover is its only
-            // pointer route. It groups with the space-scoped items above it
-            // because that is what it acts within.
-            .child(menu_item(
-                "quote",
-                "Quote",
-                None,
-                |w, cx| w.dispatch_action(Box::new(Quote), cx),
-                cx,
-            ))
-            .child(menu_item(
-                "quote-in-reply",
-                "Quote in Reply",
-                None,
-                |w, cx| w.dispatch_action(Box::new(QuoteInReply), cx),
-                cx,
-            ))
-            .child(menu_item(
-                "quote-elsewhere",
-                "Quote in Another Conversation…",
-                None,
-                |w, cx| w.dispatch_action(Box::new(QuoteElsewhere), cx),
-                cx,
-            ))
-            .child(separator())
-            .child(menu_item(
-                "actual-size",
-                "Actual Size",
-                Some(primary_chord("0")),
-                |w, cx| w.dispatch_action(Box::new(ActualSize), cx),
-                cx,
-            ))
-            .child(menu_item(
-                "zoom-in",
-                "Zoom In",
-                Some(primary_chord("+")),
-                |w, cx| w.dispatch_action(Box::new(ZoomIn), cx),
-                cx,
-            ))
-            .child(menu_item(
-                "zoom-out",
-                "Zoom Out",
-                Some(primary_chord("-")),
-                |w, cx| w.dispatch_action(Box::new(ZoomOut), cx),
-                cx,
-            ))
-            .child(separator())
-            .child(menu_item(
-                "library",
-                "Library…",
-                Some(primary_chord("L")),
-                |w, cx| w.dispatch_action(Box::new(OpenLibrary), cx),
-                cx,
-            ))
-            .child(menu_item(
-                "record",
-                "Record…",
-                Some(primary_shift_chord("L")),
-                |w, cx| w.dispatch_action(Box::new(OpenRecord), cx),
-                cx,
-            ))
-            .child(menu_item(
-                "proxy",
-                "Start/Stop Proxy",
-                None,
-                |w, cx| w.dispatch_action(Box::new(ToggleProxy), cx),
-                cx,
-            ))
-            .child(menu_item(
-                "settings",
-                "Settings…",
-                Some(primary_chord(",")),
-                |w, cx| w.dispatch_action(Box::new(OpenSettings), cx),
-                cx,
-            ))
-            .child(menu_item(
-                "updates",
-                "Check for Updates…",
-                None,
-                |w, cx| w.dispatch_action(Box::new(CheckForUpdates), cx),
-                cx,
-            ))
-            .child(menu_item(
-                "about",
-                "About Eidola",
-                None,
-                |w, cx| w.dispatch_action(Box::new(About), cx),
-                cx,
-            ))
-            .child(separator())
-            .child(menu_item(
-                "quit",
-                "Quit",
-                Some(primary_chord("Q")),
-                |w, cx| w.dispatch_action(Box::new(Quit), cx),
-                cx,
-            ))
     }
 }
 
+/// The primary menu's commands, in groups with a line between them: the macOS
+/// menus' commands that a pointer has no other road to, under the same words.
+///
+/// The first group acts on the space in front (the macOS "Space" menu, with
+/// Find and the quote verbs of "Edit"; Undo, Cut, Copy and Paste are the
+/// keyboard's here), and its commands do nothing without one. The second is
+/// "View", and the rest are the app's.
+fn menu_rows(cx: &App) -> Vec<Vec<MenuRow>> {
+    use crate::actions::{
+        About, ActualSize, CheckForUpdates, FindInSpace, NewSpace, NewSpaceFromTemplate,
+        OpenLibrary, OpenRecord, OpenSettings, Quit, Quote, QuoteElsewhere, QuoteInReply,
+        ToggleInspector, ToggleProxy, ZoomIn, ZoomOut, primary_alt_chord, primary_chord,
+        primary_shift_chord,
+    };
+    fn row(
+        slug: impl Into<SharedString>,
+        label: SharedString,
+        chord: Option<String>,
+        action: impl Action,
+    ) -> MenuRow {
+        MenuRow {
+            slug: slug.into(),
+            label,
+            chord,
+            action: Box::new(action),
+        }
+    }
+
+    // Read as the menu is drawn, so a template created, renamed or removed in
+    // Settings is as it now stands. Empty until the registry loads.
+    let templates = cx
+        .try_global::<crate::AppGlobal>()
+        .map(|g| g.stores.templates.read(cx).list().to_vec())
+        .unwrap_or_default();
+    let mut space = vec![row(
+        "new-space",
+        msg::menu_new_space(cx),
+        Some(primary_chord("N")),
+        NewSpace,
+    )];
+    space.extend(templates.into_iter().enumerate().map(|(i, t)| {
+        row(
+            format!("template/{i}"),
+            msg::menu_new_space_from(cx, t.title),
+            None,
+            NewSpaceFromTemplate { template_id: t.id },
+        )
+    }));
+    space.extend([
+        row(
+            "inspector",
+            msg::menu_inspector(cx),
+            Some(primary_alt_chord("I")),
+            ToggleInspector,
+        ),
+        row(
+            "find",
+            msg::menu_find(cx),
+            Some(primary_chord("F")),
+            FindInSpace,
+        ),
+        row("quote", msg::menu_quote(cx), None, Quote),
+        row(
+            "quote-in-reply",
+            msg::menu_quote_in_reply(cx),
+            None,
+            QuoteInReply,
+        ),
+        row(
+            "quote-elsewhere",
+            msg::menu_quote_elsewhere(cx),
+            None,
+            QuoteElsewhere,
+        ),
+    ]);
+    vec![
+        space,
+        vec![
+            row(
+                "actual-size",
+                msg::menu_actual_size(cx),
+                Some(primary_chord("0")),
+                ActualSize,
+            ),
+            row(
+                "zoom-in",
+                msg::menu_zoom_in(cx),
+                Some(primary_chord("+")),
+                ZoomIn,
+            ),
+            row(
+                "zoom-out",
+                msg::menu_zoom_out(cx),
+                Some(primary_chord("-")),
+                ZoomOut,
+            ),
+        ],
+        vec![
+            row(
+                "library",
+                msg::menu_library(cx),
+                Some(primary_chord("L")),
+                OpenLibrary,
+            ),
+            row(
+                "record",
+                msg::menu_record(cx),
+                Some(primary_shift_chord("L")),
+                OpenRecord,
+            ),
+            row("proxy", msg::menu_proxy(cx), None, ToggleProxy),
+            row(
+                "settings",
+                msg::menu_settings(cx),
+                Some(primary_chord(",")),
+                OpenSettings,
+            ),
+            row(
+                "updates",
+                msg::menu_check_updates(cx),
+                None,
+                CheckForUpdates,
+            ),
+            row("about", msg::menu_about(cx), None, About),
+        ],
+        vec![row(
+            "quit",
+            msg::menu_quit(cx),
+            Some(primary_chord("Q")),
+            Quit,
+        )],
+    ]
+}
+
 /// One row of the primary-menu popover: label left, muted chord right.
-/// Selecting an item dispatches its action from the window (reaching the
-/// global handlers in `lib.rs::install_action_handlers`) and closes the menu.
 fn menu_item(
-    slug: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    chord: Option<String>,
-    dispatch: impl Fn(&mut Window, &mut App) + 'static,
+    row: MenuRow,
+    focus: &FocusHandle,
+    place: usize,
+    len: usize,
+    active: bool,
     cx: &Context<ChromeRoot>,
 ) -> Stateful<Div> {
     let theme = cx.theme();
-    let slug = slug.into();
-    let label = label.into();
+    let MenuRow {
+        slug,
+        label,
+        chord,
+        action,
+    } = row;
     h_flex()
         .id(slug.clone())
+        .track_focus(&focus.clone().tab_stop(active))
         .probe(
             format!("chrome/menu/{slug}"),
-            gpui::Role::Button,
+            gpui::Role::MenuItem,
             label.clone(),
         )
+        .aria_position_in_set(place)
+        .aria_size_of_set(len)
+        .when_some(chord.clone(), |el, chord| el.aria_keyshortcuts(chord))
         .px_3()
         .py_1p5()
         .gap_6()
@@ -633,9 +709,7 @@ fn menu_item(
         .hover(|s| s.bg(theme.muted.opacity(0.5)))
         .on_click(cx.listener(move |this, _, window, cx| {
             cx.stop_propagation();
-            this.menu_open = false;
-            cx.notify();
-            dispatch(window, cx);
+            this.choose(action.boxed_clone(), window, cx);
         }))
         .child(div().text_sm().child(label))
         .children(chord.map(|c| div().text_xs().text_color(theme.muted_foreground).child(c)))
@@ -661,7 +735,7 @@ fn window_controls(window: &Window, cx: &App) -> Option<Div> {
                 el.child(control_button(
                     "chrome-minimize",
                     "chrome/controls/minimize",
-                    "Minimize window",
+                    msg::chrome_minimize(cx),
                     IconName::WindowMinimize,
                     cx,
                     |window, _| window.minimize_window(),
@@ -672,9 +746,9 @@ fn window_controls(window: &Window, cx: &App) -> Option<Div> {
                     "chrome-zoom",
                     "chrome/controls/zoom",
                     if maximized {
-                        "Restore window size"
+                        msg::chrome_restore(cx)
                     } else {
-                        "Maximize window"
+                        msg::chrome_maximize(cx)
                     },
                     if maximized {
                         IconName::WindowRestore
@@ -688,7 +762,7 @@ fn window_controls(window: &Window, cx: &App) -> Option<Div> {
             .child(control_button(
                 "chrome-close",
                 "chrome/controls/close",
-                "Close window",
+                msg::chrome_close(cx),
                 IconName::WindowClose,
                 cx,
                 |window, _| window.remove_window(),
@@ -699,7 +773,7 @@ fn window_controls(window: &Window, cx: &App) -> Option<Div> {
 fn control_button(
     id: &'static str,
     probe_name: &'static str,
-    label: &'static str,
+    label: SharedString,
     icon: IconName,
     cx: &App,
     on_click: fn(&mut Window, &mut App),

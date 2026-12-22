@@ -184,8 +184,9 @@ onboarding-new-account-note = This is used only to add and consume credits. If t
 onboarding-cta-saved = I've saved this somewhere.
 # Account creation succeeded on the server but this profile could not keep the
 # credential. The two rows below this line are the only copy of the secret.
-# $reason is the cause as the app reports it (English).
-onboarding-create-not-saved = Your account was created, but it could not be saved here ({ $reason }). This is the only copy of its secret: copy both now, then link them with “I already have an account.” once that is fixed.
+# $reason is what the system reported, in its own words, so it stays in quotation
+# marks.
+onboarding-create-not-saved = Your account was created, but it could not be saved here (“{ $reason }”). This is the only copy of its secret: copy both now, then link them with “I already have an account.” once that is fixed.
 # Beneath the credential rows when the credential was also written to a file
 # beside the profile. $path is that file's location; nothing removes it but the
 # reader, so the sentence says when to.
@@ -219,10 +220,8 @@ onboarding-cta-existing-done = This looks good.
 onboarding-purchase-checkout-note = Checkout opens in your browser; credit lands on this account.
 # The server refuses a second subscription, so the recurring plans are absent
 # from the list. This says why, and where the existing one is managed.
-# TRANSLATORS: "Settings ▸ Account" is a menu path, and those two labels are
-# still English on screen — leave the path as it stands so it matches what the
-# reader will actually look for, and translate it only in the same change that
-# translates the Settings navigation itself.
+# TRANSLATORS: "Settings ▸ Account" is where the reader will go: use the words
+# menus.ftl has for the window and that section.
 onboarding-purchase-subscribed-note = This account already has a subscription — manage it in Settings ▸ Account. You can still add one-time credit here.
 onboarding-purchase-loading = Loading plans…
 onboarding-purchase-none-topups = No one-time top-ups are available right now.
@@ -233,3 +232,14 @@ onboarding-purchase-none-plans = No plans are available right now.
 # did nothing.
 onboarding-checkout-stale-mint = The account changed while that was being prepared, so nothing was opened. Try again.
 onboarding-cta-purchase-later = I will purchase credits later.
+
+# -- Reading the slides --
+
+# Names a slide for screen readers, which arrive at it when it is revealed.
+# $number counts from 1; the total depends on the reader's choices, so it is not
+# said. $title is the slide's own heading.
+onboarding-step = Step { $number }: { $title }
+
+# A link beneath "Get started" to the documentation the slide's text also links
+# to.
+onboarding-link-unlinkability = Privacy guarantees: unlinkability

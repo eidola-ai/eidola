@@ -15,7 +15,7 @@
 //! the branch structure is visible in one place).
 
 use gpui::{
-    AnyElement, App, ClickEvent, ClipboardItem, Entity, InteractiveElement, IntoElement,
+    AnyElement, App, ClickEvent, ClipboardItem, Entity, Hsla, InteractiveElement, IntoElement,
     ParentElement, Pixels, RenderOnce, Role, SharedString, StatefulInteractiveElement, Styled,
     Window, div, prelude::FluentBuilder, px,
 };
@@ -36,6 +36,7 @@ use eidola_app_core::{PriceInfo, TermsDocument};
 use super::{CheckoutFailure, Slide, VerifyFailure};
 use crate::plans::{self, format_credits};
 use crate::probe::Probe as _;
+use crate::space_view::minimap::spoken_text;
 use crate::space_view::{TITLE_BAR_RESERVE, prose_style};
 
 /// External links referenced by the slides.
@@ -200,7 +201,15 @@ impl RenderOnce for GetStarted {
                     .on_click(self.on_skip_account),
             )
             .into_any_element();
-        slide_frame(&self.prose, None, ctas, window, cx)
+        // The prose links here too, but only a pointer can follow that one.
+        let extras = link_row(
+            "unlinkability",
+            crate::i18n::msg::onboarding_link_unlinkability(cx),
+            UNLINKABILITY_URL,
+            cx,
+        )
+        .into_any_element();
+        slide_frame(&self.prose, Some(extras), ctas, window, cx)
     }
 }
 
@@ -277,7 +286,7 @@ impl RenderOnce for CreateAccount {
                 extras = extras.child(
                     div()
                         .id("onboarding-terms-loading")
-                        .probe("onboarding/terms/loading", Role::Label, loading.clone())
+                        .probe("onboarding/terms/loading", Role::Status, loading.clone())
                         .text_color(theme.muted_foreground)
                         .child(loading),
                 );
@@ -329,7 +338,7 @@ impl RenderOnce for CreateAccount {
                             let next = !self.agreed;
                             d.on_click(move |_, window, cx| toggle(&next, window, cx))
                         } else {
-                            d.tab_stop(false)
+                            d.probe_disabled(true)
                         }
                     })
                     .child(
@@ -406,7 +415,7 @@ impl RenderOnce for CreateAccount {
                 if enabled {
                     d.on_click(self.on_create)
                 } else {
-                    d.tab_stop(false)
+                    d.probe_disabled(true)
                 }
             })
             .child(
@@ -459,7 +468,9 @@ impl RenderOnce for NewAccount {
                 div()
                     .text_sm()
                     .text_color(cx.theme().muted_foreground)
-                    .child(crate::i18n::msg::onboarding_new_account_note(cx)),
+                    .child(gpui::text!(crate::i18n::msg::onboarding_new_account_note(
+                        cx
+                    ))),
             );
 
         let cta = cta_button(
@@ -519,13 +530,14 @@ impl RenderOnce for ExistingAccount {
             // English and the agreement rule differs in every other language.
             // `$credits` is grouped for reading; the raw count rides beside it
             // only so the select can choose.
-            Some(Ok(available)) => extras.child(div().text_color(theme.foreground).child(
-                crate::i18n::msg::onboarding_verified_balance(
+            Some(Ok(available)) => {
+                let balance = crate::i18n::msg::onboarding_verified_balance(
                     cx,
                     *available,
                     format_credits(cx, *available),
-                ),
-            )),
+                );
+                extras.child(status_line("verified", balance, theme.foreground))
+            }
             Some(Err(failure)) => extras.child(error_line(
                 "verify",
                 super::verify_error_copy(failure, cx).to_string(),
@@ -549,7 +561,8 @@ impl RenderOnce for ExistingAccount {
                     self.on_done,
                 ))
                 .into_any_element(),
-            _ => cta_button(
+            _ => cta_button_when(
+                !self.verifying,
                 "verify",
                 if self.verifying {
                     crate::i18n::msg::onboarding_cta_verify_pending(cx)
@@ -605,7 +618,9 @@ impl RenderOnce for Purchase {
             div()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(crate::i18n::msg::onboarding_purchase_subscribed_note(cx))
+                .child(gpui::text!(
+                    crate::i18n::msg::onboarding_purchase_subscribed_note(cx)
+                ))
                 .into_any_element()
         });
 
@@ -613,17 +628,17 @@ impl RenderOnce for Purchase {
             v_flex()
                 .gap_2()
                 .when_some(subscribed_note, |el, note| el.child(note))
-                .child(
-                    div()
-                        .text_color(theme.muted_foreground)
-                        .child(if self.loading {
-                            crate::i18n::msg::onboarding_purchase_loading(cx)
-                        } else if self.subscribed {
-                            crate::i18n::msg::onboarding_purchase_none_topups(cx)
-                        } else {
-                            crate::i18n::msg::onboarding_purchase_none_plans(cx)
-                        }),
-                )
+                .child(status_line(
+                    "plans",
+                    if self.loading {
+                        crate::i18n::msg::onboarding_purchase_loading(cx)
+                    } else if self.subscribed {
+                        crate::i18n::msg::onboarding_purchase_none_topups(cx)
+                    } else {
+                        crate::i18n::msg::onboarding_purchase_none_plans(cx)
+                    },
+                    theme.muted_foreground,
+                ))
                 .into_any_element()
         } else {
             v_flex()
@@ -633,7 +648,9 @@ impl RenderOnce for Purchase {
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(crate::i18n::msg::onboarding_purchase_checkout_note(cx)),
+                        .child(gpui::text!(
+                            crate::i18n::msg::onboarding_purchase_checkout_note(cx)
+                        )),
                 )
                 .child(plans::plan_rows(
                     &self.prices,
@@ -683,6 +700,12 @@ pub(super) fn slide_body(slide: Slide, cx: &App) -> SharedString {
     }
 }
 
+/// A slide's own heading, as plain text: the first line of its body.
+pub(super) fn slide_title(slide: Slide, cx: &App) -> String {
+    let body = slide_body(slide, cx);
+    spoken_text(body.lines().next().unwrap_or_default(), &[])
+}
+
 // -- Shared layout + primitives ------------------------------------------------
 
 /// Breathing room below a slide's content block (and, symmetrically-ish, the
@@ -722,8 +745,15 @@ fn slide_frame(
     // push and the pruning; this only renders what it is handed.
     let prose = MarkdownEditor::new(prose_state)
         .style(prose_style(cx))
-        .disabled(true)
-        .into_any_element();
+        .disabled(true);
+    // The editor paints glyphs and no text node, so its container says what
+    // the prose does.
+    let spoken = spoken_text(prose_state.read(cx).value(), &[]);
+    let prose = div()
+        .id("onboarding-prose")
+        .role(Role::Label)
+        .aria_value(spoken)
+        .child(prose);
 
     // The narrative reading column: prose then extras, left-aligned, capped to
     // a comfortable measure and centered as a unit; the CTA group sits below it
@@ -768,6 +798,17 @@ fn cta_button(
     label: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    cta_button_when(true, key, label, on_click)
+}
+
+/// [`cta_button`], which leaves the tab order and does nothing while its work
+/// is already under way.
+fn cta_button_when(
+    enabled: bool,
+    key: &'static str,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let label = label.into();
     div()
         .id(SharedString::from(format!("onboarding-cta-{key}")))
@@ -776,11 +817,18 @@ fn cta_button(
             Role::Button,
             label.clone(),
         )
-        .on_click(on_click)
+        .map(|d| {
+            if enabled {
+                d.on_click(on_click)
+            } else {
+                d.probe_disabled(true)
+            }
+        })
         .child(
             Button::new(SharedString::from(format!("onboarding-btn-{key}")))
                 .role(RoleOverride::Presentational)
                 .ghost()
+                .disabled(!enabled)
                 .child(crate::theme::button_label(label))
                 .tab_stop(false),
         )
@@ -921,7 +969,12 @@ fn credential_row(
                 .rounded_md()
                 .bg(theme.muted.opacity(0.5))
                 .child(
+                    // Read, but not probed: the registry keeps every value.
                     div()
+                        .id(SharedString::from(format!("onboarding-value-{key}")))
+                        .role(Role::Label)
+                        .aria_label(label.clone())
+                        .aria_value(value.clone())
                         .flex_1()
                         .min_w_0()
                         .font_family("Menlo")
@@ -977,6 +1030,19 @@ fn labeled_input(
                         .py(crate::theme::INPUT_PY),
                 ),
         )
+}
+
+/// A line that says how something stands, announced when it changes.
+fn status_line(key: &'static str, message: SharedString, color: Hsla) -> impl IntoElement {
+    div()
+        .id(SharedString::from(format!("onboarding-status-{key}")))
+        .probe(
+            format!("onboarding/status/{key}"),
+            Role::Status,
+            message.clone(),
+        )
+        .text_color(color)
+        .child(message)
 }
 
 /// A danger-colored inline error line. `key` scopes the a11y/driver name so

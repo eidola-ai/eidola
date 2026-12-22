@@ -7,7 +7,7 @@ proxy-serve-name = 通过 Eidola 处理本地请求
 
 proxy-listening = 正在监听 { $address }
 proxy-stopped = 未监听
-proxy-listen-failed = 无法监听该地址 —— { $reason }
+proxy-listen-failed = 无法监听该地址 —— “{ $reason }”
 
 proxy-exposed-warning = 该地址可从你的网络访问，而代理尚未加密。经由它传输的一切 —— 你的提示词与回答 —— 都是明文。
 
@@ -61,7 +61,7 @@ proxy-error-not-an-address = { $value } 不是 IP 地址。代理监听的是地
 proxy-error-no-port = 代理需要一个端口。端口 0 会随便占用一个空闲端口，那不是能告诉工具的地址。
 proxy-error-not-a-port = { $value } 不是端口。端口是 1 到 65535 之间的整数。
 proxy-error-key-needs-name = 密钥需要一个名称，以便你日后分辨是哪个工具持有它。
-proxy-error-cannot-listen = 无法在 { $address } 上监听 —— { $reason }
-proxy-error-stopped-accepting = 代理已停止接受连接 —— { $reason }
+proxy-error-cannot-listen = 无法在 { $address } 上监听 —— “{ $reason }”
+proxy-error-stopped-accepting = 代理已停止接受连接 —— “{ $reason }”
 proxy-error-about = { $subject }：{ $message }
 proxy-error-dismiss-name = 关闭关于“{ $subject }”的消息

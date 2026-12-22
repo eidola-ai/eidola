@@ -98,7 +98,7 @@ onboarding-copy = 复制
 onboarding-copy-label = 复制{ $label }
 onboarding-new-account-note = 它只用于添加和消耗额度。账户密钥一旦丢失便无法找回，你将需要创建一个新账户。
 onboarding-cta-saved = 我已经保存好了。
-onboarding-create-not-saved = 你的账户已创建，但无法保存在这里（{ $reason }）。这是其密钥的唯一副本：请立即复制两项，问题解决后通过“我已经有账户了。”关联它们。
+onboarding-create-not-saved = 你的账户已创建，但无法保存在这里（“{ $reason }”）。这是其密钥的唯一副本：请立即复制两项，问题解决后通过“我已经有账户了。”关联它们。
 onboarding-create-recovery-file = 另有一份副本已保存到 { $path }。账户关联后，请删除该文件。
 
 onboarding-cta-verify = 查询账户余额。
@@ -110,9 +110,12 @@ onboarding-cta-existing-purchase = 我想购买更多额度。
 onboarding-cta-existing-done = 这样就可以了。
 
 onboarding-purchase-checkout-note = 结账会在你的浏览器中打开；额度将充入此账户。
-onboarding-purchase-subscribed-note = 此账户已有订阅——请在 Settings ▸ Account 中管理。你仍然可以在这里添加一次性额度。
+onboarding-purchase-subscribed-note = 此账户已有订阅——请在 设置 ▸ 账户 中管理。你仍然可以在这里添加一次性额度。
 onboarding-purchase-loading = 正在加载方案…
 onboarding-purchase-none-topups = 目前没有可用的一次性充值。
 onboarding-purchase-none-plans = 目前没有可用的方案。
 onboarding-checkout-stale-mint = 准备期间账户发生了变更，因此没有打开任何页面。请重试。
 onboarding-cta-purchase-later = 我稍后再购买额度。
+
+onboarding-step = 第 { $number } 步：{ $title }
+onboarding-link-unlinkability = 隐私保证：不可关联性

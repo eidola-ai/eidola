@@ -53,6 +53,7 @@ use std::time::{Duration, Instant};
 
 use eidola_app_core::error::AppError;
 use eidola_app_core::{CheckoutMint, SubscriptionState, TermsDocument};
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement,
     IntoElement, IsZero, ParentElement, Pixels, Render, ScrollHandle, SharedString,
@@ -68,6 +69,7 @@ use gpui_markdown_editor::MarkdownEditorState;
 
 use crate::actions::CloseWindow;
 use crate::plans;
+use crate::probe::Probe as _;
 use crate::space_view::TITLE_BAR_RESERVE;
 use crate::space_view::nav::{ease_out_cubic, proximity_snap_target, snap_duration};
 use crate::stores::Stores;
@@ -224,6 +226,9 @@ pub struct OnboardingView {
     checkout_task: Option<Task<()>>,
 
     // -- Scroll + snap -----------------------------------------------------
+    /// Each revealed slide's own focus, taken when the reader is brought to
+    /// it, so a screen reader reads the new slide and Tab starts within it.
+    slide_focus: std::collections::HashMap<Slide, FocusHandle>,
     page_scroll: ScrollHandle,
     /// The in-flight decaying glide to a slide boundary — our *own* momentum
     /// curve (an ease-out from the release position), started at finger-lift or
@@ -242,7 +247,7 @@ pub struct OnboardingView {
     /// The last finger-drag step (px) — the release velocity for the flick
     /// decision at lift.
     last_dy: Pixels,
-    /// A slide index to animate-scroll to on the next render (set when a slide
+    /// A slide index to bring the reader to on the next render (set when a slide
     /// is revealed; consumed in render where `window` is available).
     pending_scroll: Option<usize>,
 }
@@ -270,7 +275,8 @@ impl OnboardingView {
             cx.observe(&stores.config, |_, _, cx| cx.notify()),
         ];
 
-        window.focus(&focus_handle, cx);
+        let first = cx.focus_handle();
+        window.focus(&first, cx);
 
         Self {
             stores,
@@ -292,6 +298,7 @@ impl OnboardingView {
             checkout_pending: None,
             checkout_error: None,
             checkout_task: None,
+            slide_focus: [(Slide::Pause, first)].into(),
             page_scroll: ScrollHandle::new(),
             snap: None,
             owning: false,
@@ -317,7 +324,20 @@ impl OnboardingView {
     /// Public so behavior tests can drive the same path the arrow's click takes.
     #[doc(hidden)]
     pub fn scroll_to_slide(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.go_to(index, window, cx);
+    }
+
+    /// Bring the reader to a slide: the page glides to it and the keyboard goes
+    /// with it.
+    fn go_to(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.glide_to_index(index, window, cx);
+        if let Some(slide) = self.revealed.get(index) {
+            let focus = self
+                .slide_focus
+                .entry(*slide)
+                .or_insert_with(|| cx.focus_handle());
+            window.focus(focus, cx);
+        }
     }
 
     /// The resting offset the current glide lands on (test seam for the snap).
@@ -515,7 +535,7 @@ impl OnboardingView {
         self.owning = true;
         self.pinned_y = Some(to_y);
         let dist = (to_y - from_y).abs();
-        if dist < 0.5 {
+        if dist < 0.5 || cx.reduce_motion() {
             let off = self.page_scroll.offset();
             self.page_scroll.set_offset(point(off.x, px(to_y)));
             self.snap = None;
@@ -852,11 +872,6 @@ impl OnboardingView {
         Some((state.account_id.clone()?, state.account_secret.clone()?))
     }
 
-    /// The Account pane's guard, on the slide that makes the same money
-    /// decision (`AccountView::mint_is_current` carries the reasoning): the
-    /// mint says which credentials it signed with, and that is compared
-    /// against a fingerprint of the config read fresh here, past the
-    /// `ConfigStore` cache.
     /// Mint, refresh and prune the revealed slides' prose editors.
     ///
     /// **The body is pushed on every frame, never seeded once.** A slide's text
@@ -911,6 +926,11 @@ impl OnboardingView {
         secret_input.update(cx, |s, cx| s.set_placeholder(fresh.1, window, cx));
     }
 
+    /// The Account pane's guard, on the slide that makes the same money
+    /// decision (`AccountView::mint_is_current` carries the reasoning): the
+    /// mint says which credentials it signed with, and that is compared
+    /// against a fingerprint of the config read fresh here, past the
+    /// `ConfigStore` cache.
     fn mint_is_current(&self, minted_for: &str, cx: &App) -> bool {
         let fallback = self.cached_credentials(cx);
         self.stores.account.read(cx).mint_is_current(
@@ -940,30 +960,40 @@ impl Render for OnboardingView {
         // Kick off the animate-scroll to a freshly-revealed slide now that we
         // have `window` (the reveal itself just recorded the target index).
         if let Some(idx) = self.pending_scroll.take() {
-            self.glide_to_index(idx, window, cx);
+            self.go_to(idx, window, cx);
         }
 
         let revealed = self.revealed.clone();
         let slides = revealed.into_iter().enumerate().map(|(idx, slide)| {
             let inner = self.render_slide(slide, cx);
+            let step = crate::i18n::msg::onboarding_step(
+                cx,
+                (idx + 1) as i64,
+                slides::slide_title(slide, cx),
+            );
+            let region = div()
+                .id(("onboarding-slide", idx))
+                .when_some(self.slide_focus.get(&slide), |el, focus| {
+                    el.track_focus(focus)
+                })
+                .probe(format!("onboarding/slide/{idx}"), gpui::Role::Region, step)
+                .relative()
+                .w_full()
+                .flex_none();
             // Every slide past the first carries a visible up-chevron "back"
             // affordance (a discoverable alternative to the scroll-back
             // gesture) that glides to the previous slide. Flow sequencing —
             // forward *and* back — lives with the parent, so the back wiring
             // is here rather than on the stateless slide components.
             if idx == 0 {
-                inner
+                region.child(inner)
             } else {
                 let on_back: slides::OnClick = Box::new(cx.listener(move |this, _, window, cx| {
-                    this.glide_to_index(idx - 1, window, cx);
+                    this.go_to(idx - 1, window, cx);
                 }));
-                div()
-                    .relative()
-                    .w_full()
-                    .flex_none()
+                region
                     .child(inner)
                     .child(slides::back_button(idx, on_back, cx))
-                    .into_any_element()
             }
         });
 

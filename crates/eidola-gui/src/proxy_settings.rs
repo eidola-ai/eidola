@@ -22,9 +22,8 @@
 //!    stored, so the pane cannot show a key again and says so where the key
 //!    appears rather than in a note nobody reads afterwards.
 //!
-//! The pane's *nav* label is an English literal beside the others (the nav
-//! row's probe name derives from it, and a probe name is a stable selector that
-//! must never localize); everything the pane itself says is Fluent.
+//! Everything the pane says is Fluent; its name is with the other panes' in
+//! `menus.ftl`.
 
 use eidola_app_core::BackendInfo;
 use eidola_app_core::error::AppError;
@@ -36,13 +35,13 @@ use gpui::{
     IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
     div, prelude::FluentBuilder, px,
 };
+use gpui_component::h_flex;
 use gpui_component::{
     ActiveTheme, Sizable, StyledExt,
     input::{Input, InputState},
     switch::Switch,
     v_flex,
 };
-use gpui_component::{h_flex, label::Label};
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -51,7 +50,7 @@ use std::net::SocketAddr;
 use crate::error_copy;
 use crate::i18n::msg;
 use crate::participants::{ghost_button, ghost_button_labeled, load_error_panel};
-use crate::probe::Probe as _;
+use crate::probe::{Probe as _, readable};
 use crate::stores::proxy::{ListenFailure, ProxyOp};
 use crate::stores::{BackendsStore, ProxyStore, Stores};
 
@@ -471,7 +470,11 @@ impl Render for ProxySettingsView {
             .track_focus(&self.focus_handle)
             // A handback target must carry a role, or the adapter has no node
             // to report focus on (`settings/backends/pane`'s rule).
-            .probe("settings/proxy/pane", gpui::Role::Region, "Proxy")
+            .probe(
+                "settings/proxy/pane",
+                gpui::Role::Region,
+                msg::settings_proxy(cx),
+            )
             .px_6()
             .py_5()
             .gap_4()
@@ -522,7 +525,7 @@ impl Render for ProxySettingsView {
                 .max_w(px(520.))
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(msg::proxy_lead(cx)),
+                .child(readable(msg::proxy_lead(cx))),
         );
 
         // --- 1. The switch, and where a tool should point -------------------
@@ -617,7 +620,7 @@ impl Render for ProxySettingsView {
                 .max_w(px(520.))
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::proxy_backends_note(cx)),
+                .child(readable(msg::proxy_backends_note(cx))),
         );
         // Four readings, the key cell's own. "No backends are configured" is
         // the worst of them to be wrong about here: it describes the reader's
@@ -715,7 +718,7 @@ impl Render for ProxySettingsView {
                     .max_w(px(520.))
                     .text_xs()
                     .text_color(theme.muted_foreground.opacity(0.8))
-                    .child(msg::proxy_exposure_note(cx)),
+                    .child(readable(msg::proxy_exposure_note(cx))),
             ),
         );
         if let Some(band) = self.refusal_band(
@@ -734,7 +737,7 @@ impl Render for ProxySettingsView {
                 .max_w(px(520.))
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::proxy_keys_note(cx)),
+                .child(readable(msg::proxy_keys_note(cx))),
         );
         col = col.child(
             div()
@@ -880,7 +883,7 @@ impl Render for ProxySettingsView {
                         .flex_none()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(reason)
+                        .child(readable(reason))
                         .into_any_element()
                 }),
         );
@@ -1280,10 +1283,11 @@ impl ProxySettingsView {
             // it too — so the banner is the subtree the handback asks about.
             .track_focus(&self.slot(MINTED_SLOT, cx))
             // The key is what this surface is for, so it is the node's value —
-            // a reader who cannot see it must still be able to hear it.
+            // a reader who cannot see it must still be able to hear it. It is
+            // not announced: only the note is, so no key is spoken unasked.
             .probe_value(
                 "settings/proxy/keys/minted",
-                gpui::Role::Alert,
+                gpui::Role::Group,
                 SharedString::from(label.to_string()),
                 key.clone(),
             )
@@ -1293,7 +1297,17 @@ impl ProxySettingsView {
             .py_2()
             .rounded_md()
             .bg(theme.accent.opacity(0.10))
-            .child(Label::new(msg::proxy_key_minted(cx)).text_xs())
+            .child(
+                div()
+                    .id("proxy-key-minted-note")
+                    .probe(
+                        "settings/proxy/keys/minted/note",
+                        gpui::Role::Status,
+                        msg::proxy_key_minted(cx),
+                    )
+                    .text_xs()
+                    .child(msg::proxy_key_minted(cx)),
+            )
             .child(
                 div()
                     .font_family("Menlo")
@@ -1370,7 +1384,7 @@ fn section_header(label: SharedString, cx: &App) -> impl IntoElement {
         .text_color(theme.muted_foreground)
         .text_sm()
         .font_medium()
-        .child(label)
+        .child(readable(label))
 }
 
 fn field_row<C: IntoElement>(label: SharedString, cx: &App, child: C) -> impl IntoElement {

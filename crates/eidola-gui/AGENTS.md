@@ -40,7 +40,7 @@ Native gpui client. Read root `AGENTS.md`, `crates/eidola-app-core/AGENTS.md`, a
 ## macOS UX & `.app` bundling
 
 - **Init order (`src/lib.rs`):** `gpui_component::init` → `install_keybindings` → `install_menus` (`set_menus` snapshots shortcuts; binding after `init` lets `secondary-f` beat `Input`'s `cmd-f`).
-- Use `secondary_key_binding`, keep a literal `"Window"` menu (`setWindowsMenu_`), `cx.defer` `Minimize`/`Zoom`, and register `CloseWindow` per-view.
+- Use `secondary_key_binding`, keep `WINDOW_MENU_INDEX` on the Window menu (`setWindowsMenu:` takes it by position; gpui only knows the English name), `cx.defer` `Minimize`/`Zoom`, and register `CloseWindow` per-view.
 - **`.app` bundle required:** Bare `cargo run -p eidola-gui` breaks shortcuts with no key window. Use `just build gui` / `just run gui` (`scripts/package-gui-app.sh`; `Contents/MacOS/` bundles `Eidola`, `eidola-cli`, `llama-server`; `ai.eidola.app.macos`).
 
 ## Linux Wayland-only CSD (`src/chrome.rs`)

@@ -234,6 +234,26 @@ pub fn tab_stops_suppressed() -> bool {
     COVERED.with(|c| c.get())
 }
 
+/// Where a key moves the cursor of a vertical set of `len` items that is one
+/// tab stop: a menu, or a column of tabs. Up and Down wrap around, Home and End
+/// go to the ends. `None` for any other key, and for one held with a modifier.
+///
+/// The set gives each item a [`gpui::FocusHandle`] of its own and leaves the
+/// tab stop on the item the cursor is at, so the focused item, its ring and what
+/// assistive technology reports are one thing.
+pub fn roving_target(keystroke: &gpui::Keystroke, current: usize, len: usize) -> Option<usize> {
+    if len == 0 || keystroke.modifiers.modified() {
+        return None;
+    }
+    match keystroke.key.as_str() {
+        "down" => Some((current + 1) % len),
+        "up" => Some((current + len - 1) % len),
+        "home" => Some(0),
+        "end" => Some(len - 1),
+        _ => None,
+    }
+}
+
 /// **A surface that covers the window takes the tab order with it.**
 ///
 /// gpui builds the frame's tab order from what *painted*, and painting on top

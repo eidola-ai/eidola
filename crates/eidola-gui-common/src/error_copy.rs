@@ -4,7 +4,7 @@
 //! `eidola-app-core` is locale-free: it reports a typed error, a store holds
 //! that error, and this module chooses the sentence **at render**, so a
 //! language change repaints a failure already on screen. A pane calls
-//! [`text`]; one that already names a [`Voice`] calls [`text_as`].
+//! [`text`].
 //!
 //! **Every variant is matched by name**, and so is every refusal nested in
 //! one, so a failure added to app-core does not compile here until it has
@@ -23,7 +23,7 @@ use eidola_app_core::subspaces::SpawnRefusal;
 use gpui::{App, SharedString};
 
 use crate::i18n::msg_in;
-use crate::network_copy::{self, Voice};
+use crate::network_copy;
 use crate::stores::spaces::{SpaceRefusal, is_discarded};
 
 /// An error's words, in two parts.
@@ -55,12 +55,7 @@ impl ErrorCopy {
 /// The error in the reader's active language: the sentence, then any detail in
 /// quotation marks.
 pub fn text(error: &AppError, cx: &App) -> SharedString {
-    text_as(error, Voice::Active, cx)
-}
-
-/// [`text`], for a surface that names its [`Voice`].
-pub fn text_as(error: &AppError, voice: Voice, cx: &App) -> SharedString {
-    text_in(error, voice.tag(cx))
+    text_in(error, crate::i18n::active_locale(cx))
 }
 
 /// [`text`] in a named locale, for a surface raised before there is an [`App`].

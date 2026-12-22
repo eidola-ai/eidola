@@ -6,9 +6,8 @@
 # missing from another locale falls back to English at runtime; a message that
 # exists only in another locale is a build error.
 #
-# The pane's *nav* label is deliberately not here: it is an English literal
-# beside the other six, and it is also what the nav row's probe name derives
-# from — and a probe name is a stable selector that must never localize.
+# The pane's own name is `settings-general`, with the other sections' names in
+# menus.ftl.
 
 ## Appearance — the circadian theme's axes.
 
@@ -47,9 +46,8 @@ general-text-size-smaller-name = Smaller text, currently { $percent }
 general-text-size-larger-name = Larger text, currently { $percent }
 general-text-size-reset = Reset
 general-text-size-reset-name = Reset text size to 100%
-# TRANSLATORS: the menu bar is still English as a whole, so "View", "Actual
-# Size", "Zoom In" and "Zoom Out" stay as written until the menus localize
-# with it — otherwise this sentence points at labels the reader cannot find.
+# TRANSLATORS: "View", "Actual Size", "Zoom In" and "Zoom Out" are menu items:
+# use the words menus.ftl gives them.
 general-text-size-note = Scales all text. Also on the View menu — Actual Size, Zoom In, Zoom Out.
 
 ## Startup — the opt-in login item (src/login_item.rs).
@@ -85,7 +83,8 @@ general-cli-occupied-file = { $path } is already a file Eidola didn't put there,
 general-cli-occupied-directory = { $path } is a folder, so Eidola won't put a command there. If you no longer want it, move or delete it yourself, then install.
 general-cli-occupied-link = { $path } is a link to { $target }, which isn't Eidola, so Eidola won't replace it. If you no longer want it, move or delete it yourself, then install.
 general-cli-occupied-other = { $path } is already something Eidola didn't put there, so Eidola won't replace it.
-general-cli-unreadable = Couldn't check { $path } — { $reason }
+# $reason is what the operating system said, in its own words.
+general-cli-unreadable = Couldn't check { $path } — “{ $reason }”
 general-cli-not-bundled = Available only when Eidola runs as an installed app.
 general-cli-translocated = macOS is running this copy of Eidola from a temporary location, and a link to it would stop working. Move Eidola into your Applications folder, open it from there, then install.
 general-cli-missing = This copy of Eidola has no command-line tool inside it.
@@ -101,7 +100,26 @@ general-cli-installing = Installing…
 general-cli-waiting = Waiting for an administrator's password…
 # After the password prompt was dismissed.
 general-cli-declined = Nothing was changed. To install it yourself, run this in Terminal:
-general-cli-failed = Couldn't install the command — { $reason }
+# $reason is what the operating system said, in its own words.
+general-cli-failed = Couldn't install the command — “{ $reason }”
 general-cli-manual = To install it yourself, run this in Terminal:
 general-cli-copy = Copy
 general-cli-copy-name = Copy the install command
+
+## Language — which of the shipped languages the app is in.
+
+general-language = Language
+
+# The choice that uses whatever language the computer is set to.
+general-language-system = Follow the system
+
+# The name of the language this file is in, in that language. It is shown as it is
+# to every reader, so somebody who cannot read the current one can find theirs.
+general-language-name = English
+
+# $choice is one of the choices above.
+general-language-choice = Language: { $choice }
+general-language-note = Changes the app's own words, at once. What you and the models write stays as it is.
+
+# The install stopped without an answer.
+general-cli-interrupted = Couldn't install the command — the install was interrupted.
