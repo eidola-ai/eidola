@@ -535,6 +535,197 @@ fn every_message_is_translated_or_marked_as_deliberately_not() {
     );
 }
 
+/// How each locale is written, in both apps' files: French punctuation and
+/// apostrophes, the polite form in French and the familiar one in Chinese, and
+/// one Chinese script per locale.
+#[test]
+fn every_shipped_translation_keeps_its_locales_style() {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut faults = Vec::new();
+    for app in ["eidola-gui-common", "eidola-mobile"] {
+        for tag in ["fr", "zh-Hans", "zh-Hant"] {
+            let dir = crates.join(app).join("locales").join(tag);
+            let mut files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "ftl"))
+                .collect();
+            files.sort();
+            assert!(!files.is_empty(), "{} has no messages", dir.display());
+            for file in files {
+                let source = std::fs::read_to_string(&file).unwrap();
+                let name = file.file_name().unwrap().to_string_lossy();
+                for (line, text, fault) in style_faults(tag, &source) {
+                    faults.push(format!(
+                        "crates/{app}/locales/{tag}/{name}:{line}: {fault}: {text}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(faults.is_empty(), "\n{}", faults.join("\n"));
+}
+
+#[test]
+fn a_style_fault_is_found_in_displayed_text_only() {
+    let faults = |tag: &str, source: &str| -> Vec<(usize, String)> {
+        style_faults(tag, source)
+            .into_iter()
+            .map(|(line, _, fault)| (line, fault))
+            .collect()
+    };
+    for bad in [
+        "a = L'app",
+        "a = Oui : non",
+        "a = { $name } : non",
+        "a = Oui ; non",
+        "a = Oui !",
+        "a = Oui ?",
+        "a = 5 %",
+        "a = « oui\u{a0}»",
+        "a = «\u{a0}oui »",
+        "a = Tu peux",
+        "a = Je t’écris",
+        "a = Ouvre ton compte",
+    ] {
+        assert_eq!(faults("fr", bad).len(), 1, "{bad}");
+    }
+    assert_eq!(
+        faults(
+            "fr",
+            "# l'app\na =\n    { $n ->\n        [one] un\n       *[other] d'eux\n    } : fin\n"
+        )
+        .iter()
+        .map(|(line, _)| *line)
+        .collect::<Vec<_>>(),
+        [5, 6]
+    );
+    for good in [
+        "# Tu n'as rien : « ! »",
+        "a = L’app\u{a0}: «\u{a0}{ $x }\u{a0}»\u{a0}; répond-il\u{a0}? A-t-il fini\u{a0}!",
+        "a = Lancez `it's : ton`, voir https://a.example/l'app?x",
+        "a = Voir [le guide]({ $url }) à 10:30, hôte:port",
+        "a = { $n ->\n    [one] une\n   *[other] des\n}",
+    ] {
+        assert_eq!(faults("fr", good), [], "{good}");
+    }
+    for (tag, bad) in [
+        ("zh-Hans", "a = 您好"),
+        ("zh-Hant", "a = 您好"),
+        ("zh-Hans", "a = 開始"),
+        ("zh-Hant", "a = 开始"),
+    ] {
+        assert_eq!(faults(tag, bad).len(), 1, "{tag}: {bad}");
+    }
+    assert_eq!(faults("zh-Hans", "# 開始\na = 开始"), []);
+    assert_eq!(faults("zh-Hant", "# 开始\na = 開始"), []);
+}
+
+/// Common characters written differently in the two Chinese scripts, each
+/// simplified form followed by its traditional one. A form the other script
+/// also uses (后, 里, 台, 著) is left out.
+const SCRIPT_PAIRS: &str = "个個们們这這说說时時会會来來对對为為过過还還没沒开開关關设設备備账帳户戶\
+    选選择擇网網络絡错錯误誤请請问問题題认認证證书書签簽项項务務动動态態运運连連传傳输輸载載读讀\
+    写寫将將应應该該当當经經给給让讓与與无無从從两兩长長间間门門见見现現实實点點额額费費购購买買\
+    级級线線组組终終结結统統维維语語话話词詞详詳试試计計订訂记記许許论論评評识識调調谁誰变變单單\
+    价價仅僅优優众眾体體余餘决決则則刚剛创創删刪历歷双雙启啟员員响響场場声聲处處复複够夠头頭学學\
+    审審层層属屬带帶库庫废廢异異归歸录錄强強总總执執扩擴护護报報损損换換据據数數断斷旧舊显顯暂暫\
+    术術机機权權条條标標样樣检檢测測浏瀏状狀独獨环環画畫确確码碼离離种種称稱笔筆类類紧緊约約细細\
+    绑綁绝絕继繼续續缓緩编編缩縮节節获獲补補装裝规規视視览覽触觸译譯败敗质質贴貼转轉轮輪较較边邊\
+    达達迁遷远遠适適释釋钟鐘钥鑰链鏈锁鎖键鍵闭閉阅閱随隨隐隱难難静靜页頁顶頂须須预預频頻颜顏验驗";
+
+/// Every style fault in one locale file: its line, the line's text, and what is
+/// wrong with it.
+fn style_faults(tag: &str, source: &str) -> Vec<(usize, String, String)> {
+    let mut faults = Vec::new();
+    for (index, line) in source.lines().enumerate() {
+        let text = displayed_text(line);
+        let mut fault = |what: String| faults.push((index + 1, line.trim().to_string(), what));
+        if tag == "fr" {
+            if text.contains('\'') {
+                fault("straight apostrophe".into());
+            }
+            if [":", ";", "!", "?", "%", "»"]
+                .iter()
+                .any(|mark| text.contains(&format!(" {mark}")) || text.starts_with(mark))
+            {
+                fault("no no-break space before the punctuation".into());
+            }
+            if text.contains("« ") || text.ends_with('«') {
+                fault("no no-break space after «".into());
+            }
+            // "A-t-il" is one word here, and "t’" keeps its apostrophe.
+            let lower = text.to_lowercase();
+            let familiar = lower
+                .split(|c: char| !c.is_alphabetic() && c != '-' && c != '’')
+                .find(|word| {
+                    word.starts_with("t’")
+                        || word
+                            .split(['-', '’'])
+                            .any(|w| ["tu", "te", "toi", "ton", "ta", "tes"].contains(&w))
+                });
+            if let Some(word) = familiar {
+                fault(format!("\"{word}\" addresses the reader as \"tu\""));
+            }
+        } else {
+            if text.contains('您') {
+                fault("您 where the app says 你".into());
+            }
+            let foreign: String = SCRIPT_PAIRS
+                .chars()
+                .skip(usize::from(tag == "zh-Hans"))
+                .step_by(2)
+                .filter(|c| text.contains(*c))
+                .collect();
+            if !foreign.is_empty() {
+                fault(format!("{foreign} from the other script"));
+            }
+        }
+    }
+    faults
+}
+
+/// The words of one FTL line a reader sees. Comments, message ids and variant
+/// keys go; each placeable, code span and URL leaves one `□`, so the
+/// punctuation after it is still judged.
+fn displayed_text(line: &str) -> String {
+    if line.starts_with('#') {
+        return String::new();
+    }
+    // A message's id starts in the first column; its text is always indented.
+    let mut rest = match line.split_once('=') {
+        Some((_, text)) if line.starts_with(|c: char| c == '-' || c.is_ascii_alphabetic()) => text,
+        _ => line,
+    }
+    .trim();
+    let key = rest.strip_prefix('*').unwrap_or(rest);
+    if let Some((_, text)) = key.strip_prefix('[').and_then(|key| key.split_once(']'))
+        && !text.starts_with('(')
+    {
+        rest = text.trim_start();
+    }
+    let mut text = String::new();
+    while let Some(c) = rest.chars().next() {
+        let skipped = match c {
+            // A selector opens on one line and closes on a later one.
+            '{' => rest.find('}').map_or(rest.len(), |end| end + 1),
+            '}' => 1,
+            '`' => rest[1..].find('`').map_or(rest.len(), |end| end + 2),
+            _ if rest.starts_with("https://") || rest.starts_with("http://") => rest
+                .find(|c: char| c.is_whitespace() || c == ')')
+                .unwrap_or(rest.len()),
+            _ => {
+                text.push(c);
+                rest = &rest[c.len_utf8()..];
+                continue;
+            }
+        };
+        text.push('□');
+        rest = &rest[skipped..];
+    }
+    text
+}
+
 #[test]
 fn a_missing_translation_is_reported_unless_the_source_marks_it() {
     let en = parse(
