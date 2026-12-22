@@ -818,6 +818,13 @@ async fn answer(
                 .map_err(failed)?;
             ok(super::WalletSpendingResult { credentials })
         }
+        Call::WalletTimings { backend } => {
+            let timings = core
+                .wallet_funding_timings(backend_or_default(backend.as_deref()))
+                .await
+                .map_err(failed)?;
+            ok(super::WalletTimingsResult { timings })
+        }
         Call::WalletLifecycle { backend } => {
             let credentials = core
                 .wallet_lifecycle(backend_or_default(backend.as_deref()))

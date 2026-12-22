@@ -457,6 +457,10 @@ enum WalletCommand {
         #[command(subcommand)]
         command: CredentialsCommand,
     },
+    /// How requests have been paid since the app started: time queued for,
+    /// inside and waiting outside the spend gate, proving and converting.
+    /// Kept in the app's memory only
+    Timings,
 }
 
 #[derive(Subcommand)]
@@ -1651,6 +1655,12 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                         Ok(())
                     }
                 },
+                WalletCommand::Timings => {
+                    for line in timings_report(&session.wallet_funding_timings(backend).await?) {
+                        println!("{line}");
+                    }
+                    Ok(())
+                }
             }
         }
         Some(Command::Chat {
@@ -2326,6 +2336,30 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
         }) => socks_command(session, command).await,
         Some(Command::Service { .. } | Command::Serve { .. } | Command::Launch(_)) => Ok(()),
     }
+}
+
+/// What `eidola wallet timings` prints: one line per measure, then the
+/// requests waiting now and the oldest unanswered conversion's age.
+fn timings_report(timings: &eidola_app_core::FundingTimings) -> Vec<String> {
+    let line = |name: &str, t: &eidola_app_core::TimingSummary| {
+        let mean = t.total_ms.checked_div(t.count).unwrap_or(0);
+        format!(
+            "{name}: {} (mean {mean} ms, max {} ms, total {} ms)",
+            t.count, t.max_ms, t.total_ms
+        )
+    };
+    vec![
+        line("queued for the spend gate", &timings.queued),
+        line("inside the spend gate", &timings.in_gate),
+        line("waited outside for funds", &timings.waiting),
+        line("spend proofs", &timings.proof),
+        line("conversions", &timings.conversion),
+        format!("waiting now: {}", timings.waiting_now),
+        match timings.oldest_pending_issuance_ms {
+            Some(age) => format!("oldest unanswered conversion: {} s old", age / 1_000),
+            None => "oldest unanswered conversion: none".into(),
+        },
+    ]
 }
 
 /// The wallet listing's data: **one** read of the credential lifecycle.
@@ -3716,6 +3750,32 @@ mod tests {
         let missing = integrity_line(&row(LocalModelIntegrity::Missing)).unwrap();
         assert!(missing.contains("/models/m.gguf"), "{missing}");
         assert!(integrity_line(&row(LocalModelIntegrity::Unverified)).is_some());
+    }
+
+    /// The timings report names each measure with its mean, and says when no
+    /// conversion is awaiting an answer rather than printing an age of zero.
+    #[test]
+    fn the_timings_report_gives_each_measure_its_mean() {
+        let mut timings = eidola_app_core::FundingTimings {
+            waiting: eidola_app_core::TimingSummary {
+                count: 2,
+                total_ms: 300,
+                max_ms: 250,
+            },
+            oldest_pending_issuance_ms: Some(61_500),
+            ..Default::default()
+        };
+        let lines = timings_report(&timings);
+        assert!(lines.contains(
+            &"waited outside for funds: 2 (mean 150 ms, max 250 ms, total 300 ms)".to_string()
+        ));
+        assert!(lines.contains(&"spend proofs: 0 (mean 0 ms, max 0 ms, total 0 ms)".to_string()));
+        assert!(lines.contains(&"oldest unanswered conversion: 61 s old".to_string()));
+        timings.oldest_pending_issuance_ms = None;
+        assert_eq!(
+            timings_report(&timings).last().map(String::as_str),
+            Some("oldest unanswered conversion: none")
+        );
     }
 
     /// A conversion whose answer was lost leaves nothing in flight, so the

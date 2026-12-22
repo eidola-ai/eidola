@@ -6,7 +6,7 @@ use eidola_app_core::error::AppError;
 use eidola_app_core::ipc::{
     AccountCheckoutResult, AccountPricesResult, BackendModelsResult, Call, Done, ModelAddResult,
     ModelDownloadResult, ModelListResult, ModelScanResult, SpacesArchiveResult, SpacesListResult,
-    WalletLifecycleResult, WalletRecoverResult, WalletSpendingResult,
+    WalletLifecycleResult, WalletRecoverResult, WalletSpendingResult, WalletTimingsResult,
 };
 use eidola_app_core::updates::UpdateCheckSnapshot;
 use eidola_app_core::{
@@ -338,6 +338,21 @@ impl Session {
             })
             .await?;
         Ok(r.credentials)
+    }
+
+    pub async fn wallet_funding_timings(
+        &self,
+        backend: Option<&str>,
+    ) -> Result<eidola_app_core::FundingTimings, Failure> {
+        let client = self.client()?;
+        let r: WalletTimingsResult = client
+            .lock()
+            .await
+            .call(&Call::WalletTimings {
+                backend: backend.map(str::to_string),
+            })
+            .await?;
+        Ok(r.timings)
     }
 
     pub async fn recover_spending_credentials(
