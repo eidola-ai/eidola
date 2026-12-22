@@ -1602,3 +1602,208 @@ fn a_reply_is_readable_as_it_arrives_and_once_it_settles(cx: &mut TestAppContext
     );
     probe::set_probes_enabled(false);
 }
+
+/// Press Tab until the keyboard is on the element probed as `name`.
+#[track_caller]
+fn tab_to(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str) {
+    for _ in 0..60 {
+        press(cx, window, "tab");
+        draw(cx, window);
+        let tree = a11y::tree(cx, window);
+        if tree
+            .focused()
+            .is_some_and(|n| n.probe.as_deref() == Some(name))
+        {
+            return;
+        }
+    }
+    panic!("Tab never reaches {name}:\n{}", a11y::tree(cx, window));
+}
+
+/// Press and release Enter: a button answers the release.
+fn enter(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    vcx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    vcx.simulate_event(gpui::KeyUpEvent { keystroke });
+    vcx.run_until_parked();
+    draw(cx, window);
+}
+
+/// Escape from one of the ask menu's own buttons goes back to the "+".
+#[gpui::test]
+fn escape_from_an_ask_menu_button_returns_to_the_plus(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(
+        cx,
+        vec![
+            post("a1", None, None, "question"),
+            post("a2", Some("a1"), Some("Gemma"), "answer"),
+        ],
+    );
+    tab_to(cx, window, "space/band/add");
+    enter(cx, window);
+    tab_to(cx, window, "space/band/menu/ask/1");
+    press(cx, window, "escape");
+    draw(cx, window);
+    assert!(view.read_with(cx, |v, _| v.band_menu_for_test()).is_none());
+    assert_eq!(focused_probe(cx, window), "space/band/add");
+}
+
+/// A list of quoting posts opened with the pointer leaves the keyboard on the
+/// quoted post however it goes away, if the keyboard had moved into it.
+#[gpui::test]
+fn a_clicked_open_quote_list_leaves_the_keyboard_on_its_post(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view) = open_quoted(cx, 4..12);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    for way in ["escape", "choice elsewhere", "withdrawn"] {
+        let root = view.read_with(cx, |v, _| v.focus_handle());
+        cx.update_window(window, |_, window, cx| {
+            window.focus(&root, cx);
+        })
+        .unwrap();
+        draw(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.click_highlight_for_test("a1", &[0, 1], window, cx)
+            });
+        })
+        .unwrap();
+        draw(cx, window);
+        view.read_with(cx, |v, _| assert_eq!(v.tree_focus_for_test(), None));
+        tab_to(cx, window, "space/highlight/picker/0");
+        match way {
+            "escape" => press(cx, window, "escape"),
+            "choice elsewhere" => enter(cx, window),
+            _ => cx.update(|cx| {
+                space.update(cx, |s, cx| {
+                    s.seed_incoming_references_for_test("a1", Vec::new());
+                    cx.notify();
+                })
+            }),
+        }
+        cx.run_until_parked();
+        draw(cx, window);
+        cx.update_window(window, |_, window, cx| {
+            assert!(
+                view.read(cx)
+                    .highlight_picker_for_test(window, cx)
+                    .is_none(),
+                "{way}"
+            );
+        })
+        .unwrap();
+        assert_eq!(focused_probe(cx, window), "space/post/0", "{way}");
+    }
+}
+
+/// Saving or cancelling an edit from its own buttons, with a draft open too,
+/// leaves the keyboard on the post that was edited.
+#[gpui::test]
+fn an_edits_own_buttons_leave_the_keyboard_on_its_post(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    for button in ["space/post/0/save", "space/post/0/cancel"] {
+        let (window, view, _) = open(
+            cx,
+            vec![
+                post("a1", None, None, "words"),
+                post("a2", Some("a1"), Some("Gemma"), "answer"),
+            ],
+        );
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_edit("a1".into(), window, cx);
+                v.activate_draft_for_test(0, cx);
+            })
+        })
+        .unwrap();
+        draw(cx, window);
+        view.read_with(cx, |v, _| {
+            assert!(v.has_active_draft_for_test());
+            assert_eq!(v.editing_action_id_for_test().as_deref(), Some("a1"));
+        });
+        tab_to(cx, window, button);
+        enter(cx, window);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.editing_action_id_for_test(), None, "{button}");
+        });
+        assert_eq!(focused_probe(cx, window), "space/post/0", "{button}");
+    }
+}
+
+/// The list of conversations to quote into can empty under the keyboard, and
+/// what it then says is heard.
+#[gpui::test]
+fn an_emptied_destination_list_keeps_the_keyboard_and_says_so(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, stores) = open(cx, vec![post("a1", None, None, "a sentence to quote")]);
+    let elsewhere = eidola_app_core::SpaceInfo {
+        id: "other".into(),
+        title: Some("Spring tides".into()),
+        snippet: None,
+        created_at: 0,
+        last_activity_at: 0,
+        message_count: 1,
+        archived_at: None,
+        parent: None,
+    };
+    let list = |cx: &mut TestAppContext, listing: Result<Vec<_>, &str>| {
+        cx.update(|cx| {
+            stores
+                .spaces
+                .update(cx, |s, cx| s.settle_for_test(None, listing, None, cx))
+        });
+        draw(cx, window);
+        draw(cx, window);
+    };
+    list(cx, Ok(vec![elsewhere]));
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.select_in_post_for_test("a1", 2..10, cx));
+        view.update(cx, |v, cx| {
+            v.quote_elsewhere(&eidola_gui::actions::QuoteElsewhere, window, cx)
+        });
+    })
+    .unwrap();
+    draw(cx, window);
+    assert_eq!(focused_probe(cx, window), "space/quote-destination/0");
+    list(cx, Ok(Vec::new()));
+    assert_eq!(focused_probe(cx, window), "space/quote-destination");
+    let tree = a11y::tree(cx, window);
+    let line = tree.probed("space/quote-destination/empty");
+    assert_eq!(line.live(), Some("Polite"));
+    assert_eq!(
+        line.label.as_deref(),
+        Some("Conversations\nNo other conversations yet.")
+    );
+}
+
+/// Thinking that has finished no line of words has nothing to read yet.
+#[gpui::test]
+fn thinking_without_a_finished_line_is_not_an_empty_stop(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "question")]);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    cx.update(|cx| {
+        space.update(cx, |s, cx| {
+            s.push_streaming_turn_for_test(
+                Some("gemma".into()),
+                Some("a1".into()),
+                StreamingResponse {
+                    reasoning: "\n Weigh".into(),
+                    expanded: true,
+                    ..Default::default()
+                },
+                cx,
+            )
+        })
+    });
+    let tree = a11y::tree(cx, window);
+    for node in tree.root.walk() {
+        assert_ne!(node.value.as_deref(), Some(""), "{node:?}");
+    }
+}

@@ -184,22 +184,38 @@ impl SpaceView {
         cx: &mut Context<Self>,
     ) -> Option<EditingPost> {
         let editing = self.editing.take()?;
-        // Save and Cancel leave the page with it.
-        if self.affordance_row_holds_focus(window)
-            && self.tree_focus.as_ref().map(|f| &f.node_id) == Some(&editing.node_id)
-        {
-            self.release_affordance_focus(window, cx);
-        }
+        self.release_edit_focus(&editing, window, cx);
         if let Some(editor) = self.bodies.get(&editing.node_id).cloned() {
             if restore {
                 editor.update(cx, |e, cx| e.set_value(editing.original.clone(), cx));
             }
-            if editor.read(cx).focus_handle(cx).is_focused(window) {
-                window.focus(&self.focus_handle, cx);
-            }
         }
         cx.notify();
         Some(editing)
+    }
+
+    /// An edit that is over takes its editor, Save and Cancel, and its footnotes'
+    /// buttons off the page. A keyboard on one of them goes back to the post if
+    /// it came in from there, and otherwise to the view root.
+    pub(crate) fn release_edit_focus(
+        &mut self,
+        editing: &EditingPost,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.affordance_row_holds_focus(window)
+            && self.tree_focus.as_ref().map(|f| &f.node_id) == Some(&editing.node_id)
+        {
+            self.release_affordance_focus(window, cx);
+        } else if !self.post_focus.is_focused(window)
+            && (editing.row.contains_focused(window, cx)
+                || self
+                    .bodies
+                    .get(&editing.node_id)
+                    .is_some_and(|b| b.read(cx).focus_handle(cx).is_focused(window)))
+        {
+            window.focus(&self.focus_handle, cx);
+        }
     }
 }
 

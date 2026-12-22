@@ -305,6 +305,12 @@ impl SpaceView {
         .when(self.post_row_holds_focus(&node.id), |d| {
             d.track_focus(&self.post_focus)
         })
+        .when_some(
+            self.editing
+                .as_ref()
+                .filter(|e| e.node_id == node.id && !self.post_row_holds_focus(&node.id)),
+            |d, editing| d.track_focus(&editing.row),
+        )
         .relative()
         .w(page_width)
         .py(POST_PAD_Y)
@@ -954,6 +960,7 @@ impl SpaceView {
         self.editing = Some(super::EditingPost {
             action_id,
             node_id: node_id.clone(),
+            row: cx.focus_handle(),
             original,
             shared: None,
             here: false,
@@ -1011,7 +1018,9 @@ impl SpaceView {
                 });
             }
             let node_id = ed_node;
-            self.editing = None;
+            if let Some(editing) = self.editing.take() {
+                self.release_edit_focus(&editing, window, cx);
+            }
             self.leave_edit(node_id, window, cx);
         }
     }
@@ -1030,13 +1039,9 @@ impl SpaceView {
     /// draft has it — to the post that was edited for a reader working from the
     /// keyboard, so the next arrow moves from there.
     fn leave_edit(&mut self, node_id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        // A draft can be docked while the keyboard is in the edited post, or on
-        // the view root where closing the edit put it.
-        let held = self.focus_handle.is_focused(window)
-            || self
-                .bodies
-                .get(&node_id)
-                .is_some_and(|e| e.read(cx).focus_handle.is_focused(window));
+        // A draft can be docked while the keyboard was in the edited post, and
+        // `release_edit_focus` put it on the view root.
+        let held = self.focus_handle.is_focused(window);
         if window.last_input_was_keyboard() && (held || self.active_draft.is_none()) {
             self.tree_focus = Some(super::keyboard::TreeFocus {
                 node_id,
@@ -1413,8 +1418,10 @@ impl SpaceView {
                         // blocks: a value changing with every token would
                         // never be read through.
                         .when_some(
-                            streaming.reasoning.rfind('\n').map(|end| {
-                                SharedString::from(streaming.reasoning[..end].trim().to_owned())
+                            streaming.reasoning.rfind('\n').and_then(|end| {
+                                let finished = streaming.reasoning[..end].trim();
+                                (!finished.is_empty())
+                                    .then(|| SharedString::from(finished.to_owned()))
                             }),
                             |d, finished| d.role(gpui::Role::Label).aria_value(finished),
                         )
@@ -1622,9 +1629,8 @@ impl SpaceView {
                 .px_1()
                 .rounded_md()
                 .bg(theme.background.opacity(0.7))
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.band_menu = None;
-                    cx.notify();
+                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                    this.close_band_menu(window, cx);
                 }));
             let chip_fg = theme.muted_foreground;
             let chip_fg_hover = theme.foreground;

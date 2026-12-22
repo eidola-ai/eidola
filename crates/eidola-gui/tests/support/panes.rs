@@ -157,7 +157,8 @@ pub fn assert_reads(
             ]
             .into_iter()
             .flatten()
-            .any(|words| words == *sentence)
+            // A text's name and its content are one value, a line each.
+            .any(|words| words == *sentence || words.lines().any(|line| line == *sentence))
         });
         assert!(said, "{tag}: nothing says {sentence:?}:\n{tree}");
     }

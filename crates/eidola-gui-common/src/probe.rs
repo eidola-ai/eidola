@@ -165,7 +165,9 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
     ///
     /// Platforms announce a live region's label and never its value, so an
     /// `Alert` or a `Status` puts both in its label ([`announcement`]) and
-    /// carries no value of its own. The registry records what was passed here.
+    /// carries no value of its own. A `Label` is the reverse: platforms read
+    /// one or the other of its two, so both are in its value and it has no
+    /// label. The registry records what was passed here.
     ///
     /// Use it wherever the element *has* content distinct from its name: a
     /// settled post's text under a byline label, a balance figure under
@@ -271,7 +273,12 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
         derive_focus: bool,
     ) -> Self {
         let mut this = self.role(role);
-        if let Some(live) = liveness(role) {
+        if role == Role::Label {
+            // Plain text is its value alone, as `gpui::text!` is: macOS reads
+            // a label in place of the value, and Linux and Windows never read
+            // the label.
+            this = this.aria_value(announcement(&label, value.as_ref()));
+        } else if let Some(live) = liveness(role) {
             this = this
                 .aria_live(live)
                 .aria_label(announcement(&label, value.as_ref()));
@@ -332,7 +339,7 @@ pub fn liveness(role: Role) -> Option<Live> {
     }
 }
 
-/// All a live region has to say. A value that already opens with the label
+/// All a live region or a plain text has to say. A value that already opens with the label
 /// says it alone; otherwise a line break, a pause in every language, parts them.
 fn announcement(label: &SharedString, value: Option<&SharedString>) -> SharedString {
     match value {

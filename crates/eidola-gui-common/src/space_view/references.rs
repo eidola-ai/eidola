@@ -1405,16 +1405,13 @@ impl SpaceView {
             col = col.child(
                 div()
                     .id("space-quote-destination-empty")
-                    // A static readout rides its own `Label` node (the a11y
-                    // rule): three states, three sentences, and which one is
-                    // showing is the whole point of Finding C.
+                    // Three states, three sentences, each said as it comes.
                     .probe_value(
                         "space/quote-destination/empty",
-                        gpui::Role::Label,
+                        gpui::Role::Status,
                         msg::chat_quote_into_list(cx),
                         line.clone(),
                     )
-                    .aria_live(gpui::Live::Polite)
                     .px_1()
                     .py_0p5()
                     .text_xs()
@@ -2552,6 +2549,51 @@ impl SpaceView {
         cx.notify();
     }
 
+    /// Close the picker of quoting posts, and say whether it was open. A reader
+    /// who was on a row with the keyboard goes back to the quoted post; one who
+    /// already has a place in the conversation is returned to it by
+    /// [`SpaceView::sync_tree_focus`].
+    pub(crate) fn close_highlight_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(picker) = self.highlight_picker.take() else {
+            return false;
+        };
+        let held = picker.rows.iter().any(|row| row.is_focused(window));
+        if held && self.tree_focus.is_none() {
+            let anchor = SharedString::from(picker.anchor_action_id);
+            if self
+                .posts
+                .iter()
+                .any(|p| p.action_id.as_ref() == Some(&anchor))
+            {
+                self.focus_post(anchor, window, cx);
+            } else {
+                self.hand_back_focus(true, window, cx);
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// The conversations to quote into can empty while their list holds the
+    /// keyboard; the panel around it is still there.
+    pub(crate) fn sync_quote_destination_focus(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dest) = &self.quote_destination else {
+            return;
+        };
+        if dest.list_focus.is_focused(window) && self.quote_destination_cursor(cx).is_none() {
+            let focus = dest.focus.clone();
+            window.focus(&focus, cx);
+        }
+    }
+
     /// Keep the keyboard on a row of the open picker when the row it was on is
     /// gone: an edit elsewhere can withdraw a quote while the picker stands.
     pub(crate) fn sync_picker_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2599,7 +2641,8 @@ impl SpaceView {
     }
 
     /// Follow a picker row. A reader who was on it with the keyboard lands on
-    /// the post it leads to when that is in this conversation.
+    /// the post it leads to when that is in this conversation, and otherwise
+    /// stays on the quoted one.
     fn choose_picker_row(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
         let held = self
             .highlight_picker
@@ -2609,6 +2652,7 @@ impl SpaceView {
             .posts
             .iter()
             .any(|p| p.action_id.as_deref() == Some(target.as_str()));
+        self.close_highlight_picker(window, cx);
         self.navigate_to_action(target.clone(), window, cx);
         if held && here {
             self.focus_post(target.into(), window, cx);
@@ -2829,7 +2873,11 @@ impl SpaceView {
     /// good — the picker then pending forever, invisible, still owning the
     /// keyboard. Asking here is idempotent and makes "pending" true only while
     /// something is actually going to answer.
-    pub(crate) fn close_highlight_picker_if_empty(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn close_highlight_picker_if_empty(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(anchor) = self
             .highlight_picker
             .as_ref()
@@ -2844,17 +2892,15 @@ impl SpaceView {
             return;
         }
         if !self.any_choice_resolves(cx) {
-            self.highlight_picker = None;
-            cx.notify();
+            self.close_highlight_picker(window, cx);
         }
     }
 
     /// Whether any of the open picker's chosen edges is still in the index.
     ///
     /// The question the close path actually has, asked without composing a
-    /// single word: wording needs the reader's locale *and* the row's measure,
-    /// and the space observer this runs from has no window to measure in.
-    /// Whether a row exists at all is a fact about the index alone.
+    /// single word: whether a row exists at all is a fact about the index
+    /// alone.
     fn any_choice_resolves(&self, cx: &gpui::App) -> bool {
         let Some(picker) = self.highlight_picker.as_ref() else {
             return false;
@@ -2916,9 +2962,8 @@ impl SpaceView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                this.highlight_picker = None;
-                cx.notify();
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                this.close_highlight_picker(window, cx);
             }))
             .child(
                 div()

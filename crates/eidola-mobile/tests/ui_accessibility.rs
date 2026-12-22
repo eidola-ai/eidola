@@ -511,10 +511,7 @@ fn an_accounts_screens_read_whole_and_keep_its_secret(cx: &mut TestAppContext) {
     );
     let tree = phone.tree();
     let secret = tree.probed("account/secret/value");
-    assert_eq!(
-        secret.label.as_deref(),
-        Some("Secret du compte\u{a0}: masqué")
-    );
+    assert_eq!(secret.name(), Some("Secret du compte\u{a0}: masqué"));
     phone.tap("account/secret/copy");
     let copied = phone.wait_for("account/secret/copied");
     assert_eq!(
@@ -554,7 +551,10 @@ fn an_opened_conversation_says_which_it_is(cx: &mut TestAppContext) {
         assert_eq!(page.probe.as_deref(), Some("space/view"), "{tree}");
         assert!(page.is(Role::Group), "{tree}");
         assert_eq!(page.value, None, "its posts are read as posts");
-        assert_eq!(page.label, tree.probed("conversation/title").label);
+        assert_eq!(
+            page.label.as_deref(),
+            tree.probed("conversation/title").name()
+        );
         names.extend(page.label.clone());
         phone.tap("conversation/back");
         phone.wait_for("library/title");
@@ -567,7 +567,7 @@ fn an_opened_conversation_says_which_it_is(cx: &mut TestAppContext) {
     let tree = phone.tree();
     let untitled = phone.cx.update(|_, cx| msg::conversation_untitled(cx));
     for name in ["conversation/title", "space/view"] {
-        assert_eq!(tree.probed(name).label.as_deref(), Some(untitled.as_ref()));
+        assert_eq!(tree.probed(name).name(), Some(untitled.as_ref()));
     }
 }
 

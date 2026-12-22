@@ -477,6 +477,47 @@ fn the_inspectors_picker_gives_the_keyboard_back_on_escape(cx: &mut TestAppConte
     probe::set_probes_enabled(false);
 }
 
+/// A list can shrink while the keyboard is in it: a backend is removed, or its
+/// models are read again. The keyboard goes to the last option left, or to the
+/// button when none is.
+#[gpui::test]
+fn a_shrinking_model_list_keeps_the_keyboard(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    const PICKER: &str = "settings/templates/editor/router";
+    let mut held = None;
+    let (window, view) = open(cx, "en", |stores, window, cx| {
+        held = Some(stores.clone());
+        cx.new(|cx| TemplatesSettingsView::new(stores, window, cx))
+    });
+    let stores = held.expect("the view was built");
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| v.begin_edit("t-kyoto", window, cx))
+    })
+    .unwrap();
+    let focused = |cx: &mut TestAppContext| {
+        entries(cx, window);
+        a11y::tree(cx, window)
+            .focused()
+            .and_then(|n| n.probe.clone())
+    };
+    click(cx, window, PICKER);
+    press(cx, window, "end");
+    assert_eq!(
+        focused(cx).as_deref(),
+        Some("settings/templates/editor/router/option/0/1")
+    );
+    cx.update(|cx| {
+        stores
+            .models
+            .update(cx, |s, cx| s.reconcile_for_test(Vec::new(), cx))
+    });
+    assert_eq!(
+        focused(cx).as_deref(),
+        Some("settings/templates/editor/router/option/off")
+    );
+    probe::set_probes_enabled(false);
+}
+
 /// A stepper button carries the value it moves, and one that has reached its
 /// limit keeps the keyboard rather than dropping it.
 #[gpui::test]

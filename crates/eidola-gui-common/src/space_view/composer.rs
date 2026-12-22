@@ -1430,9 +1430,8 @@ impl SpaceView {
                     // `context_menu_absorbs_escape`).
                     if this.context_menu_absorbs_escape() {
                         // absorbed
-                    } else if this.band_menu.is_some() {
-                        this.band_menu = None;
-                        cx.notify();
+                    } else if this.close_band_menu(window, cx) {
+                        // closed
                     } else {
                         this.deactivate_active_draft(cx);
                         window.focus(&this.focus_handle, cx);

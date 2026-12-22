@@ -403,6 +403,9 @@ pub(crate) struct EditingPost {
     /// The tree node id keying [`SpaceView::bodies`] (the action id for
     /// persisted posts).
     pub(crate) node_id: SharedString,
+    /// The post's row while it is edited, to ask whether anything in it — the
+    /// body, Save, a footnote's button — has the keyboard.
+    pub(crate) row: FocusHandle,
     /// The pre-edit markdown, restored on Escape.
     pub(crate) original: String,
     /// The space's copy of this edit, once something is changed.
@@ -1133,9 +1136,9 @@ impl SpaceView {
             // reverse index no longer carries, which is where an invalidation
             // of that index lands (see
             // `SpaceView::close_highlight_picker_if_empty`).
-            cx.observe(&space, |this: &mut Self, _, cx| {
+            cx.observe_in(&space, window, |this: &mut Self, _, window, cx| {
                 this.rebuild(cx);
-                this.close_highlight_picker_if_empty(cx);
+                this.close_highlight_picker_if_empty(window, cx);
                 cx.notify();
             }),
             cx.subscribe_in(&space, window, Self::on_space_event),
@@ -3152,6 +3155,7 @@ impl Render for SpaceView {
         // `keyboard::sync_tree_focus`.
         self.sync_tree_focus(window, cx);
         self.sync_picker_focus(window, cx);
+        self.sync_quote_destination_focus(window, cx);
         self.sync_reasoning_focus(window, cx);
         self.ensure_affordance_slots(cx);
 
@@ -3632,14 +3636,11 @@ impl Render for SpaceView {
                     if !covered && this.close_context_menu(window, cx) {
                         return;
                     }
-                    if !covered && this.band_menu.take().is_some() {
-                        cx.notify();
+                    if !covered && this.close_band_menu(window, cx) {
                         return;
                     }
-                    // The posts quoting a passage: `sync_tree_focus` gives the
-                    // keyboard back to the post.
-                    if !covered && this.highlight_picker.take().is_some() {
-                        cx.notify();
+                    // The posts quoting a passage.
+                    if !covered && this.close_highlight_picker(window, cx) {
                         return;
                     }
                     // Then the inspector's own dropdown — the same
@@ -4523,6 +4524,19 @@ impl SpaceView {
     /// is about to stop being painted.
     fn band_holds_focus(&self, slot: usize, window: &Window, cx: &gpui::App) -> bool {
         self.band_focus[slot].contains_focused(window, cx)
+    }
+
+    /// Close a band's inline menu, and say whether one was open. The "+" it
+    /// turns back into has the keyboard if anything in the menu did.
+    pub(crate) fn close_band_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.band_menu.take().is_none() {
+            return false;
+        }
+        if self.band_menu_focus.contains_focused(window, cx) {
+            window.focus(&self.band_menu_focus, cx);
+        }
+        cx.notify();
+        true
     }
 
     /// Give the keyboard back where a closing surface's keyboard belongs — the
