@@ -1742,3 +1742,38 @@ fn seeded_sampling_survives_preemption_while_drafting() {
         );
     }
 }
+
+/// Drafting under narrow `top_k` and `min_p` filters: the mock drafter mixes the target
+/// with unfiltered noise, so it often proposes tokens the filters exclude. Verification
+/// samples each target row from the same filtered distribution undrafted decoding uses,
+/// so a seeded answer is token for token the undrafted one, drafts are both accepted and
+/// rejected, and the filters change answers relative to the same seed without them.
+#[test]
+fn drafting_under_top_k_and_min_p_reproduces_the_undrafted_answer() {
+    let mut h = Harness::new(small_spec(512), sched(true), MockConfig::default());
+    let mut rng = TestRng(13);
+    let mut cases = Vec::new();
+    for id in 0..24u64 {
+        let prompt = rng.var_tokens(3, 30, 32);
+        let (top_k, min_p) = [(2, 0.0), (0, 0.3), (3, 0.2), (1, 0.0)][id as usize % 4];
+        let p = SamplingParams::new(1.2, top_k, 1.0, min_p, 977 * id + 3).unwrap();
+        cases.push((prompt.clone(), p));
+        h.submit(request(id, prompt, p, 32, CacheScope::Private));
+    }
+    h.run();
+    let stats = h.eng.stats();
+    assert!(
+        stats.accepted > 0 && stats.accepted < stats.drafted,
+        "drafts must be both accepted and rejected: {stats:?}"
+    );
+    let mut filtered = 0;
+    for (id, (prompt, p)) in cases.iter().enumerate() {
+        let undrafted = h.expected(prompt, p, 32, &[]);
+        assert_eq!(h.outputs[&(id as u64)], undrafted, "request {id}: {p:?}");
+        let unfiltered = SamplingParams::new(1.2, 0, 1.0, 0.0, p.seed()).unwrap();
+        if h.expected(prompt, &unfiltered, 32, &[]) != undrafted {
+            filtered += 1;
+        }
+    }
+    assert!(filtered > 0, "the filters must change some answer");
+}

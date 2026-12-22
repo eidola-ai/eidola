@@ -82,6 +82,24 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub top_p: Option<f32>,
 
+    /// Top-k sampling (vLLM's and SGLang's member): an integer from -1 to
+    /// 2^32 − 1, sampling among the `top_k` most likely tokens. 0 and -1
+    /// consider every token. Without one (or `null`), the model's default
+    /// applies, as vLLM applies a model's generation config: some models'
+    /// is a top-k, so an explicit 0 differs from leaving it out. See [`TopK`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(
+        feature = "openapi",
+        schema(value_type = Option<i64>, minimum = -1, maximum = 4294967295_u64)
+    )]
+    pub top_k: Option<TopK>,
+
+    /// Min-p sampling (vLLM's and SGLang's member): from 0 to 1, keeping only
+    /// tokens at least `min_p` times as likely as the most likely one. 0, or
+    /// none given, keeps every token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_p: Option<f32>,
+
     /// The sampler's seed: an integer from 0 to 2^63 − 1. Without one, each
     /// request draws a fresh random seed. The same request with the same seed,
     /// to the same pinned model on the same executor, is answered with the
@@ -687,6 +705,86 @@ impl<'de> Deserialize<'de> for Seed {
     }
 }
 
+/// A request's `top_k`: the number of most likely tokens sampled among, 0 for
+/// every token.
+///
+/// It reads vLLM's and SGLang's member: an integer from -1 to [`MAX_TOP_K`],
+/// where both 0 and -1 consider every token (llama.cpp reads any value up to 0
+/// so too). A `top_k` at or above the vocabulary's size also keeps every token.
+/// Anything else (a fraction, a larger or more negative integer, another type)
+/// is refused with a fixed message ([`TOP_K_SHAPE`]). It serializes as the
+/// number the engine samples with, so `-1` is written as 0.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TopK(u32);
+
+/// The largest `top_k`: the engine sampler's own bound.
+pub const MAX_TOP_K: u32 = u32::MAX;
+
+/// The refusal of a `top_k` that is not one: fixed, quoting nothing.
+pub const TOP_K_SHAPE: &str =
+    "top_k must be an integer from -1 to 4294967295 (0 and -1 consider every token)";
+
+impl TopK {
+    /// Every token.
+    pub const ALL: TopK = TopK(0);
+
+    /// The `top_k` a request member reads as, if it is one.
+    pub fn from_member(value: i64) -> Option<Self> {
+        match value {
+            -1 => Some(Self::ALL),
+            v => u32::try_from(v).ok().map(Self),
+        }
+    }
+
+    /// The engine's `top_k`: 0 for every token.
+    pub fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Serialize for TopK {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u32(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for TopK {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> de::Visitor<'de> for Visitor {
+            type Value = TopK;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(TOP_K_SHAPE)
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<TopK, E> {
+                i64::try_from(v)
+                    .ok()
+                    .and_then(TopK::from_member)
+                    .ok_or_else(|| E::custom(TOP_K_SHAPE))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<TopK, E> {
+                TopK::from_member(v).ok_or_else(|| E::custom(TOP_K_SHAPE))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<TopK, E> {
+                Err(E::custom(TOP_K_SHAPE))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<TopK, E> {
+                Err(E::custom(TOP_K_SHAPE))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<TopK, E> {
+                Err(E::custom(TOP_K_SHAPE))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(self, _: A) -> Result<TopK, A::Error> {
+                Err(de::Error::custom(TOP_K_SHAPE))
+            }
+            fn visit_map<A: de::MapAccess<'de>>(self, _: A) -> Result<TopK, A::Error> {
+                Err(de::Error::custom(TOP_K_SHAPE))
+            }
+        }
+        d.deserialize_any(Visitor)
+    }
+}
+
 /// A request's `credentials` member, as it arrived: each element held to its
 /// strict shape ([`crate::spend_credentials::CredentialWire`]), its values
 /// decoded only by [`crate::spend_credentials::decode_credentials`].
@@ -923,9 +1021,10 @@ pub fn check_subset(
     if let Some(stop) = &request.stop {
         protocol::check_stop(stop.as_slice()).map_err(|e| refuse("stop", e))?;
     }
-    protocol::check_sampling(request.temperature, request.top_p).map_err(|e| {
+    protocol::check_sampling(request.temperature, request.top_p, request.min_p).map_err(|e| {
         let param = match e {
             SubsetError::TopP => "top_p",
+            SubsetError::MinP => "min_p",
             _ => "temperature",
         };
         refuse(param, e)

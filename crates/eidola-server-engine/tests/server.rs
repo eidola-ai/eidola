@@ -645,6 +645,56 @@ async fn a_seeded_answer_is_the_engines_draw_and_continues_where_it_was_cut() {
     assert!(checked > 0, "some cut must resume exactly");
 }
 
+/// `top_k` and `min_p` are the engine's: a seeded request naming them is answered with
+/// exactly the tokens the engine alone draws under those filters (the node drafting, the
+/// direct run not), and the filters change the answer relative to the model's defaults.
+/// `top_k` -1 is every token, as 0 is.
+#[tokio::test(flavor = "multi_thread")]
+async fn top_k_and_min_p_filter_the_engines_draw() {
+    const MAX: u32 = 12;
+    let node = TestNode::start(&[]).await;
+    let defaults = loaded().defaults();
+    let ask = |seed: u64, filters: Value| {
+        let mut b = continued("The answer so far", "a thought", json!(true));
+        b["temperature"] = 1.5.into();
+        b["top_p"] = 1.0.into();
+        b["seed"] = seed.into();
+        b["max_completion_tokens"] = MAX.into();
+        for (key, value) in filters.as_object().unwrap() {
+            b[key] = value.clone();
+        }
+        b
+    };
+    let prompt = continued_prompt_tokens(&ask(0, json!({})), "content");
+    let mut changed = 0;
+    for seed in [3, 1_000_003, 8_675_309] {
+        for (filters, top_k, min_p) in [
+            (json!({"top_k": 2, "min_p": 0.0}), 2, 0.0),
+            (json!({"min_p": 0.3}), defaults.top_k, 0.3),
+            (json!({"top_k": -1, "min_p": 0.05}), 0, 0.05),
+            (json!({"top_k": 0}), 0, 0.0),
+        ] {
+            let params = SamplingParams::new(1.5, top_k, 1.0, min_p, seed).unwrap();
+            let (tokens, finish) = direct(prompt.clone(), MAX, params);
+            let (expected, reason) = expected_output_in(&tokens, finish, Some("content"));
+            let (status, v) = node.chat_json(&ask(seed, filters.clone())).await;
+            assert_eq!(status, 200, "{v}");
+            let choice = &v["choices"][0];
+            assert_eq!(
+                text_of(&choice["message"], "content"),
+                expected.content,
+                "seed {seed}, {filters}"
+            );
+            assert_eq!(choice["finish_reason"], reason, "{v}");
+            let plain = SamplingParams::new(1.5, defaults.top_k, 1.0, 0.0, seed).unwrap();
+            if direct(prompt.clone(), MAX, plain).0 != tokens {
+                changed += 1;
+            }
+        }
+    }
+    assert!(changed > 0, "the filters must change some answer");
+}
+
 /// One raw HTTP/1.1 exchange with the node: the response head, and each chunk of its
 /// chunked body with the instant it was read.
 async fn raw_exchange(

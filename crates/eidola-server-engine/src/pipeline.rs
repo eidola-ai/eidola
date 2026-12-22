@@ -4,8 +4,9 @@
 //! Qwen3.8 and Qwen3.5: the model's own template; DeepSeek-V4.1 and Qwen4: the compiled-in
 //! encoder; byte-exact to the reference every way), tokenizes it (request data never as a control token), and the
 //! request becomes an engine [`Request`] with checked
-//! [`SamplingParams`] (seeded by the client's `seed`, or by a fresh random one per
-//! request, never carried to another) and a [`CacheScope`]: the client's key turned into its lineage (the
+//! [`SamplingParams`] (the client's temperature, `top_p` and `top_k` over the model's
+//! generation defaults, its `min_p` or none, seeded by the client's `seed` or by a fresh
+//! random one per request, never carried to another) and a [`CacheScope`]: the client's key turned into its lineage (the
 //! engine salt and the idle-KV key, by the per-boot HMAC) and dropped, or
 //! [`CacheScope::Private`] without one.
 //!
@@ -129,6 +130,8 @@ pub fn prepare_checked(
         max_completion_tokens,
         temperature,
         top_p,
+        top_k,
+        min_p,
         seed,
         stop,
         cache_key,
@@ -139,9 +142,9 @@ pub fn prepare_checked(
     let defaults = model.defaults();
     let sampling = SamplingParams::new(
         temperature.unwrap_or(defaults.temperature),
-        defaults.top_k,
+        top_k.unwrap_or(defaults.top_k),
         top_p.unwrap_or(defaults.top_p),
-        0.0,
+        min_p.unwrap_or(0.0),
         seed.unwrap_or_else(SamplingParams::random_seed),
     )
     .map_err(|e| ApiError::invalid(e.to_string()))?;
