@@ -228,12 +228,7 @@ pub fn recovery_notice(recovered: &Result<Vec<String>, AppError>, cx: &App) -> N
     Notification::new().with_type(kind).content(move |_, _, _| {
         div()
             .id("wallet-recovery")
-            .probe_value(
-                "settings/wallet/recovery",
-                role,
-                words.clone(),
-                words.clone(),
-            )
+            .probe("settings/wallet/recovery", role, words.clone())
             .text_sm()
             .child(words.clone())
             .into_any_element()
@@ -398,12 +393,7 @@ impl Render for WalletView {
             col = col.child(
                 div()
                     .id("wallet-error")
-                    .probe_value(
-                        "settings/wallet/error",
-                        gpui::Role::Alert,
-                        err.clone(),
-                        err.clone(),
-                    )
+                    .probe("settings/wallet/error", gpui::Role::Alert, err.clone())
                     .text_sm()
                     .text_color(theme.danger)
                     .child(err),

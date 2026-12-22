@@ -237,14 +237,13 @@ pub fn switcher(
     }
     let theme = cx.theme();
     let on_select = Rc::new(on_select);
-    let count = gateways.len();
     // The row's visible name stands beside the choices; it names their group.
     let mut chips = h_flex()
         .id(prefix)
         .probe(prefix, gpui::Role::Group, msg::gateway_switcher_label(cx))
         .flex_wrap()
         .gap_1();
-    for (idx, gateway) in gateways.into_iter().enumerate() {
+    for gateway in gateways {
         let active = gateway.id == current;
         let name = gateway.display_name.clone();
         let aria = match surface {
@@ -258,9 +257,7 @@ pub fn switcher(
                 .id(SharedString::from(format!("{prefix}/{}", gateway.id)))
                 .track_focus(&focus.tab_stop(&gateway.id, cx))
                 .probe(format!("{prefix}/{}", gateway.id), gpui::Role::Button, aria)
-                .aria_selected(active)
-                .aria_position_in_set(idx)
-                .aria_size_of_set(count)
+                .aria_toggled(active.into())
                 .cursor_pointer()
                 .px_2()
                 .py_0p5()
