@@ -5,18 +5,18 @@ error-about = { $subject }: { $message }
 
 error-not-configured = Falta algo necesario o no está configurado.
 error-driven-conversation = Esta conversación gestiona sus propios turnos, así que aquí no se acepta un mensaje que además pida una respuesta.
-error-wrong-post-kind = Eso no se puede hacer con esta publicación.
+error-wrong-post-kind = Eso no se puede hacer con este mensaje.
 error-network = Falló una solicitud de red.
 error-attestation = La atestación falló.
 error-attestation-untrusted = La atestación falló: la medición del enclave del servidor no está en tu lista trusted_measurements. Este cliente no confía en la versión del servidor que está en ejecución.
-error-attestation-certificate = La atestación falló: el certificado TLS no coincide con el enclave atestado.
+error-attestation-certificate = La atestación falló: el certificado TLS no coincide con el enclave atestiguado.
 error-no-transport = Esta versión de Eidola no tiene forma de acceder a la red.
 error-server = El servidor respondió con un error (HTTP { $code }).
 error-credential = Algo falló con una credencial del monedero.
 error-no-account = Aún no hay ninguna cuenta: crea una para empezar una conversación.
 error-insufficient-balance = No hay créditos suficientes para enviar. Añade créditos para continuar.
 error-provisioning-timeout = Los créditos no estuvieron listos a tiempo, porque una solicitud o conversión anterior no ha terminado. Vuelve a intentarlo en unos minutos.
-error-not-a-participant = Esa publicación pertenece a una conversación en la que este participante no está.
+error-not-a-participant = Ese mensaje pertenece a una conversación en la que este participante no está.
 error-database = La base de datos local dio un error.
 error-database-in-use = Otra copia de Eidola tiene abierta la base de datos local, así que esta no puede usarla.
 error-config = Hay un problema con un ajuste o un valor.
@@ -47,7 +47,7 @@ error-delegation = { $kind ->
     [capability] Esta conversación no tiene { $name }, así que no puede pasarlo a una delegada.
     [not-eligible] { $name } no es un agente compartido al que se pueda invitar a otra conversación.
     [has-left] { $name } ya no participa en esta conversación, así que no se le puede invitar a una abierta desde ella.
-    [anchor] La publicación desde la que se delega no es una de las que muestra esta conversación, así que no habría dónde informar del resultado.
+    [anchor] El mensaje desde el que se delega no es uno de los que muestra esta conversación, así que no habría dónde informar del resultado.
     [nothing-to-report-to] En esta conversación no hay nada a lo que responder, así que nunca se podría informar del trabajo delegado.
    *[other] La conversación delegada no se abrió.
 }

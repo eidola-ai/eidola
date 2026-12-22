@@ -11,9 +11,9 @@ nav-labelled = { $label }：{ $value }
 shell-refused =
     { $kind ->
         [io] 外殼無法讀取或寫入其檔案。
-        [not-found] 外殼找不到所要求的內容。
+        [not-found] 外殼找不到所請求的內容。
         [unknown] 外殼不支援此操作。
-       *[other] 外殼拒絕了要求。
+       *[other] 外殼拒絕了請求。
     }
 shell-unreachable = 包覆本應用程式的外殼沒有回應。
 shell-unreadable = 外殼給出了本應用程式無法讀取的回應。

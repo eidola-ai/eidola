@@ -6,4 +6,4 @@ component-input-copy = Copier
 component-input-paste = Coller
 component-input-select-all = Tout sélectionner
 component-input-no-guesses = Aucune suggestion
-component-input-learn-spelling = Mémoriser l'orthographe
+component-input-learn-spelling = Mémoriser l’orthographe

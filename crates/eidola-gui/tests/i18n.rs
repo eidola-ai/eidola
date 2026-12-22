@@ -325,7 +325,7 @@ fn a_translated_message_can_reference_an_untranslated_one(cx: &mut TestAppContex
         assert_eq!(msg::about_window_title(cx).as_ref(), "Acerca de Eidola");
 
         i18n::apply("fr", cx);
-        assert_eq!(msg::about_window_title(cx).as_ref(), "À propos d'Eidola");
+        assert_eq!(msg::about_window_title(cx).as_ref(), "À propos d’Eidola");
     });
 }
 

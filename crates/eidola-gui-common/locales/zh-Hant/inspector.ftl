@@ -27,21 +27,21 @@ inspector-template-default-title = 我的範本
 inspector-scope = 這些變更對誰生效
 inspector-scope-everywhere = 所有空間
 inspector-scope-here = 僅此空間
-inspector-scope-everywhere-note = 正在編輯共享的參與者 — 變更會在所有用到它的地方生效。
-inspector-scope-here-note = 僅在此空間覆寫 — 共享的參與者維持不變。
+inspector-scope-everywhere-note = 正在編輯共享的參與者——變更會在所有用到它的地方生效。
+inspector-scope-here-note = 僅在此空間覆寫——共享的參與者維持不變。
 
 inspector-share = 共享此助理…
 inspector-share-name = 跨空間共享 { $name }
-inspector-share-note = { $name } 在此空間中的角色設定會原樣保留，之後還可以加入其他空間。你可以在「設定 → 助理」中管理它。共享後無法復原。
+inspector-share-note = { $name } 在此空間中的角色設定會原樣保留，之後還可以加入其他空間。你可以在 設定 ▸ 助理 中管理它。共享後無法還原。
 inspector-share-cancel-name = 將 { $name } 留在此空間
 inspector-share-confirm = 共享
 
 inspector-invite-list = 你可以邀請的助理
 inspector-invite-empty = 你可以邀請的助理都已在此參與。
-inspector-invite-from = { $name } — 來自 { $home }
+inspector-invite-from = { $name }——來自 { $home }
 inspector-invite-note = 此授權代表什麼
 inspector-invite-shared = { $name } 將可以讀取此對話，包括其中已有的全部內容。
-inspector-invite-owned-from = { $name } 目前只在一個對話中工作，因此將它加入這裡會使其跨空間共享。它在 { $home } 中的角色設定會原樣保留。它將可以讀取此對話，包括其中已有的全部內容。共享後無法復原。
-inspector-invite-owned = { $name } 目前只在一個對話中工作，因此將它加入這裡會使其跨空間共享。它將可以讀取此對話，包括其中已有的全部內容。共享後無法復原。
+inspector-invite-owned-from = { $name } 目前只在一個對話中工作，因此將它加入這裡會使其跨空間共享。它在 { $home } 中的角色設定會原樣保留。它將可以讀取此對話，包括其中已有的全部內容。共享後無法還原。
+inspector-invite-owned = { $name } 目前只在一個對話中工作，因此將它加入這裡會使其跨空間共享。它將可以讀取此對話，包括其中已有的全部內容。共享後無法還原。
 inspector-invite-confirm-shared = 加入為觀察者
 inspector-invite-confirm-owned = 共享並加入

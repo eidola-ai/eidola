@@ -1,7 +1,7 @@
 # Temps relatifs (src/i18n/fmt.rs), français.
 
-formats-now = à l'instant
-formats-today = aujourd'hui
+formats-now = à l’instant
+formats-today = aujourd’hui
 formats-yesterday = hier
 formats-tomorrow = demain
 

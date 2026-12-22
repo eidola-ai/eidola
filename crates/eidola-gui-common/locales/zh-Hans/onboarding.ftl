@@ -48,7 +48,7 @@ onboarding-get-started-body =
 
     你需要一些额度才能运行模型。
 
-    你的账户只是一个随机标识——购买额度是唯一会触及支付方式的步骤，即便如此，[我们在结构上也无法把你的请求与它关联起来]({ $unlinkability })。
+    你的账户只是一个随机标识——购买额度是唯一会触及付款方式的步骤，即便如此，[我们在结构上也无法把你的请求与它关联起来]({ $unlinkability })。
 
 onboarding-create-account-body =
     ## 创建账户
@@ -66,7 +66,7 @@ onboarding-existing-account-body =
     请输入你的账户信息：
 
 onboarding-purchase-body =
-    ## 添加额度
+    ## 充值
 
     选择一个方案，或直接购买额度。我们使用 Stripe 处理付款。
 
@@ -78,7 +78,7 @@ onboarding-cta-pause = 好，我在听。
 onboarding-cta-understood = 我明白了。
 onboarding-cta-new-account = 我需要一个新账户。
 onboarding-cta-existing-account = 我已经有账户了。
-onboarding-cta-skip-account = 不使用账户继续——仅使用设备上的模型。
+onboarding-cta-skip-account = 不使用账户继续——仅使用设备端模型。
 
 onboarding-consent-agree = 我同意 { -fixed-terms-of-service } 和 { -fixed-privacy-policy }。
 onboarding-terms-loading = 正在检查当前文件…
@@ -96,7 +96,7 @@ onboarding-account-secret = 账户密钥
 onboarding-account-secret-placeholder = 账户密钥
 onboarding-copy = 复制
 onboarding-copy-label = 复制{ $label }
-onboarding-new-account-note = 它只用于添加和消耗额度。账户密钥一旦丢失便无法找回，你将需要创建一个新账户。
+onboarding-new-account-note = 它只用于充值和消耗额度。账户密钥一旦丢失便无法找回，你将需要创建一个新账户。
 onboarding-cta-saved = 我已经保存好了。
 onboarding-create-not-saved = 你的账户已创建，但无法保存在这里（“{ $reason }”）。这是其密钥的唯一副本：请立即复制两项，问题解决后通过“我已经有账户了。”关联它们。
 onboarding-create-recovery-file = 另有一份副本已保存到 { $path }。账户关联后，请删除该文件。
@@ -110,7 +110,7 @@ onboarding-cta-existing-purchase = 我想购买更多额度。
 onboarding-cta-existing-done = 这样就可以了。
 
 onboarding-purchase-checkout-note = 结账会在你的浏览器中打开；额度将充入此账户。
-onboarding-purchase-subscribed-note = 此账户已有订阅——请在 设置 ▸ 账户 中管理。你仍然可以在这里添加一次性额度。
+onboarding-purchase-subscribed-note = 此账户已有订阅——请在 设置 ▸ 账户 中管理。你仍然可以在这里进行一次性充值。
 onboarding-purchase-loading = 正在加载方案…
 onboarding-purchase-none-topups = 目前没有可用的一次性充值。
 onboarding-purchase-none-plans = 目前没有可用的方案。

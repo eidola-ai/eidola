@@ -27,18 +27,18 @@ inspector-template-default-title = 我的模板
 inspector-scope = 这些更改对谁生效
 inspector-scope-everywhere = 所有空间
 inspector-scope-here = 仅此空间
-inspector-scope-everywhere-note = 正在编辑共享的参与者 — 更改会在所有用到它的地方生效。
-inspector-scope-here-note = 仅在此空间覆盖 — 共享的参与者保持不变。
+inspector-scope-everywhere-note = 正在编辑共享的参与者——更改会在所有用到它的地方生效。
+inspector-scope-here-note = 仅在此空间覆盖——共享的参与者保持不变。
 
 inspector-share = 共享此助理…
 inspector-share-name = 跨空间共享 { $name }
-inspector-share-note = { $name } 在此空间中的角色设定会原样保留，之后还可以加入其他空间。你可以在“设置 → 助理”中管理它。共享后无法撤销。
+inspector-share-note = { $name } 在此空间中的角色设定会原样保留，之后还可以加入其他空间。你可以在 设置 ▸ 助理 中管理它。共享后无法撤销。
 inspector-share-cancel-name = 将 { $name } 留在此空间
 inspector-share-confirm = 共享
 
 inspector-invite-list = 你可以邀请的助理
 inspector-invite-empty = 你可以邀请的助理都已在此参与。
-inspector-invite-from = { $name } — 来自 { $home }
+inspector-invite-from = { $name }——来自 { $home }
 inspector-invite-note = 此授权意味着什么
 inspector-invite-shared = { $name } 将可以读取此对话，包括其中已有的全部内容。
 inspector-invite-owned-from = { $name } 目前只在一个对话中工作，因此将它添加到这里会使其跨空间共享。它在 { $home } 中的角色设定会原样保留。它将可以读取此对话，包括其中已有的全部内容。共享后无法撤销。

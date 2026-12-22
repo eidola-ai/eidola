@@ -1,6 +1,6 @@
 # The Record (src/record.rs), French.
 
-record-title = Registre
+record-title = Le Registre
 record-sections = Sections du Registre
 record-section-attestations = Attestations
 record-section-requests = Requêtes
@@ -12,9 +12,9 @@ record-refresh-new = Nouvelles entrées — actualiser
 record-loading = Chargement…
 record-load-more = Charger la suite…
 record-loading-more = Chargement de la suite…
-record-empty-attestations = Aucune attestation enregistrée pour l'instant.
-record-empty-requests = Aucune requête enregistrée pour l'instant.
-record-empty-spending = Rien de dépensé pour l'instant.
+record-empty-attestations = Aucune attestation enregistrée pour l’instant.
+record-empty-requests = Aucune requête enregistrée pour l’instant.
+record-empty-spending = Rien de dépensé pour l’instant.
 
 record-attestation-name = Attestation { $hash }
 record-pcr = pcr { $digest }
@@ -35,11 +35,11 @@ record-attested = attestée
 
 record-credential-state =
     { $state ->
-        [active] identifiant { $nonce } · actif
-        [spending] identifiant { $nonce } · en cours
-        [spent] identifiant { $nonce } · dépensé
-        [expired] identifiant { $nonce } · expiré
-       *[other] identifiant { $nonce } · { $state }
+        [active] identifiant de dépense { $nonce } · actif
+        [spending] identifiant de dépense { $nonce } · en cours
+        [spent] identifiant de dépense { $nonce } · dépensé
+        [expired] identifiant de dépense { $nonce } · expiré
+       *[other] identifiant de dépense { $nonce } · { $state }
     }
 record-credits =
     { $count ->
@@ -56,15 +56,15 @@ record-credits-charged =
         [one] { $credits } crédit facturé
        *[other] { $credits } crédits facturés
     }
-record-in-space = dans « { $title } »
+record-in-space = dans « { $title } »
 record-in-untitled-space = dans un espace sans titre
 
-record-detail = Détail de l'entrée
-record-detail-loading = Chargement de l'entrée
+record-detail = Détail de l’entrée
+record-detail-loading = Chargement de l’entrée
 record-back = ‹ { $section }
-record-back-name = Retour : { $section }
+record-back-name = Retour : { $section }
 
-record-field-hash = Hash
+record-field-hash = Empreinte
 record-field-pcr = Empreinte PCR
 record-field-recorded = Enregistrée
 record-field-size = Taille
@@ -74,7 +74,7 @@ record-field-transport = Transport
 record-field-status = État
 record-field-sent = Envoyée
 record-field-attestation = Attestation
-record-field-credential = Identifiant
+record-field-credential = Identifiant de dépense
 record-field-retry = Nouvelle tentative
 record-field-space = Espace
 
@@ -82,8 +82,8 @@ record-status-error = { $status } — { $error }
 record-status-no-response-error = pas de réponse — { $error }
 record-status-no-response = aucune réponse enregistrée
 record-attempt-retry = tentative { $number } — reprise de { $id }
-record-open-attestation = Ouvrir l'attestation { $hash }
-record-open-space = Ouvrir l'espace { $title }
+record-open-attestation = Ouvrir l’attestation { $hash }
+record-open-space = Ouvrir l’espace { $title }
 
 record-payload =
     { $kind ->
@@ -110,6 +110,6 @@ record-payload-copied =
         [response-body] Corps de la réponse copié
        *[document] Document copié
     }
-record-payload-none = (rien d'enregistré)
+record-payload-none = (rien d’enregistré)
 record-payload-empty = (vide)
-record-payload-capped = Les 64 premiers Kio sur { $size } sont affichés — Copier emporte toutes les données.
+record-payload-capped = Les 64 premiers Kio sur { $size } sont affichés — « Copier » copie l’intégralité des données.

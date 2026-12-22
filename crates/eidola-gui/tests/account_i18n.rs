@@ -133,7 +133,7 @@ fn the_account_page_reads_in_the_readers_language(cx: &mut TestAppContext) {
         "settings/account/pool/0",
         Role::Label,
         "额度组成 1",
-        Some("购买 — 1,000,000 点额度 · 5 天后过期"),
+        Some("购买——1,000,000 点额度 · 5 天后过期"),
     );
     assert_node(
         &zh,
@@ -198,8 +198,8 @@ fn a_reset_is_confirmed_and_kept_from_the_keyboard(cx: &mut TestAppContext) {
         &entries,
         "settings/account/reset-warning",
         Role::Alert,
-        "Cela oublie les clés du compte sur cet appareil. Le solde restant devient inaccessible ; \
-         la trace locale de ce qui a été dépensé reste dans le Registre.",
+        "Cet appareil oubliera les clés du compte. Le solde restant deviendra inaccessible\u{a0}; \
+         l’historique local de ce qui a été dépensé restera dans le Registre.",
     );
 
     // The keyboard is on the answer that keeps the account, and answering puts
@@ -451,7 +451,7 @@ fn both_pages_read_whole(cx: &mut TestAppContext) {
         "zh-Hans",
         &[
             "余额",
-            "购买 — 1,000,000 点额度 · 5 天后过期",
+            "购买——1,000,000 点额度 · 5 天后过期",
             "订阅",
             "你的订阅有效，但有一笔付款未成功。请更新付款方式以保留订阅。当前计费周期将在 12 天后结束。",
         ],

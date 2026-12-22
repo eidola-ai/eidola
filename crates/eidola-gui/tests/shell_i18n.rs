@@ -516,7 +516,7 @@ fn each_onboarding_step_takes_the_focus_and_says_which_it_is(cx: &mut TestAppCon
     let first = tree.focused().expect("the first step has the focus");
     assert_eq!(first.probe.as_deref(), Some("onboarding/slide/0"));
     let label = first.label.clone().unwrap();
-    assert!(label.starts_with("Étape 1 : "), "{label}");
+    assert!(label.starts_with("Étape 1\u{a0}: "), "{label}");
 
     let go = tree
         .named(Role::Button, &msg_in::onboarding_cta_pause("fr"))
@@ -526,7 +526,13 @@ fn each_onboarding_step_takes_the_focus_and_says_which_it_is(cx: &mut TestAppCon
     let tree = a11y::tree(cx, window);
     let second = tree.focused().expect("the next step has the focus");
     assert_eq!(second.probe.as_deref(), Some("onboarding/slide/1"));
-    assert!(second.label.as_deref().unwrap().starts_with("Étape 2 : "));
+    assert!(
+        second
+            .label
+            .as_deref()
+            .unwrap()
+            .starts_with("Étape 2\u{a0}: ")
+    );
 
     // The next stop is this step's own, not the first step's again.
     press(cx, window, "tab");
@@ -668,7 +674,7 @@ fn the_primary_menu_holds_the_keyboard_and_gives_it_back(cx: &mut TestAppContext
     assert!(is_focused(cx, window, &before));
 
     click(cx, window, "chrome/menu");
-    let tree = assert_reads(cx, window, "fr", &["Menu d'Eidola"]);
+    let tree = assert_reads(cx, window, "fr", &["Menu d’Eidola"]);
     let first = tree.focused().expect("an item has the focus").clone();
     assert!(first.is(Role::MenuItem), "{first:?}");
     assert_eq!(first.label.as_deref(), Some("Nouvel espace"));

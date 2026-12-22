@@ -21,6 +21,6 @@ space-drafts-unsaved-retry-label = Reintentar guardar tu borrador
 space-drafts-unread-retry = No se pudieron cargar tus borradores: reintentar
 space-drafts-unread-retry-label = Reintentar la carga de tus borradores
 
-startup-title-already-open = Eidola ya está abierto
+startup-title-already-open = Eidola ya está abierta
 startup-title-failed = Eidola no puede iniciarse
 startup-quit = Salir

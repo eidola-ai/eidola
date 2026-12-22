@@ -9,7 +9,7 @@ menu-library = Biblioteca…
 menu-record = Registro…
 menu-proxy = Iniciar/detener el proxy
 menu-hide = Ocultar Eidola
-menu-hide-others = Ocultar otros
+menu-hide-others = Ocultar otras apps
 menu-show-all = Mostrar todo
 menu-quit = Salir
 
@@ -42,7 +42,7 @@ menu-minimize = Minimizar
 menu-zoom = Zoom
 
 window-title-library = Biblioteca
-window-title-record = El Registro
+window-title-record = Registro
 window-title-settings = Ajustes
 window-title-updates = Actualizaciones
 

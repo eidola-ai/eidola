@@ -1,7 +1,7 @@
 # Menus, titres de fenêtre, sections des réglages, cadre de fenêtre sous Linux et
 # élément de la barre des menus sous macOS, français.
 
-menu-about = À propos d'Eidola
+menu-about = À propos d’Eidola
 menu-check-updates = Rechercher les mises à jour…
 menu-get-started = Commencer
 menu-settings = Réglages…
@@ -15,9 +15,9 @@ menu-quit = Quitter
 
 menu-space = Espace
 menu-new-space = Nouvel espace
-menu-new-space-from-template = Nouvel espace à partir d'un modèle
-menu-new-space-from = Nouvel espace à partir de « { $title } »
-menu-inspector = Afficher/masquer l'inspecteur
+menu-new-space-from-template = Nouveau depuis un modèle d’espace
+menu-new-space-from = Nouvel espace à partir de « { $title } »
+menu-inspector = Afficher/masquer l’inspecteur
 menu-close-window = Fermer la fenêtre
 
 menu-edit = Édition
@@ -50,14 +50,14 @@ settings-sections = Sections des réglages
 settings-general = Général
 settings-backends = Backends
 settings-network = Réseau
-settings-templates = Modèles d'espace
+settings-templates = Modèles d’espace
 settings-agents = Agents
 settings-proxy = Proxy
 settings-account = Compte
 settings-wallet = Portefeuille
-settings-content = Réglages : { $pane }
+settings-content = Réglages : { $pane }
 
-chrome-menu = Menu d'Eidola
+chrome-menu = Menu d’Eidola
 chrome-minimize = Réduire la fenêtre
 chrome-maximize = Agrandir la fenêtre
 chrome-restore = Rétablir la taille de la fenêtre
@@ -65,10 +65,10 @@ chrome-close = Fermer la fenêtre
 
 status-open = Ouvrir Eidola
 status-quit = Quitter Eidola
-status-engine-running = { $name } — en cours d'exécution
-status-engine-running-file-missing = { $name } — en cours d'exécution (fichier manquant)
+status-engine-running = { $name } — en cours d’exécution
+status-engine-running-file-missing = { $name } — en cours d’exécution (fichier manquant)
 status-engine-loading = { $name } — chargement…
 status-engine-loading-file-missing = { $name } — chargement… (fichier manquant)
-status-engines-none = Aucun modèle en cours d'exécution
-status-engines-checking = Vérification des moteurs sur cet appareil…
+status-engines-none = Aucun modèle en cours d’exécution
+status-engines-checking = Vérification des moteurs sur l’appareil…
 status-engines-unlisted = Impossible de lister les modèles installés

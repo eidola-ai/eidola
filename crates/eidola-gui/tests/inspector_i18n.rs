@@ -601,7 +601,7 @@ fn an_open_forms_placeholder_follows_the_language(cx: &mut TestAppContext) {
     assert_eq!(shown(cx), "Template name");
     cx.update(|cx| i18n::apply("fr", cx));
     entries(cx, window);
-    assert_eq!(shown(cx), "Nom du modèle d'espace");
+    assert_eq!(shown(cx), "Nom du modèle d’espace");
     probe::set_probes_enabled(false);
 }
 

@@ -4,13 +4,13 @@ engines-kind = Eidola 引擎
 engines-add-lead = 你自己的 Eidola 推理节点，直接连接：没有网关，没有账户，不计费。
 engines-add-url-hint = 必填：你的节点提供服务的地址。
 engines-add-token = 令牌
-engines-add-token-hint = 你的节点启动时使用的令牌。可以先留空，稍后在该引擎自己的设置里填写。它不会再次显示。
-engines-add-note = 其余的一切（用来核对它的度量值、硬件证书）都沿用此版本应用的设置，直到你在该引擎自己的设置里更改。
+engines-add-token-hint = 你的节点启动时使用的令牌。可以先留空，稍后在该引擎自己的设置中填写。它不会再次显示。
+engines-add-note = 其他一切（用于核对的度量值、硬件证书）都沿用此版本应用的设置，直到你在该引擎自己的设置中更改。
 engines-token-refused-shape = 这不是 Eidola 节点启动时使用的令牌：令牌由 16 到 1024 个可见 ASCII 字符组成。未保存任何内容。
 engines-attention-no-token = 未设置令牌
 engines-named = { $name }（你的引擎）
 
-engines-subtitle = 你自己的 Eidola 推理节点，直接连接：没有网关，没有账户，不计费。它的模型写作 <model>@{ $backend }。
+engines-subtitle = 你自己的 Eidola 推理节点，直接连接：没有网关，没有账户，不计费。它的模型以 <model>@{ $backend } 的形式指定。
 engines-disabled = 此引擎已关闭：不会向它发送任何内容。
 engines-loading = 正在加载此引擎的设置…
 engines-url = 地址
@@ -40,7 +40,7 @@ engines-model-try-again = 重试
 engines-model-check-name = 询问 { $backend } 提供哪个模型
 
 engines-refused = { $refusal ->
-        [disabled] 引擎已关闭，因此没有询问任何内容。请开启它，然后再次检查。
+        [disabled] 引擎已关闭，因此没有询问任何内容。请启用它，然后再次检查。
         [no-token] 未设置令牌，因此没有询问任何内容。请设置令牌，然后再次检查。
         [info-unreadable] 引擎没有说明它提供哪个模型。
         [unknown-weights] 引擎提供的权重（{ $hash }）此版本应用不认识，因此不会向它发送任何内容。
@@ -70,7 +70,7 @@ engines-pin-gpus = { $gpus ->
         [0] 无 GPU
        *[other] { $gpus } 个 GPU
     }
-engines-pin-not-trusted = 此版本内置 — 未受信任
+engines-pin-not-trusted = 此版本内置——未受信任
 engines-pin-copy-name = 复制 { $summary } 的完整 pin
 engines-pin-untrust-name = 取消信任度量值 { $summary }
 engines-pin-trust-name = 信任此版本的度量值 { $summary }
@@ -78,16 +78,16 @@ engines-pins-revert = 恢复为此版本内置的
 engines-pins-revert-name = 让引擎恢复使用此版本的度量值
 engines-pins-trust-new = 信任一个度量值…
 engines-pins-trust-new-name = 为此引擎信任一个你自己的度量值
-engines-pins-add-name = 要信任的度量值，以完整的 pin 表示
-engines-pins-add-hint = 以 JSON 粘贴完整的 pin：它的启动身份、机器策略以及它所证明的 GPU。它提供的模型仍必须是此版本应用认识的。
+engines-pins-add-name = 要信任的度量值，以完整固定值表示
+engines-pins-add-hint = 以 JSON 粘贴完整固定值：它的启动身份、机器策略以及它所证明的 GPU。它提供的模型仍必须是此版本应用认识的。
 engines-pins-add-submit-name = 信任此度量值
 engines-pins-add-cancel-name = 取消信任度量值
-engines-pins-refused = 该 pin 被拒绝：“{ $error }”
-engines-warning-name = { $summary } 此引擎不再按此版本应用内置的度量值核对。
+engines-pins-refused = 该固定值被拒绝：“{ $error }”
+engines-warning-name = { $summary }此引擎不再按此版本应用内置的度量值核对。
 engines-warning-body = 此引擎不再按此版本应用内置的度量值核对：由你为该部署担保，并且会接受它提供的、此版本认识的任何模型。除非你确切知道为何这样设置，否则请恢复。
 
 space-error-engine = { $refusal ->
-        [disabled] { $backend } 已关闭，因此没有向它发送任何内容。请在 设置 ▸ 后端 ▸ { $backend } 中开启。
+        [disabled] { $backend } 已关闭，因此没有向它发送任何内容。请在 设置 ▸ 后端 ▸ { $backend } 中启用。
         [no-token] { $backend } 未设置令牌，因此没有发送任何内容。请在 设置 ▸ 后端 ▸ { $backend } 中设置。
         [info-unreadable] { $backend } 没有说明它提供哪个模型，因此没有发送任何内容。请在 设置 ▸ 后端 ▸ { $backend } 中检查。
         [unknown-weights] { $backend } 提供的权重（{ $hash }）此版本应用不认识，因此没有发送任何内容。

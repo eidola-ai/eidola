@@ -43,7 +43,7 @@ record-credits-charged = 已扣除 { $credits } 點額度
 record-in-space = 在「{ $title }」中
 record-in-untitled-space = 在未命名的空間中
 
-record-detail = 項目詳細資料
+record-detail = 項目詳細資訊
 record-detail-loading = 正在載入項目
 record-back = ‹ { $section }
 record-back-name = 返回{ $section }

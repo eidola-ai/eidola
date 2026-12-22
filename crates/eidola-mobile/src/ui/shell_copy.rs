@@ -61,12 +61,12 @@ mod tests {
             i18n::apply("fr", cx);
             assert_eq!(
                 text(&refused(Code::Io, "disk full"), cx),
-                "Le shell n’a pas pu lire ou écrire ses fichiers. Détails : « disk full »"
+                "Le shell n’a pas pu lire ou écrire ses fichiers. Détails\u{a0}: «\u{a0}disk full\u{a0}»"
             );
             // No words of its own: its code stands for them.
             assert_eq!(
                 text(&refused(Code::Other("new_code".into()), ""), cx),
-                "Le shell a refusé la demande. Détails : « new_code »"
+                "Le shell a refusé la demande. Détails\u{a0}: «\u{a0}new_code\u{a0}»"
             );
             i18n::apply("zh-Hant", cx);
             let old = ShellError::Contract {

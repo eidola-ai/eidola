@@ -10,20 +10,26 @@ updates-checking = Buscando actualizaciones…
 updates-checking-note = Contactando con la lista de versiones.
 updates-none-yet = Aún no se ha completado ninguna comprobación de actualizaciones.
 updates-up-to-date = Eidola está al día.
-updates-latest-release = Última versión: v{ $version }
+updates-latest-release = Última versión publicada: v{ $version }
 updates-latest-none = Aún no hay ninguna versión marcada como la última.
 updates-last-checked = { $unit ->
    *[now] Última comprobación: ahora mismo
     [minutes] Última comprobación: hace { $count } min
     [hours] Última comprobación: hace { $count } h
-    [days] Última comprobación: hace { $count } d
+    [days] { $count ->
+        [one] Última comprobación: hace { $count } día
+       *[other] Última comprobación: hace { $count } días
+    }
 }
 updates-check-failed = No se pudo comprobar si hay actualizaciones (¿sin conexión?).
 updates-last-attempt = { $unit ->
    *[now] Último intento: ahora mismo
     [minutes] Último intento: hace { $count } min
     [hours] Último intento: hace { $count } h
-    [days] Último intento: hace { $count } d
+    [days] { $count ->
+        [one] Último intento: hace { $count } día
+       *[other] Último intento: hace { $count } días
+    }
 }
 updates-reported = «{ $detail }»
 
@@ -48,7 +54,7 @@ updates-failed-storage = La actualización no se instaló: no se pudo escribir e
 updates-failed-declined = La actualización no se instaló: instalarla requiere la contraseña de un administrador, y no se dio ninguna.
 updates-failed-no-authorizer = La actualización no se instaló: instalar un paquete requiere un administrador, y `pkexec` no está disponible para pedirlo.
 updates-failed-command = Para instalarla tú, ejecuta: { $command }
-updates-failed-not-writable = La actualización no se instaló: este usuario no puede escribir en { $directory }. Descarga { $url } y reemplaza el archivo a mano.
+updates-failed-not-writable = La actualización no se instaló: este usuario no puede escribir en { $directory }. Descarga { $url } y sustituye el archivo a mano.
 updates-failed-not-replaced = La actualización no se instaló: no se pudo poner en el lugar de esta versión.
 updates-failed-interrupted = La actualización se interrumpió antes de dar un resultado. Vuelve a comprobar si hay actualizaciones.
 updates-failed-restart = La actualización está instalada, pero Eidola no se pudo reiniciar para usarla.
@@ -56,8 +62,8 @@ updates-failed-other = La actualización no se instaló.
 
 updates-refused-translocated = macOS está ejecutando Eidola desde una ubicación temporal porque se abrió donde se descargó. Muévela a Aplicaciones y ábrela de nuevo para actualizarla.
 updates-refused-nix = Esta copia de Eidola se instaló con Nix. Actualízala desde el perfil de Nix que la instaló.
-updates-refused-mobile = La app móvil se actualiza por su propia vía, no con este instalador.
-updates-refused-unmanaged = Esta copia de Eidola es una compilación de desarrollo o un archivo descomprimido, que el actualizador no reemplaza. Descarga la versión e instálala.
+updates-refused-mobile = La app móvil se actualiza mediante su propio shell, no con este instalador.
+updates-refused-unmanaged = Esta copia de Eidola es una compilación de desarrollo o un archivo descomprimido, que el actualizador no sustituye. Descarga la versión e instálala.
 updates-refused-architecture = No se publica ninguna versión para esta arquitectura ({ $arch }).
 updates-refused-unpublished = La versión { $version } no publica nada para este tipo de instalación. Instálala a mano desde la página de la versión.
 updates-refused-other = Esta instalación no puede actualizarse sola.
@@ -65,8 +71,8 @@ updates-refused-other = Esta instalación no puede actualizarse sola.
 updates-warning = Advertencia de seguridad
 updates-unverifiable = No se pudo verificar la versión marcada como la última (v{ $version }).
 updates-unverifiable-consequence = Eidola ha bloqueado esta actualización. La versión podría no ser segura. Revisa los detalles de la verificación antes de hacer nada más.
-updates-insufficient = Actualización automática bloqueada para Eidola v{ $version }. { $summary }
-updates-insufficient-consequence = Las firmas se verificaron. Muy pocas personas suscribieron todas las afirmaciones exigidas. Eidola no puede instalar esta versión.
+updates-insufficient = Autoactualización bloqueada para Eidola v{ $version }. { $summary }
+updates-insufficient-consequence = Las firmas se verificaron. No hay suficientes personas que hayan suscrito todas las afirmaciones exigidas. Eidola no puede instalar esta versión.
 updates-diagnostic = Fallo de verificación
 updates-review-version = Revisión necesaria para Eidola v{ $version }
 updates-review-note = Las firmas se verificaron. Revisa las diferencias antes de permitir esta actualización. Instalarla requiere una acción aparte.
@@ -85,8 +91,8 @@ updates-signed-note = Nota firmada
 updates-no-note = No se incluyó ninguna nota.
 updates-attestations = Detalles de las atestaciones
 updates-signing-key = SHA-256 de la clave de firma
-updates-claim-affirmed = ✓ { $name } · Atestiguado
-updates-claim-unaffirmed = ✕ { $name } · No suscrito
+updates-claim-affirmed = ✓ { $name } · Atestiguada
+updates-claim-unaffirmed = ✕ { $name } · No suscrita
 updates-no-attestation = Esta versión no tiene ninguna atestación de { $name }
 updates-no-attestation-key = Esta versión no tiene ninguna atestación de la clave
 updates-notes = Notas de la versión
@@ -96,8 +102,8 @@ updates-authorizing-key = SHA-256 de la clave que autoriza
 updates-ci = Firma de GitHub Actions
 updates-manifest-signer = Manifiesto firmado por
 updates-issuer = Emisor
-updates-source-commit = Commit de origen certificado
-updates-runner = Ejecutor de la firma
+updates-source-commit = Commit certificado del código fuente
+updates-runner = Máquina que firmó
 updates-manifest-sha256 = SHA-256 del manifiesto de artefactos
 updates-run = Ejecución de la firma
 updates-code = Cambios en el código

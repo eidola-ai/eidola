@@ -511,7 +511,10 @@ fn an_accounts_screens_read_whole_and_keep_its_secret(cx: &mut TestAppContext) {
     );
     let tree = phone.tree();
     let secret = tree.probed("account/secret/value");
-    assert_eq!(secret.label.as_deref(), Some("Secret du compte : masqué"));
+    assert_eq!(
+        secret.label.as_deref(),
+        Some("Secret du compte\u{a0}: masqué")
+    );
     phone.tap("account/secret/copy");
     let copied = phone.wait_for("account/secret/copied");
     assert_eq!(

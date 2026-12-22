@@ -66,7 +66,7 @@ account-expiry =
             [one] caduca en { $amount } año
            *[other] caduca en { $amount } años
         }
-       *[past] caducado
+       *[past] ya caducó
     }
 account-pool-name = Grupo de créditos { $number }
 account-loading = Cargando…
@@ -123,6 +123,6 @@ account-plans-loading = Cargando planes…
 account-plans-none = No se ha cargado ningún plan.
 account-plans-none-topups = Ahora mismo no hay recargas puntuales disponibles.
 
-account-terms-outstanding = Cambiaron los documentos { -fixed-terms-of-service } o { -fixed-privacy-policy }. Los créditos que ya tienes siguen funcionando, pero no se pueden convertir ni comprar más hasta que revises y aceptes la versión vigente.
+account-terms-outstanding = Cambió el documento { -fixed-terms-of-service } o { -fixed-privacy-policy }. Los créditos que ya tienes siguen funcionando, pero no se pueden convertir ni comprar más hasta que revises y aceptes la versión vigente.
 account-terms-loading = Comprobando los documentos vigentes…
 account-terms-accepting = Registrando tu aceptación…

@@ -1,10 +1,10 @@
 # 選單、視窗標題、設定區段、Linux 視窗邊框和 macOS 選單列項目，繁體中文。
 
 menu-about = 關於 Eidola
-menu-check-updates = 檢查更新項目…
+menu-check-updates = 檢查更新…
 menu-get-started = 開始使用
 menu-settings = 設定…
-menu-library = 資料庫…
+menu-library = 資源庫…
 menu-record = 紀錄…
 menu-proxy = 啟動/停止代理
 menu-hide = 隱藏 Eidola
@@ -40,10 +40,10 @@ menu-window = 視窗
 menu-minimize = 縮到最小
 menu-zoom = 縮放
 
-window-title-library = 資料庫
+window-title-library = 資源庫
 window-title-record = 紀錄
 window-title-settings = 設定
-window-title-updates = 更新項目
+window-title-updates = 更新
 
 settings-sections = 設定區段
 settings-general = 一般
@@ -64,10 +64,10 @@ chrome-close = 關閉視窗
 
 status-open = 開啟 Eidola
 status-quit = 結束 Eidola
-status-engine-running = { $name } — 執行中
-status-engine-running-file-missing = { $name } — 執行中（檔案遺失）
-status-engine-loading = { $name } — 正在載入…
-status-engine-loading-file-missing = { $name } — 正在載入…（檔案遺失）
+status-engine-running = { $name }——執行中
+status-engine-running-file-missing = { $name }——執行中（檔案遺失）
+status-engine-loading = { $name }——正在載入…
+status-engine-loading-file-missing = { $name }——正在載入…（檔案遺失）
 status-engines-none = 沒有正在執行的模型
 status-engines-checking = 正在檢查裝置端引擎…
 status-engines-unlisted = 無法列出已安裝的模型

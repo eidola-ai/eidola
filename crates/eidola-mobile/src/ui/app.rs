@@ -855,7 +855,7 @@ mod tests {
             };
             assert_eq!(
                 start_failure(error, cx),
-                "La base de données locale a signalé une erreur. Détails : « disk I/O error »"
+                "La base de données locale a signalé une erreur. Détails\u{a0}: «\u{a0}disk I/O error\u{a0}»"
             );
         });
     }

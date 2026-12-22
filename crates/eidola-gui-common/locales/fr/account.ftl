@@ -4,7 +4,7 @@ account-heading = Compte
 
 account-id-label = Identifiant du compte
 account-secret-label = Secret du compte
-account-id-copy = Copier l'identifiant du compte
+account-id-copy = Copier l’identifiant du compte
 account-secret-copy = Copier le secret du compte
 account-id-copied = Identifiant du compte copié
 account-secret-copied = Secret du compte copié
@@ -12,7 +12,7 @@ account-secret-show = Afficher le secret du compte
 account-secret-hide = Masquer le secret du compte
 
 account-reset = Réinitialiser le compte…
-account-reset-warning = Cela oublie les clés du compte sur cet appareil. Le solde restant devient inaccessible ; la trace locale de ce qui a été dépensé reste dans le Registre.
+account-reset-warning = Cet appareil oubliera les clés du compte. Le solde restant deviendra inaccessible ; l’historique local de ce qui a été dépensé restera dans le Registre.
 account-reset-confirm = Réinitialiser le compte
 account-reset-keep = Garder le compte
 
@@ -48,7 +48,7 @@ account-pool =
 account-pool-expiring = { $pool } · { $expiry }
 account-expiry =
     { $when ->
-        [today] expire aujourd'hui
+        [today] expire aujourd’hui
         [tomorrow] expire demain
         [days] { $amount ->
             [one] expire dans { $amount } jour
@@ -80,14 +80,14 @@ account-subscription-check-again = Vérifier à nouveau
 account-subscription-status =
     { $status ->
         [active] Votre abonnement est actif.
-        [trialing] Votre abonnement est en période d'essai.
-        [past_due] Votre abonnement est actif, mais un paiement n'a pas abouti. Mettez à jour votre moyen de paiement pour le conserver.
-       *[other] Votre abonnement est en vigueur, avec l'état « { $status } ».
+        [trialing] Votre abonnement est en période d’essai.
+        [past_due] Votre abonnement est actif, mais un paiement n’a pas abouti. Mettez à jour votre moyen de paiement pour le conserver.
+       *[other] Votre abonnement est en vigueur, avec l’état « { $status } ».
     }
 account-subscription-in-force = Votre abonnement est en vigueur.
 account-subscription-period =
     { $when ->
-        [today] La période de facturation en cours se termine aujourd'hui.
+        [today] La période de facturation en cours se termine aujourd’hui.
         [tomorrow] La période de facturation en cours se termine demain.
         [days] { $amount ->
             [one] La période de facturation en cours se termine dans { $amount } jour.
@@ -105,9 +105,9 @@ account-subscription-period =
        *[past] La période de facturation en cours est terminée.
     }
 account-subscription-summary = { $standing } { $period }
-account-subscription-inactive = Vous n'avez pas d'abonnement en ce moment.
-account-subscription-none = Vous n'avez pas d'abonnement sur ce compte.
-account-manage = Gérer l'abonnement
+account-subscription-inactive = Vous n’avez pas d’abonnement en ce moment.
+account-subscription-none = Vous n’avez pas d’abonnement sur ce compte.
+account-manage = Gérer l’abonnement
 account-manage-note = Ouvre dans votre navigateur le portail de facturation de notre prestataire de paiement.
 account-billing = Facturation et reçus
 account-billing-note = Ouvre dans votre navigateur le portail de facturation de notre prestataire de paiement, où se trouvent vos moyens de paiement, vos factures et vos anciens reçus.
@@ -115,8 +115,8 @@ account-opening = Ouverture…
 
 account-plans-loading = Chargement des formules…
 account-plans-none = Aucune formule chargée.
-account-plans-none-topups = Aucune recharge ponctuelle n'est disponible pour le moment.
+account-plans-none-topups = Aucun achat ponctuel n’est disponible pour le moment.
 
-account-terms-outstanding = Les documents { -fixed-terms-of-service } ou { -fixed-privacy-policy } ont changé. Les crédits que vous détenez déjà restent utilisables, mais plus aucun ne peut être converti ni acheté tant que vous n'avez pas consulté et accepté la version en vigueur.
+account-terms-outstanding = Le document { -fixed-terms-of-service } ou { -fixed-privacy-policy } a changé. Les crédits que vous détenez déjà restent utilisables, mais plus aucun ne peut être converti ni acheté tant que vous n’avez pas consulté et accepté la version en vigueur.
 account-terms-loading = Vérification des documents en vigueur…
 account-terms-accepting = Enregistrement de votre acceptation…

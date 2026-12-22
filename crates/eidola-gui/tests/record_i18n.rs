@@ -125,7 +125,7 @@ fn record_rows_carry_their_whole_line(cx: &mut TestAppContext) {
         &fr,
         "record/spend/header/0",
         Role::Label,
-        "identifiant nonce-1 · en cours",
+        "identifiant de dépense nonce-1 · en cours",
         Some("1\u{a0}000 crédits retenus"),
     );
     assert_node(
@@ -383,7 +383,7 @@ fn library_rows_say_when_and_their_verbs_say_which(cx: &mut TestAppContext) {
         "library/row/1",
         Role::ListItem,
         "Espace sans titre",
-        Some("aujourd'hui"),
+        Some("aujourd’hui"),
     );
     assert_node(
         &fr,
@@ -530,7 +530,7 @@ fn the_library_reads_whole(cx: &mut TestAppContext) {
         cx,
         window,
         "fr",
-        &["Bibliothèque", "Espace sans titre", "aujourd'hui"],
+        &["Bibliothèque", "Espace sans titre", "aujourd’hui"],
     );
     let archive = tree.named(Role::Button, "Archiver Tides").clone();
     a11y::click(cx, window, &archive);

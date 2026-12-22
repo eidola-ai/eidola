@@ -505,6 +505,7 @@ pub(super) fn holdings_phrases(h: &BackendHoldings, cx: &gpui::App) -> Vec<Share
     if h.active_credits > 0 {
         out.push(msg::backends_holding_credits(
             cx,
+            h.active_credits,
             crate::plans::format_credits(cx, h.active_credits),
         ));
     }

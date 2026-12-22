@@ -24,7 +24,7 @@ agents-close-name = 关闭 { $name }
 agents-save-name = 保存 { $name }
 
 agents-editor-name = { $name } 的设置
-agents-editor-lead = 这些是助理自身的设置 — 它所在的每个空间都会遵循，除非该空间另有设置。
+agents-editor-lead = 这些是助理自身的设置——它所在的每个空间都会遵循，除非该空间另有设置。
 agents-charter = 职责说明
 
 agents-retire = 退役
@@ -33,4 +33,4 @@ agents-retire-note = 退役会将此助理移出助理库，并归档它的笔�
 agents-retire-cancel = 保留
 agents-retire-cancel-name = 保留 { $name }
 
-agents-dismiss-name = 关闭关于“{ $name }”的消息
+agents-dismiss-name = 忽略关于“{ $name }”的消息

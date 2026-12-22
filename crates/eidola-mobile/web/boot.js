@@ -7,7 +7,7 @@ import init, { start } from "./eidola_mobile.js";
 const FAILED = {
   en: (detail) => `Eidola couldn’t start. Details: “${detail}”`,
   es: (detail) => `Eidola no pudo iniciarse. Detalles: «${detail}»`,
-  fr: (detail) => `Eidola n’a pas pu démarrer. Détails : « ${detail} »`,
+  fr: (detail) => `Eidola n’a pas pu démarrer. Détails : « ${detail} »`,
   "zh-Hans": (detail) => `Eidola 无法启动。详情：“${detail}”`,
   "zh-Hant": (detail) => `Eidola 無法啟動。詳細資訊：「${detail}」`,
 };

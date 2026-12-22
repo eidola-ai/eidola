@@ -205,7 +205,7 @@ mod tests {
         for (tag, already_open, cannot_start, quit) in [
             (
                 "es",
-                "Eidola ya est\u{e1} abierto",
+                "Eidola ya est\u{e1} abierta",
                 "Eidola no puede iniciarse",
                 "Salir",
             ),

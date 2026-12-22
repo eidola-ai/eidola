@@ -66,7 +66,7 @@ onboarding-existing-account-body =
     請輸入你的帳戶資訊：
 
 onboarding-purchase-body =
-    ## 新增額度
+    ## 儲值
 
     選擇一個方案，或直接購買額度。我們使用 Stripe 處理付款。
 
@@ -78,7 +78,7 @@ onboarding-cta-pause = 好，我在聽。
 onboarding-cta-understood = 我明白了。
 onboarding-cta-new-account = 我需要一個新帳戶。
 onboarding-cta-existing-account = 我已經有帳戶了。
-onboarding-cta-skip-account = 不使用帳戶繼續——僅使用裝置上的模型。
+onboarding-cta-skip-account = 不使用帳戶繼續——僅使用裝置端模型。
 
 onboarding-consent-agree = 我同意 { -fixed-terms-of-service } 與 { -fixed-privacy-policy }。
 onboarding-terms-loading = 正在檢查目前的文件…
@@ -96,7 +96,7 @@ onboarding-account-secret = 帳戶金鑰
 onboarding-account-secret-placeholder = 帳戶金鑰
 onboarding-copy = 複製
 onboarding-copy-label = 複製{ $label }
-onboarding-new-account-note = 它只用於新增與消耗額度。帳戶金鑰一旦遺失便無法找回，你將需要建立一個新帳戶。
+onboarding-new-account-note = 它只用於儲值與消耗額度。帳戶金鑰一旦遺失便無法找回，你將需要建立一個新帳戶。
 onboarding-cta-saved = 我已經儲存好了。
 onboarding-create-not-saved = 你的帳戶已建立，但無法儲存在這裡（「{ $reason }」）。這是其金鑰的唯一副本：請立即複製兩項，問題解決後透過「我已經有帳戶了。」連結它們。
 onboarding-create-recovery-file = 另有一份副本已儲存到 { $path }。帳戶連結後，請刪除該檔案。
@@ -110,7 +110,7 @@ onboarding-cta-existing-purchase = 我想購買更多額度。
 onboarding-cta-existing-done = 這樣就可以了。
 
 onboarding-purchase-checkout-note = 結帳會在你的瀏覽器中開啟；額度將存入此帳戶。
-onboarding-purchase-subscribed-note = 此帳戶已有訂閱——請在 設定 ▸ 帳戶 中管理。你仍然可以在這裡新增一次性額度。
+onboarding-purchase-subscribed-note = 此帳戶已有訂閱——請在 設定 ▸ 帳戶 中管理。你仍然可以在這裡進行一次性儲值。
 onboarding-purchase-loading = 正在載入方案…
 onboarding-purchase-none-topups = 目前沒有可用的一次性儲值。
 onboarding-purchase-none-plans = 目前沒有可用的方案。
