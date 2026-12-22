@@ -386,6 +386,12 @@ pub(crate) struct HighlightPicker {
     /// close itself over an edit that changed nothing about it (Codex review,
     /// PR #327). The item is the half that does not move.
     pub(crate) choices: Vec<(String, i64)>,
+    /// Whether the choices quote more than one passage of the post, which is
+    /// what the picker is named for.
+    pub(crate) several_passages: bool,
+    /// One handle per choice, in order: the painted rows take them from the
+    /// front, so the arrows can move over them.
+    pub(crate) rows: Vec<FocusHandle>,
 }
 
 /// An in-progress inline edit of a persisted post: the post's own body editor
@@ -3145,6 +3151,7 @@ impl Render for SpaceView {
         // Tree focus is *observed*, not merely bookkept: see
         // `keyboard::sync_tree_focus`.
         self.sync_tree_focus(window, cx);
+        self.sync_picker_focus(window, cx);
         self.sync_reasoning_focus(window, cx);
         self.ensure_affordance_slots(cx);
 
@@ -3626,6 +3633,12 @@ impl Render for SpaceView {
                         return;
                     }
                     if !covered && this.band_menu.take().is_some() {
+                        cx.notify();
+                        return;
+                    }
+                    // The posts quoting a passage: `sync_tree_focus` gives the
+                    // keyboard back to the post.
+                    if !covered && this.highlight_picker.take().is_some() {
                         cx.notify();
                         return;
                     }

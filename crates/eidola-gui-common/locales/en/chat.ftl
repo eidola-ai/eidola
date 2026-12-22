@@ -166,6 +166,9 @@ chat-menu-quote = Quote
 chat-menu-quote-reply = Quote in Reply
 # Quotes the selected passage in another conversation, chosen next.
 chat-menu-quote-elsewhere = Quote Elsewhere…
+# Lists the posts that quote this one. Matches the heading of that list
+# (space-highlight-picker-heading).
+chat-menu-quoted-by = Quoted By…
 
 # --- The map along the window’s edge (src/space_view/minimap.rs) ---
 

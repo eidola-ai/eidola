@@ -1235,3 +1235,191 @@ fn the_composer_is_a_text_field_holding_the_draft(cx: &mut TestAppContext) {
     }
     probe::set_probes_enabled(false);
 }
+
+/// A conversation whose first post is quoted: at bytes `4..12` by "Sofia" in
+/// another conversation, and at `second` by the answer below it.
+fn open_quoted(
+    cx: &mut TestAppContext,
+    second: std::ops::Range<i64>,
+) -> (AnyWindowHandle, Entity<SpaceView>) {
+    let mut quoted = post("a1", None, None, "the sentence everything hangs off");
+    quoted.blocks[0].id = "b1".into();
+    let answer = post("a2", Some("a1"), Some("Gemma"), "an answer");
+    let (window, view, _) = open(cx, vec![quoted, answer]);
+    let incoming = |action: &str, range: std::ops::Range<i64>| IncomingReference {
+        action_id: action.into(),
+        item_id: format!("item-{action}"),
+        space_id: "elsewhere".into(),
+        ordinal: 1,
+        content_block_id: Some("b1".into()),
+        range_start: Some(range.start),
+        range_end: Some(range.end),
+        annotation: None,
+        created_at: 0,
+        author_label: "Sofia".into(),
+        author_kind: "agent".into(),
+        space_title: Some("Spring tides".into()),
+    };
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    cx.update(|cx| {
+        space.update(cx, |s, _| {
+            s.seed_incoming_references_for_test(
+                "a1",
+                vec![incoming("x1", 4..12), incoming("a2", second)],
+            )
+        })
+    });
+    draw(cx, window);
+    (window, view)
+}
+
+#[track_caller]
+fn focused_probe(cx: &mut TestAppContext, window: AnyWindowHandle) -> String {
+    let tree = a11y::tree(cx, window);
+    let node = tree.focused().unwrap_or_else(|| panic!("{tree}"));
+    node.probe
+        .clone()
+        .unwrap_or_else(|| panic!("{node:?}\n{tree}"))
+}
+
+/// Every post quoting a post is reached from it with the keyboard, whichever
+/// passage it quotes, and Escape goes back to the post.
+#[gpui::test]
+fn the_posts_quoting_a_post_are_reached_from_its_menu(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view) = open_quoted(cx, 13..23);
+    press(cx, window, "down");
+    draw(cx, window);
+    choose(cx, window, &view, "Quoted By…");
+
+    let tree = a11y::tree(cx, window);
+    assert_readable(
+        &tree,
+        &[
+            "Posts quoting passages in this post",
+            "Sofia, in Spring tides",
+        ],
+    );
+    let first = "space/highlight/picker/0";
+    let second = "space/highlight/picker/1";
+    assert!(tree.probed(first).is(Role::Button), "{tree}");
+    assert!(tree.probed(second).is(Role::Button), "{tree}");
+    assert_eq!(focused_probe(cx, window), first);
+    for (key, row) in [
+        ("down", second),
+        ("down", first),
+        ("up", second),
+        ("home", first),
+        ("end", second),
+    ] {
+        press(cx, window, key);
+        assert_eq!(focused_probe(cx, window), row, "{key}");
+    }
+
+    press(cx, window, "escape");
+    draw(cx, window);
+    assert_eq!(focused_probe(cx, window), "space/post/0");
+    assert!(
+        cx.update_window(window, |_, window, cx| {
+            view.read(cx)
+                .highlight_picker_for_test(window, cx)
+                .is_none()
+        })
+        .unwrap()
+    );
+
+    // Choosing one that is in this conversation lands on it.
+    choose(cx, window, &view, "Quoted By…");
+    press(cx, window, "end");
+    let key = gpui::Keystroke::parse("enter").unwrap();
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: key.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke: key }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    draw(cx, window);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.tree_focus_for_test(), Some(("a2".to_string(), None)))
+    });
+}
+
+/// The same from a screen reader's own "show menu", on a post the keyboard is
+/// not on, in another language; and one passage quoted twice is one passage.
+#[gpui::test]
+fn a_screen_reader_reaches_the_posts_quoting_a_post(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view) = open_quoted(cx, 4..12);
+    speak(cx, "fr");
+    let show_menu = |cx: &mut TestAppContext, post: &str| {
+        let article = a11y::tree(cx, window).probed(post).id;
+        cx.simulate_accessibility_action(
+            window,
+            article,
+            gpui::accesskit::Action::ShowContextMenu,
+            None,
+        );
+        cx.run_until_parked();
+    };
+
+    show_menu(cx, "space/post/1");
+    assert_eq!(
+        menu(cx, &view),
+        Some(vec!["Tout sélectionner".to_string()]),
+        "nothing quotes the answer"
+    );
+    press(cx, window, "escape");
+    draw(cx, window);
+
+    show_menu(cx, "space/post/0");
+    let tree = a11y::tree(cx, window);
+    let row = tree.probed("space/context-menu/quoted-by");
+    assert!(row.is(Role::MenuItem), "{tree}");
+    assert_eq!(row.label.as_deref(), Some("Cité par…"));
+    a11y::click(cx, window, row);
+    cx.run_until_parked();
+    assert_readable(
+        &a11y::tree(cx, window),
+        &["Messages citant ce passage", "Sofia, dans Spring tides"],
+    );
+    assert_eq!(focused_probe(cx, window), "space/highlight/picker/0");
+    press(cx, window, "escape");
+    draw(cx, window);
+    assert_eq!(focused_probe(cx, window), "space/post/0");
+}
+
+/// A quote withdrawn while its row has the keyboard leaves it on a row that is
+/// still there, and on the post when none is.
+#[gpui::test]
+fn a_withdrawn_quote_does_not_take_the_keyboard_with_it(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view) = open_quoted(cx, 13..23);
+    press(cx, window, "down");
+    draw(cx, window);
+    choose(cx, window, &view, "Quoted By…");
+    press(cx, window, "end");
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    let mut left = space.read_with(cx, |s, _| s.incoming_references("a1").to_vec());
+    left.pop();
+    for (left, focused) in [(left, "space/highlight/picker/0"), (vec![], "space/post/0")] {
+        cx.update(|cx| {
+            space.update(cx, |s, cx| {
+                s.seed_incoming_references_for_test("a1", left);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        draw(cx, window);
+        assert_eq!(focused_probe(cx, window), focused);
+    }
+}
