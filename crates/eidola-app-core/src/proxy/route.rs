@@ -544,6 +544,13 @@ pub struct ProxyChatRequest {
     /// ([`super::contract::local_seed`]) and on an Eidola one to the shared
     /// type's range.
     pub seed: Option<Value>,
+    /// The caller's `top_k` and `min_p` (vLLM's members), as sent: forwarded to
+    /// every route, held on a local one to what its `llama-server` takes
+    /// ([`super::contract::local_sampling`]) and on an Eidola one to the shared
+    /// type's ranges. An external backend that does not take them (OpenAI's
+    /// own API) refuses the request itself.
+    pub top_k: Option<Value>,
+    pub min_p: Option<Value>,
     /// The tool that sent the request, as its proxy key authenticated it.
     /// Not read from the body: the surface that authenticated the request
     /// sets it. A request with none is never keyed.
@@ -613,6 +620,8 @@ impl ProxyChatRequest {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             seed: object.get("seed").filter(|v| !v.is_null()).cloned(),
+            top_k: object.get("top_k").filter(|v| !v.is_null()).cloned(),
+            min_p: object.get("min_p").filter(|v| !v.is_null()).cloned(),
             caller: None,
             unknown_members,
         })
@@ -1562,6 +1571,8 @@ impl Inner {
                 ("temperature", &request.temperature),
                 ("top_p", &request.top_p),
                 ("seed", &request.seed),
+                ("top_k", &request.top_k),
+                ("min_p", &request.min_p),
                 ("stop", &request.stop),
                 ("tool_choice", &request.tool_choice),
                 ("add_generation_prompt", &request.add_generation_prompt),
@@ -1643,10 +1654,14 @@ impl Inner {
         let asked = request.clone();
         let mut opening = crate::rt::spawn(async move {
             let (target, epoch) = inner.resolve_proxy_target(&asked.model).await?;
-            // Before a local engine is started for a seed it would not take.
+            // Before a local engine is started for sampling it would not take.
             if target.kind == backends::BackendKind::Local {
-                super::contract::local_seed(asked.seed.as_ref())
-                    .map_err(|refusal| AppError::UnsupportedRequest { refusal })?;
+                super::contract::local_sampling(
+                    asked.seed.as_ref(),
+                    asked.top_k.as_ref(),
+                    asked.min_p.as_ref(),
+                )
+                .map_err(|refusal| AppError::UnsupportedRequest { refusal })?;
             }
             let route = inner.open_proxy_route(&target, epoch, &asked).await?;
             Ok::<_, AppError>((target, route))

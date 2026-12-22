@@ -275,9 +275,10 @@
 //! are exactly its exit's. Covered by `chat_path.rs`
 //! (`a_participants_seed_rides_every_request_of_its_turns`,
 //! `a_seed_past_what_every_backend_takes_is_refused`). The proxy forwards a
-//! caller's `seed` on the route kinds that honor it and refuses it before
-//! anything is started or spent on a local route past what `llama-server`
-//! takes (`proxy.rs`, `a_seed_reaches_the_route_that_honors_it`), an exit the
+//! caller's `seed`, `top_k` and `min_p` on the route kinds that honor them and
+//! refuses one before anything is started or spent on a local route past what
+//! `llama-server` takes (`proxy.rs`, `a_seed_reaches_the_route_that_honors_it`,
+//! `top_k_and_min_p_reach_the_routes_that_honor_them`), an exit the
 //! proxied-refusal row above already covers.
 //!
 //! **Re-request (`respond_stream`).** The GUI's failed-ask "Retry" path calls
