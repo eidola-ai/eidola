@@ -17455,8 +17455,8 @@ fn inspector_inviting_an_agent_from_another_space_shares_it_and_adds_it_here(
     })
     .unwrap();
     wait_until(cx, "the candidates land", |cx| {
-        view.read_with(cx, |v, _| {
-            v.inspector_invite_for_test()
+        view.read_with(cx, |v, cx| {
+            v.inspector_invite_for_test(cx)
                 .is_some_and(|(labels, _)| !labels.is_empty())
         })
     });
@@ -17466,7 +17466,7 @@ fn inspector_inviting_an_agent_from_another_space_shares_it_and_adds_it_here(
     })
     .unwrap();
     let statement = view
-        .read_with(cx, |v, _| v.inspector_invite_for_test())
+        .read_with(cx, |v, cx| v.inspector_invite_for_test(cx))
         .expect("the form is open")
         .1
         .expect("a candidate is armed");
@@ -17503,7 +17503,7 @@ fn inspector_inviting_an_agent_from_another_space_shares_it_and_adds_it_here(
         "and it arrives as itself — promotion moves ownership, not configuration"
     );
     assert!(
-        view.read_with(cx, |v, _| v.inspector_invite_for_test().is_none()),
+        view.read_with(cx, |v, cx| v.inspector_invite_for_test(cx).is_none()),
         "the form closes on the grant"
     );
 
@@ -17514,8 +17514,8 @@ fn inspector_inviting_an_agent_from_another_space_shares_it_and_adds_it_here(
     })
     .unwrap();
     wait_until(cx, "the second read lands", |cx| {
-        view.read_with(cx, |v, _| {
-            v.inspector_invite_for_test().is_some_and(|(l, _)| {
+        view.read_with(cx, |v, cx| {
+            v.inspector_invite_for_test(cx).is_some_and(|(l, _)| {
                 !l.iter().any(|label| label == &visitor.label) || l.is_empty()
             })
         })
@@ -17565,8 +17565,8 @@ fn inspector_the_invite_form_takes_the_keyboard_its_door_had(cx: &mut TestAppCon
     );
 
     wait_until(cx, "the candidates land", |cx| {
-        view.read_with(cx, |v, _| {
-            v.inspector_invite_for_test()
+        view.read_with(cx, |v, cx| {
+            v.inspector_invite_for_test(cx)
                 .is_some_and(|(labels, _)| !labels.is_empty())
         })
     });
@@ -18086,7 +18086,7 @@ fn inspector_the_invite_list_roves_a_cursor_over_all_its_candidates(cx: &mut Tes
     vcx.simulate_keystrokes("enter");
     vcx.run_until_parked();
     let (_, statement) = view
-        .read_with(&vcx, |v, _| v.inspector_invite_for_test())
+        .read_with(&vcx, |v, cx| v.inspector_invite_for_test(cx))
         .expect("the form is open");
     let statement = statement.expect("a candidate is armed");
     assert!(
@@ -18125,9 +18125,9 @@ fn inspector_the_invite_list_roves_a_cursor_over_all_its_candidates(cx: &mut Tes
     // the panel's Escape rungs belong to its dropdowns.
     vcx.simulate_keystrokes("escape");
     vcx.run_until_parked();
-    view.read_with(&vcx, |v, _| {
+    view.read_with(&vcx, |v, cx| {
         assert!(
-            v.inspector_invite_for_test().is_some(),
+            v.inspector_invite_for_test(cx).is_some(),
             "the cursor consumed no Escape, and none of the rungs closes this form"
         );
     });
@@ -18179,7 +18179,7 @@ fn inspector_withholds_the_grant_door_until_the_settings_say_what_this_space_is(
     })
     .unwrap();
     assert!(
-        view.read_with(cx, |v, _| v.inspector_invite_for_test().is_some()),
+        view.read_with(cx, |v, cx| v.inspector_invite_for_test(cx).is_some()),
         "the form is open over a space nobody has classified yet"
     );
 
@@ -18192,7 +18192,7 @@ fn inspector_withholds_the_grant_door_until_the_settings_say_what_this_space_is(
     });
     draw_window(cx, window);
     assert!(
-        view.read_with(cx, |v, _| v.inspector_invite_for_test().is_none()),
+        view.read_with(cx, |v, cx| v.inspector_invite_for_test(cx).is_none()),
         "the answer retires the form, rather than leaving a grant one press away"
     );
     assert!(

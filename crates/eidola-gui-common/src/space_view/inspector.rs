@@ -40,9 +40,11 @@ use gpui_component::{
 };
 
 use crate::focus::TabRegion as _;
+use crate::i18n::msg;
 use crate::overlay::{Contain as _, Overlay};
 use crate::participants::{
-    RouterField, error_banner, field_label, ghost_button_labeled, load_error_panel, router_field,
+    RouterField, cascade_stepper, error_banner, field_label, load_error_panel, router_field,
+    sync_placeholder,
 };
 use crate::probe::Probe as _;
 
@@ -63,12 +65,9 @@ pub(crate) const MIN_CONTENT_WIDTH: Pixels = px(480.);
 /// **remote** reference: a remote router bills an inference on every post here,
 /// where an engine-served one is genuinely free. Always visible, never a
 /// tooltip.
-pub const ROUTER_REMOTE_COST_NOTE: &str = "Every post in this space is routed through this model, billed per call. \
-     Local models route free.";
-
-/// What the router does, said once under the row.
-const ROUTER_HELP: &str = "A small model that decides which participants a post is worth waking. When off, \
-     notifications simply follow each participant's notify setting.";
+pub fn router_remote_cost_note(cx: &gpui::App) -> SharedString {
+    msg::inspector_router_cost(cx)
+}
 
 /// How the inspector sits in the window this frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -391,7 +390,10 @@ impl SpaceView {
         let Some(current) = self.inspector_cascade(cx) else {
             return; // nothing loaded yet — a stepper with no value writes nothing
         };
-        let next = (current + delta).clamp(1, 99);
+        let next = (current + delta).clamp(
+            *crate::participants::CASCADE_LIMITS.start(),
+            *crate::participants::CASCADE_LIMITS.end(),
+        );
         if next == current {
             return;
         }
@@ -510,10 +512,11 @@ impl SpaceView {
     /// landing after the first exchange). Typing is never clobbered.
     fn sync_inspector_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self.space_title(cx).unwrap_or_default();
+        let untitled = msg::inspector_title_placeholder(cx);
         let Some((state, _)) = self.inspector_title.as_ref() else {
             let state = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Untitled space")
+                    .placeholder(untitled)
                     .default_value(title.to_string())
             });
             let sub = cx.subscribe_in(&state, window, |this, _, ev: &InputEvent, _, cx| match ev {
@@ -524,6 +527,7 @@ impl SpaceView {
             self.inspector_title = Some((state, sub));
             return;
         };
+        sync_placeholder(state, untitled, window, cx);
         if state.read(cx).focus_handle(cx).is_focused(window) {
             return;
         }
@@ -633,7 +637,11 @@ impl SpaceView {
             // A complementary landmark: settings *about* the conversation,
             // beside it. Role-less containers collapse in the a11y tree, and
             // the panel must be reachable from the landmark rotor.
-            .probe("space/inspector", gpui::Role::Complementary, "Inspector")
+            .probe(
+                "space/inspector",
+                gpui::Role::Complementary,
+                msg::inspector_landmark(cx),
+            )
             // After the conversation and the floating chrome in Tab order — it
             // is secondary to the page it annotates.
             .tab_region(crate::focus::region::AUX)
@@ -663,8 +671,8 @@ impl SpaceView {
                                     .pt(self.title_bar_reserve())
                                     .pb_5()
                                     .gap_3()
-                                    .child(self.render_inspector_space_section(cx))
-                                    .child(self.render_inspector_participants_section(cx)),
+                                    .child(self.render_inspector_space_section(window, cx))
+                                    .child(self.render_inspector_participants_section(window, cx)),
                             ),
                     )
                     .child(crate::scrollbar::vertical(
@@ -677,7 +685,11 @@ impl SpaceView {
     }
 
     /// Section 1 — **Space**: title, cascade limit, router model.
-    fn render_inspector_space_section(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_inspector_space_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (muted, link, fg) = {
             let theme = cx.theme();
             (theme.muted_foreground, theme.link, theme.foreground)
@@ -688,7 +700,7 @@ impl SpaceView {
                 .text_sm()
                 .font_medium()
                 .text_color(muted)
-                .child("Space"),
+                .child(msg::inspector_space(cx)),
         );
 
         let cell = self.inspector_settings(cx);
@@ -722,7 +734,8 @@ impl SpaceView {
 
         // Title first: it is the space's name, and renaming works whether or
         // not the settings row loaded (it is the Library index's field).
-        col = col.child(field_label("Title", cx)).child(
+        let title_name = msg::inspector_title_name(cx);
+        col = col.child(field_label(&msg::inspector_title(cx), cx)).child(
             div()
                 .id("space-inspector-title-wrap")
                 .w_full()
@@ -731,12 +744,12 @@ impl SpaceView {
                 .probe_bounds(
                     "space/inspector/title",
                     gpui::Role::TextInput,
-                    "Space title",
+                    title_name.clone(),
                 )
                 .when_some(self.inspector_title.as_ref(), |el, (state, _)| {
                     el.child(
                         Input::new(state)
-                            .aria_label("Space title")
+                            .aria_label(title_name)
                             .py(crate::theme::INPUT_PY),
                     )
                 }),
@@ -748,9 +761,9 @@ impl SpaceView {
         if load_error.is_some() && !cell.has_value() {
             col = col.child(load_error_panel(
                 "space/inspector/retry",
-                "Couldn't load this space's settings.",
+                msg::inspector_space_load_failed(cx),
                 load_error.as_deref().unwrap_or_default(),
-                "Retry",
+                msg::participants_retry(cx),
                 cx,
                 cx.listener(|this, _, _, cx| this.inspector_retry_settings(cx)),
             ));
@@ -761,18 +774,17 @@ impl SpaceView {
         let Some(settings) = cell.value() else {
             // Not loaded yet — a quiet placeholder, never a fake default.
             return col
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted.opacity(0.8))
-                        .child("Loading…"),
-                )
+                .child(crate::participants::quiet_line(
+                    "space/inspector/loading",
+                    msg::participants_loading(cx),
+                    cx,
+                ))
                 .into_any_element();
         };
 
         col = col
             .child(self.render_inspector_cascade(settings.cascade_limit, cx))
-            .child(field_label("Router model", cx))
+            .child(field_label(&msg::participants_router_label(cx), cx))
             .child(router_field(
                 &self.stores,
                 RouterField {
@@ -780,11 +792,12 @@ impl SpaceView {
                     probe_prefix: "space/inspector/router",
                     selection: settings.router_model.as_deref(),
                     open: self.inspector_router_picker,
-                    cost_note: ROUTER_REMOTE_COST_NOTE,
-                    help: ROUTER_HELP,
+                    cost_note: router_remote_cost_note(cx),
+                    help: msg::participants_router_help(cx),
                     picker_scroll: &self.inspector_picker_scroll,
                     scrollbar_id: "space-inspector-router-scrollbar",
                 },
+                window,
                 cx,
                 |this, _, _, cx| this.inspector_toggle_router_picker(cx),
                 |id, this: &mut Self, cx| this.inspector_set_router(id, cx),
@@ -797,23 +810,25 @@ impl SpaceView {
             col = col.child(
                 div()
                     .id("space-inspector-refresh-retry")
-                    .probe("space/inspector/retry", gpui::Role::Button, "Retry")
+                    .probe(
+                        "space/inspector/retry",
+                        gpui::Role::Button,
+                        msg::participants_refresh_failed(cx),
+                    )
                     .cursor_pointer()
                     .text_xs()
                     .text_color(link)
                     .hover(move |s| s.text_color(fg))
-                    .child("Couldn't refresh — retry")
+                    .child(msg::participants_refresh_failed(cx))
                     .on_click(cx.listener(|this, _, _, cx| this.inspector_retry_settings(cx))),
             );
         }
         col.into_any_element()
     }
 
-    /// The cascade-limit row: label left, a small −/+ stepper right. The value
-    /// carries its own settled `Label` node — otherwise the number a screen
-    /// reader most wants is the one thing the row doesn't say.
+    /// The cascade-limit row: label left, the shared −/+ stepper right, and what
+    /// the limit does beneath.
     fn render_inspector_cascade(&self, limit: i64, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
         v_flex()
             .w_full()
             .gap_1()
@@ -823,51 +838,20 @@ impl SpaceView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(field_label("Cascade limit", cx))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(ghost_button_labeled(
-                                "space-inspector-cascade-dec".into(),
-                                "space/inspector/cascade/dec".into(),
-                                "−",
-                                "Decrease cascade limit",
-                                false,
-                                cx,
-                                cx.listener(|this, _, _, cx| this.inspector_step_cascade(-1, cx)),
-                            ))
-                            .child(
-                                div()
-                                    .id("space-inspector-cascade-value")
-                                    .probe_value(
-                                        "space/inspector/cascade",
-                                        gpui::Role::Label,
-                                        "Cascade limit",
-                                        SharedString::from(limit.to_string()),
-                                    )
-                                    .min_w(px(24.))
-                                    .text_center()
-                                    .text_sm()
-                                    .child(SharedString::from(limit.to_string())),
-                            )
-                            .child(ghost_button_labeled(
-                                "space-inspector-cascade-inc".into(),
-                                "space/inspector/cascade/inc".into(),
-                                "+",
-                                "Increase cascade limit",
-                                false,
-                                cx,
-                                cx.listener(|this, _, _, cx| this.inspector_step_cascade(1, cx)),
-                            )),
-                    ),
+                    .child(field_label(&msg::participants_cascade(cx), cx))
+                    .child(cascade_stepper(
+                        limit,
+                        "space-inspector-cascade",
+                        "space/inspector/cascade",
+                        cx,
+                        |delta, this: &mut Self, cx| this.inspector_step_cascade(delta, cx),
+                    )),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground.opacity(0.8))
-                    .child("How many agent replies in a row before this space pauses."),
-            )
+            .child(crate::participants::quiet_line(
+                "space/inspector/cascade/help",
+                msg::inspector_cascade_help(cx),
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -942,7 +926,7 @@ impl SpaceView {
                     .probe(
                         SharedString::from(format!("{probe}/dismiss")),
                         gpui::Role::Button,
-                        "Dismiss",
+                        msg::participants_dismiss(cx),
                     )
                     .cursor_pointer()
                     .text_color(theme.muted_foreground)
