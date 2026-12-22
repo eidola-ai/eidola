@@ -132,12 +132,13 @@ gpui-component = { git = "https://github.com/eidola-ai/gpui-component", branch =
 gpui-base = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-0.12" }
 gpui-component-macros = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-0.12" }
 gpui-kit-assets = { git = "https://github.com/eidola-ai/gpui-component", branch = "eidola-0.12" }
-# Published gpui-pre 0.3.15 packages with Rust 1.97 compatibility and the
-# iOS keyboard gesture fix. The export omits Cargo.toml.orig, which Cargo
-# rejects in Git sources during Crane vendoring. Source fixes and archive
-# checksums are recorded on this branch in provenance.json.
-gpui-pre = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15" }
-gpui-pre-linux = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15" }
-gpui-pre-macos = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15" }
-gpui-pre-macros = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15" }
-gpui-pre-web = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15" }
+# Published gpui-pre 0.3.15 packages with Rust 1.97 compatibility, the iOS
+# keyboard gesture fix, and accessibility on the web and in tests. The export
+# omits Cargo.toml.orig, which Cargo rejects in Git sources during Crane
+# vendoring. Source fixes and archive checksums are recorded on this branch in
+# provenance.json.
+gpui-pre = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15-a11y" }
+gpui-pre-linux = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15-a11y" }
+gpui-pre-macos = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15-a11y" }
+gpui-pre-macros = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15-a11y" }
+gpui-pre-web = { git = "https://github.com/eidola-ai/zed", branch = "eidola-gpui-pre-0.3.15-a11y" }

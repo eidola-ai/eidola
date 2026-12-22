@@ -23,14 +23,18 @@
 //!
 //! `probe_value(name, role, label, value)` is the same annotation plus the
 //! element's **content** (`aria_value`) — a settled post's text, a balance, an
-//! alert's message. It is recorded too, so the content channel is regression-
-//! tested at the call site rather than merely compile-checked (the emitted
-//! AccessKit tree is unobservable at this pin). Read the value rule in
+//! alert's message. It is recorded too, so a test can assert the content channel
+//! by probe name. Read the value rule in
 //! [`Probe::probe_value`] before wiring one to anything that changes often.
 //!
-//! gpui keeps its own per-frame bounds maps (`debug_bounds`, the AccessKit
-//! tree) crate-private on real-rendering windows, so the registry is recorded
-//! from inside the element tree using the public `canvas` idiom: an absolute,
+//! The AccessKit tree itself is observable too: a test activates it on a
+//! `TestAppContext` window and reads what a screen reader would receive
+//! (`eidola-gui`'s `tests/support/a11y.rs`). While probes are enabled each
+//! node's name is also its accessibility id there and on the platform.
+//!
+//! gpui keeps its own per-frame bounds maps crate-private on real-rendering
+//! windows, so the registry is recorded from inside the element tree using the
+//! public `canvas` idiom: an absolute,
 //! full-size, paint-nothing child whose prepaint callback sees the parent's
 //! final bounds. Absolute children don't participate in flex layout and a
 //! `canvas` registers no hitbox, so a probe never changes layout or event
@@ -264,7 +268,9 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
         if !probes_enabled() {
             return this;
         }
-        this.child(record_canvas(name.into(), role, label, value))
+        let name = name.into();
+        this.accessibility_id(name.clone())
+            .child(record_canvas(name, role, label, value))
     }
 }
 

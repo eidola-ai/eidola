@@ -445,12 +445,20 @@ impl Render for AgentsSettingsView {
             let store = self.agents_store.read(cx);
             agents
                 .iter()
-                .filter_map(|a| store.op_error(&a.id).map(|e| (a.clone(), e.to_string())))
+                .filter_map(|a| {
+                    store
+                        .op_error(&a.id)
+                        .map(|e| (a.clone(), crate::error_copy::text(e, cx).to_string()))
+                })
                 .collect()
         };
         let (load_error, has_value) = {
             let cell = self.agents_store.read(cx).agents();
-            (cell.error().map(|e| e.to_string()), cell.has_value())
+            (
+                cell.error()
+                    .map(|e| crate::error_copy::text(e, cx).to_string()),
+                cell.has_value(),
+            )
         };
 
         let mut col = v_flex()
@@ -550,7 +558,7 @@ impl Render for AgentsSettingsView {
                 .w_full()
                 .gap_3();
             for (i, agent) in agents.iter().enumerate() {
-                list = list.child(self.render_row(agent, (i + 1, count), window, cx));
+                list = list.child(self.render_row(agent, (i, count), window, cx));
             }
             col = col.child(list);
         }
@@ -663,7 +671,7 @@ impl AgentsSettingsView {
             .probe(
                 SharedString::from(format!("settings/agents/{id}/error")),
                 gpui::Role::Alert,
-                SharedString::from(format!("{subject}: {err}")),
+                crate::error_copy::about(subject.clone(), err.to_string(), cx),
             )
             .w_full()
             .gap_2()
@@ -691,7 +699,7 @@ impl AgentsSettingsView {
     }
 
     /// One agent: the resting row, plus whichever of its two forms is open.
-    /// `position` is its place in the list and the list's length.
+    /// `position` is its zero-based place in the list and the list's length.
     fn render_row(
         &self,
         agent: &GlobalAgentInfo,
@@ -769,7 +777,7 @@ impl AgentsSettingsView {
             .agents_store
             .read(cx)
             .op_error(&agent.id)
-            .map(str::to_string)
+            .map(|e| crate::error_copy::text(e, cx).to_string())
         {
             wrap = wrap.child(self.render_op_error(agent, &err, cx));
         }

@@ -273,6 +273,29 @@ impl<T> Listing<T> {
     }
 }
 
+/// Why the Record could not show what was asked of it. Held as what happened
+/// and worded at render ([`record_error_copy`]).
+#[derive(Clone, Debug)]
+pub enum RecordError {
+    /// A read failed.
+    Failed(AppError),
+    /// No attestation document has this hash.
+    NoAttestation { hash: String },
+    /// No request has this id.
+    NoRequest { id: String },
+}
+
+/// The words for a [`RecordError`], in the reader's language.
+pub fn record_error_copy(error: &RecordError, cx: &gpui::App) -> SharedString {
+    match error {
+        RecordError::Failed(error) => crate::error_copy::text(error, cx),
+        RecordError::NoAttestation { hash } => {
+            crate::i18n::msg::error_record_no_attestation(cx, hash.clone())
+        }
+        RecordError::NoRequest { id } => crate::i18n::msg::error_record_no_request(cx, id.clone()),
+    }
+}
+
 pub struct RecordView {
     stores: Stores,
     section: RecordSection,
@@ -295,7 +318,7 @@ pub struct RecordView {
     seen_epoch: u64,
     /// Keeps the `RecordStore` observation alive for the window's lifetime.
     _record_observer: Subscription,
-    error: Option<String>,
+    error: Option<RecordError>,
     /// Tracks the non-virtualized body scroll (detail / pending / empty), so
     /// the right-edge overlay indicator has a handle to bind to. The
     /// virtualized listings each carry their own [`UniformListScrollHandle`].
@@ -617,7 +640,7 @@ impl RecordView {
                                     rows.truncate(PAGE as usize);
                                     this.$listing.rows.extend(rows);
                                 }
-                                Err(e) => this.error = Some(e.to_string()),
+                                Err(e) => this.error = Some(RecordError::Failed(e)),
                             }
                             this.rebuild_display($section);
                             cx.notify();
@@ -662,8 +685,8 @@ impl RecordView {
                         Ok(Some(d)) => {
                             this.detail = Some(DetailCache::build(RecordDetail::Attestation(d)))
                         }
-                        Ok(None) => this.error = Some(format!("attestation not found: {hash}")),
-                        Err(e) => this.error = Some(e.to_string()),
+                        Ok(None) => this.error = Some(RecordError::NoAttestation { hash }),
+                        Err(e) => this.error = Some(RecordError::Failed(e)),
                     }
                     cx.notify();
                 });
@@ -698,8 +721,8 @@ impl RecordView {
                             this.detail =
                                 Some(DetailCache::build(RecordDetail::Request(Box::new(d))))
                         }
-                        Ok(None) => this.error = Some(format!("request not found: {id}")),
-                        Err(e) => this.error = Some(e.to_string()),
+                        Ok(None) => this.error = Some(RecordError::NoRequest { id }),
+                        Err(e) => this.error = Some(RecordError::Failed(e)),
                     }
                     cx.notify();
                 });
@@ -740,6 +763,12 @@ impl RecordView {
     }
 
     // --- Test setters (stub cores can't drive the async fetches) ---------
+
+    #[doc(hidden)]
+    pub fn set_error_for_test(&mut self, error: RecordError, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
 
     #[doc(hidden)]
     pub fn set_attestations_for_test(&mut self, rows: Vec<AttestationInfo>, has_more: bool) {
@@ -1045,14 +1074,17 @@ impl RecordView {
             .child(text)
     }
 
-    fn error_line(&self, cx: &Context<Self>) -> Option<Div> {
+    fn error_line(&self, cx: &Context<Self>) -> Option<gpui::Stateful<Div>> {
         let theme = cx.theme();
-        self.error.as_deref().map(|err| {
+        self.error.as_ref().map(|error| {
+            let words = record_error_copy(error, cx);
             div()
+                .id("record-error")
+                .probe("record/error", gpui::Role::Alert, words.clone())
                 .pt_3()
                 .text_sm()
                 .text_color(theme.danger)
-                .child(SharedString::from(err.to_string()))
+                .child(words)
         })
     }
 
@@ -1244,13 +1276,16 @@ impl RecordView {
     /// `has_more` there are more rows behind the load-more affordance and
     /// gpui offers no way to say "unknown". The loaded count is what the list
     /// actually contains, which is the honest answer available.
+    ///
+    /// Positions count from zero, as AccessKit's do; each platform's adapter
+    /// makes them one-based where that is its convention.
     fn row_set_metadata(&self, section: RecordSection, row_index: usize) -> (usize, usize) {
         let loaded = match section {
             RecordSection::Attestations => self.attestations.rows.len(),
             RecordSection::Requests => self.requests.rows.len(),
             RecordSection::Spending => self.spending.rows.len(),
         };
-        (row_index + 1, loaded)
+        (row_index, loaded)
     }
 
     /// Test-only: the `(position, size)` every data row of the current

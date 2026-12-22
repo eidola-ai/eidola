@@ -27,8 +27,8 @@ updates-install-note = Installing downloads the update, checks every file agains
 updates-install = Install update
 updates-installing = Downloading and checking…
 updates-restarting = Restarting into v{ $version }…
-# $reason is the error's own text (English).
-updates-install-failed = The update to v{ $version } was not installed: { $reason }. Nothing changed.
+# $reason is why, one or two sentences in the reader's language.
+updates-install-failed = The update to v{ $version } was not installed. Nothing changed. { $reason }
 updates-claims-changed = Release v{ $version } verified — but its claims changed.
 updates-claims-changed-note = The release is authentically signed, but what it attests differs from what this app expects. It is not treated as an update unless you accept the change.
 updates-claims-matching = { $matching } of { $total } expected manifest claims match.
@@ -57,7 +57,7 @@ updates-report-failed = Couldn’t read the shell’s bundle state: { $reason }
 updates-revert = Go back to the built-in version
 updates-revert-note = The app can always go back to the version built into it, and restarts into it.
 updates-reverting = Going back…
-updates-revert-failed = Couldn’t go back: { $reason }
+updates-revert-failed = Couldn’t go back. { $reason }
 
 # Every verified intermediate release is listed, oldest first.
 updates-skipped-versions = Verified versions skipped: { $versions }

@@ -449,7 +449,7 @@ pub fn model_display(
         .get(&mref.backend_id)
         .map(|b| b.display_name.clone())
         .unwrap_or_else(|| match mref.backend_id.as_str() {
-            eidola_app_core::EIDOLA_BACKEND_ID => "Eidola".to_string(), // not localized: the product's name
+            eidola_app_core::EIDOLA_BACKEND_ID => "Eidola".to_string(),
             eidola_app_core::LOCAL_BACKEND_ID => msg::participants_backend_local(cx).to_string(),
             other => other.to_string(),
         });
@@ -863,7 +863,6 @@ fn picker<V: 'static>(
                 .clone()
                 .tab_index(0)
                 .tab_stop(index == stop && !covered);
-            index += 1;
             menu = menu.child(
                 div()
                     .id(SharedString::from(format!("{id_prefix}-opt-{id_key}")))
@@ -885,6 +884,7 @@ fn picker<V: 'static>(
                     .child(display)
                     .on_click(cx.listener(move |this, _, _, cx| on_pick(id.as_deref(), this, cx))),
             );
+            index += 1;
         }
     }
     // The dropdown overflows its max-height with enough models, scrolling

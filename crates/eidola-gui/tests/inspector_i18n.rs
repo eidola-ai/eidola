@@ -2,6 +2,9 @@
 //! Space Templates settings panes — in every locale the apps ship, and by
 //! keyboard.
 
+#[path = "support/a11y.rs"]
+mod a11y;
+
 use std::sync::{Mutex, MutexGuard};
 
 use eidola_app_core::{
@@ -10,7 +13,7 @@ use eidola_app_core::{
     TemplateReferencedParticipant,
 };
 use eidola_gui::agents_settings::AgentsSettingsView;
-use eidola_gui::i18n;
+use eidola_gui::i18n::{self, msg};
 use eidola_gui::probe::{self, ProbeEntry};
 use eidola_gui::space_view::SpaceView;
 use eidola_gui::stores::{Stores, StoresStub};
@@ -129,10 +132,17 @@ fn click(cx: &mut TestAppContext, window: AnyWindowHandle, name: &str) {
     vcx.run_until_parked();
 }
 
-fn press(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &str) {
-    let mut vcx = gpui::VisualTestContext::from_window(window, cx);
-    vcx.simulate_keystrokes(keys);
-    vcx.run_until_parked();
+/// Press and release each key, on a freshly drawn frame: a control under the
+/// keyboard is activated by the release.
+fn press(cx: &mut TestAppContext, window: AnyWindowHandle, keys: &'static str) {
+    for key in keys.split(' ') {
+        entries(cx, window);
+        let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+        vcx.simulate_keystrokes(key);
+        let keystroke = gpui::Keystroke::parse(key).expect("a key");
+        vcx.simulate_event(gpui::KeyUpEvent { keystroke });
+        vcx.run_until_parked();
+    }
 }
 
 fn model(id: &str) -> ModelInfo {
@@ -249,6 +259,7 @@ fn latin_words(text: &str) -> Vec<String> {
     for name in [
         "gemma4-31b",
         "kimi-k2-6",
+        "qwen3.5-2b",
         "Ada",
         "Sofia",
         "Kyoto",
@@ -591,5 +602,161 @@ fn an_open_forms_placeholder_follows_the_language(cx: &mut TestAppContext) {
     cx.update(|cx| i18n::apply("fr", cx));
     entries(cx, window);
     assert_eq!(shown(cx), "Nom du modèle d'espace");
+    probe::set_probes_enabled(false);
+}
+
+/// What a screen reader is given for one state of a screen: each of
+/// `sentences` is there, everything it can act on has a name, and no element's
+/// name is read a second time by a piece of text inside it.
+#[track_caller]
+fn assert_readable(cx: &mut TestAppContext, window: AnyWindowHandle, sentences: &[&str]) {
+    let tree = a11y::tree(cx, window);
+    let nodes = tree.root.walk();
+    for sentence in sentences {
+        assert!(
+            nodes.iter().any(|n| {
+                n.label.as_deref() == Some(sentence) || n.value.as_deref() == Some(sentence)
+            }),
+            "{sentence:?} is not in the tree:\n{tree}"
+        );
+    }
+    for node in nodes {
+        let named = node.label.as_deref().is_some_and(|l| !l.trim().is_empty());
+        let actionable = [
+            Role::Button,
+            Role::ListBoxOption,
+            Role::TextInput,
+            Role::MultilineTextInput,
+            Role::Switch,
+        ]
+        .into_iter()
+        .any(|role| node.is(role));
+        assert!(named || !actionable, "{node:?} has no name:\n{tree}");
+        if !actionable && !node.is(Role::Alert) {
+            continue;
+        }
+        for inner in node.walk().into_iter().skip(1) {
+            let text = inner.label.as_deref().or(inner.value.as_deref());
+            assert!(
+                !inner.is(Role::Label) || text != node.label.as_deref(),
+                "{:?} is said twice:\n{tree}",
+                node.label
+            );
+        }
+    }
+}
+
+#[gpui::test]
+fn a_screen_reader_gets_every_sentence_of_the_agents_pane(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    for locale in ["en", "fr"] {
+        let (window, view) = open_agents(cx, locale);
+        let (title, lead) = cx.update(|cx| (msg::agents_title(cx), msg::agents_lead(cx)));
+        assert_readable(cx, window, &[&title, &lead, "Ada", "Sofia"]);
+        let places: Vec<_> = a11y::tree(cx, window)
+            .probed("settings/agents/list")
+            .walk()
+            .into_iter()
+            .filter(|n| n.is(Role::ListItem))
+            .map(|n| {
+                (
+                    n.aria["position_in_set"].as_u64(),
+                    n.aria["size_of_set"].as_u64(),
+                )
+            })
+            .collect();
+        assert_eq!(places, [(Some(0), Some(2)), (Some(1), Some(2))]);
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| v.toggle_edit("a-ada", window, cx))
+        })
+        .unwrap();
+        let (lead, charter) =
+            cx.update(|cx| (msg::agents_editor_lead(cx), msg::agents_charter(cx)));
+        assert_readable(cx, window, &[&lead, &charter]);
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| v.arm_retire("a-ada", window, cx))
+        })
+        .unwrap();
+        let note = cx.update(|cx| msg::agents_retire_note(cx));
+        assert_readable(cx, window, &[&note]);
+    }
+    probe::set_probes_enabled(false);
+}
+
+#[gpui::test]
+fn a_screen_reader_gets_every_sentence_of_the_templates_pane(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    for locale in ["en", "fr"] {
+        let (window, view) = open_templates(cx, locale);
+        let (title, lead) = cx.update(|cx| (msg::templates_title(cx), msg::templates_lead(cx)));
+        assert_readable(cx, window, &[&title, &lead]);
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.begin_edit("t-kyoto", window, cx);
+                v.toggle_router_picker(cx);
+            })
+        })
+        .unwrap();
+        let said = cx.update(|cx| {
+            [
+                msg::templates_cascade_help(cx),
+                msg::templates_router_cost(cx),
+                msg::participants_router_help(cx),
+                msg::templates_participants(cx),
+            ]
+        });
+        assert_readable(cx, window, &said.each_ref().map(|s| s.as_ref()));
+    }
+    probe::set_probes_enabled(false);
+}
+
+#[gpui::test]
+fn a_screen_reader_gets_every_sentence_of_the_inspector(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    for locale in ["en", "fr"] {
+        let (window, view) = open_inspector(cx, locale);
+        let said = cx.update(|cx| {
+            [
+                msg::inspector_space(cx),
+                msg::inspector_participants(cx),
+                msg::inspector_cascade_help(cx),
+                msg::inspector_router_cost(cx),
+                msg::participants_router_help(cx),
+            ]
+        });
+        assert_readable(cx, window, &said.each_ref().map(|s| s.as_ref()));
+
+        type Step = fn(&mut SpaceView, &mut gpui::Window, &mut gpui::Context<SpaceView>);
+        type Said = fn(&gpui::App) -> gpui::SharedString;
+        let steps: [(Step, Said); 4] = [
+            (
+                |v, w, cx| v.inspector_toggle_participant("p-ada", w, cx),
+                |cx| msg::participants_seed_help(cx),
+            ),
+            (
+                |v, w, cx| v.inspector_begin_promote(w, cx),
+                |cx| msg::inspector_share_note(cx, "Ada"),
+            ),
+            (
+                |v, w, cx| v.inspector_toggle_participant("p-sofia", w, cx),
+                |cx| msg::inspector_scope_here_note(cx),
+            ),
+            (
+                |v, w, cx| v.inspector_begin_add_participant(w, cx),
+                |cx| msg::participants_prompt(cx),
+            ),
+        ];
+        for (step, said) in steps {
+            cx.update_window(window, |_, window, cx| {
+                view.update(cx, |v, cx| step(v, window, cx))
+            })
+            .unwrap();
+            let said = cx.update(|cx| said(cx));
+            assert_readable(cx, window, &[&said]);
+        }
+    }
     probe::set_probes_enabled(false);
 }

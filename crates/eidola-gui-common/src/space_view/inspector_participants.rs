@@ -234,7 +234,7 @@ pub(crate) struct InviteForm {
     /// than reading as an empty library.
     pub(crate) candidates: Option<Vec<eidola_app_core::GrantableAgent>>,
     /// A failed read, said out loud rather than shown as "nobody to invite".
-    pub(crate) error: Option<SharedString>,
+    pub(crate) error: Option<eidola_app_core::error::AppError>,
     /// The chosen candidate: `(id, label, shared, home space title)`.
     pub(crate) confirming: Option<(String, SharedString, bool, Option<SharedString>)>,
 }
@@ -1087,7 +1087,7 @@ impl SpaceView {
                         Ok(Ok(candidates)) => form.candidates = Some(candidates),
                         Ok(Err(err)) => {
                             form.candidates = Some(Vec::new());
-                            form.error = Some(SharedString::from(err.to_string()));
+                            form.error = Some(err);
                         }
                         // A dropped receiver is a closing window; say nothing.
                         Err(_) => {}
@@ -1565,7 +1565,8 @@ impl SpaceView {
             let store = self.stores.participants.read(cx);
             let cell = store.participants(&space_id);
             (
-                cell.error().map(|e| e.to_string()),
+                cell.error()
+                    .map(|e| crate::error_copy::text(e, cx).to_string()),
                 cell.has_value(),
                 cell.is_loading(),
             )
@@ -1633,7 +1634,7 @@ impl SpaceView {
         for (i, p) in participants.iter().enumerate() {
             roster = roster.child(
                 self.render_inspector_participant(p, window, cx)
-                    .aria_position_in_set(i + 1)
+                    .aria_position_in_set(i)
                     .aria_size_of_set(count),
             );
         }
@@ -2541,7 +2542,7 @@ impl SpaceView {
             }
             Some(candidates) if candidates.is_empty() => {
                 let line = match &form.error {
-                    Some(err) => err.clone(),
+                    Some(err) => crate::error_copy::text(err, cx),
                     None => msg::inspector_invite_empty(cx),
                 };
                 let role = match form.error {
@@ -2803,7 +2804,7 @@ impl SpaceView {
                         line.clone(),
                     )
                     // Set position on a virtualized row (the a11y rule).
-                    .aria_position_in_set(i + 1)
+                    .aria_position_in_set(i)
                     .aria_size_of_set(total)
                     .aria_selected(on_cursor(i))
                     .when(on_cursor(i), |d| d.aria_active_descendant())
@@ -2929,7 +2930,7 @@ impl SpaceView {
     /// a write succeeded.
     fn render_inspector_participants_error(
         &self,
-        errors: &[(String, String)],
+        errors: &[(String, eidola_app_core::error::AppError)],
         space_id: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2940,15 +2941,18 @@ impl SpaceView {
         let roster = self.inspector_participants(cx);
         let lines: Vec<String> = errors
             .iter()
-            .map(
-                |(pid, message)| match roster.iter().find(|p| &p.id == pid) {
-                    Some(p) => format!(
-                        "{}: {message}",
-                        display_name_for_participant(&p.kind, &p.label)
+            .map(|(pid, error)| {
+                let message = crate::error_copy::text(error, cx);
+                match roster.iter().find(|p| &p.id == pid) {
+                    Some(p) => crate::error_copy::about(
+                        display_name_for_participant(&p.kind, &p.label),
+                        message,
+                        cx,
                     ),
-                    None => message.clone(),
-                },
-            )
+                    None => message,
+                }
+                .to_string()
+            })
             .collect();
         let mut column = v_flex().flex_1().min_w_0().gap_1();
         for line in &lines {

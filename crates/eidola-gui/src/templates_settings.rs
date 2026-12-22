@@ -516,12 +516,20 @@ impl Render for TemplatesSettingsView {
         let theme = cx.theme().clone();
         let templates = self.templates(cx);
         let default_id = self.default_template_id(cx);
-        let op_error = self.templates_store.read(cx).op_error().map(str::to_string);
+        let op_error = self
+            .templates_store
+            .read(cx)
+            .op_error()
+            .map(|e| crate::error_copy::text(e, cx).to_string());
         // A failed initial registry load must not read as a plausible-empty
         // registry (Default "missing") — `op_error` only covers writes.
         let (load_error, has_value) = {
             let cell = self.templates_store.read(cx).templates();
-            (cell.error().map(|e| e.to_string()), cell.has_value())
+            (
+                cell.error()
+                    .map(|e| crate::error_copy::text(e, cx).to_string()),
+                cell.has_value(),
+            )
         };
         let load_failed_blank = load_error.is_some() && !has_value && self.draft.is_none();
 
@@ -598,7 +606,7 @@ impl Render for TemplatesSettingsView {
                 .w_full()
                 .gap_3();
             for (i, t) in templates.iter().enumerate() {
-                list = list.child(self.render_row(t, default_id.as_deref(), (i + 1, count), cx));
+                list = list.child(self.render_row(t, default_id.as_deref(), (i, count), cx));
             }
             col = col.child(list);
             col = col.child(
@@ -879,7 +887,12 @@ impl TemplatesSettingsView {
 
         // Participants. The referenced globals render from the **live store
         // snapshot** (see `editor_referenced`), the owned agents from the draft.
-        card = card.child(field_label(&msg::templates_participants(cx), cx));
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(gpui::text!(msg::templates_participants(cx))),
+        );
         for (idx, r) in self.editor_referenced(draft, cx).iter().enumerate() {
             card = card.child(self.render_referenced(idx, r, cx));
         }

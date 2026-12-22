@@ -499,6 +499,32 @@ pub enum AppError {
     RegenerationInFlight { item_id: String },
 }
 
+/// The attestation failures whose message is a fixed sentence of this crate's,
+/// so a surface can say them in the reader's language
+/// ([`AppError::attestation_refusal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttestationRefusal {
+    /// The server attested an enclave measurement this client does not trust.
+    UntrustedMeasurement,
+    /// The connection's certificate is not the attested enclave's.
+    CertificateMismatch,
+}
+
+impl AttestationRefusal {
+    const ALL: [Self; 2] = [Self::UntrustedMeasurement, Self::CertificateMismatch];
+
+    /// The whole `message` of the [`AppError::Attestation`] it is reported as.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::UntrustedMeasurement => {
+                "the server's enclave measurement is not in your trusted_measurements list. The \
+                 running server version is not trusted by this client."
+            }
+            Self::CertificateMismatch => "TLS certificate does not match the attested enclave",
+        }
+    }
+}
+
 /// Why the client refused the server's current issuer key.
 ///
 /// Every token issued under one key hides among every other token under it,
@@ -570,15 +596,12 @@ impl AppError {
         let chain = request_error_text(e);
         if chain.contains("measurement") && chain.contains("allowed") {
             return AppError::Attestation {
-                message: "the server's enclave measurement is not in your \
-                          trusted_measurements list. The running server version \
-                          is not trusted by this client."
-                    .into(),
+                message: AttestationRefusal::UntrustedMeasurement.as_str().into(),
             };
         }
         if chain.contains("fingerprint") && chain.contains("mismatch") {
             return AppError::Attestation {
-                message: "TLS certificate does not match the attested enclave".into(),
+                message: AttestationRefusal::CertificateMismatch.as_str().into(),
             };
         }
         if chain.contains("attestation") {
@@ -589,6 +612,19 @@ impl AppError {
         AppError::Network {
             message: format!("request failed: {chain}"),
         }
+    }
+
+    /// Which fixed attestation refusal this is. `None` for every other error,
+    /// and for an attestation failure whose message carries a cause of its own.
+    /// The message is compared whole, so it is recognized only when this crate
+    /// wrote it, in this process or across the local control protocol.
+    pub fn attestation_refusal(&self) -> Option<AttestationRefusal> {
+        let AppError::Attestation { message } = self else {
+            return None;
+        };
+        AttestationRefusal::ALL
+            .into_iter()
+            .find(|refusal| refusal.as_str() == message)
     }
 
     pub(crate) fn db(e: impl std::fmt::Display) -> Self {
@@ -665,5 +701,32 @@ impl std::fmt::Debug for AccountSecret {
 impl std::fmt::Display for AccountSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<redacted>")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_this_crates_own_attestation_sentences_are_named() {
+        for refusal in AttestationRefusal::ALL {
+            let error = AppError::Attestation {
+                message: refusal.as_str().into(),
+            };
+            assert_eq!(error.attestation_refusal(), Some(refusal));
+        }
+        // One that carries a cause besides the sentence keeps its message.
+        let with_cause = AppError::Attestation {
+            message: format!(
+                "{}: node-2",
+                AttestationRefusal::CertificateMismatch.as_str()
+            ),
+        };
+        assert_eq!(with_cause.attestation_refusal(), None);
+        let elsewhere = AppError::Network {
+            message: AttestationRefusal::CertificateMismatch.as_str().into(),
+        };
+        assert_eq!(elsewhere.attestation_refusal(), None);
     }
 }
