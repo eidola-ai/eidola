@@ -1031,6 +1031,196 @@ fn outstanding_terms_are_announced_with_the_documents_to_accept(cx: &mut TestApp
     probe::set_probes_enabled(false);
 }
 
+/// A balance read naming `outstanding` and `upcoming` terms.
+fn balances_with_terms(outstanding: &[&str], upcoming: &[(&str, i64, &str)]) -> BalancesResult {
+    BalancesResult {
+        available: 4_200_000,
+        pools: Vec::new(),
+        terms_outstanding: outstanding.iter().map(|d| (*d).to_string()).collect(),
+        terms_upcoming: upcoming
+            .iter()
+            .map(|(document, version, date)| eidola_app_core::UpcomingTerms {
+                document: (*document).into(),
+                version: *version,
+                required_at: eidola_app_core::iso_to_ms(&format!("{date}T12:00:00Z")).unwrap(),
+            })
+            .collect(),
+    }
+}
+
+/// **Terms not required yet are a quiet note with the date, and the same
+/// documents and control as outstanding ones.** No alert is raised, since
+/// nothing is refused; the date is the published one. With another document
+/// already outstanding the alert stands beside the note, over one control.
+#[gpui::test]
+fn upcoming_terms_are_a_note_with_the_date_and_the_same_control(cx: &mut TestAppContext) {
+    use eidola_gui::account::AccountView;
+
+    let _guard = probes_on();
+
+    let stores = stub_stores(cx, |s| {
+        s.config_state = Some(probe_config_state());
+        s.eidola_trust = Some(probe_eidola_trust());
+        s.balances = Some(balances_with_terms(
+            &[],
+            &[("terms_of_service", 5, "2027-01-15")],
+        ));
+        s.backends = backends_fixture();
+    });
+    let document = |document: &str, version| eidola_app_core::TermsDocument {
+        document: document.into(),
+        version,
+        url: "https://example.invalid/".into(),
+        sha256: "c".repeat(64),
+    };
+    stores.account.update(cx, |s, cx| {
+        s.set_terms_for_test(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            eidola_gui::loadable::Loadable::loaded(vec![
+                document("terms_of_service", 5),
+                document("privacy_policy", 3),
+            ]),
+            cx,
+        );
+    });
+    let account = stores.account.clone();
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| AccountView::new(stores, window, cx))
+    });
+
+    let entries = fresh_entries(cx, window);
+    assert!(
+        !entries.iter().any(|(_, e)| e.role == gpui::Role::Alert),
+        "nothing is refused, so nothing alerts"
+    );
+    assert_probe(
+        &entries,
+        "settings/account/terms/upcoming",
+        gpui::Role::Label,
+        "A new version of a document you accepted is published. Nothing changes for your \
+         account before its date, and you can review and accept it now.",
+    );
+    assert_probe(
+        &entries,
+        "settings/account/terms/upcoming/terms-of-service",
+        gpui::Role::Label,
+        "Terms of Service (version 5): acceptance required from 2027-01-15",
+    );
+    for link in ["terms-of-service", "privacy-policy"] {
+        assert!(
+            entries
+                .iter()
+                .any(|(n, _)| *n == format!("settings/account/terms/link/{link}")),
+            "{link} is linked"
+        );
+    }
+    assert_probe(
+        &entries,
+        "settings/account/terms/accept",
+        gpui::Role::Button,
+        "I agree to the Terms of Service and Privacy Policy.",
+    );
+
+    account.update(cx, |s, cx| {
+        s.set_balances(
+            eidola_app_core::EIDOLA_BACKEND_ID,
+            balances_with_terms(
+                &["privacy_policy"],
+                &[("terms_of_service", 5, "2027-01-15")],
+            ),
+            cx,
+        )
+    });
+    let entries = fresh_entries(cx, window);
+    let count = |name: &str| entries.iter().filter(|(n, _)| n == name).count();
+    assert_eq!(count("settings/account/terms"), 1, "the alert");
+    assert_eq!(count("settings/account/terms/upcoming"), 1, "and the note");
+    assert_eq!(
+        count("settings/account/terms/accept"),
+        1,
+        "over one control"
+    );
+
+    probe::set_probes_enabled(false);
+}
+
+/// **The Library says there are terms to accept, from the balance the app
+/// already read.** It names the earliest date while nothing is refused, says
+/// so once conversions are, never alerts, and goes when a balance read names
+/// nothing. An account at a gateway that is off is not spoken for.
+#[gpui::test]
+fn the_library_says_when_there_are_terms_to_accept(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+
+    let stores = stub_stores(cx, |s| {
+        s.spaces = vec![space_info("s1", Some("Tides and the moon"))];
+        let mut backends = gateways_fixture();
+        backends
+            .iter_mut()
+            .find(|b| b.id == "staging")
+            .expect("staging")
+            .enabled = false;
+        s.backends = backends;
+    });
+    let account = stores.account.clone();
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| LibraryView::new(stores, window, cx))
+    });
+    let mut read = |backend: &str, balances: BalancesResult| {
+        account.update(cx, |s, cx| s.set_balances(backend, balances, cx));
+        fresh_entries(cx, window)
+    };
+    let silent = |entries: &[(String, probe::ProbeEntry)]| {
+        !entries.iter().any(|(n, _)| n.starts_with("library/terms"))
+    };
+
+    assert!(silent(&read("eidola", balances_with_terms(&[], &[]))));
+    assert!(
+        silent(&read(
+            "staging",
+            balances_with_terms(&["terms_of_service"], &[])
+        )),
+        "a gateway that is off"
+    );
+
+    let entries = read(
+        "eidola",
+        balances_with_terms(
+            &[],
+            &[
+                ("privacy_policy", 3, "2027-03-01"),
+                ("terms_of_service", 5, "2027-01-15"),
+            ],
+        ),
+    );
+    assert_probe(
+        &entries,
+        "library/terms",
+        gpui::Role::Label,
+        "The Terms of Service or Privacy Policy changed. Accept the new version before \
+         2027-01-15 to keep converting and buying credits.",
+    );
+    assert_probe(
+        &entries,
+        "library/terms/review",
+        gpui::Role::Button,
+        "Review in Settings ▸ Account",
+    );
+
+    let entries = read("eidola", balances_with_terms(&["terms_of_service"], &[]));
+    assert_probe(
+        &entries,
+        "library/terms",
+        gpui::Role::Label,
+        "The Terms of Service or Privacy Policy changed. No more credits can be converted or \
+         bought until you accept the new version.",
+    );
+
+    assert!(silent(&read("eidola", balances_with_terms(&[], &[]))));
+
+    probe::set_probes_enabled(false);
+}
+
 #[gpui::test]
 fn the_build_version_is_readable_in_about_and_updates(cx: &mut TestAppContext) {
     use eidola_gui::about::AboutView;

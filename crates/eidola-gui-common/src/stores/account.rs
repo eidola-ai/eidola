@@ -25,7 +25,7 @@ use eidola_app_core::config;
 use eidola_app_core::error::AppError;
 use eidola_app_core::{
     AccountCreateResult, AppCore, BalancesResult, CheckoutMint, PortalMint, PriceInfo,
-    SubscriptionInfo, TermsAcceptance, TermsDocument,
+    SubscriptionInfo, TermsAcceptance, TermsDocument, UpcomingTerms,
 };
 use gpui::{Context, Task};
 use tokio::sync::oneshot;
@@ -84,6 +84,16 @@ struct EmptyCells {
     subscription: Loadable<SubscriptionInfo>,
     terms: Loadable<Vec<TermsDocument>>,
     acceptance: Loadable<TermsAcceptance>,
+}
+
+/// Whether the documents read so far include every upcoming version.
+fn covers(terms: &Loadable<Vec<TermsDocument>>, upcoming: &[UpcomingTerms]) -> bool {
+    let documents = terms.value().map(Vec::as_slice).unwrap_or_default();
+    upcoming.iter().all(|u| {
+        documents
+            .iter()
+            .any(|d| d.document == u.document && d.version >= u.version)
+    })
 }
 
 impl AccountStore {
@@ -189,12 +199,14 @@ impl AccountStore {
         cells.balances_task = Some(cx.spawn(async move |this, cx| {
             let result = bridge(core, |c| async move { c.account_balances(&backend).await }).await;
             let _ = this.update(cx, |this, cx| {
-                // Outstanding terms are shown with the documents to accept,
-                // so the snapshot is read the moment they are named.
-                let review = result
-                    .as_ref()
-                    .is_ok_and(|b| !b.terms_outstanding.is_empty());
                 let cells = this.cells(&key);
+                // Terms to accept are shown with the documents, so the
+                // snapshot is read the moment they are named: at every read
+                // while the account is refused, and once per version while
+                // it is not, since that may go on for weeks.
+                let review = result.as_ref().is_ok_and(|b| {
+                    !b.terms_outstanding.is_empty() || !covers(&cells.terms, &b.terms_upcoming)
+                });
                 cells.balances = std::mem::take(&mut cells.balances).resolve(result);
                 cells.balances_task = None;
                 if review && cells.terms_task.is_none() {
@@ -288,7 +300,7 @@ impl AccountStore {
     }
 
     /// Re-read the required documents for an existing account whose balance
-    /// read named some outstanding: the snapshot the Account pane shows and
+    /// read named some to accept: the snapshot the Account pane shows and
     /// then submits ([`AccountStore::request_accept_terms`]). Unlike
     /// [`AccountStore::refresh_terms`] it is not a step of account setup, so
     /// it enables nothing.
@@ -318,8 +330,8 @@ impl AccountStore {
 
     /// Record the owner's acceptance of `presented` — **the snapshot the
     /// surface rendered**, read from [`AccountStore::terms`] — for the account
-    /// `backend` holds, then re-read the balance, whose `terms_outstanding`
-    /// says whether anything is still owed. Acceptance is recorded exactly as
+    /// `backend` holds, then re-read the balance, which says whether anything
+    /// is still owed, now or by a date. Acceptance is recorded exactly as
     /// at account creation (`AppCore::accept_terms`), and it lets this
     /// process convert credits again.
     pub fn request_accept_terms(
@@ -679,5 +691,45 @@ impl AccountStore {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The documents are read again only for an upcoming version not among
+    /// them, so weeks of balance reads do not each ask for the same ones.
+    #[test]
+    fn documents_already_read_cover_the_versions_they_name() {
+        let document = |document: &str, version| TermsDocument {
+            document: document.into(),
+            version,
+            url: "https://example.invalid/".into(),
+            sha256: "c".repeat(64),
+        };
+        let upcoming = [UpcomingTerms {
+            document: "terms_of_service".into(),
+            version: 5,
+            required_at: 0,
+        }];
+        let read = |docs| Loadable::loaded(docs);
+        assert!(covers(&Loadable::NotLoaded, &[]));
+        assert!(!covers(&Loadable::NotLoaded, &upcoming));
+        assert!(!covers(
+            &read(vec![
+                document("terms_of_service", 4),
+                document("privacy_policy", 5)
+            ]),
+            &upcoming
+        ));
+        assert!(covers(
+            &read(vec![document("terms_of_service", 5)]),
+            &upcoming
+        ));
+        assert!(covers(
+            &read(vec![document("terms_of_service", 6)]),
+            &upcoming
+        ));
     }
 }

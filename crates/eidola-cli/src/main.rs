@@ -13,7 +13,7 @@ use eidola_app_core::EIDOLA_BACKEND_ID;
 use eidola_app_core::accounts::backend_or_default;
 use eidola_app_core::error::AppError;
 use eidola_app_core::ipc::ProtocolError;
-use eidola_app_core::{ChatStreamEvent, TermsAcceptance, TermsDocument, config};
+use eidola_app_core::{ChatStreamEvent, TermsAcceptance, TermsDocument, UpcomingTerms, config};
 
 use client::Failure;
 use session::{Session, Startup};
@@ -1449,7 +1449,7 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     }
                     // Unconditional, above the `--yes` branch: that flag skips
                     // the *prompt*, never the display.
-                    println!("the server requires acceptance of:");
+                    println!("current documents:");
                     for line in terms_lines(&docs) {
                         println!("{}", terminal::out(line));
                     }
@@ -1601,6 +1601,9 @@ async fn run(session: &Session, cli: Cli) -> Result<(), Failure> {
                     }
                     if let Some(line) = terms_outstanding_line(&balances.terms_outstanding, backend)
                     {
+                        println!("{line}");
+                    }
+                    for line in terms_upcoming_lines(&balances.terms_upcoming, backend) {
                         println!("{line}");
                     }
                     Ok(())
@@ -3303,14 +3306,44 @@ fn terms_outstanding_line(documents: &[String], backend: Option<&str>) -> Option
     if documents.is_empty() {
         return None;
     }
+    Some(format!(
+        "terms: acceptance required for {} — conversions and purchases are refused until \
+         `{}`",
+        terminal::out(documents.join(" and ")),
+        accept_terms_command(backend)
+    ))
+}
+
+/// The status lines for documents with a newer version the account does not
+/// have to accept yet: one per document with the day it is required from,
+/// then the command that accepts them early. Empty when there are none.
+fn terms_upcoming_lines(upcoming: &[UpcomingTerms], backend: Option<&str>) -> Vec<String> {
+    let mut lines: Vec<String> = upcoming
+        .iter()
+        .map(|t| {
+            format!(
+                "terms: {} changed (v{}) — acceptance required from {}",
+                terminal::out(t.document.as_str()),
+                t.version,
+                t.required_date()
+            )
+        })
+        .collect();
+    if !lines.is_empty() {
+        lines.push(format!(
+            "  nothing is refused before then; review and accept any time with `{}`",
+            accept_terms_command(backend)
+        ));
+    }
+    lines
+}
+
+/// The command that accepts the current documents for `backend`'s account.
+fn accept_terms_command(backend: Option<&str>) -> String {
     let flag = backend
         .map(|b| format!(" --backend {b}"))
         .unwrap_or_default();
-    Some(format!(
-        "terms: acceptance required for {} — conversions and purchases are refused until \
-         `eidola account{flag} accept-terms`",
-        terminal::out(documents.join(" and "))
-    ))
+    format!("eidola account{flag} accept-terms")
 }
 
 /// One line per document: what it is, which version, where to read it, and
@@ -4159,6 +4192,32 @@ mod tests {
         assert!(lines[0].contains("v4"));
         assert!(lines[0].contains(&doc.url));
         assert!(lines[0].contains(&doc.sha256));
+    }
+
+    #[test]
+    fn upcoming_terms_name_each_document_its_date_and_the_command() {
+        assert!(terms_upcoming_lines(&[], None).is_empty());
+        let upcoming = |document: &str, version, date: &str| UpcomingTerms {
+            document: document.into(),
+            version,
+            required_at: eidola_app_core::iso_to_ms(&format!("{date}T12:00:00Z")).unwrap(),
+        };
+        let lines = terms_upcoming_lines(
+            &[
+                upcoming("terms_of_service", 5, "2027-01-15"),
+                upcoming("privacy_policy", 3, "2027-03-01"),
+            ],
+            Some("staging"),
+        );
+        assert_eq!(
+            lines,
+            [
+                "terms: terms_of_service changed (v5) — acceptance required from 2027-01-15",
+                "terms: privacy_policy changed (v3) — acceptance required from 2027-03-01",
+                "  nothing is refused before then; review and accept any time with \
+                 `eidola account --backend staging accept-terms`",
+            ]
+        );
     }
 
     #[test]

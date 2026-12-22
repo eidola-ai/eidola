@@ -91,6 +91,9 @@ struct AppGlobal {
     /// this on close — `try_focus_existing_singleton` checks the cached id
     /// against `cx.windows()` each time and self-heals a stale handle.
     settings_window: Option<WindowHandle<Root>>,
+    /// The open Settings window's view, weakly, for the same reason as
+    /// `record_view`: [`open_account_settings`] has to reach the pane.
+    settings_view: Option<gpui::WeakEntity<SettingsView>>,
     /// The single Library window, if open. Same singleton discipline as
     /// `settings_window`.
     library_window: Option<WindowHandle<Root>>,
@@ -120,6 +123,7 @@ impl AppGlobal {
             stores,
             about_window: None,
             settings_window: None,
+            settings_view: None,
             library_window: None,
             updates_window: None,
             record_window: None,
@@ -1310,17 +1314,42 @@ fn open_settings_window(cx: &mut App, saved: Option<&OpenWindow>) {
     let opts = base_window_options(cx, bounds, 420., 320.);
     let opts = open_windows::placed(opts, saved, cx);
 
+    let captured: std::rc::Rc<std::cell::RefCell<Option<gpui::WeakEntity<SettingsView>>>> =
+        Default::default();
+    let sink = captured.clone();
     let handle = cx.open_window(opts, |window, cx| {
         theme::observe_window_appearance(window);
         open_windows::track(WindowContent::Settings, None, window, cx);
         window.set_window_title("Settings");
         let view = cx.new(|cx| SettingsView::new(stores.clone(), window, cx));
+        *sink.borrow_mut() = Some(view.downgrade());
         let view = chrome::ChromeRoot::wrap(view.into(), cx);
         cx.new(|cx| chrome::themed_root(view, window, cx))
     });
 
     if let Ok(handle) = handle {
-        cx.global_mut::<AppGlobal>().settings_window = Some(handle);
+        let global = cx.global_mut::<AppGlobal>();
+        global.settings_window = Some(handle);
+        global.settings_view = captured.borrow().clone();
+    }
+}
+
+/// Open Settings ▸ Account on `gateway`'s account: where the Library's terms
+/// notice leads. Raises the existing Settings window when there is one.
+pub fn open_account_settings(cx: &mut App, gateway: &str) {
+    if !cx.has_global::<AppGlobal>() {
+        return;
+    }
+    if !try_focus_existing_settings(cx) {
+        open_settings_window(cx, None);
+    }
+    let view = cx
+        .global::<AppGlobal>()
+        .settings_view
+        .clone()
+        .and_then(|w| w.upgrade());
+    if let Some(view) = view {
+        view.update(cx, |view, cx| view.show_account(gateway, cx));
     }
 }
 
