@@ -409,7 +409,8 @@ fn link_row(
         .text_color(cx.theme().link)
         .on_mouse_down(MouseButton::Left, keep_keyboard)
         .on_click(cx.listener(move |this, _, _, cx| this.open(url.clone(), cx)))
-        .child(text)
+        // A flex item of its own, so that a long line wraps.
+        .child(div().min_w_0().child(text))
 }
 
 /// A document's link label: its published name and the version acceptance
@@ -526,7 +527,7 @@ impl OnboardingView {
                             .text_color(cx.theme().muted_foreground)
                             .on_mouse_down(MouseButton::Left, keep_keyboard)
                             .on_click(cx.listener(|this, _, _, cx| this.skip_account(cx)))
-                            .child(msg::onboarding_cta_skip_account(cx))
+                            .child(div().min_w_0().child(msg::onboarding_cta_skip_account(cx)))
                             .into_any_element(),
                     );
                 }
