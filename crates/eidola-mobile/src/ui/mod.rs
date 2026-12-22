@@ -13,7 +13,7 @@
 //! - [`shell_copy`]: what a failed shell call says to the reader.
 //! - [`theme`], [`i18n`]: the shared Circadian look and the compile-time
 //!   locales, wired to this app.
-//! - [`probe`]: roles and labels, and the development bundle's probe mirror.
+//! - [`probe`]: roles and labels, and the names a development bundle's UI tests use.
 //!
 //! The interface is target-independent; only its entry point (`crate::web`)
 //! is wasm32.

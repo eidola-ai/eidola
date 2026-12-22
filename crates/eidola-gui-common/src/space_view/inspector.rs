@@ -739,6 +739,9 @@ impl SpaceView {
                     el.child(
                         Input::new(state)
                             .aria_label("Space title")
+                            .when(crate::probe::probes_enabled(), |input| {
+                                input.accessibility_id("space/inspector/title")
+                            })
                             .py(crate::theme::INPUT_PY),
                     )
                 }),

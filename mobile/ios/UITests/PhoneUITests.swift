@@ -1,9 +1,10 @@
 // Drives the app's phone interface in the Simulator with real taps and typing: a development
 // bundle (mobile/build-bundle.sh --dev-backend) whose default agent answers from
 // mobile/tools/openai_stub.py on this machine, so a whole conversation runs through the shell's
-// pipe and app-core's real turn. The bundle mirrors its probes into the page as labelled,
-// touch-transparent elements; this test finds them by probe name and taps their centres, which
-// land on the app's canvas. Run by ios/test-ui.sh, which also records the screen.
+// pipe and app-core's real turn. The page mirrors the accessibility tree as elements
+// over the app's canvas, and a development bundle gives each its probe name as an identifier;
+// this test finds them by it and taps their centres. Run by ios/test-ui.sh, which also records
+// the screen.
 import XCTest
 
 final class PhoneUITests: XCTestCase {
@@ -24,15 +25,15 @@ final class PhoneUITests: XCTestCase {
         if let shots { try? png.write(to: URL(fileURLWithPath: shots).appendingPathComponent("\(name).png")) }
     }
 
-    /// The mirrored probe named `name`.
+    /// The element of the probe named `name`: the name is its accessibility id.
     private func probe(_ name: String) -> XCUIElement {
         app.webViews.firstMatch.descendants(matching: .any)
-            .matching(NSPredicate(format: "label == %@", name)).firstMatch
+            .matching(NSPredicate(format: "identifier == %@", name)).firstMatch
     }
 
     private func probes(prefix: String) -> [XCUIElement] {
         app.webViews.firstMatch.descendants(matching: .any)
-            .matching(NSPredicate(format: "label BEGINSWITH %@", prefix)).allElementsBoundByIndex
+            .matching(NSPredicate(format: "identifier BEGINSWITH %@", prefix)).allElementsBoundByIndex
     }
 
     /// A device asks for local network access at a new install's first connect to this Mac (the
@@ -50,7 +51,7 @@ final class PhoneUITests: XCTestCase {
             springboard.coordinate(withNormalizedOffset: .zero)
                 .withOffset(CGVector(dx: frame.midX, dy: frame.midY)).tap()
             let retry = app.webViews.firstMatch.descendants(matching: .any)
-                .matching(NSPredicate(format: "label ENDSWITH '/retry'")).firstMatch
+                .matching(NSPredicate(format: "identifier ENDSWITH '/retry'")).firstMatch
             if retry.waitForExistence(timeout: 5) {
                 retry.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
             }
@@ -79,7 +80,7 @@ final class PhoneUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter().wait(for: [expectation], timeout: timeout), .completed, "\(name) stayed")
     }
 
-    /// Tap a probe's centre: the mirror lets the touch through to the canvas.
+    /// Tap a probe's centre: the touch lands on the canvas.
     private func tap(_ name: String) {
         waitFor(name).coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
     }
@@ -414,7 +415,7 @@ final class PhoneUITests: XCTestCase {
         tap("library/row/0")
         // A conversation reopens at its newest post.
         let anyPost = app.webViews.firstMatch.descendants(matching: .any)
-            .matching(NSPredicate(format: "label BEGINSWITH 'space/post/'")).firstMatch
+            .matching(NSPredicate(format: "identifier BEGINSWITH 'space/post/'")).firstMatch
         XCTAssertTrue(anyPost.waitForExistence(timeout: 30), "the conversation did not reopen")
         sleep(1)
         shot("13-conversation-night-end")
