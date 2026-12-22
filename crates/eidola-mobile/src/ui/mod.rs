@@ -27,6 +27,7 @@ pub mod host;
 pub mod i18n;
 pub mod library;
 pub mod loadable;
+pub mod motion;
 pub mod nav;
 pub mod onboarding;
 pub mod probe;
@@ -73,6 +74,7 @@ pub fn init(cx: &mut App) {
     #[cfg(feature = "dev")]
     eidola_gui_common::probe::set_probes_enabled(true);
     gpui_component::init(cx);
+    motion::install(cx);
     gpui_markdown_editor::init(cx);
     theme::install(cx);
     use eidola_gui_common::actions::{FindInSpace, ToggleInspector};

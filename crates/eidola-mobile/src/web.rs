@@ -39,6 +39,8 @@ extern "C" {
     fn fetch_text(path: &str) -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(js_name = watchVisibility)]
     fn watch_visibility(on_visible: &Closure<dyn FnMut()>);
+    #[wasm_bindgen(js_name = watchReducedMotion)]
+    fn watch_reduced_motion(on_change: &Closure<dyn FnMut(bool)>);
 }
 
 #[wasm_bindgen(module = "/js/nav.js")]
@@ -74,6 +76,13 @@ fn listen_for_back() {
     let on_visible = Closure::<dyn FnMut()>::new(crate::ui::nav::came_to_foreground);
     watch_visibility(&on_visible);
     on_visible.forget();
+}
+
+/// Report the device's reduced-motion setting, for the page's lifetime.
+fn listen_for_reduced_motion() {
+    let on_change = Closure::<dyn FnMut(bool)>::new(crate::ui::motion::set_reduced);
+    watch_reduced_motion(&on_change);
+    on_change.forget();
 }
 
 /// The page's own calls, for the interface's host.
@@ -249,6 +258,7 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
     // Panics and gpui's log to the console.
     gpui_platform::web_init();
     listen_for_back();
+    listen_for_reduced_motion();
     let transport = WebTransport::connect().map_err(|e| JsValue::from_str(&e))?;
     let boot: ui::app::Boot = Box::pin(async move {
         #[cfg(feature = "dev")]

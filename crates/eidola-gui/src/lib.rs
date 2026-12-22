@@ -24,6 +24,7 @@ pub mod lifecycle;
 pub use eidola_gui_common::loadable;
 pub mod login_item;
 pub use eidola_gui_common::network_copy;
+mod motion;
 pub mod network_settings;
 pub mod onboarding;
 pub mod open_windows;
@@ -202,6 +203,7 @@ pub fn run_with(opts: LaunchOptions) {
         // pass-through, so the opt-out needs no platform gate.
         gpui_component::set_window_border_enabled(false, cx);
         theme::install(cx);
+        motion::install(cx);
         // The source locale until `i18n::wire_config` below resolves the real
         // one — the same install-then-wire shape the theme uses.
         i18n::install(cx);

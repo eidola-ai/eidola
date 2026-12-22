@@ -35,3 +35,10 @@ export function watchVisibility(onVisible) {
     }
   });
 }
+
+/** `onChange` runs with whether the device asks for reduced motion: now, and when that changes. */
+export function watchReducedMotion(onChange) {
+  const query = window.matchMedia("(prefers-reduced-motion: reduce)");
+  onChange(query.matches);
+  query.addEventListener("change", () => onChange(query.matches));
+}

@@ -1141,6 +1141,15 @@ impl MarkdownEditorState {
         self.content_y_at(self.state.selection.head(), self.caret_downstream())
     }
 
+    /// The foot of the caret's row at the content's left edge, in the window:
+    /// where a host puts a menu that no pointer opened. `None` before the first
+    /// paint.
+    pub fn caret_menu_anchor(&self) -> Option<Point<Pixels>> {
+        let origin = self.last_bounds?.origin;
+        let (_, bottom) = self.caret_content_y()?;
+        Some(gpui::point(origin.x, origin.y + bottom))
+    }
+
     /// The vertical span of an arbitrary source `offset`, relative to the
     /// editor's laid-out content top — [`Self::caret_content_y`] generalized
     /// to any offset, for a host that scrolls something *other* than the caret

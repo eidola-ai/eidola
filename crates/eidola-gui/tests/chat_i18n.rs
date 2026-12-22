@@ -7,7 +7,8 @@ use std::sync::{Mutex, MutexGuard};
 mod a11y;
 
 use eidola_app_core::{
-    ParticipantInfo, PostBlock, PostNode, PostParticipant, PostTrace, TraceEntry,
+    IncomingReference, ParticipantInfo, PostBlock, PostNode, PostParticipant, PostReference,
+    PostTrace, TraceEntry,
 };
 use eidola_gui::probe::{self, ProbeEntry};
 use eidola_gui::space::StreamingResponse;
@@ -730,5 +731,320 @@ fn find_and_its_results_are_readable(cx: &mut TestAppContext) {
     assert_readable(
         &a11y::tree(cx, window),
         &["1 sur 2", "Tous les résultats", "Vous : a kestrel"],
+    );
+}
+
+const MENU_KEY: &str = if cfg!(target_os = "macos") {
+    "ctrl-enter"
+} else {
+    "menu"
+};
+
+fn menu(cx: &mut TestAppContext, view: &Entity<SpaceView>) -> Option<Vec<String>> {
+    view.read_with(cx, |v, cx| v.context_menu_items_for_test(cx))
+}
+
+/// Open the menu with the keyboard and run the row called `label` with it.
+#[track_caller]
+fn choose(cx: &mut TestAppContext, window: AnyWindowHandle, view: &Entity<SpaceView>, label: &str) {
+    press(cx, window, "shift-f10");
+    let items = menu(cx, view).expect("Shift+F10 opens the menu");
+    let row = items
+        .iter()
+        .position(|item| item == label)
+        .unwrap_or_else(|| panic!("{label:?} is not offered: {items:?}"));
+    draw(cx, window);
+    for _ in 0..row {
+        press(cx, window, "down");
+    }
+    press(cx, window, "enter");
+    assert!(menu(cx, view).is_none(), "{label:?} closes the menu");
+    draw(cx, window);
+}
+
+fn clipboard(cx: &mut TestAppContext) -> Option<String> {
+    cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+}
+
+/// Every row of a post's menu, reached and run without a pointer: the whole
+/// post is selected first, and the rows that need a selection follow from it.
+#[gpui::test]
+fn a_posts_whole_menu_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let quoting = |cx: &mut TestAppContext| {
+        let (window, view, _) = open(
+            cx,
+            vec![
+                post("a1", None, None, "words to quote"),
+                post("a2", Some("a1"), Some("Gemma"), "an answer"),
+            ],
+        );
+        press(cx, window, "down");
+        draw(cx, window);
+        choose(cx, window, &view, "Select All");
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.tree_focus_for_test(),
+                Some(("a1".to_string(), None)),
+                "the post has the keyboard again"
+            )
+        });
+        (window, view)
+    };
+
+    let (window, view) = quoting(cx);
+    choose(cx, window, &view, "Copy");
+    assert_eq!(clipboard(cx).as_deref(), Some("words to quote"));
+    choose(cx, window, &view, "Quote Elsewhere…");
+    assert_readable(
+        &a11y::tree(cx, window),
+        &["Quote into another conversation"],
+    );
+
+    for verb in ["Quote", "Quote in Reply"] {
+        let (window, view) = quoting(cx);
+        choose(cx, window, &view, verb);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.active_draft_references_for_test().len(), 1, "{verb}")
+        });
+    }
+}
+
+/// The same for the menu over the reader's own words.
+#[gpui::test]
+fn the_composers_whole_menu_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "question")]);
+    for key in ["h", "i"] {
+        press(cx, window, key);
+    }
+    draw(cx, window);
+    choose(cx, window, &view, "Select All");
+    choose(cx, window, &view, "Copy");
+    assert_eq!(clipboard(cx).as_deref(), Some("hi"));
+    choose(cx, window, &view, "Cut");
+    let draft = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, _, cx| {
+            view.read(cx)
+                .draft_editor_at_for_test(0)
+                .map(|e| e.read(cx).value().to_string())
+        })
+        .unwrap()
+    };
+    assert_eq!(draft(cx).as_deref(), Some(""));
+    choose(cx, window, &view, "Paste");
+    assert_eq!(
+        draft(cx).as_deref(),
+        Some("hi"),
+        "the composer kept the keyboard"
+    );
+}
+
+/// The platform's own key opens it too, on its first row, and Escape puts the
+/// reader back on the post. A press with nothing under the keyboard does
+/// nothing.
+#[gpui::test]
+fn the_platforms_menu_key_opens_the_focused_posts_menu(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "words")]);
+    press(cx, window, MENU_KEY);
+    assert_eq!(menu(cx, &view), None);
+
+    press(cx, window, "down");
+    draw(cx, window);
+    press(cx, window, MENU_KEY);
+    let tree = a11y::tree(cx, window);
+    assert_eq!(
+        tree.focused().and_then(|n| n.label.as_deref()),
+        Some("Select All"),
+        "a screen reader is on the first row:\n{tree}"
+    );
+    press(cx, window, "escape");
+    draw(cx, window);
+    assert_eq!(menu(cx, &view), None);
+    let tree = a11y::tree(cx, window);
+    assert_eq!(
+        tree.focused().map(|n| n.role.as_str()),
+        Some("Article"),
+        "{tree}"
+    );
+}
+
+/// A screen reader's own "show menu" works on a post the keyboard is not on.
+#[gpui::test]
+fn a_screen_reader_can_show_a_posts_menu(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "words")]);
+    let tree = a11y::tree(cx, window);
+    let article = tree.named(Role::Article, "You · 9:05 PM").id;
+    cx.simulate_accessibility_action(
+        window,
+        article,
+        gpui::accesskit::Action::ShowContextMenu,
+        None,
+    );
+    cx.run_until_parked();
+    assert_eq!(menu(cx, &view), Some(vec!["Select All".to_string()]));
+    a11y::tree(cx, window).named(Role::Menu, "Post menu");
+}
+
+/// A reader on a reply's "Thinking…" toggle is still on it when the reply
+/// settles into a post, and on something when there is no toggle to be on.
+#[gpui::test]
+fn the_reasoning_toggle_keeps_the_keyboard_when_the_reply_settles(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    for declined in [false, true] {
+        let question = post("a1", None, None, "question");
+        let answer = post("a2", Some("a1"), Some("Gemma"), "answer");
+        let (window, view, _) = open(cx, vec![question.clone()]);
+        let space = view.read_with(cx, |v, _| v.space().clone());
+        let seq = cx.update(|cx| {
+            space.update(cx, |s, cx| {
+                s.push_streaming_turn_for_test(
+                    Some("gemma".into()),
+                    Some("a1".into()),
+                    StreamingResponse {
+                        reasoning: "hmm".into(),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+        });
+        draw(cx, window);
+        let tree = a11y::tree(cx, window);
+        let toggle = tree.probed(&format!("space/reasoning/toggle/{seq}")).id;
+        cx.simulate_accessibility_action(window, toggle, gpui::accesskit::Action::Focus, None);
+        cx.run_until_parked();
+        let tree = a11y::tree(cx, window);
+        assert_eq!(tree.focused().map(|n| n.id), Some(toggle), "{tree}");
+
+        let nodes = if declined {
+            vec![question]
+        } else {
+            vec![question, answer]
+        };
+        cx.update(|cx| {
+            space.update(cx, |s, cx| {
+                s.apply_turn_success_for_test(seq, nodes, declined, cx)
+            })
+        });
+        cx.run_until_parked();
+        let tree = a11y::tree(cx, window);
+        if declined {
+            press(cx, window, "down");
+            draw(cx, window);
+            view.read_with(cx, |v, _| {
+                assert!(v.tree_focus_for_test().is_some(), "the arrows still work")
+            });
+        } else {
+            assert_eq!(
+                tree.focused().and_then(|n| n.probe.as_deref()),
+                Some("space/post/1/reasoning"),
+                "{tree}"
+            );
+        }
+    }
+}
+
+fn quote(ordinal: i64, snippet: Option<&str>) -> PostReference {
+    PostReference {
+        antecedent_action_id: "x1".into(),
+        ordinal,
+        content_block_id: Some("bx".into()),
+        range_start: Some(0),
+        range_end: Some(4),
+        annotation: None,
+        delegation_end: None,
+        snippet: snippet.map(Into::into),
+        antecedent_author_label: "Ada".into(),
+        antecedent_author_kind: "agent".into(),
+    }
+}
+
+#[gpui::test]
+fn a_posts_quotes_are_readable(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let mut quoting = post("a1", None, None, "see these");
+    quoting.references = vec![quote(1, Some("an earlier passage")), quote(2, None)];
+    let (window, _, _) = open(cx, vec![quoting]);
+    for (tag, first, second) in [
+        (
+            "en",
+            "Reference 1: Ada — an earlier passage",
+            "Reference 2: Ada — quoted an earlier version",
+        ),
+        (
+            "zh-Hans",
+            "引用 1：Ada——an earlier passage",
+            "引用 2：Ada——引用了较早的版本",
+        ),
+    ] {
+        speak(cx, tag);
+        let tree = a11y::tree(cx, window);
+        assert_readable(&tree, &[first, second]);
+        assert_eq!(
+            tree.probed("space/post/0/footnote/1").label.as_deref(),
+            Some(first)
+        );
+    }
+}
+
+#[gpui::test]
+fn the_posts_quoting_a_passage_are_readable(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let mut quoted = post("a1", None, None, "the sentence everything hangs off");
+    quoted.blocks[0].id = "b1".into();
+    let (window, view, _) = open(cx, vec![quoted]);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    let incoming = |action: &str, author: &str, title: &str| IncomingReference {
+        action_id: action.into(),
+        item_id: format!("item-{action}"),
+        space_id: format!("space-{action}"),
+        ordinal: 1,
+        content_block_id: Some("b1".into()),
+        range_start: Some(4),
+        range_end: Some(12),
+        annotation: None,
+        created_at: 0,
+        author_label: author.into(),
+        author_kind: "agent".into(),
+        space_title: Some(title.into()),
+    };
+    cx.update(|cx| {
+        space.update(cx, |s, _| {
+            s.seed_incoming_references_for_test(
+                "a1",
+                vec![
+                    incoming("x1", "Sofia", "Spring tides"),
+                    incoming("x2", "Mara", "The moon"),
+                ],
+            )
+        })
+    });
+    cx.update_window(window, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.click_highlight_for_test("a1", &[0, 1], window, cx)
+        })
+    })
+    .unwrap();
+    assert_readable(
+        &a11y::tree(cx, window),
+        &[
+            "Posts quoting this passage",
+            "Sofia, in Spring tides",
+            "Mara, in The moon",
+        ],
+    );
+    speak(cx, "es");
+    let tree = a11y::tree(cx, window);
+    assert_readable(&tree, &["Sofia, en Spring tides", "Mara, en The moon"]);
+    assert!(
+        !tree
+            .probed("space/highlight/picker/0")
+            .children
+            .iter()
+            .any(|n| n.label.is_some()),
+        "{tree}"
     );
 }

@@ -273,10 +273,21 @@ impl SpaceView {
         })
         .when_some(article, |d, (i, label, value)| {
             let name = format!("space/post/{i}");
+            let view = cx.entity().downgrade();
+            let menu_node = node.id.clone();
             match value {
                 Some(value) => d.probe_value(name, gpui::Role::Article, label, value),
                 None => d.probe(name, gpui::Role::Article, label),
             }
+            .on_a11y_action(
+                gpui::accesskit::Action::ShowContextMenu,
+                move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_context_menu_on_post(&menu_node, window, cx);
+                    })
+                    .ok();
+                },
+            )
         })
         // Wave B: the *focused* post row tracks the view's single post
         // focus handle. `Role::Article` already made the row focusable and
@@ -369,6 +380,11 @@ impl SpaceView {
                     cx,
                 )
                 .aria_expanded(post.reasoning_expanded)
+                .track_focus(&reasoning_handle(
+                    &self.reasoning_focus,
+                    node.id.clone(),
+                    cx,
+                ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.space
                         .update(cx, |s, cx| s.toggle_message_reasoning(i, cx));
@@ -1062,6 +1078,42 @@ impl SpaceView {
         cx.notify();
     }
 
+    /// Drop the reasoning toggles' handles that no longer have a toggle, and
+    /// move the keyboard off one that had it: to the post when the post is
+    /// still here, otherwise back to the reader's place.
+    pub(crate) fn sync_reasoning_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut held = None;
+        let space = self.space.read(cx);
+        let live: Vec<u64> = space.streams().iter().map(|t| t.seq).collect();
+        self.streaming_reasoning_focus.get_mut().retain(|seq, h| {
+            let kept = live.contains(seq);
+            if !kept && h.is_focused(window) {
+                held = Some(None);
+            }
+            kept
+        });
+        let posts = &self.posts;
+        let bodies = &self.bodies;
+        self.reasoning_focus.get_mut().retain(|id, h| {
+            let kept = posts
+                .iter()
+                .enumerate()
+                .any(|(i, p)| p.reasoning.is_some() && super::model::node_id(posts, i) == *id);
+            if !kept && h.is_focused(window) {
+                held = Some(bodies.contains_key(id).then(|| id.clone()));
+            }
+            kept
+        });
+        match held {
+            Some(Some(post)) => self.focus_post(post, window, cx),
+            Some(None) => {
+                let home = self.keyboard_home(cx);
+                window.focus(&home, cx);
+            }
+            None => {}
+        }
+    }
+
     /// **Continue** a cut-off answer (`Space::continue_post`): a new generation
     /// of the post that picks up where it stopped. Like [`Self::regenerate`],
     /// an accepted press takes the verb's own row away — the space stops
@@ -1328,6 +1380,7 @@ impl SpaceView {
                     cx,
                 )
                 .aria_expanded(streaming.expanded)
+                .track_focus(&reasoning_handle(&self.streaming_reasoning_focus, seq, cx))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.space
                         .update(cx, |s, cx| s.toggle_streaming_reasoning(seq, cx));
@@ -1729,6 +1782,20 @@ pub(crate) fn verb_button(
         .text_color(fg)
         .hover(move |s| s.text_color(fg_hover).bg(bg_hover))
         .child(label.into())
+}
+
+/// The handle a reasoning toggle tracks, minted where it is first drawn.
+fn reasoning_handle<K: std::hash::Hash + Eq>(
+    handles: &std::cell::RefCell<std::collections::HashMap<K, gpui::FocusHandle>>,
+    key: K,
+    cx: &gpui::App,
+) -> gpui::FocusHandle {
+    handles
+        .borrow_mut()
+        .entry(key)
+        .or_insert_with(|| cx.focus_handle())
+        .clone()
+        .tab_stop(!crate::focus::tab_stops_suppressed())
 }
 
 /// The thinking disclosure's label + accessible name, for the three states the

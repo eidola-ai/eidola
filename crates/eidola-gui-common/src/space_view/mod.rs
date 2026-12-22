@@ -874,6 +874,13 @@ pub struct SpaceView {
     /// handler asks its handle for containment first and hands the keyboard
     /// back ([`SpaceView::continue_answer`]).
     pub(crate) continue_focus: std::cell::RefCell<HashMap<SharedString, FocusHandle>>,
+    /// The keyboard handle each settled post's reasoning toggle tracks, by post
+    /// node, and each streaming reply's, by turn. A reply that settles passes
+    /// its handle to its post (`SpaceEvent::TurnEnded`), so a reader on the
+    /// toggle stays on it; [`SpaceView::sync_reasoning_focus`] answers for a
+    /// toggle that has nowhere to go.
+    pub(crate) reasoning_focus: std::cell::RefCell<HashMap<SharedString, FocusHandle>>,
+    pub(crate) streaming_reasoning_focus: std::cell::RefCell<HashMap<u64, FocusHandle>>,
     /// The generations this window asked to regenerate and was told were
     /// already being regenerated elsewhere (see
     /// `SpaceEvent::RegenerationCollided`).
@@ -1294,6 +1301,8 @@ impl SpaceView {
             announced: 0,
             truncated_posts: HashSet::new(),
             continue_focus: std::cell::RefCell::new(HashMap::new()),
+            reasoning_focus: std::cell::RefCell::new(HashMap::new()),
+            streaming_reasoning_focus: std::cell::RefCell::new(HashMap::new()),
             regenerating_elsewhere: HashSet::new(),
             marks_seen: HashSet::new(),
             find: None,
@@ -2703,6 +2712,13 @@ impl SpaceView {
                 // onto the post it wrote; the leaf is already gone (see
                 // `follow_completed_turn`).
                 self.follow_completed_turn(*seq, response_action_id.as_deref());
+                if let Some(id) = response_action_id
+                    && let Some(handle) = self.streaming_reasoning_focus.get_mut().remove(seq)
+                {
+                    self.reasoning_focus
+                        .get_mut()
+                        .insert(SharedString::from(id.clone()), handle);
+                }
                 self.announce_ending(response_action_id.as_deref(), *truncated);
             }
             SpaceEvent::Failed(e) => {
@@ -3137,6 +3153,7 @@ impl Render for SpaceView {
         // Tree focus is *observed*, not merely bookkept: see
         // `keyboard::sync_tree_focus`.
         self.sync_tree_focus(window, cx);
+        self.sync_reasoning_focus(window, cx);
         self.ensure_affordance_slots(cx);
 
         // Window resize: branch offsets are absolute pixels but pages are a
@@ -3676,6 +3693,12 @@ impl Render for SpaceView {
                 // same shape — `if !result.propagate { return true }`, else
                 // `input_handler.dispatch_input(...)` — which is what makes
                 // "the press was consumed" assertable here at all.
+                if context_menu::asks_for_context_menu(&ev.keystroke)
+                    && this.open_context_menu_from_keyboard(window, cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.handle_conversation_key(ev, window, cx) {
                     cx.stop_propagation();
                 }
