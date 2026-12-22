@@ -1330,7 +1330,8 @@ impl Inner {
                 };
                 // Matched as the gateway resolves the reference: a digest
                 // by hash, a tag by the row it names.
-                let entry = crate::catalog_entry_for_new_work(
+                let entry = self.catalog_entry_for_new_work(
+                    &backend.id,
                     &models.data,
                     &target.model,
                     &target.canonical,
@@ -1423,8 +1424,12 @@ impl Inner {
                 });
             }
         };
-        let entry =
-            crate::catalog_entry_for_new_work(&models.data, &target.model, &target.canonical)?;
+        let entry = self.catalog_entry_for_new_work(
+            &backend.id,
+            &models.data,
+            &target.model,
+            &target.canonical,
+        )?;
         // Bound to the weights the catalog names now, as a turn's key is: a
         // followed tag that moves is another model to its key.
         let weights = entry

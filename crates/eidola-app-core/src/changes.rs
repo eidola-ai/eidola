@@ -132,6 +132,13 @@ pub enum Change {
     /// Subscribers re-read `AppCore::tor_status`. Not a durable write: like
     /// a download's progress, it announces state the core holds in memory.
     Tor,
+    /// New work at the backend named was refused because its listing says
+    /// nothing serves the model now (`AppError::ModelNotServing`): a picker
+    /// showing an older read of that backend's catalog may offer the model
+    /// as served, so a subscriber showing it fetches that catalog again, and
+    /// no other. Not a durable write, and at most one per backend per
+    /// interval however many refusals there were (`catalog_notice`).
+    Catalog(String),
 }
 
 /// Identifies a single conversation space.  String form matches the UUIDs

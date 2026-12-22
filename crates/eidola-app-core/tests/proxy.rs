@@ -28,6 +28,7 @@ use chat_harness::{
     StreamEnd, core_for, with_account,
 };
 use eidola_app_core::AppCore;
+use eidola_app_core::changes::{Change, ChangeEvent};
 use eidola_app_core::ipc::Shutdown;
 use eidola_app_core::proxy::{LocalExposure, ProxySettings, ProxySettingsUpdate, http};
 use std::sync::Arc;
@@ -392,8 +393,10 @@ fn only_the_backends_the_reader_ticked_are_offered() {
 /// **A model its gateway lists with nothing serving it is neither offered nor
 /// sent.** The proxy's listing leaves it out, as it leaves out an engine that
 /// is not running, and a tool that names it anyway is refused `503` before
-/// any hold, recorded like every refusal before sending; once the gateway
-/// serves it again, it is offered again.
+/// any hold, recorded like every refusal before sending, and its refusals
+/// announce the gateway's catalog once (`Change::Catalog`) so a picker reads
+/// it again, while the listings announce nothing; once the gateway serves it
+/// again, it is offered again.
 #[test]
 fn a_model_with_nothing_serving_it_is_neither_offered_nor_sent() {
     run(|| {
@@ -406,6 +409,16 @@ fn a_model_with_nothing_serving_it_is_neither_offered_nor_sent() {
         with_account(&core);
         let key = armed(&core);
         let core = Arc::new(core);
+        let mut changes = core.subscribe_changes();
+        let catalog_changes = |rx: &mut tokio::sync::broadcast::Receiver<ChangeEvent>| {
+            let mut out = Vec::new();
+            while let Ok(event) = rx.try_recv() {
+                if matches!(event.change, Change::Catalog(_)) {
+                    out.push(event.change);
+                }
+            }
+            out
+        };
         let offered = |core: &Arc<AppCore>| -> Vec<String> {
             let (status, body) = core
                 .runtime()
@@ -430,6 +443,11 @@ fn a_model_with_nothing_serving_it_is_neither_offered_nor_sent() {
         ));
         assert_eq!(status, 503, "{body}");
         assert!(body.contains("model_not_available"), "{body}");
+        assert_eq!(
+            catalog_changes(&mut changes),
+            [],
+            "a listing is not a refusal"
+        );
 
         for (status, body) in ask_both_ways(&core, &key, MODEL) {
             assert_eq!(status, 503, "{body}");
@@ -438,6 +456,11 @@ fn a_model_with_nothing_serving_it_is_neither_offered_nor_sent() {
         }
         assert_eq!(mock.chat_hits(), 0, "nothing reached the upstream");
         assert_refused_before_sending(&core, 2, MODEL);
+        assert_eq!(
+            catalog_changes(&mut changes),
+            [Change::Catalog("eidola".into())],
+            "two refusals at one gateway, one announcement naming it"
+        );
 
         unavailable.lock().expect("unavailable").clear();
         assert!(offered(&core).iter().any(|id| id == MODEL));
