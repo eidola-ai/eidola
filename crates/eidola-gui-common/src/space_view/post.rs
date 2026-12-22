@@ -312,9 +312,12 @@ impl SpaceView {
             // session then Escape-to-dismiss would otherwise throw the
             // unsaved edit away on the same press that closed the menu. The
             // root closes it; the next Escape reaches this handler.
+            // The press stops here: the root would read it as leaving the post
+            // the edit has just handed the keyboard to.
             row = row.on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" && !this.context_menu_absorbs_escape() {
                     this.cancel_edit(window, cx);
+                    cx.stop_propagation();
                 }
             }));
         }

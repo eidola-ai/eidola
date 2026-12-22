@@ -602,22 +602,11 @@ fn the_whole_conversation_is_readable(cx: &mut TestAppContext) {
     let _guard = probes_on();
     let mut answer = post("a2", Some("a1"), Some("Gemma"), "the answer");
     answer.truncated = true;
-    answer.blocks.insert(
-        0,
-        PostBlock {
-            id: "thought".into(),
-            block_type: "thinking".into(),
-            text: Some("weighing it up".into()),
-            tool_name: None,
-            tool_call_id: None,
-            data: None,
-        },
-    );
     let (window, view, _) = open(cx, vec![post("a1", None, None, "the question"), answer]);
     let space = view.read_with(cx, |v, _| v.space().clone());
     cx.update(|cx| {
         space.update(cx, |s, cx| {
-            s.toggle_message_reasoning(1, cx);
+            s.set_reasoning_for_test(1, "weighing it up".into(), true, cx);
             s.seed_traces_for_test(vec![PostTrace {
                 id: "turn".into(),
                 anchor_action_id: "a2".into(),
@@ -647,7 +636,7 @@ fn the_whole_conversation_is_readable(cx: &mut TestAppContext) {
             "1 tool call",
             "web_search",
             "two results",
-            "Paused after 4",
+            "Replies paused — the conversation reached its cascade limit (4).",
         ],
     );
     speak(cx, "es");
@@ -658,7 +647,7 @@ fn the_whole_conversation_is_readable(cx: &mut TestAppContext) {
             "the question",
             "the answer",
             "weighing it up",
-            "1 llamada a herramienta",
+            "1 llamada a herramientas",
             "two results",
         ],
     );
@@ -668,7 +657,12 @@ fn the_whole_conversation_is_readable(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_menus_over_a_conversation_are_readable(cx: &mut TestAppContext) {
     let _guard = probes_on();
-    let (window, view, _) = open(cx, vec![post("a1", None, None, "words to quote")]);
+    let (window, view, stores) = open(cx, vec![post("a1", None, None, "words to quote")]);
+    cx.update(|cx| {
+        stores.spaces.update(cx, |spaces, cx| {
+            spaces.settle_for_test(None, Ok(Vec::new()), None, cx)
+        })
+    });
     for (tag, menu, copy, picker, empty) in [
         (
             "en",
@@ -682,7 +676,7 @@ fn the_menus_over_a_conversation_are_readable(cx: &mut TestAppContext) {
             "Menu du message",
             "Copier",
             "Citer dans une autre conversation",
-            "Aucune autre conversation pour l’instant.",
+            "Pas encore d’autre conversation.",
         ),
     ] {
         speak(cx, tag);

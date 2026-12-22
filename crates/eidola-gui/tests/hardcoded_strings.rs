@@ -43,7 +43,6 @@ const PENDING: &[&str] = &[
     "eidola-gui-common/src/participants.rs",
     "eidola-gui-common/src/space_view/inspector.rs",
     "eidola-gui-common/src/space_view/inspector_participants.rs",
-    "eidola-gui-common/src/space_view/mod.rs",
     "eidola-gui-common/src/stores/spaces.rs",
     "eidola-gui/src/account.rs",
     "eidola-gui/src/agents_settings.rs",
