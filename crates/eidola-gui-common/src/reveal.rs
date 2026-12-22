@@ -12,12 +12,13 @@
 //! Only a keyboard's move is followed. A control under the pointer is already
 //! where the reader is looking, and moving the page under a click loses it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use gpui::{
     App, Bounds, Div, InteractiveElement, ListState, ParentElement, Pixels, ScrollHandle, Styled,
-    WeakFocusHandle, Window, canvas, point, px,
+    WeakFocusHandle, Window, WindowId, canvas, point, px,
 };
 
 use crate::space_view::keyboard::{RevealViewport, scroll_into_view};
@@ -38,6 +39,10 @@ const MARGIN: Pixels = px(24.);
 thread_local! {
     /// The innermost answer to the [`RevealFocused`] under way.
     static ANSWER: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+    /// The windows about to be asked. Every surface of a window sees the same
+    /// move of the focus, and a second question would be answered with where
+    /// the control was before the first one scrolled it.
+    static ASKING: RefCell<HashSet<WindowId>> = RefCell::default();
 }
 
 /// Make `el` answer [`RevealFocused`] when it, or a widget inside it, has the
@@ -128,9 +133,14 @@ fn ask_when_focus_moves(window: &mut Window, cx: &mut App) {
         return;
     }
     last.update(cx, |last, _| *last = now.clone());
-    if now.is_some() && window.last_input_was_keyboard() {
+    let id = window.window_handle().window_id();
+    if now.is_some()
+        && window.last_input_was_keyboard()
+        && ASKING.with_borrow_mut(|asking| asking.insert(id))
+    {
         // After this frame, whose bounds the controls answer with.
-        window.defer(cx, |window, cx| {
+        window.defer(cx, move |window, cx| {
+            ASKING.with_borrow_mut(|asking| asking.remove(&id));
             ANSWER.set(None);
             window.dispatch_action(Box::new(RevealFocused), cx);
         });
