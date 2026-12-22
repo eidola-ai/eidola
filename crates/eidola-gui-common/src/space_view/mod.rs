@@ -998,6 +998,11 @@ impl SpaceView {
         view
     }
 
+    /// Whether the inspector is showing, for a host whose own control shows it.
+    pub fn is_inspector_open(&self) -> bool {
+        self.inspector_open
+    }
+
     /// Keep a mobile navigation session while it owns unsaved work or a turn.
     pub fn needs_keeping(&self, cx: &gpui::App) -> bool {
         let space = self.space.read(cx);

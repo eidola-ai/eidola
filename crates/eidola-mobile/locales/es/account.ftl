@@ -93,3 +93,5 @@ wallet-expired = caducada
 wallet-failed = No se pudo leer el monedero. { $reason }
 account-id = ID de la cuenta
 account-secret = Secreto de la cuenta
+account-secret-hidden = oculto
+wallet-other = notificada como «{ $state }»

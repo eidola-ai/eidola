@@ -57,3 +57,5 @@ wallet-expired = 已過期
 wallet-failed = 無法讀取錢包。{ $reason }
 account-id = 帳戶 ID
 account-secret = 帳戶金鑰
+account-secret-hidden = 已隱藏
+wallet-other = 回報為「{ $state }」

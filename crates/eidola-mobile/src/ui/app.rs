@@ -23,11 +23,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use eidola_app_core::AppCore;
+use eidola_gui_common::probe::Probe as _;
 use eidola_gui_common::window_input::WindowInput;
 use futures_util::future::LocalBoxFuture;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, div, px,
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, MouseButton, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
 };
 use gpui_component::ActiveTheme as _;
 
@@ -38,6 +40,7 @@ use super::conversation_view::{ConversationSessions, ConversationView, Conversat
 use super::host::Host;
 use super::i18n::{self, msg};
 use crate::boot::BootError;
+use crate::protocol::ShellError;
 
 use super::library::{LibraryEvent, LibraryView};
 use super::nav::{self, Dest, NavEvent};
@@ -45,9 +48,12 @@ use super::onboarding::{OnboardingStart, OnboardingView};
 use super::probe;
 use super::purchase::PurchaseView;
 use super::settings::SettingsView;
+use super::shell_copy;
 use super::stores::{self, Stores};
 use super::theme;
 use super::updates_view::UpdatesView;
+use super::widgets::{focus_screen, keep_keyboard};
+use super::{HEADER_HEIGHT, TOUCH, scaled};
 
 /// Confirms the bundle with its shell (`bundle.confirm`). An error means
 /// nothing more can be kept in this session
@@ -98,14 +104,16 @@ impl Screen {
     }
 }
 
-/// Why the app did not start, in the reader's language where the profile is
-/// what failed. What the shell reports is its own text.
+/// Why the app did not start, in the reader's language.
 fn start_failure(error: &BootError, cx: &gpui::App) -> SharedString {
     let reason = match error {
-        BootError::Profile(error) => eidola_gui_common::error_copy::text(error, cx).to_string(),
-        BootError::Shell(_) | BootError::Confirm(_) => error.to_string(),
+        BootError::Profile(error) => eidola_gui_common::error_copy::text(error, cx),
+        BootError::Shell(error) => shell_copy::text(error, cx),
+        BootError::Confirm(error) => {
+            return msg::app_confirm_failed(cx, shell_copy::text(error, cx).to_string());
+        }
     };
-    msg::app_start_failed_detail(cx, reason)
+    msg::app_start_failed_detail(cx, reason.to_string())
 }
 
 enum AppState {
@@ -134,7 +142,8 @@ pub struct AppView {
     _foreground: Option<Task<()>>,
     _first_screen: Option<Subscription>,
     external_task: Option<Task<()>>,
-    external_error: Option<String>,
+    external_error: Option<ShellError>,
+    external_dismiss: FocusHandle,
     window_input: Entity<WindowInput>,
 }
 
@@ -216,6 +225,7 @@ impl AppView {
             _first_screen: None,
             external_task: None,
             external_error: None,
+            external_dismiss: cx.focus_handle().tab_index(0).tab_stop(true),
             window_input: WindowInput::new(cx),
         }
     }
@@ -406,9 +416,10 @@ impl AppView {
             sessions.update(cx, |sessions, cx| sessions.keep(view, cx));
         }
         window.dismiss_virtual_keyboard();
-        window.blur(cx);
         if let Some(Screen::Conversation(view)) = stack.last() {
             view.update(cx, |view, cx| view.activate(window, cx));
+        } else {
+            focus_screen(window, cx);
         }
         true
     }
@@ -429,6 +440,7 @@ impl AppView {
                     Screen::Library(cx.new(|cx| LibraryView::new(stores.clone(), cx)))
                 };
                 self.push(screen, cx);
+                focus_screen(window, cx);
             }
             Navigation::Open(event) => {
                 let id = match event {
@@ -460,6 +472,7 @@ impl AppView {
                         .and_then(|id| sessions.update(cx, |sessions, _| sessions.take(id))),
                     _ => None,
                 };
+                focus_screen(window, cx);
                 let view = if let Some(view) = cached {
                     view.update(cx, |view, cx| view.activate(window, cx));
                     view
@@ -479,6 +492,7 @@ impl AppView {
             Navigation::Nav(NavEvent::To(dest)) => {
                 let screen = self.build(dest, &stores, window, cx);
                 self.push(screen, cx);
+                focus_screen(window, cx);
             }
             Navigation::Nav(NavEvent::Back) => {
                 if self.pop(window, cx) {
@@ -503,6 +517,7 @@ impl AppView {
                     window.dismiss_virtual_keyboard();
                     let library = cx.new(|cx| LibraryView::new(stores.clone(), cx));
                     self.push(Screen::Library(library), cx);
+                    focus_screen(window, cx);
                 }
             }
         }
@@ -540,16 +555,30 @@ impl Render for AppView {
         let visible = window.fully_visible_bounds();
 
         let content = match &self.state {
-            AppState::Starting => status(msg::app_starting(cx), None, cx).into_any_element(),
+            AppState::Starting => status(
+                "app/starting",
+                Role::Status,
+                msg::app_starting(cx),
+                None,
+                cx,
+            )
+            .into_any_element(),
             AppState::Failed(reason) => status(
+                "app/start-failed",
+                Role::Alert,
                 msg::app_start_failed(cx),
                 Some(start_failure(reason, cx)),
                 cx,
             )
             .into_any_element(),
-            AppState::Ready { stack, .. } if stack.is_empty() => {
-                status(msg::app_starting(cx), None, cx).into_any_element()
-            }
+            AppState::Ready { stack, .. } if stack.is_empty() => status(
+                "app/starting",
+                Role::Status,
+                msg::app_starting(cx),
+                None,
+                cx,
+            )
+            .into_any_element(),
             AppState::Ready { stack, .. } => {
                 // The first frame that shows the booted app has been drawn by
                 // the time the next one starts: confirm then.
@@ -579,23 +608,24 @@ impl Render for AppView {
             }
         };
 
-        let external_error = self.external_error.as_ref().map(|reason| {
-            use super::probe::Probe as _;
-            use gpui::{Role, StatefulInteractiveElement as _};
-            let label = msg::account_door_failed(cx, reason.clone());
+        let external_error = self.external_error.as_ref().map(|error| {
+            let text = msg::account_door_failed(cx, shell_copy::text(error, cx).to_string());
             div()
-                .id("external-link-error")
-                .probe("app/external-error", Role::Alert, label.clone())
                 .absolute()
                 .left(visible.left() + px(12.))
-                .top(visible.top() + super::HEADER_HEIGHT)
+                .top(visible.top() + HEADER_HEIGHT)
                 .w((visible.size.width - px(24.)).max(px(0.)))
                 .p_3()
                 .rounded_lg()
                 .bg(cx.theme().secondary)
                 .text_color(cx.theme().secondary_foreground)
-                .text_size(px(16.))
-                .child(label)
+                .text_size(scaled(cx, 16.))
+                .child(
+                    div()
+                        .id("external-link-error")
+                        .probe("app/external-error", Role::Alert, text.clone())
+                        .child(text),
+                )
                 .child(
                     div()
                         .id("external-link-dismiss")
@@ -604,12 +634,19 @@ impl Render for AppView {
                             Role::Button,
                             msg::conversation_dismiss(cx),
                         )
-                        .min_h(super::TOUCH)
+                        .track_focus(&self.external_dismiss)
+                        .min_h(TOUCH)
                         .flex()
                         .items_center()
                         .justify_end()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_mouse_down(MouseButton::Left, keep_keyboard)
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.external_error = None;
+                            // The button goes with the notice: hand on the
+                            // focus it held (a tap gives it none).
+                            if this.external_dismiss.is_focused(window) {
+                                focus_screen(window, cx);
+                            }
                             cx.notify();
                         }))
                         .child(msg::conversation_dismiss(cx)),
@@ -640,34 +677,41 @@ impl Render for AppView {
     }
 }
 
+/// What stands in for the screens before there are any, said when it appears.
 fn status(
+    name: &'static str,
+    role: Role,
     line: SharedString,
     detail: Option<SharedString>,
     cx: &Context<AppView>,
 ) -> impl IntoElement {
     let muted = cx.theme().muted_foreground;
-    div()
-        .size_full()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap_2()
-        .px(px(24.))
-        .child(
-            div()
-                .font_family(eidola_theme::FONT_FAMILY)
-                .text_size(px(19.))
-                .text_center()
-                .child(line),
-        )
-        .children(detail.map(|d| {
-            div()
-                .text_size(px(14.))
-                .text_color(muted)
-                .text_center()
-                .child(d)
-        }))
+    let element = div().id(name);
+    match &detail {
+        Some(detail) => element.probe_value(name, role, line.clone(), detail.clone()),
+        None => element.probe(name, role, line.clone()),
+    }
+    .size_full()
+    .flex()
+    .flex_col()
+    .items_center()
+    .justify_center()
+    .gap_2()
+    .px(px(24.))
+    .child(
+        div()
+            .font_family(eidola_theme::FONT_FAMILY)
+            .text_size(scaled(cx, 19.))
+            .text_center()
+            .child(line),
+    )
+    .children(detail.map(|d| {
+        div()
+            .text_size(scaled(cx, 14.))
+            .text_color(muted)
+            .text_center()
+            .child(d)
+    }))
 }
 
 #[cfg(test)]

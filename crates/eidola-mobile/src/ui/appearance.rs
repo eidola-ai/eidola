@@ -1,13 +1,17 @@
 //! Appearance: the desktop's Settings ▸ General appearance axes that apply on
 //! a phone — day and night, the time-of-day light, a fixed light, and the
-//! text size — each written to the profile's config and applied live through
+//! text size — and the app's language, each written to the profile's config and applied live through
 //! the bus (`Change::Config` → `theme::set_settings`).
 //!
 //! **One difference, said on the screen**: a webview cannot read the
 //! timezone's coordinates, so "Auto" and the time-of-day light follow a fixed
 //! clock (day from 06:00 to 18:00) rather than the sun (`theme`'s module
-//! docs). The language follows the device: the desktop app has no language
-//! picker either.
+//! docs).
+//!
+//! **The language** is the profile's `language` key, the one the desktop
+//! reads: unset, it follows the phone's; set, it names a shipped locale. Each
+//! language is listed by its own name, so that a reader can find theirs in an
+//! app that speaks another.
 
 use eidola_app_core::config::{
     AppearanceSetting, FONT_SCALE_DEFAULT, FONT_SCALE_MAX, FONT_SCALE_MIN, LightCharacter,
@@ -22,12 +26,13 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
-use super::i18n::msg;
+use super::i18n::{fmt, msg};
 use super::nav::NavEvent;
-use super::probe::Probe as _;
 use super::stores::Stores;
-use super::widgets::{error_note, header, keep_keyboard, note, section};
-use super::{GUTTER, TOUCH};
+use super::widgets::{error_note, header, keep_keyboard, note, section, unavailable};
+use super::{GUTTER, TOUCH, scaled};
+use eidola_gui_common::i18n::{LanguagePreference, preference};
+use eidola_gui_common::probe::Probe as _;
 
 pub struct AppearanceView {
     stores: Stores,
@@ -53,6 +58,20 @@ impl AppearanceView {
     }
 }
 
+/// The shipped languages, each in its own words.
+// not localized: a language's own name is the same in every language
+const LANGUAGES: [(&str, &str); 5] = [
+    ("en", "English"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("zh-Hans", "简体中文"),
+    ("zh-Hant", "繁體中文"),
+];
+
+/// From this text size up, choices that share a row at smaller sizes stand
+/// one above the other: their words no longer fit side by side.
+const STACK_CHOICES_FROM: f32 = 1.25;
+
 /// One choice of a segmented row.
 fn chip(
     name: String,
@@ -66,8 +85,10 @@ fn chip(
     div()
         .id(SharedString::from(name.clone()))
         .probe(name, Role::RadioButton, accessible)
-        .aria_selected(selected)
-        .flex_1()
+        .aria_toggled(selected.into())
+        .when(super::theme::font_scale(cx) < STACK_CHOICES_FROM, |d| {
+            d.flex_1()
+        })
         .min_w_0()
         .min_h(TOUCH)
         .px(px(6.))
@@ -75,7 +96,7 @@ fn chip(
         .items_center()
         .justify_center()
         .rounded_full()
-        .text_size(px(15.))
+        .text_size(scaled(cx, 15.))
         .when(selected, |d| {
             d.bg(theme.primary).text_color(theme.primary_foreground)
         })
@@ -85,15 +106,83 @@ fn chip(
         .child(label)
 }
 
-fn chips(children: Vec<gpui::AnyElement>, cx: &App) -> impl IntoElement {
+fn chips(
+    name: &'static str,
+    label: SharedString,
+    children: Vec<gpui::AnyElement>,
+    cx: &App,
+) -> impl IntoElement {
     div()
+        .id(name)
+        .probe(name, Role::RadioGroup, label)
         .mx(GUTTER)
         .p(px(3.))
         .flex()
+        .when(super::theme::font_scale(cx) >= STACK_CHOICES_FROM, |d| {
+            d.flex_col()
+        })
         .gap_1()
-        .rounded_full()
+        .rounded(px(27.))
         .bg(cx.theme().secondary)
         .children(children)
+}
+
+impl AppearanceView {
+    /// The languages, one to a row: following the phone, then each shipped
+    /// one.
+    fn render_languages(&self, stored: Option<&str>, cx: &mut Context<Self>) -> impl IntoElement {
+        let chosen = match preference(stored) {
+            LanguagePreference::System => None,
+            LanguagePreference::Fixed(tag) => Some(tag),
+        };
+        let theme = cx.theme().clone();
+        let rows = std::iter::once((None, msg::appearance_language_system(cx))).chain(
+            LANGUAGES
+                .iter()
+                .map(|&(tag, name)| (Some(tag), SharedString::from(name))),
+        );
+        let rows: Vec<_> = rows
+            .map(|(tag, name)| {
+                let selected = chosen == tag;
+                let key = format!("appearance/language/{}", tag.unwrap_or("system"));
+                div()
+                    .id(SharedString::from(key.clone()))
+                    .probe(key, Role::RadioButton, name.clone())
+                    .aria_toggled(selected.into())
+                    .w_full()
+                    .min_h(TOUCH)
+                    .px(GUTTER)
+                    .py(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .active(|s| s.bg(theme.secondary))
+                    .on_mouse_down(MouseButton::Left, keep_keyboard)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let r = this.stores.core.set_language(tag.map(str::to_owned));
+                        this.write(r, cx)
+                    }))
+                    .child(div().flex_1().text_size(scaled(cx, 16.)).child(name))
+                    .when(selected, |d| {
+                        d.child(
+                            Icon::new(IconName::Check)
+                                .size(px(20.))
+                                .text_color(theme.primary),
+                        )
+                    })
+            })
+            .collect();
+        div()
+            .id("appearance-language")
+            .probe(
+                "appearance/language",
+                Role::RadioGroup,
+                msg::appearance_language(cx),
+            )
+            .flex()
+            .flex_col()
+            .children(rows)
+    }
 }
 
 impl Render for AppearanceView {
@@ -179,7 +268,7 @@ impl Render for AppearanceView {
         .collect();
 
         let scale = config.font_scale;
-        let percent = format!("{}%", (scale * 100.0).round() as i32);
+        let percent = fmt::percent(cx, (scale * 100.0).round() as i64);
         let at_min = scale <= FONT_SCALE_MIN + 1e-3;
         let at_max = scale >= FONT_SCALE_MAX - 1e-3;
         let theme = cx.theme().clone();
@@ -198,7 +287,7 @@ impl Render for AppearanceView {
                 .justify_center()
                 .rounded_full()
                 .bg(theme.secondary)
-                .when(!enabled, |d| d.opacity(0.4))
+                .when(!enabled, |d| unavailable(d, cx).opacity(0.4))
                 .on_mouse_down(MouseButton::Left, keep_keyboard)
                 .when(enabled, |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| {
@@ -211,6 +300,7 @@ impl Render for AppearanceView {
         let size_row = div()
             .mx(GUTTER)
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_3()
             .child(step(
@@ -224,11 +314,12 @@ impl Render for AppearanceView {
             .child(
                 div()
                     .id("appearance-text-size")
-                    .probe("appearance/text-size", Role::Label, percent.clone())
+                    // A step says where it landed.
+                    .probe("appearance/text-size", Role::Status, percent.clone())
                     .flex_1()
                     .text_center()
                     .font_family(eidola_theme::FONT_FAMILY)
-                    .text_size(px(19.))
+                    .text_size(scaled(cx, 19.))
                     .child(percent.clone()),
             )
             .child(step(
@@ -251,7 +342,7 @@ impl Render for AppearanceView {
                     .px(px(12.))
                     .flex()
                     .items_center()
-                    .text_size(px(15.))
+                    .text_size(scaled(cx, 15.))
                     .text_color(theme.link)
                     .on_mouse_down(MouseButton::Left, keep_keyboard)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -269,15 +360,30 @@ impl Render for AppearanceView {
             .track_scroll(&self.scroll)
             .pb(px(32.))
             .child(section(msg::appearance_day_night(cx), cx))
-            .child(chips(day_night, cx))
+            .child(chips(
+                "appearance/day-night",
+                msg::appearance_day_night(cx),
+                day_night,
+                cx,
+            ))
             .child(note(msg::appearance_day_night_note(cx), cx))
             .child(section(msg::appearance_time_of_day(cx), cx))
-            .child(chips(tint, cx))
+            .child(chips(
+                "appearance/time-of-day",
+                msg::appearance_time_of_day(cx),
+                tint,
+                cx,
+            ))
             .child(note(msg::appearance_time_of_day_note(cx), cx));
         if config.time_of_day_tint == TimeOfDayTint::Off {
             body = body
                 .child(section(msg::appearance_light(cx), cx))
-                .child(chips(light, cx))
+                .child(chips(
+                    "appearance/light",
+                    msg::appearance_light(cx),
+                    light,
+                    cx,
+                ))
                 .child(note(msg::appearance_light_note(cx), cx));
         }
         body = body
@@ -285,6 +391,7 @@ impl Render for AppearanceView {
             .child(size_row)
             .child(note(msg::appearance_text_size_note(cx), cx))
             .child(section(msg::appearance_language(cx), cx))
+            .child(self.render_languages(config.language.as_deref(), cx))
             .child(note(msg::appearance_language_note(cx), cx));
         if let Some(error) = &self.error {
             body = body.child(error_note(

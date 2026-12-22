@@ -9,3 +9,4 @@ library-refresh-failed = No se pudo actualizar — reintentar
 library-retry = Reintentar
 
 library-settings = Ajustes
+library-loading = Cargando tus conversaciones…

@@ -37,6 +37,8 @@ extern "C" {
     fn fetch_text(path: &str) -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(js_name = watchVisibility)]
     fn watch_visibility(on_visible: &Closure<dyn FnMut()>);
+    #[wasm_bindgen(js_name = watchReducedMotion)]
+    fn watch_reduced_motion(on_change: &Closure<dyn FnMut(bool)>);
 }
 
 #[wasm_bindgen(module = "/js/nav.js")]
@@ -72,6 +74,23 @@ fn listen_for_back() {
     let on_visible = Closure::<dyn FnMut()>::new(crate::ui::nav::came_to_foreground);
     watch_visibility(&on_visible);
     on_visible.forget();
+}
+
+/// Follow the device's reduced-motion setting for the page's lifetime: gpui's
+/// own flag, which its animations and the conversation's glides obey.
+fn follow_reduced_motion(cx: &mut gpui::App) {
+    let (changed, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let on_change = Closure::<dyn FnMut(bool)>::new(move |reduce| {
+        let _ = changed.send(reduce);
+    });
+    watch_reduced_motion(&on_change);
+    on_change.forget();
+    cx.spawn(async move |cx| {
+        while let Some(reduce) = changes.recv().await {
+            cx.update(|cx| cx.set_reduce_motion(reduce));
+        }
+    })
+    .detach();
 }
 
 /// The page's own calls, for the interface's host.
@@ -324,6 +343,7 @@ fn launch(dev: Option<DevConfig>) -> Result<(), JsValue> {
         .with_assets(ui::Icons)
         .run(move |cx| {
             ui::init(cx);
+            follow_reduced_motion(cx);
             ui::open_window(boot, languages, cx);
         });
     Ok(())
