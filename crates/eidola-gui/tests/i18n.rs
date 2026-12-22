@@ -1234,3 +1234,12 @@ fn every_shipped_locale_validates_the_whole_view() {
         codegen::check_locale(locale, base).unwrap_or_else(|e| panic!("{e}"));
     }
 }
+
+/// A locale ships only with rules of its own for figures, dates and lists:
+/// without them it would write its numbers as English does.
+#[test]
+fn every_shipped_locale_has_its_own_figure_rules() {
+    for (tag, _) in i18n::LOCALES {
+        assert!(eidola_i18n::fmt::has_rules(tag), "`{tag}` has no rules");
+    }
+}

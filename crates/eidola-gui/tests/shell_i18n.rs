@@ -453,6 +453,41 @@ fn an_update_and_what_stopped_it_can_be_read(cx: &mut TestAppContext) {
         words.contains("No space left on device"),
         "the system's own words stay: {words}"
     );
+    // A condition this app found is worded, and only the system is quoted.
+    for (cause, sentence, quoted) in [
+        (
+            InstallFailure::Missing {
+                path: "/Applications/Eidola.app".into(),
+            },
+            msg_in::updates_failed_missing("fr", "/Applications/Eidola.app"),
+            None,
+        ),
+        (
+            InstallFailure::NoProxies,
+            msg_in::updates_failed_no_proxies("fr"),
+            None,
+        ),
+        (
+            InstallFailure::TorSetup {
+                reason: "permission denied".into(),
+            },
+            msg_in::updates_failed_tor_setup("fr"),
+            Some("permission denied"),
+        ),
+    ] {
+        let failed = stands(
+            cx,
+            InstallStatus::Failed {
+                version: Some("0.2.0".into()),
+                cause,
+                message: "the English of it".into(),
+            },
+        );
+        let words = format!("{} {}", failed.label, failed.value.unwrap_or_default());
+        assert!(words.contains(&*sentence), "{words}");
+        assert!(!words.contains("the English of it"), "{words}");
+        assert!(quoted.is_none_or(|said| words.contains(said)), "{words}");
+    }
     let refused = stands(
         cx,
         InstallStatus::NotInstallable {
@@ -933,6 +968,7 @@ fn a_failed_download_or_load_is_worded_and_quotes_the_rest(cx: &mut TestAppConte
                 },
             ),
             row("untyped", None, "HTTP 500"),
+            row("newer", Some(LocalModelFailure::Other), "HTTP 500"),
         ];
     });
     let (window, view) = open_view(cx, |window, cx| {
@@ -966,6 +1002,7 @@ fn a_failed_download_or_load_is_worded_and_quotes_the_rest(cx: &mut TestAppConte
                 "untyped",
                 quoted(msg_in::error_local_model(tag), "HTTP 500"),
             ),
+            ("newer", quoted(msg_in::error_local_model(tag), "HTTP 500")),
         ]
         .into_iter()
         .enumerate()
@@ -975,5 +1012,66 @@ fn a_failed_download_or_load_is_worded_and_quotes_the_rest(cx: &mut TestAppConte
             assert_eq!(alert.role, Role::Alert);
             assert_eq!(alert.label.as_ref(), said, "{tag}: {slug}");
         }
+    }
+}
+
+/// Two scrolling surfaces side by side, each ten buttons in a 200-point window.
+struct Beside {
+    scrolls: [gpui::ScrollHandle; 2],
+}
+
+impl gpui::Render for Beside {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        use eidola_gui_common::probe::Probe as _;
+        use gpui::{
+            InteractiveElement as _, ParentElement as _, StatefulInteractiveElement as _,
+            Styled as _, div,
+        };
+        let column = |side: usize| {
+            let rows = (0..10usize).map(move |ix| {
+                div()
+                    .id(("row", ix))
+                    .probe(format!("beside/{side}/{ix}"), Role::Button, "Row")
+                    .flex_none()
+                    .h(px(40.))
+            });
+            eidola_gui_common::reveal::follow_focus(div(), &self.scrolls[side], px(0.), |_, _| {})
+                .id(("side", side))
+                .track_scroll(&self.scrolls[side])
+                .overflow_y_scroll()
+                .h(px(200.))
+                .w(px(100.))
+                .flex()
+                .flex_col()
+                .children(rows)
+        };
+        div().flex().child(column(0)).child(column(1))
+    }
+}
+
+/// A move of the focus scrolls once, just far enough, however many surfaces of
+/// the window follow it.
+#[gpui::test]
+fn two_scrolling_surfaces_answer_one_move_of_the_focus_once(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let scrolls = [gpui::ScrollHandle::new(), gpui::ScrollHandle::new()];
+    let (window, _view) = open_view(cx, |_, cx| {
+        cx.new(|_| Beside {
+            scrolls: scrolls.clone(),
+        })
+    });
+    // Row 4 ends at the fold, so it moves by the margin alone; each later one
+    // by its own height.
+    for (presses, offset) in [(4, 0.), (1, -24.), (1, -64.), (1, -104.)] {
+        for _ in 0..presses {
+            cx.simulate_keystrokes(window, "tab");
+        }
+        cx.run_until_parked();
+        assert_eq!(scrolls[0].offset().y, px(offset));
+        assert_eq!(scrolls[1].offset().y, px(0.));
     }
 }

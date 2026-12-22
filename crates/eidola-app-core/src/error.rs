@@ -373,6 +373,12 @@ pub enum AppError {
     #[error("local model error: {message}")]
     LocalModel { message: String },
 
+    /// The engine for a local model did not come up, or was called off while
+    /// it loaded, for the load or the turn that needed it. The same value
+    /// stands on the model's row ([`crate::LocalModelInfo::failure`]).
+    #[error("local model error: {failure}")]
+    LocalEngine { failure: crate::LocalModelFailure },
+
     /// A turn, chore or load named a local model this profile has not added
     /// (never downloaded, or forgotten since). Distinct from
     /// [`AppError::LocalModel`] so a surface can name the model and say how

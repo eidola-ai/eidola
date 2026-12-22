@@ -250,6 +250,11 @@ fn install_failure(cause: &InstallFailure, message: &str, cx: &gpui::App) -> Sha
         InstallFailure::NotWritable { directory, url } => {
             msg::updates_failed_not_writable(cx, directory.as_str(), url.as_str())
         }
+        InstallFailure::TorSetup { reason } => because(msg::updates_failed_tor_setup(cx), reason),
+        InstallFailure::NoProxies => msg::updates_failed_no_proxies(cx),
+        InstallFailure::Setup { reason } => because(msg::updates_failed_setup(cx), reason),
+        InstallFailure::Missing { path } => msg::updates_failed_missing(cx, path.as_str()),
+        InstallFailure::WrongPlatform => msg::updates_failed_wrong_platform(cx),
         InstallFailure::NotReplaced { reason, command } => {
             let failed = because(msg::updates_failed_not_replaced(cx), reason);
             match command {

@@ -193,6 +193,7 @@ backends-local-failure-timeout =
 backends-local-failure-exited = El motor se detuvo inesperadamente.
 backends-local-failure-unguarded = El motor respondió sin pedir su clave, así que otras cuentas de este ordenador podrían haberlo usado. Se detuvo.
 backends-local-failure-key = El motor rechazó la clave con la que se inició, así que se detuvo.
+backends-local-failure-stopped = El motor se detuvo antes de que el modelo terminara de cargarse.
 
 ## Detección
 

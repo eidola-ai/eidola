@@ -18,6 +18,7 @@
 //! detail. Two such strings are fixed sentences of app-core's own, and have
 //! translations ([`AppError::attestation_refusal`]).
 
+use eidola_app_core::LocalModelFailure;
 use eidola_app_core::error::{AppError, AttestationRefusal, IssuerKeyRefusal};
 use eidola_app_core::subspaces::SpawnRefusal;
 use gpui::{App, SharedString};
@@ -60,7 +61,17 @@ pub fn text(error: &AppError, cx: &App) -> SharedString {
 
 /// [`text`] in a named locale, for a surface raised before there is an [`App`].
 pub fn text_in(error: &AppError, tag: &str) -> SharedString {
-    let ErrorCopy { sentence, detail } = parts_in(error, tag);
+    joined(parts_in(error, tag), tag)
+}
+
+/// The words for a local model's failed download or load, in the active
+/// language.
+pub fn local_model_failure(failure: &LocalModelFailure, cx: &App) -> SharedString {
+    let tag = crate::i18n::active_locale(cx);
+    joined(local_model_parts(failure, tag), tag)
+}
+
+fn joined(ErrorCopy { sentence, detail }: ErrorCopy, tag: &str) -> SharedString {
     match detail {
         Some(detail) => msg_in::error_with_detail(tag, sentence.to_string(), detail.to_string()),
         None => sentence,
@@ -192,6 +203,7 @@ pub fn parts_in(error: &AppError, tag: &str) -> ErrorCopy {
         AppError::ModelNoticeStale { .. } => plain(msg_in::error_model_notice_stale(tag)),
         AppError::Internal { message } => detailed(msg_in::error_internal(tag), message),
         AppError::LocalModel { message } => detailed(msg_in::error_local_model(tag), message),
+        AppError::LocalEngine { failure } => local_model_parts(failure, tag),
         // An on-device model this profile has not added, one whose file went
         // away, and one whose file changed: each says what is true now and
         // that nothing was sent.
@@ -247,6 +259,65 @@ fn proxy_refusal(refusal: &eidola_app_core::proxy::ProxyRefusal, tag: &str) -> S
         ProxyRefusal::CannotListen { address, reason } => {
             msg_in::proxy_error_cannot_listen(tag, address.clone(), reason.clone())
         }
+    }
+}
+
+/// What went wrong with a local model's download or engine. Of an engine's
+/// output, the detail is its last line.
+fn local_model_parts(failure: &LocalModelFailure, tag: &str) -> ErrorCopy {
+    use LocalModelFailure as F;
+    let plain = ErrorCopy::plain;
+    let detailed = ErrorCopy::detailed;
+    let last_line = |output: &str| {
+        let line = output.lines().rev().find(|line| !line.trim().is_empty());
+        line.unwrap_or_default().to_string()
+    };
+    match failure {
+        F::DownloadFailed { detail } => {
+            detailed(msg_in::backends_local_failure_download(tag), detail)
+        }
+        F::DownloadRefused { status } => plain(msg_in::backends_local_failure_status(
+            tag,
+            status.to_string(),
+        )),
+        F::DownloadInterrupted { detail } => {
+            detailed(msg_in::backends_local_failure_interrupted(tag), detail)
+        }
+        F::DownloadStalled { seconds } => {
+            plain(msg_in::backends_local_failure_stalled(tag, *seconds as i64))
+        }
+        F::DownloadNotSaved { detail, .. } => {
+            detailed(msg_in::backends_local_failure_save(tag), detail)
+        }
+        F::DownloadNameTaken { file_name } => plain(msg_in::backends_local_failure_name_taken(
+            tag,
+            file_name.clone(),
+        )),
+        F::DownloadNotAdded { detail } => {
+            detailed(msg_in::backends_local_failure_not_added(tag), detail)
+        }
+        F::EngineNotStarted { detail } => {
+            detailed(msg_in::backends_local_failure_start(tag), detail)
+        }
+        F::EngineExitedLoading { output, .. } => detailed(
+            msg_in::backends_local_failure_exited_loading(tag),
+            &last_line(output),
+        ),
+        F::EngineTimedOut { seconds, output } => detailed(
+            msg_in::backends_local_failure_timeout(tag, *seconds as i64),
+            &last_line(output),
+        ),
+        F::EngineExited { output, .. } => detailed(
+            msg_in::backends_local_failure_exited(tag),
+            &last_line(output),
+        ),
+        F::EngineUnguarded { .. } => plain(msg_in::backends_local_failure_unguarded(tag)),
+        F::EngineRefusedKey { .. } => plain(msg_in::backends_local_failure_key(tag)),
+        F::EngineLoadStopped { .. } => plain(msg_in::backends_local_failure_stopped(tag)),
+        F::EngineStillLoading { seconds } => {
+            plain(msg_in::backends_local_failure_timeout(tag, *seconds as i64))
+        }
+        F::Other => detailed(msg_in::error_local_model(tag), &failure.to_string()),
     }
 }
 

@@ -97,12 +97,12 @@ impl DesktopInstallError {
         }
     }
 
-    /// Putting the bytes in place failed, with nothing more to say about why
-    /// than `message`.
-    fn not_replaced(message: String) -> Self {
+    /// Putting the bytes in place failed: `reason` is what the system said,
+    /// and `message` the whole of it in English.
+    fn not_replaced(reason: String, message: String) -> Self {
         Self::Promote {
             cause: InstallFailure::NotReplaced {
-                reason: message.clone(),
+                reason,
                 command: None,
             },
             message,
@@ -115,10 +115,10 @@ impl DesktopInstallError {
         let command = Some(manual.to_string());
         let cause = match self.cause() {
             InstallFailure::Declined { .. } => InstallFailure::Declined { command },
-            _ => InstallFailure::NotReplaced {
-                reason: self.to_string(),
-                command,
-            },
+            InstallFailure::NotReplaced { reason, .. } => {
+                InstallFailure::NotReplaced { reason, command }
+            }
+            other => other,
         };
         Self::Promote { cause, message }
     }
@@ -562,10 +562,10 @@ impl ReadyUpdate {
             Ready::StaticCli { staged, path } => {
                 std::fs::rename(&staged, &path).map_err(|e| {
                     let _ = std::fs::remove_file(&staged);
-                    DesktopInstallError::not_replaced(format!(
-                        "replacing `{}` failed: {e}",
-                        path.display()
-                    ))
+                    DesktopInstallError::not_replaced(
+                        e.to_string(),
+                        format!("replacing `{}` failed: {e}", path.display()),
+                    )
                 })?;
                 let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
                 Ok(Installed {
@@ -598,10 +598,12 @@ impl ReadyUpdate {
 fn swap_mac_bundle(staged: &StagedInstall, bundle: &Path) -> Result<(), DesktopInstallError> {
     let output = match super::promotion_readiness(staged.bundle(), bundle) {
         super::PromotionReadiness::NotInstalled => {
-            return Err(DesktopInstallError::not_replaced(format!(
-                "nothing is installed at `{}` any more",
-                bundle.display()
-            )));
+            return Err(DesktopInstallError::Promote {
+                cause: InstallFailure::Missing {
+                    path: bundle.display().to_string(),
+                },
+                message: format!("nothing is installed at `{}` any more", bundle.display()),
+            });
         }
         // The script copies beside the bundle before it renames, so another
         // filesystem needs nothing different.
@@ -622,16 +624,18 @@ fn swap_mac_bundle(staged: &StagedInstall, bundle: &Path) -> Result<(), DesktopI
 
 #[cfg(not(target_os = "macos"))]
 fn swap_mac_bundle(_: &StagedInstall, _: &Path) -> Result<(), DesktopInstallError> {
-    Err(DesktopInstallError::not_replaced(
-        "a macOS app is replaced only on macOS".into(),
-    ))
+    Err(DesktopInstallError::Promote {
+        cause: InstallFailure::WrongPlatform,
+        message: "a macOS app is replaced only on macOS".into(),
+    })
 }
 
 fn finish(
     output: std::io::Result<std::process::Output>,
     what: &str,
 ) -> Result<(), DesktopInstallError> {
-    let output = output.map_err(|e| DesktopInstallError::not_replaced(format!("{what}: {e}")))?;
+    let output = output
+        .map_err(|e| DesktopInstallError::not_replaced(e.to_string(), format!("{what}: {e}")))?;
     if output.status.success() {
         return Ok(());
     }
@@ -645,7 +649,12 @@ fn finish(
             message: format!("{what} needs an administrator's password, and none was given"),
         }
     } else {
-        DesktopInstallError::not_replaced(format!("{what} failed: {}", stderr.trim()))
+        let said = match stderr.trim() {
+            "" => output.status.to_string(),
+            said => said.to_string(),
+        };
+        let message = format!("{what} failed: {said}");
+        DesktopInstallError::not_replaced(said, message)
     })
 }
 
@@ -1088,10 +1097,45 @@ mod tests {
         assert_eq!(
             failed.cause(),
             InstallFailure::NotReplaced {
-                reason: "replacing the app failed: no room".into(),
+                reason: "no room".into(),
                 command: None,
             }
         );
         assert_eq!(failed.to_string(), "replacing the app failed: no room");
+        let failed = failed.with_command("sudo apt install x.deb");
+        assert_eq!(
+            failed.cause(),
+            InstallFailure::NotReplaced {
+                reason: "no room".into(),
+                command: Some("sudo apt install x.deb".into()),
+            }
+        );
+        // A program that said nothing leaves its exit status to quote.
+        let silent = finish(run("exit 3"), "replacing the app").unwrap_err();
+        assert!(
+            matches!(silent.cause(), InstallFailure::NotReplaced { reason, .. } if reason.contains('3'))
+        );
+    }
+
+    /// An app that went away is a condition of its own, with no English for a
+    /// surface to quote.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_that_is_gone_is_not_a_reason_of_the_systems() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = StagedInstall {
+            version: "2.0.0".into(),
+            bundle: dir.path().join("staged"),
+            staging_root: dir.path().join("root"),
+            signature: None,
+        };
+        let bundle = dir.path().join(MAC_BUNDLE_NAME);
+        let error = swap_mac_bundle(&staged, &bundle).unwrap_err();
+        assert_eq!(
+            error.cause(),
+            InstallFailure::Missing {
+                path: bundle.display().to_string()
+            }
+        );
     }
 }

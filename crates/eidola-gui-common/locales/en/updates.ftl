@@ -93,6 +93,17 @@ updates-failed-command = To install it yourself, run: { $command }
 # $directory is a folder, $url the file to download.
 updates-failed-not-writable = The update was not installed: this user cannot write to { $directory }. Download { $url } and replace the file by hand.
 updates-failed-not-replaced = The update was not installed: it could not be put in place of this version.
+
+# What carries the app's requests could not be made ready, so the update was
+# never fetched. "Settings ▸ Network" names a page of the app.
+updates-failed-tor-setup = The update was not installed: Tor could not be set up on this computer.
+updates-failed-no-proxies = The update was not installed: the SOCKS pool has no proxies. Add one in Settings ▸ Network.
+updates-failed-setup = The update was not installed: Eidola could not get ready to fetch it.
+
+# $path is where the app was installed.
+updates-failed-missing = The update was not installed: Eidola is no longer at { $path }.
+updates-failed-wrong-platform = The update was not installed: it is for macOS only.
+
 updates-failed-interrupted = The update was interrupted before it reported a result. Check for updates again.
 
 # The new version is in place but the running app is still the old one.

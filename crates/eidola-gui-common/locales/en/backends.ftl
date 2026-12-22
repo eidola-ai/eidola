@@ -252,6 +252,8 @@ backends-local-failure-timeout =
 backends-local-failure-exited = The engine stopped unexpectedly.
 backends-local-failure-unguarded = The engine answered without asking for its key, so other accounts on this computer could have used it. It was stopped.
 backends-local-failure-key = The engine refused the key it was started with, so it was stopped.
+# The load was called off: the model was unloaded, or the app is quitting.
+backends-local-failure-stopped = The engine was stopped before the model finished loading.
 
 ## Detection
 

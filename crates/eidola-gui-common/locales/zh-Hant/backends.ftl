@@ -176,6 +176,7 @@ backends-local-failure-timeout = 引擎在 { $seconds } 秒後仍未就緒，因
 backends-local-failure-exited = 引擎意外停止了。
 backends-local-failure-unguarded = 引擎沒有要求金鑰就作出了回應，這台電腦上的其他帳戶本可以使用它，因此已被停止。
 backends-local-failure-key = 引擎拒絕了啟動時使用的金鑰，因此已被停止。
+backends-local-failure-stopped = 模型載入完成之前，引擎已被停止。
 
 ## 偵測
 

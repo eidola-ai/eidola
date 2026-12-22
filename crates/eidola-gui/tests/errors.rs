@@ -7,12 +7,12 @@ use eidola_app_core::proxy::ProxyRefusal;
 use eidola_app_core::proxy::contract::{RefusalKind, RequestRefusal};
 use eidola_app_core::subspaces::SpawnRefusal;
 use eidola_app_core::{
-    BackendHoldings, BackendTransport, EngineRefusal, GlobalAgentInfo, SocksFailure,
-    TorBlockReason, TorFailure, TransportTargetRefusal,
+    BackendHoldings, BackendTransport, EngineRefusal, GlobalAgentInfo, LocalModelFailure,
+    SocksFailure, TorBlockReason, TorFailure, TransportTargetRefusal,
 };
 use eidola_gui::agents_settings::AgentsSettingsView;
 use eidola_gui::error_copy;
-use eidola_gui::i18n;
+use eidola_gui::i18n::{self, msg_in};
 use eidola_gui::probe;
 use eidola_gui::record::{RecordError, RecordView, record_error_copy};
 use eidola_gui::stores::spaces::SpaceRefusal;
@@ -111,6 +111,23 @@ fn every_error() -> Vec<AppError> {
         },
         AppError::Internal { message: raw() },
         AppError::LocalModel { message: raw() },
+        AppError::LocalEngine {
+            failure: LocalModelFailure::EngineNotStarted { detail: raw() },
+        },
+        AppError::LocalEngine {
+            failure: LocalModelFailure::EngineExitedLoading {
+                status: Some(1),
+                output: format!("loading\n{}\n", raw()),
+            },
+        },
+        AppError::LocalEngine {
+            failure: LocalModelFailure::EngineLoadStopped {
+                message: "load cancelled".into(),
+            },
+        },
+        AppError::LocalEngine {
+            failure: LocalModelFailure::EngineStillLoading { seconds: 60 },
+        },
         AppError::LocalModelNotDownloaded {
             model: "wisp@local".into(),
         },
@@ -300,6 +317,30 @@ fn every_failure_has_words_in_every_language() {
             assert!(!text.contains(SECRET), "the secret is shown in {tag}");
         }
     }
+}
+
+/// An engine that did not come up is worded wherever its failure turns up, and
+/// this app's own English about it is never quoted.
+#[test]
+fn an_engine_that_did_not_start_is_worded() {
+    let said = |failure| error_copy::parts_in(&AppError::LocalEngine { failure }, "fr");
+    let exited = said(LocalModelFailure::EngineExitedLoading {
+        status: Some(1),
+        output: "loading\nbad magic\n".into(),
+    });
+    assert_eq!(
+        exited.sentence,
+        msg_in::backends_local_failure_exited_loading("fr")
+    );
+    assert_eq!(exited.detail.as_deref(), Some("bad magic"));
+    let stopped = said(LocalModelFailure::EngineLoadStopped {
+        message: "load cancelled".into(),
+    });
+    assert_eq!(
+        stopped.sentence,
+        msg_in::backends_local_failure_stopped("fr")
+    );
+    assert_eq!(stopped.detail, None);
 }
 
 /// A string nobody here wrote never stands as the message: it is quoted, after

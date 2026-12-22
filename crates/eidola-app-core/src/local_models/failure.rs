@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// **Serialized by the local control protocol** ([`crate::ipc`]): a rename
 /// here is a wire change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LocalModelFailure {
     /// The request never got an answer.
     DownloadFailed { detail: String },
@@ -41,16 +42,30 @@ pub enum LocalModelFailure {
     EngineUnguarded { status: String },
     /// The engine refused the key it was started with.
     EngineRefusedKey { status: String },
+    /// The load was called off before the engine was ready: an unload, an
+    /// eviction, a quit. `message` is the English for a log, never quoted to a
+    /// reader.
+    EngineLoadStopped { message: String },
+    /// Another caller's load of the same model was still not ready after this
+    /// long.
+    EngineStillLoading { seconds: u64 },
+    /// A failure this build has no kind for: `last_error` says what it was.
+    #[serde(other)]
+    Other,
 }
 
 /// The step at which a download could not be kept on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SaveStep {
     CreateFolder,
     CreateFile,
     Write,
     Flush,
     Finalize,
+    /// A step this build has no name for.
+    #[serde(other)]
+    Other,
 }
 
 impl fmt::Display for LocalModelFailure {
@@ -72,6 +87,7 @@ impl fmt::Display for LocalModelFailure {
                     SaveStep::Write => "write file",
                     SaveStep::Flush => "flush file",
                     SaveStep::Finalize => "finalize download",
+                    SaveStep::Other => "save download",
                 };
                 write!(f, "{LEAD}failed to {step}: {detail}")
             }
@@ -107,6 +123,11 @@ impl fmt::Display for LocalModelFailure {
                 f,
                 "llama-server refused the API key it was started with (status {status})"
             ),
+            Self::EngineLoadStopped { message } => f.write_str(message),
+            Self::EngineStillLoading { seconds } => {
+                write!(f, "engine did not become ready within {seconds}s")
+            }
+            Self::Other => write!(f, "{LEAD}unknown failure"),
         }
     }
 }
@@ -141,9 +162,10 @@ mod tests {
         );
     }
 
-    /// A peer that sends only the English is still understood.
+    /// A peer that sends only the English, or a failure or a step of one this
+    /// build has no kind for, is still understood.
     #[test]
-    fn a_row_without_the_typed_failure_still_reads() {
+    fn a_row_whose_failure_is_not_known_here_still_reads() {
         let mut row = serde_json::to_value(LocalModelInfo {
             id: "a@local".into(),
             slug: "a".into(),
@@ -162,9 +184,39 @@ mod tests {
             integrity: None,
         })
         .unwrap();
-        row.as_object_mut().unwrap().remove("failure").unwrap();
-        let row: LocalModelInfo = serde_json::from_value(row).unwrap();
-        assert_eq!(row.last_error.as_deref(), Some("HTTP 500"));
-        assert_eq!(row.failure, None);
+        let mut read = |failure: Option<serde_json::Value>| -> LocalModelInfo {
+            let fields = row.as_object_mut().unwrap();
+            fields.remove("failure");
+            if let Some(failure) = failure {
+                fields.insert("failure".into(), failure);
+            }
+            serde_json::from_value(row.clone()).unwrap()
+        };
+        let bare = read(None);
+        assert_eq!(bare.last_error.as_deref(), Some("HTTP 500"));
+        assert_eq!(bare.failure, None);
+        let newer = read(Some(serde_json::json!({ "kind": "melted", "degrees": 90 })));
+        assert_eq!(newer.last_error.as_deref(), Some("HTTP 500"));
+        assert_eq!(newer.failure, Some(LocalModelFailure::Other));
+        let step = serde_json::json!({
+            "kind": "download_not_saved", "step": "polish", "detail": "disk full",
+        });
+        assert_eq!(
+            read(Some(step)).failure,
+            Some(LocalModelFailure::DownloadNotSaved {
+                step: SaveStep::Other,
+                detail: "disk full".into(),
+            })
+        );
+        for known in [
+            LocalModelFailure::DownloadRefused { status: 404 },
+            LocalModelFailure::EngineExited {
+                status: Some(1),
+                output: "bad magic".into(),
+            },
+        ] {
+            let sent = serde_json::to_value(&known).unwrap();
+            assert_eq!(read(Some(sent)).failure, Some(known));
+        }
     }
 }

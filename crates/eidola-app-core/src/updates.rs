@@ -702,8 +702,21 @@ pub enum InstallFailure {
     /// This user may not write in the directory the program is in. `url` is
     /// the file to put there by hand.
     NotWritable { directory: String, url: String },
+    /// Tor carries this app's requests and could not be set up, for the
+    /// system's `reason`, so the release was never asked for.
+    TorSetup { reason: String },
+    /// The SOCKS pool carries this app's requests and holds no proxy.
+    NoProxies,
+    /// The client that fetches a release could not be made ready, for the
+    /// system's `reason`.
+    Setup { reason: String },
+    /// Nothing is installed at `path` any more, so there was nothing to
+    /// replace.
+    Missing { path: String },
+    /// The update is a macOS app, and this is not macOS.
+    WrongPlatform,
     /// The verified update could not be put in place, for the system's
-    /// `reason`. `command` installs it from a terminal.
+    /// `reason`, in its own words. `command` installs it from a terminal.
     NotReplaced {
         reason: String,
         command: Option<String>,
@@ -716,6 +729,31 @@ pub enum InstallFailure {
     #[default]
     #[serde(other)]
     Other,
+}
+
+impl InstallFailure {
+    /// What kept the updater's client from being made ready
+    /// (`Inner::update_client`).
+    pub(crate) fn of_client(error: &crate::error::AppError) -> Self {
+        use crate::error::AppError;
+        match error {
+            AppError::Tor { failure } => Self::TorSetup {
+                reason: match failure {
+                    crate::tor::TorFailure::Setup { message } => message.clone(),
+                    other => other.to_string(),
+                },
+            },
+            AppError::Socks {
+                failure: crate::socks::SocksFailure::EmptyPool,
+            } => Self::NoProxies,
+            AppError::Database { message } | AppError::Update { message } => Self::Setup {
+                reason: message.clone(),
+            },
+            other => Self::Setup {
+                reason: other.to_string(),
+            },
+        }
+    }
 }
 
 /// Where installing the offered update stands, in this process.
@@ -3485,5 +3523,37 @@ mod tests {
         let json = serde_json::to_string(&result).unwrap();
         let parsed: UpdateCheckResult = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, result);
+    }
+
+    /// What kept the updater's client from being made ready keeps its kind, and
+    /// only what the system said is left to quote.
+    #[test]
+    fn a_client_that_was_not_made_ready_says_why() {
+        use crate::error::AppError;
+        let of = |error| InstallFailure::of_client(&error);
+        assert_eq!(
+            of(AppError::Tor {
+                failure: crate::tor::TorFailure::Setup {
+                    message: "permission denied".into()
+                }
+            }),
+            InstallFailure::TorSetup {
+                reason: "permission denied".into()
+            }
+        );
+        assert_eq!(
+            of(AppError::Socks {
+                failure: crate::socks::SocksFailure::EmptyPool
+            }),
+            InstallFailure::NoProxies
+        );
+        assert_eq!(
+            of(AppError::Database {
+                message: "disk full".into()
+            }),
+            InstallFailure::Setup {
+                reason: "disk full".into()
+            }
+        );
     }
 }

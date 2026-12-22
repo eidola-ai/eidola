@@ -1896,7 +1896,7 @@ impl Inner {
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
 
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), LocalModelFailure>>();
         let bus = self.bus.clone();
         let local = self.local.clone();
         // Refuses redirects: the key check sends the engine's key.
@@ -1925,9 +1925,9 @@ impl Inner {
 
         match ready_rx.await {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(message)) => Err(AppError::LocalModel { message }),
-            Err(_) => Err(AppError::LocalModel {
-                message: "engine supervisor exited before the model became ready".into(),
+            Ok(Err(failure)) => Err(AppError::LocalEngine { failure }),
+            Err(_) => Err(AppError::LocalEngine {
+                failure: load_stopped("engine supervisor exited before the model became ready"),
             }),
         }
     }
@@ -1943,19 +1943,21 @@ impl Inner {
                 return Ok(());
             }
             if !self.local.engine_present(key) {
-                let message = self
+                let failure = self
                     .local
                     .failures
                     .lock()
                     .expect("failures lock")
                     .get(key)
-                    .map(|f| f.failure.to_string())
-                    .unwrap_or_else(|| "the engine load was cancelled".into());
-                return Err(AppError::LocalModel { message });
+                    .map(|f| f.failure.clone())
+                    .unwrap_or_else(|| load_stopped("the engine load was cancelled"));
+                return Err(AppError::LocalEngine { failure });
             }
             if std::time::Instant::now() >= deadline {
-                return Err(AppError::LocalModel {
-                    message: format!("engine did not become ready within {}s", budget.as_secs()),
+                return Err(AppError::LocalEngine {
+                    failure: LocalModelFailure::EngineStillLoading {
+                        seconds: budget.as_secs(),
+                    },
                 });
             }
             tokio::time::sleep(ENGINE_POLL_INTERVAL).await;
@@ -2297,6 +2299,12 @@ async fn await_exits(
 /// then wait for shutdown or unexpected exit. `key_file` is removed once the
 /// load has ended, whichever way. Every state
 /// transition updates the engines map and emits [`Change::LocalModels`].
+fn load_stopped(message: &str) -> LocalModelFailure {
+    LocalModelFailure::EngineLoadStopped {
+        message: message.into(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn supervise_engine(
     mut command: tokio::process::Command,
@@ -2306,7 +2314,7 @@ async fn supervise_engine(
     http: crate::transport::Client,
     mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
     exited: tokio::sync::oneshot::Sender<()>,
-    ready_tx: tokio::sync::oneshot::Sender<Result<(), String>>,
+    ready_tx: tokio::sync::oneshot::Sender<Result<(), LocalModelFailure>>,
     bus: BroadcastSource,
     local: Arc<LocalRuntime>,
     key: EngineKey,
@@ -2363,7 +2371,7 @@ async fn supervise_engine(
     let spawned = match local.spawn_if_still_registered(&key, instance, || command.spawn()) {
         Ok(spawned) => spawned,
         Err(message) => {
-            let _ = ready_tx.send(Err(message.into()));
+            let _ = ready_tx.send(Err(load_stopped(message)));
             return;
         }
     };
@@ -2375,7 +2383,7 @@ async fn supervise_engine(
             };
             fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(failure.to_string()));
+            let _ = ready_tx.send(Err(failure));
             return;
         }
     };
@@ -2482,7 +2490,7 @@ async fn supervise_engine(
             let _ = child.wait().await;
             // Map entry was already removed by `unload`.
             emit();
-            let _ = ready_tx.send(Err("load cancelled".into()));
+            let _ = ready_tx.send(Err(load_stopped("load cancelled")));
             return;
         }
         LoadEnd::Exited(code) => {
@@ -2492,7 +2500,7 @@ async fn supervise_engine(
             };
             fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(failure.to_string()));
+            let _ = ready_tx.send(Err(failure));
             return;
         }
         LoadEnd::TimedOut => {
@@ -2504,7 +2512,7 @@ async fn supervise_engine(
             };
             fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(failure.to_string()));
+            let _ = ready_tx.send(Err(failure));
             return;
         }
         LoadEnd::Unguarded(failure) => {
@@ -2512,7 +2520,7 @@ async fn supervise_engine(
             let _ = child.wait().await;
             fail(&failure);
             emit();
-            let _ = ready_tx.send(Err(failure.to_string()));
+            let _ = ready_tx.send(Err(failure));
             return;
         }
     }
@@ -2526,7 +2534,7 @@ async fn supervise_engine(
     if !still_wanted {
         let _ = child.start_kill();
         let _ = child.wait().await;
-        let _ = ready_tx.send(Err("unloaded during startup".into()));
+        let _ = ready_tx.send(Err(load_stopped("unloaded during startup")));
         return;
     }
     emit();

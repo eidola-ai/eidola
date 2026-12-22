@@ -3620,7 +3620,7 @@ impl Inner {
             let client = self
                 .update_client()
                 .await
-                .map_err(|e| (updates::InstallFailure::Other, e.to_string()))?;
+                .map_err(|e| (updates::InstallFailure::of_client(&e), e.to_string()))?;
             let fetcher = updater::Fetcher::Network(client);
             let releases_url = self.load_config().update_releases_url();
             let pending = match desktop::prepare(

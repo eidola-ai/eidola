@@ -1547,6 +1547,7 @@ impl WireError {
             ),
             AppError::Internal { message } => ("Internal", json!({ "message": message })),
             AppError::LocalModel { message } => ("LocalModel", json!({ "message": message })),
+            AppError::LocalEngine { failure } => ("LocalEngine", json!({ "failure": failure })),
             AppError::LocalModelNotDownloaded { model } => {
                 ("LocalModelNotDownloaded", json!({ "model": model }))
             }
@@ -1696,6 +1697,11 @@ impl WireError {
             "Config" => AppError::Config { message: msg() },
             "Internal" => AppError::Internal { message: msg() },
             "LocalModel" => AppError::LocalModel { message: msg() },
+            // One this build has no kind for is worth only its `message`.
+            "LocalEngine" => match serde_json::from_value(f.get("failure")?.clone()).ok()? {
+                crate::LocalModelFailure::Other => return None,
+                failure => AppError::LocalEngine { failure },
+            },
             "LocalModelNotDownloaded" => AppError::LocalModelNotDownloaded { model: s("model")? },
             "LocalModelMissing" => AppError::LocalModelMissing {
                 model: s("model")?,
@@ -2612,11 +2618,32 @@ mod tests {
         }
     }
 
+    /// An engine failure this build has no kind for is still its message.
+    #[test]
+    fn an_unknown_engine_failure_keeps_its_message() {
+        let mut wire = WireError::from_app_error(&AppError::LocalEngine {
+            failure: crate::LocalModelFailure::EngineStillLoading { seconds: 60 },
+        });
+        wire.message = "local model error: the engine melted".into();
+        wire.fields
+            .insert("failure".into(), serde_json::json!({ "kind": "melted" }));
+        assert!(matches!(
+            wire.to_remote(),
+            RemoteError::Unrecognized { message, .. } if message.ends_with("the engine melted")
+        ));
+    }
+
     #[test]
     fn a_typed_app_error_survives_the_round_trip_with_its_fields() {
         let cases = [
             AppError::NoAccount,
             AppError::UncachedRetryUnfunded,
+            AppError::LocalEngine {
+                failure: crate::LocalModelFailure::EngineExitedLoading {
+                    status: Some(1),
+                    output: "bad magic".into(),
+                },
+            },
             AppError::InsufficientBalance {
                 available: 12,
                 required: 34,
