@@ -21501,3 +21501,51 @@ fn an_idle_held_account_learns_of_acceptance_elsewhere() {
         assert_eq!(mock.issuance_requests(), 0);
     });
 }
+
+/// **A version that is not required yet is notice, and nothing else.** The
+/// balance read names it with its date, and nothing holds: a request the
+/// wallet cannot pay converts and is answered, and a provisioner pass issues.
+/// Accepting early clears the notice.
+#[test]
+fn upcoming_terms_are_named_and_hold_nothing() {
+    run(|| {
+        let (mock, core, _dir) = setup(mid_epoch());
+        with_account(&core);
+        mock.issuance_knobs().announce_terms(true);
+        let balances = || {
+            core.runtime()
+                .block_on(core.account_balances("eidola"))
+                .expect("balances")
+        };
+
+        let read = balances();
+        assert!(read.terms_outstanding.is_empty());
+        assert_eq!(
+            read.terms_upcoming,
+            [eidola_app_core::UpcomingTerms {
+                document: "terms_of_service".into(),
+                version: 2,
+                required_at: eidola_app_core::iso_to_ms(chat_harness::TERMS_REQUIRED_AT).unwrap(),
+            }]
+        );
+        assert_eq!(read.terms_upcoming[0].required_date(), "2027-01-15");
+        assert!(core.terms_required_backends().is_empty());
+
+        core.runtime()
+            .block_on(core.chat("convert".into(), MODEL.into(), None))
+            .expect("the conversion is not refused");
+        let converted = mock.issuance_requests();
+        assert!(converted >= 1, "the turn converted");
+        let outcome = provision(&core);
+        assert!(
+            matches!(outcome, ProvisionOutcome::Issued { .. }),
+            "the provisioner goes on issuing, got {outcome:?}"
+        );
+        assert!(mock.issuance_requests() > converted);
+        assert!(core.terms_required_backends().is_empty());
+
+        accept_current_terms(&core);
+        assert_eq!(mock.terms_accepts(), 1);
+        assert!(balances().terms_upcoming.is_empty());
+    });
+}

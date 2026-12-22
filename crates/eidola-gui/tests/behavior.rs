@@ -1603,6 +1603,7 @@ fn settings_account_pane_reachable_at_top_level(cx: &mut TestAppContext) {
             available: 5_000_000,
             pools: Vec::new(),
             terms_outstanding: Vec::new(),
+            terms_upcoming: Vec::new(),
         });
     });
     let (_w, view) = open_view(cx, |window, cx| {
@@ -2185,6 +2186,7 @@ fn onboarding_linking_another_account_clears_the_checkout_it_started(cx: &mut Te
                 available: 1_000_000,
                 pools: Vec::new(),
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             }),
             cx,
         )
@@ -3158,6 +3160,7 @@ fn stub_stores_with_config(cx: &mut TestAppContext) -> Stores {
             available: 5_000_000,
             pools: Vec::new(),
             terms_outstanding: Vec::new(),
+            terms_upcoming: Vec::new(),
         });
     })
 }
@@ -8544,6 +8547,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
                 available: 1,
                 pools: Vec::new(),
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             }),
             cx,
         )
@@ -8560,6 +8564,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
                 available: 1_250,
                 pools: Vec::new(),
                 terms_outstanding: Vec::new(),
+                terms_upcoming: Vec::new(),
             }),
             cx,
         )

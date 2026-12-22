@@ -891,6 +891,7 @@ fn account_balance_pools_and_plan_sublines_carry_their_values(cx: &mut TestAppCo
                 expires_at: None,
             }],
             terms_outstanding: Vec::new(),
+            terms_upcoming: Vec::new(),
         });
         s.prices = vec![PriceInfo {
             id: "price_once".into(),
@@ -957,6 +958,7 @@ fn outstanding_terms_are_announced_with_the_documents_to_accept(cx: &mut TestApp
             available: 4_200_000,
             pools: Vec::new(),
             terms_outstanding: vec!["terms_of_service".into()],
+            terms_upcoming: Vec::new(),
         });
         s.backends = backends_fixture();
     });
@@ -1012,6 +1014,7 @@ fn outstanding_terms_are_announced_with_the_documents_to_accept(cx: &mut TestApp
                     available: 4_200_000,
                     pools: Vec::new(),
                     terms_outstanding: Vec::new(),
+                    terms_upcoming: Vec::new(),
                 },
                 cx,
             )
@@ -1422,6 +1425,7 @@ fn ready_stores(cx: &mut TestAppContext) -> Stores {
             available: 4_200_000,
             pools: Vec::new(),
             terms_outstanding: Vec::new(),
+            terms_upcoming: Vec::new(),
         });
         s.models = vec![
             ModelInfo {
@@ -3137,6 +3141,7 @@ fn account_backends_stores(cx: &mut TestAppContext) -> Stores {
             available: 4_200_000,
             pools: Vec::new(),
             terms_outstanding: Vec::new(),
+            terms_upcoming: Vec::new(),
         });
         s.prices = vec![
             PriceInfo {
@@ -4277,6 +4282,7 @@ fn a_late_answer_for_the_previous_gateway_never_lands_on_the_account_pane(cx: &m
                     available: 9_999_999,
                     pools: Vec::new(),
                     terms_outstanding: Vec::new(),
+                    terms_upcoming: Vec::new(),
                 },
                 cx,
             )

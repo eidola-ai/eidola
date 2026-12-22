@@ -970,11 +970,43 @@ pub struct SubscriptionInfo {
 pub struct BalancesResult {
     pub available: i64,
     pub pools: Vec<BalancePoolInfo>,
-    /// The required documents (`terms_of_service`, `privacy_policy`) the
-    /// account has not accepted at their current versions. While any is
-    /// listed, the account service refuses conversions and purchases until
-    /// the owner accepts them.
+    /// The documents (`terms_of_service`, `privacy_policy`) the account must
+    /// accept now. While any is listed, the account service refuses
+    /// conversions and purchases until the owner accepts them.
     pub terms_outstanding: Vec<String>,
+    /// The documents with a newer version the account has not accepted and is
+    /// not refused over yet. Notice only: nothing here holds a conversion or
+    /// the provisioner. A document is never in both lists.
+    pub terms_upcoming: Vec<UpcomingTerms>,
+}
+
+/// A document whose latest version the account can accept now and must have
+/// accepted by `required_at`.
+///
+/// **Serialized by the local control protocol** ([`crate::ipc`]): a field
+/// rename here is a wire change.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpcomingTerms {
+    /// `terms_of_service` or `privacy_policy`.
+    pub document: String,
+    /// The latest version, which is the one to accept.
+    pub version: i64,
+    /// When conversions and purchases start to be refused without it, ms
+    /// since the epoch.
+    pub required_at: i64,
+}
+
+impl UpcomingTerms {
+    /// The day the version is required from, `YYYY-MM-DD`: the date the
+    /// published document names. Read in UTC and never in the reader's own
+    /// zone, because enforcement starts at 12:00 UTC, which is that same
+    /// calendar day throughout the Americas and Europe.
+    pub fn required_date(&self) -> String {
+        let secs = u64::try_from(self.required_at.div_euclid(1000)).unwrap_or(0);
+        let mut date = eidola_common::issuer_calendar::rfc3339_utc(secs);
+        date.truncate("YYYY-MM-DD".len());
+        date
+    }
 }
 
 /// **Serialized by the local control protocol** ([`crate::ipc`]): a field
@@ -5622,6 +5654,17 @@ impl Inner {
                 })
                 .collect::<Result<Vec<_>, _>>()?,
             terms_outstanding: balances.terms_outstanding,
+            terms_upcoming: balances
+                .terms_upcoming
+                .into_iter()
+                .map(|t| {
+                    Ok::<_, AppError>(UpcomingTerms {
+                        required_at: iso_to_ms(&t.required_at)?,
+                        document: t.document,
+                        version: t.version,
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
         })
     }
 
@@ -18405,6 +18448,14 @@ struct BalancesResponse {
     available: i64,
     pools: Vec<BalancePoolResponse>,
     terms_outstanding: Vec<String>,
+    terms_upcoming: Vec<UpcomingTermsResponse>,
+}
+
+#[derive(Deserialize)]
+struct UpcomingTermsResponse {
+    document: String,
+    version: i64,
+    required_at: String,
 }
 
 #[derive(Deserialize)]

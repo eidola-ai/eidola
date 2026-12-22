@@ -1074,6 +1074,10 @@ struct IssuanceKnobState {
     /// stored is refused `428` before anything is debited, as the account
     /// service's gate does. Accepting [`TERMS_SHA256`] clears it.
     terms_outstanding: std::sync::atomic::AtomicBool,
+    /// A newer version of the terms of service is published and not required
+    /// of the account until [`TERMS_REQUIRED_AT`]: the balance read lists it
+    /// upcoming, and nothing is refused. Accepting [`TERMS_SHA256`] clears it.
+    terms_upcoming: std::sync::atomic::AtomicBool,
 }
 
 impl IssuanceKnobs {
@@ -1150,6 +1154,22 @@ impl IssuanceKnobs {
     pub fn require_terms(&self, on: bool) {
         self.0.terms_outstanding.store(on, Ordering::SeqCst);
     }
+    /// Announce a version that is not required yet (see
+    /// [`IssuanceKnobState`]).
+    pub fn announce_terms(&self, on: bool) {
+        self.0.terms_upcoming.store(on, Ordering::SeqCst);
+    }
+    fn terms_upcoming(&self) -> serde_json::Value {
+        if self.0.terms_upcoming.load(Ordering::SeqCst) {
+            serde_json::json!([{
+                "document": "terms_of_service",
+                "version": 2,
+                "required_at": TERMS_REQUIRED_AT,
+            }])
+        } else {
+            serde_json::json!([])
+        }
+    }
     fn terms_outstanding(&self) -> Vec<&'static str> {
         if self.0.terms_outstanding.load(Ordering::SeqCst) {
             vec!["terms_of_service"]
@@ -1161,6 +1181,9 @@ impl IssuanceKnobs {
 
 /// The hash of the one document `GET /v1/terms` lists.
 pub const TERMS_SHA256: &str = "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e";
+
+/// When the version [`IssuanceKnobs::announce_terms`] announces is required.
+pub const TERMS_REQUIRED_AT: &str = "2027-01-15T12:00:00Z";
 
 /// An issuer key's advertised window, as the ISO 8601 strings `/v1/keys`
 /// carries (see [`MockConfig::key_window`]).
@@ -2753,6 +2776,7 @@ async fn handle_conn(
                 return write_json(&mut stream, 409, &error_body("not a required version")).await;
             }
             config.issuance.require_terms(false);
+            config.issuance.announce_terms(false);
             write_json(&mut stream, 204, "").await?;
         }
         ("POST", "/v1/account/checkout") => {
@@ -2794,6 +2818,7 @@ async fn handle_conn(
                 "available": config.balance,
                 "pools": [{ "amount": config.balance, "source": "mock", "expires_at": null }],
                 "terms_outstanding": config.issuance.terms_outstanding(),
+                "terms_upcoming": config.issuance.terms_upcoming(),
             });
             write_json(&mut stream, 200, &body.to_string()).await?;
         }
