@@ -97,7 +97,7 @@ pub const TICK: Duration = Duration::from_millis(50);
 /// this on its own is held alone, and is cut across frames.
 pub const MAX_BACKLOG_BYTES: usize = 1 << 20;
 
-pub use eidola_common::stream_shape::{Framer, MIN_BODY_BUCKET, StreamEvent, body_bucket};
+pub use eidola_common::stream_shape::{Encoded, Framer, MIN_BODY_BUCKET, StreamEvent, body_bucket};
 
 /// How a streamed response is framed, and how much it holds waiting.
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +142,8 @@ struct SharedState {
 /// A chunk held open to merging.
 struct Tail {
     chunk: ChatCompletionChunk,
+    /// It encoded, until something is merged into it.
+    encoded: Option<Encoded>,
     /// Its length encoded.
     len: usize,
     /// The longest it may grow: to the end of the frame its first chunk ends
@@ -151,10 +153,9 @@ struct Tail {
     limit: usize,
 }
 
-/// The length of `chunk` encoded as an event.
-fn encoded_chunk_len(chunk: &ChatCompletionChunk) -> usize {
-    // `data: ` + the compact JSON, which has no line break + a blank line.
-    "data: ".len() + coalesce::encoded_len(chunk) + "\n\n".len()
+/// `chunk` encoded as an event.
+fn encode_chunk(chunk: &ChatCompletionChunk) -> Encoded {
+    StreamEvent::Json(serde_json::to_string(chunk).expect("a chunk serializes")).encode()
 }
 
 impl SharedState {
@@ -166,8 +167,7 @@ impl SharedState {
     /// Queue the held chunk on the framer.
     fn release_tail(&mut self) {
         if let Some(tail) = self.tail.take() {
-            let json = serde_json::to_string(&tail.chunk).expect("a chunk serializes");
-            let encoded = StreamEvent::Json(json).encode();
+            let encoded = tail.encoded.unwrap_or_else(|| encode_chunk(&tail.chunk));
             debug_assert_eq!(encoded.len(), tail.len, "a held chunk's length is exact");
             self.framer.push_encoded(encoded);
         }
@@ -227,8 +227,9 @@ impl EventSender {
     /// merged chunk still ends in the frame the first would have ended in.
     /// The backlog bound counts a merged chunk at its merged length.
     pub async fn send_chunk(&self, chunk: ChatCompletionChunk) -> Result<(), StreamClosed> {
-        let len = encoded_chunk_len(&chunk);
-        let mut chunk = Some(chunk);
+        let encoded = encode_chunk(&chunk);
+        let len = encoded.len();
+        let mut chunk = Some((chunk, encoded));
         loop {
             let space = self.shared.space.notified();
             {
@@ -237,7 +238,7 @@ impl EventSender {
                     return Err(StreamClosed);
                 }
                 let waiting = state.waiting();
-                let next = chunk.as_ref().expect("taken only on return");
+                let (next, _) = chunk.as_ref().expect("taken only on return");
                 let mut merge = None;
                 if let Some(tail) = &state.tail
                     && let Some(extension) = coalesce::extension(&tail.chunk, next)
@@ -253,20 +254,25 @@ impl EventSender {
                     if waiting + added <= self.shared.max_backlog_bytes {
                         let tail = state.tail.as_mut().expect("merged into the tail");
                         extension.apply(&mut tail.chunk);
+                        tail.encoded = None;
                         tail.len += added;
                         return Ok(());
                     }
                 } else if waiting == 0 || waiting + len <= self.shared.max_backlog_bytes {
                     state.release_tail();
-                    let chunk = chunk.take().expect("taken only on return");
+                    let (chunk, encoded) = chunk.take().expect("taken only on return");
                     if coalesce::extendable(&chunk) {
                         let frame = self.shared.frame_bytes;
                         let start = state.framer.backlog() % frame;
                         let limit = (start + len).div_ceil(frame) * frame - start;
-                        state.tail = Some(Tail { chunk, len, limit });
+                        state.tail = Some(Tail {
+                            chunk,
+                            encoded: Some(encoded),
+                            len,
+                            limit,
+                        });
                     } else {
-                        let json = serde_json::to_string(&chunk).expect("a chunk serializes");
-                        state.framer.push_encoded(StreamEvent::Json(json).encode());
+                        state.framer.push_encoded(encoded);
                     }
                     return Ok(());
                 }
