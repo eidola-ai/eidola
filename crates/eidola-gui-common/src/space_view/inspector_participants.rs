@@ -2694,7 +2694,7 @@ impl SpaceView {
                         line.clone(),
                     )
                     // Set position on a virtualized row (the a11y rule).
-                    .aria_position_in_set(i + 1)
+                    .aria_position_in_set(i)
                     .aria_size_of_set(total)
                     .aria_selected(on_cursor(i))
                     .when(on_cursor(i), |d| d.aria_active_descendant())

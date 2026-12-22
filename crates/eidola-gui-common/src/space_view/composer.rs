@@ -1079,9 +1079,8 @@ impl SpaceView {
     }
 
     /// The composer's current accessible value — the frozen snapshot
-    /// [`Self::composer_aria_value`] maintains. `aria_value` reaches the
-    /// emitted AccessKit tree, which is unobservable at this pin, so the freeze
-    /// itself is regression-tested through the computation.
+    /// [`Self::composer_aria_value`] maintains. Tests of the freeze
+    /// read it here, where no accessibility tree has to be active.
     #[doc(hidden)]
     pub fn composer_aria_value_for_test(&self) -> SharedString {
         self.composer_aria_value.borrow().1.clone()
