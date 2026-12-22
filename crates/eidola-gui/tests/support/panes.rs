@@ -3,6 +3,9 @@
 //! values assistive technology is given.
 #![allow(dead_code)] // each test binary uses its own part of this
 
+#[path = "a11y.rs"]
+pub mod a11y;
+
 use std::sync::{Mutex, MutexGuard};
 
 use eidola_gui::i18n;
@@ -130,4 +133,54 @@ pub fn is_focused(
 ) -> bool {
     cx.update_window(window, |_, window, _| handle.is_focused(window))
         .unwrap()
+}
+
+/// Read the page as a screen reader does, in `tag`, and hold it to what every
+/// page owes: each of `sentences` is said by some node, every node that does
+/// something has a name, and no control says its own words twice.
+#[track_caller]
+pub fn assert_reads(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    tag: &str,
+    sentences: &[&str],
+) -> a11y::Tree {
+    cx.update(|cx| i18n::apply(tag, cx));
+    let tree = a11y::tree(cx, window);
+    let nodes = tree.root.walk();
+    for sentence in sentences {
+        let said = nodes.iter().any(|n| {
+            [
+                n.label.as_deref(),
+                n.value.as_deref(),
+                n.aria["description"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|words| words == *sentence)
+        });
+        assert!(said, "{tag}: nothing says {sentence:?}:\n{tree}");
+    }
+    for node in &nodes {
+        let named = node.label.as_deref().is_some_and(|l| !l.trim().is_empty());
+        let acts = [Role::Button, Role::Link, Role::Tab, Role::TextInput]
+            .iter()
+            .any(|role| node.is(*role))
+            || node.aria["on_action"]
+                .as_array()
+                .is_some_and(|actions| actions.iter().any(|a| a == "Click"));
+        assert!(named || !acts, "{tag}: a control has no name: {node:?}");
+        if !acts {
+            continue;
+        }
+        for inner in node.walk().into_iter().skip(1) {
+            let words = inner.label.as_deref().or(inner.value.as_deref());
+            assert!(
+                !inner.is(Role::Label) || words != node.label.as_deref(),
+                "{tag}: {:?} says its own words twice:\n{tree}",
+                node.label
+            );
+        }
+    }
+    tree
 }

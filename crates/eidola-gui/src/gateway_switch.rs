@@ -259,7 +259,7 @@ pub fn switcher(
                 .track_focus(&focus.tab_stop(&gateway.id, cx))
                 .probe(format!("{prefix}/{}", gateway.id), gpui::Role::Button, aria)
                 .aria_selected(active)
-                .aria_position_in_set(idx + 1)
+                .aria_position_in_set(idx)
                 .aria_size_of_set(count)
                 .cursor_pointer()
                 .px_2()

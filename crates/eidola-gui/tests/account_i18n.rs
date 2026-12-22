@@ -422,3 +422,64 @@ fn a_refused_portal_is_worded_when_it_is_painted(cx: &mut TestAppContext) {
         assert!(!labels[..i].contains(label), "{label}");
     }
 }
+
+/// What a screen reader is given of the two pages, headings included.
+#[gpui::test]
+fn both_pages_read_whole(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let stores = funded(cx);
+    let (window, _view) = account(cx, stores);
+    let tree = assert_reads(
+        cx,
+        window,
+        "en",
+        &[
+            "Account",
+            "Balance",
+            "1,250,000 credits available",
+            "purchase — 1,000,000 credits · expires in 5d",
+            "Subscription",
+            "Opens our payment processor's billing portal in your browser.",
+        ],
+    );
+    let plan = tree.probed("settings/account/plan/0");
+    assert_eq!(plan.aria["position_in_set"].as_u64(), Some(0));
+    assert_eq!(plan.aria["size_of_set"].as_u64(), Some(1));
+    let secret = tree.named(Role::Button, "Copy Account Secret").clone();
+    a11y::click(cx, window, &secret);
+    assert_reads(cx, window, "en", &["Account Secret copied"]);
+    assert_reads(
+        cx,
+        window,
+        "zh-Hans",
+        &[
+            "余额",
+            "购买 — 1,000,000 点额度 · 5 天后过期",
+            "订阅",
+            "你的订阅有效，但有一笔付款未成功。请更新付款方式以保留订阅。当前计费周期将在 12 天后结束。",
+        ],
+    );
+
+    let stores = wallet_stores(cx);
+    let (window, _view) = open_view(cx, |window, cx| {
+        cx.new(|cx| WalletView::new(stores, window, cx))
+    });
+    let tree = assert_reads(
+        cx,
+        window,
+        "en",
+        &["Credentials", "2,500 credits · active · generation 3"],
+    );
+    let rows = &tree.named(Role::List, "Credentials").children;
+    let places: Vec<_> = rows
+        .iter()
+        .map(|row| row.aria["position_in_set"].as_u64())
+        .collect();
+    assert_eq!(places, [Some(0), Some(1), Some(2), Some(3)]);
+    assert_reads(
+        cx,
+        window,
+        "es",
+        &["2500 créditos · en curso: 1 crédito retenido"],
+    );
+}

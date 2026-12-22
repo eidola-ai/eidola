@@ -21,7 +21,7 @@ use eidola_app_core::{CheckoutMint, PortalMint, SubscriptionState};
 use gpui::{
     App, AppContext, AsyncApp, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, div, prelude::FluentBuilder,
+    WeakEntity, Window, div, prelude::FluentBuilder, text,
 };
 use gpui_component::RoleOverride;
 use gpui_component::{
@@ -1438,7 +1438,7 @@ fn section_header(label: SharedString, cx: &gpui::App) -> impl IntoElement {
         .text_color(theme.muted_foreground)
         .text_sm()
         .font_medium()
-        .child(label)
+        .child(text!(id = label.clone(), label))
 }
 
 /// The notice under the balance when the account has not accepted the

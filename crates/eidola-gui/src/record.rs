@@ -30,7 +30,7 @@ use gpui::{
     App, AsyncApp, ClipboardItem, Context, Div, FocusHandle, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, StyleRefinement,
     Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    prelude::FluentBuilder as _, px, text, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, StyledExt, h_flex,
@@ -184,16 +184,14 @@ enum PayloadText {
     /// It has bytes, projected for inline display **once**, when the detail is
     /// opened — not on every frame.
     Shown {
-        /// The capped text as recorded, for assistive technology.
-        shown: SharedString,
-        /// The same text in a markdown code fence, handed to
+        /// The capped text in a markdown code fence, handed to
         /// `TextView::markdown` (stable across frames, so TextView's keyed
         /// `TextViewState` parses it exactly once — see the parse-caching note
         /// in `AGENTS.md`).
         fenced: String,
         /// The complete, uncapped payload — what Copy writes to the clipboard.
         full: String,
-        /// Whether `shown` stops short of `full`, at [`INLINE_CAP`].
+        /// Whether `fenced` stops short of `full`, at [`INLINE_CAP`].
         capped: bool,
     },
 }
@@ -244,7 +242,6 @@ fn payload_text(full: String) -> PayloadText {
     PayloadText::Shown {
         fenced: fenced(shown),
         capped: shown.len() < full.len(),
-        shown: SharedString::from(shown.to_string()),
         full,
     }
 }
@@ -1143,7 +1140,7 @@ impl RecordView {
                     section.label(cx),
                 )
                 .aria_selected(selected)
-                .aria_position_in_set(idx + 1)
+                .aria_position_in_set(idx)
                 .aria_size_of_set(RecordSection::ALL.len())
                 .text_sm()
                 .cursor_pointer()
@@ -1190,7 +1187,7 @@ impl RecordView {
                     .text_sm()
                     .italic()
                     .text_color(theme.muted_foreground)
-                    .child(msg::record_title(cx)),
+                    .child(text!(msg::record_title(cx))),
             );
 
         // The strip *is* the titlebar: make its empty areas (and gaps between
@@ -1428,7 +1425,7 @@ impl RecordView {
     }
 
     /// The `(position, size)` a listing row reports to assistive technology:
-    /// its 1-based index among the section's **loaded data rows**, and how
+    /// its index among the section's **loaded data rows**, and how
     /// many of those there are.
     ///
     /// Deliberately *not* the display index or `display.len()`. The display
@@ -1812,7 +1809,7 @@ impl RecordView {
         if let Some(hash) = d.attestation_hash.clone() {
             let hash_for_click = hash.clone();
             col = col.child(field_row(
-                msg::record_field_attestation(cx),
+                text!(msg::record_field_attestation(cx)),
                 mono(12.)
                     .id("open-attestation")
                     .probe(
@@ -1865,7 +1862,7 @@ impl RecordView {
         ) {
             let stores = self.stores.clone();
             col = col.child(field_row(
-                msg::record_field_space(cx),
+                text!(msg::record_field_space(cx)),
                 div()
                     .id("open-space")
                     .probe(
@@ -2126,8 +2123,9 @@ fn kv_row(
         )
 }
 
-/// A labelled row whose value is a control with a name of its own.
-fn field_row<C: IntoElement>(label: SharedString, value: C, cx: &Context<RecordView>) -> Div {
+/// A labelled row. Where the value is a control with a name of its own, the
+/// label is `text!`, readable beside it; where the row is one node, plain.
+fn field_row(label: impl IntoElement, value: impl IntoElement, cx: &Context<RecordView>) -> Div {
     let theme = cx.theme();
     h_flex()
         .w_full()
@@ -2174,34 +2172,29 @@ fn raw_section(payload: &CachedPayload, copied: bool, cx: &Context<RecordView>) 
             .text_color(theme.muted_foreground)
             .child(title.clone())
     };
-    let content = |value: SharedString| {
+    let content = || {
         div()
             .id(SharedString::from(format!("payload-{id}")))
-            .probe_value(
-                format!("record/detail/payload/{id}"),
-                gpui::Role::Label,
-                title.clone(),
-                value,
-            )
             .w_full()
             .text_size(px(12.))
     };
-    let absent = |words: SharedString| {
+    let name = format!("record/detail/payload/{id}");
+    let absent = |name: String, words: SharedString| {
         v_flex().w_full().pt_4().gap_1().child(heading()).child(
-            content(words.clone())
+            content()
+                .probe_value(name, gpui::Role::Label, title.clone(), words.clone())
                 .text_color(theme.muted_foreground)
                 .child(words),
         )
     };
-    let (shown, fenced, full, capped) = match &payload.text {
-        PayloadText::NotRecorded => return absent(msg::record_payload_none(cx)),
-        PayloadText::Empty => return absent(msg::record_payload_empty(cx)),
+    let (fenced, full, capped) = match &payload.text {
+        PayloadText::NotRecorded => return absent(name, msg::record_payload_none(cx)),
+        PayloadText::Empty => return absent(name, msg::record_payload_empty(cx)),
         PayloadText::Shown {
-            shown,
             fenced,
             full,
             capped,
-        } => (shown.clone(), fenced, full.clone(), *capped),
+        } => (fenced, full.clone(), *capped),
     };
     let size = bytes(cx, full.len() as u64);
 
@@ -2264,11 +2257,15 @@ fn raw_section(payload: &CachedPayload, copied: bool, cx: &Context<RecordView>) 
         ..TextViewStyle::default()
     };
     section = section.child(
-        content(shown).child(
-            TextView::markdown(id, fenced.clone())
-                .style(style)
-                .selectable(true),
-        ),
+        // The view inside is a document that carries its own text, so this only
+        // names it.
+        content()
+            .probe(name, gpui::Role::Group, title.clone())
+            .child(
+                TextView::markdown(id, fenced.clone())
+                    .style(style)
+                    .selectable(true),
+            ),
     );
 
     if capped {

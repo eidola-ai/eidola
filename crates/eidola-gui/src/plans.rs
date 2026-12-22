@@ -133,7 +133,7 @@ pub fn plan_rows(
                     subline.clone(),
                 )
                 .aria_selected(opening)
-                .aria_position_in_set(idx + 1)
+                .aria_position_in_set(idx)
                 .aria_size_of_set(prices.len())
                 .w_full()
                 .py_3()

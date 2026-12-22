@@ -163,9 +163,9 @@ fn an_open_entry_reads_as_labels_and_values(cx: &mut TestAppContext) {
     assert_node(
         &es,
         "record/detail/payload/req-headers",
-        Role::Label,
+        Role::Group,
         "Encabezados de la solicitud",
-        Some("accept: */*"),
+        None,
     );
     // Recorded with nothing in it, and not recorded, are two things.
     assert_node(
@@ -450,5 +450,95 @@ fn an_empty_library_says_so_in_the_readers_language(cx: &mut TestAppContext) {
         empty.label.starts_with("這裡還沒有內容——按 "),
         "{}",
         empty.label
+    );
+}
+
+/// What a screen reader is given of the Record, listing and entry.
+#[gpui::test]
+fn the_record_reads_whole(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view) = record(cx);
+    view.update(cx, |v, cx| {
+        v.select_section(RecordSection::Requests, cx);
+        v.set_requests_for_test(vec![request("req-1"), request("req-2")], true);
+    });
+    let tree = assert_reads(cx, window, "en", &["The Record", "Requests", "Load more…"]);
+    let tabs: Vec<_> = tree
+        .root
+        .walk()
+        .into_iter()
+        .filter(|n| n.is(Role::Tab))
+        .map(|n| {
+            (
+                n.aria["selected"].as_bool(),
+                n.aria["position_in_set"].as_u64(),
+                n.aria["size_of_set"].as_u64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        tabs,
+        [
+            (Some(false), Some(0), Some(3)),
+            (Some(true), Some(1), Some(3)),
+            (Some(false), Some(2), Some(3)),
+        ]
+    );
+    let row = tree.probed("record/request/1");
+    assert_eq!(row.aria["position_in_set"].as_u64(), Some(1));
+    assert_reads(cx, window, "fr", &["Charger la suite…"]);
+
+    view.update(cx, |v, _| {
+        v.set_detail_for_test(Some(RecordDetail::Request(Box::new(request_detail()))))
+    });
+    let tree = assert_reads(
+        cx,
+        window,
+        "es",
+        &[
+            "Solicitud",
+            "sin respuesta — connection reset",
+            "Atestación",
+            "Espacio",
+            "Cuerpo de la solicitud",
+            "(vacío)",
+        ],
+    );
+    let payload = tree.probed("record/detail/payload/req-headers");
+    let text: String = payload
+        .walk()
+        .iter()
+        .filter_map(|n| n.value.as_deref())
+        .collect();
+    assert_eq!(text.trim(), "accept: */*", "read once, from its document");
+}
+
+/// And of the Library.
+#[gpui::test]
+fn the_library_reads_whole(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view) = library(
+        cx,
+        vec![space("s1", Some("Tides"), 0), space("s2", None, 0)],
+    );
+    view.update(cx, |v, cx| v.set_row_hover(0, true, cx));
+    assert_reads(
+        cx,
+        window,
+        "en",
+        &["Library", "Tides", "today", "Archive Tides"],
+    );
+    let tree = assert_reads(
+        cx,
+        window,
+        "fr",
+        &["Bibliothèque", "Espace sans titre", "aujourd'hui"],
+    );
+    let archive = tree.named(Role::Button, "Archiver Tides").clone();
+    a11y::click(cx, window, &archive);
+    a11y::tree(cx, window);
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.focused_row_for_test(cx)),
+        Some(0)
     );
 }

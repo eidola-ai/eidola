@@ -18,6 +18,7 @@ use eidola_app_core::CredentialLifecycleInfo;
 use gpui::{
     Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder as _,
+    text,
 };
 use gpui_component::RoleOverride;
 use gpui_component::{
@@ -194,7 +195,7 @@ impl WalletView {
                 msg::wallet_pane_credential(cx, nonce_label.to_string()),
                 msg::wallet_pane_row_value(cx, credits.to_string(), state_line.to_string()),
             )
-            .aria_position_in_set(idx + 1)
+            .aria_position_in_set(idx)
             .aria_size_of_set(count)
             .w_full()
             .py_2()
@@ -259,7 +260,7 @@ impl Render for WalletView {
                 .text_sm()
                 .font_medium()
                 .text_color(theme.muted_foreground)
-                .child(msg::wallet_pane_heading(cx)),
+                .child(text!(msg::wallet_pane_heading(cx))),
         );
         let mut actions = h_flex().gap_2();
         if any_spending {
