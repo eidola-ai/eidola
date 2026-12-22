@@ -119,7 +119,8 @@ pub struct RequiredDocument {
     pub sha256: String,
 }
 
-/// The latest version of every document an account must accept. Empty when no acceptance gate is configured.
+/// The latest version of every document an account must accept. Empty when no
+/// acceptance gate is configured.
 #[derive(Serialize, ToSchema)]
 pub struct TermsResponse {
     pub documents: Vec<RequiredDocument>,

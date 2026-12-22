@@ -70,7 +70,7 @@ If a server — or a compromised database, or a legally compelled operator — w
 
 **What remains.** If your wallet cannot cover a request — for example, on a fresh install or after a quiet week — your app falls back to converting a standard $1.00 token just in time and spending it right away. That first spend after a just-in-time conversion can be paired with its issuance by timing ([Known gaps](gaps.md#just-in-time-issuance-timing)). Subsequent spends from that token's change are unlinkable again.
 
-**Terms changes.** While your account has not accepted the current terms of service or privacy policy, the account service refuses new conversions; tokens you already hold keep working. Your app learns this from a balance read or a refused conversion and then stops asking: a request your wallet cannot pay is refused at once, without contacting the account service, and the background loop reads your account's standing at its usual random times in place of converting. Accepting the terms resumes both.
+**Terms changes.** A new version of the terms of service or privacy policy may name a date from which existing accounts must accept it; one that names none must be accepted at once. While your account has not accepted a version it must, the account service refuses new conversions; tokens you already hold keep working. Your app learns this from a balance read or a refused conversion and then stops asking: a request your wallet cannot pay is refused at once, without contacting the account service, and the background loop reads your account's standing at its usual random times in place of converting. Accepting the terms resumes both.
 
 ### Draining small leftovers
 
