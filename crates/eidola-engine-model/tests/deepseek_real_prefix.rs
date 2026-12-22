@@ -1,5 +1,5 @@
 //! Local measurement on the first four layers of the real
-//! DeepSeek-V4.1-Flash-1017 checkpoint, whole (every routed expert): how the
+//! DeepSeek-V4.1-Flash-1214 checkpoint, whole (every routed expert): how the
 //! residual streams respond to the bits the reference leaves unspecified.
 //! Ignored: needs the fetched weights and goldens, see
 //! `golden/deepseek/README.md`.

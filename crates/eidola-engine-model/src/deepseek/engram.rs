@@ -530,7 +530,7 @@ mod tests {
         );
     }
 
-    /// DeepSeek-V4.1-Flash-1017: Engram layers 1 and 14, 2/3/4-grams, 8
+    /// DeepSeek-V4.1-Flash-1214: Engram layers 1 and 14, 2/3/4-grams, 8
     /// heads, buckets from 16,000,000, compressed vocabulary 99,092. The
     /// multipliers are the reference's (`compute_hash_multipliers` under
     /// NumPy 2.3.4); the row counts are the checkpoint's table sizes.

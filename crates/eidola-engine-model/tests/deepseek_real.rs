@@ -1,4 +1,4 @@
-//! Local check against a truncation of the real DeepSeek-V4.1-Flash-1017
+//! Local check against a truncation of the real DeepSeek-V4.1-Flash-1214
 //! checkpoint (ignored: needs the fetched weights and goldens, see
 //! `golden/deepseek/README.md`).
 //!

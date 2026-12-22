@@ -1,10 +1,11 @@
-//! The released DeepSeek-V4.1-Flash-1017 checkpoint's recorded bytes, for the
+//! The released DeepSeek-V4.1-Flash-1214 checkpoint's recorded bytes, for the
 //! real-weights tests: `golden/deepseek/upstream-sha256.json` holds the
 //! SHA-256 of every published file at the pinned revision and of every
 //! re-packed file of each truncation. A test loads nothing it has not checked
 //! against that list: a download of the right size and the wrong bytes gives
 //! a model that agrees with a reference run on the same bytes and is not the
-//! model.
+//! model. A truncation whose re-packs are not recorded yet (an empty table)
+//! is refused.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -16,12 +17,13 @@ const RECORDED: &str = include_str!("../../golden/deepseek/upstream-sha256.json"
 
 /// Next-token accuracy a healthy model reaches over the passage the
 /// whole-model goldens are made on, scored after its first token. The
-/// reference on the verified checkpoint measures 0.670; public GPT-2 small
-/// and large measure 0.380 and 0.431 on the same text.
+/// reference on the verified DeepSeek-V4.1-Flash-1017 checkpoint measured
+/// 0.670; public GPT-2 small and large measure 0.380 and 0.431 on the same
+/// text.
 #[allow(dead_code)]
 pub const PASSAGE_FLOOR: f64 = 0.55;
 /// The same over the story of the health check as a chat reply (measured
-/// 0.665).
+/// 0.665 on DeepSeek-V4.1-Flash-1017).
 #[allow(dead_code)]
 pub const STORY_FLOOR: f64 = 0.55;
 
@@ -37,7 +39,17 @@ pub fn verify(store: &WeightSet, dir: &Path, truncation: Option<&str>) {
             continue;
         }
         let digest = match truncation {
-            Some(t) if shard => recorded["truncations"][t][&name].as_str(),
+            Some(t) if shard => {
+                let table = &recorded["truncations"][t];
+                assert!(
+                    table.as_object().is_some_and(|table| !table.is_empty()),
+                    "no re-pack of the {t} truncation is recorded for {}@{} \
+                     (golden/deepseek/README.md, Recorded hashes)",
+                    recorded["repository"].as_str().unwrap(),
+                    recorded["revision"].as_str().unwrap(),
+                );
+                table[&name].as_str()
+            }
             _ => recorded["files"][&name]["sha256"].as_str(),
         };
         let digest = digest.unwrap_or_else(|| {

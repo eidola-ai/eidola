@@ -4,36 +4,40 @@ A forward can equal the reference tensor for tensor and still not be the
 model, when both read the same wrong bytes. These are checks of the model
 against the world instead:
 
-- `hello`: a request whose reply at temperature 0 is publicly reported. The
-  upstream model repository's discussion #33 ("Non-thinking mode corrupts
-  replies to short greetings when a system prompt is present") reports this
-  reply, byte for byte the same, from the vendor's hosted API and from a
-  self-hosted SGLang deployment of this checkpoint, and reports the three most
-  likely tokens after "How can" as a newline, `#` and `<` at about -2.4 each.
-  That is a third party's report, not a measurement made here; the reference
-  on the hash-verified checkpoint reproduces every token of it, with -2.23,
-  -2.34 and -2.69 at that position. A tie that close can fall either way
-  under another arithmetic, so the check holds that one position to the three
-  reported tokens and every other position to the reply's own.
 - `story`: original prose as the assistant's turn of a chat request, scored
   by next-token accuracy. Public GPT-2 small and large score 0.342 and 0.397
-  on the same text unprompted; the reference scores 0.665.
+  on the same text unprompted; the reference scored 0.665 on the
+  DeepSeek-V4.1-Flash-1017 checkpoint.
+- `hello` (opt-in, reported and never asserted): a request whose reply at
+  temperature 0 was publicly reported for DeepSeek-V4.1-Flash-1017, not for
+  the pinned revision. That repository's discussion #33 ("Non-thinking mode
+  corrupts replies to short greetings when a system prompt is present")
+  reports this reply, byte for byte the same, from the vendor's hosted API and
+  from a self-hosted SGLang deployment of that checkpoint, and reports the
+  three most likely tokens after "How can" as a newline, `#` and `<` at about
+  -2.4 each. The reference on the hash-verified 1017 checkpoint reproduced
+  every token of it, with -2.23, -2.34 and -2.69 at that position. The reply
+  shows a defect of that checkpoint, which a later one need not share, so it
+  says nothing about the pinned revision's health until a reply is publicly
+  reported for that revision; until then it is only measured.
 """
 
 SYSTEM = "You are a helpful assistant."
 
 HELLO_MESSAGES = [("system", SYSTEM), ("user", "hello")]
-# The reported reply, repeated word and all.
+# The reply reported for DeepSeek-V4.1-Flash-1017, repeated word and all.
 HELLO_REPLY = "Hello! How can\n can I help you today?"
 # The reply up to the position whose three most likely tokens are reported.
 HELLO_FORK = "Hello! How can"
 HELLO_FORK_TOP3 = ("\n", "#", "<")
 
 STORY_MESSAGES = [("system", SYSTEM), ("user", "Write a short story about a doctor on a small island who is offered a job on the mainland.")]
-# Next-token accuracy over the story as the assistant's turn. Measured: 0.665.
+# Next-token accuracy over the story as the assistant's turn. Measured on
+# DeepSeek-V4.1-Flash-1017: 0.665.
 STORY_FLOOR = 0.55
 # Next-token accuracy over the passage of `real_golden.TEXT` after the
-# beginning-of-sequence token. Measured: 0.670 (GPT-2 small 0.380, large 0.431).
+# beginning-of-sequence token. Measured on DeepSeek-V4.1-Flash-1017: 0.670
+# (GPT-2 small 0.380, large 0.431).
 PASSAGE_FLOOR = 0.55
 
 STORY = (

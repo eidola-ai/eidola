@@ -178,7 +178,7 @@ SPDX-FileCopyrightText = ["© Eidola, Inc. and contributors", "© 2026 Xiaomi Co
 SPDX-License-Identifier = "AGPL-3.0-only AND MIT"
 
 # Verbatim files from the DeepSeek-V4.1-Flash model release (Hugging Face
-# deepseek-ai/DeepSeek-V4.1-Flash-1017, declared MIT), kept as test fixtures.
+# deepseek-ai/DeepSeek-V4.1-Flash-1214, declared MIT), kept as test fixtures.
 [[annotations]]
 path = [
     "crates/eidola-engine-chat/tests/fixtures/deepseek/config.json",
