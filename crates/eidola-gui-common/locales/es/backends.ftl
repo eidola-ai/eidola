@@ -223,7 +223,10 @@ backends-gateway-subtitle = Una pasarela de Eidola, comprobada con las medicione
 backends-gateway-disabled = Esta pasarela está desactivada: no se le envía nada, ni siquiera una recuperación, y su cuenta y su monedero quedan como están. Las credenciales que quedaron en curso vuelven en cuanto se activa de nuevo.
 backends-eidola-url-gateway = La dirección de esta pasarela. La propia de Eidola es { $pin }.
 backends-holding-account = Una cuenta
-backends-holding-credits = { $credits } créditos
+backends-holding-credits = { $count ->
+        [one] { $credits } crédito
+       *[other] { $credits } créditos
+    }
 backends-holding-spending = { $count ->
         [one] 1 solicitud en curso o reembolso pendiente
        *[other] { $count } solicitudes en curso o reembolsos pendientes

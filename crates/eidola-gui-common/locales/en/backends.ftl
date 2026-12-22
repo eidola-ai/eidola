@@ -290,9 +290,12 @@ backends-gateway-disabled = This gateway is off: nothing is sent to it, not even
 backends-eidola-url-gateway = This gateway's address. Eidola's own is { $pin }.
 
 # What a gateway holds, as a removal would keep it. $count is a number;
-# $credits a figure already grouped ("1,250").
+# $credits is $count already grouped for reading ("1,250").
 backends-holding-account = An account
-backends-holding-credits = { $credits } credits
+backends-holding-credits = { $count ->
+        [one] { $credits } credit
+       *[other] { $credits } credits
+    }
 backends-holding-spending = { $count ->
         [one] 1 request in flight or refund still to come
        *[other] { $count } requests in flight or refunds still to come

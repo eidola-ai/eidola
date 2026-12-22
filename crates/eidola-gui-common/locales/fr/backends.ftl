@@ -223,7 +223,10 @@ backends-gateway-subtitle = Une passerelle Eidola, vérifiée par rapport aux me
 backends-gateway-disabled = Cette passerelle est désactivée : rien ne lui est envoyé, pas même une récupération, et son compte et son portefeuille restent tels quels. Les identifiants de dépense restés en cours reviennent dès qu’elle est réactivée.
 backends-eidola-url-gateway = L’adresse de cette passerelle. Celle d’Eidola est { $pin }.
 backends-holding-account = Un compte
-backends-holding-credits = { $credits } crédits
+backends-holding-credits = { $count ->
+        [one] { $credits } crédit
+       *[other] { $credits } crédits
+    }
 backends-holding-spending = { $count ->
         [one] { $count } requête en cours ou remboursement à venir
        *[other] { $count } requêtes en cours ou remboursements à venir
