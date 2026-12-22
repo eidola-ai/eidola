@@ -5,8 +5,9 @@
 //! focused element is nor that the focus moved. So the two ends meet over an
 //! action, which travels exactly the path from the focused element outward:
 //! every tab stop ([`crate::probe`]) answers [`RevealFocused`] with its own
-//! painted bounds, and the scrolling surface around it ([`follow_focus`]) sends
-//! it when the focus changes and scrolls to what came back.
+//! painted bounds, and the scrolling surface around it ([`follow_focus`],
+//! [`follow_focus_in_list`]) sends it when the focus changes and scrolls to
+//! what came back.
 //!
 //! Only a keyboard's move is followed. A control under the pointer is already
 //! where the reader is looking, and moving the page under a click loses it.
@@ -15,7 +16,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, Div, InteractiveElement, ParentElement, Pixels, ScrollHandle, Styled,
+    App, Bounds, Div, InteractiveElement, ListState, ParentElement, Pixels, ScrollHandle, Styled,
     WeakFocusHandle, Window, canvas, point, px,
 };
 
@@ -71,8 +72,7 @@ pub fn follow_focus(
     scrolled: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Div {
     let handle = handle.clone();
-    el.on_action(move |_: &RevealFocused, window, cx: &mut App| {
-        let Some(control) = ANSWER.take() else { return };
+    follow(el, move |control, window, cx| {
         let offset = handle.offset();
         let y = target(
             control,
@@ -85,6 +85,37 @@ pub fn follow_focus(
             handle.set_offset(point(offset.x, y));
             scrolled(window, cx);
             window.refresh();
+        }
+    })
+}
+
+/// [`follow_focus`] for the [`gpui::list`] of `state` inside `el`. A list draws
+/// only the rows near its viewport, and Tab goes only to what is drawn, so
+/// without this Tab leaves a long list partway.
+pub fn follow_focus_in_list(el: Div, state: &ListState) -> Div {
+    let state = state.clone();
+    follow(el, move |control, window, _| {
+        let offset = state.scroll_px_offset_for_scrollbar().y;
+        // How far down it may go is the list's to say, as it draws.
+        let y = target(
+            control,
+            state.viewport_bounds(),
+            px(0.),
+            offset,
+            Pixels::MAX,
+        );
+        if y != offset {
+            state.scroll_by(offset - y);
+            window.refresh();
+        }
+    })
+}
+
+/// Ask where the focus is whenever a key moves it, and hand `reveal` the answer.
+fn follow(el: Div, reveal: impl Fn(Bounds<Pixels>, &mut Window, &mut App) + 'static) -> Div {
+    el.on_action(move |_: &RevealFocused, window, cx: &mut App| {
+        if let Some(control) = ANSWER.take() {
+            reveal(control, window, cx);
         }
     })
     .on_children_prepainted(|_, window, cx| ask_when_focus_moves(window, cx))

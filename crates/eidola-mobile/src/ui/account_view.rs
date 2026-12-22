@@ -441,13 +441,14 @@ impl Render for AccountView {
             .op_error()
             .map(|e| eidola_gui_common::error_copy::text(e, cx).to_string());
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
-        let mut body = div()
-            .id("account-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pb(px(32.));
+        let mut body =
+            eidola_gui_common::reveal::follow_focus(div(), &self.scroll, px(0.), |_, _| {})
+                .id("account-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .pb(px(32.));
         match credentials {
             None => body = body.child(self.render_signed_out(cx)),
             Some((id, secret)) => {

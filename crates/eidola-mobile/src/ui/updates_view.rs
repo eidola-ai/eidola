@@ -543,7 +543,7 @@ impl Render for UpdatesView {
                 cx,
             ))
             .child(
-                div()
+                eidola_gui_common::reveal::follow_focus(div(), &self.scroll, px(0.), |_, _| {})
                     .id("updates-body")
                     .flex_1()
                     .min_h_0()

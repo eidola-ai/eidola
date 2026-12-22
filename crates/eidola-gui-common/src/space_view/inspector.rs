@@ -658,22 +658,27 @@ impl SpaceView {
                     .min_h_0()
                     .w_full()
                     .child(
-                        div()
-                            .id("space-inspector-body")
-                            .w_full()
-                            .h_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.inspector_scroll)
-                            .child(
-                                v_flex()
-                                    .w_full()
-                                    .px_4()
-                                    .pt(self.title_bar_reserve())
-                                    .pb_5()
-                                    .gap_3()
-                                    .child(self.render_inspector_space_section(window, cx))
-                                    .child(self.render_inspector_participants_section(window, cx)),
-                            ),
+                        crate::reveal::follow_focus(
+                            div(),
+                            &self.inspector_scroll,
+                            self.title_bar_reserve(),
+                            |_, _| {},
+                        )
+                        .id("space-inspector-body")
+                        .w_full()
+                        .h_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.inspector_scroll)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .px_4()
+                                .pt(self.title_bar_reserve())
+                                .pb_5()
+                                .gap_3()
+                                .child(self.render_inspector_space_section(window, cx))
+                                .child(self.render_inspector_participants_section(window, cx)),
+                        ),
                     )
                     .child(crate::scrollbar::vertical(
                         "space-inspector-scrollbar",

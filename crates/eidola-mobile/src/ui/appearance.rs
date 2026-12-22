@@ -355,29 +355,30 @@ impl Render for AppearanceView {
                     .child(msg::appearance_text_reset(cx)),
             );
 
-        let mut body = div()
-            .id("appearance-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pb(px(32.))
-            .child(section(msg::appearance_day_night(cx), cx))
-            .child(chips(
-                "appearance/day-night",
-                msg::appearance_day_night(cx),
-                day_night,
-                cx,
-            ))
-            .child(note(msg::appearance_day_night_note(cx), cx))
-            .child(section(msg::appearance_time_of_day(cx), cx))
-            .child(chips(
-                "appearance/time-of-day",
-                msg::appearance_time_of_day(cx),
-                tint,
-                cx,
-            ))
-            .child(note(msg::appearance_time_of_day_note(cx), cx));
+        let mut body =
+            eidola_gui_common::reveal::follow_focus(div(), &self.scroll, px(0.), |_, _| {})
+                .id("appearance-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .pb(px(32.))
+                .child(section(msg::appearance_day_night(cx), cx))
+                .child(chips(
+                    "appearance/day-night",
+                    msg::appearance_day_night(cx),
+                    day_night,
+                    cx,
+                ))
+                .child(note(msg::appearance_day_night_note(cx), cx))
+                .child(section(msg::appearance_time_of_day(cx), cx))
+                .child(chips(
+                    "appearance/time-of-day",
+                    msg::appearance_time_of_day(cx),
+                    tint,
+                    cx,
+                ))
+                .child(note(msg::appearance_time_of_day_note(cx), cx));
         if config.time_of_day_tint == TimeOfDayTint::Off {
             body = body
                 .child(section(msg::appearance_light(cx), cx))

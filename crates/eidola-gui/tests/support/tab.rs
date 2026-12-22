@@ -8,7 +8,9 @@ use std::collections::BTreeSet;
 
 use eidola_gui_common::focus::is_tab_stop;
 use eidola_gui_common::probe;
-use gpui::{AnyWindowHandle, Bounds, Pixels, Role, TestAppContext, VisualTestContext};
+use gpui::{
+    AnyWindowHandle, AppContext as _, Bounds, Pixels, Role, TestAppContext, VisualTestContext,
+};
 
 use super::a11y;
 

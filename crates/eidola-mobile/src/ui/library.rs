@@ -291,7 +291,7 @@ impl Render for LibraryView {
                 )
             })
             .child(
-                div()
+                eidola_gui_common::reveal::follow_focus_in_list(div(), &self.list)
                     .id("library-list")
                     .when(!self.ids.is_empty(), |d| {
                         d.role(Role::List).aria_label(msg::library_title(cx))

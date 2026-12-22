@@ -17,6 +17,7 @@ use eidola_app_core::{
 use eidola_gui::agents_settings::AgentsSettingsView;
 use eidola_gui::i18n::{self, msg};
 use eidola_gui::probe::{self, ProbeEntry};
+use eidola_gui::settings::{SettingsPane, SettingsView};
 use eidola_gui::space_view::SpaceView;
 use eidola_gui::stores::{Stores, StoresStub};
 use eidola_gui::templates_settings::TemplatesSettingsView;
@@ -763,10 +764,42 @@ fn a_screen_reader_gets_every_sentence_of_the_inspector(cx: &mut TestAppContext)
     probe::set_probes_enabled(false);
 }
 
-/// The three surfaces that edit participants, each in a window too short for
-/// it: Tab reaches every control and brings it into sight.
+/// The Agents and Templates panes with an editor open, in a Settings window too
+/// short for them.
 #[gpui::test]
-fn the_participant_surfaces_scroll_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+fn an_open_editor_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let height = gpui::px(320.);
+    let (window, view) = open(cx, "en", |stores, window, cx| {
+        cx.new(|cx| SettingsView::new(stores, window, cx))
+    });
+    cx.simulate_window_resize(window, gpui::size(gpui::px(820.), height));
+    let (agents, templates) = view.read_with(cx, |v, _| (v.agents_pane(), v.templates_pane()));
+    for (pane, prefix) in [
+        (SettingsPane::Agents, "settings/agents/"),
+        (SettingsPane::Templates, "settings/templates/"),
+    ] {
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| v.select(pane, cx));
+            match pane {
+                SettingsPane::Agents => {
+                    agents.update(cx, |v, cx| v.toggle_edit("a-ada", window, cx))
+                }
+                _ => templates.update(cx, |v, cx| v.begin_edit("t-kyoto", window, cx)),
+            }
+        })
+        .unwrap();
+        let seen = tab::tab_through(cx, window, prefix, &[], |_, bounds| {
+            bounds.top() >= eidola_gui::titlebar::DRAG_BAND_HEIGHT && bounds.bottom() <= height
+        });
+        assert!(seen.len() >= 6, "{prefix}: {seen:?}");
+    }
+}
+
+/// In a window too short for the inspector, Tab reaches every control of it and
+/// brings it into sight.
+#[gpui::test]
+fn the_inspector_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
     let _guard = probes_on();
     let height = gpui::px(320.);
     let (window, _view) = open_inspector(cx, "en");

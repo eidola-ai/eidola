@@ -147,6 +147,15 @@ pub struct AppView {
 }
 
 impl AppView {
+    /// The account store of an open profile.
+    #[doc(hidden)]
+    pub fn account_for_test(&self) -> Option<Entity<super::account_store::AccountStore>> {
+        match &self.state {
+            AppState::Ready { stores, .. } => Some(stores.account.clone()),
+            _ => None,
+        }
+    }
+
     pub fn new(
         boot: Boot,
         preferred_languages: Vec<String>,

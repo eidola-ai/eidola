@@ -838,6 +838,9 @@ fn settings_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
         (SettingsPane::Network, "settings/network/", 3),
         (SettingsPane::Proxy, "settings/proxy/", 4),
         (SettingsPane::Backends, "settings/backends/", 4),
+        (SettingsPane::Templates, "settings/templates/", 1),
+        (SettingsPane::Agents, "settings/agents/", 0),
+        (SettingsPane::Account, "settings/account/", 4),
     ] {
         let (window, _view, _stores) = settings(cx, pane);
         let seen = tab_through(cx, window, prefix, eidola_gui::titlebar::DRAG_BAND_HEIGHT);

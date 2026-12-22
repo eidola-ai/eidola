@@ -1066,7 +1066,7 @@ impl Render for RecordView {
 /// Wrap ordinary (non-virtualized) body content in the scroll container,
 /// tracking `handle` so a right-edge overlay indicator can bind to it.
 fn scroll_wrap(content: impl IntoElement, handle: &ScrollHandle) -> gpui::Stateful<Div> {
-    div()
+    crate::reveal::follow_focus(div(), handle, px(0.), |_, _| {})
         .id("record-scroll")
         .flex_1()
         .w_full()

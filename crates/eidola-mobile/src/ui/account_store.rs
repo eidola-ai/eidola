@@ -215,6 +215,14 @@ impl AccountStore {
         cx.notify();
     }
 
+    /// The plans as the server would answer them.
+    #[doc(hidden)]
+    pub fn set_prices_for_test(&mut self, prices: Vec<PriceInfo>, cx: &mut Context<Self>) {
+        self.prices_task = None;
+        self.prices = Loadable::NotLoaded.resolve(Ok(prices));
+        cx.notify();
+    }
+
     pub fn refresh_prices(&mut self, cx: &mut Context<Self>) {
         self.prices = std::mem::replace(&mut self.prices, Loadable::NotLoaded).to_loading();
         let core = self.core.clone();

@@ -11,17 +11,18 @@ mod tab;
 use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard};
 
-use eidola_app_core::{AppCore, ReferenceSpec};
+use eidola_app_core::{AppCore, PriceAmount, PriceCadence, PriceInfo, ReferenceSpec};
 use eidola_gui_common::probe::{ProbeEntry, clear_window, set_probes_enabled, window_entries};
 use eidola_mobile::protocol::Hello;
+use eidola_mobile::ui::about::LICENCES_PATH;
 use eidola_mobile::ui::app::{AppView, Booted};
 use eidola_mobile::ui::host::{Page, ShellHost};
 use eidola_mobile::ui::i18n::msg;
 use eidola_mobile::ui::theme;
 use eidola_mobile::ui::widgets::screen_focus;
 use gpui::{
-    App, AppContext as _, Modifiers, Role, SharedString, TestAppContext, VisualTestContext, px,
-    size,
+    App, AppContext as _, Entity, Modifiers, Role, SharedString, TestAppContext, VisualTestContext,
+    px, size,
 };
 
 struct NoShell;
@@ -51,6 +52,24 @@ enum Profile {
     /// No account, and two conversations: "Tides", whose second post
     /// quotes its first, and one titled by its first words.
     Conversations,
+    /// No account, and more conversations than a screen holds.
+    ManyConversations,
+}
+
+/// The bundle's `licences.json`, with more components than a screen holds.
+fn licences() -> String {
+    let components: Vec<_> = (0..20)
+        .map(|n| {
+            serde_json::json!({
+                "name": format!("component-{n}"),
+                "version": "1.0.0",
+                "licence": "MIT",
+                "kind": "crate",
+                "texts": [0],
+            })
+        })
+        .collect();
+    serde_json::json!({ "texts": ["The licence."], "components": components }).to_string()
 }
 
 /// Held by each test: the probes of every thread share one registry, keyed by
@@ -59,6 +78,7 @@ static PROBES: Mutex<()> = Mutex::new(());
 
 struct Phone {
     cx: VisualTestContext,
+    app: Entity<AppView>,
     _probes: MutexGuard<'static, ()>,
     _profile: tempfile::TempDir,
 }
@@ -113,6 +133,15 @@ impl Phone {
                     .await
                     .unwrap();
                 }
+                Profile::ManyConversations => {
+                    core.set_backend_enabled("eidola".into(), false)
+                        .await
+                        .unwrap();
+                    for n in 0..20 {
+                        let space = core.create_space(Some(format!("Tides {n}"))).await.unwrap();
+                        core.post("words".into(), Some(space.id)).await.unwrap();
+                    }
+                }
                 Profile::Account => core
                     .set_account_credentials("eidola", "acct_test".into(), "s3cret".into())
                     .await
@@ -129,7 +158,14 @@ impl Phone {
             },
             Page {
                 reload: Box::new(|| {}),
-                fetch_text: Box::new(|_| Box::pin(async { Err("no bundle".into()) })),
+                fetch_text: Box::new(|path| {
+                    Box::pin(async move {
+                        match path {
+                            LICENCES_PATH => Ok(licences()),
+                            _ => Err("no bundle".into()),
+                        }
+                    })
+                }),
             },
         ));
         let boot = Box::pin(async move {
@@ -140,14 +176,17 @@ impl Phone {
             })
         });
         let languages = languages.iter().map(|l| l.to_string()).collect();
+        let mut app = None;
         let window = cx.add_window(|window, cx| {
             let view = cx.new(|cx| AppView::new(boot, languages, window, cx));
+            app = Some(view.clone());
             gpui_component::Root::new(view, window, cx)
         });
         let cx = VisualTestContext::from_window(window.into(), cx);
         cx.simulate_resize(size(px(390.), px(1600.)));
         let mut phone = Self {
             cx,
+            app: app.unwrap(),
             _probes: probes,
             _profile: dir,
         };
@@ -767,6 +806,7 @@ fn tab_through(phone: &mut Phone, screen: &str, controls: usize) {
         format!("{screen}/back"),
         format!("{screen}/settings"),
         format!("{screen}/new"),
+        format!("{screen}/refresh"),
     ];
     let seen = tab::tab_through(
         &mut phone.cx,
@@ -802,6 +842,10 @@ fn settings_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
         tab_through(&mut phone, screen, controls);
         phone.tap(&format!("{screen}/back"));
     }
+    phone.tap("settings/about");
+    phone.tap("about/licences");
+    phone.wait_for("licences/row/0");
+    tab_through(&mut phone, "licences", 21);
 }
 
 #[gpui::test]
@@ -811,7 +855,29 @@ fn the_account_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
     phone.tap("settings/account");
     tab_through(&mut phone, "account", 4);
     phone.tap("account/purchase");
-    tab_through(&mut phone, "purchase", 2);
+    phone.wait_for("purchase/error");
+    let plans = (0..6)
+        .map(|n| PriceInfo {
+            id: format!("price-{n}"),
+            product_name: format!("Plan {n}"),
+            product_description: Some("Credits to spend as you go.".into()),
+            amount_display: "$5".into(),
+            recurrence: String::new(),
+            amount: Some(PriceAmount {
+                minor_units: 500,
+                currency: "USD".into(),
+            }),
+            cadence: PriceCadence::OneTime,
+            credits: 5_000_000,
+        })
+        .collect();
+    let app = phone.app.clone();
+    phone.cx.update(|_, cx| {
+        let account = app.read(cx).account_for_test().expect("an open profile");
+        account.update(cx, |account, cx| account.set_prices_for_test(plans, cx));
+    });
+    phone.wait_for("purchase/plan/0");
+    tab_through(&mut phone, "purchase", 7);
 }
 
 #[gpui::test]
@@ -831,6 +897,7 @@ fn the_first_run_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_library_scrolls_to_where_the_keyboard_goes(cx: &mut TestAppContext) {
-    let mut phone = Phone::start(cx, &["en"], Profile::Conversations);
-    tab_through(&mut phone, "library", 4);
+    let mut phone = Phone::start(cx, &["en"], Profile::ManyConversations);
+    phone.wait_for("library/row/0");
+    tab_through(&mut phone, "library", 22);
 }

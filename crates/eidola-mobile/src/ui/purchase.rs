@@ -183,15 +183,16 @@ impl Render for PurchaseView {
         let theme = cx.theme().clone();
         let back = Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::Back)));
 
-        let mut body = div()
-            .id("purchase-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pb(px(32.))
-            .child(note(msg::purchase_intro(cx), cx))
-            .child(note(msg::purchase_checkout_note(cx), cx));
+        let mut body =
+            eidola_gui_common::reveal::follow_focus(div(), &self.scroll, px(0.), |_, _| {})
+                .id("purchase-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .pb(px(32.))
+                .child(note(msg::purchase_intro(cx), cx))
+                .child(note(msg::purchase_checkout_note(cx), cx));
         if !has_account {
             body = body.child(note(msg::account_none(cx), cx));
         } else {
