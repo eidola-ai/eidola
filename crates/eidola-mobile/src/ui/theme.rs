@@ -232,6 +232,7 @@ pub fn prose_style(cx: &App) -> MarkdownStyle {
         });
     style.mono_font_family = MONO_FAMILY.into();
     style.inline_code_font_family = MONO_FAMILY.into();
+    style.alert_titles = eidola_gui_common::editor_words::alert_titles(cx);
     style
 }
 

@@ -54,8 +54,7 @@ fn words(cx: &App) -> Words {
     })
 }
 
-/// How an editor named `label` is described to assistive technology. For text
-/// that has settled: a streaming reply is left undescribed.
+/// How an editor named `label` is described to assistive technology.
 pub fn accessibility(label: impl Into<SharedString>, cx: &App) -> Accessibility {
     Accessibility::new(label).words(words(cx).spoken)
 }

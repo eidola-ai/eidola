@@ -32,6 +32,8 @@ struct Harness {
     accessibility: Option<Accessibility>,
     titles: AlertTitles,
     pressed: Option<Rc<RefCell<Vec<Pressed>>>>,
+    /// Whether text described as growing still is.
+    growing: Rc<std::cell::Cell<bool>>,
 }
 
 impl gpui::Render for Harness {
@@ -45,7 +47,8 @@ impl gpui::Render for Harness {
         let mut editor = MarkdownEditor::new(&self.editor)
             .disabled(self.disabled)
             .style(style);
-        if let Some(accessibility) = self.accessibility.clone() {
+        if let Some(mut accessibility) = self.accessibility.clone() {
+            accessibility.growing &= self.growing.get();
             editor = editor.accessible(accessibility);
         }
         if let Some(pressed) = self.pressed.clone() {
@@ -88,6 +91,7 @@ fn open(
                         accessibility: Some(Accessibility::new("Note").id("note")),
                         titles: AlertTitles::default(),
                         pressed: None,
+                        growing: Rc::new(true.into()),
                     };
                     configure(&mut harness);
                     let harness = cx.new(|_| harness);
@@ -171,6 +175,7 @@ fn a_document_reads_as_its_structure_without_delimiters(cx: &mut TestAppContext)
             "  Label said",
             "Code [Code, rust]",
             "  Label fn main() {}",
+            "Splitter",
             "Math [x^2]",
         ],
     );
@@ -393,6 +398,84 @@ fn an_embed_reads_as_the_quote_it_shows_and_opens(cx: &mut TestAppContext) {
 
 /// What one frame of a long document costs with and without a description,
 /// for a person to read: `cargo test … -- --ignored --nocapture`.
+/// Text still arriving is described by the block, each once it is finished, so
+/// nothing described changes as more arrives, and the end brings the rest.
+#[gpui::test]
+fn a_growing_document_is_read_a_finished_block_at_a_time(cx: &mut TestAppContext) {
+    let whole = "One *two* three.\n\n- a\n- b\n  - c\n- d\n\n> said\n>\n> more\n\n\
+                 ```rust\nlet x = 1;\n\nlet y = 2;\n```\n\n---\n\nThe end.";
+    let growing = Rc::new(std::cell::Cell::new(true));
+    let (window, editor) = open(cx, EditorState::with_markdown(""), |harness| {
+        harness.disabled = true;
+        harness.accessibility = Some(Accessibility::new("Note").id("note").growing());
+        harness.growing = growing.clone();
+    });
+    let mut last: Vec<String> = Vec::new();
+    let mut grew = 0;
+    for end in (0..=whole.len()).filter(|end| whole.is_char_boundary(*end)) {
+        cx.update(|cx| editor.update(cx, |e, cx| e.set_value(&whole[..end], cx)));
+        let now = outline(a11y::tree(cx, window).probed("note"));
+        assert!(
+            now.starts_with(&last),
+            "after {:?}, {last:?} became {now:?}",
+            &whole[..end]
+        );
+        grew += usize::from(now != last);
+        last = now;
+    }
+    assert_eq!(
+        last,
+        [
+            "Label One two three.",
+            "List",
+            "  ListItem",
+            "    Label • a",
+            "  ListItem",
+            "    Label • b",
+            "    List",
+            "      ListItem",
+            "        Label • c",
+            "  ListItem",
+            "    Label • d",
+            "Blockquote [Quote]",
+            "  Label said",
+            "  Label more",
+            "Code [Code, rust]",
+            "  Label let x = 1;\n\nlet y = 2;",
+            "Splitter",
+        ]
+    );
+    // Each addition is a whole block, never a token.
+    assert!(grew <= 9, "{grew} changes");
+
+    growing.set(false);
+    let settled = outline(a11y::tree(cx, window).probed("note"));
+    assert_eq!(settled[..last.len()], last);
+    assert_eq!(settled[last.len()..], ["Label The end."]);
+}
+
+#[gpui::test]
+fn a_one_line_field_says_what_is_wrong_with_it(cx: &mut TestAppContext) {
+    let (window, _) = open(cx, EditorState::with_markdown("x"), |harness| {
+        harness.accessibility = Some(
+            Accessibility::new("Account ID")
+                .id("note")
+                .single_line()
+                .invalid(Some("Not an ID".into())),
+        );
+    });
+    let tree = a11y::tree(cx, window);
+    let field = tree.named(Role::TextInput, "Account ID");
+    assert_eq!(field.value.as_deref(), Some("x"));
+    assert_eq!(
+        field.aria["invalid"].as_str(),
+        Some("True"),
+        "{:?}",
+        field.aria
+    );
+    assert_eq!(field.aria["description"].as_str(), Some("Not an ID"));
+}
+
 #[gpui::test]
 #[ignore = "a measurement, not a check"]
 fn measure_a_long_document(cx: &mut TestAppContext) {

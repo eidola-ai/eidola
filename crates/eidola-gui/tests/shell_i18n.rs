@@ -526,6 +526,71 @@ fn each_onboarding_step_takes_the_focus_and_says_which_it_is(cx: &mut TestAppCon
     );
 }
 
+/// A step's words are read once, by the document in it, as they are shown.
+#[gpui::test]
+fn each_onboarding_steps_words_are_read_once(cx: &mut TestAppContext) {
+    use eidola_gui::onboarding::Slide;
+
+    let started = [
+        Slide::Pause,
+        Slide::Tool,
+        Slide::Control,
+        Slide::Responsibility,
+        Slide::GetStarted,
+    ];
+    let branches: [&[Slide]; 2] = [
+        &[Slide::CreateAccount, Slide::NewAccount, Slide::Purchase],
+        &[Slide::ExistingAccount],
+    ];
+    let _guard = probes_on();
+    let stores = stub_stores(cx, |_| {});
+    let (window, view) = open_view(cx, |window, cx| {
+        cx.new(|cx| OnboardingView::new(stores.clone(), window, cx))
+    });
+    for branch in branches {
+        let steps = [&started[..], branch].concat();
+        for pair in steps.windows(2) {
+            view.update(cx, |v, cx| v.reveal(pair[0], pair[1], cx));
+        }
+        for tag in ["en", "zh-Hant"] {
+            painted(cx, window, tag);
+            let tree = a11y::tree(cx, window);
+            for (index, slide) in steps.iter().enumerate() {
+                let step = tree.probed(&format!("onboarding/slide/{index}"));
+                let documents: Vec<_> = step
+                    .walk()
+                    .into_iter()
+                    .filter(|n| n.is(Role::Document))
+                    .collect();
+                let [document] = documents[..] else {
+                    panic!("{slide:?} in {tag} is not one document:\n{tree}");
+                };
+                // The step is named by the heading the document opens with.
+                let heading = document.children[0].label.as_deref().unwrap();
+                assert!(step.label.as_deref().unwrap().ends_with(heading));
+                let said = |node: &a11y::Node| -> Vec<String> {
+                    node.walk()
+                        .into_iter()
+                        .flat_map(|n| [n.label.clone(), n.value.clone()])
+                        .flatten()
+                        .collect()
+                };
+                let words = said(document);
+                assert!(words.len() > 1, "{slide:?} in {tag}:\n{tree}");
+                let everything = said(&tree.root);
+                for text in &words {
+                    assert!(
+                        !text.contains(['#', '*']) && !text.contains("]("),
+                        "a markdown mark is read: {text:?}"
+                    );
+                    let times = everything.iter().filter(|other| *other == text).count();
+                    assert_eq!(times, 1, "{slide:?} in {tag}: {text:?} in\n{tree}");
+                }
+            }
+        }
+    }
+}
+
 /// The controls that wait for something say so, and are out of the tab order.
 #[gpui::test]
 fn a_control_that_does_nothing_now_says_it_is_unavailable(cx: &mut TestAppContext) {

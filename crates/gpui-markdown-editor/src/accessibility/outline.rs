@@ -127,6 +127,31 @@ fn is_inline(kind: &NodeKind) -> bool {
     }
 }
 
+/// Drop the block at the end of a document that is still being written: the
+/// last paragraph, or whatever else stands there whole. Of a list or a quote
+/// only its own last block is dropped, so a long one is read as it grows.
+pub(super) fn drop_unfinished(nodes: &mut Vec<SyntaxNode>) {
+    let Some(last) = nodes.last_mut() else {
+        return;
+    };
+    match last.kind {
+        NodeKind::List { .. } | NodeKind::ListItem { .. } | NodeKind::BlockQuote { .. } => {
+            drop_unfinished(&mut last.children);
+            if last.children.is_empty() {
+                nodes.pop();
+            }
+        }
+        // A tight list item holds its text directly.
+        _ if is_inline(&last.kind) => {
+            let settled = nodes.iter().rposition(|n| !is_inline(&n.kind));
+            nodes.truncate(settled.map_or(0, |at| at + 1));
+        }
+        _ => {
+            nodes.pop();
+        }
+    }
+}
+
 impl Outline<'_> {
     pub(super) fn document(&self, tree: &[SyntaxNode]) -> Vec<Part> {
         self.nodes(tree, 0)
@@ -202,9 +227,13 @@ impl Outline<'_> {
                         parts.push(Part::new(Role::Group).holding(note).around_children());
                     }
                 }
-                // A rule shows no words, and the headings and paragraphs
-                // either side of it are already apart.
-                NodeKind::ThematicBreak => {}
+                NodeKind::ThematicBreak => {
+                    parts.extend(
+                        self.shown(&node.range).first().map(|block| {
+                            Part::new(Role::Splitter).at(Some(block.bounds), self.scale)
+                        }),
+                    );
+                }
                 _ => parts.extend(self.nodes(&node.children, depth)),
             }
         }

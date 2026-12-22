@@ -497,11 +497,16 @@ pub(crate) fn strip_embed_blocks(
             .iter()
             .filter_map(|r| Some((u64::try_from(r.ordinal).ok()?, r.snippet.clone()?))),
     );
+    strip_embeds(content, &map)
+}
+
+/// [`strip_embed_blocks`], for text whose references are a draft's.
+pub(crate) fn strip_embeds(content: &str, map: &gpui_markdown_editor::EmbedMap) -> String {
     if map.is_empty() {
         return content.to_string();
     }
     let mut out = content.to_string();
-    for block in gpui_markdown_editor::embed::embed_blocks(content, &map)
+    for block in gpui_markdown_editor::embed::embed_blocks(content, map)
         .into_iter()
         .rev()
     {

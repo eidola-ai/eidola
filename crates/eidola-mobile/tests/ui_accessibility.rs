@@ -327,21 +327,31 @@ fn choosing_a_language_changes_every_label(cx: &mut TestAppContext) {
 fn turning_a_page_of_the_first_run_moves_focus_to_its_words(cx: &mut TestAppContext) {
     let mut phone = Phone::start(cx, &["fr"], Profile::New);
     let about = phone.wait_for("onboarding/page/about");
-    assert_eq!(about.role, Role::Article);
-    let words = about.value.unwrap();
-    assert!(!about.label.is_empty() && !words.is_empty());
-    for text in [&about.label, &words] {
+    assert_eq!((about.role, about.value), (Role::Article, None));
+    assert!(phone.screen_has_focus());
+
+    // The page is named by its first heading, and read by the document in it.
+    let tree = phone.tree();
+    let page = tree.probed("onboarding/page/about");
+    let [document] = &page.children[..] else {
+        panic!("one document:\n{tree}");
+    };
+    assert!(document.is(Role::Document) && document.label.is_none());
+    let parts = document.walk();
+    assert_eq!(parts[1].label.as_deref(), Some(about.label.as_ref()));
+    let said: Vec<&str> = parts
+        .iter()
+        .flat_map(|node| [node.label.as_deref(), node.value.as_deref()])
+        .flatten()
+        .collect();
+    assert!(said.len() > 3, "{tree}");
+    for (at, text) in said.iter().enumerate() {
         assert!(
             !text.contains(['#', '*']),
             "a markdown mark is read: {text}"
         );
+        assert!(!said[..at].contains(text), "{text:?} is read twice");
     }
-    assert!(phone.screen_has_focus());
-
-    // The page is said once: what draws it adds nothing beneath.
-    let tree = phone.tree();
-    let page = tree.probed("onboarding/page/about");
-    assert!(page.children.is_empty(), "{tree}");
 
     phone.cx.update(|window, cx| window.blur(cx));
     phone.tap("onboarding/cta/understood");
@@ -707,4 +717,35 @@ fn the_posts_quoting_a_post_are_reached_from_its_menu(cx: &mut TestAppContext) {
         Some("space/post/1"),
         "{tree}"
     );
+}
+
+/// The two account fields hold what is typed, and say what is wrong with them.
+#[gpui::test]
+fn the_account_fields_hold_what_is_written(cx: &mut TestAppContext) {
+    for (language, id, wrong) in [
+        ("en", "Account ID", "Enter both an account ID and secret."),
+        ("zh-Hant", "帳戶 ID", "請同時填寫帳戶 ID 與金鑰。"),
+    ] {
+        let mut phone = Phone::start(cx, &[language], Profile::New);
+        for cta in ["understood", "understood", "existing-account"] {
+            phone.tap(&format!("onboarding/cta/{cta}"));
+        }
+        phone.tap("onboarding/input/account-id");
+        phone.cx.simulate_input("acct_1");
+        let tree = phone.tree();
+        let field = tree.named(Role::TextInput, id);
+        assert_eq!(field.value.as_deref(), Some("acct_1"));
+        assert_eq!(tree.focused().map(|n| n.id), Some(field.id));
+
+        phone.tap("onboarding/cta/verify");
+        let tree = phone.tree();
+        let secret = tree.probed("onboarding/input/account-secret");
+        assert!(secret.is(Role::TextInput), "{tree}");
+        assert_eq!(
+            secret.aria["description"].as_str(),
+            Some(wrong),
+            "{:?}",
+            secret.aria
+        );
+    }
 }

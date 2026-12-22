@@ -3311,20 +3311,30 @@ fn describe(
         style,
         scale: window.scale_factor(),
         field: editable.then(|| (editor.state.selection, editor.caret_downstream())),
+        growing: accessibility.growing && !editable,
     };
     let mut container = container
-        .role(if editable {
-            Role::MultilineTextInput
-        } else {
-            Role::Document
+        .role(match (editable, accessibility.single_line) {
+            (true, true) => Role::TextInput,
+            (true, false) => Role::MultilineTextInput,
+            (false, _) => Role::Document,
         })
-        .aria_label(accessibility.label);
+        .when(!accessibility.label.is_empty(), |d| {
+            d.aria_label(accessibility.label)
+        });
     if let Some(id) = accessibility.id {
         container = container.accessibility_id(id);
     }
     if editable {
         if let Some(placeholder) = accessibility.placeholder {
             container = container.aria_placeholder(placeholder);
+        }
+        if let Some(wrong) = accessibility.invalid {
+            // The words are the description too: macOS and Linux have no such
+            // state.
+            container = container
+                .aria_invalid(gpui::accesskit::Invalid::True)
+                .aria_description(wrong);
         }
         for action in [
             Action::SetTextSelection,
