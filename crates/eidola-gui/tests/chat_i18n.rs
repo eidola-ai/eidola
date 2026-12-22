@@ -355,10 +355,66 @@ fn spoken(entries: &[(String, ProbeEntry)]) -> Vec<String> {
             assert_eq!(e.role, Role::Status);
             e.value
                 .clone()
-                .expect("a live region speaks its value")
+                .expect("the sentence is the value")
                 .to_string()
         })
         .collect()
+}
+
+/// The notices are announced in full wherever the reader is, without their
+/// buttons: a pause after what is being said, a failure at once.
+#[gpui::test]
+fn a_pause_and_a_failure_are_announced_in_full(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "question")]);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+
+    cx.update(|cx| {
+        space.update(cx, |s, cx| {
+            s.emit_cascade_paused_for_test(4, 4, "a1".into(), cx)
+        })
+    });
+    let tree = a11y::tree(cx, window);
+    let pause = tree.probed("space/cascade");
+    assert!(pause.is(Role::Alert));
+    assert_eq!(pause.live(), Some("Polite"));
+    assert_eq!(
+        pause.label.as_deref(),
+        Some(
+            "Replies paused — the conversation reached its cascade limit (4). \
+             Ask to continue."
+        )
+    );
+    assert_eq!(tree.probed("space/cascade/dismiss").live(), Some("Off"));
+
+    cx.update(|cx| {
+        space.update(cx, |s, cx| {
+            s.push_streaming_turn_for_test(
+                Some("gemma".into()),
+                Some("a1".into()),
+                StreamingResponse::default(),
+                cx,
+            );
+            s.apply_turn_failure_for_test(
+                "gemma",
+                "a1",
+                eidola_app_core::error::AppError::Network {
+                    message: "connection reset".into(),
+                },
+                cx,
+            );
+        })
+    });
+    let tree = a11y::tree(cx, window);
+    let failure = tree.probed("space/error");
+    assert_eq!(failure.live(), Some("Assertive"));
+    assert_eq!(
+        failure.label.as_deref(),
+        Some("Request failed\nA network request failed. Details: “connection reset”")
+    );
+    assert_eq!(tree.probed("space/error/retry").live(), Some("Off"));
+
+    probe::set_probes_enabled(false);
 }
 
 /// A reply is told once, when it ends: nothing while it streams, one sentence
@@ -716,7 +772,10 @@ fn find_and_its_results_are_readable(cx: &mut TestAppContext) {
     for key in ["k", "e", "s"] {
         press(cx, window, key);
     }
-    assert_readable(&a11y::tree(cx, window), &["1 of 2", "Close find"]);
+    let tree = a11y::tree(cx, window);
+    assert_readable(&tree, &["1 of 2", "Close find"]);
+    // Spoken as it changes, though the keyboard is in the field.
+    assert_eq!(tree.probed("space/find/count").live(), Some("Polite"));
     cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| v.toggle_find_overlay(window, cx))
     })

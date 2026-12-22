@@ -567,7 +567,7 @@ fn a_library_that_would_not_load_is_announced_once(cx: &mut TestAppContext) {
         };
         assert!(
             alert
-                .value
+                .label
                 .as_deref()
                 .unwrap()
                 .contains("database is locked")

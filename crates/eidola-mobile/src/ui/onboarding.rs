@@ -49,7 +49,7 @@ use super::shell_copy;
 use super::stores::Stores;
 use super::widgets::{
     Pill, Prose, TextField, copy_row, error_note, focus_screen, header_focusing, keep_keyboard,
-    note, pill, screen_focus, spoken_status, status_note, text_field, unavailable,
+    note, pill, screen_focus, spoken_status, status_note, text_field,
 };
 use super::{GUTTER, TOUCH, scaled};
 use crate::protocol::ShellError;
@@ -732,7 +732,8 @@ impl OnboardingView {
                 .when(have_documents, |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| this.set_agreement(!agreed, cx)))
                 })
-                .when(!have_documents, |d| unavailable(d, cx).opacity(0.5))
+                .probe_disabled(!have_documents)
+                .when(!have_documents, |d| d.opacity(0.5))
                 .child(
                     div()
                         .flex_none()

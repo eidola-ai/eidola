@@ -296,7 +296,7 @@ pub const CASCADE_LIMITS: std::ops::RangeInclusive<i64> = 1..=99;
 /// technology reads out again; the number beside it is not focused, so its own
 /// change would go unsaid.
 ///
-/// At a limit the button past it is dimmed, says so in its description, and
+/// At a limit the button past it is disabled, says why in its description, and
 /// does nothing — but stays focusable, so the press that reached the limit does
 /// not take the keyboard with it.
 pub fn cascade_stepper<V: 'static>(
@@ -323,7 +323,9 @@ pub fn cascade_stepper<V: 'static>(
                 }
             }),
         )
-        .when(at_limit, |el| el.opacity(0.4).aria_description(why))
+        .when(at_limit, |el| {
+            el.opacity(0.4).aria_disabled(true).aria_description(why)
+        })
     };
     h_flex()
         .gap_1()
