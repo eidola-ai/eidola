@@ -63,6 +63,11 @@ pub fn date_time_utc(cx: &App, unix_ms: i64) -> String {
     format!("{} UTC", date_time(cx, at, Clock::Minutes))
 }
 
+/// The day an instant falls on in UTC: `Jun 1, 2027`.
+pub fn date_utc(cx: &App, unix_ms: i64) -> String {
+    date(cx, DateTime::utc(unix_ms.max(0)).date)
+}
+
 /// Items joined for a sentence: `A, B, and C`.
 pub fn list<S: AsRef<str>>(cx: &App, items: &[S]) -> String {
     rules::list(active_locale(cx), items)

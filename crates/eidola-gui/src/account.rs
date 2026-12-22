@@ -232,6 +232,17 @@ impl AccountView {
         cx.notify();
     }
 
+    /// Choose the gateway for a pane about to be shown. A hidden pane reads
+    /// nothing here: being shown reads the gateway chosen, and only that one.
+    pub fn show_gateway(&mut self, id: &str, cx: &mut Context<Self>) {
+        let mut step = self.selection.choose(id, self.backends.read(cx));
+        if !self.selection.is_active() {
+            step.read = None;
+        }
+        self.take_step(step, cx);
+        cx.notify();
+    }
+
     /// Test seam: the pane's own handle, and the switcher choice for `id`.
     #[doc(hidden)]
     pub fn focus_for_test(&self, id: &str) -> (gpui::FocusHandle, Option<gpui::FocusHandle>) {
@@ -870,9 +881,10 @@ impl Render for AccountView {
                     }
                     col = col.child(row);
                 }
-                if !b.terms_outstanding.is_empty() {
+                if !b.terms_outstanding.is_empty() || !b.terms_upcoming.is_empty() {
                     col = col.child(terms_notice(
                         &backend,
+                        b,
                         terms_documents.clone(),
                         terms_error.clone(),
                         accepting,
@@ -1432,12 +1444,31 @@ fn section_header(label: SharedString, cx: &gpui::App) -> impl IntoElement {
         .child(text!(id = label.clone(), label))
 }
 
-/// The notice under the balance when the account has not accepted the
-/// current version of a required document: what it means, the documents
-/// (read for this notice, shown before anything is agreed), and the control
-/// that records acceptance of exactly those.
+/// A terms document's published title.
+fn terms_document_name(document: &str, cx: &App) -> SharedString {
+    match document {
+        "terms_of_service" => msg::onboarding_link_terms_of_service(cx),
+        "privacy_policy" => msg::onboarding_link_privacy_policy(cx),
+        other => SharedString::from(other.replace('_', " ")),
+    }
+}
+
+/// A terms document's name as an element id.
+fn terms_document_slug(document: &str) -> String {
+    document
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// The notice under the balance when `balances` names documents to accept:
+/// a status while the account is refused over them, and a quiet note with the
+/// date each is required from while it is not yet. Then the documents (read
+/// for this notice, shown before anything is agreed), and the control that
+/// records acceptance of exactly those.
 fn terms_notice(
     backend: &str,
+    balances: &eidola_app_core::BalancesResult,
     documents: Option<Vec<eidola_app_core::TermsDocument>>,
     documents_error: Option<SharedString>,
     accepting: bool,
@@ -1445,29 +1476,57 @@ fn terms_notice(
     cx: &Context<AccountView>,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let notice = msg::account_terms_outstanding(cx);
-    let mut col = v_flex().id("account-terms").pt_2().gap_2().child(
-        div()
-            .id("account-terms-notice")
-            // A standing notice: it is there for as long as the terms are owed,
-            // so it is said without interrupting.
-            .probe("settings/account/terms", gpui::Role::Status, notice.clone())
-            .child(notice),
-    );
+    let mut col = v_flex().id("account-terms").pt_2().gap_2();
+    if !balances.terms_outstanding.is_empty() {
+        let notice = msg::account_terms_outstanding(cx);
+        col = col.child(
+            div()
+                .id("account-terms-notice")
+                // A standing notice: it is there for as long as the terms are
+                // owed, so it is said without interrupting.
+                .probe("settings/account/terms", gpui::Role::Status, notice.clone())
+                .child(notice),
+        );
+    }
+    if !balances.terms_upcoming.is_empty() {
+        let notice = msg::account_terms_upcoming(cx);
+        col = col.child(
+            div()
+                .id("account-terms-upcoming")
+                .probe(
+                    "settings/account/terms/upcoming",
+                    gpui::Role::Label,
+                    notice.clone(),
+                )
+                .text_color(theme.muted_foreground)
+                .child(notice),
+        );
+        for terms in &balances.terms_upcoming {
+            let line = msg::account_terms_upcoming_document(
+                cx,
+                terms_document_name(&terms.document, cx).to_string(),
+                terms.version,
+                crate::i18n::fmt::date_utc(cx, terms.required_at),
+            );
+            let slug = terms_document_slug(&terms.document);
+            col = col.child(
+                div()
+                    .id(SharedString::from(format!("account-terms-upcoming-{slug}")))
+                    .probe(
+                        SharedString::from(format!("settings/account/terms/upcoming/{slug}")),
+                        gpui::Role::Label,
+                        line.clone(),
+                    )
+                    .child(line),
+            );
+        }
+    }
     match documents.as_deref() {
         Some(docs) => {
             for doc in docs {
-                let name = match doc.document.as_str() {
-                    "terms_of_service" => msg::onboarding_link_terms_of_service(cx),
-                    "privacy_policy" => msg::onboarding_link_privacy_policy(cx),
-                    other => SharedString::from(other.replace('_', " ")),
-                };
+                let name = terms_document_name(&doc.document, cx);
                 let label = msg::onboarding_document_version(cx, name.to_string(), doc.version);
-                let slug: String = doc
-                    .document
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                    .collect();
+                let slug = terms_document_slug(&doc.document);
                 let url = SharedString::from(doc.url.clone());
                 col = col.child(
                     div()

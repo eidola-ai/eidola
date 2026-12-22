@@ -43,3 +43,12 @@ library-stale-retry = Couldn't refresh — retry
 library-refresh-failed = Couldn't refresh your spaces. { $reason }
 # Closes the message about a rename, an archive or a new space that was refused.
 library-error-dismiss = Dismiss
+
+# A quiet strip under the Library's heading when the account has a new version
+# of the Terms of Service or Privacy Policy to accept. The first is shown while
+# nothing is refused yet, the second once conversions and purchases are.
+# TRANSLATORS: $date is a date already written in the reader's language.
+library-terms-upcoming = The { -fixed-terms-of-service } or { -fixed-privacy-policy } changed. Accept the new version before { $date } to keep converting and buying credits.
+library-terms-outstanding = The { -fixed-terms-of-service } or { -fixed-privacy-policy } changed. No more credits can be converted or bought until you accept the new version.
+# The strip's one control, which opens the pane it names.
+library-terms-review = Review in Settings ▸ Account

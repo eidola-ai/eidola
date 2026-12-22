@@ -18,3 +18,7 @@ library-retry = 重试
 library-stale-retry = 无法刷新——重试
 library-refresh-failed = 无法刷新你的空间。{ $reason }
 library-error-dismiss = 忽略
+
+library-terms-upcoming = { -fixed-terms-of-service } 或 { -fixed-privacy-policy } 已更新。请在{ $date }之前接受新版本，以便继续兑换和购买额度。
+library-terms-outstanding = { -fixed-terms-of-service } 或 { -fixed-privacy-policy } 已更新。在你接受新版本之前，无法再兑换或购买额度。
+library-terms-review = 在 设置 ▸ 账户 中查看
