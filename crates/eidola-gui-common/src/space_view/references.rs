@@ -45,7 +45,6 @@ use eidola_app_core::{DelegationEnd, DelegationFailure};
 
 use crate::actions::{Quote, QuoteInReply};
 use crate::i18n::{fmt, msg};
-use crate::live::{LiveRegion as _, Urgency};
 use crate::overlay::{Contain as _, Overlay};
 use crate::probe::Probe as _;
 use crate::space::Author;
@@ -1410,12 +1409,12 @@ impl SpaceView {
                         msg::chat_quote_into_list(cx),
                         line.clone(),
                     )
+                    .aria_live(gpui::Live::Polite)
                     .px_1()
                     .py_0p5()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(line)
-                    .live(Urgency::Polite),
+                    .child(line),
             );
             if retry {
                 col = col.child(self.quote_destination_retry(cx));

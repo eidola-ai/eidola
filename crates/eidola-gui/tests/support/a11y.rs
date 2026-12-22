@@ -49,6 +49,12 @@ impl Node {
         nodes
     }
 
+    /// How it is announced as it changes: `"Assertive"`, `"Polite"` or `"Off"`,
+    /// or `None` where it inherits that.
+    pub fn live(&self) -> Option<&str> {
+        self.aria["live"].as_str()
+    }
+
     pub fn is(&self, role: Role) -> bool {
         self.role == format!("{role:?}")
     }

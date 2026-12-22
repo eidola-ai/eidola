@@ -61,14 +61,6 @@ pub fn focus_screen(window: &mut Window, cx: &mut App) {
     }
 }
 
-/// A control that takes no tap now: out of the tab order, and said to be
-/// unavailable, since its dimming is all that shows it.
-pub fn unavailable<E: StatefulInteractiveElement>(element: E, cx: &App) -> E {
-    element
-        .tab_stop(false)
-        .aria_description(msg::nav_unavailable(cx))
-}
-
 /// A screen's header, whose title takes the screen's focus: the back chevron (when there is somewhere to go back
 /// to), the title, and room for one trailing control.
 pub fn header(
@@ -231,7 +223,8 @@ pub fn pill(
         .text_color(fg)
         .text_size(scaled(cx, 16.))
         .text_center()
-        .when(!enabled, |d| unavailable(d, cx).opacity(0.45))
+        .probe_disabled(!enabled)
+        .when(!enabled, |d| d.opacity(0.45))
         .on_mouse_down(MouseButton::Left, keep_keyboard)
         .when(enabled, |d| d.on_click(on_click))
         .child(label)
@@ -587,7 +580,7 @@ pub fn text_field(
                 .when(!state.spoken.is_empty(), |d| {
                     d.aria_value(state.spoken.clone())
                 })
-                .when_some(error, |d, error| d.aria_description(error))
+                .probe_invalid(error)
                 // A one-line value has no use for a tab character: the key
                 // moves between the fields, as everywhere else.
                 .capture_action(|_: &gpui_markdown_editor::editor::Tab, window, cx| {

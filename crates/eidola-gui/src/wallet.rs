@@ -304,7 +304,7 @@ impl Render for WalletView {
                     // re-invoke an in-flight recovery on a second Enter.
                     .map(|d| {
                         if busy {
-                            d.tab_stop(false)
+                            d.probe_disabled(true)
                         } else {
                             d.on_click(cx.listener(|this, _, window, cx| {
                                 this.recover_all(window, cx);

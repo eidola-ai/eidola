@@ -439,8 +439,30 @@ fn a_field_that_was_left_empty_says_what_is_wrong(cx: &mut TestAppContext) {
         "onboarding/input/account-secret",
     ] {
         let node = tree.probed(field);
+        assert_eq!(node.aria["invalid"], "True", "{field}");
         assert_eq!(node.aria["description"], wrong.as_ref(), "{field}");
     }
+}
+
+/// A control with nothing left to do keeps its name and says it is disabled.
+#[gpui::test]
+fn the_smallest_text_size_disables_smaller(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["en"], Profile::Account);
+    phone.tap("library/settings");
+    phone.tap("settings/appearance");
+    let smaller = "appearance/text-size/smaller";
+    phone.wait_for(smaller);
+    assert!(!phone.tree().probed(smaller).disabled);
+    for _ in 0..30 {
+        if phone.tree().probed(smaller).disabled {
+            break;
+        }
+        phone.tap(smaller);
+    }
+    let tree = phone.tree();
+    assert!(tree.probed(smaller).disabled, "{tree}");
+    assert!(tree.probed(smaller).is(Role::Button));
+    assert!(!tree.probed("appearance/text-size/larger").disabled);
 }
 
 /// The secret is masked to a screen reader as to the eye, and copying it says

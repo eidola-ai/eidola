@@ -25,10 +25,6 @@ nav-copied = Copied
 # A value read out with the name above it, as a screen reader says the two.
 nav-labelled = { $label }: { $value }
 
-# Said by a screen reader after a control's name while the control is dimmed
-# and takes no tap.
-nav-unavailable = Unavailable now
-
 # Failed calls to the shell, the native program around the app
 # (src/ui/shell_copy.rs). What the shell itself reported is quoted after them.
 

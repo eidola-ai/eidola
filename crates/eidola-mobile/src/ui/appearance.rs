@@ -29,7 +29,7 @@ use gpui_kit_assets::IconName;
 use super::i18n::{fmt, msg};
 use super::nav::NavEvent;
 use super::stores::Stores;
-use super::widgets::{error_note, header, keep_keyboard, note, section, unavailable};
+use super::widgets::{error_note, header, keep_keyboard, note, section};
 use super::{GUTTER, TOUCH, scaled};
 use eidola_gui_common::i18n::{LanguagePreference, preference};
 use eidola_gui_common::probe::Probe as _;
@@ -287,7 +287,8 @@ impl Render for AppearanceView {
                 .justify_center()
                 .rounded_full()
                 .bg(theme.secondary)
-                .when(!enabled, |d| unavailable(d, cx).opacity(0.4))
+                .probe_disabled(!enabled)
+                .when(!enabled, |d| d.opacity(0.4))
                 .on_mouse_down(MouseButton::Left, keep_keyboard)
                 .when(enabled, |d| {
                     d.on_click(cx.listener(move |this, _, _, cx| {

@@ -63,7 +63,6 @@ use gpui_markdown_editor::{MarkdownEditorState, MarkdownStyle};
 use crate::actions::CloseWindow;
 use crate::focus::TabRegion as _;
 use crate::i18n::{self, fmt, msg};
-use crate::live::{LiveRegion as _, Urgency};
 use crate::overlay::{Contain as _, Overlay};
 use crate::probe::Probe as _;
 use crate::space::{Author, ChatMessageView, Space, SpaceEvent, is_retryable};
@@ -2817,7 +2816,6 @@ impl SpaceView {
                         sentence.clone(),
                         sentence,
                     )
-                    .live(Urgency::Polite)
                     .into_any_element()
             })
             .collect()
@@ -4411,9 +4409,9 @@ impl SpaceView {
                     // would swallow clicks nowhere near the notice) — see
                     // `crate::overlay`.
                     .contain_mouse(Overlay::Popover)
-                    // The message rides as the **value**, not the label: a live
-                    // region is spoken from its node's value, and again only
-                    // when that value changes (see `crate::live`).
+                    // The label names the state and the message is the **value**;
+                    // the probe announces both, when the notice appears and
+                    // when either changes.
                     .probe_value(
                         "space/error",
                         Role::Alert,
@@ -4466,8 +4464,7 @@ impl SpaceView {
                                     })),
                             ),
                     )
-                    .child(actions)
-                    .live(Urgency::Assertive),
+                    .child(actions),
             )
             .into_any_element()
     }
@@ -4630,14 +4627,15 @@ impl SpaceView {
                     .id("space-reference-notice")
                     .track_focus(&self.band_focus[Self::BAND_REFERENCE])
                     .contain_mouse(Overlay::Popover)
-                    // The sentence rides as the **value** — the announcement
-                    // channel, the shape the other two notices already use.
+                    // The sentence rides as the **value**, the shape the other
+                    // two notices use.
                     .probe_value(
                         "space/reference-notice",
                         Role::Alert,
                         msg::chat_quote_elsewhere_name(cx),
                         notice.clone(),
                     )
+                    .aria_live(gpui::Live::Polite)
                     .max_w(rems(34.))
                     .gap_2()
                     .px_4()
@@ -4683,8 +4681,7 @@ impl SpaceView {
                                         this.dismiss_reference_notice(window, cx)
                                     })),
                             ),
-                    )
-                    .live(Urgency::Polite),
+                    ),
             )
             .into_any_element()
     }
@@ -4761,14 +4758,14 @@ impl SpaceView {
                     // the failure notice above and `crate::overlay`).
                     .contain_mouse(Overlay::Popover)
                     // Same shape as the failure notice: the sentence is the
-                    // value (the announcement channel), the label names the
-                    // state. Muted, not danger — nothing failed.
+                    // value, the label names the state. Muted, not danger — nothing failed.
                     .probe_value(
                         "space/cascade",
                         Role::Alert,
                         msg::chat_paused_name(cx),
                         notice_text.clone(),
                     )
+                    .aria_live(gpui::Live::Polite)
                     .max_w(rems(34.))
                     .gap_2()
                     .px_4()
@@ -4815,8 +4812,7 @@ impl SpaceView {
                                     })),
                             ),
                     )
-                    .child(actions)
-                    .live(Urgency::Polite),
+                    .child(actions),
             )
             .into_any_element()
     }
