@@ -99,6 +99,10 @@ eidola-app-core = { path = "../eidola-app-core", features = ["test-support"] }
 # the build-error contract is asserted by tests rather than by committing
 # deliberately-broken FTL.
 eidola-i18n = { path = "../eidola-i18n", features = ["codegen", "runtime"] }
+# `tests/hardcoded_strings.rs` parses the apps' source to find English written
+# into it; the span locations are how it names a line.
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
 # Pulls in `VisualTestAppContext` and `Window::render_to_image`. Cargo unifies
 # this with the regular `gpui` dep, so feature flags merge for dev/test builds
 # — and for examples, which is how `examples/driver.rs` reaches the visual

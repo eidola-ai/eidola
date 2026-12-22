@@ -23,6 +23,10 @@ use std::sync::Arc;
 use fluent_bundle::{FluentBundle, FluentResource};
 use gpui::{App, Global, SharedString};
 
+/// Figures, dates, relative times and lists in the active locale: the desktop
+/// app's module, which [`apply`] keeps on this app's locale.
+pub use eidola_gui_common::i18n::fmt;
+
 include!(concat!(env!("OUT_DIR"), "/i18n_generated.rs"));
 
 /// One argument of a localized message.
@@ -151,59 +155,35 @@ mod tests {
         assert_eq!(resolve(Some("auto"), &["de".into()]), "en");
     }
 
+    /// Every message is translated into every locale, unless its English
+    /// comment says with a reason that it reads the same in all of them.
+    #[test]
+    fn every_message_is_translated_or_marked_as_deliberately_not() {
+        assert!(
+            MISSING_TRANSLATIONS.is_empty(),
+            "these messages render in English in these locales. Translate them, or put \
+             `# untranslated: <reason>` in the message's comment in `locales/en/`: {MISSING_TRANSLATIONS:#?}"
+        );
+    }
+
     /// Every message formats in every locale with every variable it takes —
     /// a translation that broke a placeable would show raw ids on screen.
     #[test]
     fn every_message_formats_in_every_locale() {
-        let mut args = Args::new();
-        for var in [
-            "amount",
-            "author",
-            "choice",
-            "contract",
-            "count",
-            "credits",
-            "depth",
-            "description",
-            "documents",
-            "failed",
-            "generation",
-            "id",
-            "index",
-            "interval",
-            "label",
-            "line",
-            "logs",
-            "matching",
-            "model",
-            "name",
-            "names",
-            "path",
-            "percent",
-            "platform",
-            "reason",
-            "shell",
-            "status",
-            "title",
-            "total",
-            "value",
-            "version",
-            "versions",
-            "when",
-        ] {
-            args.set(var, "x");
-        }
         for (tag, _) in LOCALES {
             let bundle = eidola_i18n::runtime::bundle_for(LOCALES, tag);
-            for id in MESSAGE_IDS {
+            for (id, vars) in MESSAGE_VARS {
                 let pattern = bundle.get_message(id).and_then(|m| m.value()).unwrap();
-                let mut errors = Vec::new();
-                let text = bundle.format_pattern(pattern, Some(&args), &mut errors);
-                assert!(errors.is_empty(), "`{id}` in `{tag}`: {errors:?}");
-                assert!(
-                    !text.contains('{'),
-                    "`{id}` in `{tag}` left a placeable: {text}"
-                );
+                for args in eidola_i18n::runtime::sample_args(vars) {
+                    let mut errors = Vec::new();
+                    let text = bundle.format_pattern(pattern, Some(&args), &mut errors);
+                    assert!(errors.is_empty(), "`{id}` in `{tag}`: {errors:?}");
+                    assert!(
+                        !text.contains('{'),
+                        "`{id}` in `{tag}` left a placeable: {text}"
+                    );
+                    assert_eq!(format_in(tag, id, Some(&args)).as_ref(), text);
+                }
             }
         }
     }

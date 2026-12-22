@@ -145,14 +145,14 @@ impl WalletView {
             "spending" => (
                 format!(
                     "in flight — {} credits held",
-                    format_credits(cred.spend_amount.unwrap_or(0))
+                    format_credits(cx, cred.spend_amount.unwrap_or(0))
                 ),
                 theme.warning,
             ),
             "spent" => (
                 format!(
                     "spent — {} credits charged",
-                    format_credits(cred.spend_amount.unwrap_or(0))
+                    format_credits(cx, cred.spend_amount.unwrap_or(0))
                 ),
                 theme.muted_foreground,
             ),
@@ -166,7 +166,7 @@ impl WalletView {
             .child(SharedString::from(format!("{nonce_short}…")));
         let mut credits_el = div().child(SharedString::from(format!(
             "{} credits",
-            format_credits(cred.credits)
+            format_credits(cx, cred.credits)
         )));
         if settled {
             nonce_el = nonce_el.text_color(theme.muted_foreground);

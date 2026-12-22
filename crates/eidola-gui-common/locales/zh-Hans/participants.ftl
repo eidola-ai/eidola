@@ -12,6 +12,15 @@ participants-router-off = 无
 
 participants-model-updated = 模型已更新：{ $tag } 现在指向更新的权重。
 participants-model-updated-local = 模型已更新：{ $tag } 与此代理上次回答时使用的文件不同。
+participants-model-newer = { $tag } 已有更新的权重可用。此代理仍使用它所固定的权重。
+participants-model-retiring = 这些权重将在 { $date } 之后停用。
+participants-model-retiring-past = 这些权重原定于 { $date } 停用。请选择其他模型。
+participants-model-retired = 这些权重已停用。请选择其他模型。
+participants-model-weights = 权重 { $hash }，来自 { $source }
+participants-model-verify = 自行核验这些权重：{ $url }
+participants-model-pinned = { $model }，固定到 { $hash }
+participants-model-switch-newer = 切换到更新的权重
+participants-model-switch-newer-for = 将 { $name } 切换到更新的权重
 participants-model-dismiss-update = 忽略
 participants-model-dismiss-update-for = 忽略 { $name } 的模型更新
 participants-model-unavailable = { $model }（上次检查时不可用）
@@ -27,6 +36,6 @@ participants-reasoning-extra-high = 超高
 
 participants-seed-label = 种子
 participants-seed-placeholder = 随机
-participants-seed-help = 设置种子后，此智能体在同一模型上对同一对话会给出相同的回答，因此重新生成会重复该回答。留空则每次生成新的回答。
+participants-seed-help = 设置种子后，此代理在同一模型上对同一对话会给出相同的回答，因此重新生成会重复该回答。留空则每次生成新的回答。
 participants-seed-invalid = 种子是 0 到 { $max } 之间的整数。
-participants-seed-shared = 此智能体所在的所有空间共用它的种子：请编辑共享的参与者来更改。
+participants-seed-shared = 此代理所在的所有空间共用它的种子：请编辑共享的参与者来更改。

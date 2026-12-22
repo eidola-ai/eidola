@@ -3420,9 +3420,11 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-service-management",
+ "proc-macro2",
  "rustls",
  "serde",
  "serde_json",
+ "syn 2.0.119",
  "tempfile",
  "tokio",
 ]

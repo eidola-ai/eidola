@@ -28,6 +28,17 @@ space-answer-cut-off = Cette réponse s’est arrêtée à sa limite de longueur
 space-continue-answer = Continuer
 space-continue-answer-label = Poursuivre cette réponse là où elle s’est arrêtée
 space-continuing = Poursuite de la réponse…
+
+space-highlight-picker-group = Messages citant ce passage
+space-highlight-picker-heading = Cité par
+space-highlight-picker-here = { $byline } : { $snippet }
+space-highlight-picker-elsewhere = { $byline }, dans { $space }
+space-highlight-picker-elsewhere-untitled = { $byline }, dans un autre espace
+space-highlight-picker-unnamed = Un message dans { $space }
+space-highlight-picker-unnamed-untitled = Un message dans un autre espace
+space-highlight-picker-nth = { $label } ({ $n })
+space-highlight-picker-ordinal = ({ $n })
+
 space-error-issuer-key-off-calendar = Le serveur d’Eidola a proposé une clé de paiement qui ne suit pas le calendrier public des clés ; cette application ne l’a donc pas utilisée. Rien n’a été envoyé ni facturé, et les crédits que vous détenez déjà fonctionnent toujours.
 space-error-issuer-key-second-for-epoch = Le serveur d’Eidola a proposé cette semaine une clé de paiement différente de celle que cette application connaît déjà. Un serveur honnête n’utilise qu’une clé par semaine : cette application n’acceptera donc pas de nouveaux crédits sous cette clé avant celle de la semaine prochaine. Rien n’a été envoyé ni facturé, et les crédits que vous détenez déjà fonctionnent toujours.
 space-error-issuer-key-reused = Le serveur d’Eidola a proposé la même clé de paiement pour deux semaines différentes, ce qu’un serveur honnête ne fait jamais ; cette application ne l’a donc pas utilisée. Rien n’a été envoyé ni facturé, et les crédits que vous détenez déjà fonctionnent toujours.

@@ -2194,9 +2194,9 @@ fn the_purchase_slides_plans_speak_the_readers_language(cx: &mut TestAppContext)
             "fr",
             "Formules disponibles",
             "Monthly — $10/mois",
-            "10,000,000 crédits, expirent à la fin de chaque période de facturation — Recurring \
+            "10\u{a0}000\u{a0}000 crédits, expirent à la fin de chaque période de facturation — Recurring \
              top-up",
-            "5,000,000 crédits, expirent un an après l'achat",
+            "5\u{a0}000\u{a0}000 crédits, expirent un an après l'achat",
         ),
         (
             "zh-Hans",

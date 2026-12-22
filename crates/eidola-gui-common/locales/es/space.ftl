@@ -28,6 +28,17 @@ space-answer-cut-off = Esta respuesta se detuvo en su límite de longitud.
 space-continue-answer = Continuar
 space-continue-answer-label = Continuar esta respuesta desde donde se detuvo
 space-continuing = Continuando…
+
+space-highlight-picker-group = Mensajes que citan este pasaje
+space-highlight-picker-heading = Citado por
+space-highlight-picker-here = { $byline }: { $snippet }
+space-highlight-picker-elsewhere = { $byline }, en { $space }
+space-highlight-picker-elsewhere-untitled = { $byline }, en otro espacio
+space-highlight-picker-unnamed = Un mensaje en { $space }
+space-highlight-picker-unnamed-untitled = Un mensaje en otro espacio
+space-highlight-picker-nth = { $label } ({ $n })
+space-highlight-picker-ordinal = ({ $n })
+
 space-error-issuer-key-off-calendar = El servidor de Eidola ofreció una clave de pago que no sigue el calendario público de claves, así que esta aplicación no la usó. No se envió nada ni se cobró nada, y los créditos que ya tienes siguen funcionando.
 space-error-issuer-key-second-for-epoch = El servidor de Eidola ofreció esta semana una clave de pago distinta de la que esta aplicación ya tiene. Un servidor honesto usa una sola clave por semana, así que esta aplicación no aceptará créditos nuevos con ella hasta la clave de la próxima semana. No se envió nada ni se cobró nada, y los créditos que ya tienes siguen funcionando.
 space-error-issuer-key-reused = El servidor de Eidola ofreció la misma clave de pago para dos semanas distintas, algo que un servidor honesto nunca hace, así que esta aplicación no la usó. No se envió nada ni se cobró nada, y los créditos que ya tienes siguen funcionando.

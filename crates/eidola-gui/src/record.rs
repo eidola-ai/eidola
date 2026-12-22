@@ -1713,7 +1713,7 @@ impl RecordView {
                     .text_color(theme.muted_foreground)
                     .child(SharedString::from(format!(
                         "{} credits {}",
-                        crate::plans::format_credits(amount),
+                        crate::plans::format_credits(cx, amount),
                         if e.credential_state == "spending" {
                             "held"
                         } else {
@@ -1764,7 +1764,7 @@ impl RecordView {
                         e.method,
                         e.path,
                         match e.credits_consumed {
-                            Some(c) => format!("{} credits", crate::plans::format_credits(c)),
+                            Some(c) => format!("{} credits", crate::plans::format_credits(cx, c)),
                             None => "—".to_string(),
                         }
                     ),
@@ -1793,7 +1793,7 @@ impl RecordView {
                         .text_color(theme.muted_foreground)
                         .child(SharedString::from(match e.credits_consumed {
                             Some(c) => {
-                                format!("{} credits", crate::plans::format_credits(c))
+                                format!("{} credits", crate::plans::format_credits(cx, c))
                             }
                             None => "—".to_string(),
                         })),

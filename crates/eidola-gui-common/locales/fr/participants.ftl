@@ -13,6 +13,15 @@ participants-router-off = Aucun
 
 participants-model-updated = Modèle mis à jour : { $tag } désigne désormais des poids plus récents.
 participants-model-updated-local = Modèle mis à jour : { $tag } est un autre fichier que celui de la dernière réponse de cet agent.
+participants-model-newer = Des poids plus récents sont disponibles sous { $tag }. Cet agent garde ceux auxquels il est épinglé.
+participants-model-retiring = Ces poids seront retirés après le { $date }.
+participants-model-retiring-past = Le retrait de ces poids était prévu pour le { $date }. Choisissez un autre modèle.
+participants-model-retired = Ces poids sont retirés. Choisissez un autre modèle.
+participants-model-weights = Poids { $hash } provenant de { $source }
+participants-model-verify = Vérifiez ces poids par vous-même : { $url }
+participants-model-pinned = { $model }, épinglé à { $hash }
+participants-model-switch-newer = Passer aux poids plus récents
+participants-model-switch-newer-for = Passer { $name } aux poids plus récents
 participants-model-dismiss-update = Ignorer
 participants-model-dismiss-update-for = Ignorer la mise à jour du modèle de { $name }
 participants-model-unavailable = { $model } (indisponible lors de la dernière vérification)

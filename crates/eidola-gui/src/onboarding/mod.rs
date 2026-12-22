@@ -372,7 +372,7 @@ impl OnboardingView {
             Ok(available) => Some(crate::i18n::msg::onboarding_verified_balance(
                 cx,
                 *available,
-                plans::format_credits(*available),
+                plans::format_credits(cx, *available),
             )),
             Err(failure) => Some(verify_error_copy(failure, cx)),
         }

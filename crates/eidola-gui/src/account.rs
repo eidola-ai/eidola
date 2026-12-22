@@ -793,7 +793,7 @@ impl Render for AccountView {
                             "Balance",
                             SharedString::from(format!(
                                 "{} credits available",
-                                format_credits(b.available)
+                                format_credits(cx, b.available)
                             )),
                         )
                         .items_baseline()
@@ -801,7 +801,7 @@ impl Render for AccountView {
                         .child(
                             div()
                                 .text_xl()
-                                .child(SharedString::from(format_credits(b.available))),
+                                .child(SharedString::from(format_credits(cx, b.available))),
                         )
                         .child(
                             div()
@@ -811,8 +811,11 @@ impl Render for AccountView {
                 );
                 let now = eidola_app_core::now_ms();
                 for (idx, pool) in b.pools.iter().enumerate() {
-                    let mut line =
-                        format!("{} — {} credits", pool.source, format_credits(pool.amount));
+                    let mut line = format!(
+                        "{} — {} credits",
+                        pool.source,
+                        format_credits(cx, pool.amount)
+                    );
                     if let Some(exp) = pool.expires_at {
                         line = format!("{line} · {}", humanize_expiry(exp, now));
                     }

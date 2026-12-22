@@ -147,7 +147,7 @@ fn price_line(price: &PriceInfo, cx: &App) -> SharedString {
 
 /// The credits a plan carries and when they expire.
 fn credits_line(price: &PriceInfo, cx: &App) -> SharedString {
-    let credits = format_credits(price.credits);
+    let credits = format_credits(cx, price.credits);
     let line = if price.cadence == PriceCadence::OneTime {
         msg::plans_credits_one_time(cx, price.credits, credits)
     } else {
@@ -196,7 +196,7 @@ impl Render for PurchaseView {
                 body = body.child(value_row(
                     "purchase/balance",
                     msg::account_balance(cx),
-                    msg::account_credits(cx, available, format_credits(available)),
+                    msg::account_credits(cx, available, format_credits(cx, available)),
                     false,
                     cx,
                 ));

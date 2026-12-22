@@ -528,7 +528,7 @@ impl RenderOnce for ExistingAccount {
                 crate::i18n::msg::onboarding_verified_balance(
                     cx,
                     *available,
-                    format_credits(*available),
+                    format_credits(cx, *available),
                 ),
             )),
             Some(Err(failure)) => extras.child(error_line(

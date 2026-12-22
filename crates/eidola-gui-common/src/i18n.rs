@@ -17,8 +17,11 @@
 //! translation inventing an id) live in `eidola-i18n`'s `codegen`, shared with
 //! the mobile app, as are the runtime rules below ([`eidola_i18n::runtime`]).
 //!
-//! **A missing translation is not an error, and the fallback is structural.**
-//! Each locale's bundle is built as the English resource *overridden by* that
+//! **A missing translation fails the tests, never the reader.** The generated
+//! `MISSING_TRANSLATIONS` has to be empty (`eidola-gui`'s `tests/i18n.rs`), so
+//! every message ships in every locale unless its English comment carries
+//! `# untranslated: <reason>`. At runtime the fallback is structural: each
+//! locale's bundle is built as the English resource *overridden by* that
 //! locale's own, so an untranslated message is present as English rather than
 //! absent — one bundle, no lookup chain, and no runtime error branch for the
 //! promise to depend on. It has to be that way: Fluent resolves a message
@@ -26,6 +29,9 @@
 //! `{ another-message }` for something its locale never translated would render
 //! the reference's error text and never consult a fallback bundle. Merging makes
 //! the guarantee true by construction; see [`bundle_for`].
+//!
+//! **Figures, dates, relative times and lists go through [`fmt`]**, never
+//! `format!`: how a number is grouped or a day is written is the locale's.
 //!
 //! **The active locale is a gpui [`Global`]** (per `STATE.md`), installed by
 //! [`install`] and pointed at the user's real preference by [`wire_config`].
@@ -46,6 +52,8 @@ use gpui::{App, Entity, Global, SharedString};
 use crate::stores::ConfigStore;
 
 include!(concat!(env!("OUT_DIR"), "/i18n_generated.rs"));
+
+pub mod fmt;
 
 /// One argument of a localized message. Aliased so call sites and the generated
 /// accessors never name the Fluent types directly.

@@ -873,8 +873,11 @@ impl OnboardingView {
         }
         match &outcome {
             Some(Ok(available)) => {
-                let line =
-                    msg::onboarding_verified_balance(cx, *available, format_credits(*available));
+                let line = msg::onboarding_verified_balance(
+                    cx,
+                    *available,
+                    format_credits(cx, *available),
+                );
                 out.push(
                     div()
                         .id("onboarding-verified")

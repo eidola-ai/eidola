@@ -51,6 +51,7 @@ fn omission_warning(
         for claim in &att.unaffirmed {
             let title = msg::updates_unaffirmed(cx, omission_signer(&att.fingerprint_hex));
             warnings.push(format!(
+                // not localized: only the transparency log's name is written here
                 "{title}\n{} · Rekor #{}\n{}\n\n{}",
                 claim.claim_id,
                 att.rekor_log_index,

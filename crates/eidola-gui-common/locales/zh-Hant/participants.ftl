@@ -12,6 +12,15 @@ participants-router-off = 無
 
 participants-model-updated = 模型已更新：{ $tag } 現在指向更新的權重。
 participants-model-updated-local = 模型已更新：{ $tag } 與此代理上次回答時使用的檔案不同。
+participants-model-newer = { $tag } 已有更新的權重可用。此代理仍使用它所固定的權重。
+participants-model-retiring = 這些權重將在 { $date } 之後停用。
+participants-model-retiring-past = 這些權重原定於 { $date } 停用。請選擇其他模型。
+participants-model-retired = 這些權重已停用。請選擇其他模型。
+participants-model-weights = 權重 { $hash }，來自 { $source }
+participants-model-verify = 自行查驗這些權重：{ $url }
+participants-model-pinned = { $model }，固定到 { $hash }
+participants-model-switch-newer = 切換到更新的權重
+participants-model-switch-newer-for = 將 { $name } 切換到更新的權重
 participants-model-dismiss-update = 忽略
 participants-model-dismiss-update-for = 忽略 { $name } 的模型更新
 participants-model-unavailable = { $model }（上次檢查時無法使用）

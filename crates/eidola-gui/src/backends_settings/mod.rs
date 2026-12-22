@@ -256,11 +256,13 @@ impl BackendsSettingsView {
         let root_ca_state = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(4, 16)
+                // not localized: PEM armor
                 .placeholder("-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----")
         });
         let intermediate_ca_state = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(4, 16)
+                // not localized: PEM armor
                 .placeholder("-----BEGIN CERTIFICATE-----\n…\n-----END CERTIFICATE-----")
         });
         let token_state = cx.new(|cx| InputState::new(window, cx).masked(true));

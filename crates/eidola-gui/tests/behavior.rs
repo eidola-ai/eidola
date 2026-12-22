@@ -8571,7 +8571,7 @@ fn onboarding_says_what_happened_in_the_readers_language(cx: &mut TestAppContext
     cx.update(|cx| eidola_gui::i18n::apply("fr", cx));
     assert_eq!(
         view.read_with(cx, |v, cx| v.verify_message_for_test(cx)),
-        Some("Ce compte est valide et dispose d'un solde de 1,250 crédits.".into()),
+        Some("Ce compte est valide et dispose d'un solde de 1\u{a0}250 crédits.".into()),
         "the balance already on screen follows the locale too"
     );
 

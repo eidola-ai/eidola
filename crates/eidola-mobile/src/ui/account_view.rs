@@ -29,7 +29,7 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, Icon};
 use gpui_kit_assets::IconName;
 
-use super::i18n::msg;
+use super::i18n::{fmt, msg};
 use super::loadable::Loadable;
 use super::nav::{Dest, NavEvent};
 use super::now_ms;
@@ -40,21 +40,9 @@ use super::widgets::{
 };
 use super::{GUTTER, TOUCH};
 
-/// Credits grouped for reading ("1,250"), as the desktop app writes them.
-pub fn format_credits(credits: i64) -> String {
-    let raw = credits.unsigned_abs().to_string();
-    let mut out = String::with_capacity(raw.len() + raw.len() / 3 + 1);
-    if credits < 0 {
-        out.push('-');
-    }
-    let offset = raw.len() % 3;
-    for (i, ch) in raw.chars().enumerate() {
-        if i > 0 && (i + 3 - offset).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
+/// Credits grouped for reading, as the reader's language groups them ("1,250").
+pub fn format_credits(cx: &App, credits: i64) -> String {
+    fmt::number(cx, credits)
 }
 
 /// How far ahead a moment is, in the desktop's coarse buckets.
@@ -255,7 +243,7 @@ impl AccountView {
                 let Some(value) = balances.value() else {
                     return col;
                 };
-                let credits = format_credits(value.available);
+                let credits = format_credits(cx, value.available);
                 col = col.child(value_row(
                     "account/balance",
                     msg::account_balance(cx),
@@ -269,10 +257,10 @@ impl AccountView {
                         Some(when) => msg::account_pool_expiring(
                             cx,
                             pool.amount,
-                            format_credits(pool.amount),
+                            format_credits(cx, pool.amount),
                             when.to_string(),
                         ),
-                        None => msg::account_pool(cx, pool.amount, format_credits(pool.amount)),
+                        None => msg::account_pool(cx, pool.amount, format_credits(cx, pool.amount)),
                     };
                     col = col.child(
                         div()
@@ -615,11 +603,11 @@ fn wallet_row(ix: usize, cred: &CredentialLifecycleInfo, cx: &App) -> impl IntoE
             theme.muted_foreground,
         ),
         "spending" => (
-            msg::wallet_spending(cx, held, format_credits(held)),
+            msg::wallet_spending(cx, held, format_credits(cx, held)),
             theme.warning,
         ),
         "spent" => (
-            msg::wallet_spent(cx, held, format_credits(held)),
+            msg::wallet_spent(cx, held, format_credits(cx, held)),
             theme.muted_foreground,
         ),
         "expired" => (msg::wallet_expired(cx), theme.muted_foreground),
@@ -629,7 +617,7 @@ fn wallet_row(ix: usize, cred: &CredentialLifecycleInfo, cx: &App) -> impl IntoE
         ),
     };
     let nonce: String = cred.nonce.chars().take(16).collect();
-    let credits = msg::account_credits(cx, cred.credits, format_credits(cred.credits));
+    let credits = msg::account_credits(cx, cred.credits, format_credits(cx, cred.credits));
     div()
         .id(("wallet-row", ix))
         .probe(
@@ -742,15 +730,6 @@ impl Render for WalletView {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn credits_group_as_on_the_desktop() {
-        assert_eq!(format_credits(0), "0");
-        assert_eq!(format_credits(999), "999");
-        assert_eq!(format_credits(1_000), "1,000");
-        assert_eq!(format_credits(5_000_000), "5,000,000");
-        assert_eq!(format_credits(-12_345), "-12,345");
-    }
 
     #[test]
     fn expiry_buckets_as_on_the_desktop() {

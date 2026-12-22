@@ -344,121 +344,30 @@ fn a_locale_we_do_not_ship_leaves_the_active_one_alone(cx: &mut TestAppContext) 
 
 /// Every message the codegen generated an accessor for formats in every shipped
 /// locale — the runtime half of the build-time contract, and what catches a
-/// translation whose pattern is well-formed but unresolvable.
+/// translation whose pattern is well-formed but unresolvable. The arguments come
+/// from the generated `MESSAGE_VARS`, so a new message is covered as it stands.
 #[gpui::test]
 fn every_message_formats_in_every_shipped_locale(cx: &mut TestAppContext) {
     cx.update(|cx| {
         i18n::install(cx);
         for tag in i18n::available_locales() {
             i18n::apply(tag, cx);
-            for id in i18n::MESSAGE_IDS {
-                let mut args = i18n::Args::new();
-                // **Every variable any message reads, in one bag.** Passing an
-                // argument a message does not read is harmless in Fluent; a
-                // *missing* one is what shows up as an unresolved placeable in
-                // the output — so a new variable joins this list or the message
-                // fails here rather than on a reader's screen.
-                args.set("version", "0.0.0");
-                args.set("versions", "0.0.1, 0.0.2");
-                args.set("model", "Gemma 4 27B");
-                args.set("depth", 4);
-                args.set("limit", 4);
-                args.set("reason", "upstream");
-                args.set("byline", "Sofia");
-                args.set("snippet", "the opening of what it says");
-                args.set("space", "Tides and the moon");
-                args.set("label", "Sofia, in another space");
-                args.set("parent", "Tides and the moon");
-                args.set("n", 2);
-                args.set("index", 1);
-                args.set("total", 3);
-                args.set("name", "Privacy Policy");
-                args.set("credits", "1,250");
-                // A plural selector reads this as a number, so it is one — a
-                // string here would select `*[other]` in every locale and the
-                // `[one]` variants would never be exercised at all.
-                args.set("count", 1);
-                args.set("unlinkability", "https://example.invalid/unlinkability");
-                args.set("line", "5,000,000 credits, expire one year after purchase");
-                // The upstream's own interval name — selected on, never shown.
-                args.set("interval", "month");
-                args.set("amount", "10.00 USD");
-                args.set("description", "the seller's own words");
-                args.set("address", "127.0.0.1:11437");
-                args.set("backend", "Eidola");
-                args.set("value", "my-laptop.local");
-                args.set("subject", "Address");
-                args.set("message", "The proxy needs a port.");
-                args.set("tag", "mimo-v2.6-flash");
-                args.set("date", "2027-06-01");
-                args.set("hash", "a13d92b1d4bd…");
-                args.set("source", "example/fixture@4444444");
-                args.set("url", "https://www.eidola.ai/docs/model-identity/");
-                args.set("choice", "Auto");
-                args.set("percent", "100%");
-                args.set("dir", "/usr/local/bin");
-                args.set(
-                    "target",
-                    "/Applications/Eidola.app/Contents/MacOS/eidola-cli",
-                );
-                args.set(
-                    "path",
-                    "/home/reader/.config/eidola/account-recovery-1.toml",
-                );
-                // The network pane's: tokens a message selects on (`$kind`,
-                // `$transport`, `$route`, `$refusal`, `$credentials`, `$unit` —
-                // a value no variant names selects the default, which is
-                // what a token this build does not know must do) and the
-                // phrases and figures worded into them.
-                args.set("via", "Tor");
-                args.set("transport", "tor");
-                args.set("route", "socks5h");
-                args.set("how", "over Tor");
-                args.set("kind", "starting");
-                args.set("progress", 40);
-                args.set("why", "Tor was still starting");
-                args.set("proxy", "se-sto-wg-socks5-001.relays.mullvad.net:1080");
-                args.set("max", "4294967294");
-                args.set("code", 5);
-                args.set("refusal", "not-https");
-                args.set("credentials", "set");
-                args.set("username", "reader");
-                args.set("unit", "minutes");
-                // The Backends pane's: counts a selector reads as numbers, and
-                // the sizes, hashes, paths and lists worded into its lines.
-                args.set("loaded", 1);
-                args.set("list", "base URL, trusted measurements");
-                args.set("summary", "112233…667788 · aabbcc…778899");
-                args.set("pin", "https://eidola.example/v1");
-                args.set("chord", "⇧⌘L");
-                args.set("received", "1.80 GB");
-                args.set("hashed", "1.80 GB");
-                args.set("port", "51432");
-                args.set("place", "/Users/reader/models/phi-4-mini-Q4_K_M.gguf");
-                args.set("found", "sha256:9e1d0c3b7a2f…");
-                args.set("accepted", "sha256:4f2b9c0e1d7a…");
-                args.set("models", "qwen3-8b, llama3:latest");
-                args.set("error", "permission denied");
-                args.set("row", "Base URL");
-                args.set("status", "Built-in pin");
-                // An added gateway's holdings, as a clause.
-                args.set("holdings", "an account, 1,250 credits");
-                // A direct engine's: the GPUs a measurement attests, a number
-                // a selector reads.
-                args.set("gpus", 1);
-                let formatted = i18n::format(cx, id, Some(&args));
-                assert!(
-                    !formatted.is_empty() && !formatted.contains('{'),
-                    "`{id}` did not resolve in `{tag}`: {formatted:?}"
-                );
-                // The pre-gpui twin resolves the same message in the same
-                // locale — the surfaces that have no `cx` are not a second,
-                // weaker path (`msg_in`, `i18n::format_in`).
-                let explicit = i18n::format_in(tag, id, Some(&args));
-                assert_eq!(
-                    explicit, formatted,
-                    "`{id}` differs between the `App` and explicit-locale paths in `{tag}`"
-                );
+            for (id, vars) in i18n::MESSAGE_VARS {
+                for args in eidola_i18n::runtime::sample_args(vars) {
+                    let formatted = i18n::format(cx, id, Some(&args));
+                    assert!(
+                        !formatted.is_empty() && !formatted.contains('{'),
+                        "`{id}` did not resolve in `{tag}`: {formatted:?}"
+                    );
+                    // The pre-gpui twin resolves the same message in the same
+                    // locale — the surfaces that have no `cx` are not a second,
+                    // weaker path (`msg_in`, `i18n::format_in`).
+                    let explicit = i18n::format_in(tag, id, Some(&args));
+                    assert_eq!(
+                        explicit, formatted,
+                        "`{id}` differs between the `App` and explicit-locale paths in `{tag}`"
+                    );
+                }
             }
         }
     });
@@ -615,6 +524,48 @@ fn a_missing_translation_is_not_a_build_error() {
     let en = parse("en", "hello = Hello\ngoodbye = Goodbye\n");
     let fr = parse("fr", "hello = Bonjour\n");
     codegen::check_translation(&en, &fr).expect("a partial translation is allowed");
+}
+
+/// **Every message is translated into every locale**, unless its English comment
+/// says with a reason that it reads the same in all of them.
+#[test]
+fn every_message_is_translated_or_marked_as_deliberately_not() {
+    assert!(
+        i18n::MISSING_TRANSLATIONS.is_empty(),
+        "these messages render in English in these locales. Translate them, or put \
+         `# untranslated: <reason>` in the message's comment in `locales/en/`: {:#?}",
+        i18n::MISSING_TRANSLATIONS
+    );
+}
+
+#[test]
+fn a_missing_translation_is_reported_unless_the_source_marks_it() {
+    let en = parse(
+        "en",
+        "# The wordmark.\n# untranslated: a name\nbrand = Eidola\n\
+         # untranslated: speaks for a message, so not for `hello` below\n\n\
+         hello = Hello\nbye = Bye { $name }\n",
+    );
+    assert_eq!(
+        en.message("brand").unwrap().untranslated.as_deref(),
+        Some("a name")
+    );
+    let fr = parse("fr", "bye = Au revoir { $name }\n");
+    assert_eq!(codegen::missing_translations(&en, &fr), ["hello"]);
+
+    let generated = codegen::generate(&en, &[en.clone(), fr]).expect("should generate");
+    assert!(generated.contains("(\"fr\", \"hello\"),"), "{generated}");
+    assert!(!generated.contains("(\"fr\", \"brand\")"), "{generated}");
+    assert!(generated.contains("(\"bye\", &[\"name\"]),"), "{generated}");
+
+    // Translated and marked untranslatable: one of the two is wrong.
+    let es = parse("es", "brand = Éidola\n");
+    let err = codegen::check_translation(&en, &es).expect_err("should refuse");
+    assert!(err.contains("brand") && err.contains("a name"), "{err}");
+
+    let err = codegen::parse_locale("en", "# untranslated:\nbrand = Eidola\n")
+        .expect_err("a marker needs a reason");
+    assert!(err.contains("reason"), "{err}");
 }
 
 #[test]

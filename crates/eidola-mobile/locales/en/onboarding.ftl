@@ -97,8 +97,10 @@ onboarding-link-external = { $label } ↗
 # The two published policies, linked when the server names no documents of its
 # own. Their titles do not translate; these exist so the link rows and the
 # consent sentence read one name from one place.
+# untranslated: a published document's title, the same in every language
 onboarding-link-terms-of-service = { -fixed-terms-of-service }
 
+# untranslated: a published document's title, the same in every language
 onboarding-link-privacy-policy = { -fixed-privacy-policy }
 
 # A required document's link label: its published name plus the version
@@ -119,7 +121,7 @@ onboarding-account-id = Account ID
 onboarding-account-secret = Account Secret
 
 # The id field's placeholder: the *shape* of an account id, not words.
-# TRANSLATORS: leave this exactly as it is.
+# untranslated: the shape of an id, not words
 onboarding-account-id-placeholder = 00000000-0000-0000-0000-…
 
 onboarding-account-secret-placeholder = account secret

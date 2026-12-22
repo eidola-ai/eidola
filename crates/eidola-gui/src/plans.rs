@@ -88,11 +88,12 @@ impl PlanLabels {
     ///
     /// `credits` is grouped for reading and the raw count rides beside it so
     /// the noun and its verb can agree — the balance readout's shape. The
-    /// **grouping itself stays a comma** (see [`format_credits`]): locale-aware
-    /// number formatting is a decision above this batch, and guessing at it
-    /// here would be a second answer to it.
+    /// figure is grouped in the same voice as the words around it.
     fn credits(&self, credits: i64, recurring: bool, cx: &App) -> SharedString {
-        let amount = format_credits(credits);
+        let amount = match self.voice {
+            Voice::Active => format_credits(cx, credits),
+            Voice::Fixed(tag) => crate::i18n::fmt::rules::number(tag, credits),
+        };
         match (self.voice, recurring) {
             (Voice::Active, true) => crate::i18n::msg::plans_credits_recurring(cx, credits, amount),
             (Voice::Active, false) => crate::i18n::msg::plans_credits_one_time(cx, credits, amount),
@@ -108,10 +109,10 @@ impl PlanLabels {
     /// A price's own line: what it costs, and how often.
     ///
     /// **The amount is not re-formatted here** — `amount_display` is the
-    /// upstream's figure already written out, and how a locale groups digits
-    /// and places its currency symbol is the same deferred decision
-    /// [`format_credits`] names. What *is* localized is the words around it: the
-    /// cadence, and the one case that is a word rather than a number.
+    /// upstream's figure already written out, and the price a reader is charged
+    /// is quoted as the seller states it. What *is* localized is the words
+    /// around it: the cadence, and the one case that is a word rather than a
+    /// number.
     fn price(&self, price: &PriceInfo, cx: &App) -> SharedString {
         if price.amount.is_none() {
             return match self.voice {
@@ -254,34 +255,15 @@ pub fn plan_rows(
     list.child(div().w_full().h(px(1.)).bg(theme.border))
 }
 
-/// Format a credit amount with thousands separators (credits are micro-USD
-/// denominated, so the magnitudes are large).
-///
-/// **The separator is a comma in every locale, deliberately.** Which grouping
-/// and decimal marks a locale wants is one question with one answer for the
-/// whole app — it reaches `format_credits`, the Record's byte sizes, the
-/// relative-time helpers and the clock — and it is a decision reserved to the
-/// maintainer (nothing registers a Fluent `NUMBER`, and ICU4X's decimal crate
-/// is not in the graph). Guessing at it here would be a second answer.
-pub fn format_credits(credits: i64) -> String {
-    let raw = credits.abs().to_string();
-    let mut out = String::with_capacity(raw.len() + raw.len() / 3 + 1);
-    if credits < 0 {
-        out.push('-');
-    }
-    let offset = raw.len() % 3;
-    for (i, ch) in raw.chars().enumerate() {
-        if i > 0 && (i + 3 - offset).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
+/// A credit amount grouped as the reader's language groups it (credits are
+/// micro-USD denominated, so the magnitudes are large).
+pub fn format_credits(cx: &App, credits: i64) -> String {
+    crate::i18n::fmt::number(cx, credits)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{format_credits, offered_plans};
+    use super::offered_plans;
     use eidola_app_core::{PriceAmount, PriceCadence, PriceInfo};
 
     fn price(id: &str, cadence: PriceCadence) -> PriceInfo {
@@ -329,14 +311,5 @@ mod tests {
         let offered = offered_plans(&prices, true);
         assert_eq!(offered.len(), 1);
         assert_eq!(offered[0].id, "topup");
-    }
-
-    #[test]
-    fn format_credits_separators() {
-        assert_eq!(format_credits(0), "0");
-        assert_eq!(format_credits(999), "999");
-        assert_eq!(format_credits(1_000), "1,000");
-        assert_eq!(format_credits(5_000_000), "5,000,000");
-        assert_eq!(format_credits(-12_345), "-12,345");
     }
 }
