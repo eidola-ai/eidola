@@ -704,6 +704,108 @@ fn a_formula_is_read_as_its_source_and_not_edited_in_part(cx: &mut TestAppContex
     assert_eq!(field.markdown(cx), "first\n\nso $x^2$ ends");
 }
 
+#[gpui::test]
+fn a_tables_cells_are_told_apart(cx: &mut TestAppContext) {
+    let table = "| a |  | c |\n| --- | --- | --- |\n| d | e |  |\n\nend";
+    let field = Field::open(cx, table, table.len());
+    assert_eq!(field.value(cx), "a\t\tc\nd\te\t\nend");
+    for (asked, source) in [
+        ("a\tX\tc\nd\te\t\nend", table.replace("|  | c", "| X | c")),
+        ("a\t\tc\nd\te\tX\nend", table.replace("e |  |", "e | X |")),
+        ("a\t\tXc\nd\te\t\nend", table.replace("| c |", "| Xc |")),
+        // The bars between cells are not the reader's to delete.
+        ("a\tc\nd\te\t\nend", table.to_owned()),
+        ("a\t\tcd\te\t\nend", table.to_owned()),
+        ("a\t\tc\nd\te\tend", table.to_owned()),
+        // The whole of it is.
+        ("end", "end".to_owned()),
+        ("\nend", "end".to_owned()),
+        ("", String::new()),
+    ] {
+        field.reset(cx, table);
+        field.set_value(cx, asked);
+        assert_eq!(
+            field.markdown(cx).trim_start(),
+            source.trim_start(),
+            "{asked:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn replacing_what_a_line_draws_keeps_the_lines_own_marker(cx: &mut TestAppContext) {
+    for (source, asked, expected) in [
+        ("- ![alt](a.png)\n\nend", "• new\nend", "- new\n\nend"),
+        ("- - ![alt](a.png)\n\nend", "• • new\nend", "- - new\n\nend"),
+        ("> ![alt](a.png)\n\nend", "new\nend", "> new\n\nend"),
+        ("> $$x$$\n\nend", "new\nend", "> new\n\nend"),
+    ] {
+        let field = Field::open(cx, source, source.len());
+        field.set_value(cx, asked);
+        assert_eq!(field.markdown(cx), expected);
+    }
+}
+
+#[gpui::test]
+fn a_value_with_other_line_endings_is_compared_as_it_is_written(cx: &mut TestAppContext) {
+    let source = "foo\n\n**bar**\n\n**baz**";
+    let field = Field::open(cx, source, 0);
+    field.set_value(cx, "foo\r\nbar\r\nbaz");
+    assert_eq!(field.markdown(cx), source);
+    field.set_value(cx, "foo!\r\nbar\r\nbaz");
+    assert_eq!(field.markdown(cx), source.replace("foo", "foo!"));
+}
+
+#[gpui::test]
+fn a_line_put_in_the_value_is_a_line_of_its_own(cx: &mut TestAppContext) {
+    let field = Field::open(cx, "a **b**\n\nc", 0);
+    field.set_value(cx, "a b\nmore\nlines\nc");
+    assert_eq!(field.markdown(cx), "a **b**\n\nmore\n\nlines\n\nc");
+    assert_eq!(field.value(cx), "a b\nmore\nlines\nc");
+}
+
+#[gpui::test]
+fn an_embed_in_a_field_reads_as_it_is_drawn(cx: &mut TestAppContext) {
+    let mut state = EditorState::with_markdown("{{ embed 1 }}\n\nend");
+    state.selection = Selection::Cursor(15);
+    let embed = "> [!NOTE]\n> careful\n\n$$\nx^2\n$$\n\n![a cat](c.png)";
+    state.embeds = EmbedMap::new([(1, embed.to_owned())]);
+    let (window, editor) = open(cx, state, |harness| {
+        harness.titles.note = "Remarque".into();
+    });
+    let field = Field { window, editor };
+    assert_eq!(field.value(cx), "Remarque careful x^2 a cat\nend");
+}
+
+#[gpui::test]
+fn prose_beside_display_math_is_read(cx: &mut TestAppContext) {
+    for (source, expected) in [
+        ("$$x^2$$\nwhere it holds", "x^2 where it holds"),
+        ("Consider:\n$$x^2$$", "Consider: x^2"),
+        ("- $$x^2$$\n  second line", "• x^2 second line"),
+        ("- $$x^2$$\n\n  second line", "• x^2 second line"),
+        ("- $$x^2$$\n- ![cat](a.png)", "• x^2 • cat"),
+    ] {
+        let tree = read(cx, source);
+        let said: Vec<_> = tree.probed("note").walk()[1..]
+            .iter()
+            .flat_map(|node| [node.label.clone(), node.value.clone()])
+            .flatten()
+            .flat_map(|said| {
+                said.split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            said.join(" "),
+            expected,
+            "{source:?}:\n{:#?}",
+            outline(tree.probed("note"))
+        );
+    }
+}
+
 /// Every construct that hides, replaces or draws over its source, with the
 /// caret at each place in it: the runs are always the whole value, and the
 /// text unchanged is no edit.
@@ -765,4 +867,155 @@ fn the_field_holds_together_wherever_the_caret_is(cx: &mut TestAppContext) {
         "{landed} of {}",
         places.len()
     );
+}
+
+/// What the editor hides or draws, in the forms its own rules leave alone, each
+/// with what a caret elsewhere cannot see.
+const CORPUS: &[&str] = &[
+    "plain words, then a **bold** one and *it*.\n\nend",
+    "**all of it**\n\n***both*** ~~gone~~ `co*de` [a **link**](https://a.example)\n\nend",
+    "# A *head*\n\n## Another\n\nafter it\n\nend",
+    "\\*escaped\\* &amp; &copy; -- \"quoted\" \\\\ it's...\n\nend",
+    "- one\n- two\n  1. **deep**\n     - deeper\n- [x] done\n\nend",
+    "> said\n> \n> > again *so*\n> \n> - in a list\n\nend",
+    "> [!TIP]\n> \n> mind\n\nend",
+    "| a | *b* |  |\n| --- | :-: | --- |\n|  | \u{5f37}\u{8abf} | `x` |\n| \u{1f642} |  |  |\n\nend",
+    "before\n\n| a |\n| --- |\n|  |\n\nend",
+    "so $x^2$ holds, ![a cat](c.png) too\n\n![alone](d.png)\n\nend",
+    "- ![in a list](d.png)\n\n> $$a+b$$\n\n- - $$c$$\n\nend",
+    "$$\nx^2\n+y\n$$\n\n{{ embed 3 }}\n\nend",
+    "```rust\nlet x = 1;\n\n\tx\n```\n\n---\n\nend",
+    "\u{5f3a}\u{8c03}**\u{52a0}\u{7c97}**\u{4e0e}*\u{659c}\u{4f53}*\u{3002}\n\nend",
+    "e\u{301}a\u{308} \u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467} \u{1f1eb}\u{1f1f7} **\u{1f642}** \u{915}\u{94d}\u{937}\n\nend",
+    "a word[^1] here\n\n[^1]: the note\n\nend",
+    "hard  \nbreak <!-- kept --> and <https://a.example>\n\nend",
+];
+
+impl Field {
+    /// Take the markdown back to `source`, the caret at its end.
+    fn reset(&self, cx: &mut TestAppContext, source: &str) {
+        self.editor.update(cx, |editor, cx| {
+            editor.set_value(source, cx);
+            editor.begin_selection_for_test(source.len(), 1, false, cx);
+        });
+    }
+}
+
+fn open_with_embed(cx: &mut TestAppContext, source: &str) -> Field {
+    let mut state = EditorState::with_markdown(source);
+    state.selection = Selection::Cursor(source.len());
+    state.embeds = EmbedMap::new([(3, "an *embedded*\n\nnote".to_owned())]);
+    let (window, editor) = open(cx, state, |_| {});
+    Field { window, editor }
+}
+
+/// The field's own checks run on each of these as it is built: every character
+/// is in source order and on whole characters, and a caret given by place
+/// comes back at that place.
+#[gpui::test]
+fn a_fields_own_value_is_no_edit(cx: &mut TestAppContext) {
+    for source in CORPUS {
+        for source in [source.to_string(), source.replace('\n', "\r\n")] {
+            let field = open_with_embed(cx, &source);
+            for caret in (0..=source.len()).filter(|&at| source.is_char_boundary(at)) {
+                field.editor.update(cx, |editor, cx| {
+                    editor.begin_selection_for_test(caret, 1, false, cx)
+                });
+                // The editor's own rules may have reworked it as the caret moved.
+                let source = field.markdown(cx);
+                let value = field.value(cx);
+                assert!(!value.contains('\r'), "{value:?}");
+                field.set_value(cx, &value);
+                field.set_value(cx, &value.replace('\n', "\r\n"));
+                assert_eq!(field.markdown(cx), source, "caret at {caret}");
+            }
+        }
+    }
+}
+
+/// Replacing one character replaces it in the source and touches nothing
+/// else, or is refused.
+#[gpui::test]
+fn replacing_a_character_changes_only_its_source(cx: &mut TestAppContext) {
+    for source in CORPUS {
+        let field = open_with_embed(cx, source);
+        let value = field.value(cx);
+        let mut landed = 0;
+        for (at, old) in value.char_indices().filter(|(_, c)| !c.is_whitespace()) {
+            let mut asked = value.clone();
+            asked.replace_range(at..at + old.len_utf8(), "z");
+            field.reset(cx, source);
+            field.set_value(cx, &asked);
+            let now = field.markdown(cx);
+            if now == *source {
+                continue;
+            }
+            landed += 1;
+            let same = (source.chars().zip(now.chars())).take_while(|(a, b)| a == b);
+            let same: usize = same.map(|(c, _)| c.len_utf8()).sum();
+            let rest = &now[same..];
+            let rest = rest.strip_prefix('z').unwrap_or_else(|| {
+                panic!("{old:?} at {at} of {value:?}: {source:?} became {now:?}")
+            });
+            let gone = source[same..].strip_suffix(rest);
+            assert!(
+                gone.is_some_and(|gone| gone.chars().count() <= 8 && !gone.contains(['\n', '|'])),
+                "{old:?} at {at} of {value:?}: {source:?} became {now:?}"
+            );
+        }
+        assert!(landed > 2, "{landed} of {value:?}");
+    }
+}
+
+/// What is read, but for the space and the markers that lay it out: a marker
+/// cannot stand within a line.
+fn words(value: &str) -> String {
+    let laid_out = value
+        .replace("[x]", "")
+        .replace("1.", "")
+        .replace("[^1]:", "¹");
+    let straight = laid_out.replace(['\u{201c}', '\u{201d}'], "\"");
+    straight.replace(|c: char| c.is_whitespace() || "•☑☐-".contains(c), "")
+}
+
+/// Deleting a stretch, or writing over it, reads back as asked or is refused.
+#[gpui::test]
+fn deleting_a_stretch_leaves_no_loose_delimiters(cx: &mut TestAppContext) {
+    let mut wrong = Vec::new();
+    let (mut asks, mut landed) = (0, 0);
+    for source in CORPUS {
+        let field = open_with_embed(cx, source);
+        let value = field.value(cx);
+        let places: Vec<usize> = (value.char_indices().map(|(at, _)| at))
+            .chain([value.len()])
+            .collect();
+        for (i, &from) in places.iter().enumerate() {
+            for &to in places[i + 1..].iter().take(3) {
+                for with in ["", "zz"] {
+                    let mut asked = value.clone();
+                    asked.replace_range(from..to, with);
+                    field.reset(cx, source);
+                    field.set_value(cx, &asked);
+                    let now = field.markdown(cx);
+                    asks += 1;
+                    if now == *source {
+                        continue;
+                    }
+                    landed += 1;
+                    // Read with the caret where it was, showing no delimiters.
+                    field.reset(cx, &now);
+                    let read = field.value(cx);
+                    // An image given as its source may become a link.
+                    let image = asked.contains("](") || read.contains("](");
+                    if !image && words(&read) != words(&asked) {
+                        wrong.push(format!(
+                            "{source:?} -> {now:?}\n  asked {asked:?}\n  reads {read:?}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    assert!(landed * 2 > asks, "{landed} of {asks}");
 }

@@ -96,7 +96,7 @@ fn inlines<'a>(nodes: &'a [SyntaxNode], out: &mut Vec<Inline<'a>>) {
 }
 
 /// Whether a node is part of a run of text rather than a block.
-fn is_inline(kind: &NodeKind) -> bool {
+pub(super) fn is_inline(kind: &NodeKind) -> bool {
     match kind {
         NodeKind::Strong { .. }
         | NodeKind::Emphasis { .. }
@@ -252,6 +252,7 @@ impl Outline<'_> {
     fn leaf(&self, range: Range<usize>, children: &[SyntaxNode]) -> Option<Leaf> {
         let mut found = Vec::new();
         inlines(children, &mut found);
+        found.retain(|inline| range.contains(&inline.range().start));
         let mut found = found.iter().peekable();
         let mut leaf = Leaf {
             text: String::new(),
@@ -339,26 +340,43 @@ impl Outline<'_> {
         )
     }
 
-    fn paragraph(&self, range: Range<usize>, children: &[SyntaxNode]) -> Option<Part> {
-        // Some blocks are drawn rather than set as text.
-        if let Some(block) = self.shown(&range).first() {
-            let bounds = Some(block.bounds);
-            match &block.block.kind {
-                BlockKind::DisplayMath { content_range, .. } => {
-                    let latex = crate::element::sanitize_latex(
-                        &self.source[content_range.clone()],
-                        &block.block.containers,
-                    );
-                    return Some(Part::labelled(Role::Math, latex.trim()).at(bounds, self.scale));
-                }
-                BlockKind::Image { alt_range, .. } => {
-                    return Some(self.image(alt_range).at(bounds, self.scale));
-                }
-                BlockKind::Embed { ordinal } => {
-                    return Some(self.embed(*ordinal, block.bounds));
-                }
-                _ => {}
+    /// A paragraph, and whatever in it is drawn rather than set as text.
+    fn paragraph(&self, range: Range<usize>, children: &[SyntaxNode]) -> Vec<Part> {
+        let mut parts = Vec::new();
+        let mut at = range.start;
+        for block in self.shown(&range) {
+            let Some(drawn) = self.drawn(block) else {
+                continue;
+            };
+            parts.extend(self.prose(at..block.block.source_range.start, children));
+            parts.push(drawn);
+            at = block.block.source_range.end;
+        }
+        parts.extend(self.prose(at..range.end, children));
+        parts
+    }
+
+    fn drawn(&self, block: &Block) -> Option<Part> {
+        let bounds = Some(block.bounds);
+        match &block.block.kind {
+            BlockKind::DisplayMath { content_range, .. } => {
+                let latex = crate::element::sanitize_latex(
+                    &self.source[content_range.clone()],
+                    &block.block.containers,
+                );
+                Some(Part::labelled(Role::Math, latex.trim()).at(bounds, self.scale))
             }
+            BlockKind::Image { alt_range, .. } => {
+                Some(self.image(alt_range).at(bounds, self.scale))
+            }
+            BlockKind::Embed { ordinal } => Some(self.embed(*ordinal, block.bounds)),
+            _ => None,
+        }
+    }
+
+    fn prose(&self, range: Range<usize>, children: &[SyntaxNode]) -> Option<Part> {
+        if range.is_empty() {
+            return None;
         }
         let mut leaf = self.leaf(range, children)?;
         // One piece of text is a node already.
@@ -527,7 +545,7 @@ impl Outline<'_> {
         let block = self.shown(&node.range).first()?;
         if !matches!(block.block.kind, BlockKind::Table { .. }) {
             // A table inside a quote or a list shows as its source.
-            return self.paragraph(node.range.clone(), &[]);
+            return self.prose(node.range.clone(), &[]);
         }
         let mut headers: Vec<String> = Vec::new();
         let mut rows = Vec::with_capacity(node.children.len());

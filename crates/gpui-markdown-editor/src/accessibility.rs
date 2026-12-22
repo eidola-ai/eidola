@@ -287,7 +287,13 @@ impl Document {
         let parts = match self.field {
             None => outline.document(&self.tree),
             Some((selection, downstream)) => {
-                let mut text = FieldText::new(&self.source, &blocks, &self.embeds, &self.words);
+                let mut text = FieldText::new(
+                    &self.source,
+                    &blocks,
+                    &self.embeds,
+                    &self.words,
+                    &self.style,
+                );
                 text.describe(selection, downstream, self.scale, builder);
                 *self.frame.text.borrow_mut() = Some(text);
                 outline.links_and_images(&self.tree)

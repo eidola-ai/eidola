@@ -2379,7 +2379,8 @@ impl MarkdownEditorState {
                 self.replace_selection(text, cx);
             }
             (Action::SetValue, Some(ActionData::Value(value))) => {
-                let Some(edit) = described.and_then(|text| text.replacement(value)) else {
+                let value = normalize_line_endings(value);
+                let Some(edit) = described.and_then(|text| text.replacement(&value)) else {
                     return;
                 };
                 self.dispatch(
@@ -2392,13 +2393,13 @@ impl MarkdownEditorState {
         }
     }
 
-    /// Put `text` where the selection is: typed, or pasted if it has lines.
+    /// Put `text` where the selection is: typed, or pasted if it has lines, each
+    /// of which stays a line of its own.
     fn replace_selection(&mut self, text: &str, cx: &mut Context<Self>) {
-        let text = &*text.replace("\r\n", "\n").replace('\r', "\n");
+        let text = &*normalize_line_endings(text);
         let event = if text.contains('\n') {
-            EditorEvent::Paste {
+            EditorEvent::PastePlain {
                 text: text.to_owned(),
-                internal: false,
             }
         } else if !text.is_empty() {
             EditorEvent::InsertText(text.to_owned())

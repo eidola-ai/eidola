@@ -12,11 +12,14 @@ use gpui::accesskit::{ActionData, Node, NodeId, Role, TextDirection, TextPositio
 use gpui::{A11ySubtreeBuilder, Bounds, Pixels, point, px, size};
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::outline::is_inline;
 use super::{AccessibilityWords, Block, Shown, rect};
 use crate::element::{BlockIndex, LaidOutLine, LineGlyphs, MATH_PAD_CHAR};
 use crate::embed::EmbedMap;
 use crate::render_spec::{BlockKind, Container, RenderBlock};
 use crate::state::{EditorState, Selection};
+use crate::style::MarkdownStyle;
+use crate::syntax::{NodeKind, SyntaxNode};
 
 /// AccessKit counts characters and word starts within a run in bytes.
 const MAX_RUN: usize = u8::MAX as usize;
@@ -31,6 +34,9 @@ struct Character {
     /// From the start of its row.
     x: Pixels,
     width: Pixels,
+    /// Whether it stands between two lines or cells, for what divides them in
+    /// the source.
+    separates: bool,
 }
 
 /// Characters side by side on one row.
@@ -41,6 +47,33 @@ struct Run {
     continues: bool,
     /// Whether its row is a line's second or later.
     wrapped: bool,
+}
+
+/// A construct whose delimiters the reader does not see.
+#[derive(Clone)]
+struct Construct {
+    /// All of it.
+    outer: Range<usize>,
+    /// What of it is shown.
+    inner: Range<usize>,
+    /// The parts of `inner` an edit may be made within: all of it, or one of a
+    /// table's cells.
+    parts: Vec<Range<usize>>,
+    /// Whether it goes with its text when that is deleted.
+    inline: bool,
+    shape: Shape,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    Strong,
+    Emphasis,
+    Strikethrough,
+    InlineCode,
+    CodeBlock,
+    Link,
+    Table,
+    Note,
 }
 
 /// An edit to the source.
@@ -56,6 +89,9 @@ pub(crate) struct FieldText {
     text: String,
     characters: Vec<Character>,
     runs: Vec<Run>,
+    tables: Vec<Construct>,
+    /// The characters of each block that is only itself on lines of its own.
+    alone: Vec<Range<usize>>,
     /// The runs' nodes, once described.
     nodes: Vec<NodeId>,
 }
@@ -66,20 +102,26 @@ impl FieldText {
         blocks: &[Block],
         embeds: &EmbedMap,
         words: &AccessibilityWords,
+        style: &MarkdownStyle,
     ) -> Self {
         let mut field = Self {
             source: source.clone(),
             text: String::new(),
             characters: Vec::new(),
             runs: Vec::new(),
+            tables: Vec::new(),
+            alone: Vec::new(),
             nodes: Vec::new(),
         };
-        // The line before the one being added, and where it was.
-        let mut before: Option<(usize, usize)> = None;
+        // The line before the one being added, where it was, and where the
+        // cell it is in ends.
+        let mut before: Option<(usize, usize, Option<usize>)> = None;
         for (block_ix, block) in blocks.iter().enumerate() {
             let index = BlockIndex::new(&block.block);
-            let drawn = drawn_block(source, &block.block, embeds, words);
+            let drawn = drawn_block(source, &block.block, embeds, words, style);
             let mut cells = cells(&block.block.kind);
+            field.tables.extend(table(source, &block.block.kind));
+            let mut shown: Option<Range<usize>> = None;
             let lines = block
                 .lines
                 .iter()
@@ -96,43 +138,116 @@ impl FieldText {
                         None => continue,
                     },
                 };
-                if let Some((block_before, line_before)) = before {
+                if let Some((block_before, line_before, cell_end)) = before {
                     let same_row = block_before == block_ix
                         && !source[line_before..start.max(line_before)].contains('\n');
                     match place {
-                        Place::Line => field.end_line("\n", start),
-                        Place::Cell if same_row => field.end_line("\t", start),
-                        Place::Cell => field.end_line("\n", start),
+                        Place::Line => field.end_line("\n", start, cell_end),
+                        Place::Cell if same_row => field.end_line("\t", start, cell_end),
+                        Place::Cell => field.end_line("\n", start, cell_end),
                         Place::WithinCell => {}
                     }
                 }
-                before = Some((block_ix, start));
+                before = Some((block_ix, start, cells.as_ref().map(Cells::end)));
+                let (first, characters) = (field.runs.len(), field.characters.len());
                 field.push_line(line, &block.block, &index, drawn.as_deref());
-                if let (Place::WithinCell, Some(run)) = (place, field.runs.last_mut()) {
-                    run.wrapped = true;
+                if matches!(place, Place::WithinCell) && first > 0 {
+                    field.runs[first].wrapped = true;
                 }
+                field.open_line(characters, &block.block.kind);
+                let start = shown.map_or(characters, |shown| shown.start);
+                shown = Some(start..field.characters.len());
+            }
+            if matches!(
+                block.block.kind,
+                BlockKind::Embed { .. }
+                    | BlockKind::AlertTitle { .. }
+                    | BlockKind::DisplayMath { .. }
+                    | BlockKind::Image { .. }
+                    | BlockKind::ThematicBreak
+            ) {
+                field.alone.extend(shown);
             }
         }
+        #[cfg(debug_assertions)]
+        field.check();
         field
     }
 
-    /// End the last line, with the bytes up to the next one's start.
-    fn end_line(&mut self, separator: &str, next: usize) {
+    /// Every character shows source of its own or shares it, in order, and a
+    /// caret put between two stands between them.
+    #[cfg(debug_assertions)]
+    fn check(&self) {
+        let mut before = 0;
+        for (at, character) in self.characters.iter().enumerate() {
+            let Range { start, end } = character.source;
+            assert!(
+                before <= start && start <= end && self.source.get(start..end).is_some(),
+                "character {at} of {:?} shows {start}..{end}, after {before}, of {:?}",
+                self.text,
+                self.source,
+            );
+            // Cells are told apart, or a caret in one would be in the other.
+            assert!(!character.separates || start < end || self.shown(at..at + 1) == "\n");
+            before = start;
+        }
+        // Two blocks can share a source line, with nothing dividing them.
+        let undivided = |at: usize| {
+            at > 0 && self.characters[at - 1].separates && self.characters[at - 1].source.is_empty()
+        };
+        let places = 0..=self.characters.len();
+        for at in places.filter(|&at| !self.splits(at) && !undivided(at)) {
+            assert_eq!(
+                self.character_at(self.caret(at)),
+                at,
+                "of {:?}, at {} of {:?}",
+                self.text,
+                self.caret(at),
+                self.source,
+            );
+        }
+    }
+
+    /// End the last line, with the bytes up to the next one's start: those past
+    /// its cell's end, if it is in one.
+    fn end_line(&mut self, separator: &str, next: usize, cell_end: Option<usize>) {
         let Some(run) = self.runs.last() else {
             return;
         };
         let at = self.text.len();
         let last = &self.characters[run.characters.clone()].last();
         let x = last.map_or(px(0.), |last| last.x + last.width);
-        let start = self.content_end(next);
+        let start = cell_end.unwrap_or_else(|| self.content_end(next));
         self.text.push_str(separator);
         self.characters.push(Character {
             at,
             source: start..next.max(start),
             x,
             width: px(0.),
+            separates: true,
         });
         self.extend_last_run();
+    }
+
+    /// Give what stands before the line whose first character is `first` the
+    /// quote and heading marks that open it, which go when the lines join.
+    fn open_line(&mut self, first: usize, kind: &BlockKind) {
+        let Some(shown) = self.characters.get(first).map(|c| c.source.start) else {
+            return;
+        };
+        let Some(before) = first.checked_sub(1).map(|at| &mut self.characters[at]) else {
+            return;
+        };
+        let Some(hidden) = self.source.get(before.source.end..shown) else {
+            return;
+        };
+        let mut rest = hidden.trim_start_matches([' ', '\t', '>']);
+        if matches!(kind, BlockKind::Heading { .. }) {
+            rest = rest.trim_start_matches('#').trim_start_matches([' ', '\t']);
+        }
+        if before.separates {
+            before.source.end = shown - rest.len();
+        }
     }
 
     /// Where the last line's own bytes end, before its line break.
@@ -141,7 +256,7 @@ impl FieldText {
         let break_at = self
             .source
             .get(last..next)
-            .and_then(|between| between.find('\n'))
+            .and_then(|between| between.find(['\r', '\n']))
             .map_or(next, |found| last + found);
         break_at.max(last)
     }
@@ -187,7 +302,9 @@ impl FieldText {
             wrapped: false,
         });
 
-        for overlay in &block.marker_overlays {
+        let mut markers: Vec<_> = block.marker_overlays.iter().collect();
+        markers.sort_by_key(|marker| marker.source_range.start);
+        for overlay in markers {
             let Some(Container::ListItem {
                 kind,
                 cursor_inside,
@@ -204,7 +321,7 @@ impl FieldText {
 
         if let Some(drawn) = drawn {
             let width = line.line.width();
-            self.push_standing_for(drawn, &block.source_range, px(0.), width);
+            self.push_standing_for(drawn, &drawn_range(&self.source, block), px(0.), width);
             return;
         }
 
@@ -213,6 +330,10 @@ impl FieldText {
         let mut row_x = px(0.);
         let mut graphemes = text.grapheme_indices(true).peekable();
         while let Some((at, grapheme)) = graphemes.next() {
+            // The rest of a line's end, which its separator stands for.
+            if grapheme == "\r" && graphemes.peek().is_none() {
+                break;
+            }
             while let Some(&(wrap, x)) = glyphs.wraps.get(row)
                 && wrap <= at
             {
@@ -254,9 +375,16 @@ impl FieldText {
                     last + shown.map_or(0, char::len_utf8)
                 }
             };
+            // An escaped character goes with its hidden backslash.
+            let shown = self.characters.last().map_or(0, |last| last.source.end);
+            let escape = start.checked_sub(1).filter(|&at| {
+                at >= line.source_range.start.max(shown)
+                    && self.source.as_bytes()[at] == b'\\'
+                    && index.hidden_end_at(at).is_some()
+            });
             self.push_character(
-                grapheme,
-                start..end,
+                if grapheme == "\r" { " " } else { grapheme },
+                escape.unwrap_or(start)..end,
                 x,
                 (end_x(at + grapheme.len()) - x).max(px(0.)),
             );
@@ -293,6 +421,7 @@ impl FieldText {
             source,
             x,
             width,
+            separates: false,
         });
         self.extend_last_run();
     }
@@ -407,7 +536,11 @@ impl FieldText {
             .min(self.runs.len().checked_sub(1)?);
         // Where a line wraps, a caret stands at the end of one row or the
         // start of the next.
-        if !downstream && self.runs[run].wrapped && self.runs[run].characters.start == character {
+        if !downstream
+            && run > 0
+            && self.runs[run].wrapped
+            && self.runs[run].characters.start == character
+        {
             run -= 1;
         }
         Some(TextPosition {
@@ -482,8 +615,9 @@ impl FieldText {
     }
 
     /// The smallest edit that makes the field read `new`. `None` when it
-    /// already does, or when the change falls inside something drawn from its
-    /// source as a whole (half of a formula has no source to edit).
+    /// already does, or when no edit does so without breaking what the reader
+    /// cannot see: half of a formula has no source to edit, nor has the bar
+    /// between two of a table's cells.
     pub(crate) fn replacement(&self, new: &str) -> Option<Replacement> {
         if new == self.text {
             return None;
@@ -507,20 +641,218 @@ impl FieldText {
             end -= 1;
             new_end -= shown.len();
         }
-        if self.splits(same) || self.splits(end) {
-            return None;
+        let text = &new[kept..new_end];
+        let edit = |range| Replacement {
+            range,
+            text: text.to_owned(),
+        };
+        let all = same == 0 && end == count;
+        if all && text.is_empty() {
+            return Some(edit(0..self.source.len()));
         }
-        let range = if same == end {
-            let caret = self.caret(same);
-            caret..caret
+        let tree = crate::parser::parse(&self.source);
+        let mut constructs = Vec::new();
+        constructs_in(&self.source, &tree, &mut constructs);
+        // A table that is not laid out as one shows its source, and a note's
+        // label is shown in place of its mark.
+        constructs.retain(|construct| {
+            let note = construct.shape == Shape::Note;
+            construct.shape != Shape::Table
+                && (note || self.shown_at(construct.outer.start).is_none())
+        });
+        constructs.extend(self.tables.iter().cloned());
+
+        let ranges = if self.splits(same) || self.splits(end) {
+            Vec::new()
+        } else if same == end {
+            // What cannot be written just inside a delimiter goes outside it.
+            let mut caret = self.caret(same);
+            let mut places = vec![caret..caret];
+            for construct in constructs.iter().rev() {
+                if caret == construct.inner.end {
+                    caret = construct.outer.end;
+                } else if caret == construct.inner.start {
+                    caret = construct.outer.start;
+                }
+                places.push(caret..caret);
+            }
+            places
+        } else if self.parts_a_block(same..end) {
+            Vec::new()
         } else {
             let start = self.starts(same);
-            start..self.ends(end).max(start)
+            let range = start..self.ends(end).max(start);
+            Vec::from_iter(self.whole(range, text.is_empty(), &constructs))
         };
-        Some(Replacement {
-            range,
-            text: new[kept..new_end].to_owned(),
+        ranges
+            .into_iter()
+            .find(|range| self.keeps(range, text, &constructs))
+            // Nothing of what was there is kept.
+            .or(all.then_some(0..self.source.len()))
+            .map(edit)
+    }
+
+    /// Whether taking `characters` puts something else on the line of a block
+    /// that must stand alone.
+    fn parts_a_block(&self, characters: Range<usize>) -> bool {
+        self.alone.iter().any(|block| {
+            let whole =
+                !block.is_empty() && characters.start <= block.start && block.end <= characters.end;
+            let opens = block.start.checked_sub(1);
+            !whole
+                && [opens, Some(block.end)]
+                    .iter()
+                    .flatten()
+                    .any(|at| characters.contains(at))
         })
+    }
+
+    /// Whether every construct `range` does not take is still one, and its
+    /// delimiters still hidden, with `text` in place of `range`.
+    fn keeps(&self, range: &Range<usize>, text: &str, constructs: &[Construct]) -> bool {
+        // A cell is one line, and a tab in one would read as another cell.
+        let in_table = (self.tables.iter())
+            .any(|table| table.outer.start < range.start && range.end < table.outer.end);
+        if in_table && text.contains(['\n', '\t']) {
+            return false;
+        }
+        let edited = [&self.source[..range.start], text, &self.source[range.end..]].concat();
+        let mut now = Vec::new();
+        constructs_in(&edited, &crate::parser::parse(&edited), &mut now);
+        let moved = |at: usize| at - range.end + range.start + text.len();
+        constructs.iter().all(|construct| {
+            let Range { start, end } = construct.outer;
+            if range.start <= start && end <= range.end && !range.is_empty() {
+                return true;
+            }
+            let start = if start < range.start {
+                start
+            } else {
+                moved(start)
+            };
+            let end = if end <= range.start { end } else { moved(end) };
+            (now.iter()).any(|now| now.shape == construct.shape && now.outer == (start..end))
+        })
+    }
+
+    /// `range` with the delimiters of what it holds the whole text of. `None`
+    /// when it takes a part of a construct and something beside it, or bytes
+    /// the reader was not shown.
+    fn whole(
+        &self,
+        mut range: Range<usize>,
+        deletes: bool,
+        constructs: &[Construct],
+    ) -> Option<Range<usize>> {
+        let within = |construct: &Construct, range: &Range<usize>| {
+            (construct.parts.iter()).any(|part| part.start <= range.start && range.end <= part.end)
+        };
+        let mut taken = vec![false; constructs.len()];
+        // Taking one whole may take the last of what is around it.
+        while let Some(at) = (0..constructs.len()).find(|&at| {
+            let construct = &constructs[at];
+            !taken[at]
+                && range.start <= construct.inner.start
+                && construct.inner.end <= range.end
+                && (!within(construct, &range) || (construct.inline && deletes))
+        }) {
+            let outer = &constructs[at].outer;
+            range = range.start.min(outer.start)..range.end.max(outer.end);
+            taken[at] = true;
+        }
+        let cut = constructs.iter().zip(&taken).any(|(construct, taken)| {
+            !taken
+                && range.start < construct.outer.end
+                && construct.outer.start < range.end
+                && !within(construct, &range)
+        });
+        if cut {
+            return None;
+        }
+        // Everything else that goes was shown, or marks how lines are set.
+        let mut at = range.start;
+        while at < range.end {
+            if let Some(shown) = self.shown_at(at) {
+                at = shown.source.end;
+                continue;
+            }
+            let delimits = constructs
+                .iter()
+                .zip(&taken)
+                .any(|(construct, taken)| *taken && construct.delimits(at));
+            let sets = matches!(
+                self.source.as_bytes()[at],
+                b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'#' | b'\\'
+            );
+            if !delimits && !sets {
+                return None;
+            }
+            at += 1;
+        }
+        Some(range)
+    }
+
+    /// The character showing the byte at `offset`, if one does.
+    fn shown_at(&self, offset: usize) -> Option<&Character> {
+        let after = self
+            .characters
+            .partition_point(|character| character.source.start <= offset);
+        self.characters[..after]
+            .iter()
+            .rev()
+            .take(2)
+            .find(|character| !character.separates && character.source.contains(&offset))
+    }
+}
+
+impl Construct {
+    fn delimits(&self, offset: usize) -> bool {
+        self.outer.contains(&offset) && !self.parts.iter().any(|part| part.contains(&offset))
+    }
+}
+
+/// The constructs in `nodes` that an edit must take whole or keep.
+fn constructs_in(source: &str, nodes: &[SyntaxNode], out: &mut Vec<Construct>) {
+    for node in nodes {
+        let note;
+        let found = match &node.kind {
+            NodeKind::Strong { content_range, .. } => Some((Shape::Strong, content_range)),
+            NodeKind::Emphasis { content_range, .. } => Some((Shape::Emphasis, content_range)),
+            NodeKind::Strikethrough { content_range, .. } => {
+                Some((Shape::Strikethrough, content_range))
+            }
+            NodeKind::InlineCode { content_range, .. } => Some((Shape::InlineCode, content_range)),
+            NodeKind::CodeBlock { content_range, .. } => Some((Shape::CodeBlock, content_range)),
+            NodeKind::Link { text_range, .. } => Some((Shape::Link, text_range)),
+            NodeKind::Table { .. } => Some((Shape::Table, &node.range)),
+            NodeKind::FootnoteDefinition { marker_range, .. } => {
+                note = marker_range.end..node.range.end;
+                Some((Shape::Note, &note))
+            }
+            _ => None,
+        };
+        if let Some((shape, inner)) = found {
+            let trimmed = |range: Range<usize>| {
+                let shown = source[range.clone()].trim_end_matches(['\n', '\r']);
+                range.start..range.start + shown.len()
+            };
+            let inner = trimmed(inner.clone());
+            let mut parts = vec![inner.clone()];
+            if let NodeKind::CodeBlock {
+                info_string_range, ..
+            } = &node.kind
+            {
+                parts.extend(info_string_range.clone());
+            }
+            out.push(Construct {
+                outer: trimmed(node.range.clone()),
+                inner,
+                parts,
+                inline: is_inline(&node.kind),
+                shape,
+            });
+        }
+        constructs_in(source, &node.children, out);
     }
 }
 
@@ -541,6 +873,22 @@ struct Cells {
     ranges: Vec<Range<usize>>,
     /// Where the last line that was a cell's began.
     last: Option<usize>,
+}
+
+fn table(source: &str, kind: &BlockKind) -> Option<Construct> {
+    let BlockKind::Table { geometry, .. } = kind else {
+        return None;
+    };
+    let shown = (geometry.rows.iter()).filter(|row| row.kind != crate::table::RowKind::Delimiter);
+    let parts: Vec<_> = shown.flat_map(|row| row.cells.iter().cloned()).collect();
+    let outer = source[geometry.range.clone()].trim_end().len();
+    Some(Construct {
+        outer: geometry.range.start..geometry.range.start + outer,
+        inner: parts.first()?.start..parts.last()?.end,
+        parts,
+        inline: false,
+        shape: Shape::Table,
+    })
 }
 
 fn cells(kind: &BlockKind) -> Option<Cells> {
@@ -573,6 +921,26 @@ impl Cells {
         self.last = Some(start);
         Some(place)
     }
+
+    /// Where the cell of the last line placed ends.
+    fn end(&self) -> usize {
+        let last = self.last.unwrap_or_default();
+        let before = self.ranges.partition_point(|cell| cell.start <= last);
+        before
+            .checked_sub(1)
+            .map_or(0, |cell| self.ranges[cell].end)
+    }
+}
+
+/// The source of what `block` draws whole, without the markers before it.
+fn drawn_range(source: &str, block: &RenderBlock) -> Range<usize> {
+    let Range { start, end } = block.source_range;
+    let markers = block.marker_overlays.iter().map(|m| m.source_range.end);
+    let start = markers.fold(start, usize::max).min(end);
+    let after = &source[start..end];
+    let marks = after.len() - after.trim_start_matches([' ', '\t', '>']).len();
+    let drawn = after[marks..].trim_end().len();
+    start + marks..start + marks + drawn
 }
 
 /// What a block drawn whole reads as in place of its source.
@@ -581,6 +949,7 @@ fn drawn_block(
     block: &RenderBlock,
     embeds: &EmbedMap,
     words: &AccessibilityWords,
+    style: &MarkdownStyle,
 ) -> Option<String> {
     match &block.kind {
         BlockKind::DisplayMath {
@@ -603,12 +972,17 @@ fn drawn_block(
         BlockKind::Embed { ordinal } => {
             let source = embeds.get(*ordinal)?;
             let state = EditorState::with_markdown(source);
-            let spec = crate::render::render_readonly(&state, &crate::parser::parse(source));
+            let mut spec = crate::render::render_readonly(&state, &crate::parser::parse(source));
+            style.title_alerts(&mut spec.blocks);
             let shown = spec.blocks.iter().map(|block| {
-                Shown::new(source, block)
-                    .text(block.source_range.clone())
-                    .trim()
-                    .to_owned()
+                drawn_block(source, block, &EmbedMap::default(), words, style).unwrap_or_else(
+                    || {
+                        Shown::new(source, block)
+                            .text(block.source_range.clone())
+                            .trim()
+                            .to_owned()
+                    },
+                )
             });
             let shown: Vec<_> = shown.filter(|text| !text.is_empty()).collect();
             Some(shown.join(" "))
