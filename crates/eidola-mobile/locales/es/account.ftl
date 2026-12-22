@@ -126,3 +126,7 @@ account-id = ID de la cuenta
 account-secret = Secreto de la cuenta
 account-secret-hidden = oculto
 wallet-other = con el estado «{ $state }»
+
+account-terms-outstanding = Cambiaron los documentos { -fixed-terms-of-service } o { -fixed-privacy-policy }. Los créditos que ya tienes siguen funcionando, pero no se pueden convertir ni comprar más hasta que revises y aceptes la versión vigente.
+account-terms-upcoming = Se publicó una nueva versión de los documentos siguientes. Nada cambia en tu cuenta antes de la fecha indicada, y ya puedes revisarla y aceptarla.
+account-terms-upcoming-document = { $document } (versión { $version }): aceptación obligatoria a partir del { $date }

@@ -121,7 +121,7 @@ onboarding-verify-failed = 無法查詢該帳戶。{ $reason }
 onboarding-accept-terms-body =
     ## 同意條款
 
-    此帳戶需要先同意現行的 { -fixed-terms-of-service } 與 { -fixed-privacy-policy }，才能購買。請閱讀這些文件。
+    請閱讀現行的 { -fixed-terms-of-service } 與 { -fixed-privacy-policy }。你的同意會記錄在此帳戶上。
 onboarding-cta-review-terms = 檢視並同意條款…
 onboarding-cta-record-agreement = 記錄我的同意。
 onboarding-cta-record-agreement-pending = 正在記錄你的同意…

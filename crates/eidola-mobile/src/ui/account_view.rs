@@ -10,6 +10,9 @@
 //! - **The balance and its pools**, read on every visit; the subscription's
 //!   standing, with its billing door minted at the tap and opened only for
 //!   the account it was minted for.
+//! - **Terms to accept are said with the balance**, whose read names them: a
+//!   refusal while the account is refused over them, a quiet note with the date
+//!   while it is not yet, and one way to the page that records agreement.
 //! - **Reset is two steps**, inline: an armed warning, then "Reset account"
 //!   or "Keep account".
 //! - **State that describes an account does not outlive it**: the reveal,
@@ -34,11 +37,12 @@ use super::i18n::{fmt, msg};
 use super::loadable::Loadable;
 use super::nav::{Dest, NavEvent};
 use super::now_ms;
+use super::onboarding::document_name;
 use super::shell_copy;
 use super::stores::Stores;
 use super::widgets::{
     Pill, copy_row, copy_row_spoken, error_note, header, keep_keyboard, note, pill, section,
-    spoken_status, status_note, value_row,
+    spoken_status, standing_refusal, status_note, value_row,
 };
 use super::{GUTTER, TOUCH, scaled};
 use crate::protocol::ShellError;
@@ -282,6 +286,54 @@ impl AccountView {
             }
         }
         col
+    }
+
+    /// What the last balance read says the account has to accept, now or by a
+    /// date, and the way to the agreement page.
+    fn render_terms(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let balances = self.stores.account.read(cx).balances().value()?.clone();
+        if balances.terms_outstanding.is_empty() && balances.terms_upcoming.is_empty() {
+            return None;
+        }
+        let mut col = div().flex().flex_col().pt(px(12.));
+        if !balances.terms_outstanding.is_empty() {
+            col = col.child(standing_refusal(
+                "account/terms",
+                msg::account_terms_outstanding(cx),
+                cx,
+            ));
+        }
+        if !balances.terms_upcoming.is_empty() {
+            let quiet = |name: String, text: SharedString, cx: &App| {
+                div()
+                    .id(SharedString::from(name.clone()))
+                    .probe(name, Role::Label, text.clone())
+                    .child(note(text, cx))
+            };
+            col = col.child(quiet(
+                "account/terms/upcoming".into(),
+                msg::account_terms_upcoming(cx),
+                cx,
+            ));
+            for terms in &balances.terms_upcoming {
+                let line = msg::account_terms_upcoming_document(
+                    cx,
+                    document_name(&terms.document, cx).to_string(),
+                    terms.version,
+                    fmt::date_utc(cx, terms.required_at),
+                );
+                let slug = terms.document.replace('_', "-");
+                col = col.child(quiet(format!("account/terms/upcoming/{slug}"), line, cx));
+            }
+        }
+        Some(col.child(div().px(GUTTER).pt(px(4.)).child(pill(
+            "account/terms/review",
+            msg::onboarding_cta_review_terms(cx),
+            Pill::Secondary,
+            true,
+            Box::new(cx.listener(|_, _, _, cx| cx.emit(NavEvent::To(Dest::AcceptTerms)))),
+            cx,
+        ))))
     }
 
     fn render_subscription(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -529,6 +581,7 @@ impl Render for AccountView {
                     .child(note(msg::account_secret_note(cx), cx))
                     .child(section(msg::account_section_balance(cx), cx))
                     .child(self.render_balance(cx))
+                    .children(self.render_terms(cx))
                     .child(div().px(GUTTER).pt(px(12.)).child(pill(
                         "account/purchase",
                         msg::account_add_credit(cx),

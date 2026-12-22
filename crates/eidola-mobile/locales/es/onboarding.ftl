@@ -125,7 +125,7 @@ onboarding-verify-failed = No se pudo comprobar esa cuenta. { $reason }
 onboarding-accept-terms-body =
     ## Aceptar los términos
 
-    Para comprar en esta cuenta, debes aceptar los documentos { -fixed-terms-of-service } y { -fixed-privacy-policy } vigentes. Léelos, por favor.
+    Lee los documentos { -fixed-terms-of-service } y { -fixed-privacy-policy } vigentes. Tu aceptación se registra para esta cuenta.
 onboarding-cta-review-terms = Revisar y aceptar los términos…
 onboarding-cta-record-agreement = Registrar mi aceptación.
 onboarding-cta-record-agreement-pending = Registrando tu aceptación…
