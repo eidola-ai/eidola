@@ -18,10 +18,17 @@
 //! cached prefix and waiting for its engine admission) is refused `503 draining`,
 //! nothing of it computed, and goes to another node. The streams get
 //! [`DrainConfig::flush`] to write their ends, and then serving stops (`crate::serve`).
+//!
+//! Throughout the drain a stream holds no more output queued than it can still
+//! deliver, its ending included, before serving stops ([`Drain::stream_budget`]); one
+//! that reaches that much ends then, as at the deadline, so a cut stream's ending is
+//! never stuck behind frames there is no time left to write.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use eidola_common::engine_protocol::STREAM_CADENCE;
 
 use crate::error::ApiError;
 use crate::worker::Admission;
@@ -54,12 +61,43 @@ impl DrainConfig {
     /// which does not fit: a gateway that has not probed the node by then learns of the
     /// drain from its refusal, or from the closed port, and either way sends the request
     /// elsewhere.
+    ///
+    /// The deadline and flush together carry a stream's whole backlog
+    /// (`crate::http::STREAM_BACKLOG_BYTES`) at the stream cadence, so a stream that
+    /// already holds its ending when the signal comes still delivers it.
     pub const DEFAULT: DrainConfig = DrainConfig {
         withdrawal: Duration::from_secs(4),
         deadline: Duration::from_secs(4),
-        flush: Duration::from_secs(1),
+        flush: Duration::from_millis(1500),
     };
 }
+
+/// Ticks of slack a draining stream leaves before serving stops, for the reader's and
+/// the scheduler's hiccups.
+pub const END_MARGIN_TICKS: u128 = 10;
+
+/// Bytes a draining stream keeps free for its ending: the text the decoder still held
+/// back, the finish and usage chunks, and `[DONE]`.
+pub const ENDING_RESERVE_BYTES: usize = 16 << 10;
+
+/// The bytes a stream can still have written, at the stream cadence, between `now` and
+/// `ends`, less [`END_MARGIN_TICKS`] and [`ENDING_RESERVE_BYTES`].
+pub fn deliverable(now: tokio::time::Instant, ends: tokio::time::Instant) -> usize {
+    let ticks = ends.saturating_duration_since(now).as_nanos() / STREAM_CADENCE.tick().as_nanos();
+    let bytes = ticks.saturating_sub(END_MARGIN_TICKS) * STREAM_CADENCE.frame_bytes() as u128;
+    usize::try_from(bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_sub(ENDING_RESERVE_BYTES)
+}
+
+const _: () = {
+    let d = DrainConfig::DEFAULT;
+    let ticks = (d.deadline.as_nanos() + d.flush.as_nanos()) / STREAM_CADENCE.tick().as_nanos();
+    assert!(
+        (ticks - END_MARGIN_TICKS) * STREAM_CADENCE.frame_bytes() as u128
+            >= (crate::http::STREAM_BACKLOG_BYTES + ENDING_RESERVE_BYTES) as u128
+    );
+};
 
 /// The node's drain state, shared by the routes and the serving loop.
 #[derive(Debug)]
@@ -68,6 +106,8 @@ pub struct Drain {
     config: DrainConfig,
     cut: AtomicBool,
     cut_now: tokio::sync::Notify,
+    /// When serving stops at the latest, once the drain has begun.
+    ends: OnceLock<tokio::time::Instant>,
     /// Chat requests refused `draining`, since boot.
     refused: AtomicU64,
     /// Streams ended at the deadline, since boot.
@@ -82,6 +122,7 @@ impl Drain {
             config,
             cut: AtomicBool::new(false),
             cut_now: tokio::sync::Notify::new(),
+            ends: OnceLock::new(),
             refused: AtomicU64::new(0),
             streams_cut: AtomicU64::new(0),
         })
@@ -114,6 +155,12 @@ impl Drain {
         }
     }
 
+    /// While draining, the most a stream may hold queued at `now` and still deliver it,
+    /// with its ending, before serving stops ([`deliverable`]); `None` otherwise.
+    pub fn stream_budget(&self, now: tokio::time::Instant) -> Option<usize> {
+        self.ends.get().map(|&ends| deliverable(now, ends))
+    }
+
     /// The refusal of a request the draining node will not run, counted.
     pub fn refuse(&self) -> ApiError {
         self.refused.fetch_add(1, Ordering::Relaxed);
@@ -144,6 +191,9 @@ impl Drain {
     /// flight, cutting what is left at the deadline. Returns once serving may stop.
     pub async fn run(&self) {
         let start = tokio::time::Instant::now();
+        let _ = self
+            .ends
+            .set(start + self.config.deadline + self.config.flush);
         let in_flight = self.admission.close();
         tracing::info!(in_flight, "draining: taking no new requests");
         let deadline = start + self.config.deadline;

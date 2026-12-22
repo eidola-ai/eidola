@@ -918,6 +918,7 @@ impl Events {
     fn cut(&mut self, framer: &mut Framer) {
         self.run.guard.cancel();
         self.run.state.drain.count_cut();
+        self.decoder.cut_short();
         let ending = Output::Tokens {
             tokens: Vec::new(),
             cached_prompt_tokens: None,
@@ -936,7 +937,8 @@ impl Events {
 /// the ticks, and so the reading of the engine's output: the engine cuts the request off
 /// once its buffer is full, and the connection fails once its writes have stalled for
 /// [`WRITE_STALL_DEADLINE`], which drops this stream. Past the drain's deadline the
-/// next tick ends the stream ([`Events::cut`]).
+/// next tick ends the stream ([`Events::cut`]), and sooner when it holds as much as it
+/// can still deliver before serving stops (`Drain::stream_budget`).
 struct Shaped {
     events: Events,
     framer: Framer,
@@ -954,7 +956,16 @@ impl Stream for Shaped {
         if this.interval.poll_tick(cx).is_pending() {
             return Poll::Pending;
         }
-        while !this.framer.done() && this.framer.backlog() < STREAM_BACKLOG_BYTES {
+        // Draining, a stream takes no more than it can still deliver, its ending
+        // included, before serving stops; once it holds that much it ends.
+        let budget = this
+            .events
+            .run
+            .state
+            .drain
+            .stream_budget(tokio::time::Instant::now());
+        let limit = budget.map_or(STREAM_BACKLOG_BYTES, |b| b.min(STREAM_BACKLOG_BYTES));
+        while !this.framer.done() && this.framer.backlog() < limit {
             let output = match this.events.run.events.try_recv() {
                 Ok(output) => Some(output),
                 Err(TryRecvError::Empty) => break,
@@ -962,7 +973,8 @@ impl Stream for Shaped {
             };
             this.events.on_output(output, &mut this.framer);
         }
-        if !this.framer.done() && this.events.run.state.drain.cutting() {
+        let full = budget.is_some_and(|b| this.framer.backlog() >= b);
+        if !this.framer.done() && (full || this.events.run.state.drain.cutting()) {
             this.events.cut(&mut this.framer);
         }
         Poll::Ready(Some(Ok(this.framer.frame())))

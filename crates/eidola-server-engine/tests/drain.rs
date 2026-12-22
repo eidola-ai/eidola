@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eidola_common::engine_protocol::{CachedPrefix, PreAdmission, refused_before_admission};
-use eidola_engine::engine::SchedulerConfig;
+use eidola_engine::engine::{FinishReason as EngineFinish, SchedulerConfig};
 use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
 use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::secret::SaltDeriver;
@@ -19,6 +19,7 @@ use eidola_server_engine::BootError;
 use eidola_server_engine::auth::CallerTokens;
 use eidola_server_engine::drain::{Drain, DrainConfig};
 use eidola_server_engine::http::{self, AppState};
+use eidola_server_engine::pipeline::Decoder;
 use eidola_server_engine::telemetry::{Source, Value as Observed};
 use eidola_server_engine::worker::{self, Admission, EngineHandle};
 use serde_json::{Value, json};
@@ -26,8 +27,8 @@ use serde_json::{Value, json};
 /// The mock executor's step time.
 const STEP: Duration = Duration::from_millis(20);
 
-/// The mock executor, every step that runs a row slowed to [`STEP`].
-struct Slow(MockExecutor);
+/// The mock executor, every step that runs a row slowed to its step time.
+struct Slow(MockExecutor, Duration);
 
 impl Executor for Slow {
     fn spec(&self) -> &ModelSpec {
@@ -35,7 +36,7 @@ impl Executor for Slow {
     }
     fn execute(&mut self, step: &StepInput) -> Result<StepOutput, ExecutorError> {
         if !step.seqs.is_empty() {
-            std::thread::sleep(STEP);
+            std::thread::sleep(self.1);
         }
         self.0.execute(step)
     }
@@ -52,13 +53,13 @@ struct Parts {
     state: Arc<AppState>,
 }
 
-fn parts(config: DrainConfig, max_seqs: u32) -> Parts {
+fn parts(config: DrainConfig, max_seqs: u32, step: Duration) -> Parts {
     let (stopped_tx, engine_stopped) = tokio::sync::oneshot::channel();
     let model = common::loaded();
     let vocab = model.tokenizer().vocab_size() as u32;
     let spec = mimo_like_spec(vocab, 16, 128, 128, 256, 4, 0);
     let engine = worker::spawn(
-        move || Ok(Slow(MockExecutor::new(spec, MockConfig::default()))),
+        move || Ok(Slow(MockExecutor::new(spec, MockConfig::default()), step)),
         SchedulerConfig {
             max_seqs,
             max_prefill_chunk: 64,
@@ -113,6 +114,11 @@ struct Node {
 }
 
 async fn node(config: DrainConfig, max_seqs: u32) -> Node {
+    node_stepping(config, max_seqs, STEP).await
+}
+
+/// [`node`], its executor taking `step` a step.
+async fn node_stepping(config: DrainConfig, max_seqs: u32, step: Duration) -> Node {
     let Parts {
         router,
         drain,
@@ -120,7 +126,7 @@ async fn node(config: DrainConfig, max_seqs: u32) -> Node {
         telemetry,
         engine_stopped,
         state,
-    } = parts(config, max_seqs);
+    } = parts(config, max_seqs, step);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (shutdown, signal) = tokio::sync::oneshot::channel::<()>();
@@ -431,6 +437,66 @@ async fn the_deadline_ends_what_is_left_with_its_usage() {
     assert_eq!((s.finished, s.cancelled), (0, 2), "{s:?}");
 }
 
+/// **A draining stream holds no more than it can still deliver**: an engine far faster
+/// than the stream cadence fills a stream's queue, and the drain leaves less time than
+/// the whole answer would take to write; the stream ends early enough that its ending,
+/// its usage and `[DONE]` arrive before serving stops. (Here the connection outlives
+/// serving, which in the node it does not, so the test times the ending itself.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_draining_stream_ends_in_time_to_deliver_its_ending() {
+    let config = DrainConfig {
+        withdrawal: Duration::ZERO,
+        deadline: Duration::from_millis(400),
+        flush: Duration::from_millis(400),
+    };
+    let mut node = node_stepping(config, 4, Duration::ZERO).await;
+    let long = node
+        .chat(&common::request("go on", 900))
+        .send()
+        .await
+        .unwrap();
+    let start = Instant::now();
+    node.begin_drain();
+    let (events, done) = read_stream(long).await;
+    let took = start.elapsed();
+    assert!(took < config.deadline + config.flush, "{took:?}");
+    assert_eq!(events.last().unwrap(), "[DONE]");
+    assert_eq!(done["choices"][0]["finish_reason"], "length", "{done}");
+    let generated = done["usage"]["completion_tokens"].as_u64().unwrap();
+    assert!(generated < 900, "it was ended short: {done}");
+    assert_eq!(node.drain.streams_cut(), 1);
+    let served = tokio::time::timeout(Duration::from_secs(10), &mut node.served)
+        .await
+        .expect("serving ended")
+        .unwrap();
+    assert!(served.is_ok(), "{served:?}");
+}
+
+/// **A cut short of the context window is no window ending**: a request whose limit
+/// is the window's room, ended early by the drain, is continuable as any other
+/// `length` ending would be; ended at its limit, it is not.
+#[test]
+fn a_drain_cut_is_continuable_short_of_the_window() {
+    let verdict = |cut_short: bool| {
+        let model = common::loaded();
+        let output = eidola_engine_chat::OutputConfig::new(None, None);
+        let mut decoder =
+            Decoder::new(model.clone(), output, Vec::new(), "c".into()).window_bound(true);
+        let tokens: Vec<u32> = ["<think>", "weighed", "</think>", "The sky"]
+            .iter()
+            .flat_map(|piece| model.tokenizer().encode(piece).unwrap())
+            .collect();
+        decoder.push(&tokens, None).unwrap();
+        if cut_short {
+            decoder.cut_short();
+        }
+        let step = decoder.push(&[], Some(EngineFinish::Length)).unwrap();
+        step.continuable
+    };
+    assert_eq!(verdict(true), Some(true));
+    assert_eq!(verdict(false), Some(false));
+}
+
 const CHILD_ENV: &str = "EIDOLA_ENGINE_DRAIN_TEST_CHILD";
 
 /// The child half of the test below (a no-op unless run as that child): a node run as
@@ -452,7 +518,7 @@ fn child_node_stopped_by_sigterm() {
         engine_stopped,
         state,
         ..
-    } = parts(config, 4);
+    } = parts(config, 4, STEP);
     // Only the router may keep the engine running, so it stops once serving ends.
     drop((engine, state));
     let result = eidola_server_engine::run(
