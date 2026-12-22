@@ -3308,7 +3308,7 @@ mod driver {
                     },
                     BalancePoolInfo {
                         amount: 1_200_000,
-                        source: "topup".into(),
+                        source: "purchase".into(),
                         expires_at: None,
                     },
                 ],

@@ -873,7 +873,7 @@ fn library_stores(cx: &mut App) -> Stores {
 
 fn register_library(s: &mut Snapshots) {
     s.add("library_empty", size(px(520.), px(620.)), |window, cx| {
-        let stores = stub_stores(cx, |_| {});
+        let stores = stub_stores(cx, |s| s.spaces_listed = true);
         cx.new(|cx| LibraryView::new(stores, window, cx))
     });
 
@@ -917,7 +917,7 @@ fn settings_stores(cx: &mut App) -> Stores {
                 },
                 BalancePoolInfo {
                     amount: 1_200_000,
-                    source: "topup".into(),
+                    source: "purchase".into(),
                     expires_at: None,
                 },
             ],
