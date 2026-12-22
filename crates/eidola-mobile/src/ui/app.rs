@@ -472,6 +472,8 @@ impl AppView {
                         .and_then(|id| sessions.update(cx, |sessions, _| sessions.take(id))),
                     _ => None,
                 };
+                // A new conversation's title; a resumed one takes focus back to
+                // where the keyboard's commands reach it.
                 focus_screen(window, cx);
                 let view = if let Some(view) = cached {
                     view.update(cx, |view, cx| view.activate(window, cx));
