@@ -10,6 +10,8 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+#[path = "support/a11y.rs"]
+mod a11y;
 #[path = "support/backing.rs"]
 mod backing;
 use backing::Backing;
@@ -106,9 +108,8 @@ fn library_listing_is_a_named_list(cx: &mut TestAppContext) {
 }
 
 /// The Library's one op-error banner: a refused create / rename / archive is an
-/// `Alert` whose label is the sentence itself (there is no `aria_live` at this
-/// pin, so an Alert is perceivable but silent — the message must therefore be
-/// what a reader lands on), beside a real Dismiss button.
+/// `Alert` whose label is the sentence itself, which is what is announced and
+/// what a reader lands on, beside a real Dismiss button.
 #[gpui::test]
 fn library_op_error_banner_is_an_alert_with_a_dismiss(cx: &mut TestAppContext) {
     let _guard = probes_on();
@@ -828,8 +829,8 @@ fn a_streaming_reply_is_not_an_article(cx: &mut TestAppContext) {
 #[gpui::test]
 fn space_failure_and_cascade_notices_are_alerts(cx: &mut TestAppContext) {
     // Both notices used to be three unexplained buttons — the message itself
-    // was a node-less div. The message is the **value** (the channel the macOS
-    // adapter announces from once `aria_live` exists upstream).
+    // was a node-less div. The message is the **value**, which an alert
+    // announces along with its label.
     let _guard = probes_on();
 
     let stores = ready_stores(cx);
@@ -11364,18 +11365,20 @@ fn space_find_with_no_results_says_so_and_offers_no_steps(cx: &mut TestAppContex
         "No results",
     );
     // The arrows still paint (a bar losing controls under the reader's hand is
-    // worse than inert ones) — but they stop being *buttons*. This rev has no
-    // `aria_disabled`, and AccessKit answers a click action by synthesizing a
-    // press, so a `Role::Button` with no listener is a control VoiceOver
-    // offers and activates to no effect. `Role::Label` keeps the name
-    // readable and claims nothing about pressing it.
-    assert_probe(
-        &entries,
-        "space/find/previous",
-        gpui::Role::Label,
-        "Previous match",
-    );
-    assert_probe(&entries, "space/find/next", gpui::Role::Label, "Next match");
+    // worse than inert ones), and say that they are disabled.
+    let steps = |cx: &mut TestAppContext, disabled| {
+        let tree = a11y::tree(cx, window);
+        for (name, label) in [
+            ("space/find/previous", "Previous match"),
+            ("space/find/next", "Next match"),
+        ] {
+            let step = tree.probed(name);
+            assert!(step.is(gpui::Role::Button), "{name}");
+            assert_eq!(step.label.as_deref(), Some(label));
+            assert_eq!(step.disabled, disabled, "{name}");
+        }
+    };
+    steps(cx, true);
 
     // And a query that matches gives the buttons back.
     cx.update_window(window, |_, window, cx| {
@@ -11388,19 +11391,7 @@ fn space_find_with_no_results_says_so_and_offers_no_steps(cx: &mut TestAppContex
     })
     .unwrap();
     cx.run_until_parked();
-    let entries = fresh_entries(cx, window);
-    assert_probe(
-        &entries,
-        "space/find/previous",
-        gpui::Role::Button,
-        "Previous match",
-    );
-    assert_probe(
-        &entries,
-        "space/find/next",
-        gpui::Role::Button,
-        "Next match",
-    );
+    steps(cx, false);
 
     probe::set_probes_enabled(false);
 }

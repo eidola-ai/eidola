@@ -52,8 +52,8 @@
 //!
 //! **The hazard hoisting introduces is `disabled`**, and it is the one thing a
 //! call site must remember: the widget's disabled state no longer guards the
-//! keyboard, so a wrapper around a dynamically-disabled control adds
-//! `.tab_stop(false)` while it is disabled. (The *pointer* is still refused
+//! keyboard, so a wrapper around a dynamically-disabled control calls
+//! [`crate::probe::Probe::probe_disabled`], which also says so. (The *pointer* is still refused
 //! inside the widget, which stops propagation on mouse-down when disabled, so
 //! the wrapper never arms a click.) Pinned by
 //! `a_disabled_control_is_not_a_tab_stop`.

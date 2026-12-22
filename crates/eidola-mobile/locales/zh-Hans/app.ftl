@@ -8,7 +8,6 @@ nav-copy-label = 复制{ $label }
 app-confirm-failed = 包裹本应用的外壳没有确认这个版本，因此你现在所做的一切都不会保留。{ $reason }
 nav-copied = 已复制
 nav-labelled = { $label }：{ $value }
-nav-unavailable = 目前不可用
 shell-refused =
     { $kind ->
         [io] 外壳无法读取或写入其文件。

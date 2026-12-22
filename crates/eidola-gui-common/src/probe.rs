@@ -21,6 +21,10 @@
 //! vocabulary, so annotating for AT and annotating for automated QA are the
 //! same act, and the two views of the UI can't drift apart.
 //!
+//! An `Alert` or a `Status` is also a **live region** ([`liveness`]): a screen
+//! reader speaks it when it appears and when its words change, wherever the
+//! reader's focus is.
+//!
 //! `probe_value(name, role, label, value)` is the same annotation plus the
 //! element's **content** (`aria_value`) — a settled post's text, a balance, an
 //! alert's message. It is recorded too, so a test can assert the content channel
@@ -50,7 +54,8 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use gpui::{
-    Bounds, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement, Styled, canvas,
+    Bounds, Invalid, Live, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement,
+    Styled, canvas,
 };
 
 /// One recorded element: its a11y metadata plus the bounds it painted at.
@@ -156,8 +161,11 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
     }
 
     /// Like [`Probe::probe`], plus the element's accessible **value**
-    /// (`aria_value`) — the content channel AT reads on request, and the one
-    /// the macOS adapter announces from once a node is a live region.
+    /// (`aria_value`) — the content channel AT reads on request.
+    ///
+    /// Platforms announce a live region's label and never its value, so an
+    /// `Alert` or a `Status` puts both in its label ([`announcement`]) and
+    /// carries no value of its own. The registry records what was passed here.
     ///
     /// Use it wherever the element *has* content distinct from its name: a
     /// settled post's text under a byline label, a balance figure under
@@ -194,6 +202,29 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
         label: impl Into<SharedString>,
     ) -> Self {
         self.probe_inner(name, role, label.into(), None, false)
+    }
+
+    /// A control that is painted but does nothing now: said to be unavailable,
+    /// and out of the tab order. Its role and name stay, so a reader still
+    /// learns that it is there. The call site leaves out the listener.
+    ///
+    /// A control whose own press disables it keeps its tab stop, so that the
+    /// keyboard is not lost, and calls `aria_disabled` alone.
+    fn probe_disabled(self, disabled: bool) -> Self {
+        if disabled {
+            self.aria_disabled(true).tab_stop(false)
+        } else {
+            self
+        }
+    }
+
+    /// A field whose value is not acceptable, and what is wrong with it. The
+    /// words are the description too: macOS and Linux have no such state.
+    fn probe_invalid(self, wrong: Option<SharedString>) -> Self {
+        match wrong {
+            Some(wrong) => self.aria_invalid(Invalid::True).aria_description(wrong),
+            None => self,
+        }
     }
 
     /// Record the driver selector + painted bounds under `name` — exactly
@@ -237,9 +268,16 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
         value: Option<SharedString>,
         derive_focus: bool,
     ) -> Self {
-        let mut this = self.role(role).aria_label(label.clone());
-        if let Some(value) = value.clone() {
-            this = this.aria_value(value);
+        let mut this = self.role(role);
+        if let Some(live) = liveness(role) {
+            this = this
+                .aria_live(live)
+                .aria_label(announcement(&label, value.as_ref()));
+        } else {
+            this = this.aria_label(label.clone());
+            if let Some(value) = value.clone() {
+                this = this.aria_value(value);
+            }
         }
         // Wave B: focus is derived from the role, so one annotation still
         // carries everything. `tab_index(0)` puts the element at index 0 of
@@ -275,6 +313,32 @@ pub trait Probe: StatefulInteractiveElement + ParentElement + Sized {
 }
 
 impl<T: StatefulInteractiveElement + ParentElement + Sized> Probe for T {}
+
+/// How a role is announced when it appears or its words change, if it is. An
+/// `aria_live` after the probe overrides it. Only a changed announcement is
+/// spoken, so one that may repeat itself needs a new element id each time.
+///
+/// Set by role so that no call site can leave an alert silent. What is inside
+/// one — its text, its Dismiss button — is not announced along with it: gpui
+/// marks that as not live.
+pub fn liveness(role: Role) -> Option<Live> {
+    match role {
+        Role::Alert => Some(Live::Assertive),
+        Role::Status => Some(Live::Polite),
+        _ => None,
+    }
+}
+
+/// All a live region has to say. A value that already opens with the label
+/// says it alone; otherwise a line break, a pause in every language, parts them.
+fn announcement(label: &SharedString, value: Option<&SharedString>) -> SharedString {
+    match value {
+        None => label.clone(),
+        Some(value) if value.is_empty() => label.clone(),
+        Some(value) if value.starts_with(label.as_ref()) => value.clone(),
+        Some(value) => format!("{label}\n{value}").into(),
+    }
+}
 
 /// The registry-recording half shared by every probe variant: a hitbox-free
 /// `canvas` whose prepaint sees the parent's final bounds and records them

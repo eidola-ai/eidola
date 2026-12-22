@@ -59,7 +59,6 @@ use super::model::{NodeSrc, TreeNode};
 use super::{POST_PAD_Y, SpaceView};
 use crate::focus::TabRegion;
 use crate::i18n::fmt;
-use crate::live::{LiveRegion as _, Urgency};
 use crate::overlay::{Contain, Overlay};
 use crate::probe::Probe;
 
@@ -3113,12 +3112,12 @@ impl SpaceView {
                         readout.clone(),
                         readout.clone(),
                     )
+                    .aria_live(gpui::Live::Polite)
                     .flex_none()
                     .min_w(px(64.))
                     .text_sm()
                     .text_color(muted)
-                    .child(readout)
-                    .live(Urgency::Polite),
+                    .child(readout),
             )
             .children(total_readout.map(|sentence| {
                 h_flex()
@@ -3212,23 +3211,14 @@ impl SpaceView {
         )
     }
 
-    /// One of the two step arrows. **One predicate decides the role, the
-    /// tab-stopness and the activation**, so a bar that is focused when the
-    /// last match disappears cannot keep a live `on_click` for a step that
-    /// does nothing — nor a node claiming to be a button for one.
+    /// One of the two step arrows. **One predicate decides the
+    /// disabled state, the tab-stopness and the activation**, so a bar that is
+    /// focused when the last match disappears cannot keep a live `on_click` for
+    /// a step that does nothing.
     ///
     /// The arrows deliberately keep painting with no results (a bar losing
-    /// controls under the reader's hand is worse than dimmed ones), and that
-    /// is exactly why the *role* has to move with the handler: this gpui rev
-    /// exposes no `aria_disabled`, and `Window::handle_a11y_action` answers
-    /// `Action::Click` by synthesizing a press at the node's centre — so a
-    /// `Role::Button` left standing with no listener is a control VoiceOver
-    /// offers, activates, and silently does nothing with. `Role::Label` keeps
-    /// the glyph and its name readable while claiming nothing about pressing
-    /// it, and derives neither focusability nor a tab stop (`focus::is_tab_stop`).
-    /// It is `references::footnote_row`'s rule — the role tracks whether a
-    /// handler attaches — reaching the one control in this bar that outlives
-    /// its own verb.
+    /// controls under the reader's hand is worse than dimmed ones), and are
+    /// disabled while they do.
     #[allow(clippy::too_many_arguments)]
     fn find_step_button(
         &self,
@@ -3241,14 +3231,10 @@ impl SpaceView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.theme();
-        let role = if enabled {
-            gpui::Role::Button
-        } else {
-            gpui::Role::Label
-        };
         let el = div()
             .id(id)
-            .probe(probe, role, aria)
+            .probe(probe, gpui::Role::Button, aria)
+            .probe_disabled(!enabled)
             .flex_none()
             .px_2()
             .py_1()
@@ -3267,7 +3253,6 @@ impl SpaceView {
                 }))
         } else {
             el.text_color(theme.muted_foreground.opacity(0.4))
-                .tab_stop(false)
                 .child(glyph)
         }
     }

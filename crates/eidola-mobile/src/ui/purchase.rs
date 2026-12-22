@@ -31,7 +31,7 @@ use super::shell_copy;
 use super::stores::Stores;
 use super::widgets::{
     Pill, error_note, header, keep_keyboard, note, pill, section, spoken_status, status_note,
-    unavailable, value_row,
+    value_row,
 };
 use super::{GUTTER, scaled};
 use crate::protocol::ShellError;
@@ -287,7 +287,7 @@ impl Render for PurchaseView {
                                 .active(|s| s.bg(theme.secondary))
                                 .on_mouse_down(MouseButton::Left, keep_keyboard)
                                 .when(!busy, |d| d.on_click(on_click))
-                                .when(busy, |d| unavailable(d, cx))
+                                .probe_disabled(busy)
                                 .child(
                                     div()
                                         .flex()
