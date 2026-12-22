@@ -10,6 +10,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 pub mod api_doc;
 pub mod auth;
 pub mod backend;
+pub mod coalesce;
 pub mod credentials;
 pub mod db;
 pub mod engine_router;

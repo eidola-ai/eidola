@@ -22,6 +22,14 @@
 //! the TLS records it cuts, TCP) can re-introduce a content-dependent shape:
 //! any re-chunking it does is a function of the frame size and the schedule.
 //!
+//! **Chunks waiting together are merged** ([`EventSender::send_chunk`]): the
+//! last chunk queued is held whole until a frame is about to reach it, and a
+//! chunk that only appends the same kind of text to it is merged into it
+//! (`crate::coalesce`), so long as the merged chunk still ends in the frame
+//! the first one would have ended in. Merging changes what a frame carries,
+//! never its size or time: frames take fewer envelopes and more text, and no
+//! text completes in a later frame than it would have unmerged.
+//!
 //! **Padding is server-sent-event syntax every client already ignores.** When
 //! the waiting bytes end before the frame does, the rest is a comment event
 //! (`:` + spaces + a blank line), which the format defines as dispatching
@@ -58,16 +66,19 @@ use futures_util::{FutureExt, Stream};
 use tokio::sync::Notify;
 use tokio::time::{Interval, MissedTickBehavior};
 
+use crate::coalesce;
 use crate::error::ServerError;
+use crate::types::ChatCompletionChunk;
 
 /// The size of every write of a streamed chat response, in bytes.
 ///
-/// With [`TICK`], this caps delivery at 40 KiB/s: about 190 tokens a second
-/// at the roughly 210 bytes a relayed one-token chunk takes on the wire. That
-/// is above what the models sold here stream to one request, so the cap
-/// rarely binds; when it does, output queues ([`MAX_BACKLOG_BYTES`]) and is
-/// delivered at the cap. It is also the stream's cost: 40 KiB/s for as long
-/// as the response runs.
+/// With [`TICK`], this caps delivery at 40 KiB/s: about 150 chunks a second
+/// at the roughly 280 bytes a one-token chunk takes on the wire, nearly all
+/// of it the envelope and the pinned model reference. Chunks that wait for
+/// the same frame are merged ([`EventSender::send_chunk`]), so a stream that
+/// outruns that rate still delivers most of the 40 KiB/s as text; past that,
+/// output queues ([`MAX_BACKLOG_BYTES`]). It is also the stream's cost:
+/// 40 KiB/s for as long as the response runs.
 pub const FRAME_BYTES: usize = 2048;
 
 /// The interval between writes of a streamed chat response.
@@ -86,7 +97,7 @@ pub const TICK: Duration = Duration::from_millis(50);
 /// this on its own is held alone, and is cut across frames.
 pub const MAX_BACKLOG_BYTES: usize = 1 << 20;
 
-pub use eidola_common::stream_shape::{Framer, MIN_BODY_BUCKET, StreamEvent, body_bucket};
+pub use eidola_common::stream_shape::{Encoded, Framer, MIN_BODY_BUCKET, StreamEvent, body_bucket};
 
 /// How a streamed response is framed, and how much it holds waiting.
 #[derive(Debug, Clone, Copy)]
@@ -111,15 +122,56 @@ struct Shared {
     /// Signalled when frames take bytes out, or the stream goes.
     space: Notify,
     max_backlog_bytes: usize,
+    frame_bytes: usize,
 }
 
 struct SharedState {
     framer: Framer,
+    /// The last chunk queued, after everything in `framer`, while later
+    /// chunks may still be merged into it: it goes into the framer when a
+    /// frame is about to reach it, or when something not merged into it is
+    /// queued.
+    tail: Option<Tail>,
     sender_alive: bool,
     stream_alive: bool,
     /// When the stream last wrote a frame (or opened): how
     /// [`EventSender::stalled`] tells a client that has stopped reading.
     last_frame: tokio::time::Instant,
+}
+
+/// A chunk held open to merging.
+struct Tail {
+    chunk: ChatCompletionChunk,
+    /// It encoded, until something is merged into it.
+    encoded: Option<Encoded>,
+    /// Its length encoded.
+    len: usize,
+    /// The longest it may grow: to the end of the frame its first chunk ends
+    /// in. While it is held, frames take whole frames' worth from the framer
+    /// ahead of it, so where in its frame it will start is fixed when it is
+    /// queued, and so is that frame's end.
+    limit: usize,
+}
+
+/// `chunk` encoded as an event.
+fn encode_chunk(chunk: &ChatCompletionChunk) -> Encoded {
+    StreamEvent::Json(serde_json::to_string(chunk).expect("a chunk serializes")).encode()
+}
+
+impl SharedState {
+    /// Event bytes waiting for a frame, the held chunk included.
+    fn waiting(&self) -> usize {
+        self.framer.backlog() + self.tail.as_ref().map_or(0, |t| t.len)
+    }
+
+    /// Queue the held chunk on the framer.
+    fn release_tail(&mut self) {
+        if let Some(tail) = self.tail.take() {
+            let encoded = tail.encoded.unwrap_or_else(|| encode_chunk(&tail.chunk));
+            debug_assert_eq!(encoded.len(), tail.len, "a held chunk's length is exact");
+            self.framer.push_encoded(encoded);
+        }
+    }
 }
 
 impl Shared {
@@ -158,9 +210,70 @@ impl EventSender {
                 if !state.stream_alive {
                     return Err(StreamClosed);
                 }
-                let waiting = state.framer.backlog();
+                let waiting = state.waiting();
                 if waiting == 0 || waiting + encoded.len() <= self.shared.max_backlog_bytes {
+                    state.release_tail();
                     state.framer.push_encoded(encoded);
+                    return Ok(());
+                }
+            }
+            space.await;
+        }
+    }
+
+    /// Queue a chunk of the answer, as [`EventSender::send`] does, merged
+    /// into the chunk queued before it when both are still waiting and it
+    /// only appends the same kind of text (`crate::coalesce`), so long as the
+    /// merged chunk still ends in the frame the first would have ended in.
+    /// The backlog bound counts a merged chunk at its merged length.
+    pub async fn send_chunk(&self, chunk: ChatCompletionChunk) -> Result<(), StreamClosed> {
+        let encoded = encode_chunk(&chunk);
+        let len = encoded.len();
+        let mut chunk = Some((chunk, encoded));
+        loop {
+            let space = self.shared.space.notified();
+            {
+                let mut state = self.shared.lock();
+                if !state.stream_alive {
+                    return Err(StreamClosed);
+                }
+                let waiting = state.waiting();
+                let (next, _) = chunk.as_ref().expect("taken only on return");
+                let mut merge = None;
+                if let Some(tail) = &state.tail
+                    && let Some(extension) = coalesce::extension(&tail.chunk, next)
+                {
+                    let added = extension.encoded_len();
+                    if tail.len + added <= tail.limit {
+                        merge = Some((extension, added));
+                    }
+                }
+                if let Some((extension, added)) = merge {
+                    // Merged, it adds less than it would alone, so it waits
+                    // only while it would not fit alone either.
+                    if waiting + added <= self.shared.max_backlog_bytes {
+                        let tail = state.tail.as_mut().expect("merged into the tail");
+                        extension.apply(&mut tail.chunk);
+                        tail.encoded = None;
+                        tail.len += added;
+                        return Ok(());
+                    }
+                } else if waiting == 0 || waiting + len <= self.shared.max_backlog_bytes {
+                    state.release_tail();
+                    let (chunk, encoded) = chunk.take().expect("taken only on return");
+                    if coalesce::extendable(&chunk) {
+                        let frame = self.shared.frame_bytes;
+                        let start = state.framer.backlog() % frame;
+                        let limit = (start + len).div_ceil(frame) * frame - start;
+                        state.tail = Some(Tail {
+                            chunk,
+                            encoded: Some(encoded),
+                            len,
+                            limit,
+                        });
+                    } else {
+                        state.framer.push_encoded(encoded);
+                    }
                     return Ok(());
                 }
             }
@@ -211,12 +324,14 @@ pub fn channel(cadence: Cadence) -> (EventSender, PaddedStream) {
     let shared = Arc::new(Shared {
         state: Mutex::new(SharedState {
             framer: Framer::new(cadence.frames),
+            tail: None,
             sender_alive: true,
             stream_alive: true,
             last_frame: tokio::time::Instant::now(),
         }),
         space: Notify::new(),
         max_backlog_bytes: cadence.max_backlog_bytes,
+        frame_bytes: cadence.frames.frame_bytes(),
     });
     let mut interval = tokio::time::interval(cadence.frames.tick());
     // A late tick moves the schedule rather than writing two frames back to
@@ -244,7 +359,7 @@ pub struct PaddedStream {
 impl PaddedStream {
     /// Event bytes waiting for a frame.
     pub fn backlog(&self) -> usize {
-        self.shared.lock().framer.backlog()
+        self.shared.lock().waiting()
     }
 }
 
@@ -265,7 +380,7 @@ impl Stream for PaddedStream {
         }
         {
             let state = this.shared.lock();
-            if state.framer.backlog() == 0 && (state.framer.done() || !state.sender_alive) {
+            if state.waiting() == 0 && (state.framer.done() || !state.sender_alive) {
                 this.ended = true;
                 return Poll::Ready(None);
             }
@@ -275,6 +390,10 @@ impl Stream for PaddedStream {
                 let frame = {
                     let mut state = this.shared.lock();
                     state.last_frame = tokio::time::Instant::now();
+                    // The held chunk takes no more once this frame reaches it.
+                    if state.framer.backlog() < this.shared.frame_bytes {
+                        state.release_tail();
+                    }
                     state.framer.frame()
                 };
                 this.shared.space.notify_one();
@@ -409,3 +528,6 @@ pub async fn pad_body(response: Response) -> Response {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod delivery_tests;

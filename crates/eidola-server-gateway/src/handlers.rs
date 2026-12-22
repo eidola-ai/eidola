@@ -1603,7 +1603,8 @@ enum StreamEnding {
 /// forwarded); it is kept before the client is offered the chunk, so what was
 /// generated is counted whether or not it was delivered; only the final usage
 /// chunk (no choices) reaches the client, as the stream always carried it. Every chunk names the model as `echo`, the client's
-/// reference resolved.
+/// reference resolved. Chunks that wait together for the client's frames are
+/// merged (`padding::EventSender::send_chunk`).
 async fn forward_stream(
     mut upstream_rx: mpsc::Receiver<Result<BackendStreamEvent, ServerError>>,
     tx: &padding::EventSender,
@@ -1643,10 +1644,9 @@ async fn forward_stream(
                         chunk.usage = None;
                     }
                 }
-                let json_str = serde_json::to_string(&chunk).unwrap();
                 let sent = tokio::select! {
                     biased;
-                    sent = tx.send(StreamEvent::Json(json_str)) => sent.map_err(|_| EarlyEnding::ClientGone),
+                    sent = tx.send_chunk(chunk) => sent.map_err(|_| EarlyEnding::ClientGone),
                     // A client reading too slowly to take the stream holds
                     // the request past its deadline no more than an engine
                     // does, and one that has stopped reading holds it no
