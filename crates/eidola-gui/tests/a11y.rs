@@ -5,7 +5,9 @@
 mod a11y;
 
 use eidola_app_core::SpaceInfo;
+use eidola_app_core::error::AppError;
 use eidola_gui::library::LibraryView;
+use eidola_gui::stores::spaces::SpaceRefusal;
 use eidola_gui::stores::{Stores, StoresStub};
 use gpui::{AnyWindowHandle, AppContext, Role, TestAppContext, WindowOptions};
 use gpui_component::Root;
@@ -15,7 +17,8 @@ use gpui_component::Root;
 #[gpui::test]
 fn a_screen_reader_can_dismiss_the_librarys_error(cx: &mut TestAppContext) {
     let spaces = vec![space("s1", "Tides and the moon"), space("s2", "Lifetimes")];
-    let refusal = "Couldn't rename this space: space not found: s1";
+    let refusal = "Couldn't rename this space. Something this needs is missing or isn't set up. \
+                   Details: “space not found: s1”";
     let stores = cx.update(|cx| {
         let stub = StoresStub {
             spaces: spaces.clone(),
@@ -24,7 +27,10 @@ fn a_screen_reader_can_dismiss_the_librarys_error(cx: &mut TestAppContext) {
         Stores::stub_with(stub, cx)
     });
     stores.spaces.update(cx, |store, cx| {
-        store.settle_for_test(Some("s1".into()), Ok(spaces), Some(refusal), cx)
+        let refused = SpaceRefusal::Rename(AppError::NotConfigured {
+            message: "space not found: s1".into(),
+        });
+        store.settle_for_test(Some("s1".into()), Ok(spaces), Some(refused), cx)
     });
     let window: AnyWindowHandle = cx
         .update(|cx| {
