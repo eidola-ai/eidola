@@ -385,6 +385,15 @@ fn link_row(
         .child(text)
 }
 
+/// A terms document's published name.
+pub fn document_name(document: &str, cx: &App) -> SharedString {
+    match document {
+        "terms_of_service" => msg::onboarding_link_terms_of_service(cx),
+        "privacy_policy" => msg::onboarding_link_privacy_policy(cx),
+        other => SharedString::from(other.replace('_', " ")),
+    }
+}
+
 /// A document's link label: its published name and the version acceptance
 /// will be recorded for.
 fn document_link(doc: &TermsDocument, cx: &App) -> (String, SharedString) {
@@ -393,11 +402,7 @@ fn document_link(doc: &TermsDocument, cx: &App) -> (String, SharedString) {
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
-    let name = match doc.document.as_str() {
-        "terms_of_service" => msg::onboarding_link_terms_of_service(cx),
-        "privacy_policy" => msg::onboarding_link_privacy_policy(cx),
-        other => SharedString::from(other.replace('_', " ")),
-    };
+    let name = document_name(&doc.document, cx);
     (
         slug,
         msg::onboarding_document_version(cx, name.to_string(), doc.version),
@@ -961,8 +966,8 @@ impl OnboardingView {
                         .child(note(line, cx))
                         .into_any_element(),
                 );
-                // Back to adding credit: in the first run, its page; from a
-                // refused checkout, the plans it came from.
+                // On to adding credit in the first run; otherwise back to the
+                // screen this was opened from.
                 let from_first_run = self.pages.len() > 1;
                 out.push(
                     self.cta(
@@ -1009,11 +1014,7 @@ fn terms_standing(standing: &TermsAcceptance, cx: &App) -> Option<SharedString> 
         TermsAcceptance::Outstanding { documents } => {
             let names: Vec<String> = documents
                 .iter()
-                .map(|d| match d.as_str() {
-                    "terms_of_service" => msg::onboarding_link_terms_of_service(cx).to_string(),
-                    "privacy_policy" => msg::onboarding_link_privacy_policy(cx).to_string(),
-                    other => other.replace('_', " "),
-                })
+                .map(|d| document_name(d, cx).to_string())
                 .collect();
             Some(msg::onboarding_terms_outstanding(cx, names.join(", ")))
         }

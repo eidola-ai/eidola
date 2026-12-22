@@ -57,3 +57,7 @@ wallet-expired = 已過期
 wallet-failed = 無法讀取錢包：{ $reason }
 account-id = 帳戶 ID
 account-secret = 帳戶金鑰
+
+account-terms-outstanding = { -fixed-terms-of-service } 或 { -fixed-privacy-policy } 已更新。你已持有的額度仍可使用，但在你檢視並接受目前版本之前，無法再兌換或購買額度。
+account-terms-upcoming = 以下文件已發布新版本。在所示日期之前，你的帳戶不受任何影響；你現在就可以檢視並接受。
+account-terms-upcoming-document = { $document }（版本 { $version }）：自 { $date } 起需要接受

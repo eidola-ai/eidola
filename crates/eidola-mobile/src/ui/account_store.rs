@@ -431,8 +431,9 @@ impl AccountStore {
 
     /// Record the configured account's acceptance of `presented`: the
     /// snapshot the reader agreed to on screen. The standing the server then
-    /// reports waits in [`Self::accept_outcome`]. Refused while one is
-    /// running.
+    /// reports waits in [`Self::accept_outcome`], and the balance is read
+    /// again, since it says what the account still has to accept. Refused
+    /// while one is running.
     pub fn accept_terms(&mut self, presented: Vec<TermsDocument>, cx: &mut Context<Self>) -> bool {
         if self.accept_task.is_some() {
             return false;
@@ -444,6 +445,7 @@ impl AccountStore {
             this.update(cx, |this, cx| {
                 this.accept_task = None;
                 this.accept_outcome = Some(result);
+                this.refresh_balances(cx);
                 cx.notify();
             })
             .ok();

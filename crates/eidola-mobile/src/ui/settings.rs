@@ -8,6 +8,7 @@ use gpui::{
 };
 use gpui_component::ActiveTheme as _;
 
+use super::account_store::EIDOLA_BACKEND;
 use super::i18n::msg;
 use super::nav::{Dest, NavEvent};
 use super::stores::Stores;
@@ -23,6 +24,8 @@ impl EventEmitter<NavEvent> for SettingsView {}
 impl SettingsView {
     pub fn new(stores: Stores, cx: &mut Context<Self>) -> Self {
         cx.observe(&stores.account, |_, _, cx| cx.notify()).detach();
+        cx.observe(&stores.shared.account, |_, _, cx| cx.notify())
+            .detach();
         cx.observe(&stores.updates, |_, _, cx| cx.notify()).detach();
         stores.updates.update(cx, |u, cx| u.refresh_report(cx));
         Self {
@@ -44,6 +47,24 @@ impl Render for SettingsView {
             _ => msg::settings_account_none(cx),
         };
         let has_account = account.has_account();
+        // Terms to accept, as app-core last learned them from any balance
+        // read, the one before a conversion included: this screen asks the
+        // account service nothing.
+        let shared = self.stores.shared.account.read(cx);
+        let terms = shared.account_terms(EIDOLA_BACKEND).and_then(|t| {
+            if t.required {
+                return Some((
+                    msg::settings_account_terms_outstanding(cx),
+                    Some(cx.theme().danger),
+                ));
+            }
+            let first = t.upcoming.iter().min_by_key(|t| t.required_at)?;
+            Some((
+                msg::settings_account_terms_upcoming(cx, first.required_date()),
+                None,
+            ))
+        });
+        let (account_detail, account_color) = terms.unwrap_or((account_detail, None));
         let updates = self.stores.updates.read(cx);
         let failed = updates
             .report()
@@ -84,7 +105,7 @@ impl Render for SettingsView {
                         "settings/account",
                         msg::settings_account(cx),
                         Some(account_detail),
-                        None,
+                        account_color,
                         go(Dest::Account, cx),
                         cx,
                     ))
