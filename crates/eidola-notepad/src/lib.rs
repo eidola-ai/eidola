@@ -511,7 +511,7 @@ fn unsettled_documents(
         .collect()
 }
 
-fn open_about(cx: &mut App) {
+pub fn open_about(cx: &mut App) {
     if let Some(handle) = cx.global::<Notepad>().about
         && handle
             .update(cx, |_, window, _| window.activate_window())
@@ -581,13 +581,8 @@ fn install_menus(cx: &mut App) {
         .collect();
     let mut recent_items: Vec<MenuItem> = recent
         .iter()
-        .map(|path| {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            MenuItem::action(name, OpenRecent { path: path.clone() })
-        })
+        .zip(recent::menu_names(&recent))
+        .map(|(path, name)| MenuItem::action(name, OpenRecent { path: path.clone() }))
         .collect();
     if !recent_items.is_empty() {
         recent_items.push(MenuItem::separator());
