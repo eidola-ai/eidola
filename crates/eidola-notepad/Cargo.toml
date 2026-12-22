@@ -46,6 +46,7 @@ libc = "0.2"
 [dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.15", features = ["test-support"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", features = ["test-support", "font-kit", "wayland"] }
+serde_json = "1"
 tempfile = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 

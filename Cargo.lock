@@ -3537,6 +3537,7 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "libc",
+ "serde_json",
  "tempfile",
 ]
 
@@ -5060,6 +5061,7 @@ dependencies = [
  "ratex-parser",
  "ratex-types",
  "rustix 1.1.6",
+ "serde_json",
  "smallvec",
  "unicode-segmentation",
 ]

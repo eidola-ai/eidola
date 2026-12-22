@@ -25,6 +25,7 @@ use gpui::{
     Pixels, Point, RenderOnce, Subscription, UTF16Selection, Window, actions, div, prelude::*, px,
 };
 
+use crate::accessibility::Accessibility;
 use crate::element::{BlockElement, LaidOutBlock};
 use crate::event::{EditorEvent, MarkdownEditorEvent};
 use crate::formatting::InlineFormat;
@@ -1087,20 +1088,24 @@ impl MarkdownEditorState {
     }
 
     pub fn render_spec(&self) -> RenderSpec {
-        let tree = parse(&self.state.markdown);
+        self.render_tree(&parse(&self.state.markdown))
+    }
+
+    /// Render `tree`, the parse of the document.
+    fn render_tree(&self, tree: &[crate::syntax::SyntaxNode]) -> RenderSpec {
         // A disabled (read-only) editor renders as *published* markdown: there
         // is no live cursor, so every WYSIWYG delimiter is hidden and the
         // content reads as finished prose. This is what makes a read-only post
         // pixel-identical to a clean rendered reply (used by the space view to
         // render every transcript post through the same editor as the composer).
         if self.disabled {
-            let mut spec = render_readonly(&self.state, &tree);
+            let mut spec = render_readonly(&self.state, tree);
             if self.hide_frontmatter {
                 crate::render::hide_frontmatter(&mut spec, &self.state.markdown);
             }
             spec
         } else {
-            render(&self.state, &tree)
+            render(&self.state, tree)
         }
     }
 
@@ -2317,15 +2322,82 @@ impl MarkdownEditorState {
     /// link is there.
     fn link_at(&self, offset: usize) -> Option<crate::link::LinkTarget> {
         self.on_link_click.as_ref()?;
-        let mut cache = self.link_spans.borrow_mut();
-        let fresh = matches!(&*cache, Some((text, _)) if *text == self.state.markdown);
-        if !fresh {
-            let tree = parse(&self.state.markdown);
-            let spans = crate::link::link_spans(&self.state.markdown, &tree);
-            *cache = Some((self.state.markdown.clone(), spans));
+        if !self.link_spans_are_fresh() {
+            self.refresh_link_spans(&parse(&self.state.markdown));
         }
+        let cache = self.link_spans.borrow();
         let (_, spans) = cache.as_ref()?;
         crate::link::span_at(spans, offset).map(|s| s.target.clone())
+    }
+
+    fn link_spans_are_fresh(&self) -> bool {
+        matches!(&*self.link_spans.borrow(), Some((text, _)) if *text == self.state.markdown)
+    }
+
+    /// Bring the document's link spans up to date from `tree`, its parse.
+    fn refresh_link_spans(&self, tree: &[crate::syntax::SyntaxNode]) {
+        if !self.link_spans_are_fresh() {
+            let spans = crate::link::link_spans(&self.state.markdown, tree);
+            *self.link_spans.borrow_mut() = Some((self.state.markdown.clone(), spans));
+        }
+    }
+
+    /// Carry out what assistive technology asked of the text field, whose
+    /// positions are characters of the text `frame` described.
+    fn on_a11y_action(
+        &mut self,
+        action: gpui::accesskit::Action,
+        data: Option<&gpui::accesskit::ActionData>,
+        frame: &crate::accessibility::Frame,
+        cx: &mut Context<Self>,
+    ) {
+        use gpui::accesskit::{Action, ActionData};
+        // An input method's marked text is its own to replace.
+        if self.disabled || self.marked_range.is_some() {
+            return;
+        }
+        let described = frame.text.borrow();
+        let described = described
+            .as_ref()
+            .filter(|text| text.describes(&self.state.markdown));
+        match (action, data) {
+            (Action::SetTextSelection, data) => {
+                if let Some(selection) = described.and_then(|text| text.selection(data)) {
+                    self.dispatch(EditorEvent::SetSelection(selection), cx);
+                }
+            }
+            (Action::ReplaceSelectedText, Some(ActionData::Value(text))) => {
+                self.replace_selection(text, cx);
+            }
+            (Action::SetValue, Some(ActionData::Value(value))) => {
+                let Some(edit) = described.and_then(|text| text.replacement(value)) else {
+                    return;
+                };
+                self.dispatch(
+                    EditorEvent::SetSelection(Selection::range(edit.range.start, edit.range.end)),
+                    cx,
+                );
+                self.replace_selection(&edit.text, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Put `text` where the selection is: typed, or pasted if it has lines.
+    fn replace_selection(&mut self, text: &str, cx: &mut Context<Self>) {
+        let event = if text.contains('\n') {
+            EditorEvent::Paste {
+                text: text.to_owned(),
+                internal: false,
+            }
+        } else if !text.is_empty() {
+            EditorEvent::InsertText(text.to_owned())
+        } else if !self.state.selection.is_collapsed() {
+            EditorEvent::DeleteBackward
+        } else {
+            return;
+        };
+        self.dispatch(event, cx);
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2691,6 +2763,7 @@ pub struct MarkdownEditor {
     on_highlight_click: Option<HighlightClickHandler>,
     on_link_click: Option<LinkClickHandler>,
     on_context_menu: Option<ContextMenuHandler>,
+    accessibility: Option<Accessibility>,
 }
 
 impl MarkdownEditor {
@@ -2707,7 +2780,20 @@ impl MarkdownEditor {
             on_highlight_click: None,
             on_link_click: None,
             on_context_menu: None,
+            accessibility: None,
         }
+    }
+
+    /// Describe the editor to assistive technology: a text field while it is
+    /// editable, a structured document while it is read-only (see
+    /// [`crate::accessibility`]). The editor is then one node with its text
+    /// beneath it, so a host wrapping it names nothing itself and repeats none
+    /// of its text. Without this prop the editor is not described at all,
+    /// which is what text still streaming in wants. It never changes what is
+    /// drawn, and costs nothing while accessibility is inactive.
+    pub fn accessible(mut self, accessibility: Accessibility) -> Self {
+        self.accessibility = Some(accessibility);
+        self
     }
 
     /// Typographic / color overrides for this frame. Theme-derived color
@@ -2878,7 +2964,13 @@ impl RenderOnce for MarkdownEditor {
             .unwrap_or_else(|| MarkdownStyle::from_theme(cx));
         style.refresh_theme_colors(cx);
 
-        let spec = self.state.read(cx).render_spec();
+        let accessibility = self
+            .accessibility
+            .clone()
+            .filter(|_| window.is_a11y_active());
+        let tree = parse(&self.state.read(cx).state.markdown);
+        let mut spec = self.state.read(cx).render_tree(&tree);
+        style.title_alerts(&mut spec.blocks);
         self.state
             .read(cx)
             .shape_cache
@@ -2888,6 +2980,10 @@ impl RenderOnce for MarkdownEditor {
         let source: std::sync::Arc<str> = self.state.read(cx).state.markdown.as_str().into();
         let state = self.state.clone();
         let disabled = self.disabled;
+
+        let described = accessibility
+            .is_some()
+            .then(|| Rc::new(crate::accessibility::Frame::default()));
 
         let mut container = div()
             .id("markdown-editor")
@@ -3057,17 +3153,34 @@ impl RenderOnce for MarkdownEditor {
                 .checked_sub(1)
                 .and_then(|i| containers_per_block.get(i).cloned());
             let next_containers = containers_per_block.get(idx + 1).cloned();
-            container = container.child(BlockElement::new(
-                block,
-                idx,
-                is_last,
-                next_block_start,
-                prev_containers,
-                next_containers,
-                state.clone(),
-                source.clone(),
-                style.clone(),
-            ));
+            container = container.child(
+                BlockElement::new(
+                    block,
+                    idx,
+                    is_last,
+                    next_block_start,
+                    prev_containers,
+                    next_containers,
+                    state.clone(),
+                    source.clone(),
+                    style.clone(),
+                )
+                .described(described.clone()),
+            );
+        }
+
+        if let (Some(accessibility), Some(frame)) = (accessibility, &described) {
+            container = describe(
+                container,
+                accessibility,
+                &state,
+                frame,
+                tree,
+                source,
+                style,
+                window,
+                cx,
+            );
         }
 
         // Window-global drag tracking. `on_mouse_down` starts a selection, but
@@ -3098,10 +3211,14 @@ impl RenderOnce for MarkdownEditor {
         // handlers). Listeners are cleared each frame, so a hitbox-free `canvas`
         // re-registers them every frame.
         let drag_state = state.clone();
+        let (on_link, on_embed) = (self.on_link_click, self.on_embed_click);
         container = container.child(
             gpui::canvas(
                 |_, _, _| {},
                 move |_bounds, _, window, _cx| {
+                    if let Some(frame) = &described {
+                        frame.register_presses(on_link.as_ref(), on_embed.as_ref(), window);
+                    }
                     let move_state = drag_state.clone();
                     window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _window, cx| {
                         if phase != gpui::DispatchPhase::Bubble {
@@ -3146,6 +3263,72 @@ impl RenderOnce for MarkdownEditor {
         // unless `disabled`.
         container
     }
+}
+
+/// Make `container` the editor's node, described from what the frame lays out.
+#[allow(clippy::too_many_arguments)]
+fn describe(
+    container: gpui::Stateful<gpui::Div>,
+    accessibility: Accessibility,
+    state: &Entity<MarkdownEditorState>,
+    frame: &Rc<crate::accessibility::Frame>,
+    tree: Vec<crate::syntax::SyntaxNode>,
+    source: std::sync::Arc<str>,
+    style: MarkdownStyle,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::Stateful<gpui::Div> {
+    use gpui::accesskit::{Action, Role};
+
+    let editor = state.read(cx);
+    let editable = !editor.disabled;
+    // Links are looked up again only for a document that has changed.
+    if editor.on_link_click.is_some() {
+        editor.refresh_link_spans(&tree);
+    }
+    let links = match &*editor.link_spans.borrow() {
+        Some((_, spans)) if editor.on_link_click.is_some() => spans.clone(),
+        _ => Vec::new(),
+    };
+    let document = crate::accessibility::Document {
+        frame: frame.clone(),
+        source,
+        tree,
+        links,
+        embeds: editor.state.embeds.clone(),
+        embeds_press: editor.on_embed_click.is_some(),
+        words: accessibility.words,
+        style,
+        scale: window.scale_factor(),
+        field: editable.then(|| (editor.state.selection, editor.caret_downstream())),
+    };
+    let mut container = container
+        .role(if editable {
+            Role::MultilineTextInput
+        } else {
+            Role::Document
+        })
+        .aria_label(accessibility.label);
+    if let Some(id) = accessibility.id {
+        container = container.accessibility_id(id);
+    }
+    if editable {
+        if let Some(placeholder) = accessibility.placeholder {
+            container = container.aria_placeholder(placeholder);
+        }
+        for action in [
+            Action::SetTextSelection,
+            Action::ReplaceSelectedText,
+            Action::SetValue,
+        ] {
+            let state = state.clone();
+            let frame = frame.clone();
+            container = container.on_a11y_action(action, move |data, _, cx| {
+                state.update(cx, |st, cx| st.on_a11y_action(action, data, &frame, cx));
+            });
+        }
+    }
+    container.a11y_synthetic_children(move |builder| document.describe(builder))
 }
 
 /// A key binding whose chord uses gpui's `secondary-` modifier alias (⌘ on
