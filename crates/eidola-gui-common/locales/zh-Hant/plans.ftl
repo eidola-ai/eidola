@@ -27,3 +27,4 @@ plans-price-cadence =
 plans-credits-one-time = { $credits } 點額度，自購買之日起一年後過期
 plans-credits-recurring = { $credits } 點額度，在每個計費週期結束時過期
 plans-credits-described = { $line } —— { $description }
+plans-option-name = { $name } — { $price }
