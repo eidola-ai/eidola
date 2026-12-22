@@ -20,7 +20,7 @@ use eidola_app_core::updater::mobile::{
     ActivatedBundle, BundleState, BundleUpdate, EMBEDDED, PendingBundleUpdate, ServingBundle,
 };
 use eidola_app_core::updater::{ReleaseCheckError, ReleaseEvidence, ReleaseIndex, ReleaseSummary};
-use eidola_mobile::protocol::Hello;
+use eidola_mobile::protocol::{Hello, ShellError};
 use eidola_mobile::ui::host::Host;
 use eidola_mobile::ui::update_store::{UpdateDisplay, UpdateStore};
 use futures_util::future::LocalBoxFuture;
@@ -126,10 +126,10 @@ impl Host for CountingHost {
     fn hello(&self) -> &Hello {
         &self.hello
     }
-    fn open_external(&self, _: String) -> LocalBoxFuture<'static, Result<(), String>> {
+    fn open_external(&self, _: String) -> LocalBoxFuture<'static, Result<(), ShellError>> {
         Box::pin(async { Ok(()) })
     }
-    fn bundle_state(&self) -> LocalBoxFuture<'static, Result<BundleState, String>> {
+    fn bundle_state(&self) -> LocalBoxFuture<'static, Result<BundleState, ShellError>> {
         Box::pin(async { Ok(state(EMBEDDED)) })
     }
     fn check_update(

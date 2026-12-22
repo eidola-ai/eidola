@@ -869,7 +869,12 @@ impl Render for LibraryView {
             root = root.child(
                 h_flex()
                     .id("library-op-error")
-                    .probe("library/op-error", gpui::Role::Alert, err.clone())
+                    .probe_value(
+                        "library/op-error",
+                        gpui::Role::Alert,
+                        err.clone(),
+                        err.clone(),
+                    )
                     .mx_10()
                     .mb_2()
                     .px_3()
@@ -947,8 +952,8 @@ impl Render for LibraryView {
                     .probe_value(
                         "library/refresh-error",
                         gpui::Role::Alert,
-                        msg::library_stale_retry(cx),
-                        err,
+                        msg::library_refresh_failed(cx, err.to_string()),
+                        msg::library_refresh_failed(cx, err.to_string()),
                     )
                     .w_full()
                     .px_10()

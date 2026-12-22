@@ -30,6 +30,7 @@ use eidola_app_core::updates::{ClaimsComparison, ReleaseReview};
 use gpui::{Context, Task};
 
 use super::host::Host;
+use crate::protocol::ShellError;
 
 /// What the update check found, and what became of an approval.
 #[derive(Debug, Clone)]
@@ -49,7 +50,8 @@ pub enum UpdateDisplay {
     /// A newer release verified and records a bundle: waiting for the user.
     Available(Rc<Offer>),
     /// The bytes arrived and did not verify: possibly a fake release or a
-    /// compromised channel. Never offered.
+    /// compromised channel. Never offered. `reason` is the check's own words
+    /// (English), which the screen quotes.
     Unverifiable {
         reason: String,
     },
@@ -58,6 +60,7 @@ pub enum UpdateDisplay {
         review: Rc<ReleaseReview>,
     },
     /// The check could not reach the release feed. Not a security signal.
+    /// `reason` is as in [`Self::Unverifiable`].
     CheckFailed {
         reason: String,
     },
@@ -121,7 +124,7 @@ pub struct UpdateStore {
     check_task: Option<Task<()>>,
     install_task: Option<Task<()>>,
     /// Where the shell's provisional activation stands.
-    report: Option<Result<BundleReport, String>>,
+    report: Option<Result<BundleReport, ShellError>>,
     state: Option<BundleState>,
     report_task: Option<Task<()>>,
     revert_task: Option<Task<()>>,
@@ -165,7 +168,7 @@ impl UpdateStore {
         self.install_task.is_none() && self.check_task.is_none()
     }
 
-    pub fn report(&self) -> Option<&Result<BundleReport, String>> {
+    pub fn report(&self) -> Option<&Result<BundleReport, ShellError>> {
         self.report.as_ref()
     }
 

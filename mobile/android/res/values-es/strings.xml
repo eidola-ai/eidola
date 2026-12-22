@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="bundle_digest">Resumen del paquete</string>
+    <string name="running_bundle">Paquete en ejecución</string>
+    <string name="version_confirmed">Versión: %1$s (confirmada)</string>
+    <string name="version_on_trial">Versión: %1$s (a prueba)</string>
+    <string name="digest_heading">Resumen SHA-256:</string>
+    <string name="digest_computing">(calculando)</string>
+    <string name="next_launch">Próximo inicio: %1$s</string>
+    <string name="shell_line">Shell %1$s, contrato %2$s</string>
+    <string name="copy_digest">Copiar resumen</string>
+    <string name="done">Listo</string>
+</resources>

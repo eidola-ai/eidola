@@ -221,6 +221,8 @@ The shell's one piece of UI is the **bundle sheet**, drawn natively and so out o
 
 It opens from the app icon: a long press on the home-screen icon offers **Bundle digest** (a home-screen quick action on iOS, a launcher shortcut on Android), which opens the app and shows the sheet over it.
 
+The shell's words are the platform's own localized resources (`ios/Shell/<language>.lproj`, `android/res/values-<language>`), the same strings in the same languages as the app's own locales: English, Spanish, French, Simplified and Traditional Chinese. They follow the device's language, not the choice made in the app, which the shell cannot read. The sheet is the platform's standard alert, so its text scales and VoiceOver and TalkBack read it as they do any other. Copying is unavailable until the digest is computed.
+
 ## Screen and keyboard
 
 - **Android** draws edge to edge, and its WebView reports zero safe-area insets and does not shrink for the soft keyboard. The shell therefore pads the WebView by the system bars, the display cutout and the keyboard: the page's viewport is exactly the visible, unobstructed area, and `env(safe-area-inset-*)` is zero.
