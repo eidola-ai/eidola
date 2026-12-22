@@ -4511,6 +4511,15 @@ async fn write_ending(
     } else {
         5
     };
+    // The engine's breakdown: half the output spent reasoning when there was
+    // any (`reasoning_tokens`), as an Eidola node reports it on every usage.
+    let usage = serde_json::json!({
+        "prompt_tokens": reported_prompt_tokens(),
+        "completion_tokens": reported_completion_tokens(completion_tokens),
+        "completion_tokens_details": {
+            "reasoning_tokens": if reasoning.is_empty() { 0 } else { completion_tokens / 2 },
+        },
+    });
     if request.get("stream").and_then(|s| s.as_bool()) != Some(true) {
         let mut body = serde_json::json!({
             "choices": [{
@@ -4521,7 +4530,7 @@ async fn write_ending(
                 },
                 "finish_reason": finish,
             }],
-            "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(completion_tokens) },
+            "usage": usage,
         });
         if finish == "length" {
             body["choices"][0]["continuable"] = serde_json::json!(exact);
@@ -4549,7 +4558,7 @@ async fn write_ending(
     }
     let mut terminal = serde_json::json!({
         "choices": [{ "delta": {}, "finish_reason": finish }],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(completion_tokens) }
+        "usage": usage,
     });
     if finish == "length" {
         terminal["choices"][0]["continuable"] = serde_json::json!(exact);
@@ -4899,7 +4908,11 @@ async fn write_sse_metadata_then(
     stream.write_all(&send_event(content.to_string())).await?;
     let usage = serde_json::json!({
         "choices": [],
-        "usage": { "prompt_tokens": reported_prompt_tokens(), "completion_tokens": reported_completion_tokens(5) }
+        "usage": {
+            "prompt_tokens": reported_prompt_tokens(),
+            "completion_tokens": reported_completion_tokens(5),
+            "completion_tokens_details": { "reasoning_tokens": 3 },
+        }
     });
     stream.write_all(&send_event(usage.to_string())).await?;
     let mut metadata = serde_json::json!({

@@ -1933,6 +1933,56 @@ fn a_billed_streams_usage_reaches_only_a_caller_that_asked() {
     }
 }
 
+/// **The usage breakdown reaches the caller as the gateway reported it**: the
+/// output spent reasoning (`completion_tokens_details.reasoning_tokens`) on
+/// the usage chunk of a stream, and on the usage of an answer assembled for a
+/// caller that did not stream.
+#[test]
+fn the_reasoning_breakdown_reaches_the_caller_as_the_gateway_reported_it() {
+    for streamed in [true, false] {
+        run(move || {
+            let (_mock, core, _dir) = core_for(MockConfig {
+                chat: ChatBehavior::StreamingMetadataThen(StreamEnd::Done),
+                ..Default::default()
+            });
+            with_account(&core);
+            let key = armed(&core);
+            let core = Arc::new(core);
+            let stream = if streamed {
+                r#","stream":true,"stream_options":{"include_usage":true}"#
+            } else {
+                ""
+            };
+            let (status, body) = core.runtime().block_on(exchange(
+                &core,
+                &post(
+                    "/v1/chat/completions",
+                    &key,
+                    &format!(
+                        r#"{{"model":"{MODEL}","messages":[{{"role":"user","content":"hi"}}]{stream}}}"#
+                    ),
+                ),
+            ));
+            assert_eq!(status, 200, "{body}");
+            let usage = if streamed {
+                data_payloads(&body)
+                    .iter()
+                    .filter_map(|d| serde_json::from_str::<serde_json::Value>(d).ok())
+                    .find_map(|c| c.get("usage").cloned())
+                    .expect("the usage chunk")
+            } else {
+                serde_json::from_str::<serde_json::Value>(&body).expect("the answer")["usage"]
+                    .clone()
+            };
+            assert_eq!(usage["completion_tokens"], 5, "{body}");
+            assert_eq!(
+                usage["completion_tokens_details"]["reasoning_tokens"], 3,
+                "{body}"
+            );
+        });
+    }
+}
+
 #[test]
 fn no_downstream_header_reaches_the_upstream() {
     run(|| {

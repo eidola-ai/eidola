@@ -936,6 +936,21 @@
           }
         }
       },
+      "CompletionTokensDetails": {
+        "type": "object",
+        "description": "What `completion_tokens` were spent on.",
+        "required": [
+          "reasoning_tokens"
+        ],
+        "properties": {
+          "reasoning_tokens": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The completion tokens the model sampled inside its reasoning\n(`reasoning_content`), at most `completion_tokens`: the reasoning's own\ndelimiters included, and never a token of the answer or of a tool call.\nA token counts when all the text it completes lies inside the\nreasoning; when the output ends inside the reasoning (the token limit,\na stop sequence, or the model ending its turn there), every token does.\nZero when the model did not reason.",
+            "minimum": 0
+          }
+        }
+      },
       "ContentPart": {
         "oneOf": [
           {
@@ -2009,6 +2024,17 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          },
+          "completion_tokens_details": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompletionTokensDetails",
+                "description": "The breakdown of `completion_tokens`: informational, never priced."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "prompt_tokens": {
             "type": "integer",

@@ -45,6 +45,22 @@ pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub total_tokens: u32,
+    /// The breakdown of `completion_tokens`: informational, never priced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+/// What `completion_tokens` were spent on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CompletionTokensDetails {
+    /// The completion tokens the model sampled inside its reasoning
+    /// (`reasoning_content`), at most `completion_tokens`: the reasoning's own
+    /// delimiters included, and never a token of the answer or of a tool call.
+    /// A token counts when all the text it completes lies inside the
+    /// reasoning; when the output ends inside the reasoning (the token limit,
+    /// a stop sequence, or the model ending its turn there), every token does.
+    /// Zero when the model did not reason.
+    pub reasoning_tokens: u32,
 }
 
 /// A streaming chat completion chunk.
