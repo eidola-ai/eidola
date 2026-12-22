@@ -4100,7 +4100,7 @@ pub(crate) mod tests {
 
         let mut keys = Cache::new();
         let hash = add_key(&mut keys, SystemTime::now() + DAY);
-        let params = keys[&hash].params.clone();
+        let params = crate::credentials::params().clone();
         let public = keys[&hash].secret_key.public().clone();
         let mut spends = Vec::new();
         for (_, _, _, hold, _) in &cases {

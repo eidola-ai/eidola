@@ -14,16 +14,16 @@
 //! rotated authorization key strands no issuance already paid for.
 
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use anonymous_credits::p384::{IssuanceRequest, Params, PrivateKey, Scalar, credit_to_scalar};
+use anonymous_credits::p384::{IssuanceRequest, Params, Scalar, credit_to_scalar};
 use axum::Json;
 use axum::extract::State;
 use eidola_common::issuance_authorization::{
     AuthorizationKey, decode_hex_32, decode_issuance_request, issuance_request_digest,
 };
-use eidola_common::spend_credentials::ACT_L;
+use eidola_common::spend_credentials::{ACT_L, DOMAIN_SEPARATOR};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use utoipa::ToSchema;
@@ -149,27 +149,29 @@ fn answer(
     }))
 }
 
-/// Whether the gateway would sign `request` for `credits` under the issuer
-/// key whose domain separator is `domain_separator`: the request's proof of
-/// its commitment verifies against the key's public parameters. Checked with
-/// a throwaway key, since signing checks the proof first and the proof does
-/// not depend on the issuer's key; the throwaway signature is discarded.
-fn gateway_would_sign(request: &IssuanceRequest, credits: Scalar, domain_separator: &str) -> bool {
-    let mut parts = domain_separator.split(':');
-    let (Some("ACT-v1"), Some(org), Some(service), Some(deployment), Some(version), None) = (
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-        parts.next(),
-    ) else {
-        return false;
-    };
-    let params = Params::new(org, service, deployment, version);
-    PrivateKey::random(rand_core::OsRng)
-        .issue::<ACT_L>(&params, request, credits, Scalar::ZERO, rand_core::OsRng)
-        .is_ok()
+/// This deployment's issuance parameters, derived from its domain separator
+/// ([`DOMAIN_SEPARATOR`]): built once per process, when [`AppState::new`]
+/// forces them, and shared by every check.
+pub fn params() -> &'static Params {
+    static PARAMS: LazyLock<Params> = LazyLock::new(|| {
+        Params::from_domain_separator(DOMAIN_SEPARATOR)
+            .expect("the deployment's domain separator is well formed")
+    });
+    &PARAMS
+}
+
+/// Whether the gateway would sign `request` for `credits` under this
+/// deployment's parameters: exactly the checks its signing makes first
+/// (`IssuanceRequest::verify`), none of which depends on the issuer's key.
+fn gateway_would_sign(request: &IssuanceRequest, credits: Scalar) -> bool {
+    request.verify::<ACT_L>(params(), credits).is_ok()
+}
+
+/// The refusal of an issuance under a key stored with another deployment's
+/// domain separator: the gateway refuses to load such a key, so it would
+/// never sign under it.
+fn foreign_key() -> ServerError {
+    ServerError::Internal("the named issuer key is not under this deployment's parameters".into())
 }
 
 /// How many issuance proofs may wait for a thread, per thread.
@@ -393,9 +395,12 @@ async fn issue(
         .await?
         .ok_or_else(|| ServerError::Internal("an issuing key has no row".into()))?;
     drop(client);
+    if domain_separator != DOMAIN_SEPARATOR {
+        return Err(foreign_key());
+    }
     let would_sign = state
         .proof_checks
-        .check(move || gateway_would_sign(&issuance_request, credit_scalar, &domain_separator))
+        .check(move || gateway_would_sign(&issuance_request, credit_scalar))
         .await
         .inspect_err(|e| {
             if matches!(e, ServerError::Overloaded(_)) {
@@ -588,26 +593,45 @@ mod tests {
         );
     }
 
-    /// The check runs whole: a request whose proof verifies is one the
-    /// gateway would sign, under the key's domain separator, and one under
-    /// another key's parameters is not.
+    /// The check runs whole: a request whose proof verifies under the
+    /// deployment's parameters is one the gateway would sign, and one under
+    /// other parameters is not.
     #[tokio::test]
     async fn a_proof_is_checked_off_the_async_workers() {
         use anonymous_credits::p384::PreIssuance;
-        let domain_separator = "ACT-v1:eidola:test:dev:1";
-        let params = Params::new("eidola", "test", "dev", "1");
         let other = Params::new("eidola", "test", "dev", "2");
-        let request = PreIssuance::random(rand_core::OsRng).request(&params, rand_core::OsRng);
+        let request = PreIssuance::random(rand_core::OsRng).request(params(), rand_core::OsRng);
         let foreign = PreIssuance::random(rand_core::OsRng).request(&other, rand_core::OsRng);
         let credits = credit_to_scalar::<ACT_L>(100).unwrap();
         let checks = ProofChecks::default();
         for (request, expected) in [(request, true), (foreign, false)] {
-            let separator = domain_separator.to_string();
             let would_sign = checks
-                .check(move || gateway_would_sign(&request, credits, &separator))
+                .check(move || gateway_would_sign(&request, credits))
                 .await
                 .unwrap();
             assert_eq!(would_sign, expected);
+        }
+    }
+
+    /// **The check is the gateway's signing, short of the signature.** For
+    /// every amount and every request, honest or not, the check answers
+    /// exactly as an issuer key signing it would.
+    #[test]
+    fn the_check_is_exactly_whether_a_key_would_sign() {
+        use anonymous_credits::p384::{PreIssuance, PrivateKey};
+        let issuer = PrivateKey::random(rand_core::OsRng);
+        let honest = PreIssuance::random(rand_core::OsRng).request(params(), rand_core::OsRng);
+        let other = Params::new("eidola", "test", "dev", "2");
+        let foreign = PreIssuance::random(rand_core::OsRng).request(&other, rand_core::OsRng);
+        let max = (1u128 << ACT_L) - 1;
+        for request in [honest, foreign] {
+            for credits in [0, 1, 100, max, max + 1] {
+                let credits = credit_to_scalar::<128>(credits).unwrap();
+                let signs = issuer
+                    .issue::<ACT_L>(params(), &request, credits, Scalar::ONE, rand_core::OsRng)
+                    .is_ok();
+                assert_eq!(gateway_would_sign(&request, credits), signs);
+            }
         }
     }
 }

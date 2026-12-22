@@ -60,19 +60,11 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use eidola_app_core::AppCore;
 use eidola_common::issuer_calendar::{ISSUER_CALENDAR, IssuerCalendar};
-use eidola_common::spend_credentials::ACT_L;
+use eidola_common::spend_credentials::{ACT_L, DOMAIN_SEPARATOR};
 use rand_core::OsRng;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-
-// Domain-separator components: must match the client default
-// (`config::DEFAULT_DOMAIN_SEPARATOR`) and the server
-// (`credentials.rs`): `ACT-v1:eidola:inference:production:2026-03-05`.
-const DS_ORG: &str = "eidola";
-const DS_SERVICE: &str = "inference";
-const DS_DEPLOYMENT: &str = "production";
-const DS_VERSION: &str = "2026-03-05";
 
 const ISSUER_NAME: &str = "eidola";
 const ORIGIN_INFO: &str = "inference";
@@ -2105,7 +2097,7 @@ impl Issuer {
         let public_key_cbor = key.public().to_cbor().expect("encode public key");
         let key_hash: [u8; 32] = Sha256::digest(&public_key_cbor).into();
         let key_id_hex = hex::encode(key_hash);
-        let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
+        let params = Params::from_domain_separator(DOMAIN_SEPARATOR).expect("well formed");
         // request_context = issuer_name || origin_info || key_hash, then
         // SHA-256 → scalar (mirrors `credentials.rs`).
         let mut ctx = Vec::new();
@@ -2193,6 +2185,20 @@ impl Issuer {
 
     fn public_key_b64(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.key.public().to_cbor().expect("encode public key"))
+    }
+
+    /// Whether this key would sign a base64url CBOR `IssuanceRequest` for
+    /// `credits`: the checks [`Issuer::issue`] makes before it signs.
+    fn would_sign(&self, issuance_request_b64: &str, credits: i64) -> bool {
+        let Some(request) = URL_SAFE_NO_PAD
+            .decode(issuance_request_b64)
+            .ok()
+            .and_then(|cbor| IssuanceRequest::from_cbor(&cbor).ok())
+        else {
+            return false;
+        };
+        credit_to_scalar::<ACT_L>(credits as u128)
+            .is_ok_and(|credits| request.verify::<ACT_L>(&self.params, credits).is_ok())
     }
 
     /// Issue a credential for a base64url CBOR `IssuanceRequest` and credit
@@ -3082,7 +3088,7 @@ async fn handle_authorization(
         return write_json(stream, 409, &error_body("issuer key is not current")).await;
     }
     // A request the key could not sign is refused before the debit.
-    let Some(ir) = ir.filter(|ir| issuing.issue(ir, credits.max(1), None).is_some()) else {
+    let Some(ir) = ir.filter(|ir| issuing.would_sign(ir, credits.max(1))) else {
         return write_json(stream, 400, &error_body("issuance request invalid")).await;
     };
     let authorization = format!("authz-{}", uuid_like());
@@ -5761,7 +5767,7 @@ fn models_body(config: &MockConfig) -> String {
 }
 
 fn keys_body(issuer: &Issuer, config: &MockConfig) -> String {
-    let ds = format!("ACT-v1:{DS_ORG}:{DS_SERVICE}:{DS_DEPLOYMENT}:{DS_VERSION}");
+    let ds = DOMAIN_SEPARATOR;
     // Reproduce the production `/v1/keys` shape: the previous epoch's key
     // (out of its issuing window but still within `accept_until`) sorts
     // *ahead* of the current key. It carries a different public key, so a

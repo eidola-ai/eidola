@@ -2227,7 +2227,7 @@ async fn paid_handler_for(
     let (act, pre_refund) = spend(&keys[&hash], CREDITS, hold);
     let completion = Completion {
         pre_refund,
-        params: keys[&hash].params.clone(),
+        params: crate::credentials::params().clone(),
         spend_proof: act.spend_proof.clone(),
         public: keys[&hash].secret_key.public().clone(),
     };
@@ -2375,7 +2375,7 @@ async fn a_credential_is_issued_spent_refunded_and_spent_again_async() {
 
     let mut keys = Cache::new();
     let hash = add_key(&mut keys, std::time::SystemTime::now() + DAY);
-    let params = keys[&hash].params.clone();
+    let params = crate::credentials::params().clone();
     let public = keys[&hash].secret_key.public().clone();
     let authorization_key = AuthorizationKey::from_bytes([7; 32]);
     let state = paying_state(&router, keys, Some(&authorization_key));

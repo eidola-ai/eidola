@@ -17,6 +17,7 @@ use eidola_billing::store::{Purchase, Store};
 use eidola_common::issuance_authorization::{
     AuthorizationError, AuthorizationKey, AuthorizationKeys, IssuanceAuthorization,
 };
+use eidola_common::spend_credentials::DOMAIN_SEPARATOR;
 use eidola_server_accounts::AppState;
 use eidola_server_accounts::credentials::RETENTION_PAST_ACCEPT;
 use eidola_server_accounts::db::{self, IssuanceKeyState, IssuanceRecord};
@@ -28,12 +29,10 @@ use uuid::Uuid;
 
 const ACCOUNT_SECRET: &str = "issuance-test-secret";
 
-/// The domain separator of every test issuer key, and the parameters a
-/// client derives from it.
-const DOMAIN_SEPARATOR: &str = "ACT-v1:eidola:test:issuance:1";
-
+/// The parameters a client derives from the deployment's domain separator,
+/// which every test issuer key is stored with.
 fn params() -> Params {
-    Params::new("eidola", "test", "issuance", "1")
+    Params::from_domain_separator(DOMAIN_SEPARATOR).unwrap()
 }
 
 struct TestDb {
@@ -121,6 +120,18 @@ impl TestDb {
     /// the database clock. The account service reads only its public columns,
     /// so its private half is a placeholder. Returns its id.
     async fn key(&self, issue_from: f64, issue_until: f64, accept_until: f64) -> String {
+        self.key_under(DOMAIN_SEPARATOR, issue_from, issue_until, accept_until)
+            .await
+    }
+
+    /// [`TestDb::key`], stored with `domain_separator`.
+    async fn key_under(
+        &self,
+        domain_separator: &str,
+        issue_from: f64,
+        issue_until: f64,
+        accept_until: f64,
+    ) -> String {
         let mut public_key = [0u8; 32];
         OsRng.fill_bytes(&mut public_key);
         let id = hex::encode(Sha256::digest(public_key));
@@ -140,7 +151,7 @@ impl TestDb {
                     &issue_from,
                     &issue_until,
                     &accept_until,
-                    &DOMAIN_SEPARATOR,
+                    &domain_separator,
                 ],
             )
             .await
@@ -385,6 +396,26 @@ fn an_issuance_is_authorized_once_debited_once_and_verifies_only_for_its_request
             let (status, _) =
                 post_issuance(&state, account, &other, 1_000, &"6b".repeat(32), key).await;
             assert_eq!(status, expected, "under {key}");
+        }
+        assert_eq!(db.balance(account).await, 4_000);
+
+        // A key stored with another deployment's domain separator is one the
+        // gateway would never sign under: refused, undebited, even for a
+        // request made under that separator's parameters.
+        let foreign_key = db
+            .key_under("ACT-v1:someone:else:x:y", ISSUING.0, ISSUING.1, ISSUING.2)
+            .await;
+        for request in [&other, &foreign] {
+            let (status, _) = post_issuance(
+                &state,
+                account,
+                request,
+                1_000,
+                &"6c".repeat(32),
+                &foreign_key,
+            )
+            .await;
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         }
         assert_eq!(db.balance(account).await, 4_000);
 

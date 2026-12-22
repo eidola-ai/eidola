@@ -17,8 +17,9 @@
 //! of a streamed response, its writer and its reader ([`stream_shape`]), the
 //! refund recovery key's wire form ([`refund_key`]), the public
 //! calendar issuer key windows are checked against ([`issuer_calendar`]), the
-//! `credentials` member a spend travels in and the ACT parameter `L`
-//! (`spend_credentials`, behind the `spend-credentials` feature), the
+//! `credentials` member a spend travels in and the ACT parameter `L` and
+//! domain separator (`spend_credentials`, behind the `spend-credentials`
+//! feature), the
 //! platform-endorsements release tag grammar every reader of a vendored
 //! release and `tinfoil-verifier` parse with ([`platform_release`]), how a
 //! process reads its environment under `EIDOLA_ENV_PREFIX` ([`env`]: the

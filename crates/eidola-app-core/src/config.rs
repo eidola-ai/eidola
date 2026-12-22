@@ -6,12 +6,14 @@ use tinfoil_verifier::{AllowedMeasurement, PlatformMeasurement, SevSnpPin};
 
 use crate::error::AppError;
 
-/// The expected domain separator for credential operations.
+/// The expected domain separator for credential operations: the deployment's
+/// (`eidola_common::spend_credentials::DOMAIN_SEPARATOR`), unless a backend
+/// overrides it.
 ///
 /// Checked against the server's advertised domain separator before issuing or
 /// spending any credential. An exact match is required to prevent a malicious
 /// operator from silently partitioning users into smaller anonymity sets.
-pub const DEFAULT_DOMAIN_SEPARATOR: &str = "ACT-v1:eidola:inference:production:2026-03-05";
+pub const DEFAULT_DOMAIN_SEPARATOR: &str = eidola_common::spend_credentials::DOMAIN_SEPARATOR;
 
 /// Embedded fallback for the inference model. The `default_model` config key
 /// is gone (Participants v1); this is the model the seeded "Default" space

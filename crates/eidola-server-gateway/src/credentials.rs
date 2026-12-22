@@ -5,7 +5,7 @@
 //! (`POST /v1/credentials/issue`), which did the debiting.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, Payload};
@@ -36,7 +36,7 @@ use eidola_common::issuance_authorization::{
 use eidola_common::issuer_calendar::{
     EpochWindows, ISSUER_CALENDAR, RETENTION_PAST_ACCEPT_SECS, rfc3339_utc,
 };
-use eidola_common::spend_credentials::ACT_L;
+use eidola_common::spend_credentials::{ACT_L, DOMAIN_SEPARATOR};
 
 // ---------------------------------------------------------------------------
 // Key cache types
@@ -45,7 +45,6 @@ use eidola_common::spend_credentials::ACT_L;
 /// A decrypted issuer key held in memory.
 pub struct DecryptedIssuerKey {
     pub secret_key: PrivateKey,
-    pub params: Params,
     pub key_hash: [u8; 32],
     /// The key's public half (CBOR), as `GET /v1/keys` serves it.
     pub public_key: Vec<u8>,
@@ -851,53 +850,18 @@ fn recorded_by_this_call(
 }
 
 // ---------------------------------------------------------------------------
-// Domain separator
+// Issuance parameters
 // ---------------------------------------------------------------------------
 
-/// Domain separator components for credential operations.
-///
-/// These are baked into all credential issuance and verification via
-/// `Params::new()`, which constructs the full domain separator string
-/// `ACT-v1:{ORG}:{SERVICE}:{DEPLOYMENT}:{VERSION}`.
-///
-/// Per the ACT spec (draft-schlesinger-cfrg-act), the version field is an
-/// ISO 8601 date indicating when parameters were generated. Critically,
-/// the domain separator is orthogonal to key rotation:
-///
-/// - **Key rotation** (every ~7 days) provides temporal epoch boundaries,
-///   nullifier partitioning, and bounds the lifetime of issued credentials.
-///   Keys rotate frequently and automatically.
-///
-/// - **Domain separator** provides cryptographic isolation between different
-///   deployments, services, and protocol versions. It changes only on
-///   protocol upgrades or deployment changes — never as part of routine
-///   key rotation.
-///
-/// We intentionally do NOT rotate the domain separator on a schedule.
-/// Doing so would shrink the anonymity set (which is the intersection of
-/// users sharing the same key AND domain separator) without providing any
-/// benefit that key rotation doesn't already give. Nullifiers are partitioned
-/// by issuer key, not domain separator, so shorter domain separator epochs
-/// would not enable earlier pruning. The spec itself frames version changes
-/// as exceptional: "When parameters need to be updated (e.g., for security
-/// reasons or protocol upgrades), a new version date MUST be used."
-///
-/// If these values ever need to change, all existing credentials become
-/// unspendable under the new parameters — this is by design (cryptographic
-/// isolation), but means changes must be coordinated with a migration plan.
-const DS_ORG: &str = "eidola";
-const DS_SERVICE: &str = "inference";
-const DS_DEPLOYMENT: &str = "production";
-const DS_VERSION: &str = "2026-03-05";
-
-/// The full domain separator string, for storage in the database.
-/// Must match what `Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION)`
-/// produces internally.
-fn domain_separator() -> String {
-    format!(
-        "ACT-v1:{}:{}:{}:{}",
-        DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION
-    )
+/// This deployment's issuance parameters, derived from its domain separator
+/// ([`DOMAIN_SEPARATOR`]): built once per process, when [`AppState::new`]
+/// forces them, and shared by every key, verification and signing.
+pub fn params() -> &'static Params {
+    static PARAMS: LazyLock<Params> = LazyLock::new(|| {
+        Params::from_domain_separator(DOMAIN_SEPARATOR)
+            .expect("the deployment's domain separator is well formed")
+    });
+    &PARAMS
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,7 +965,7 @@ fn cache_key(
     if cache.contains_key(&key_hash) {
         return Ok(key_hash);
     }
-    if row.id != hex::encode(key_hash) || row.domain_separator != domain_separator() {
+    if row.id != hex::encode(key_hash) || row.domain_separator != DOMAIN_SEPARATOR {
         return Err(refused_key_record());
     }
     let (Some(windows), Some(epoch)) = (
@@ -1014,14 +978,12 @@ fn cache_key(
     let plaintext = decrypt_private_key(master_key, &row.id, &aad, &row.private_key_enc)
         .map_err(|_| refused_key_record())?;
     let secret_key = PrivateKey::from_cbor(&plaintext).map_err(|_| refused_key_record())?;
-    let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
     let request_context = compute_request_context(&key_hash);
     let request_context_scalar = request_context_to_scalar(&request_context);
     cache.insert(
         key_hash,
         Arc::new(DecryptedIssuerKey {
             secret_key,
-            params,
             key_hash,
             public_key: row.public_key.clone(),
             request_context_scalar,
@@ -1051,15 +1013,14 @@ fn generate_key(master_key: &[u8; 32], epoch: u64) -> Result<db::IssuerKeyRow, S
     let (issue_from, issue_until, accept_until) = epoch_instants(epoch)?;
     let windows = calendar_windows(issue_from, issue_until, accept_until)
         .ok_or_else(|| ServerError::Internal("issuer epoch out of range".to_string()))?;
-    let ds = domain_separator();
-    let aad = issuer_key_aad(&id, &public_key_cbor, &ds, windows);
+    let aad = issuer_key_aad(&id, &public_key_cbor, DOMAIN_SEPARATOR, windows);
     let encrypted = encrypt_private_key(master_key, &id, &aad, &private_key_cbor)?;
 
     Ok(db::IssuerKeyRow {
         id,
         private_key_enc: encrypted,
         public_key: public_key_cbor,
-        domain_separator: ds,
+        domain_separator: DOMAIN_SEPARATOR.to_string(),
         issue_from,
         issue_until,
         accept_until,
@@ -1295,9 +1256,9 @@ pub async fn load_key(
 /// Verify `act`'s spend proof under `key` and, only if it verifies, sign a
 /// refund returning `t` credits.
 ///
-/// This is the gateway's one call into the ACT verifier. The crate
-/// (`anonymous-credit-tokens` 0.4) has no verify-only operation:
-/// `PrivateKey::refund` verifies the proof and then signs, and the refund it
+/// This is the gateway's one call into the ACT spend verifier. The crate has
+/// no verify-only operation for a spend, whose verification needs the
+/// issuer's private key: `PrivateKey::refund` verifies the proof and then signs, and the refund it
 /// signs commits to `t` (both its signature and its proof of correctness are
 /// computed over it), so a refund signed for one `t` cannot be turned into
 /// one for another. A caller that does not yet know its final `t` therefore
@@ -1317,7 +1278,7 @@ fn verify_and_refund(
     #[cfg(test)]
     verification_count::record(&act.spend_proof);
     key.secret_key
-        .refund::<ACT_L>(&key.params, &act.spend_proof, t, OsRng)
+        .refund::<ACT_L>(params(), &act.spend_proof, t, OsRng)
 }
 
 /// The refusal for a presented spend whose request context is not `key`'s.
@@ -1721,7 +1682,7 @@ pub async fn list_keys(
         .map(|k| IssuerKeyResponse {
             id: hex::encode(k.key_hash),
             public_key: URL_SAFE_NO_PAD.encode(&k.public_key),
-            domain_separator: domain_separator(),
+            domain_separator: DOMAIN_SEPARATOR.to_string(),
             // The calendar's one spelling, which the client compares
             // byte for byte. Every cached key's instants are whole seconds.
             issue_from: wire_instant(k.issue_from),
@@ -1842,7 +1803,7 @@ async fn issue(
         .proof_verifier
         .unpaid(move || {
             key.secret_key.issue::<ACT_L>(
-                &key.params,
+                params(),
                 &issuance_request,
                 credit_scalar,
                 key.request_context_scalar,
@@ -2416,8 +2377,7 @@ pub(crate) mod tests {
         let issue_until = issue_from + Duration::from_secs(WEEK_SECS);
         let accept_until = issue_until + Duration::from_secs(WEEK_SECS);
         let windows = calendar_windows(issue_from, issue_until, accept_until).unwrap();
-        let ds = domain_separator();
-        let aad = issuer_key_aad(&id, &public_key, &ds, windows);
+        let aad = issuer_key_aad(&id, &public_key, DOMAIN_SEPARATOR, windows);
         let row = db::IssuerKeyRow {
             private_key_enc: encrypt_private_key(
                 &master_key,
@@ -2428,7 +2388,7 @@ pub(crate) mod tests {
             .unwrap(),
             id,
             public_key,
-            domain_separator: ds,
+            domain_separator: DOMAIN_SEPARATOR.to_string(),
             issue_from,
             issue_until,
             accept_until,
@@ -2522,7 +2482,7 @@ pub(crate) mod tests {
     fn test_domain_separator_is_stable() {
         // The domain separator must never change between key rotations.
         assert_eq!(
-            domain_separator(),
+            DOMAIN_SEPARATOR,
             "ACT-v1:eidola:inference:production:2026-03-05"
         );
     }
@@ -2582,8 +2542,8 @@ pub(crate) mod tests {
 
     #[test]
     fn test_params_does_not_panic() {
-        // Verify Params::new accepts our domain separator components (no colons).
-        let _params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
+        // The deployment's separator has the form parameters are built from.
+        params();
     }
 
     // --- Key deadlines ---
@@ -2596,9 +2556,7 @@ pub(crate) mod tests {
     pub(crate) type Cache = IssuerKeys;
 
     /// Cache a fresh key whose acceptance window ends at `accept_until`,
-    /// returning its hash. (Keys are built straight into the map: `Params`
-    /// is large enough that holding several on an unoptimized test stack
-    /// overflows it.)
+    /// returning its hash.
     pub(crate) fn add_key(cache: &mut Cache, accept_until: SystemTime) -> [u8; 32] {
         let secret_key = PrivateKey::random(OsRng);
         let public_key = secret_key.public().to_cbor().unwrap();
@@ -2607,7 +2565,6 @@ pub(crate) mod tests {
             key_hash,
             Arc::new(DecryptedIssuerKey {
                 secret_key,
-                params: Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION),
                 key_hash,
                 public_key,
                 request_context_scalar: request_context_to_scalar(&compute_request_context(
@@ -2627,18 +2584,18 @@ pub(crate) mod tests {
     /// A credential of `credits` issued under `key`, as the client holds it.
     fn credential(key: &DecryptedIssuerKey, credits: u128) -> CreditToken {
         let pre = PreIssuance::random(OsRng);
-        let request = pre.request(&key.params, OsRng);
+        let request = pre.request(params(), OsRng);
         let response = key
             .secret_key
             .issue::<ACT_L>(
-                &key.params,
+                params(),
                 &request,
                 credit_to_scalar::<ACT_L>(credits).unwrap(),
                 key.request_context_scalar,
                 OsRng,
             )
             .unwrap();
-        pre.to_credit_token::<ACT_L>(&key.params, key.secret_key.public(), &request, &response)
+        pre.to_credit_token::<ACT_L>(params(), key.secret_key.public(), &request, &response)
             .unwrap()
     }
 
@@ -2651,11 +2608,7 @@ pub(crate) mod tests {
     ) -> (crate::auth::ActSpend, anonymous_credits::p384::PreRefund) {
         let token = credential(key, credits);
         let (spend_proof, pre_refund) = token
-            .prove_spend::<ACT_L>(
-                &key.params,
-                credit_to_scalar::<ACT_L>(charge).unwrap(),
-                OsRng,
-            )
+            .prove_spend::<ACT_L>(params(), credit_to_scalar::<ACT_L>(charge).unwrap(), OsRng)
             .unwrap();
         let act = crate::auth::ActSpend {
             challenge_digest: compute_challenge_digest(),
@@ -2830,9 +2783,9 @@ pub(crate) mod tests {
             let (refund_cbor, key_id) = sign_refund(&cache, &act, 7, at).unwrap();
             assert_eq!(key_id, hex::encode(old_hash));
             let refund = anonymous_credits::p384::Refund::from_cbor(&refund_cbor).unwrap();
-            let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
+            let params = params();
             let token = pre_refund
-                .to_credit_token::<ACT_L>(&params, &act.spend_proof, &refund, &old_public)
+                .to_credit_token::<ACT_L>(params, &act.spend_proof, &refund, &old_public)
                 .expect("refund completes under the spent credential's key");
             assert_eq!(
                 scalar_to_credit::<ACT_L>(&token.credits()).unwrap(),
@@ -2840,7 +2793,7 @@ pub(crate) mod tests {
             );
             assert!(
                 pre_refund
-                    .to_credit_token::<ACT_L>(&params, &act.spend_proof, &refund, &current_public)
+                    .to_credit_token::<ACT_L>(params, &act.spend_proof, &refund, &current_public)
                     .is_err(),
                 "a refund must not complete under any other key"
             );
@@ -3208,14 +3161,20 @@ pub(crate) mod tests {
         credits: u128,
         charge: u128,
         t: u128,
-    ) -> (PrivateKey, Params, SpendProof<ACT_L>, PreRefund, Vec<u8>) {
-        let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
+    ) -> (
+        PrivateKey,
+        &'static Params,
+        SpendProof<ACT_L>,
+        PreRefund,
+        Vec<u8>,
+    ) {
+        let params = params();
         let sk = PrivateKey::random(OsRng);
         let pre = PreIssuance::random(OsRng);
-        let request = pre.request(&params, OsRng);
+        let request = pre.request(params, OsRng);
         let response = sk
             .issue::<ACT_L>(
-                &params,
+                params,
                 &request,
                 credit_to_scalar::<ACT_L>(credits).unwrap(),
                 Scalar::ZERO,
@@ -3223,18 +3182,13 @@ pub(crate) mod tests {
             )
             .unwrap();
         let token = pre
-            .to_credit_token::<ACT_L>(&params, sk.public(), &request, &response)
+            .to_credit_token::<ACT_L>(params, sk.public(), &request, &response)
             .unwrap();
         let (proof, prerefund) = token
-            .prove_spend::<ACT_L>(&params, credit_to_scalar::<ACT_L>(charge).unwrap(), OsRng)
+            .prove_spend::<ACT_L>(params, credit_to_scalar::<ACT_L>(charge).unwrap(), OsRng)
             .unwrap();
         let refund = sk
-            .refund(
-                &params,
-                &proof,
-                credit_to_scalar::<ACT_L>(t).unwrap(),
-                OsRng,
-            )
+            .refund(params, &proof, credit_to_scalar::<ACT_L>(t).unwrap(), OsRng)
             .unwrap();
         let cbor = refund.to_cbor().unwrap();
         (sk, params, proof, prerefund, cbor)
@@ -3277,7 +3231,7 @@ pub(crate) mod tests {
         // What recovery hands back still completes the client's credential.
         let refund = Refund::from_cbor(&opened).unwrap();
         let next = prerefund
-            .to_credit_token(&params, &proof, &refund, sk.public())
+            .to_credit_token(params, &proof, &refund, sk.public())
             .unwrap();
         assert_eq!(
             scalar_to_credit::<ACT_L>(&next.credits()).unwrap(),
@@ -3544,7 +3498,7 @@ pub(crate) mod tests {
         let complete = |cbor: &[u8]| {
             prerefund
                 .to_credit_token(
-                    &key.params,
+                    params(),
                     &act.spend_proof,
                     &Refund::from_cbor(cbor).unwrap(),
                     key.secret_key.public(),
@@ -3565,7 +3519,7 @@ pub(crate) mod tests {
         // Each successor's next spend reveals the same nullifier...
         let next = |token: &anonymous_credits::p384::CreditToken| {
             token
-                .prove_spend::<ACT_L>(&key.params, credit_to_scalar::<ACT_L>(10).unwrap(), OsRng)
+                .prove_spend::<ACT_L>(params(), credit_to_scalar::<ACT_L>(10).unwrap(), OsRng)
                 .unwrap()
                 .0
                 .nullifier()
@@ -3614,7 +3568,7 @@ pub(crate) mod tests {
             );
             let complete = |cbor: &[u8], under: &DecryptedIssuerKey| {
                 pre.to_credit_token(
-                    &under.params,
+                    params(),
                     &act.spend_proof,
                     &Refund::from_cbor(cbor).unwrap(),
                     under.secret_key.public(),
@@ -3633,7 +3587,7 @@ pub(crate) mod tests {
             // other input's successor has.
             let next = |token: &anonymous_credits::p384::CreditToken| {
                 token
-                    .prove_spend::<ACT_L>(&key.params, Scalar::ZERO, OsRng)
+                    .prove_spend::<ACT_L>(params(), Scalar::ZERO, OsRng)
                     .unwrap()
                     .0
                     .nullifier()
@@ -3679,7 +3633,7 @@ pub(crate) mod tests {
                 issuer_key_hash: old,
                 spend_proof: token
                     .prove_spend::<ACT_L>(
-                        &keys[&old].params,
+                        params(),
                         credit_to_scalar::<ACT_L>(charge).unwrap(),
                         OsRng,
                     )
@@ -3752,7 +3706,7 @@ pub(crate) mod tests {
         let new = add_key(&mut keys, SystemTime::now() + 8 * DAY);
         let (drain, drain_pre) = spend(&keys[&old], 3_000, 3_000);
         let (fill, fill_pre) = spend(&keys[&new], 10_000, 3_200);
-        let params = keys[&old].params.clone();
+        let params = params().clone();
         let publics = [
             keys[&old].secret_key.public().clone(),
             keys[&new].secret_key.public().clone(),
@@ -4035,7 +3989,7 @@ pub(crate) mod tests {
             let key = &keys[&current];
             drain_pre
                 .to_credit_token(
-                    &key.params,
+                    params(),
                     &drain.spend_proof,
                     &Refund::from_cbor(&URL_SAFE_NO_PAD.decode(&answer.refunds[0].refund).unwrap())
                         .unwrap(),
@@ -4130,7 +4084,7 @@ pub(crate) mod tests {
             let key = &keys[&key_hash];
             let next_token = pre
                 .to_credit_token(
-                    &key.params,
+                    params(),
                     &act.spend_proof,
                     &Refund::from_cbor(&URL_SAFE_NO_PAD.decode(&answer.refunds[0].refund).unwrap())
                         .unwrap(),
@@ -4401,11 +4355,11 @@ pub(crate) mod tests {
                 let cache = cache.read().await;
                 let key = cache.get(&key_hash).unwrap();
                 let pre = PreIssuance::random(OsRng);
-                let request = pre.request(&key.params, OsRng);
+                let request = pre.request(params(), OsRng);
                 let response = key
                     .secret_key
                     .issue::<ACT_L>(
-                        &key.params,
+                        params(),
                         &request,
                         credit_to_scalar::<ACT_L>(credits).unwrap(),
                         key.request_context_scalar,
@@ -4414,7 +4368,7 @@ pub(crate) mod tests {
                     .unwrap();
                 let token = pre
                     .to_credit_token::<ACT_L>(
-                        &key.params,
+                        params(),
                         key.secret_key.public(),
                         &request,
                         &response,
@@ -4422,7 +4376,7 @@ pub(crate) mod tests {
                     .unwrap();
                 token
                     .prove_spend::<ACT_L>(
-                        &key.params,
+                        params(),
                         credit_to_scalar::<ACT_L>(charge).unwrap(),
                         OsRng,
                     )
@@ -4507,7 +4461,7 @@ pub(crate) mod tests {
             let cache = cache.read().await;
             let key = cache.get(&key_hash).unwrap();
             prerefund
-                .to_credit_token(&key.params, &proof, &refund, key.secret_key.public())
+                .to_credit_token(params(), &proof, &refund, key.secret_key.public())
                 .unwrap()
         };
         assert_eq!(
@@ -4593,7 +4547,7 @@ pub(crate) mod tests {
             let cache = cache.read().await;
             let key = cache.get(&key_hash).unwrap();
             in_flight_pre
-                .to_credit_token(&key.params, &in_flight, &refund, key.secret_key.public())
+                .to_credit_token(params(), &in_flight, &refund, key.secret_key.public())
                 .unwrap()
         };
         assert_eq!(
@@ -4761,11 +4715,11 @@ pub(crate) mod tests {
             let cache = cache.read().await;
             let key = cache.get(&key_hash).unwrap();
             let pre = PreIssuance::random(OsRng);
-            let request = pre.request(&key.params, OsRng);
+            let request = pre.request(params(), OsRng);
             let response = key
                 .secret_key
                 .issue::<ACT_L>(
-                    &key.params,
+                    params(),
                     &request,
                     credit_to_scalar::<ACT_L>(1000).unwrap(),
                     key.request_context_scalar,
@@ -4773,13 +4727,9 @@ pub(crate) mod tests {
                 )
                 .unwrap();
             let (proof, _) = pre
-                .to_credit_token::<ACT_L>(&key.params, key.secret_key.public(), &request, &response)
+                .to_credit_token::<ACT_L>(params(), key.secret_key.public(), &request, &response)
                 .unwrap()
-                .prove_spend::<ACT_L>(
-                    &key.params,
-                    credit_to_scalar::<ACT_L>(share).unwrap(),
-                    OsRng,
-                )
+                .prove_spend::<ACT_L>(params(), credit_to_scalar::<ACT_L>(share).unwrap(), OsRng)
                 .unwrap();
             let act = ActSpend {
                 challenge_digest: compute_challenge_digest(),
@@ -5265,12 +5215,7 @@ pub(crate) mod tests {
             assert_eq!(signed.issuer_key_id, hex::encode(hash));
             let refund = anonymous_credits::p384::Refund::from_cbor(&signed.cbor).unwrap();
             let next = pre_refund
-                .to_credit_token(
-                    &key.params,
-                    &act.spend_proof,
-                    &refund,
-                    key.secret_key.public(),
-                )
+                .to_credit_token(params(), &act.spend_proof, &refund, key.secret_key.public())
                 .unwrap();
             assert_eq!(
                 scalar_to_credit::<ACT_L>(&next.credits()).unwrap(),
@@ -5402,10 +5347,10 @@ pub(crate) mod tests {
         )
     }
 
-    /// A client's blinded request under `key`, and its encoded CBOR.
-    fn blinded_request(key: &DecryptedIssuerKey) -> (PreIssuance, IssuanceRequest, Vec<u8>) {
+    /// A client's blinded request, and its encoded CBOR.
+    fn blinded_request() -> (PreIssuance, IssuanceRequest, Vec<u8>) {
         let pre = PreIssuance::random(OsRng);
-        let request = pre.request(&key.params, OsRng);
+        let request = pre.request(params(), OsRng);
         let cbor = request.to_cbor().unwrap();
         (pre, request, cbor)
     }
@@ -5467,8 +5412,8 @@ pub(crate) mod tests {
             let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
-            let (pre, request, cbor) = blinded_request(&keys[&key_hash]);
-            let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
+            let (pre, request, cbor) = blinded_request();
+            let params = params();
             let public = PublicKey::from_cbor(&keys[&key_hash].public_key).unwrap();
             let state = issuing_state(keys, Some(&authorization_key));
 
@@ -5487,7 +5432,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             let token = pre
-                .to_credit_token::<ACT_L>(&params, &public, &request, &issuance)
+                .to_credit_token::<ACT_L>(params, &public, &request, &issuance)
                 .expect("the client verifies the issuer's signature");
             assert_eq!(scalar_to_credit::<ACT_L>(&token.credits()).unwrap(), 250);
         });
@@ -5499,8 +5444,8 @@ pub(crate) mod tests {
             let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
-            let (pre, request, cbor) = blinded_request(&keys[&key_hash]);
-            let params = Params::new(DS_ORG, DS_SERVICE, DS_DEPLOYMENT, DS_VERSION);
+            let (pre, request, cbor) = blinded_request();
+            let params = params();
             let public = PublicKey::from_cbor(&keys[&key_hash].public_key).unwrap();
             let state = issuing_state(keys, Some(&authorization_key));
             let authorization = authorize(&authorization_key, key_hash, 100, &cbor);
@@ -5515,7 +5460,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
                 let token = pre
-                    .to_credit_token::<ACT_L>(&params, &public, &request, &issuance)
+                    .to_credit_token::<ACT_L>(params, &public, &request, &issuance)
                     .unwrap();
                 nullifiers.push(token.nullifier());
             }
@@ -5531,8 +5476,8 @@ pub(crate) mod tests {
             let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
-            let (_, _, paid_for) = blinded_request(&keys[&key_hash]);
-            let (_, _, presented) = blinded_request(&keys[&key_hash]);
+            let (_, _, paid_for) = blinded_request();
+            let (_, _, presented) = blinded_request();
             let state = issuing_state(keys, Some(&authorization_key));
 
             let (result, outcome) = relayed(
@@ -5555,7 +5500,7 @@ pub(crate) mod tests {
             let unknown_key = AuthorizationKey::from_bytes([8; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
-            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let (_, _, cbor) = blinded_request();
             let state = issuing_state(keys, Some(&accepted_key));
 
             let (result, outcome) = relayed(
@@ -5576,7 +5521,7 @@ pub(crate) mod tests {
             // Past accept_until, still inside retention: held, but a
             // credential signed under it could never be spent.
             let key_hash = add_key(&mut keys, SystemTime::now() - Duration::from_secs(60));
-            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let (_, _, cbor) = blinded_request();
             let state = issuing_state(keys, Some(&authorization_key));
 
             let (result, outcome) = relayed(
@@ -5596,7 +5541,7 @@ pub(crate) mod tests {
             let mut keys = Cache::new();
             // The next epoch's key, listed and held a whole epoch early.
             let key_hash = add_key(&mut keys, SystemTime::now() + 21 * DAY);
-            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let (_, _, cbor) = blinded_request();
             let state = issuing_state(keys, Some(&authorization_key));
 
             let (result, outcome) = relayed(
@@ -5618,7 +5563,7 @@ pub(crate) mod tests {
             // A second key for the same epoch: a database that hid one key
             // from some instance until it minted another.
             add_key(&mut keys, SystemTime::now() + DAY);
-            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let (_, _, cbor) = blinded_request();
             let state = issuing_state(keys, Some(&authorization_key));
 
             let (result, outcome) = relayed(
@@ -5662,7 +5607,7 @@ pub(crate) mod tests {
             let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
-            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let (_, _, cbor) = blinded_request();
             let state = issuing_state(keys, Some(&authorization_key)).with_proof_verifier(
                 crate::verification::ProofVerifier::with_wait(
                     std::num::NonZeroUsize::MIN,
@@ -5695,7 +5640,7 @@ pub(crate) mod tests {
             let mut keys = Cache::new();
             let lapses_in = Duration::from_millis(500);
             let key_hash = add_key(&mut keys, SystemTime::now() + lapses_in);
-            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let (_, _, cbor) = blinded_request();
             let state = issuing_state(keys, Some(&authorization_key)).with_proof_verifier(
                 crate::verification::ProofVerifier::with_wait(
                     std::num::NonZeroUsize::MIN,
@@ -5765,9 +5710,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             let authorization_key = AuthorizationKey::from_bytes([7; 32]);
-            let mut held = Cache::new();
-            let params_key = add_key(&mut held, SystemTime::now() + DAY);
-            let (_, _, cbor) = blinded_request(&held[&params_key]);
+            let (_, _, cbor) = blinded_request();
             let state = AppState::new(
                 crate::backend::Catalog::new(None).unwrap(),
                 None,
@@ -5796,7 +5739,7 @@ pub(crate) mod tests {
             let authorization_key = AuthorizationKey::from_bytes([7; 32]);
             let mut keys = Cache::new();
             let key_hash = add_key(&mut keys, SystemTime::now() + DAY);
-            let (_, _, cbor) = blinded_request(&keys[&key_hash]);
+            let (_, _, cbor) = blinded_request();
             let state = issuing_state(keys, None);
 
             let (result, outcome) = relayed(
