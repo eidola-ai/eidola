@@ -113,6 +113,7 @@ impl fmt::Display for LocalModelFailure {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{LocalModelInfo, LocalModelOrigin, LocalModelStatus};
     use super::*;
 
     #[test]
@@ -143,11 +144,26 @@ mod tests {
     /// A peer that sends only the English is still understood.
     #[test]
     fn a_row_without_the_typed_failure_still_reads() {
-        let row = r#"{"id":"a@local","slug":"a","display_name":"A","file_name":"a.gguf",
-            "size_bytes":null,"source_url":null,"status":"Available",
-            "last_error":"HTTP 500","on_disk":false,"spec":null,"origin":"Managed",
-            "path":null,"sha256":null,"integrity":null}"#;
-        let row: super::super::LocalModelInfo = serde_json::from_str(row).unwrap();
+        let mut row = serde_json::to_value(LocalModelInfo {
+            id: "a@local".into(),
+            slug: "a".into(),
+            display_name: "A".into(),
+            file_name: "a.gguf".into(),
+            size_bytes: None,
+            source_url: None,
+            status: LocalModelStatus::Available,
+            last_error: Some("HTTP 500".into()),
+            failure: None,
+            on_disk: false,
+            spec: None,
+            origin: LocalModelOrigin::Managed,
+            path: None,
+            sha256: None,
+            integrity: None,
+        })
+        .unwrap();
+        row.as_object_mut().unwrap().remove("failure").unwrap();
+        let row: LocalModelInfo = serde_json::from_value(row).unwrap();
         assert_eq!(row.last_error.as_deref(), Some("HTTP 500"));
         assert_eq!(row.failure, None);
     }
