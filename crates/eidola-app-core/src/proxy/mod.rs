@@ -807,9 +807,11 @@ impl AppCore {
     /// settlement included — on the turn's own task, so only the turn's own
     /// end returns it. A caller that stops waiting ends a turn that owes
     /// nothing (no hold to settle) at once, its upstream request dropped; a
-    /// turn that bills reads on to its refunds, its silence bounded. No turn
-    /// starts without one of this core's own, so the full shutdown's drain
-    /// sees every proxied turn there is.
+    /// turn that bills reads on to its refunds, its silence bounded, and its
+    /// ticket leaves the cap for the count of turns settling for departed
+    /// callers ([`work::Ticket::caller_left`]). No turn starts without one of
+    /// this core's own, so the full shutdown's drain sees every proxied turn
+    /// there is.
     pub async fn proxy_chat(
         &self,
         request: route::ProxyChatRequest,
@@ -821,10 +823,7 @@ impl AppCore {
         // what the turn watches to drop a request nothing is owed for.
         let (caller, _waiting) = tokio::sync::mpsc::channel(1);
         self.runtime
-            .spawn(async move {
-                let _ticket = ticket;
-                Box::pin(inner.proxy_chat(request, caller)).await
-            })
+            .spawn(async move { Box::pin(inner.proxy_chat(request, caller, ticket)).await })
             .await
             .map_err(join_err)?
     }
@@ -881,10 +880,8 @@ impl AppCore {
         ticket: work::Ticket,
     ) -> tokio::task::JoinHandle<Result<(), AppError>> {
         let inner = self.inner.clone();
-        self.runtime.spawn(async move {
-            let _ticket = ticket;
-            Box::pin(inner.proxy_chat_stream(request, sender)).await
-        })
+        self.runtime
+            .spawn(async move { Box::pin(inner.proxy_chat_stream(request, sender, ticket)).await })
     }
 }
 

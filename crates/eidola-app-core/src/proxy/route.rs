@@ -122,7 +122,9 @@ const GATEWAY_STREAM_IDLE: std::time::Duration = crate::direct_engine::STREAM_ID
 /// always ends its own request first, refunds in band. What this bounds is a
 /// gateway that has stopped before its head: the head of a request that
 /// declares a cached prefix legitimately waits for the engine's admission as
-/// long as the gateway's deadline allows, so no shorter bound fits it.
+/// long as the gateway's deadline allows, so no shorter bound fits it. A turn
+/// whose caller has gone waits it out outside the proxy's cap
+/// ([`super::work::MAX_SETTLING_COMPLETIONS`]).
 const GATEWAY_REQUEST_LIMIT: std::time::Duration =
     crate::direct_engine::REQUEST_LIMIT.saturating_add(std::time::Duration::from_secs(60));
 
@@ -157,26 +159,58 @@ pub fn set_gateway_stream_idle_for_test(millis: u64) {
 static LEFT_OPENINGS: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(super::work::MAX_ACTIVE_COMPLETIONS);
 
-/// `work`, unless the caller goes first, which is `None`.
+/// `work`, unless the caller goes first while nothing is owed, which is
+/// `None`.
 ///
 /// `caller` is the channel the caller is answered on, watched only for its
-/// close; `None` when there is no caller to lose, or when the work is owed
-/// regardless (a hold still to settle, whose refunds arrive at the end).
-/// **What a caller's departure ends is the work nothing is owed for**: an
-/// upstream that has stopped answering, a body being read for nobody. Biased
-/// so work already done is always taken over noticing the departure.
+/// close. **What a caller's departure ends is the work nothing is owed for**:
+/// an upstream that has stopped answering, a body being read for nobody.
+/// With `owed`, the turn's ticket, the work is owed regardless (a hold still
+/// to settle, whose refunds arrive at the end) and is awaited to its end; the
+/// caller's departure meanwhile only moves the ticket out of the cap
+/// ([`settling_without_caller`]). Biased so work already done is always taken
+/// over noticing the departure.
 async fn unless_caller_leaves<T, F: std::future::Future>(
-    caller: Option<&tokio::sync::mpsc::Sender<T>>,
+    caller: &tokio::sync::mpsc::Sender<T>,
+    owed: Option<&mut super::work::Ticket>,
     work: F,
 ) -> Option<F::Output> {
-    let Some(caller) = caller else {
-        return Some(work.await);
-    };
+    if let Some(ticket) = owed {
+        return Some(settling_without_caller(caller.closed(), ticket, work).await);
+    }
     tokio::select! {
         biased;
         done = work => Some(done),
         () = caller.closed() => None,
     }
+}
+
+/// `work` awaited to its end, for a turn that owes a settlement whoever
+/// waits for its answer; once `left` (the caller has gone) the turn's
+/// `ticket` moves out of the proxy's cap into the count of turns settling for
+/// departed callers ([`super::work::Ticket::caller_left`]), waiting for room
+/// there if it is full. **The wait itself is untouched**: it ends when the
+/// work does, on the same bounds, and the settlement after it is the same —
+/// only which count the turn is held in changes.
+async fn settling_without_caller<F: std::future::Future>(
+    left: impl std::future::Future<Output = ()>,
+    ticket: &mut super::work::Ticket,
+    work: F,
+) -> F::Output {
+    let mut work = std::pin::pin!(work);
+    if !ticket.is_settling() {
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            () = left => {}
+        }
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            () = ticket.settle_when_room() => {}
+        }
+    }
+    work.await
 }
 
 /// The failure a turn whose caller went away before its answer ends with:
@@ -1651,7 +1685,7 @@ impl Inner {
             let route = inner.open_proxy_route(&target, epoch, &asked).await?;
             Ok::<_, AppError>((target, route))
         });
-        let opened = unless_caller_leaves(Some(caller), &mut opening).await;
+        let opened = unless_caller_leaves(caller, None, &mut opening).await;
         let (target, route) = match opened {
             Some(Ok(opened)) => opened?,
             Some(Err(join)) => {
@@ -1973,6 +2007,7 @@ impl Inner {
         &self,
         request: ProxyChatRequest,
         caller: tokio::sync::mpsc::Sender<()>,
+        mut ticket: super::work::Ticket,
     ) -> Result<ProxyChatResponse, AppError> {
         let ProxyPreflight {
             mut route,
@@ -2033,9 +2068,12 @@ impl Inner {
 
             // **Nothing owed, nothing waited on for nobody**: with no hold to
             // settle, a caller who goes before the head drops the request.
-            let watching = spend.is_none().then_some(&caller);
+            // With one, the head is waited for on the request's own bound
+            // (a gateway that stops before it, [`GATEWAY_REQUEST_LIMIT`]),
+            // outside the cap once the caller has gone.
+            let owed = spend.is_some().then_some(&mut ticket);
             let sent_as = outbound.record_id();
-            let sent = unless_caller_leaves(watching, proxy_send(&route, outbound)).await;
+            let sent = unless_caller_leaves(&caller, owed, proxy_send(&route, outbound)).await;
             let sent = match sent {
                 Some(sent) => sent,
                 None => {
@@ -2070,7 +2108,9 @@ impl Inner {
             let reading = route
                 .whole(whole)
                 .read(response, MAX_RESPONSE_BYTES, &route.backend_id);
-            let read = unless_caller_leaves(spend.is_none().then_some(&caller), reading).await;
+            let read =
+                unless_caller_leaves(&caller, spend.is_some().then_some(&mut ticket), reading)
+                    .await;
             let read = read.unwrap_or_else(|| {
                 Err(Box::new(crate::whole_answer::AnswerFailure {
                     error: caller_left(),
@@ -2238,6 +2278,7 @@ impl Inner {
         &self,
         request: ProxyChatRequest,
         sender: tokio::sync::mpsc::Sender<ProxyStreamEvent>,
+        mut ticket: super::work::Ticket,
     ) -> Result<(), AppError> {
         let ProxyPreflight {
             mut route,
@@ -2292,10 +2333,11 @@ impl Inner {
             }
 
             // As the blocking transport's: a caller who goes before the head
-            // drops a request nothing is owed for.
-            let watching = spend.is_none().then_some(&sender);
+            // drops a request nothing is owed for, and leaves one with a hold
+            // waiting for it outside the cap.
+            let owed = spend.is_some().then_some(&mut ticket);
             let sent_as = outbound.record_id();
-            let sent = unless_caller_leaves(watching, proxy_send(&route, outbound)).await;
+            let sent = unless_caller_leaves(&sender, owed, proxy_send(&route, outbound)).await;
             let sent = match sent {
                 Some(sent) => sent,
                 None => {
@@ -2333,7 +2375,8 @@ impl Inner {
                 // transport's arm, for the same reason: settle, record the failure,
                 // return it.
                 let read = unless_caller_leaves(
-                    spend.is_none().then_some(&sender),
+                    &sender,
+                    spend.is_some().then_some(&mut ticket),
                     read_capped_body(response, route.body_silence_bound()),
                 )
                 .await;
@@ -2432,7 +2475,8 @@ impl Inner {
                 // transport's arm, for the same reason: settle, record the failure,
                 // return it.
                 let read = unless_caller_leaves(
-                    spend.is_none().then_some(&sender),
+                    &sender,
+                    spend.is_some().then_some(&mut ticket),
                     read_capped_body(response, route.body_silence_bound()),
                 )
                 .await;
@@ -2525,7 +2569,8 @@ impl Inner {
                 // bound has stopped.
                 // The gateway pads on the same clock, so its silence is
                 // bounded too ([`GATEWAY_STREAM_IDLE`]), caller or none.
-                let next = next_chunk(&mut byte_stream, &sender, settling);
+                let owed = settling.then_some(&mut ticket);
+                let next = next_chunk(&mut byte_stream, &sender, owed, downstream_gone);
                 let next = match route.silence_bound() {
                     Some(idle) => match crate::rt::timeout(idle, next).await {
                         Ok(next) => next,
@@ -3426,28 +3471,38 @@ enum NextChunk<T> {
 /// the wait watches the receiver too, and the caller's departure ends the read
 /// the same way a send failure would.
 ///
-/// With a hold to settle it does not: a spending route's refund arrives at the
-/// *end* of the stream, so the drain is deliberate and delivery is what a
-/// vanished caller loses, never this app's accounting. `biased` so a chunk
-/// already in hand is always preferred to noticing the departure.
+/// With a hold to settle (`owed`, the turn's ticket) it does not: a spending
+/// route's refund arrives at the *end* of the stream, so the drain is
+/// deliberate and delivery is what a vanished caller loses, never this app's
+/// accounting. Its caller's departure — the receiver closed, or
+/// `downstream_gone` already, a caller cut off for not reading — moves the
+/// turn out of the cap instead ([`settling_without_caller`]). `biased` so a
+/// chunk already in hand is always preferred to noticing the departure.
 async fn next_chunk<S, T>(
     stream: &mut S,
     sender: &tokio::sync::mpsc::Sender<ProxyStreamEvent>,
-    settling: bool,
+    owed: Option<&mut super::work::Ticket>,
+    downstream_gone: bool,
 ) -> NextChunk<T>
 where
     S: futures_util::Stream<Item = T> + Unpin,
 {
     use futures_util::StreamExt;
 
-    let arrived = if settling {
-        stream.next().await
-    } else {
-        tokio::select! {
+    let arrived = match owed {
+        Some(ticket) => {
+            let left = async {
+                if !downstream_gone {
+                    sender.closed().await;
+                }
+            };
+            settling_without_caller(left, ticket, stream.next()).await
+        }
+        None => tokio::select! {
             biased;
             chunk = stream.next() => chunk,
             () = sender.closed() => return NextChunk::CallerGone,
-        }
+        },
     };
     match arrived {
         Some(chunk) => NextChunk::Chunk(chunk),
@@ -4254,38 +4309,73 @@ mod tests {
         // a hang says nothing.
         let ended = tokio::time::timeout(
             Duration::from_secs(5),
-            next_chunk(&mut silent, &sender, false),
+            next_chunk(&mut silent, &sender, None, false),
         )
         .await
         .expect("the read ends with the caller rather than waiting out a silent upstream");
         assert!(matches!(ended, NextChunk::CallerGone));
 
         // A route with a hold to settle waits anyway: its refund is at the end
-        // of the stream, and delivery is what a vanished caller loses.
+        // of the stream, and delivery is what a vanished caller loses. Its
+        // ticket leaves the cap meanwhile.
+        let work = super::super::work::Work::default();
+        let mut ticket = work.admit().expect("admitted");
         let settling = tokio::time::timeout(
             Duration::from_millis(50),
-            next_chunk(&mut silent, &sender, true),
+            next_chunk(&mut silent, &sender, Some(&mut ticket), false),
         )
         .await;
         assert!(
             settling.is_err(),
             "a spending route reads on to the refund in the tail"
         );
+        assert!(ticket.is_settling(), "and holds no slot while it does");
+        assert_eq!((work.serving(), work.settling()), (0, 1));
 
         // And the upstream's own two endings are unchanged, caller or no.
         let mut done = futures_util::stream::empty::<Vec<u8>>();
         assert!(matches!(
-            next_chunk(&mut done, &sender, false).await,
+            next_chunk(&mut done, &sender, None, false).await,
             NextChunk::UpstreamEnded
         ));
         let mut one = futures_util::stream::iter(vec![vec![1u8]]);
         assert!(
             matches!(
-                next_chunk(&mut one, &sender, false).await,
+                next_chunk(&mut one, &sender, None, false).await,
                 NextChunk::Chunk(_)
             ),
             "a chunk in hand is preferred to noticing the departure"
         );
+    }
+
+    /// **A caller cut off for not reading has gone, as far as the cap is
+    /// concerned.** Its receiver is still open, so only `downstream_gone`
+    /// says it: a billed turn's next wait moves its ticket out of the cap,
+    /// and reads on. A caller still reading leaves the ticket where it is.
+    #[tokio::test]
+    async fn a_billed_turn_cut_off_from_a_stalled_caller_leaves_the_cap() {
+        use std::time::Duration;
+        let (sender, _unread) = tokio::sync::mpsc::channel::<ProxyStreamEvent>(1);
+        let work = super::super::work::Work::default();
+        let mut ticket = work.admit().expect("admitted");
+        let mut silent = futures_util::stream::pending::<Vec<u8>>();
+
+        let reading = tokio::time::timeout(
+            Duration::from_millis(50),
+            next_chunk(&mut silent, &sender, Some(&mut ticket), false),
+        )
+        .await;
+        assert!(reading.is_err(), "nothing arrived");
+        assert!(!ticket.is_settling(), "a caller still there keeps the slot");
+
+        let cut_off = tokio::time::timeout(
+            Duration::from_millis(50),
+            next_chunk(&mut silent, &sender, Some(&mut ticket), true),
+        )
+        .await;
+        assert!(cut_off.is_err(), "the read goes on for the refund");
+        assert!(ticket.is_settling(), "but outside the cap");
+        assert_eq!((work.serving(), work.settling()), (0, 1));
     }
 
     /// **The cap was the first face of "a partial must never claim to be
