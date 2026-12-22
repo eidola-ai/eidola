@@ -327,7 +327,7 @@ fn space_window_landmarks_name_conversation_and_map(cx: &mut TestAppContext) {
     assert_probe(
         &entries,
         "space/composer",
-        gpui::Role::TextInput,
+        gpui::Role::MultilineTextInput,
         "Message composer",
     );
 
@@ -534,23 +534,30 @@ fn settled_posts_are_articles_carrying_their_text(cx: &mut TestAppContext) {
     });
 
     let entries = fresh_entries(cx, window);
-    // An untimed row names its author alone; the value is the whole post.
-    assert_probe_value(
-        &entries,
-        "space/post/0",
-        gpui::Role::Article,
-        "You",
-        "the quick brown fox",
-    );
+    // An untimed row names its author alone.
+    assert_probe(&entries, "space/post/0", gpui::Role::Article, "You");
     // Byline and time on one line — the gutter's stacked, node-less text.
-    // Markdown is punctuation to the ear, so the value is spoken prose.
-    assert_probe_value(
+    assert_probe(
         &entries,
         "space/post/1",
         gpui::Role::Article,
         "You · 9:05 AM",
-        "Republic I, where the argument turns.",
     );
+    // The text is under the article, as it is shown, and only there.
+    let tree = a11y::tree(cx, window);
+    for (post, text) in [
+        ("space/post/0", "the quick brown fox"),
+        ("space/post/1", "Republic I, where the argument turns."),
+    ] {
+        let article = tree.probed(post);
+        assert_eq!(article.value, None);
+        let said = article
+            .walk()
+            .into_iter()
+            .filter(|node| node.value.as_deref() == Some(text))
+            .count();
+        assert_eq!(said, 1, "{text:?} in\n{tree}");
+    }
 
     probe::set_probes_enabled(false);
 }
@@ -1666,7 +1673,7 @@ fn space_probes_record_composer_and_band(cx: &mut TestAppContext) {
         .find(|(n, _)| n == "space/composer")
         .unwrap()
         .1;
-    assert_eq!(format!("{:?}", composer.role), "TextInput");
+    assert_eq!(format!("{:?}", composer.role), "MultilineTextInput");
     assert_eq!(composer.label.as_ref(), "Message composer");
 
     probe::set_probes_enabled(false);
@@ -10746,8 +10753,7 @@ fn space_highlight_picker_names_a_cross_space_referencer(cx: &mut TestAppContext
     probe::set_probes_enabled(false);
 }
 
-/// **A post being regenerated keeps its node; it goes quiet on the value
-/// alone.**
+/// **A post being regenerated keeps its node; only its text goes quiet.**
 ///
 /// The keyboard hands focus back to the post when Regenerate takes its own row
 /// away (`release_affordance_focus`), and the row keeps `track_focus` for the
@@ -10757,12 +10763,11 @@ fn space_highlight_picker_names_a_cross_space_referencer(cx: &mut TestAppContext
 /// reader loses their place until the turn commits, which on a reasoning model
 /// is minutes.
 ///
-/// The settled-value rule is untouched: the **value** is what must not stream,
-/// because AT re-reads a focused control's whole value on every change. Name
+/// The **text** must not stream: a screen reader is told of every change. Name
 /// and role do not stream — byline, backend and time all come from the
 /// generation being replaced — so they stay.
 #[gpui::test]
-fn a_post_being_regenerated_keeps_its_node_and_loses_only_its_value(cx: &mut TestAppContext) {
+fn a_post_being_regenerated_keeps_its_node_and_loses_only_its_text(cx: &mut TestAppContext) {
     let _guard = probes_on();
 
     let stores = ready_stores(cx);
@@ -10782,19 +10787,21 @@ fn a_post_being_regenerated_keeps_its_node_and_loses_only_its_value(cx: &mut Tes
     });
     draw(cx, window);
 
-    // Settled: role, name, and the whole text as the value.
+    // Settled: role, name, and the text beneath them.
     let entries = fresh_entries(cx, window);
     let settled_label = entries
         .iter()
         .find(|(n, _)| n == "space/post/0")
         .map(|(_, e)| e.label.to_string())
         .expect("the settled post is an article");
-    assert_probe_value(
-        &entries,
-        "space/post/0",
-        gpui::Role::Article,
-        &settled_label,
-        "Low water at 06:12 and 18:41.",
+    let text = "Low water at 06:12 and 18:41.";
+    let tree = a11y::tree(cx, window);
+    let article = tree.probed("space/post/0");
+    assert!(
+        article
+            .walk()
+            .iter()
+            .any(|node| node.value.as_deref() == Some(text))
     );
 
     // Enter the post, then activate Regenerate the way a keyboard user does.
@@ -10817,15 +10824,16 @@ fn a_post_being_regenerated_keeps_its_node_and_loses_only_its_value(cx: &mut Tes
         gpui::Role::Article,
         &settled_label,
     );
-    // …and it is the *value* that is withheld, not the node.
-    let (_, entry) = entries
-        .iter()
-        .find(|(n, _)| n == "space/post/0")
-        .expect("still an article");
+    // …and it is the *text* that is withheld, not the node.
+    let tree = a11y::tree(cx, window);
+    let article = tree.probed("space/post/0");
+    assert_eq!(article.value, None);
     assert!(
-        entry.value.is_none(),
-        "the streaming revision must not bind a value AT would re-read per token: {:?}",
-        entry.value
+        !article
+            .walk()
+            .iter()
+            .any(|node| node.is(gpui::Role::Document)),
+        "a streaming revision must not be described:\n{tree}"
     );
 }
 

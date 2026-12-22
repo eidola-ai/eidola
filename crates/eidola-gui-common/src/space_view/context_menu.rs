@@ -1,5 +1,5 @@
-//! The post context menu — the pointer route to the verbs that already exist
-//! on the keyboard and in the Edit menu (task 28).
+//! The post context menu: the verbs that act on the text under the pointer or
+//! the keyboard.
 //!
 //! A right-click inside any of the space's `MarkdownEditor`s opens a small
 //! popover at the pointer. What it offers depends on what is under it, and on
@@ -13,9 +13,7 @@
 //!   selected, and *Paste* only while the clipboard actually holds text. The
 //!   house rule is that an affordance appears when it is actionable (the
 //!   per-post verbs hide mid-stream for the same reason: "dead verbs would
-//!   lie"), and a *greyed* row would be the worse option here — gpui exposes
-//!   no `aria_disabled` at this pin, so a dimmed item would read to assistive
-//!   technology as a live one that does nothing.
+//!   lie"), so every row in the menu can be chosen and none is ever disabled.
 //!
 //! **Nothing here is a parallel path.** The clipboard verbs run the editor's
 //! own commands through the additive `MarkdownEditorState::perform` seam (the
@@ -37,6 +35,9 @@
 //! to it), and `SelectionChanged` is delivered *after* this callback returns —
 //! so the menu re-resolves the post's selection synchronously rather than
 //! reading a `post_selection` that is one event behind.
+//!
+//! The keyboard opens it too ([`SpaceView::open_context_menu_from_keyboard`]),
+//! over the post or the editor it is in.
 //!
 //! **The menu takes the keyboard while it stands** and gives it back when it
 //! closes, whichever way that is: click-out, Escape, or a choice.
@@ -92,9 +93,23 @@ pub(crate) struct PostContextMenu {
     pub(crate) focus: FocusHandle,
     /// What had the keyboard before, and gets it back.
     pub(crate) previous: Option<FocusHandle>,
-    /// The row the keyboard is on. `None` until an arrow is pressed, so a menu
-    /// opened with the pointer marks no row.
+    /// The row the keyboard is on. `None` until an arrow is pressed in a menu
+    /// opened with the pointer, which marks no row; the first row in one opened
+    /// any other way.
     pub(crate) cursor: Option<usize>,
+}
+
+/// Whether a key press asks for the context menu: the Menu key and Shift+F10,
+/// and on a Mac Control-Return, the system's own chord for it. (Elsewhere
+/// Control-Return posts.)
+pub(crate) fn asks_for_context_menu(keystroke: &gpui::Keystroke) -> bool {
+    let held = keystroke.modifiers;
+    match keystroke.key.as_str() {
+        "menu" => !held.modified(),
+        "f10" => held == gpui::Modifiers::shift(),
+        "enter" => cfg!(target_os = "macos") && held == gpui::Modifiers::control(),
+        _ => false,
+    }
 }
 
 /// One menu row: the message its label is, its probe slug, and what it runs.
@@ -139,7 +154,7 @@ impl SpaceView {
         let this = cx.entity();
         window.defer(cx, move |window, cx| {
             this.update(cx, |this, cx| {
-                this.open_context_menu_now(position, editor, target, window, cx)
+                this.open_context_menu_now(position, editor, target, false, window, cx)
             });
         });
     }
@@ -149,6 +164,7 @@ impl SpaceView {
         position: Point<Pixels>,
         editor: Entity<MarkdownEditorState>,
         target: ContextTarget,
+        by_keyboard: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -184,10 +200,10 @@ impl SpaceView {
             _ => false,
         };
 
-        // On a phone the editor keeps the keyboard: taking it would put the
-        // on-screen one away.
+        // On a phone a press leaves the editor the keyboard: taking it would put
+        // the on-screen one away.
         let focus = cx.focus_handle();
-        if !self.mobile {
+        if by_keyboard || !self.mobile {
             window.focus(&focus, cx);
         }
         self.context_menu = Some(PostContextMenu {
@@ -201,9 +217,79 @@ impl SpaceView {
             may_act: self.viewer_may_act(cx),
             focus,
             previous,
-            cursor: None,
+            cursor: by_keyboard.then_some(0),
         });
         cx.notify();
+    }
+
+    /// Open the menu without a pointer, over whichever of the space's editors
+    /// has the keyboard, or else the post that does. Returns whether there was
+    /// one; a menu already open stays as it is.
+    pub(crate) fn open_context_menu_from_keyboard(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.context_menu.is_some() {
+            return true;
+        }
+        if self.transient_overlay_open(window, cx) {
+            return false;
+        }
+        let focused = |e: &Entity<MarkdownEditorState>| e.read(cx).focus_handle.is_focused(window);
+        if let Some(draft) = self.drafts.iter().find(|d| focused(&d.editor)) {
+            let editor = draft.editor.clone();
+            self.open_context_menu_at_caret(editor, ContextTarget::Editable, window, cx);
+            return true;
+        }
+        if let Some(editor) = self.streaming_bodies.values().find(|e| focused(e)) {
+            let editor = editor.clone();
+            let target = ContextTarget::Post { node_id: None };
+            self.open_context_menu_at_caret(editor, target, window, cx);
+            return true;
+        }
+        let post = self
+            .bodies
+            .iter()
+            .find(|(_, e)| focused(e))
+            .map(|(id, _)| id.clone())
+            .or_else(|| self.tree_focus.as_ref().map(|f| f.node_id.clone()));
+        post.is_some_and(|id| self.open_context_menu_on_post(&id, window, cx))
+    }
+
+    /// Open the menu over post `node_id`: the editing set while it is being
+    /// edited, the reading set otherwise. Returns whether the post is here.
+    pub(crate) fn open_context_menu_on_post(
+        &mut self,
+        node_id: &SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(editor) = self.bodies.get(node_id).cloned() else {
+            return false;
+        };
+        let target = if self.composing_edit().is_some_and(|e| &e.node_id == node_id) {
+            ContextTarget::Editable
+        } else {
+            ContextTarget::Post {
+                node_id: Some(node_id.clone()),
+            }
+        };
+        self.open_context_menu_at_caret(editor, target, window, cx);
+        true
+    }
+
+    fn open_context_menu_at_caret(
+        &mut self,
+        editor: Entity<MarkdownEditorState>,
+        target: ContextTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The menu is clamped into the window when it is drawn, so a caret that
+        // is scrolled away still puts it on the page.
+        let at = editor.read(cx).caret_menu_anchor().unwrap_or_default();
+        self.open_context_menu_now(at, editor, target, true, window, cx);
     }
 
     /// Whether an open menu should absorb this Escape — the one question every
@@ -420,6 +506,7 @@ impl SpaceView {
             gpui::point(px(120.), px(160.)),
             editor,
             ContextTarget::Post { node_id: Some(id) },
+            false,
             window,
             cx,
         );

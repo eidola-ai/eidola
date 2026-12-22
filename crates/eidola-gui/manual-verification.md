@@ -105,5 +105,5 @@ Tests drive this pane over stub stores, a real database, and a stand-in Tor netw
 
 ## Reduced motion
 
-57. **macOS.** Turn on System Settings → Accessibility → Display → Reduce motion, come back to Eidola and press a step's button in Get Started: the next step is in place at once, without a glide.
+57. **macOS.** With Eidola running, turn on System Settings → Accessibility → Display → Reduce motion, then press a step's button in Get Started: the next step is in place at once, without a glide.
 58. **Linux.** With Eidola running, turn animations off on the desktop (GNOME: Settings → Accessibility → Seeing → Reduce Animation; or `gsettings set org.gnome.desktop.interface enable-animations false`): the same step change stops gliding without a restart, and glides again once it is back on. Started without a settings portal, Eidola prints one line saying the setting is not available, and glides.

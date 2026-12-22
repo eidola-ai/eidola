@@ -70,6 +70,7 @@ tokio = { version = "1", features = ["sync", "signal", "time", "net", "io-util",
 # pair, and the two coexist (both are just the Objective-C runtime). Versions
 # mirror what gpui's dependency tree already resolves, so cargo unifies.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = [
     "NSAlert",
@@ -88,12 +89,17 @@ objc2-app-kit = { version = "0.3", features = [
     "NSView",
     "NSWorkspace",
 ] }
-objc2-foundation = { version = "0.3", features = ["NSError", "NSString"] }
+objc2-foundation = { version = "0.3", features = [
+    "NSError",
+    "NSNotification",
+    "NSOperation",
+    "NSString",
+    "block2",
+] }
 objc2-service-management = { version = "0.3", features = ["SMAppService"] }
 
-# The desktop's "reduce motion" setting (`src/reduce_motion.rs`), over the
-# settings portal. gpui's Linux backend already links this client, with these
-# features, for the light or dark appearance; it does not pass this setting on.
+# The desktop portal's reduced-motion setting (`src/motion.rs`), over the
+# connection library gpui already uses for the portal's appearance.
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "settings"] }
 futures-util = { version = "0.3", default-features = false }

@@ -46,6 +46,9 @@ enum Profile {
     NoAccount,
     /// An account whose server does not answer.
     Account,
+    /// No account, and two conversations: "Tides", and one
+    /// titled by its first words.
+    Conversations,
 }
 
 /// Held by each test: the probes of every thread share one registry, keyed by
@@ -80,6 +83,16 @@ impl Phone {
                     .set_backend_enabled("eidola".into(), false)
                     .await
                     .unwrap(),
+                Profile::Conversations => {
+                    core.set_backend_enabled("eidola".into(), false)
+                        .await
+                        .unwrap();
+                    let titled = core.create_space(Some("Tides".into())).await.unwrap();
+                    let other = core.create_space(None).await.unwrap();
+                    for space in [titled, other] {
+                        core.post("words".into(), Some(space.id)).await.unwrap();
+                    }
+                }
                 Profile::Account => core
                     .set_account_credentials("eidola", "acct_test".into(), "s3cret".into())
                     .await
@@ -494,6 +507,37 @@ fn an_accounts_screens_read_whole_and_keep_its_secret(cx: &mut TestAppContext) {
         ],
     );
     phone.wait_for("purchase/error");
+}
+
+/// A conversation puts a screen reader on it, by name, when it is opened from
+/// the Library and when the reader comes back to it.
+#[gpui::test]
+fn an_opened_conversation_says_which_it_is(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["fr"], Profile::Conversations);
+    let mut names = Vec::new();
+    for row in ["library/row/0", "library/row/1"] {
+        phone.tap(row);
+        phone.wait_for("space/post/0");
+        let tree = phone.tree();
+        let page = tree.focused().unwrap_or_else(|| panic!("{tree}"));
+        assert_eq!(page.probe.as_deref(), Some("space/view"), "{tree}");
+        assert!(page.is(Role::Group), "{tree}");
+        assert_eq!(page.value, None, "its posts are read as posts");
+        assert_eq!(page.label, tree.probed("conversation/title").label);
+        names.extend(page.label.clone());
+        phone.tap("conversation/back");
+        phone.wait_for("library/title");
+    }
+    names.sort();
+    assert_eq!(names, ["Tides", "words"]);
+
+    phone.tap("library/new");
+    phone.wait_for("space/view");
+    let tree = phone.tree();
+    let untitled = phone.cx.update(|_, cx| msg::conversation_untitled(cx));
+    for name in ["conversation/title", "space/view"] {
+        assert_eq!(tree.probed(name).label.as_deref(), Some(untitled.as_ref()));
+    }
 }
 
 /// A narrow phone.

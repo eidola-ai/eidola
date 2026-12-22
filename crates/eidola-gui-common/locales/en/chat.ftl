@@ -29,6 +29,10 @@ chat-time-now = now
 
 # The window title of a conversation with no title yet.
 chat-window-untitled = New Space
+# On a phone, the spoken name of the open conversation while it has no title;
+# the heading above it reads the same (conversation-untitled in the phone
+# app).
+chat-page-untitled = New conversation
 # The spoken name of the window’s main area, which holds the posts.
 chat-conversation = Conversation
 # Closes a notice at the bottom of the conversation. Spoken; the button shows

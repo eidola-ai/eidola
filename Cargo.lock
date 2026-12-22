@@ -3403,6 +3403,7 @@ name = "eidola-gui"
 version = "0.1.1"
 dependencies = [
  "ashpd",
+ "block2 0.6.2",
  "eidola-app-core",
  "eidola-common",
  "eidola-gui-common",
@@ -3540,6 +3541,7 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "libc",
+ "serde_json",
  "tempfile",
 ]
 
@@ -5063,6 +5065,7 @@ dependencies = [
  "ratex-parser",
  "ratex-types",
  "rustix 1.1.6",
+ "serde_json",
  "smallvec",
  "unicode-segmentation",
 ]

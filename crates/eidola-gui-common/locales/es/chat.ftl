@@ -12,6 +12,7 @@ chat-time-now = ahora
 # --- The window (src/space_view/mod.rs) ---
 
 chat-window-untitled = Nuevo espacio
+chat-page-untitled = Nueva conversación
 chat-conversation = Conversación
 chat-dismiss = Descartar
 chat-retry = Reintentar
