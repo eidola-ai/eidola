@@ -23,7 +23,9 @@
 //!   `/v1/engine/info` must report the pinned model id and weights hash on
 //!   `verified-readonly` storage. Every chat request also carries the pinned
 //!   hash, which the node checks before reading the body.
-//! - **Whether an engine is well** — `breaker`, local to this process.
+//! - **Whether an engine is well** — `breaker`, local to this process. A node
+//!   that is shutting down says so, by its probe or a `draining` refusal, and
+//!   is withdrawn from placement at once, without opening.
 //! - **Which engine a request goes to** — `rendezvous`: the client's cache key
 //!   when it sent one (so a conversation stays on the engine holding its
 //!   prefix cache), the least-loaded engine otherwise.
@@ -39,7 +41,7 @@
 //! engine's breaker opening while it waits) or
 //! refused it before admission, by the node's exact status and error type
 //! (`eidola_common::engine_protocol::refused_before_admission`: a
-//! misconfiguration, or `overloaded`). Any other answer, an error included,
+//! misconfiguration, `overloaded`, or `draining`). Any other answer, an error included,
 //! may come after the engine ran the request, and is returned; so is a
 //! refusal of a declared cached prefix (`declared_prefix_refusal`), which
 //! another engine, not holding the prefix, could only repeat.
@@ -70,7 +72,8 @@ use crate::engine_trust::{self, PinnedModel};
 use crate::error::ServerError;
 use crate::types::{ChatCompletionChunk, ErrorResponse};
 use eidola_common::engine_protocol::{
-    DeclaredPrefixRefusal, PreAdmission, declared_prefix_refusal, refused_before_admission,
+    DeclaredPrefixRefusal, HEALTH_DRAINING, INFO_DRAINING, PreAdmission, declared_prefix_refusal,
+    refused_before_admission,
 };
 use eidola_common::stream_shape::{StreamEvent, StreamReader, Unreadable, unpadded};
 
@@ -82,8 +85,8 @@ pub mod placement;
 mod rendezvous;
 pub mod subset;
 
-use breaker::Breaker;
 pub use breaker::BreakerConfig;
+use breaker::{Breaker, Probed};
 use labels::NodeLabels;
 use placement::PlacementSource;
 
@@ -338,8 +341,8 @@ impl Default for RouterConfig {
                 max_backoff: Duration::from_secs(300),
             },
             placement_refresh: Duration::from_secs(30),
-            probe_interval: Duration::from_secs(10),
-            probe_timeout: Duration::from_secs(15),
+            probe_interval: eidola_common::engine_protocol::PROBE_INTERVAL,
+            probe_timeout: eidola_common::engine_protocol::PROBE_TIMEOUT,
             request_attempts: 3,
             stream_headers_limit: STREAM_HEADERS_LIMIT,
             stream_idle_limit: STREAM_IDLE_LIMIT,
@@ -451,6 +454,17 @@ impl Upstream {
 
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
+    }
+
+    /// Said once, when it begins draining (`model` is the pinned weights hash).
+    fn log_draining(&self, model: &str) {
+        info!(
+            model = %model,
+            deployment = %self.labels.deployment,
+            node = %self.labels.node,
+            upstream = %self.base_url,
+            "engine upstream is draining; no new traffic until a later probe passes"
+        );
     }
 }
 
@@ -756,8 +770,8 @@ impl EngineRouter {
         _slot: tokio::sync::MutexGuard<'_, ()>,
     ) {
         // Noted before the probe is sent: a result that comes back after the
-        // breaker opened again is about an upstream from before that.
-        let begun = upstream.breaker().opened();
+        // breaker opened or began draining is about an upstream from before that.
+        let begun = upstream.breaker().probe_begun();
         let outcome = match tokio::time::timeout(
             self.inner.config.probe_timeout,
             self.probe(model, upstream),
@@ -767,12 +781,17 @@ impl EngineRouter {
             Ok(outcome) => outcome,
             Err(_) => Err("the probe timed out".to_string()),
         };
-        let takes_traffic = upstream.breaker().on_probe(
-            outcome.is_ok(),
-            begun,
-            Instant::now(),
-            &self.inner.config.breaker,
-        );
+        let (takes_traffic, began_draining) = {
+            let mut breaker = upstream.breaker();
+            let was_draining = breaker.draining();
+            let takes_traffic = breaker.on_probe(
+                outcome.as_ref().map_or(Probed::Failed, |probed| *probed),
+                begun,
+                Instant::now(),
+                &self.inner.config.breaker,
+            );
+            (takes_traffic, !was_draining && breaker.draining())
+        };
         // Each change is said once, with the upstream's labels and its node's
         // instance, which names the series the node exports.
         let labels = &upstream.labels;
@@ -784,8 +803,11 @@ impl EngineRouter {
                 .unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *failure, outcome.as_ref().err().cloned())
         };
+        if began_draining {
+            upstream.log_draining(model.pinned.id());
+        }
         match outcome {
-            Ok(()) if takes_traffic => info!(
+            Ok(_) if takes_traffic => info!(
                 model = %model.pinned.id(),
                 deployment = %labels.deployment,
                 node = %labels.node,
@@ -793,7 +815,7 @@ impl EngineRouter {
                 upstream = %upstream.base_url,
                 "engine upstream verified; taking traffic"
             ),
-            Ok(()) => {}
+            Ok(_) => {}
             Err(reason) if previous_failure.as_deref() != Some(reason.as_str()) => warn!(
                 model = %model.pinned.id(),
                 deployment = %labels.deployment,
@@ -809,8 +831,9 @@ impl EngineRouter {
     /// and weights on verified read-only storage. Both over the upstream's
     /// attesting client, so the connection they use is attested too. An info
     /// answer that passes also names the node's process ([`labels::instance_id`]),
-    /// which decides nothing: a new one is said once, as a restart.
-    async fn probe(&self, model: &EngineModel, upstream: &Upstream) -> Result<(), String> {
+    /// which decides nothing: a new one is said once, as a restart. A node
+    /// that says it is draining, by either answer, is [`Probed::Draining`].
+    async fn probe(&self, model: &EngineModel, upstream: &Upstream) -> Result<Probed, String> {
         let health = upstream
             .client
             .get(upstream.url("/healthz"))
@@ -823,6 +846,11 @@ impl EngineRouter {
             .map_err(|e| format!("health body: {e}"))?;
         // A node pads its body to a size bucket; a development node answers
         // `ok; weights-storage=dev-writable`.
+        if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+            && unpadded(&body) == HEALTH_DRAINING.as_bytes()
+        {
+            return Ok(Probed::Draining);
+        }
         if !status.is_success() || unpadded(&body) != model.expected_health() {
             return Err(format!("unhealthy ({status})"));
         }
@@ -873,7 +901,10 @@ impl EngineRouter {
                 "engine node restarted: it answers as a new instance"
             );
         }
-        Ok(())
+        if info.get(INFO_DRAINING).and_then(serde_json::Value::as_bool) == Some(true) {
+            return Ok(Probed::Draining);
+        }
+        Ok(Probed::Serving)
     }
 
     /// Re-read placement and probe on their periods, until the process ends.
@@ -944,6 +975,7 @@ impl EngineRouter {
     /// ([`STREAM_HEADERS_LIMIT`]).
     async fn attempt(
         &self,
+        model_id: &str,
         upstream: &Upstream,
         in_flight: &InFlight,
         headers: &HeaderMap,
@@ -1052,6 +1084,14 @@ impl EngineRouter {
             }
             // At capacity is load, not ill health.
             Some(PreAdmission::Overloaded) => Attempt::Next("overloaded"),
+            // Shutting down: it takes nothing new, so nothing more is placed
+            // on it, here or by its probes.
+            Some(PreAdmission::Draining) => {
+                if upstream.breaker().drain() {
+                    upstream.log_draining(model_id);
+                }
+                Attempt::Next("draining")
+            }
             None => {
                 if status.is_server_error() {
                     in_flight.failed(config);
@@ -1106,7 +1146,7 @@ impl EngineRouter {
             };
             attempts += 1;
             let attempt = self
-                .attempt(&upstream, &in_flight, &headers, &body, declared)
+                .attempt(model_id, &upstream, &in_flight, &headers, &body, declared)
                 .await;
             count_dispatch(model_id, attempt.outcome());
             let response = match attempt {

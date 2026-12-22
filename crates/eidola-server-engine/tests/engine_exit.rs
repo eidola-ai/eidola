@@ -9,6 +9,7 @@ use eidola_engine::executor::{Executor, ExecutorError, StepInput, StepOutput};
 use eidola_engine::mock::{MockConfig, MockExecutor, mimo_like_spec};
 use eidola_engine::sampling::SamplingParams;
 use eidola_engine::spec::ModelSpec;
+use eidola_server_engine::drain::{Drain, DrainConfig};
 use eidola_server_engine::worker::{self, Admission, Output};
 
 /// The mock executor, panicking on its first step.
@@ -41,6 +42,7 @@ async fn an_engine_thread_panic_stops_the_node() {
         listener,
         axum::Router::new(),
         stopped_rx,
+        Drain::new(Admission::new(1), DrainConfig::DEFAULT),
         std::future::pending(),
     ));
 
@@ -135,6 +137,7 @@ fn child_node_with_a_panicking_engine() {
         "127.0.0.1:0".parse().unwrap(),
         router,
         stopped_rx,
+        Drain::new(Admission::new(1), DrainConfig::DEFAULT),
         std::future::pending(),
         |addr| {
             use std::io::Write;
@@ -272,6 +275,7 @@ fn slow_node() -> SlowNode {
     )
     .unwrap();
     let admission = Admission::new(1);
+    let drain = Drain::new(admission.clone(), DrainConfig::DEFAULT);
     let router = axum::Router::new().route(
         "/hold",
         axum::routing::get(move || {
@@ -296,6 +300,7 @@ fn slow_node() -> SlowNode {
             "127.0.0.1:0".parse().unwrap(),
             router,
             stopped_rx,
+            drain,
             async move {
                 let _ = shutdown_rx.await;
             },
@@ -311,12 +316,12 @@ fn slow_node() -> SlowNode {
     }
 }
 
-/// A graceful shutdown does not wait out a long generation: past the drain limit the
-/// request is cancelled in the engine, which zeroes what it held and stops, and only
-/// then does the node return.
+/// A graceful shutdown does not wait out a long generation: past the drain's deadline,
+/// and the time its connection gets to finish, the request is cancelled in the engine,
+/// which zeroes what it held and stops, and only then does the node return.
 #[test]
-fn a_graceful_shutdown_cancels_what_outlasts_the_drain_limit() {
-    use eidola_server_engine::{DRAIN_LIMIT, ENGINE_SETTLE_LIMIT, TEARDOWN_LIMIT};
+fn a_graceful_shutdown_cancels_what_outlasts_the_drain() {
+    use eidola_server_engine::{ENGINE_SETTLE_LIMIT, TEARDOWN_LIMIT};
     use std::io::Write;
     use std::sync::atomic::Ordering;
     let SlowNode {
@@ -338,13 +343,11 @@ fn a_graceful_shutdown_cancels_what_outlasts_the_drain_limit() {
     shutdown.send(()).unwrap();
     let result = node.join().unwrap();
     let took = start.elapsed();
+    let drained = DrainConfig::DEFAULT.deadline + DrainConfig::DEFAULT.flush;
     assert!(result.is_ok(), "a bounded drain is still a clean exit");
+    assert!(took >= drained, "it gave the request {took:?} to finish");
     assert!(
-        took >= DRAIN_LIMIT,
-        "it gave the request {took:?} to finish"
-    );
-    assert!(
-        took < DRAIN_LIMIT + TEARDOWN_LIMIT + ENGINE_SETTLE_LIMIT,
+        took < drained + TEARDOWN_LIMIT + ENGINE_SETTLE_LIMIT,
         "it waited {took:?}"
     );
     assert!(
@@ -362,9 +365,10 @@ fn a_graceful_shutdown_cancels_what_outlasts_the_drain_limit() {
     drop(conn);
 }
 
-/// With nothing open a graceful shutdown returns at once, the engine stopped.
+/// With nothing open a graceful shutdown returns once the withdrawal has run, the engine
+/// stopped.
 #[test]
-fn a_graceful_shutdown_of_an_idle_node_is_prompt() {
+fn a_graceful_shutdown_of_an_idle_node_ends_after_the_withdrawal() {
     let SlowNode {
         seen,
         shutdown,
@@ -374,6 +378,12 @@ fn a_graceful_shutdown_of_an_idle_node_is_prompt() {
     let start = std::time::Instant::now();
     shutdown.send(()).unwrap();
     assert!(node.join().unwrap().is_ok());
-    assert!(start.elapsed() < Duration::from_secs(2));
+    let took = start.elapsed();
+    let withdrawal = DrainConfig::DEFAULT.withdrawal;
+    assert!(took >= withdrawal, "it ended after {took:?}");
+    assert!(
+        took < withdrawal + Duration::from_secs(2),
+        "it took {took:?}"
+    );
     assert!(seen.dropped.load(std::sync::atomic::Ordering::SeqCst));
 }

@@ -137,6 +137,10 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
     );
     let admission = Admission::new(4);
     let preparing = Arc::new(tokio::sync::Semaphore::new(4));
+    let drain = eidola_server_engine::drain::Drain::new(
+        admission.clone(),
+        eidola_server_engine::drain::DrainConfig::DEFAULT,
+    );
     let state = Arc::new(AppState {
         model_id: common::MODEL_ID.into(),
         executor: "cpu",
@@ -148,6 +152,7 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
         engine: handle.clone(),
         admission: admission.clone(),
         preparing: preparing.clone(),
+        drain: drain.clone(),
         body_read_deadline: eidola_server_engine::http::BODY_READ_DEADLINE,
         overloaded: Default::default(),
         failed: Default::default(),
@@ -160,6 +165,7 @@ async fn a_stalled_step_ends_the_stream_with_an_error_and_exits() {
         engine: handle.clone(),
         admission,
         preparing,
+        drain,
         weights_hash: common::weights_hash().into(),
         engine_stopped: tokio::sync::oneshot::channel().1,
     })

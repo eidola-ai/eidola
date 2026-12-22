@@ -32,6 +32,9 @@ pub enum ApiError {
     PayloadTooLarge,
     /// Every admission slot is taken (503); retry elsewhere or later.
     Overloaded,
+    /// The node is shutting down and runs nothing more (503); refused before anything
+    /// of the request was computed (`crate::drain`). Retry elsewhere.
+    Draining,
     /// The engine has stopped (503).
     Unavailable,
     /// A failure on this side (500). The text is authored here and content-free.
@@ -119,7 +122,9 @@ impl ApiError {
                 StatusCode::BAD_REQUEST
             }
             ApiError::PayloadTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
-            ApiError::Overloaded | ApiError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+            ApiError::Overloaded | ApiError::Draining | ApiError::Unavailable => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
             ApiError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
             ApiError::DeclaredPrefix(_) => {
                 StatusCode::from_u16(DeclaredPrefixRefusal::STATUS).expect("a valid status code")
@@ -139,6 +144,7 @@ impl ApiError {
             ApiError::ContextLengthExceeded(_) => t::CONTEXT_LENGTH_EXCEEDED,
             ApiError::PayloadTooLarge => t::REQUEST_TOO_LARGE,
             ApiError::Overloaded => t::OVERLOADED,
+            ApiError::Draining => t::DRAINING,
             ApiError::Unavailable => t::ENGINE_UNAVAILABLE,
             ApiError::Internal(_) => t::INTERNAL_ERROR,
             ApiError::DeclaredPrefix(r) => r.error_type(),
@@ -158,6 +164,7 @@ impl ApiError {
             ApiError::InvalidRequest(m) | ApiError::ContextLengthExceeded(m) => bounded_display(m),
             ApiError::PayloadTooLarge => "request body too large".into(),
             ApiError::Overloaded => "the node is at capacity; retry later".into(),
+            ApiError::Draining => "the node is shutting down; retry elsewhere".into(),
             ApiError::Unavailable => "the engine is not running".into(),
             ApiError::Internal(m) => bounded_display(m),
             ApiError::DeclaredPrefix(DeclaredPrefixRefusal::Missing) => {
@@ -246,8 +253,9 @@ mod tests {
     /// A gateway sends a refused request to another node only when
     /// `refused_before_admission` says so, so exactly the refusals raised
     /// before anything is computed may say so: the token and weights checks
-    /// (before the body is read), the model check (before preparation), and
-    /// `Overloaded` (no admission permit taken). `Unavailable` can
+    /// (before the body is read), the model check (before preparation),
+    /// `Overloaded` (no admission permit taken), and `Draining` (no permit taken,
+    /// or none computed with: `crate::drain`). `Unavailable` can
     /// come after the engine ran the request, and must not.
     #[test]
     fn only_pre_admission_refusals_say_so() {
@@ -264,6 +272,7 @@ mod tests {
             ),
             (ApiError::ModelNotFound, Some(PreAdmission::Misconfigured)),
             (ApiError::Overloaded, Some(PreAdmission::Overloaded)),
+            (ApiError::Draining, Some(PreAdmission::Draining)),
             (ApiError::Unavailable, None),
             (ApiError::invalid("x"), None),
             (ApiError::ContextLengthExceeded("x".into()), None),
@@ -312,6 +321,7 @@ mod tests {
             ApiError::ContextLengthExceeded("x".into()),
             ApiError::PayloadTooLarge,
             ApiError::Overloaded,
+            ApiError::Draining,
             ApiError::Unavailable,
             ApiError::Internal("x"),
         ] {

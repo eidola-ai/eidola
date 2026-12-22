@@ -13,6 +13,8 @@
 //!   sequences, reasoning and tool calls out.
 //! * [`worker`] — the engine's step loop on its own thread, and the bridge to it.
 //! * [`http`] — the routes.
+//! * [`drain`] — the graceful shutdown: placement withdrawn, requests drained, the rest
+//!   ended with their usage.
 //! * [`zeroing`] — the binary's global allocator, which zeroes every heap block before it
 //!   is freed.
 //!
@@ -23,6 +25,7 @@ pub mod auth;
 pub mod config;
 #[cfg(feature = "cuda")]
 pub mod cuda;
+pub mod drain;
 pub mod error;
 pub mod gpu_cc;
 pub mod http;
@@ -48,6 +51,7 @@ use eidola_engine_cpu::qwen4::{Qwen4CpuExecutor, Qwen4CpuExecutorConfig};
 use tokio::sync::oneshot;
 
 use crate::config::{Config, ExecutorConfig};
+use crate::drain::Drain;
 use crate::http::AppState;
 use crate::model::{LoadedModel, Served};
 use crate::worker::{Admission, EngineHandle};
@@ -76,6 +80,8 @@ pub struct Node {
     pub admission: Arc<Admission>,
     /// The preparation slots (their count is content-free).
     pub preparing: Arc<tokio::sync::Semaphore>,
+    /// The graceful shutdown's state, over [`Node::admission`].
+    pub drain: Arc<Drain>,
     pub weights_hash: String,
     /// Resolves when the engine thread stops, however it stops.
     pub engine_stopped: oneshot::Receiver<()>,
@@ -91,12 +97,6 @@ impl std::fmt::Debug for Node {
     }
 }
 
-/// How long a graceful shutdown waits for open requests to finish on their own before
-/// the rest are cancelled. With [`TEARDOWN_LIMIT`] and [`ENGINE_SETTLE_LIMIT`] it bounds
-/// the time from the signal to the exit, so a long generation or a stalled reader cannot
-/// hold the process until it is killed with KV still unzeroed.
-pub const DRAIN_LIMIT: Duration = Duration::from_secs(5);
-
 /// How long the runtime may take to wind down remaining tasks (open connections, a
 /// preparation still running on the blocking pool) once serving has ended.
 pub const TEARDOWN_LIMIT: Duration = Duration::from_secs(2);
@@ -106,20 +106,39 @@ pub const TEARDOWN_LIMIT: Duration = Duration::from_secs(2);
 /// keys dropped) and stop.
 pub const ENGINE_SETTLE_LIMIT: Duration = Duration::from_secs(2);
 
-/// Serves `router` on `listener` until `shutdown` resolves (`Ok`, after open requests
-/// have drained or [`DRAIN_LIMIT`] has passed, whichever is first) or the engine thread
-/// stops for any reason (`Err`, at once): `engine_stopped` resolving, by its signal or by
-/// its sender going away, is fatal, and nothing waits for open connections, however
-/// stalled. Connection tasks still open either way are left to the runtime's bounded
-/// teardown ([`run`]), which drops them: each request's guard then cancels it in the
-/// engine.
+/// The time the platform gives the node's container between `SIGTERM` and `SIGKILL`:
+/// Docker's default `stop_timeout`, which no engine deployment changes. The graceful
+/// shutdown ends inside it.
+pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+const _: () = {
+    let d = drain::DrainConfig::DEFAULT;
+    assert!(d.withdrawal.as_millis() <= d.deadline.as_millis());
+    assert!(
+        d.deadline.as_millis()
+            + d.flush.as_millis()
+            + TEARDOWN_LIMIT.as_millis()
+            + ENGINE_SETTLE_LIMIT.as_millis()
+            < STOP_TIMEOUT.as_millis()
+    );
+};
+
+/// Serves `router` on `listener` until `shutdown` resolves and `drain` has run
+/// ([`Drain::run`]: admission closed, the requests in flight drained or cut), then stops
+/// taking connections and gives the open ones [`drain::DrainConfig::flush`] to finish
+/// their responses (`Ok`); or until the engine thread stops for any reason (`Err`, at
+/// once): `engine_stopped` resolving, by its signal or by its sender going away, is fatal,
+/// and nothing waits for open connections, however stalled. Connection tasks still open
+/// either way are left to the runtime's bounded teardown ([`run`]), which drops them:
+/// each request's guard then cancels it in the engine.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     router: axum::Router,
     mut engine_stopped: oneshot::Receiver<()>,
+    drain: Arc<Drain>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), BootError> {
-    serve_until(listener, router, &mut engine_stopped, shutdown).await
+    serve_until(listener, router, &mut engine_stopped, drain, shutdown).await
 }
 
 /// [`serve`], leaving `engine_stopped` with the caller when serving ends without it.
@@ -127,38 +146,46 @@ async fn serve_until(
     listener: tokio::net::TcpListener,
     router: axum::Router,
     engine_stopped: &mut oneshot::Receiver<()>,
+    drain: Arc<Drain>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), BootError> {
-    let (draining_tx, draining_rx) = oneshot::channel::<()>();
+    let (stop, stopped) = oneshot::channel::<()>();
     let listener = http::Listener::new(listener, http::WRITE_STALL_DEADLINE);
     let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-        shutdown.await;
-        let _ = draining_tx.send(());
+        let _ = stopped.await;
     });
-    let drain_limit = async move {
-        match draining_rx.await {
-            Ok(()) => tokio::time::sleep(DRAIN_LIMIT).await,
-            // The server ended without a shutdown; its own arm reports that.
-            Err(_) => std::future::pending().await,
-        }
+    let mut server = std::pin::pin!(std::future::IntoFuture::into_future(server));
+    let served = |served: std::io::Result<()>| {
+        served.map_err(|e| BootError(format!("serving failed: {}", e.kind())))
+    };
+    let drained = async {
+        shutdown.await;
+        drain.run().await;
     };
     tokio::select! {
-        served = std::future::IntoFuture::into_future(server) => {
-            served.map_err(|e| BootError(format!("serving failed: {}", e.kind())))
-        }
-        _ = drain_limit => {
-            tracing::info!("open requests outlasted the drain limit; cancelling them");
+        result = &mut server => return served(result),
+        () = drained => {}
+        _ = &mut *engine_stopped => return Err(engine_stop()),
+    }
+    // No new connection from here on; the open ones finish their responses.
+    let _ = stop.send(());
+    tokio::select! {
+        result = &mut server => served(result),
+        () = tokio::time::sleep(drain.config().flush) => {
+            tracing::info!("open connections outlasted the drain; dropping them");
             Ok(())
         }
-        _ = engine_stopped => {
-            tracing::error!("the engine thread stopped");
-            Err(BootError("the engine stopped".into()))
-        }
+        _ = engine_stopped => Err(engine_stop()),
     }
 }
 
+fn engine_stop() -> BootError {
+    tracing::error!("the engine thread stopped");
+    BootError("the engine stopped".into())
+}
+
 /// Runs the node's HTTP side to completion on its own runtime: binds `bind`, reports the
-/// bound address to `on_listening`, serves (see [`serve`]), and then tears the runtime
+/// bound address to `on_listening`, serves and drains (see [`serve`]), and then tears the runtime
 /// down within [`TEARDOWN_LIMIT`], so a fatal engine stop ends the process promptly even
 /// with requests stalled mid-upload. `main` maps `Err` to a non-zero exit.
 ///
@@ -172,6 +199,7 @@ pub fn run(
     bind: std::net::SocketAddr,
     router: axum::Router,
     mut engine_stopped: oneshot::Receiver<()>,
+    drain: Arc<Drain>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     on_listening: impl FnOnce(std::net::SocketAddr),
 ) -> Result<(), BootError> {
@@ -193,7 +221,7 @@ pub fn run(
                 .local_addr()
                 .map_err(|e| BootError(format!("cannot bind: {}", e.kind())))?,
         );
-        serve_until(listener, router, &mut engine_stopped, shutdown).await
+        serve_until(listener, router, &mut engine_stopped, drain, shutdown).await
     });
     runtime.shutdown_timeout(TEARDOWN_LIMIT);
     if result.is_ok() {
@@ -830,6 +858,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
 
     let weights_hash = model.weights_hash().to_string();
     let admission = Admission::new(sizing.max_requests);
+    let drain = Drain::new(admission.clone(), config.drain);
     let preparing = Arc::new(tokio::sync::Semaphore::new(
         eidola_common::engine_deployment::preparation_slots(&sizing) as usize,
     ));
@@ -844,6 +873,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
         engine: engine.clone(),
         admission: admission.clone(),
         preparing: preparing.clone(),
+        drain: drain.clone(),
         body_read_deadline: config.body_read_deadline,
         overloaded: Default::default(),
         failed: Default::default(),
@@ -856,6 +886,7 @@ pub fn start(config: Config, model: Arc<LoadedModel>) -> Result<Node, BootError>
         engine,
         admission,
         preparing,
+        drain,
         weights_hash,
         engine_stopped: stopped_rx,
     })

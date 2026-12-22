@@ -30,6 +30,13 @@
 //! spell's slot closes a half-open upstream or opens it again: one admitted
 //! earlier and still in flight says nothing about whether the engine serves
 //! requests now.
+//!
+//! **A draining upstream is withdrawn, not opened.** A node shutting down
+//! says so (a `draining` refusal, or its probe), and takes nothing new while
+//! it finishes what it took: it is not ill, so nothing waiting on it is told
+//! it opened ([`Breaker::opened`]), and it is probed on the periodic interval
+//! rather than a backoff, so the process that replaces it at its address
+//! takes traffic once a probe passes.
 
 use std::time::{Duration, Instant};
 
@@ -60,6 +67,29 @@ enum State {
         spell: u64,
         taken: bool,
     },
+    /// Shutting down: taking no traffic, probed periodically, until a probe
+    /// passes (a new process at its address) or fails (gone).
+    Draining,
+}
+
+/// What a probe found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probed {
+    /// Serving the pinned weights, and taking requests.
+    Serving,
+    /// Alive, but draining: taking no new requests.
+    Draining,
+    /// Anything else.
+    Failed,
+}
+
+/// The breaker's state when a probe began ([`Breaker::probe_begun`]): a
+/// probe's result decides nothing about a breaker that has opened or begun
+/// draining since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeBegun {
+    opened: u64,
+    drained: u64,
 }
 
 /// What [`Breaker::admit`] let through: named by the request's verdict, and
@@ -81,6 +111,8 @@ pub struct Breaker {
     /// ([`Breaker::opened`]), so its result is not taken for news of an
     /// opening it began before.
     opened: u64,
+    /// Times it has begun draining so far, for the same reason.
+    drained: u64,
 }
 
 impl Default for Breaker {
@@ -96,13 +128,28 @@ impl Breaker {
             state: State::Unverified,
             spells: 0,
             opened: 0,
+            drained: 0,
         }
     }
 
-    /// Times it has opened so far. A probe notes this when it begins and
-    /// hands it back with its result ([`Breaker::on_probe`]).
+    /// Times it has opened so far: what a request waiting on the upstream
+    /// watches for.
     pub fn opened(&self) -> u64 {
         self.opened
+    }
+
+    /// What a probe notes when it begins and hands back with its result
+    /// ([`Breaker::on_probe`]).
+    pub fn probe_begun(&self) -> ProbeBegun {
+        ProbeBegun {
+            opened: self.opened,
+            drained: self.drained,
+        }
+    }
+
+    /// Whether it is draining.
+    pub fn draining(&self) -> bool {
+        self.state == State::Draining
     }
 
     /// Whether a request could be admitted now: what ranking filters on. It
@@ -111,7 +158,7 @@ impl Breaker {
         match self.state {
             State::Healthy { .. } => true,
             State::HalfOpen { taken, .. } => !taken,
-            State::Unverified | State::Open { .. } => false,
+            State::Unverified | State::Open { .. } | State::Draining => false,
         }
     }
 
@@ -122,7 +169,7 @@ impl Breaker {
     pub fn serving(&self) -> bool {
         match self.state {
             State::Healthy { .. } | State::HalfOpen { .. } => true,
-            State::Unverified | State::Open { .. } => false,
+            State::Unverified | State::Open { .. } | State::Draining => false,
         }
     }
 
@@ -152,11 +199,15 @@ impl Breaker {
         }
     }
 
-    /// Whether a probe should run now: always for a new or healthy upstream
-    /// (the periodic check), and for an open one once its backoff has passed.
+    /// Whether a probe should run now: always for a new, healthy or draining
+    /// upstream (the periodic check), and for an open one once its backoff
+    /// has passed.
     pub fn probe_due(&self, now: Instant) -> bool {
         match self.state {
-            State::Unverified | State::Healthy { .. } | State::HalfOpen { .. } => true,
+            State::Unverified
+            | State::Healthy { .. }
+            | State::HalfOpen { .. }
+            | State::Draining => true,
             State::Open { until, .. } => now >= until,
         }
     }
@@ -177,7 +228,7 @@ impl Breaker {
             State::HalfOpen { .. } if self.is_trial(admitted) => {
                 self.state = State::Healthy { failures: 0 }
             }
-            State::HalfOpen { .. } | State::Unverified | State::Open { .. } => {}
+            State::HalfOpen { .. } | State::Unverified | State::Open { .. } | State::Draining => {}
         }
     }
 
@@ -200,8 +251,22 @@ impl Breaker {
                 self.open(now, backoff);
                 true
             }
-            State::HalfOpen { .. } | State::Unverified | State::Open { .. } => false,
+            State::HalfOpen { .. } | State::Unverified | State::Open { .. } | State::Draining => {
+                false
+            }
         }
+    }
+
+    /// The upstream said it is draining: no traffic from now on, and nothing
+    /// told it opened. Returns whether this began its drain (it was not
+    /// draining already).
+    pub fn drain(&mut self) -> bool {
+        if self.state == State::Draining {
+            return false;
+        }
+        self.drained += 1;
+        self.state = State::Draining;
+        true
     }
 
     /// A refusal that means the upstream is misconfigured (it does not serve
@@ -215,54 +280,73 @@ impl Breaker {
                 self.open(now, (backoff * 2).min(config.max_backoff));
                 true
             }
-            State::Unverified | State::Healthy { .. } => {
+            State::Unverified | State::Healthy { .. } | State::Draining => {
                 self.open(now, config.initial_backoff);
                 true
             }
         }
     }
 
-    /// A probe's result, for a probe begun when the breaker had opened
-    /// `begun` times ([`Breaker::opened`]). Returns whether it made the
-    /// upstream take traffic it did not take before: a new upstream verified,
-    /// or an open one half-open.
+    /// A probe's result, for a probe begun at `begun`
+    /// ([`Breaker::probe_begun`]). Returns whether it made the upstream take
+    /// traffic it did not take before: a new upstream verified, an open one
+    /// half-open, or a draining one replaced.
     ///
-    /// **A probe begun before the breaker last opened decides nothing.** It
-    /// was sent while the upstream was taking traffic, so its answer may
-    /// predate whatever opened it; taken as news, a pass would make the
-    /// upstream half-open before its backoff had run, and a failure would
-    /// double a backoff only just set.
-    pub fn on_probe(&mut self, ok: bool, begun: u64, now: Instant, config: &BreakerConfig) -> bool {
-        if begun != self.opened {
+    /// **A probe begun before the breaker last opened or began draining
+    /// decides nothing.** It was sent while the upstream was taking traffic,
+    /// so its answer may predate whatever opened or drained it; taken as news,
+    /// a pass would make the upstream half-open before its backoff had run,
+    /// or put a draining one back into service, and a failure would double a
+    /// backoff only just set.
+    pub fn on_probe(
+        &mut self,
+        probed: Probed,
+        begun: ProbeBegun,
+        now: Instant,
+        config: &BreakerConfig,
+    ) -> bool {
+        if begun != self.probe_begun() {
             return false;
         }
-        if ok {
-            let (state, takes_traffic) = match self.state {
-                State::Unverified => (State::Healthy { failures: 0 }, true),
-                // A periodic probe does not reset the count of failed
-                // requests, nor the backoff: only a served request does.
-                kept @ (State::Healthy { .. } | State::HalfOpen { .. }) => (kept, false),
-                State::Open { backoff, .. } => {
-                    self.spells += 1;
-                    let half_open = State::HalfOpen {
-                        backoff,
-                        spell: self.spells,
-                        taken: false,
-                    };
-                    (half_open, true)
-                }
-            };
-            self.state = state;
-            return takes_traffic;
-        }
-        let backoff = match self.state {
-            State::Open { backoff, .. } | State::HalfOpen { backoff, .. } => {
-                (backoff * 2).min(config.max_backoff)
+        match probed {
+            Probed::Serving => {
+                let (state, takes_traffic) = match self.state {
+                    // A new process at a drained upstream's address, verified
+                    // as a new upstream is.
+                    State::Unverified | State::Draining => (State::Healthy { failures: 0 }, true),
+                    // A periodic probe does not reset the count of failed
+                    // requests, nor the backoff: only a served request does.
+                    kept @ (State::Healthy { .. } | State::HalfOpen { .. }) => (kept, false),
+                    State::Open { backoff, .. } => {
+                        self.spells += 1;
+                        let half_open = State::HalfOpen {
+                            backoff,
+                            spell: self.spells,
+                            taken: false,
+                        };
+                        (half_open, true)
+                    }
+                };
+                self.state = state;
+                takes_traffic
             }
-            State::Unverified | State::Healthy { .. } => config.initial_backoff,
-        };
-        self.open(now, backoff);
-        false
+            Probed::Draining => {
+                self.drain();
+                false
+            }
+            Probed::Failed => {
+                let backoff = match self.state {
+                    State::Open { backoff, .. } | State::HalfOpen { backoff, .. } => {
+                        (backoff * 2).min(config.max_backoff)
+                    }
+                    State::Unverified | State::Healthy { .. } | State::Draining => {
+                        config.initial_backoff
+                    }
+                };
+                self.open(now, backoff);
+                false
+            }
+        }
     }
 
     fn open(&mut self, now: Instant, backoff: Duration) {
@@ -280,8 +364,12 @@ mod tests {
 
     /// A probe begun and answered with nothing in between.
     fn probe(b: &mut Breaker, ok: bool, now: Instant) -> bool {
-        let begun = b.opened();
-        b.on_probe(ok, begun, now, &CONFIG)
+        let begun = b.probe_begun();
+        b.on_probe(outcome(ok), begun, now, &CONFIG)
+    }
+
+    fn outcome(ok: bool) -> Probed {
+        if ok { Probed::Serving } else { Probed::Failed }
     }
 
     const CONFIG: BreakerConfig = BreakerConfig {
@@ -519,12 +607,12 @@ mod tests {
         for ok in [true, false] {
             let mut b = Breaker::new();
             probe(&mut b, true, now);
-            let begun = b.opened();
+            let begun = b.probe_begun();
             for _ in 0..CONFIG.failure_threshold {
                 b.on_failure(Admitted::Healthy, now, &CONFIG);
             }
             assert!(!b.routable());
-            assert!(!b.on_probe(ok, begun, now, &CONFIG), "{ok}");
+            assert!(!b.on_probe(outcome(ok), begun, now, &CONFIG), "{ok}");
             assert!(!b.routable(), "{ok}: still open");
             assert_eq!(b.admit(), None, "{ok}");
             assert!(!b.probe_due(now + CONFIG.initial_backoff / 2), "{ok}");
@@ -541,10 +629,76 @@ mod tests {
         let later = now + CONFIG.initial_backoff;
         probe(&mut b, true, later);
         let trial = b.admit().unwrap();
-        let begun = b.opened();
+        let begun = b.probe_begun();
         b.on_failure(trial, later, &CONFIG);
-        assert!(!b.on_probe(true, begun, later, &CONFIG));
+        assert!(!b.on_probe(Probed::Serving, begun, later, &CONFIG));
         assert_eq!(b.admit(), None);
+    }
+
+    /// A draining upstream takes nothing new, whether a refusal or a probe
+    /// said so, and is not opened: nothing waiting on it sees an opening, and
+    /// what it serves meanwhile counts for nothing. It is probed every
+    /// interval; a pass is a new process at its address and serves at once,
+    /// a failure is the node gone, and opens it.
+    #[test]
+    fn a_draining_upstream_is_withdrawn_without_opening() {
+        let now = Instant::now();
+        for by_probe in [false, true] {
+            let mut b = Breaker::new();
+            probe(&mut b, true, now);
+            let opened = b.opened();
+            if by_probe {
+                let begun = b.probe_begun();
+                assert!(!b.on_probe(Probed::Draining, begun, now, &CONFIG));
+            } else {
+                assert!(b.drain(), "it began draining");
+                assert!(!b.drain(), "once");
+            }
+            assert!(b.draining());
+            assert!(!b.routable() && !b.serving());
+            assert_eq!(b.admit(), None);
+            assert_eq!(b.opened(), opened, "{by_probe}: not an opening");
+            for _ in 0..CONFIG.failure_threshold {
+                b.on_failure(Admitted::Healthy, now, &CONFIG);
+            }
+            b.on_success(Admitted::Healthy);
+            assert!(b.draining(), "{by_probe}: its requests decide nothing");
+            assert!(b.probe_due(now), "{by_probe}: probed every interval");
+            assert!(!probe(&mut b, false, now) && !b.draining(), "gone: open");
+            assert_eq!(b.opened(), opened + 1);
+            assert!(!b.probe_due(now));
+
+            let mut b = Breaker::new();
+            probe(&mut b, true, now);
+            b.drain();
+            assert!(probe(&mut b, true, now), "{by_probe}: replaced, it serves");
+            assert!(b.routable() && b.admit() == Some(Admitted::Healthy));
+        }
+
+        // A half-open upstream that drains gives its trial nothing to decide.
+        let mut b = Breaker::new();
+        probe(&mut b, true, now);
+        b.trip(now, &CONFIG);
+        probe(&mut b, true, now + CONFIG.initial_backoff);
+        let trial = b.admit().unwrap();
+        b.drain();
+        b.on_success(trial);
+        b.release(trial);
+        assert!(b.draining() && !b.routable());
+    }
+
+    /// A probe begun before the upstream began draining, which passes, does
+    /// not put it back into service: its answer may be from before the drain.
+    #[test]
+    fn a_probe_begun_before_a_drain_decides_nothing() {
+        let now = Instant::now();
+        let mut b = Breaker::new();
+        probe(&mut b, true, now);
+        let begun = b.probe_begun();
+        b.drain();
+        assert!(!b.on_probe(Probed::Serving, begun, now, &CONFIG));
+        assert!(b.draining() && !b.routable());
+        assert!(probe(&mut b, true, now), "a probe begun since decides");
     }
 
     /// A probe says it made the upstream take traffic only when it did: a

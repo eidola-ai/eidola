@@ -516,7 +516,9 @@ pub mod metrics {
     /// attested connection, or one that closed under the request),
     /// `misconfigured` (the engine refused the gateway's token, weights or
     /// model; its breaker opens), `overloaded` (at capacity; the next engine
-    /// is tried), `refused` (any other answer, returned to the client), and
+    /// is tried), `draining` (shutting down; withdrawn from placement, and
+    /// the next engine is tried), `refused` (any other answer, returned to
+    /// the client), and
     /// `none_available` (no engine was left to try, counted once per
     /// request).
     pub static ENGINE_DISPATCH_ATTEMPTS: LazyLock<Counter<u64>> = LazyLock::new(|| {

@@ -73,7 +73,7 @@ fn a_stalled_reader_is_cut_off_and_its_buffer_stays_admitted() {
 
     // The buffered output still holds the slot.
     assert_eq!(admission.in_flight(), 1);
-    assert!(admission.try_acquire().is_none());
+    assert!(admission.try_acquire().is_err());
 
     // What was buffered is bounded, then the channel ends.
     let mut buffered = 0;
