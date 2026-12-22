@@ -40,7 +40,6 @@ use super::i18n::{self, msg};
 use super::library::{LibraryEvent, LibraryView};
 use super::nav::{self, Dest, NavEvent};
 use super::onboarding::{OnboardingStart, OnboardingView};
-use super::probe;
 use super::purchase::PurchaseView;
 use super::settings::SettingsView;
 use super::stores::{self, Stores};
@@ -497,16 +496,6 @@ impl AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        probe::begin_frame();
-        #[cfg(feature = "dev")]
-        eidola_gui_common::probe::clear_window(window.window_handle().window_id().as_u64());
-        window.on_next_frame(|window, _| {
-            #[cfg(feature = "dev")]
-            probe::mirror::record_shared(window.window_handle().window_id().as_u64());
-            #[cfg(not(feature = "dev"))]
-            let _ = window;
-            probe::flush();
-        });
         for navigation in std::mem::take(&mut self.pending_navigation) {
             self.navigate(navigation, window, cx);
         }
