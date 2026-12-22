@@ -171,6 +171,8 @@ pub struct Stats {
     /// Idle-KV keys the engine holds (a count): zero whenever no request is in the
     /// engine, since the last request's maintenance runs as soon as it ends.
     pub kv_keys_held: u64,
+    /// Prefix-cache entries the engine holds now (a count).
+    pub cache_entries: u64,
     /// Requests in the engine waiting for a seat, and running, now.
     pub waiting: u64,
     pub running: u64,
@@ -844,6 +846,7 @@ impl<E: Executor> Worker<E> {
         c.waiting = self.engine.waiting() as u64;
         c.running = self.engine.running() as u64;
         c.kv_keys_held = self.engine.kv_keys_held() as u64;
+        c.cache_entries = kv.cache_entries() as u64;
         c.engine_steps = s.steps;
         c.forward_steps = s.forward_steps;
         c.step_rows = s.step_rows;
