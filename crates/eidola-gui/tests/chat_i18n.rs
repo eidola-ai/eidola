@@ -1149,3 +1149,23 @@ fn an_opened_conversation_is_where_the_reader_lands(cx: &mut TestAppContext) {
         assert_eq!(v.tree_focus_for_test(), Some(("a1".to_string(), None)))
     });
 }
+
+/// Why a conversation could not be read is said in the reader's language, on
+/// the page and by the alert.
+#[gpui::test]
+fn an_unreadable_conversation_says_why_in_the_readers_language(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![]);
+    speak(cx, "fr");
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    cx.update(|cx| space.update(cx, |s, cx| s.fail_initial_transcript_load_for_test(cx)));
+    let tree = a11y::tree(cx, window);
+    let alert = tree.probed("space/transcript/retry/message");
+    assert!(alert.is(Role::Alert), "{tree}");
+    let said = alert.label.as_deref().unwrap();
+    assert!(
+        said.contains("La base de données locale a signalé une erreur."),
+        "{said:?}"
+    );
+    assert!(!said.contains("database error"), "{said:?}");
+}

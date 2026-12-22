@@ -4189,7 +4189,7 @@ impl SpaceView {
     /// below instead, and a space known not to exist says so through the error
     /// band — a retry there could only refuse.
     fn render_transcript_failure(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let detail = self.space.read(cx).transcript_load_failure()?.to_string();
+        let detail = crate::error_copy::text(self.space.read(cx).transcript_load_failure()?, cx);
         Some(
             v_flex()
                 .w_full()
@@ -4345,7 +4345,7 @@ impl SpaceView {
                     aria: SharedString,
                     accent: bool| {
             let base = if accent {
-                theme.danger
+                theme.foreground
             } else {
                 theme.muted_foreground
             };
@@ -4425,7 +4425,7 @@ impl SpaceView {
                     .rounded_lg()
                     .border_1()
                     .border_color(theme.danger.opacity(0.35))
-                    .bg(theme.danger.opacity(0.1))
+                    .bg(crate::theme::danger_ground(theme))
                     .child(
                         h_flex()
                             .items_start()
@@ -4436,7 +4436,7 @@ impl SpaceView {
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
-                                    .text_color(theme.danger)
+                                    .text_color(theme.foreground)
                                     .child(text),
                             )
                             .child(
