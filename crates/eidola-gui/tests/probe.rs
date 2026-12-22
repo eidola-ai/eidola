@@ -6305,6 +6305,14 @@ fn agents_pane_failed_load_shows_retry_not_an_empty_library(cx: &mut TestAppCont
         !names.contains(&"settings/agents/empty".to_string()),
         "a failed load must not read as an empty library: {names:?}"
     );
+    let entries = fresh_entries(cx, window);
+    let (_, said) = entries
+        .iter()
+        .find(|(n, _)| n == "settings/agents/retry/message")
+        .expect("the failure is said, not only drawn");
+    assert_eq!(said.role, gpui::Role::Alert);
+    assert_eq!(said.label.as_ref(), "Couldn't load your shared agents.");
+    assert!(said.value.is_some(), "with what went wrong");
 
     probe::set_probes_enabled(false);
 }
