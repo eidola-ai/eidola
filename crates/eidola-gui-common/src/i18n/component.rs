@@ -17,7 +17,7 @@ use std::sync::Once;
 
 use gpui::SharedString;
 
-use super::{SOURCE_LOCALE, ZH_HANS, ZH_HANT, msg_in};
+use super::{ZH_HANS, ZH_HANT, msg_in};
 
 type Accessor = fn(&str) -> SharedString;
 
@@ -98,9 +98,8 @@ impl rust_i18n::Backend for Words {
 
 #[cfg(test)]
 mod tests {
-    use rust_i18n::Backend as _;
-
     use super::*;
+    use crate::i18n::SOURCE_LOCALE;
 
     /// The library's own lookup, with the locale named so that tests running
     /// beside this one cannot move it.
