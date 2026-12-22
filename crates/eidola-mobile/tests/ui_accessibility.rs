@@ -33,6 +33,17 @@ impl eidola_mobile::client::Transport for NoShell {
     }
 }
 
+/// The profile the app opens.
+#[derive(Clone, Copy, PartialEq)]
+enum Profile {
+    /// New: the first run opens.
+    New,
+    /// The reader went on without an account: the Library opens.
+    NoAccount,
+    /// An account whose server does not answer.
+    Account,
+}
+
 /// Held by each test: the probes of every thread share one registry, keyed by
 /// window ids that each test numbers from the same start.
 static PROBES: Mutex<()> = Mutex::new(());
@@ -44,9 +55,8 @@ struct Phone {
 }
 
 impl Phone {
-    /// The app on a new profile, its first screen up. `account_steps`: with
-    /// Eidola's own service enabled and no account, which opens the first run.
-    fn start(cx: &mut TestAppContext, languages: &[&str], account_steps: bool) -> Self {
+    /// The app on `profile`, its first screen up.
+    fn start(cx: &mut TestAppContext, languages: &[&str], profile: Profile) -> Self {
         // The core's runtime is real: declare it to the test scheduler.
         cx.executor().allow_parking();
         let _ = rustls::crypto::CryptoProvider::install_default(eidola_tls::provider());
@@ -55,11 +65,23 @@ impl Phone {
         set_probes_enabled(true);
         let dir = tempfile::tempdir().unwrap();
         let core = AppCore::new(dir.path().into(), dir.path().join("data")).unwrap();
-        if !account_steps {
-            core.runtime()
-                .block_on(core.set_backend_enabled("eidola".into(), false))
+        core.runtime().block_on(async {
+            // Nothing answers here.
+            core.set_base_url("eidola", "https://127.0.0.1:1".into())
+                .await
                 .unwrap();
-        }
+            match profile {
+                Profile::New => {}
+                Profile::NoAccount => core
+                    .set_backend_enabled("eidola".into(), false)
+                    .await
+                    .unwrap(),
+                Profile::Account => core
+                    .set_account_credentials("eidola", "acct_test".into(), "s3cret".into())
+                    .await
+                    .unwrap(),
+            }
+        });
         let host = Rc::new(ShellHost::new(
             eidola_mobile::client::ShellClient::new(NoShell),
             Hello {
@@ -92,7 +114,7 @@ impl Phone {
             _probes: probes,
             _profile: dir,
         };
-        let first = if account_steps {
+        let first = if profile == Profile::New {
             "onboarding/title"
         } else {
             "library/title"
@@ -205,7 +227,7 @@ fn says(tree: &a11y::Tree, sentence: &str) -> bool {
 
 #[gpui::test]
 fn a_new_screen_takes_focus_to_its_title(cx: &mut TestAppContext) {
-    let mut phone = Phone::start(cx, &["en"], false);
+    let mut phone = Phone::start(cx, &["en"], Profile::NoAccount);
     assert!(phone.screen_has_focus());
 
     for (tap, title, words) in [
@@ -228,7 +250,7 @@ fn a_new_screen_takes_focus_to_its_title(cx: &mut TestAppContext) {
 /// The screens reached below, whole: nothing is left in English.
 #[gpui::test]
 fn choosing_a_language_changes_every_label(cx: &mut TestAppContext) {
-    let mut phone = Phone::start(cx, &["de", "es-MX"], false);
+    let mut phone = Phone::start(cx, &["de", "es-MX"], Profile::NoAccount);
     assert_eq!(
         phone.wait_for("library/settings").label.as_ref(),
         "Ajustes",
@@ -268,7 +290,7 @@ fn choosing_a_language_changes_every_label(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn turning_a_page_of_the_first_run_moves_focus_to_its_words(cx: &mut TestAppContext) {
-    let mut phone = Phone::start(cx, &["fr"], true);
+    let mut phone = Phone::start(cx, &["fr"], Profile::New);
     let about = phone.wait_for("onboarding/page/about");
     assert_eq!(about.role, Role::Article);
     let words = about.value.unwrap();
@@ -290,7 +312,7 @@ fn turning_a_page_of_the_first_run_moves_focus_to_its_words(cx: &mut TestAppCont
 
 #[gpui::test]
 fn every_control_on_the_first_screens_is_named_and_large_enough(cx: &mut TestAppContext) {
-    let mut phone = Phone::start(cx, &["fr"], false);
+    let mut phone = Phone::start(cx, &["fr"], Profile::NoAccount);
     let mut seen = 0;
     let mut check = |phone: &mut Phone| {
         for (name, entry) in phone.entries() {
@@ -317,7 +339,7 @@ fn every_control_on_the_first_screens_is_named_and_large_enough(cx: &mut TestApp
 
 /// Every sentence a reader sees is one a screen reader finds.
 fn read_every_screen(cx: &mut TestAppContext, language: &str) {
-    let mut phone = Phone::start(cx, &[language], false);
+    let mut phone = Phone::start(cx, &[language], Profile::NoAccount);
     phone.read(
         "library",
         &[|cx| msg::library_title(cx), |cx| msg::library_empty(cx)],
@@ -379,7 +401,7 @@ fn every_screen_reads_whole_in_traditional_chinese(cx: &mut TestAppContext) {
 /// The form's error reaches the fields it is about, not only the line below.
 #[gpui::test]
 fn a_field_that_was_left_empty_says_what_is_wrong(cx: &mut TestAppContext) {
-    let mut phone = Phone::start(cx, &["es"], true);
+    let mut phone = Phone::start(cx, &["es"], Profile::New);
     phone.tap("onboarding/cta/understood");
     phone.tap("onboarding/cta/understood");
     phone.tap("onboarding/cta/existing-account");
@@ -398,4 +420,47 @@ fn a_field_that_was_left_empty_says_what_is_wrong(cx: &mut TestAppContext) {
         let node = tree.probed(field);
         assert_eq!(node.aria["description"], wrong.as_ref(), "{field}");
     }
+}
+
+/// The secret is masked to a screen reader as to the eye, and copying it says
+/// so without saying it.
+#[gpui::test]
+fn an_accounts_screens_read_whole_and_keep_its_secret(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["fr"], Profile::Account);
+    phone.tap("library/settings");
+    phone.tap("settings/account");
+    phone.read(
+        "account",
+        &[
+            |cx| msg::account_section_credentials(cx),
+            |cx| msg::account_secret_note(cx),
+            |cx| msg::account_subscription_failed(cx),
+        ],
+    );
+    let tree = phone.tree();
+    let secret = tree.probed("account/secret/value");
+    assert_eq!(secret.label.as_deref(), Some("Secret du compte : masqué"));
+    phone.tap("account/secret/copy");
+    let copied = phone.wait_for("account/secret/copied");
+    assert_eq!(
+        (copied.role, copied.label.as_ref()),
+        (Role::Status, "Copié")
+    );
+    assert!(!phone.tree().root.walk().iter().any(|node| {
+        [&node.label, &node.value]
+            .into_iter()
+            .flatten()
+            .any(|words| words.contains("s3cret"))
+    }));
+
+    phone.tap("account/purchase");
+    phone.read(
+        "purchase",
+        &[
+            |cx| msg::purchase_intro(cx),
+            |cx| msg::purchase_checkout_note(cx),
+            |cx| msg::plans_list(cx),
+        ],
+    );
+    phone.wait_for("purchase/error");
 }
