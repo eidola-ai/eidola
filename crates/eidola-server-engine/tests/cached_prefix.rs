@@ -333,17 +333,13 @@ async fn a_declaration_under_another_key_is_refused_before_compute() {
 async fn a_declaration_whose_entry_expired_is_refused_before_compute() {
     let node = TestNode::start(&[(env::CACHE_IDLE_TTL_SECS, "1")]).await;
     let bodies = declarations(&node, &key(11), &key(11)).await;
-    // Past the idle TTL, and past the idle sweep that zeroes what expired: wait until a
-    // sweep interval passes with no step.
-    let mut steps = node.stats().engine_steps;
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-        let now = node.stats().engine_steps;
-        if now == steps {
-            break;
-        }
-        steps = now;
-    }
+    // Past the idle TTL, and past the idle sweep that drops what expired and zeroes its
+    // blocks in a step of its own: a sweep still to come could run that step while a
+    // declaration is refused.
+    node.wait_for(std::time::Duration::from_secs(30), |s| {
+        s.in_engine == 0 && s.cache_entries == 0
+    })
+    .await;
     refuse_without_a_step(&node, bodies).await;
 }
 

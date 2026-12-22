@@ -3137,9 +3137,12 @@ mod tests {
     }
 
     /// A keystroke canonicalizes the whole document, so its cost grows
-    /// with the document, but no faster: sixteen times the blocks may take
-    /// at most three times sixteen the time (room for a noisy machine; a
-    /// cost growing with the square of the document takes 256).
+    /// with the document, but no faster: 64 times the blocks may take at
+    /// most eight times 64 the time, where a cost growing with the square of
+    /// the document takes 4,096. The margin is wide because a loaded machine
+    /// slows work on a large document more than on a small one (shared
+    /// caches, slower cores); the sizes are far apart so a square still
+    /// lands far beyond it.
     #[test]
     fn a_keystroke_costs_time_linear_in_the_document() {
         // A short edit can fit between preemptions while every long edit
@@ -3168,22 +3171,24 @@ mod tests {
             }),
         ];
         for (name, shape) in shapes {
-            let cost = |n: usize| {
+            let states = [250, 16_000].map(|n| {
                 let src = shape(n);
-                let state = st(&src, src.len() / 2);
-                (0..5)
-                    .map(|_| {
-                        let start = now();
-                        update(state.clone(), EditorEvent::InsertText("x".into()));
-                        now() - start
-                    })
-                    .min()
-                    .unwrap()
-            };
-            let (small, large) = (cost(250), cost(4000));
+                st(&src, src.len() / 2)
+            });
+            // The fastest of each, measured in turn so a slow stretch
+            // reaches both sizes alike.
+            let mut fastest = [std::time::Duration::MAX; 2];
+            for _ in 0..3 {
+                for (state, fastest) in states.iter().zip(&mut fastest) {
+                    let start = now();
+                    update(state.clone(), EditorEvent::InsertText("x".into()));
+                    *fastest = (*fastest).min(now() - start);
+                }
+            }
+            let [small, large] = fastest;
             assert!(
-                large < small * 48,
-                "{name}: {small:?} for 250 blocks, {large:?} for 4000"
+                large < small * 8 * 64,
+                "{name}: {small:?} for 250 blocks, {large:?} for 16,000"
             );
         }
     }

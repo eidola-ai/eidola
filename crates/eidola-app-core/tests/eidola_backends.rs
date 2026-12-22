@@ -1172,6 +1172,7 @@ fn a_stalled_gateway_delays_no_other_gateways_provisioning() {
         core.runtime()
             .block_on(core.chat("hello".into(), MODEL.into(), None))
             .expect("spent at the seeded gateway");
+        assert_eq!(mock_a.issuance_debits(), 1, "the turn converted nothing");
         // A provisioner that made the other gateway wait for the stalled one
         // would wait out these; the other gateway's top-up is given half, so
         // a loaded machine has room and a shared wait still fails.
@@ -1190,10 +1191,13 @@ fn a_stalled_gateway_delays_no_other_gateways_provisioning() {
         core.runtime()
             .block_on(core.account_allocate(OTHER, 100_000))
             .expect("a small credential there");
+        // Counted before the turn: its spend is recorded before the request
+        // leaves, so the other gateway's top-up may land before the turn
+        // returns. The turn converts nothing itself (as at the seeded gateway).
+        let debits = mock_b.issuance_debits();
         core.runtime()
             .block_on(core.chat("hello".into(), on_other(), None))
             .expect("spent there");
-        let debits = mock_b.issuance_debits();
 
         let started = std::time::Instant::now();
         while mock_b.issuance_debits() == debits {
