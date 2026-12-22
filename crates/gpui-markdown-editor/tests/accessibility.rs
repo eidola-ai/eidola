@@ -620,3 +620,66 @@ fn a_formula_is_read_as_its_source_and_not_edited_in_part(cx: &mut TestAppContex
     field.set_value(cx, &value.replace("holds", "ends"));
     assert_eq!(field.markdown(cx), "first\n\nso $x^2$ ends");
 }
+
+/// Every construct that hides, replaces or draws over its source, with the
+/// caret at each place in it: the runs are always the whole value, and the
+/// text unchanged is no edit.
+#[gpui::test]
+fn the_field_holds_together_wherever_the_caret_is(cx: &mut TestAppContext) {
+    let markdown = "# H **b** `c`\n\n\\*esc\\* &amp; -- \"q\" e\u{301} 👩‍👩‍👧 强调**加粗**\n\n\
+                    > [!TIP]\n> \n> quoted\n>\n> - [x] done\n\n1. one $x^2$\n   - two ![alt](a.png)\n\n\
+                    | a | *b* |\n| --- | --- |\n| c |  |\n\n```sh\nls\n\nls\n```\n\n$$\nx\n$$\n\n---\n\n\
+                    {{ embed 3 }}\n\n[l](u)\n\nend";
+    let mut state = EditorState::with_markdown(markdown);
+    state.embeds = EmbedMap::new([(3, "an *embedded*\n\nnote".to_owned())]);
+    let (window, editor) = open(cx, state, |_| {});
+    let field = Field { window, editor };
+    for caret in (0..=markdown.len()).filter(|&at| markdown.is_char_boundary(at)) {
+        field.editor.update(cx, |editor, cx| {
+            editor.begin_selection_for_test(caret, 1, false, cx)
+        });
+        let tree = field.tree(cx);
+        let note = tree.probed("note");
+        let value = note.value.clone().unwrap();
+        let runs: String = note
+            .children
+            .iter()
+            .filter(|node| node.is(Role::TextRun))
+            .filter_map(|node| node.value.as_deref())
+            .collect();
+        assert_eq!(runs, value, "caret at {caret}");
+        field.set_value(cx, &value);
+        assert_eq!(field.markdown(cx), markdown, "caret at {caret}");
+        if caret == 0 {
+            assert!(value.contains("a\tb\nc\t\n"), "{value:?}");
+            assert!(value.contains("TIP\nquoted\n"), "{value:?}");
+            assert!(
+                value.contains("one x^2\n• two ![alt](a.png)\n"),
+                "{value:?}"
+            );
+            assert!(value.contains("an embedded note"), "{value:?}");
+        }
+    }
+    // A letter dictated anywhere in it lands where it was asked for, or is
+    // refused. In a marker or a formula it may read back differently.
+    field
+        .editor
+        .update(cx, |editor, cx| editor.set_value(markdown, cx));
+    let value = field.value(cx);
+    let mut landed = 0;
+    let places: Vec<usize> = value.char_indices().map(|(at, _)| at).collect();
+    for &at in &places {
+        let mut asked = value.clone();
+        asked.insert(at, 'z');
+        field.set_value(cx, &asked);
+        landed += usize::from(field.markdown(cx).matches('z').count() == 1);
+        field
+            .editor
+            .update(cx, |editor, cx| editor.set_value(markdown, cx));
+    }
+    assert!(
+        landed * 10 > places.len() * 7,
+        "{landed} of {}",
+        places.len()
+    );
+}

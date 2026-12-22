@@ -79,23 +79,38 @@ impl FieldText {
         for (block_ix, block) in blocks.iter().enumerate() {
             let index = BlockIndex::new(&block.block);
             let drawn = drawn_block(source, &block.block, embeds, words);
-            let mut lines = block
+            let mut cells = cells(&block.block.kind);
+            let lines = block
                 .lines
                 .iter()
                 // A fence hidden until the caret is on it shows nothing.
                 .filter(|line| !(line.is_delimiter && line.line.text.is_empty()))
                 // What is drawn whole is one line, whatever its source.
                 .take(if drawn.is_some() { 1 } else { usize::MAX });
-            while let Some(line) = lines.next() {
-                if let Some((block_before, line_start)) = before {
-                    let cells = block_before == block_ix
-                        && matches!(block.block.kind, BlockKind::Table { .. })
-                        && !source[line_start..line.source_range.start.max(line_start)]
-                            .contains('\n');
-                    field.end_line(if cells { "\t" } else { "\n" }, line.source_range.start);
+            for line in lines {
+                let start = line.source_range.start;
+                let place = match &mut cells {
+                    None => Place::Line,
+                    Some(cells) => match cells.place(start) {
+                        Some(place) => place,
+                        None => continue,
+                    },
+                };
+                if let Some((block_before, line_before)) = before {
+                    let same_row = block_before == block_ix
+                        && !source[line_before..start.max(line_before)].contains('\n');
+                    match place {
+                        Place::Line => field.end_line("\n", start),
+                        Place::Cell if same_row => field.end_line("\t", start),
+                        Place::Cell => field.end_line("\n", start),
+                        Place::WithinCell => {}
+                    }
                 }
-                before = Some((block_ix, line.source_range.start));
+                before = Some((block_ix, start));
                 field.push_line(line, &block.block, &index, drawn.as_deref());
+                if let (Place::WithinCell, Some(run)) = (place, field.runs.last_mut()) {
+                    run.wrapped = true;
+                }
             }
         }
         field
@@ -504,8 +519,59 @@ impl FieldText {
         };
         Some(Replacement {
             range,
-            text: new[kept..new_end].replace("\r\n", "\n").replace('\r', "\n"),
+            text: new[kept..new_end].to_owned(),
         })
+    }
+}
+
+/// Where a laid-out line begins.
+enum Place {
+    /// On a line of the document.
+    Line,
+    /// In a table cell of its own.
+    Cell,
+    /// Further into the cell of the line before.
+    WithinCell,
+}
+
+/// A table's cells, to tell its lines of text from the empty lines laid out
+/// for the pipes between them.
+struct Cells {
+    /// In source order.
+    ranges: Vec<Range<usize>>,
+    /// Where the last line that was a cell's began.
+    last: Option<usize>,
+}
+
+fn cells(kind: &BlockKind) -> Option<Cells> {
+    let BlockKind::Table { geometry, .. } = kind else {
+        return None;
+    };
+    Some(Cells {
+        ranges: (geometry.rows.iter())
+            .flat_map(|row| row.cells.iter().cloned())
+            .collect(),
+        last: None,
+    })
+}
+
+impl Cells {
+    /// Where in a cell the line that begins at `start` is, if it is in one.
+    /// A row's cells are laid out before its pipes, and a pipe begins no
+    /// earlier than the cell before it ends.
+    fn place(&mut self, start: usize) -> Option<Place> {
+        let before = self.ranges.partition_point(|cell| cell.start <= start);
+        let cell = &self.ranges[before.checked_sub(1)?];
+        let place = match start == cell.start {
+            true => Place::Cell,
+            false if start < cell.end => Place::WithinCell,
+            false => return None,
+        };
+        if self.last.is_some_and(|last| start <= last) {
+            return None;
+        }
+        self.last = Some(start);
+        Some(place)
     }
 }
 

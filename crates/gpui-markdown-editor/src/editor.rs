@@ -2385,6 +2385,7 @@ impl MarkdownEditorState {
 
     /// Put `text` where the selection is: typed, or pasted if it has lines.
     fn replace_selection(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = &*text.replace("\r\n", "\n").replace('\r', "\n");
         let event = if text.contains('\n') {
             EditorEvent::Paste {
                 text: text.to_owned(),
