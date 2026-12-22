@@ -40,7 +40,6 @@ use syn::visit::{self, Visit};
 
 /// The files not converted yet, relative to `crates/`, one per line, sorted.
 const PENDING: &[&str] = &[
-    "eidola-gui-common/src/stores/spaces.rs",
     "eidola-gui/src/account.rs",
     "eidola-gui/src/chrome.rs",
     "eidola-gui/src/general.rs",
