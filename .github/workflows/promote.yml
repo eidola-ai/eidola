@@ -94,7 +94,21 @@ jobs:
     environment: promote
     permissions:
       contents: read # all writes use the minted App token below, not GITHUB_TOKEN
+      actions: read
+      pull-requests: read
     steps:
+      # This is the default branch at the command event, never the PR checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Require a published review and any necessary public explanation
+        id: review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/require-promotion-review.py >> "$GITHUB_OUTPUT"
+
       - name: Mint promotion App token
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
@@ -110,6 +124,7 @@ jobs:
       - name: Validate and fast-forward
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REVIEWED_SHA: ${{ steps.review.outputs.reviewed_sha }}
           REPO: ${{ github.repository }}
           PR: ${{ github.event.issue.number }}
           ACTOR: ${{ github.event.comment.user.login }}
@@ -123,6 +138,7 @@ jobs:
 
           echo "PR #$PR: $HEAD -> $BASE @ $SHA (state=$STATE review=$REVIEW cross=$CROSS), requested by @$ACTOR"
 
+          [ "$SHA" = "$REVIEWED_SHA" ] || { echo "::error::Promotion changed since review"; exit 1; }
           [ "$STATE" = "OPEN" ]   || { echo "::error::PR is $STATE, not OPEN"; exit 1; }
           [ "$BASE" = "main" ]    || { echo "::error::base is '$BASE', expected 'main'"; exit 1; }
           [ "$HEAD" = "next" ]    || { echo "::error::head is '$HEAD', expected 'next'"; exit 1; }

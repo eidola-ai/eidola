@@ -22,6 +22,10 @@ Before opening a pull request:
 - **Local checks:** Run `just check` (clippy, rustfmt, markdown linting, `cargo-deny`, and manifest-determinism checks) and `just test` before requesting review.
 - **Privacy review:** Read [`docs/privacy-guarantees.md`](../privacy-guarantees.md) before changing anything on the client, gateway, or engine paths, and call out any change that touches an invariant in your PR description.
 
+## Promotion review and release notes
+
+Prepare [release notes](../../releases/notes/README.md) with the version bump. The [promotion review](promotion-review.md) checks the combined changes since the previous final release, including earlier promotions. A promotion does not require a release or a version bump.
+
 ## Related contributor docs across the repository
 
 - **[`CONTRIBUTING.md`](../../CONTRIBUTING.md)** — CLA signing, per-component licensing, and Git history permanence.
