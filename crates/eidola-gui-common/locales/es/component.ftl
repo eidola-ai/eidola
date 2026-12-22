@@ -5,5 +5,5 @@ component-input-cut = Cortar
 component-input-copy = Copiar
 component-input-paste = Pegar
 component-input-select-all = Seleccionar todo
-component-input-no-guesses = No hay sugerencias
-component-input-learn-spelling = Aprender ortografía
+component-input-no-guesses = No se han encontrado sugerencias
+component-input-learn-spelling = Aprender palabra

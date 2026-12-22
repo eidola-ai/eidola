@@ -27,8 +27,8 @@ inspector-template-default-title = Mi plantilla
 inspector-scope = Para quién son estos cambios
 inspector-scope-everywhere = Todos
 inspector-scope-here = Solo este espacio
-inspector-scope-everywhere-note = Estás editando el participante compartido — los cambios se aplican en todos los lugares donde se usa.
-inspector-scope-here-note = Solo cambia en este espacio — el participante compartido sigue igual.
+inspector-scope-everywhere-note = Estás editando el participante compartido: los cambios se aplican en todos los lugares donde se usa.
+inspector-scope-here-note = Solo cambia en este espacio: el participante compartido sigue igual.
 
 inspector-share = Compartir este agente…
 inspector-share-name = Compartir { $name } entre espacios

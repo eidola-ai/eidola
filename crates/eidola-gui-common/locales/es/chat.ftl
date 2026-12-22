@@ -22,7 +22,7 @@ chat-error-name = La solicitud falló
 chat-quote-elsewhere-name = La cita lleva a otro lugar
 chat-quote-elsewhere = Ese pasaje se citó de una conversación en la que no participas, así que desde aquí no se puede ir a ningún sitio.
 chat-paused-name = Respuestas en pausa
-chat-paused = Respuestas en pausa: la conversación alcanzó su límite de respuestas en cadena ({ $limit }). Pide una respuesta para continuar.
+chat-paused = Respuestas en pausa: la conversación alcanzó su límite de respuestas seguidas ({ $limit }). Pide una respuesta para continuar.
 chat-ask = Preguntar a { $name }
 chat-ask-continue-label = Pedir a { $name } que continúe
 

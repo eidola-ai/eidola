@@ -75,4 +75,4 @@ participants-dismiss = Descartar
 participants-not-now = Ahora no
 participants-loading = Cargando…
 participants-retry = Reintentar
-participants-refresh-failed = No se pudo actualizar — reintentar
+participants-refresh-failed = No se pudo actualizar: reintentar

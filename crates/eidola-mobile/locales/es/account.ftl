@@ -23,28 +23,28 @@ account-pool-expiring =
         [one] { $credits } crédito, { $when }
        *[other] { $credits } créditos, { $when }
     }
-account-expired = caducado
-account-expires-today = caduca hoy
-account-expires-tomorrow = caduca mañana
+account-expired = con caducidad vencida
+account-expires-today = con caducidad hoy
+account-expires-tomorrow = con caducidad mañana
 account-expires-days =
     { $count ->
-        [one] caduca en { $count } día
-       *[other] caduca en { $count } días
+        [one] con caducidad en { $count } día
+       *[other] con caducidad en { $count } días
     }
 account-expires-weeks =
     { $count ->
-        [one] caduca en { $count } semana
-       *[other] caduca en { $count } semanas
+        [one] con caducidad en { $count } semana
+       *[other] con caducidad en { $count } semanas
     }
 account-expires-months =
     { $count ->
-        [one] caduca en { $count } mes
-       *[other] caduca en { $count } meses
+        [one] con caducidad en { $count } mes
+       *[other] con caducidad en { $count } meses
     }
 account-expires-years =
     { $count ->
-        [one] caduca en { $count } año
-       *[other] caduca en { $count } años
+        [one] con caducidad en { $count } año
+       *[other] con caducidad en { $count } años
     }
 account-balance-loading = Cargando…
 account-balance-failed = No se pudo leer el saldo. { $reason }
@@ -94,4 +94,4 @@ wallet-failed = No se pudo leer el monedero. { $reason }
 account-id = ID de la cuenta
 account-secret = Secreto de la cuenta
 account-secret-hidden = oculto
-wallet-other = notificada como «{ $state }»
+wallet-other = con el estado «{ $state }»
