@@ -30,7 +30,7 @@ space-continue-answer-label = 從停下的地方繼續這則回覆
 space-continuing = 正在繼續…
 
 space-highlight-picker-group = 引用這段文字的訊息
-space-highlight-picker-group-post = 引用這則訊息中文字的訊息
+space-highlight-picker-group-post = 引用這則訊息部分文字的訊息
 space-highlight-picker-heading = 引用者
 space-highlight-picker-here = { $byline }：{ $snippet }
 space-highlight-picker-elsewhere = { $byline }，在 { $space } 中
