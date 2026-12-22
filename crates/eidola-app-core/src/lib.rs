@@ -965,7 +965,8 @@ pub struct SubscriptionInfo {
 }
 
 /// **Serialized by the local control protocol** ([`crate::ipc`]): a field
-/// rename here is a wire change.
+/// rename here is a wire change. The two terms lists default to empty, so a
+/// balance answered by a running process of an older build is still read.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct BalancesResult {
     pub available: i64,
@@ -973,10 +974,12 @@ pub struct BalancesResult {
     /// The documents (`terms_of_service`, `privacy_policy`) the account must
     /// accept now. While any is listed, the account service refuses
     /// conversions and purchases until the owner accepts them.
+    #[serde(default)]
     pub terms_outstanding: Vec<String>,
     /// The documents with a newer version the account has not accepted and is
     /// not refused over yet. Notice only: nothing here holds a conversion or
     /// the provisioner. A document is never in both lists.
+    #[serde(default)]
     pub terms_upcoming: Vec<UpcomingTerms>,
 }
 
@@ -27428,6 +27431,17 @@ mod tests {
         let d1 = compute_challenge_digest();
         let d2 = compute_challenge_digest();
         assert_eq!(d1, d2);
+    }
+
+    /// A client reads the balance an older running process answers with, whose
+    /// payload has no terms lists.
+    #[test]
+    fn a_balance_from_an_older_process_reads_without_terms() {
+        let balances: BalancesResult =
+            serde_json::from_str(r#"{"available":5,"pools":[]}"#).unwrap();
+        assert_eq!(balances.available, 5);
+        assert!(balances.terms_outstanding.is_empty());
+        assert!(balances.terms_upcoming.is_empty());
     }
 
     #[test]
