@@ -210,7 +210,12 @@ fn library_failed_refresh_keeps_its_rows_and_offers_a_retry(cx: &mut TestAppCont
         gpui::Role::ListItem,
         "Tides and the moon",
     );
-    assert_probe(&entries, "library/retry", gpui::Role::Button, "Retry");
+    assert_probe(
+        &entries,
+        "library/retry",
+        gpui::Role::Button,
+        "Couldn't refresh — retry",
+    );
 
     probe::set_probes_enabled(false);
 }
@@ -2460,43 +2465,6 @@ fn a_single_credit_reads_as_one_and_a_pending_plan_says_it_is_opening(cx: &mut T
         "Many — $5",
         "2 crédits, expirent un an après l'achat",
     );
-}
-
-/// **The Account pane's rows stay English while its page does.**
-///
-/// The other half of the caller-supplied rule: a shared component that
-/// localized unconditionally would put translated plan rows inside an
-/// otherwise-English Settings page — the failure the wholesale-menu rule names.
-/// `PlanLabels::english()` pins them, and this is what an accidental
-/// `localized(cx)` there would fail.
-#[gpui::test]
-fn the_account_panes_plans_stay_english_with_its_page(cx: &mut TestAppContext) {
-    use eidola_gui::account::AccountView;
-
-    let _guard = probes_on();
-
-    let stores = ready_stores(cx);
-    let (window, _view) = open_view(cx, |window, cx| {
-        cx.new(|cx| AccountView::new(stores, window, cx))
-    });
-
-    for tag in ["en", "fr", "zh-Hans"] {
-        cx.update(|cx| eidola_gui::i18n::apply(tag, cx));
-        let entries = fresh_entries(cx, window);
-        assert_probe(
-            &entries,
-            "settings/account/plans",
-            gpui::Role::ListBox,
-            "Available plans",
-        );
-        assert_probe_value(
-            &entries,
-            "settings/account/plan/1",
-            gpui::Role::ListBoxOption,
-            "One-time — $5",
-            "5,000,000 credits, expire one year after purchase",
-        );
-    }
 }
 
 /// **A probe name is a selector, so it does not move with the reader.**

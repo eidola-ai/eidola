@@ -4,7 +4,7 @@
 //! `eidola-app-core` is locale-free: it reports a typed error, a store holds
 //! that error, and this module chooses the sentence **at render**, so a
 //! language change repaints a failure already on screen. A pane calls
-//! [`text`]; one still pinned to a [`Voice`] calls [`text_as`].
+//! [`text`]; one that already names a [`Voice`] calls [`text_as`].
 //!
 //! **Every variant is matched by name**, and so is every refusal nested in
 //! one, so a failure added to app-core does not compile here until it has
