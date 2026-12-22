@@ -1,6 +1,6 @@
 # Dev-only tooling for regenerating test fixtures (never a build input).
 # Python 3.12.
-transformers==5.19.0
+transformers==5.25.0
 jinja2==3.1.6
 tokenizers==0.23.2
 # SGLang's function_call sources are executed from a checkout of
