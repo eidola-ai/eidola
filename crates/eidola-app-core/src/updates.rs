@@ -649,6 +649,71 @@ pub struct AcceptedClaims {
 // Rule 8 derives unaffirmed claims from the pinned template and validates optional notes.
 pub const VERDICT_RULES: u32 = 8;
 
+/// Why this install is not one the updater replaces. A surface that speaks the
+/// reader's language words these; the status carries the English beside it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InstallRefusal {
+    /// macOS runs the app from a temporary location (App Translocation).
+    Translocated,
+    /// A Nix profile installed it.
+    Nix,
+    /// The mobile app's web bundle.
+    MobileBundle,
+    /// A development build or an unpacked archive.
+    Unmanaged,
+    /// No release is published for this processor architecture.
+    Architecture { arch: String },
+    /// The release publishes nothing for this kind of install.
+    Unpublished { version: String },
+    /// A reason this build has no kind for.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
+/// What stopped an install, for a surface that speaks the reader's language to
+/// word. What the system or the verifier reported is the status's `message`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InstallFailure {
+    /// The last check offers no verified update.
+    NothingOffered,
+    /// The release found now is not the one the last check offered.
+    OfferChanged { found: String, offered: String },
+    /// This install cannot take the release.
+    Refused { refusal: InstallRefusal },
+    /// The release could not be fetched. Not a security signal.
+    Unreachable,
+    /// The release did not verify.
+    Rejected,
+    /// A file of the release could not be downloaded.
+    Download,
+    /// What was downloaded is not what the release records, or does not
+    /// reconstruct the signed app.
+    Unsound,
+    /// The download could not be written to this computer.
+    Storage,
+    /// It needs an administrator's password, and none was given. `command`
+    /// does the same from a terminal.
+    Declined { command: Option<String> },
+    /// It needs an administrator, and there is no `pkexec` to ask for one.
+    NoAuthorizer { command: String },
+    /// This user may not write in the directory the program is in. `url` is
+    /// the file to put there by hand.
+    NotWritable { directory: String, url: String },
+    /// The verified update could not be put in place.
+    NotReplaced { command: Option<String> },
+    /// The task ended without an answer.
+    Interrupted,
+    /// The update is in place, but this process could not restart into it.
+    Restart,
+    /// Anything else, in the words of `message`.
+    #[default]
+    #[serde(other)]
+    Other,
+}
+
 /// Where installing the offered update stands, in this process.
 ///
 /// Held in memory by the process that downloads and installs (the app, or a
@@ -662,6 +727,9 @@ pub enum InstallStatus {
     /// This install is not one the updater replaces (a Nix profile, a
     /// development build, an app macOS is running from a temporary location).
     NotInstallable {
+        #[serde(default)]
+        refusal: InstallRefusal,
+        /// The refusal in English.
         reason: String,
     },
     Downloading {
@@ -682,6 +750,9 @@ pub enum InstallStatus {
     },
     Failed {
         version: Option<String>,
+        #[serde(default)]
+        cause: InstallFailure,
+        /// What happened, in English.
         message: String,
     },
 }

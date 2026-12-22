@@ -38,6 +38,7 @@ use crate::updater::{
     Discovery, DiscoveryError, Fetcher, ReleaseCheckError, ReleaseEvidence, ReleaseIndex,
     ReleasePins, ReleaseSummary,
 };
+use crate::updates::{InstallFailure, InstallRefusal};
 
 /// The bundle directory the macOS containers hold.
 pub const MAC_BUNDLE_NAME: &str = "Eidola.app";
@@ -51,16 +52,70 @@ pub const MAC_UNSIGNED_ZIP_KEY: &str = "eidola-gui-macos-universal-zip";
 pub enum DesktopInstallError {
     /// Nothing about the release is wrong; this install is not one the
     /// updater replaces.
-    #[error("{0}")]
-    NotInstallable(String),
+    #[error("{reason}")]
+    NotInstallable {
+        refusal: InstallRefusal,
+        reason: String,
+    },
     /// The release did not verify, or could not be reached.
     #[error("{}", .0.message())]
     Check(ReleaseCheckError),
     #[error(transparent)]
     Install(#[from] InstallError),
     /// Putting the verified bytes in place failed or was declined.
-    #[error("{0}")]
-    Promote(String),
+    #[error("{message}")]
+    Promote {
+        cause: InstallFailure,
+        message: String,
+    },
+}
+
+impl DesktopInstallError {
+    /// What stopped the install, as a value.
+    pub fn cause(&self) -> InstallFailure {
+        match self {
+            Self::NotInstallable { refusal, .. } => InstallFailure::Refused {
+                refusal: refusal.clone(),
+            },
+            Self::Check(ReleaseCheckError::Unreachable(_)) => InstallFailure::Unreachable,
+            Self::Check(
+                ReleaseCheckError::Rejected(_) | ReleaseCheckError::Insufficient { .. },
+            ) => InstallFailure::Rejected,
+            Self::Install(InstallError::Download { .. }) => InstallFailure::Download,
+            Self::Install(InstallError::Staging { .. }) => InstallFailure::Storage,
+            Self::Install(
+                InstallError::HashMismatch { .. }
+                | InstallError::Archive { .. }
+                | InstallError::BundleMissing { .. }
+                | InstallError::Reconstruct(_)
+                | InstallError::Inspect(_)
+                | InstallError::SignatureMismatch { .. }
+                | InstallError::SignatureRejected(_)
+                | InstallError::PlanIncomplete,
+            ) => InstallFailure::Unsound,
+            Self::Promote { cause, .. } => cause.clone(),
+        }
+    }
+
+    /// Putting the bytes in place failed, with nothing more to say about why
+    /// than `message`.
+    fn not_replaced(message: String) -> Self {
+        Self::Promote {
+            cause: InstallFailure::NotReplaced { command: None },
+            message,
+        }
+    }
+
+    /// The same failure, with the terminal command that does the install.
+    fn with_command(self, manual: &str) -> Self {
+        let message = format!("{self}. You can also run: {manual}");
+        let command = Some(manual.to_string());
+        let cause = match self.cause() {
+            InstallFailure::Declined { .. } => InstallFailure::Declined { command },
+            _ => InstallFailure::NotReplaced { command },
+        };
+        Self::Promote { cause, message }
+    }
 }
 
 impl From<DesktopInstallError> for crate::error::AppError {
@@ -73,21 +128,30 @@ impl From<DesktopInstallError> for crate::error::AppError {
 
 /// Whether `kind` is an install this updater replaces, and if not, why.
 pub fn installable(kind: &InstallKind) -> Result<(), DesktopInstallError> {
-    let refuse = |s: &str| Err(DesktopInstallError::NotInstallable(s.to_string()));
+    let refuse = |refusal, reason: &str| {
+        Err(DesktopInstallError::NotInstallable {
+            refusal,
+            reason: reason.to_string(),
+        })
+    };
     match kind {
         InstallKind::MacApp { .. } | InstallKind::Deb | InstallKind::StaticCli { .. } => Ok(()),
         InstallKind::MacAppTranslocated { .. } => refuse(
+            InstallRefusal::Translocated,
             "macOS is running Eidola from a temporary location because it was opened where it \
              was downloaded. Move it to Applications and open it again to update it.",
         ),
         InstallKind::Nix => refuse(
+            InstallRefusal::Nix,
             "this Eidola was installed with Nix; update it through the Nix profile that \
              installed it.",
         ),
-        InstallKind::MobileBundle => {
-            refuse("the mobile app updates through its own shell, not this installer.")
-        }
+        InstallKind::MobileBundle => refuse(
+            InstallRefusal::MobileBundle,
+            "the mobile app updates through its own shell, not this installer.",
+        ),
         InstallKind::Unmanaged => refuse(
+            InstallRefusal::Unmanaged,
             "this Eidola is a development build or an unpacked archive, which the updater does \
              not replace. Download the release and install it.",
         ),
@@ -99,9 +163,12 @@ fn release_arch() -> Result<&'static str, DesktopInstallError> {
     match std::env::consts::ARCH {
         "x86_64" => Ok("amd64"),
         "aarch64" => Ok("arm64"),
-        other => Err(DesktopInstallError::NotInstallable(format!(
-            "no release is published for this architecture ({other})"
-        ))),
+        other => Err(DesktopInstallError::NotInstallable {
+            refusal: InstallRefusal::Architecture {
+                arch: other.to_string(),
+            },
+            reason: format!("no release is published for this architecture ({other})"),
+        }),
     }
 }
 
@@ -199,11 +266,14 @@ impl PendingDesktopUpdate {
         let manifest: serde_json::Value = serde_json::from_slice(&evidence.manifest_bytes)
             .map_err(|e| refuse(format!("artifact-manifest.json does not parse: {e}")))?;
 
-        let unpublished = |what: &str| {
-            DesktopInstallError::NotInstallable(format!(
+        let unpublished = |what: &str| DesktopInstallError::NotInstallable {
+            refusal: InstallRefusal::Unpublished {
+                version: release.version.clone(),
+            },
+            reason: format!(
                 "release {} publishes no {what}; install it by hand from the release page",
                 release.version
-            ))
+            ),
         };
         // A file row's hash, from the CI-signed manifest, and its download,
         // from release.json's index.
@@ -329,13 +399,17 @@ impl PendingDesktopUpdate {
                 let dir = path.parent().unwrap_or(Path::new("/"));
                 let staged = dir.join(format!(".{name}.update-{version}"));
                 let _ = std::fs::remove_file(&staged);
-                write_new(&staged, &bytes, 0o755).map_err(|e| {
-                    DesktopInstallError::Promote(format!(
+                write_new(&staged, &bytes, 0o755).map_err(|e| DesktopInstallError::Promote {
+                    cause: InstallFailure::NotWritable {
+                        directory: dir.display().to_string(),
+                        url: file.url.clone(),
+                    },
+                    message: format!(
                         "{e}. `{}` is not writable by this user; download {} and replace the \
-                         file by hand.",
+                             file by hand.",
                         dir.display(),
                         file.url
-                    ))
+                    ),
                 })?;
                 Ready::StaticCli { staged, path }
             }
@@ -459,14 +533,16 @@ impl ReadyUpdate {
                 let manual = format!("sudo apt install {}", path.display());
                 match output {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(DesktopInstallError::Promote(format!(
-                            "installing a package needs an administrator, and `pkexec` is not \
-                             available. Run: {manual}"
-                        )));
+                        return Err(DesktopInstallError::Promote {
+                            message: format!(
+                                "installing a package needs an administrator, and `pkexec` is \
+                                 not available. Run: {manual}"
+                            ),
+                            cause: InstallFailure::NoAuthorizer { command: manual },
+                        });
                     }
-                    other => finish(other, "installing the package").map_err(|e| {
-                        DesktopInstallError::Promote(format!("{e}. You can also run: {manual}"))
-                    })?,
+                    other => finish(other, "installing the package")
+                        .map_err(|e| e.with_command(&manual))?,
                 }
                 let _ = std::fs::remove_file(&path);
                 Ok(Installed {
@@ -480,7 +556,7 @@ impl ReadyUpdate {
             Ready::StaticCli { staged, path } => {
                 std::fs::rename(&staged, &path).map_err(|e| {
                     let _ = std::fs::remove_file(&staged);
-                    DesktopInstallError::Promote(format!(
+                    DesktopInstallError::not_replaced(format!(
                         "replacing `{}` failed: {e}",
                         path.display()
                     ))
@@ -516,7 +592,7 @@ impl ReadyUpdate {
 fn swap_mac_bundle(staged: &StagedInstall, bundle: &Path) -> Result<(), DesktopInstallError> {
     let output = match super::promotion_readiness(staged.bundle(), bundle) {
         super::PromotionReadiness::NotInstalled => {
-            return Err(DesktopInstallError::Promote(format!(
+            return Err(DesktopInstallError::not_replaced(format!(
                 "nothing is installed at `{}` any more",
                 bundle.display()
             )));
@@ -540,7 +616,7 @@ fn swap_mac_bundle(staged: &StagedInstall, bundle: &Path) -> Result<(), DesktopI
 
 #[cfg(not(target_os = "macos"))]
 fn swap_mac_bundle(_: &StagedInstall, _: &Path) -> Result<(), DesktopInstallError> {
-    Err(DesktopInstallError::Promote(
+    Err(DesktopInstallError::not_replaced(
         "a macOS app is replaced only on macOS".into(),
     ))
 }
@@ -549,7 +625,7 @@ fn finish(
     output: std::io::Result<std::process::Output>,
     what: &str,
 ) -> Result<(), DesktopInstallError> {
-    let output = output.map_err(|e| DesktopInstallError::Promote(format!("{what}: {e}")))?;
+    let output = output.map_err(|e| DesktopInstallError::not_replaced(format!("{what}: {e}")))?;
     if output.status.success() {
         return Ok(());
     }
@@ -557,11 +633,14 @@ fn finish(
     // osascript's "User canceled." (-128), and pkexec's dismissed (126) or
     // failed (127) authentication.
     let declined = stderr.contains("(-128)") || matches!(output.status.code(), Some(126 | 127));
-    Err(DesktopInstallError::Promote(if declined {
-        format!("{what} needs an administrator's password, and none was given")
+    Err(if declined {
+        DesktopInstallError::Promote {
+            cause: InstallFailure::Declined { command: None },
+            message: format!("{what} needs an administrator's password, and none was given"),
+        }
     } else {
-        format!("{what} failed: {}", stderr.trim())
-    }))
+        DesktopInstallError::not_replaced(format!("{what} failed: {}", stderr.trim()))
+    })
 }
 
 /// The helper's `sh` arguments: wait for `pid` to exit, then open the
@@ -823,7 +902,7 @@ mod tests {
         let (index, evidence) = release(false);
         assert!(matches!(
             PendingDesktopUpdate::from_evidence(&index, evidence, &kind),
-            Err(DesktopInstallError::NotInstallable(_))
+            Err(DesktopInstallError::NotInstallable { .. })
         ));
     }
 
@@ -952,7 +1031,7 @@ mod tests {
         ] {
             assert!(matches!(
                 installable(&kind),
-                Err(DesktopInstallError::NotInstallable(_))
+                Err(DesktopInstallError::NotInstallable { .. })
             ));
         }
     }
@@ -978,5 +1057,32 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o755
         );
+    }
+
+    /// Each refusal of the system's is told apart as a value: only a dismissed
+    /// password prompt is the reader's own doing.
+    #[test]
+    fn a_dismissed_password_prompt_is_not_a_failure_of_the_install() {
+        let run = |script: &str| Command::new("/bin/sh").args(["-c", script]).output();
+        let declined = finish(run("exit 126"), "installing the package").unwrap_err();
+        assert_eq!(declined.cause(), InstallFailure::Declined { command: None });
+        let declined = declined.with_command("sudo apt install x.deb");
+        assert_eq!(
+            declined.cause(),
+            InstallFailure::Declined {
+                command: Some("sudo apt install x.deb".into())
+            }
+        );
+        assert_eq!(
+            declined.to_string(),
+            "installing the package needs an administrator's password, and none was given. \
+             You can also run: sudo apt install x.deb"
+        );
+        let failed = finish(run("echo no room >&2; exit 1"), "replacing the app").unwrap_err();
+        assert_eq!(
+            failed.cause(),
+            InstallFailure::NotReplaced { command: None }
+        );
+        assert_eq!(failed.to_string(), "replacing the app failed: no room");
     }
 }
