@@ -158,8 +158,7 @@ fn without_the_global_every_lookup_answers_in_english(cx: &mut TestAppContext) {
 ///
 /// This observes the trigger rather than the effect: gpui's test platform does
 /// not record a window title (`PlatformWindow::get_title` keeps its empty
-/// default there) and `Window::a11y` is crate-private, so the title itself is
-/// not readable from a test.
+/// default there), so the title itself is not readable from a test.
 #[gpui::test]
 fn a_locale_change_notifies_global_observers(cx: &mut TestAppContext) {
     use std::cell::Cell;

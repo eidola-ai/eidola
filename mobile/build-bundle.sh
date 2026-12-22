@@ -6,8 +6,8 @@
 #                   [--dev-eidola FILE]] [--out DIR]
 # --self-test    the self-test bundle (feature self-test, its own page); a release bundle has none of it
 # --dev-backend  a development bundle (feature dev): the default agent answers from the
-#                OpenAI-compatible server at URL (tools/openai_stub.py), and every probe is
-#                mirrored into the page for the UI tests; never a release bundle
+#                OpenAI-compatible server at URL (tools/openai_stub.py), and every probe's
+#                name is its element's id for the UI tests; never a release bundle
 # --dev-model    the model id that server answers as (default: stub)
 # --dev-update   a development bundle's update check reads its release from this URL (a fixture
 #                release the UI tests serve, taken as verified) instead of the release feed
