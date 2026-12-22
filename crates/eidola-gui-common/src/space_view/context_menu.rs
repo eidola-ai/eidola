@@ -1,5 +1,5 @@
-//! The post context menu — the pointer route to the verbs that already exist
-//! on the keyboard and in the Edit menu (task 28).
+//! The post context menu: the verbs that act on the text under the pointer or
+//! the keyboard.
 //!
 //! A right-click inside any of the space's `MarkdownEditor`s opens a small
 //! popover at the pointer. What it offers depends on what is under it, and on
@@ -13,9 +13,7 @@
 //!   selected, and *Paste* only while the clipboard actually holds text. The
 //!   house rule is that an affordance appears when it is actionable (the
 //!   per-post verbs hide mid-stream for the same reason: "dead verbs would
-//!   lie"), and a *greyed* row would be the worse option here — gpui exposes
-//!   no `aria_disabled` at this pin, so a dimmed item would read to assistive
-//!   technology as a live one that does nothing.
+//!   lie"), so every row in the menu can be chosen and none is ever disabled.
 //!
 //! **Nothing here is a parallel path.** The clipboard verbs run the editor's
 //! own commands through the additive `MarkdownEditorState::perform` seam (the
