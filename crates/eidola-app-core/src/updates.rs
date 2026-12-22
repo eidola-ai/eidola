@@ -731,6 +731,7 @@ pub enum InstallFailure {
     Other,
 }
 
+#[cfg(feature = "desktop")]
 impl InstallFailure {
     /// What kept the updater's client from being made ready
     /// (`Inner::update_client`).
@@ -3527,6 +3528,7 @@ mod tests {
 
     /// What kept the updater's client from being made ready keeps its kind, and
     /// only what the system said is left to quote.
+    #[cfg(feature = "desktop")]
     #[test]
     fn a_client_that_was_not_made_ready_says_why() {
         use crate::error::AppError;
