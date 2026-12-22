@@ -32,7 +32,7 @@ use crate::cli_link::{self, Blocker, Decision, InstallFailure, LinkState, Snapsh
 use crate::i18n::{self, LanguagePreference, fmt, msg, msg_in};
 use crate::login_item::{self, LoginItemRefusal, LoginItemState};
 use crate::participants::ghost_button_labeled;
-use crate::probe::Probe as _;
+use crate::probe::{Probe as _, readable};
 use crate::stores::ConfigStore;
 
 /// How the last command-line install ended, when it left something to say.
@@ -417,7 +417,7 @@ impl Render for GeneralView {
                             gpui::Role::Button,
                             msg::general_day_night_choice(cx, label.to_string()),
                         )
-                        .aria_selected(active)
+                        .aria_toggled(active.into())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_appearance(value, cx);
                         })),
@@ -455,7 +455,7 @@ impl Render for GeneralView {
                             gpui::Role::Button,
                             msg::general_time_of_day_choice(cx, label.to_string()),
                         )
-                        .aria_selected(active)
+                        .aria_toggled(active.into())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.set_time_of_day_tint(value, cx);
                         })),
@@ -501,7 +501,7 @@ impl Render for GeneralView {
                                 gpui::Role::Button,
                                 msg::general_light_choice(cx, label.to_string()),
                             )
-                            .aria_selected(active)
+                            .aria_toggled(active.into())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_light_character(value, cx);
                             })),
@@ -568,7 +568,7 @@ impl Render for GeneralView {
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(percent),
+                        .child(readable(percent)),
                 );
             col = col.child(field_row(
                 msg::general_text_size(cx),
@@ -610,7 +610,7 @@ impl Render for GeneralView {
                         gpui::Role::Button,
                         msg::general_language_choice(cx, label.to_string()),
                     )
-                    .aria_selected(active)
+                    .aria_toggled(active.into())
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.set_language(value, cx);
                     })),
@@ -888,7 +888,7 @@ fn section_header(label: SharedString, cx: &gpui::App) -> impl IntoElement {
         .text_color(theme.muted_foreground)
         .text_sm()
         .font_medium()
-        .child(label)
+        .child(readable(label))
 }
 
 /// The muted explanatory line under a control.
@@ -896,7 +896,7 @@ fn note(text: SharedString, cx: &gpui::App) -> impl IntoElement {
     div()
         .text_xs()
         .text_color(cx.theme().muted_foreground.opacity(0.8))
-        .child(text)
+        .child(readable(text))
 }
 
 fn field_row<C: IntoElement>(label: SharedString, cx: &gpui::App, child: C) -> impl IntoElement {

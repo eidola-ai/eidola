@@ -38,7 +38,7 @@ use eidola_gui::space_view::SpaceView;
 use eidola_gui::space_view::model::streaming_node_id;
 use eidola_gui::stores::{self, Stores, StoresStub};
 use eidola_gui::templates_settings::TemplatesSettingsView;
-use eidola_gui::updates::{UpdatesDisplay, UpdatesView, relative_time};
+use eidola_gui::updates::{UpdatesDisplay, UpdatesView};
 use eidola_gui::wallet::WalletView;
 use eidola_gui::window_input::WindowInput;
 use gpui::{
@@ -1151,18 +1151,6 @@ fn updates_view_actions_are_noops_on_stub(cx: &mut TestAppContext) {
             Some(UpdateCheckResult::ClaimsChanged { .. })
         ));
     });
-}
-
-#[gpui::test]
-fn relative_time_buckets(cx: &mut TestAppContext) {
-    let _ = cx;
-    let now = 1_000_000_000_000;
-    assert_eq!(relative_time(now - 10_000, now), "just now");
-    assert_eq!(relative_time(now - 5 * 60_000, now), "5m ago");
-    assert_eq!(relative_time(now - 3 * 3_600_000, now), "3h ago");
-    assert_eq!(relative_time(now - 49 * 3_600_000, now), "2d ago");
-    // Clock skew (then > now) clamps to "just now", never negative.
-    assert_eq!(relative_time(now + 60_000, now), "just now");
 }
 
 // ---------------------------------------------------------------------------

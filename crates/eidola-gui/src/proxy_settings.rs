@@ -22,9 +22,8 @@
 //!    stored, so the pane cannot show a key again and says so where the key
 //!    appears rather than in a note nobody reads afterwards.
 //!
-//! The pane's *nav* label is an English literal beside the others (the nav
-//! row's probe name derives from it, and a probe name is a stable selector that
-//! must never localize); everything the pane itself says is Fluent.
+//! Everything the pane says is Fluent; its name is with the other panes' in
+//! `menus.ftl`.
 
 use eidola_app_core::BackendInfo;
 use eidola_app_core::error::AppError;
@@ -51,7 +50,7 @@ use std::net::SocketAddr;
 use crate::error_copy;
 use crate::i18n::msg;
 use crate::participants::{ghost_button, ghost_button_labeled, load_error_panel};
-use crate::probe::Probe as _;
+use crate::probe::{Probe as _, readable};
 use crate::stores::proxy::{ListenFailure, ProxyOp};
 use crate::stores::{BackendsStore, ProxyStore, Stores};
 
@@ -522,7 +521,7 @@ impl Render for ProxySettingsView {
                 .max_w(px(520.))
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(msg::proxy_lead(cx)),
+                .child(readable(msg::proxy_lead(cx))),
         );
 
         // --- 1. The switch, and where a tool should point -------------------
@@ -617,7 +616,7 @@ impl Render for ProxySettingsView {
                 .max_w(px(520.))
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::proxy_backends_note(cx)),
+                .child(readable(msg::proxy_backends_note(cx))),
         );
         // Four readings, the key cell's own. "No backends are configured" is
         // the worst of them to be wrong about here: it describes the reader's
@@ -715,7 +714,7 @@ impl Render for ProxySettingsView {
                     .max_w(px(520.))
                     .text_xs()
                     .text_color(theme.muted_foreground.opacity(0.8))
-                    .child(msg::proxy_exposure_note(cx)),
+                    .child(readable(msg::proxy_exposure_note(cx))),
             ),
         );
         if let Some(band) = self.refusal_band(
@@ -734,7 +733,7 @@ impl Render for ProxySettingsView {
                 .max_w(px(520.))
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::proxy_keys_note(cx)),
+                .child(readable(msg::proxy_keys_note(cx))),
         );
         col = col.child(
             div()
@@ -880,7 +879,7 @@ impl Render for ProxySettingsView {
                         .flex_none()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(reason)
+                        .child(readable(reason))
                         .into_any_element()
                 }),
         );
@@ -1370,7 +1369,7 @@ fn section_header(label: SharedString, cx: &App) -> impl IntoElement {
         .text_color(theme.muted_foreground)
         .text_sm()
         .font_medium()
-        .child(label)
+        .child(readable(label))
 }
 
 fn field_row<C: IntoElement>(label: SharedString, cx: &App, child: C) -> impl IntoElement {

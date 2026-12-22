@@ -51,11 +51,11 @@ engines-refused = { $refusal ->
         [weights-mismatch] Le moteur sert d'autres poids que ceux qu'il a décrits. Si une nouvelle vérification donne la même réponse, le nœud est mal configuré.
         [no-model] Le moteur ne sert pas le modèle qu'il a décrit.
         [overloaded] Le moteur est occupé par d'autres requêtes.
-        [failed] La réponse du moteur a échoué en cours de route ({ $error }).
+        [failed] La réponse du moteur a échoué en cours de route (« { $error } »).
         [unresponsive] Le moteur a cessé de répondre à temps.
-        [unreachable] Impossible de joindre le moteur : { $error }
-        [attestation] L'attestation du moteur ne correspond pas aux mesures auxquelles il est comparé, donc rien n'a été envoyé : { $error }
-       *[other] { $error }
+        [unreachable] Impossible de joindre le moteur : « { $error } »
+        [attestation] L'attestation du moteur ne correspond pas aux mesures auxquelles il est comparé, donc rien n'a été envoyé : « { $error } »
+       *[other] « { $error } »
     }
 
 engines-pins = Mesures de confiance
@@ -86,22 +86,22 @@ engines-pins-add-name = Une mesure à laquelle faire confiance, sous forme de pi
 engines-pins-add-hint = Colle le pin complet en JSON : son identité de lancement, la politique de la machine et les GPU qu'il atteste. Le modèle qu'il sert doit rester un modèle que cette version de l'app connaît.
 engines-pins-add-submit-name = Faire confiance à cette mesure
 engines-pins-add-cancel-name = Annuler la confiance dans une mesure
-engines-pins-refused = Ce pin a été refusé : { $error }
+engines-pins-refused = Ce pin a été refusé : « { $error } »
 engines-warning-name = { $summary } Ce moteur n'est plus comparé aux mesures intégrées à cette version de l'app.
 engines-warning-body = Ce moteur n'est plus comparé aux mesures intégrées à cette version de l'app : c'est toi qui te portes garant du déploiement, et tout modèle que cette version connaît en est accepté. Reviens en arrière à moins de savoir exactement pourquoi elles sont définies.
 
 space-error-engine = { $refusal ->
-        [disabled] { $backend } est désactivé, donc rien ne lui a été envoyé. Active-le dans Settings ▸ Backends ▸ { $backend }.
-        [no-token] { $backend } n'a pas de jeton, donc rien n'a été envoyé. Définis-le dans Settings ▸ Backends ▸ { $backend }.
-        [info-unreadable] { $backend } n'a pas dit quel modèle il sert, donc rien n'a été envoyé. Vérifie-le dans Settings ▸ Backends ▸ { $backend }.
+        [disabled] { $backend } est désactivé, donc rien ne lui a été envoyé. Active-le dans Réglages ▸ Backends ▸ { $backend }.
+        [no-token] { $backend } n'a pas de jeton, donc rien n'a été envoyé. Définis-le dans Réglages ▸ Backends ▸ { $backend }.
+        [info-unreadable] { $backend } n'a pas dit quel modèle il sert, donc rien n'a été envoyé. Vérifie-le dans Réglages ▸ Backends ▸ { $backend }.
         [unknown-weights] { $backend } sert des poids ({ $hash }) que cette version de l'app ne connaît pas, donc rien n'a été envoyé.
         [unverified] { $backend } ne sert pas son modèle comme le fait un déploiement vérifié, donc rien n'a été envoyé.
         [unbound-pin] L'attestation de { $backend } correspond à des mesures qui ne sont pas celles des poids qu'il sert ({ $hash }), donc rien n'a été envoyé.
-        [wrong-token] { $backend } n'a pas accepté son jeton, donc rien n'a été répondu. Remplace-le dans Settings ▸ Backends ▸ { $backend }.
-        [weights-mismatch] { $backend } sert d'autres poids que ceux qu'il a décrits, donc rien n'a été répondu. Vérifie-le à nouveau dans Settings ▸ Backends ▸ { $backend }.
-        [no-model] { $backend } ne sert pas le modèle demandé, donc rien n'a été répondu. Vérifie-le à nouveau dans Settings ▸ Backends ▸ { $backend }.
+        [wrong-token] { $backend } n'a pas accepté son jeton, donc rien n'a été répondu. Remplace-le dans Réglages ▸ Backends ▸ { $backend }.
+        [weights-mismatch] { $backend } sert d'autres poids que ceux qu'il a décrits, donc rien n'a été répondu. Vérifie-le à nouveau dans Réglages ▸ Backends ▸ { $backend }.
+        [no-model] { $backend } ne sert pas le modèle demandé, donc rien n'a été répondu. Vérifie-le à nouveau dans Réglages ▸ Backends ▸ { $backend }.
         [overloaded] { $backend } est occupé par d'autres requêtes, donc rien n'a été répondu. Réessaie dans un instant.
-        [failed] La réponse de { $backend } a échoué en cours de route ({ $error }), donc elle n'a pas été gardée. Réessaie.
+        [failed] La réponse de { $backend } a échoué en cours de route (« { $error } »), donc elle n'a pas été gardée. Réessaie.
         [unresponsive] { $backend } a cessé de répondre à temps, donc sa réponse n'a pas été gardée. Réessaie, ou vérifie qu'il tourne.
-       *[other] { $backend } a refusé la requête : { $error }
+       *[other] { $backend } a refusé la requête : « { $error } »
     }

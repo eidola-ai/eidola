@@ -23,7 +23,7 @@ network-follows = 使用它的有
 network-follows-default = { $backend } 跟随默认设置，所以它的请求{ $how }发送。
 network-follows-own = { $backend } 有自己的设置：它的请求{ $how }发送。
 network-follows-updates = 检查和下载更新跟随默认设置，所以它们{ $how }进行。
-network-follows-note = 在 Settings ▸ Backends 中为某个后端单独指定传输方式。
+network-follows-note = 在 设置 ▸ 后端 中为某个后端单独指定传输方式。
 
 network-tor = Tor
 network-tor-status = { $kind ->
@@ -64,7 +64,7 @@ network-tor-why = { $kind ->
 }
 network-error-socks = SOCKS 代理无法传送这个请求：{ $why }。它没有被发送，无论经由另一个代理还是其他任何方式。
 network-socks-why = { $kind ->
-    [empty] 代理池中没有代理，请在 Settings ▸ Network 中添加一个
+    [empty] 代理池中没有代理，请在 设置 ▸ 网络 中添加一个
     [unreachable] 无法访问 { $proxy }；如果它是你的 VPN 的代理，请确认 VPN 已连接
     [auth] { $proxy } 拒绝了用户名和密码
     [refused] { $proxy } 拒绝了连接（回复 { $code }）

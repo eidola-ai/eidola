@@ -702,8 +702,12 @@ pub enum InstallFailure {
     /// This user may not write in the directory the program is in. `url` is
     /// the file to put there by hand.
     NotWritable { directory: String, url: String },
-    /// The verified update could not be put in place.
-    NotReplaced { command: Option<String> },
+    /// The verified update could not be put in place, for the system's
+    /// `reason`. `command` installs it from a terminal.
+    NotReplaced {
+        reason: String,
+        command: Option<String>,
+    },
     /// The task ended without an answer.
     Interrupted,
     /// The update is in place, but this process could not restart into it.

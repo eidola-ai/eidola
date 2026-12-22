@@ -20,7 +20,7 @@ use gpui_component::{
 use super::{BackendsSettingsView, CaKind, copy_verb, quiet_verb, trust_row};
 use crate::actions::OpenRecord;
 use crate::i18n::msg;
-use crate::probe::Probe as _;
+use crate::probe::{Probe as _, readable};
 
 /// How a measurement line in the trusted-measurements row should present —
 /// which verbs it carries and how it's tagged. See `measurement_line`.
@@ -393,7 +393,7 @@ impl BackendsSettingsView {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(msg::backends_eidola_loading(cx))
+                    .child(readable(msg::backends_eidola_loading(cx)))
                     .into_any_element(),
             );
             return out;
@@ -618,14 +618,14 @@ impl BackendsSettingsView {
                         div()
                             .text_sm()
                             .text_color(theme.muted_foreground)
-                            .child(msg::backends_eidola_domain_separator(cx)),
+                            .child(readable(msg::backends_eidola_domain_separator(cx))),
                     )
                     .child(
                         div()
                             .text_xs()
                             .font_family("Menlo")
                             .text_color(theme.muted_foreground)
-                            .child(SharedString::from(domain_separator)),
+                            .child(readable(SharedString::from(domain_separator))),
                     )
                     .into_any_element(),
             );
@@ -939,7 +939,10 @@ impl BackendsSettingsView {
                     .text_xs()
                     .font_family("Menlo")
                     .text_color(theme.muted_foreground)
-                    .child(SharedString::from(measurement_summary(m))),
+                    .child(gpui::text!(
+                        id = SharedString::from(format!("measurement-{slug}")),
+                        measurement_summary(m)
+                    )),
             )
             .when_some(tag, |line, tag| {
                 // That the build's own pin is no longer trusted is a state

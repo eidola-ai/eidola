@@ -7,7 +7,7 @@ proxy-serve-name = Répondre aux requêtes locales via Eidola
 
 proxy-listening = À l'écoute sur { $address }
 proxy-stopped = Pas à l'écoute
-proxy-listen-failed = Impossible d'écouter sur cette adresse — { $reason }
+proxy-listen-failed = Impossible d'écouter sur cette adresse — « { $reason } »
 
 proxy-exposed-warning = Cette adresse est joignable depuis votre réseau, et le proxy ne chiffre encore rien. Tout ce qui y passe — vos invites et les réponses — circule en clair.
 
@@ -61,7 +61,7 @@ proxy-error-not-an-address = { $value } n'est pas une adresse IP. Le proxy écou
 proxy-error-no-port = Le proxy a besoin d'un port. Le port 0 prendrait n'importe lequel de libre, ce qui n'est pas une adresse qu'on peut indiquer à un outil.
 proxy-error-not-a-port = { $value } n'est pas un port. Un port est un nombre entier de 1 à 65535.
 proxy-error-key-needs-name = Une clé a besoin d'un nom, pour que vous sachiez plus tard quel outil la détient.
-proxy-error-cannot-listen = Impossible d'écouter sur { $address } — { $reason }
-proxy-error-stopped-accepting = Le proxy a cessé d'accepter des connexions — { $reason }
+proxy-error-cannot-listen = Impossible d'écouter sur { $address } — « { $reason } »
+proxy-error-stopped-accepting = Le proxy a cessé d'accepter des connexions — « { $reason } »
 proxy-error-about = { $subject } : { $message }
 proxy-error-dismiss-name = Ignorer le message concernant { $subject }

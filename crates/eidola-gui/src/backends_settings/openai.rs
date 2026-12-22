@@ -8,6 +8,7 @@ use gpui_component::ActiveTheme;
 
 use super::BackendsSettingsView;
 use crate::i18n::msg;
+use crate::probe::readable;
 
 impl BackendsSettingsView {
     pub(super) fn openai_detail(
@@ -33,7 +34,7 @@ impl BackendsSettingsView {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(msg::backends_openai_pinned(cx, pinned.join(", ")))
+                    .child(readable(msg::backends_openai_pinned(cx, pinned.join(", "))))
                     .into_any_element(),
             );
         }

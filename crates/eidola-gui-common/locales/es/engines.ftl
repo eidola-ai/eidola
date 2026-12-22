@@ -51,11 +51,11 @@ engines-refused = { $refusal ->
         [weights-mismatch] El motor sirve otros pesos que los que describió. Si al volver a comprobar responde lo mismo, el nodo está mal configurado.
         [no-model] El motor no sirve el modelo que describió.
         [overloaded] El motor está ocupado con otras peticiones.
-        [failed] La respuesta del motor falló a medias ({ $error }).
+        [failed] La respuesta del motor falló a medias («{ $error }»).
         [unresponsive] El motor dejó de responder a tiempo.
-        [unreachable] No se ha podido llegar al motor: { $error }
-        [attestation] La atestación del motor no coincidió con las mediciones con las que se comprueba, así que no se ha enviado nada: { $error }
-       *[other] { $error }
+        [unreachable] No se ha podido llegar al motor: «{ $error }»
+        [attestation] La atestación del motor no coincidió con las mediciones con las que se comprueba, así que no se ha enviado nada: «{ $error }»
+       *[other] «{ $error }»
     }
 
 engines-pins = Mediciones de confianza
@@ -86,22 +86,22 @@ engines-pins-add-name = Una medición en la que confiar, como su pin completo
 engines-pins-add-hint = Pega el pin completo en JSON: su identidad de arranque, la política de la máquina y las GPU que atestigua. El modelo que sirva debe seguir siendo uno que esta versión de la app conozca.
 engines-pins-add-submit-name = Confiar en esta medición
 engines-pins-add-cancel-name = Cancelar la confianza en una medición
-engines-pins-refused = Se ha rechazado ese pin: { $error }
+engines-pins-refused = Se ha rechazado ese pin: «{ $error }»
 engines-warning-name = { $summary } Este motor ya no se comprueba con las mediciones incluidas en esta versión de la app.
 engines-warning-body = Este motor ya no se comprueba con las mediciones incluidas en esta versión de la app: respondes tú del despliegue, y se acepta de él cualquier modelo que esta versión conozca. Vuelve atrás salvo que sepas exactamente por qué están puestas.
 
 space-error-engine = { $refusal ->
-        [disabled] { $backend } está desactivado, así que no se le ha enviado nada. Actívalo en Settings ▸ Backends ▸ { $backend }.
-        [no-token] { $backend } no tiene token, así que no se ha enviado nada. Ponlo en Settings ▸ Backends ▸ { $backend }.
-        [info-unreadable] { $backend } no ha dicho qué modelo sirve, así que no se ha enviado nada. Compruébalo en Settings ▸ Backends ▸ { $backend }.
+        [disabled] { $backend } está desactivado, así que no se le ha enviado nada. Actívalo en Ajustes ▸ Backends ▸ { $backend }.
+        [no-token] { $backend } no tiene token, así que no se ha enviado nada. Ponlo en Ajustes ▸ Backends ▸ { $backend }.
+        [info-unreadable] { $backend } no ha dicho qué modelo sirve, así que no se ha enviado nada. Compruébalo en Ajustes ▸ Backends ▸ { $backend }.
         [unknown-weights] { $backend } sirve unos pesos ({ $hash }) que esta versión de la app no conoce, así que no se ha enviado nada.
         [unverified] { $backend } no sirve su modelo como lo hace un despliegue verificado, así que no se ha enviado nada.
         [unbound-pin] La atestación de { $backend } coincidió con mediciones que no son las de los pesos que sirve ({ $hash }), así que no se ha enviado nada.
-        [wrong-token] { $backend } no ha aceptado su token, así que no hay respuesta. Reemplázalo en Settings ▸ Backends ▸ { $backend }.
-        [weights-mismatch] { $backend } sirve otros pesos que los que describió, así que no hay respuesta. Vuelve a comprobarlo en Settings ▸ Backends ▸ { $backend }.
-        [no-model] { $backend } no sirve el modelo que se le pidió, así que no hay respuesta. Vuelve a comprobarlo en Settings ▸ Backends ▸ { $backend }.
+        [wrong-token] { $backend } no ha aceptado su token, así que no hay respuesta. Reemplázalo en Ajustes ▸ Backends ▸ { $backend }.
+        [weights-mismatch] { $backend } sirve otros pesos que los que describió, así que no hay respuesta. Vuelve a comprobarlo en Ajustes ▸ Backends ▸ { $backend }.
+        [no-model] { $backend } no sirve el modelo que se le pidió, así que no hay respuesta. Vuelve a comprobarlo en Ajustes ▸ Backends ▸ { $backend }.
         [overloaded] { $backend } está ocupado con otras peticiones, así que no hay respuesta. Inténtalo de nuevo en un momento.
-        [failed] La respuesta de { $backend } falló a medias ({ $error }), así que no se ha guardado. Inténtalo de nuevo.
+        [failed] La respuesta de { $backend } falló a medias («{ $error }»), así que no se ha guardado. Inténtalo de nuevo.
         [unresponsive] { $backend } dejó de responder a tiempo, así que su respuesta no se ha guardado. Inténtalo de nuevo, o comprueba que está en marcha.
-       *[other] { $backend } rechazó la petición: { $error }
+       *[other] { $backend } rechazó la petición: «{ $error }»
     }

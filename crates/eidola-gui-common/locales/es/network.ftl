@@ -24,7 +24,7 @@ network-follows = Qué lo usa
 network-follows-default = { $backend } sigue la opción predeterminada, así que sus peticiones van { $how }.
 network-follows-own = { $backend } tiene su propio ajuste: sus peticiones van { $how }.
 network-follows-updates = Buscar y descargar actualizaciones sigue la opción predeterminada, así que va { $how }.
-network-follows-note = Dale a un backend su propio transporte en Settings ▸ Backends.
+network-follows-note = Dale a un backend su propio transporte en Ajustes ▸ Backends.
 
 network-tor = Tor
 network-tor-status = { $kind ->
@@ -65,7 +65,7 @@ network-tor-why = { $kind ->
 }
 network-error-socks = El proxy SOCKS no pudo llevar esta petición: { $why }. No se envió, ni por otro proxy ni de ninguna otra manera.
 network-socks-why = { $kind ->
-    [empty] no hay proxies en el grupo; añade uno en Settings ▸ Network
+    [empty] no hay proxies en el grupo; añade uno en Ajustes ▸ Red
     [unreachable] no se pudo llegar a { $proxy }; si es el de tu VPN, comprueba que la VPN está conectada
     [auth] { $proxy } rechazó el usuario y la contraseña
     [refused] { $proxy } rechazó la conexión (respuesta { $code })

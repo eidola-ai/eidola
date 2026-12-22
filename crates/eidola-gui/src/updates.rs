@@ -19,13 +19,15 @@ use std::collections::BTreeSet;
 
 use details::{Section, UpdateDetails, selectable};
 use eidola_app_core::updates::{
-    ClaimsComparison, InstallStatus, ReleaseReview, UpdateCheckResult, VerifiedRelease,
+    ClaimsComparison, InstallFailure, InstallRefusal, InstallStatus, ReleaseReview,
+    UpdateCheckResult, VerifiedRelease,
 };
 use gpui::{
     Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Subscription, Window, div,
     prelude::FluentBuilder as _,
 };
+use gpui_base::SelectableText;
 use gpui_component::RoleOverride;
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt,
@@ -34,6 +36,8 @@ use gpui_component::{
 };
 
 use crate::actions::CloseWindow;
+use crate::i18n::fmt::{Grain, Past};
+use crate::i18n::{active_locale, msg};
 use crate::probe::Probe as _;
 use crate::stores::{Stores, UpdateStore};
 
@@ -204,14 +208,77 @@ impl UpdatesView {
     }
 }
 
-/// "just now" / "5m ago" / "3h ago" / "2d ago" — coarse on purpose.
-pub fn relative_time(then_ms: i64, now_ms: i64) -> String {
-    let delta_s = (now_ms - then_ms).max(0) / 1000;
-    match delta_s {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", delta_s / 60),
-        3600..=86_399 => format!("{}h ago", delta_s / 3600),
-        _ => format!("{}d ago", delta_s / 86_400),
+/// How long ago, as the unit and count the sentences about a check select on.
+fn elapsed(then_ms: i64) -> (&'static str, i64) {
+    match Past::since(then_ms, eidola_app_core::now_ms(), Grain::Minute) {
+        Past::Minutes(n) => ("minutes", n),
+        Past::Hours(n) => ("hours", n),
+        Past::Days(n) => ("days", n),
+        _ => ("now", 0),
+    }
+}
+
+/// What stopped the install, in the reader's language, with what the system or
+/// the verifier reported quoted after it. `message` is that report, for the
+/// failures whose sentence does not already say it all.
+fn install_failure(cause: &InstallFailure, message: &str, cx: &gpui::App) -> SharedString {
+    let because = |sentence: SharedString, detail: &str| {
+        msg::error_with_detail(cx, sentence.to_string(), detail)
+    };
+    let or_run = |sentence: SharedString, command: &str| {
+        let manual = msg::updates_failed_command(cx, command);
+        SharedString::from(format!("{sentence}\n{manual}"))
+    };
+    match cause {
+        InstallFailure::NothingOffered => msg::updates_failed_nothing_offered(cx),
+        InstallFailure::OfferChanged { found, offered } => {
+            msg::updates_failed_offer_changed(cx, found.as_str(), offered.as_str())
+        }
+        InstallFailure::Refused { refusal } => install_refusal(refusal, message, cx),
+        InstallFailure::Unreachable => because(msg::updates_failed_unreachable(cx), message),
+        InstallFailure::Rejected => because(msg::updates_failed_rejected(cx), message),
+        InstallFailure::Download => because(msg::updates_failed_download(cx), message),
+        InstallFailure::Unsound => because(msg::updates_failed_unsound(cx), message),
+        InstallFailure::Storage => because(msg::updates_failed_storage(cx), message),
+        InstallFailure::Declined { command: None } => msg::updates_failed_declined(cx),
+        InstallFailure::Declined {
+            command: Some(command),
+        } => or_run(msg::updates_failed_declined(cx), command),
+        InstallFailure::NoAuthorizer { command } => {
+            or_run(msg::updates_failed_no_authorizer(cx), command)
+        }
+        InstallFailure::NotWritable { directory, url } => {
+            msg::updates_failed_not_writable(cx, directory.as_str(), url.as_str())
+        }
+        InstallFailure::NotReplaced { reason, command } => {
+            let failed = because(msg::updates_failed_not_replaced(cx), reason);
+            match command {
+                Some(command) => or_run(failed, command),
+                None => failed,
+            }
+        }
+        InstallFailure::Interrupted => because(msg::updates_failed_interrupted(cx), message),
+        InstallFailure::Restart => because(msg::updates_failed_restart(cx), message),
+        InstallFailure::Other => because(msg::updates_failed_other(cx), message),
+    }
+}
+
+/// Why this install cannot update itself, in the reader's language.
+fn install_refusal(refusal: &InstallRefusal, reason: &str, cx: &gpui::App) -> SharedString {
+    match refusal {
+        InstallRefusal::Translocated => msg::updates_refused_translocated(cx),
+        InstallRefusal::Nix => msg::updates_refused_nix(cx),
+        InstallRefusal::MobileBundle => msg::updates_refused_mobile(cx),
+        InstallRefusal::Unmanaged => msg::updates_refused_unmanaged(cx),
+        InstallRefusal::Architecture { arch } => {
+            msg::updates_refused_architecture(cx, arch.as_str())
+        }
+        InstallRefusal::Unpublished { version } => {
+            msg::updates_refused_unpublished(cx, version.as_str())
+        }
+        InstallRefusal::Other => {
+            msg::error_with_detail(cx, msg::updates_refused_other(cx).to_string(), reason)
+        }
     }
 }
 
@@ -220,7 +287,11 @@ impl Render for UpdatesView {
         let theme = cx.theme();
         let display = self.display(cx);
         let checking = self.update.read(cx).checking();
-        let check_label = if checking { "Checking…" } else { "Check Now" };
+        let check_label = if checking {
+            msg::updates_check_running(cx)
+        } else {
+            msg::updates_check(cx)
+        };
 
         let body: gpui::AnyElement = match &display {
             UpdatesDisplay::Checking => render_checking(cx).into_any_element(),
@@ -269,7 +340,7 @@ impl Render for UpdatesView {
                 // bounds are an honest click target.
                 div()
                     .id("check-now-wrap")
-                    .probe("updates/check", gpui::Role::Button, check_label)
+                    .probe("updates/check", gpui::Role::Button, check_label.clone())
                     // **One predicate decides both** whether the wrapper is a
                     // tab stop and whether it carries the activation.
                     // `tab_stop(false)` alone only removes it from the *Tab
@@ -304,7 +375,7 @@ impl Render for UpdatesView {
                     .probe_value(
                         "updates/version",
                         gpui::Role::Label,
-                        "This build",
+                        msg::updates_this_build(cx),
                         SharedString::from(format!("Eidola {}", env!("CARGO_PKG_VERSION"))),
                     )
                     .text_xs()
@@ -355,25 +426,56 @@ impl Render for UpdatesView {
     }
 }
 
-fn render_checking(cx: &gpui::App) -> impl IntoElement {
-    let theme = cx.theme();
-    centered_col()
-        .child(div().font_medium().child("Checking for updates…"))
+/// A check's outcome that is not about a release: what happened, announced as
+/// it changes, and lines about it. The time in a line is not part of what is
+/// announced, so a passing minute says nothing.
+fn render_outcome(
+    sentence: SharedString,
+    quiet: bool,
+    lines: impl IntoIterator<Item = SharedString>,
+    cx: &gpui::App,
+) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
+    v_flex()
+        .px_5()
+        .py_4()
+        .gap_2()
+        .w_full()
+        .items_center()
+        .pt_8()
         .child(
             div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child("Contacting the release feed."),
+                .id("updates-status")
+                .probe("updates/status", gpui::Role::Status, sentence.clone())
+                .map(|d| {
+                    if quiet {
+                        d.text_color(muted)
+                    } else {
+                        d.font_medium()
+                    }
+                })
+                .child(sentence),
         )
+        .children(lines.into_iter().enumerate().map(|(i, line)| {
+            div()
+                .text_sm()
+                .text_center()
+                .text_color(muted)
+                .child(gpui::text!(id = ("updates-status-line", i), line))
+        }))
+}
+
+fn render_checking(cx: &gpui::App) -> impl IntoElement {
+    render_outcome(
+        msg::updates_checking(cx),
+        false,
+        [msg::updates_checking_note(cx)],
+        cx,
+    )
 }
 
 fn render_none_yet(cx: &gpui::App) -> impl IntoElement {
-    let theme = cx.theme();
-    centered_col().child(
-        div()
-            .text_color(theme.muted_foreground)
-            .child("No update check has completed yet."),
-    )
+    render_outcome(msg::updates_none_yet(cx), true, [], cx)
 }
 
 fn render_up_to_date(
@@ -381,54 +483,31 @@ fn render_up_to_date(
     checked_at_ms: i64,
     cx: &gpui::App,
 ) -> impl IntoElement {
-    let theme = cx.theme();
-    let latest_line = match latest_version {
-        Some(v) => format!("Latest release: v{v}"),
-        None => "No release is marked latest yet.".to_string(),
+    let latest = match latest_version {
+        Some(v) => msg::updates_latest_release(cx, v),
+        None => msg::updates_latest_none(cx),
     };
-    centered_col()
-        .child(div().font_medium().child("Eidola is up to date."))
-        .child(
-            div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(latest_line)),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(format!(
-                    "Last checked {}",
-                    relative_time(checked_at_ms, eidola_app_core::now_ms())
-                ))),
-        )
+    let (unit, count) = elapsed(checked_at_ms);
+    render_outcome(
+        msg::updates_up_to_date(cx),
+        false,
+        [latest, msg::updates_last_checked(cx, unit, count)],
+        cx,
+    )
 }
 
+/// Quiet by design: an offline blip is not a security signal.
 fn render_check_failed(message: &str, checked_at_ms: i64, cx: &gpui::App) -> impl IntoElement {
-    // Quiet by design: an offline blip is not a security signal.
-    let theme = cx.theme();
-    centered_col()
-        .child(
-            div()
-                .text_color(theme.muted_foreground)
-                .child("Couldn't check for updates (offline?)."),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(message.to_string())),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(SharedString::from(format!(
-                    "Last attempt {}",
-                    relative_time(checked_at_ms, eidola_app_core::now_ms())
-                ))),
-        )
+    let (unit, count) = elapsed(checked_at_ms);
+    render_outcome(
+        msg::updates_check_failed(cx),
+        true,
+        [
+            msg::updates_reported(cx, message),
+            msg::updates_last_attempt(cx, unit, count),
+        ],
+        cx,
+    )
 }
 
 fn render_update_available(
@@ -438,47 +517,66 @@ fn render_update_available(
 ) -> impl IntoElement {
     let theme = cx.theme();
     let details = UpdateDetails::from_release(release);
-    let mut col = v_flex()
-        .w_full()
-        .px_5()
-        .py_4()
-        .gap_3()
-        .child(div().font_semibold().child(SharedString::from(format!(
-            "Eidola v{} is available",
-            release.version
-        ))));
+    let mut col = v_flex().w_full().px_5().py_4().gap_3().child({
+        let available = msg::updates_available(cx, release.version.as_str());
+        div()
+            .id("updates-status")
+            .probe("updates/status", gpui::Role::Status, available.clone())
+            .font_semibold()
+            .child(available)
+    });
     col = col.children(render_omissions(&details, cx));
     if release.claims_accepted {
         col = col.child(
             div()
                 .text_sm()
                 .text_color(theme.danger)
-                .child("You accepted this release’s changes after reviewing the warning."),
+                .child(gpui::text!(msg::updates_accepted(cx))),
         );
     }
 
     let status = view.update.read(cx).install_status().clone();
-    let (install_label, install_enabled, note): (&str, bool, Option<String>) = match &status {
-        InstallStatus::Idle => ("Install and Restart", true, None),
-        InstallStatus::Downloading { .. } => ("Downloading…", false, None),
-        InstallStatus::Ready { .. } => ("Restart to Update", true, None),
-        InstallStatus::Installing { .. } => ("Installing…", false, None),
-        InstallStatus::Installed { .. } => ("Restarting…", false, None),
-        InstallStatus::Failed { message, .. } => (
-            "Try Again",
-            true,
-            Some(format!("The update was not installed: {message}")),
-        ),
-        InstallStatus::NotInstallable { reason } => ("", false, Some(reason.clone())),
+    let (install_label, install_enabled) = match &status {
+        InstallStatus::Idle | InstallStatus::NotInstallable { .. } => {
+            (msg::updates_install(cx), true)
+        }
+        InstallStatus::Downloading { .. } => (msg::updates_downloading(cx), false),
+        InstallStatus::Ready { .. } => (msg::updates_restart(cx), true),
+        InstallStatus::Installing { .. } => (msg::updates_installing(cx), false),
+        InstallStatus::Installed { .. } => (msg::updates_restarting(cx), false),
+        InstallStatus::Failed { .. } => (msg::updates_try_again(cx), true),
+    };
+    // Said once as each step begins, with no figure that keeps changing.
+    let note = match &status {
+        InstallStatus::Idle => None,
+        InstallStatus::Downloading { version } => {
+            Some(msg::updates_progress_downloading(cx, version.as_str()))
+        }
+        InstallStatus::Ready { version } => Some(msg::updates_progress_ready(cx, version.as_str())),
+        InstallStatus::Installing { version } => {
+            Some(msg::updates_progress_installing(cx, version.as_str()))
+        }
+        InstallStatus::Installed { version, .. } => {
+            Some(msg::updates_progress_installed(cx, version.as_str()))
+        }
+        InstallStatus::Failed { cause, message, .. } => Some(install_failure(cause, message, cx)),
+        InstallStatus::NotInstallable { refusal, reason } => {
+            Some(install_refusal(refusal, reason, cx))
+        }
     };
     if let Some(note) = note {
+        let role = if matches!(status, InstallStatus::Failed { .. }) {
+            gpui::Role::Alert
+        } else {
+            gpui::Role::Status
+        };
         col = col.child(
             div()
                 .id("install-note")
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .probe("updates/install-note", gpui::Role::Label, note.clone())
-                .child(selectable("install-error".into(), note)),
+                .probe("updates/install-note", role, note.clone())
+                .child(SelectableText::new("install-note-text", note)),
         );
     }
     let mut buttons = h_flex().gap_3();
@@ -488,7 +586,7 @@ fn render_update_available(
         let mut wrap = div().id("install-update-wrap").probe(
             "updates/install",
             gpui::Role::Button,
-            install_label,
+            install_label.clone(),
         );
         if install_enabled {
             wrap = wrap.on_click(cx.listener(|this, _, _, cx| {
@@ -509,22 +607,27 @@ fn render_update_available(
         );
     }
     if release.release_url.is_some() {
+        let view_release = msg::updates_view_release(cx);
         buttons = buttons.child(
             // Probed wrapper for the a11y role/label — shrink-wraps the button so
             // its bounds are an honest click target.
             div()
                 .id("open-release-wrap")
-                .probe("updates/view-release", gpui::Role::Button, "View Release…")
+                .probe(
+                    "updates/view-release",
+                    gpui::Role::Button,
+                    view_release.clone(),
+                )
                 .on_click(cx.listener(|this, _, _, cx| this.open_release_page(cx)))
                 .child(
                     Button::new("open-release")
                         .role(RoleOverride::Presentational)
-                        .child(crate::theme::button_label("View Release…"))
+                        .child(crate::theme::button_label(view_release))
                         .tab_stop(false),
                 ),
         );
     }
-    let summary = format!("Verified · {}", details.summary());
+    let summary = msg::updates_verified(cx, details.summary(active_locale(cx)).to_string());
     col.child(buttons)
         .child(
             div()
@@ -532,7 +635,7 @@ fn render_update_available(
                 .probe("updates/verification", gpui::Role::Label, summary.clone())
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(SharedString::from(summary)),
+                .child(summary),
         )
         .child(render_chain(release, cx))
         .child(render_sections(&details, Some(release), view, cx))
@@ -546,22 +649,22 @@ fn render_sections(
 ) -> impl IntoElement {
     v_flex().w_full().flex_none().children(
         details
-            .sections(release)
+            .sections(release, active_locale(cx))
             .into_iter()
             .map(|section| section.render(view, cx)),
     )
 }
 
 fn render_omissions(details: &UpdateDetails<'_>, cx: &gpui::App) -> Option<impl IntoElement> {
-    let omissions = details.omissions();
+    let omissions = details.omissions(active_locale(cx));
     if omissions.is_empty() {
         return None;
     }
-    let title = "An attestant did not affirm a claim";
+    let title = msg::updates_omissions(cx);
     Some(
         v_flex()
             .id("update-omissions")
-            .probe("updates/omissions", gpui::Role::Alert, title)
+            .probe("updates/omissions", gpui::Role::Alert, title.clone())
             .w_full()
             .gap_3()
             .p_3()
@@ -577,7 +680,7 @@ fn render_omissions(details: &UpdateDetails<'_>, cx: &gpui::App) -> Option<impl 
                 omissions
                     .into_iter()
                     .enumerate()
-                    .map(|(i, text)| selectable(format!("omission/{i}"), text)),
+                    .map(|(i, text)| selectable(format!("omission/{i}"), text, cx)),
             ),
     )
 }
@@ -592,15 +695,21 @@ fn render_unverifiable(
     let theme = cx.theme();
     let (message, consequence) = if let Some(d) = details {
         (
-            format!("Self-update blocked for Eidola v{version}. {}", d.summary()),
-            "The signatures verified. Too few people affirmed all required claims. Eidola cannot install this release.",
+            msg::updates_insufficient(cx, version, d.summary(active_locale(cx)).to_string()),
+            msg::updates_insufficient_consequence(cx),
         )
     } else {
         (
-            format!("The release marked latest (v{version}) could not be verified."),
-            "Eidola has blocked this update. The release could be unsafe. Check the verification details before taking further action.",
+            msg::updates_unverifiable(cx, version),
+            msg::updates_unverifiable_consequence(cx),
         )
     };
+    let title = msg::updates_warning(cx);
+    let name = crate::error_copy::about(
+        title.clone(),
+        msg::error_with_detail(cx, message.to_string(), reason),
+        cx,
+    );
     v_flex()
         .px_5()
         .py_4()
@@ -609,34 +718,20 @@ fn render_unverifiable(
         .child(
             v_flex()
                 .id("updates-security-warning")
-                .probe(
-                    "updates/security-warning",
-                    gpui::Role::Alert,
-                    format!("Security warning. {message} {reason}"),
-                )
+                .probe("updates/security-warning", gpui::Role::Alert, name)
                 .w_full()
                 .px_3()
                 .py_3()
                 .gap_2()
                 .rounded_md()
                 .bg(theme.danger.opacity(0.08))
-                .child(
-                    div()
-                        .font_semibold()
-                        .text_color(theme.danger)
-                        .child("Security warning"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.danger)
-                        .child(SharedString::from(message)),
-                ),
+                .child(div().font_semibold().text_color(theme.danger).child(title))
+                .child(div().text_sm().text_color(theme.danger).child(message)),
         )
-        .child(div().text_sm().child(consequence))
+        .child(div().text_sm().child(gpui::text!(consequence)))
         .children(details.and_then(|d| render_omissions(d, cx)))
         .children(details.is_none().then(|| {
-            Section::new("diagnostic", "Verification failure")
+            Section::new("diagnostic", msg::updates_diagnostic(cx))
                 .row(reason)
                 .render(view, cx)
         }))
@@ -666,13 +761,17 @@ fn render_claims_changed(
         if details.explains(delta) {
             continue;
         }
+        let side = |value: &Option<String>| match value {
+            Some(value) => value.clone(),
+            None => msg::updates_difference_absent(cx).to_string(),
+        };
         let text = format!(
-            "{}\nExpected    {}\nAttested    {}",
+            "{}\n{}\n{}",
             delta.key,
-            delta.expected.as_deref().unwrap_or("absent"),
-            delta.attested.as_deref().unwrap_or("absent"),
+            msg::updates_difference_expected(cx, side(&delta.expected)),
+            msg::updates_difference_attested(cx, side(&delta.attested)),
         );
-        table = table.child(selectable(format!("difference/{i}"), text));
+        table = table.child(selectable(format!("difference/{i}"), text, cx));
     }
 
     v_flex()
@@ -680,13 +779,20 @@ fn render_claims_changed(
         .py_4()
         .gap_3()
         .w_full()
-        .child(div().id("update-warning")
-            .probe("updates/review-warning", gpui::Role::Alert, "Review required")
-            .font_semibold().text_color(theme.danger)
-            .child(SharedString::from(format!("Review required for Eidola v{}", release.version))))
-        .child(div().text_sm().child(
-            "The signatures verified. Review the differences before allowing this update. Installation requires a separate action.",
-        ))
+        .child({
+            let warning = msg::updates_review_version(cx, release.version.as_str());
+            div()
+                .id("update-warning")
+                .probe("updates/review-warning", gpui::Role::Alert, warning.clone())
+                .font_semibold()
+                .text_color(theme.danger)
+                .child(warning)
+        })
+        .child(
+            div()
+                .text_sm()
+                .child(gpui::text!(msg::updates_review_note(cx))),
+        )
         .children(render_omissions(&details, cx))
         .child(render_chain(release, cx))
         .child(table)
@@ -696,18 +802,21 @@ fn render_claims_changed(
                 // Probed wrapper for the a11y role/label — shrink-wraps the
                 // button so its bounds are an honest click target.
                 div()
-                    .id(SharedString::from(format!("approve-{}-{}", shown.0, shown.1)))
+                    .id(SharedString::from(format!(
+                        "approve-{}-{}",
+                        shown.0, shown.1
+                    )))
                     .probe(
                         "updates/accept-claims",
                         gpui::Role::Button,
-                        "Treat as Update",
+                        msg::updates_treat_as_update(cx),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.approve(&shown, cx)))
                     .child(
                         Button::new("treat-as-update")
                             .role(RoleOverride::Presentational)
                             .outline()
-                            .label("Treat as Update")
+                            .label(msg::updates_treat_as_update(cx))
                             .small()
                             .tab_stop(false),
                     ),
@@ -737,14 +846,4 @@ fn render_chain(release: &VerifiedRelease, cx: &gpui::App) -> impl IntoElement {
         );
     }
     col
-}
-
-fn centered_col() -> gpui::Div {
-    v_flex()
-        .px_5()
-        .py_4()
-        .gap_2()
-        .w_full()
-        .items_center()
-        .pt_8()
 }

@@ -22,7 +22,7 @@
 //!
 //! **Every string the pane shows is Fluent, in the reader's language**
 //! (`locales/*/network.ftl`, worded through `network_copy`); the nav label is
-//! an English literal beside the others, as every pane's is.
+//! with the other panes' in `menus.ftl`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -46,7 +46,7 @@ use crate::i18n::msg;
 use crate::loadable::Loadable;
 use crate::network_copy::{self, Voice};
 use crate::participants::{ghost_button_labeled, load_error_panel};
-use crate::probe::Probe as _;
+use crate::probe::{Probe as _, readable};
 use crate::stores::network::{NetworkOp, parse_countries, parse_credentials, parse_proxy_address};
 use crate::stores::{BackendsStore, NetworkStore, Stores};
 
@@ -429,14 +429,14 @@ impl Render for NetworkSettingsView {
                     .text_color(theme.muted_foreground)
                     .text_sm()
                     .font_medium()
-                    .child(msg::network_title(cx)),
+                    .child(readable(msg::network_title(cx))),
             )
             .child(
                 div()
                     .max_w(px(520.))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(msg::network_lead(cx)),
+                    .child(readable(msg::network_lead(cx))),
             );
 
         // A failed *initial* read of the default leaves nothing to choose
@@ -556,7 +556,7 @@ impl Render for NetworkSettingsView {
                 .max_w(px(520.))
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::network_follows_note(cx)),
+                .child(readable(msg::network_follows_note(cx))),
         );
 
         // --- 3. Tor -----------------------------------------------------------
@@ -615,8 +615,8 @@ impl Render for NetworkSettingsView {
                 .max_w(px(520.))
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::network_socks_note(cx))
-                .child(msg::network_socks_vpn_note(cx)),
+                .child(readable(msg::network_socks_note(cx)))
+                .child(readable(msg::network_socks_vpn_note(cx))),
         );
         let socks_in_use = default_value == BackendTransport::Socks5h
             || backends
@@ -703,7 +703,7 @@ impl NetworkSettingsView {
                     .max_w(px(400.))
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child(note),
+                    .child(readable(note)),
             )
     }
 
@@ -844,7 +844,7 @@ impl NetworkSettingsView {
                 .pt_2()
                 .text_sm()
                 .text_color(theme.muted_foreground)
-                .child(msg::network_socks_add_heading(cx)),
+                .child(readable(msg::network_socks_add_heading(cx))),
         );
         // Two lines, because the content column is narrow: the address, then
         // the optional credentials beside the verb that sends all three.
@@ -999,7 +999,7 @@ impl NetworkSettingsView {
                 .max_w(px(520.))
                 .text_xs()
                 .text_color(theme.muted_foreground.opacity(0.8))
-                .child(msg::network_mullvad_note(cx)),
+                .child(readable(msg::network_mullvad_note(cx))),
         );
         col = col.child(
             h_flex()
@@ -1065,7 +1065,7 @@ impl NetworkSettingsView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(msg::network_mullvad_refreshing(cx))
+                            .child(readable(msg::network_mullvad_refreshing(cx)))
                             .into_any_element()
                     } else {
                         ghost_button_labeled(
@@ -1191,7 +1191,7 @@ fn choice_chip(
     let el = div()
         .id(id)
         .probe(probe_name, gpui::Role::Button, name)
-        .aria_selected(active)
+        .aria_toggled(active.into())
         .cursor_pointer()
         .px_2()
         .py_0p5()
@@ -1275,7 +1275,7 @@ fn section_header(label: SharedString, cx: &App) -> impl IntoElement {
         .text_color(theme.muted_foreground)
         .text_sm()
         .font_medium()
-        .child(label)
+        .child(readable(label))
 }
 
 #[cfg(test)]

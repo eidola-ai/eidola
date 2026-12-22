@@ -98,7 +98,7 @@ onboarding-copy = Copiar
 onboarding-copy-label = Copiar { $label }
 onboarding-new-account-note = Solo sirve para añadir y consumir créditos. Si pierdes el secreto de la cuenta, no se puede recuperar y tendrás que crear una cuenta nueva.
 onboarding-cta-saved = Ya lo he guardado en algún sitio.
-onboarding-create-not-saved = Tu cuenta se creó, pero no se pudo guardar aquí ({ $reason }). Esta es la única copia de su secreto: copia ambos ahora y, cuando se resuelva, vincúlalos con «Ya tengo una cuenta.».
+onboarding-create-not-saved = Tu cuenta se creó, pero no se pudo guardar aquí («{ $reason }»). Esta es la única copia de su secreto: copia ambos ahora y, cuando se resuelva, vincúlalos con «Ya tengo una cuenta.».
 onboarding-create-recovery-file = También se guardó una copia en { $path }. Borra ese archivo cuando hayas vinculado la cuenta.
 
 onboarding-cta-verify = Consultar el saldo de la cuenta.
@@ -114,9 +114,12 @@ onboarding-cta-existing-purchase = Quiero comprar más créditos.
 onboarding-cta-existing-done = Esto me sirve.
 
 onboarding-purchase-checkout-note = El pago se abre en tu navegador; el crédito llega a esta cuenta.
-onboarding-purchase-subscribed-note = Esta cuenta ya tiene una suscripción: gestiónala en Settings ▸ Account. Aun así, aquí puedes añadir crédito puntual.
+onboarding-purchase-subscribed-note = Esta cuenta ya tiene una suscripción: gestiónala en Ajustes ▸ Cuenta. Aun así, aquí puedes añadir crédito puntual.
 onboarding-purchase-loading = Cargando planes…
 onboarding-purchase-none-topups = Ahora mismo no hay recargas puntuales disponibles.
 onboarding-purchase-none-plans = Ahora mismo no hay planes disponibles.
 onboarding-checkout-stale-mint = La cuenta cambió mientras se preparaba, así que no se abrió nada. Inténtalo de nuevo.
 onboarding-cta-purchase-later = Compraré créditos más adelante.
+
+onboarding-step = Paso { $number }: { $title }
+onboarding-link-unlinkability = Garantías de privacidad: desvinculación

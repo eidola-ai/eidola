@@ -101,7 +101,10 @@ impl DesktopInstallError {
     /// than `message`.
     fn not_replaced(message: String) -> Self {
         Self::Promote {
-            cause: InstallFailure::NotReplaced { command: None },
+            cause: InstallFailure::NotReplaced {
+                reason: message.clone(),
+                command: None,
+            },
             message,
         }
     }
@@ -112,7 +115,10 @@ impl DesktopInstallError {
         let command = Some(manual.to_string());
         let cause = match self.cause() {
             InstallFailure::Declined { .. } => InstallFailure::Declined { command },
-            _ => InstallFailure::NotReplaced { command },
+            _ => InstallFailure::NotReplaced {
+                reason: self.to_string(),
+                command,
+            },
         };
         Self::Promote { cause, message }
     }
@@ -1081,7 +1087,10 @@ mod tests {
         let failed = finish(run("echo no room >&2; exit 1"), "replacing the app").unwrap_err();
         assert_eq!(
             failed.cause(),
-            InstallFailure::NotReplaced { command: None }
+            InstallFailure::NotReplaced {
+                reason: "replacing the app failed: no room".into(),
+                command: None,
+            }
         );
         assert_eq!(failed.to_string(), "replacing the app failed: no room");
     }

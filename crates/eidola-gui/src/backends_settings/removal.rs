@@ -30,7 +30,7 @@ use gpui_component::{
 
 use super::{BackendsSettingsView, Page, quiet_verb, refusal_text};
 use crate::i18n::msg;
-use crate::probe::Probe as _;
+use crate::probe::{Probe as _, readable};
 
 /// A removal under way for one gateway.
 pub(super) struct Removal {
@@ -292,7 +292,7 @@ impl BackendsSettingsView {
                     .text_sm()
                     .italic()
                     .text_color(theme.muted_foreground)
-                    .child(msg::backends_removal_checking(cx)),
+                    .child(readable(msg::backends_removal_checking(cx))),
             ),
             RemovalState::Failed(e) => {
                 let message = refusal_text(e, cx);
@@ -331,12 +331,12 @@ impl BackendsSettingsView {
                         div()
                             .font_medium()
                             .text_color(theme.danger)
-                            .child(msg::backends_removal_title(cx, name.clone())),
+                            .child(readable(msg::backends_removal_title(cx, name.clone()))),
                     )
                     .child(
                         div()
                             .text_sm()
-                            .child(msg::backends_removal_body(cx, backend.id.clone())),
+                            .child(readable(msg::backends_removal_body(cx, backend.id.clone()))),
                     );
                 let mut list = v_flex().gap_0p5().pl_3();
                 for (i, phrase) in holdings_phrases(holdings, cx).into_iter().enumerate() {
@@ -431,7 +431,7 @@ impl BackendsSettingsView {
                     .text_sm()
                     .italic()
                     .text_color(theme.muted_foreground)
-                    .child(msg::backends_removal_saving(cx)),
+                    .child(readable(msg::backends_removal_saving(cx))),
             ),
             ExportState::Saved(path) => {
                 let line = msg::backends_removal_saved(cx, path.display().to_string());

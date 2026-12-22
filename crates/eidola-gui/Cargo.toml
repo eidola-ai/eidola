@@ -86,6 +86,7 @@ objc2-app-kit = { version = "0.3", features = [
     "NSStatusBarButton",
     "NSStatusItem",
     "NSView",
+    "NSWorkspace",
 ] }
 objc2-foundation = { version = "0.3", features = ["NSError", "NSString"] }
 objc2-service-management = { version = "0.3", features = ["SMAppService"] }

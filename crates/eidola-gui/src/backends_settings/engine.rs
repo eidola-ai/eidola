@@ -29,7 +29,7 @@ use super::eidola::{measurement_summary, trust_warning_band};
 use super::{BackendsSettingsView, CaKind, copy_verb, quiet_verb, short_hash, trust_row};
 use crate::i18n::msg;
 use crate::loadable::Loadable;
-use crate::probe::Probe as _;
+use crate::probe::{Probe as _, readable};
 use crate::stores::config::{EngineControl, EngineWriteError};
 
 /// The focus key of the address row's value column.
@@ -320,7 +320,7 @@ impl BackendsSettingsView {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(msg::engines_disabled(cx))
+                    .child(readable(msg::engines_disabled(cx)))
                     .into_any_element(),
             );
             return out;
@@ -330,7 +330,7 @@ impl BackendsSettingsView {
                 div()
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(msg::engines_loading(cx))
+                    .child(readable(msg::engines_loading(cx)))
                     .into_any_element(),
             );
             return out;
@@ -825,7 +825,7 @@ impl BackendsSettingsView {
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground.opacity(0.8))
-                        .child(msg::engines_pins_add_hint(cx)),
+                        .child(readable(msg::engines_pins_add_hint(cx))),
                 )
                 .child(self.save_cancel(
                     "engine-pins-add",
@@ -939,7 +939,10 @@ impl BackendsSettingsView {
                     .text_xs()
                     .font_family("Menlo")
                     .text_color(theme.muted_foreground)
-                    .child(SharedString::from(summary.clone())),
+                    .child(gpui::text!(
+                        id = SharedString::from(format!("engine-pin-{slug}")),
+                        summary.clone()
+                    )),
             )
             .child(div().flex_1())
             .child(verbs);
@@ -969,7 +972,10 @@ impl BackendsSettingsView {
                     .min_w_0()
                     .text_xs()
                     .text_color(theme.muted_foreground.opacity(0.8))
-                    .child(SharedString::from(facts)),
+                    .child(gpui::text!(
+                        id = SharedString::from(format!("engine-pin-{slug}-facts")),
+                        facts
+                    )),
             )
             .into_any_element()
     }
