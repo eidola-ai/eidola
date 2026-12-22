@@ -140,10 +140,13 @@ impl SpaceView {
                     article = Some((
                         i,
                         article_label(&post.byline, post.byline_backend.as_deref(), &post.time),
-                        Some(SharedString::from(super::minimap::spoken_text(
-                            &post.content,
-                            &post.references,
-                        ))),
+                        // The body's editor says the text itself.
+                        (!self.bodies.contains_key(&node.id)).then(|| {
+                            SharedString::from(super::minimap::spoken_text(
+                                &post.content,
+                                &post.references,
+                            ))
+                        }),
                     ));
                     (
                         post.byline.clone(),
@@ -263,11 +266,12 @@ impl SpaceView {
         })
         // The conversation itself, in the tree at last: each post is an
         // `Article` (`AXGroup` + `AXDocumentArticle`) named for its author and
-        // time. **The value is what a settled post adds**, and only a settled
-        // one: text that mutates every token would be re-read in full on every
-        // change, which is less usable than silence (audit §4). A post being
-        // revised keeps the node and its name, and goes quiet on the value
-        // alone — the row is already on screen and may hold the keyboard.
+        // time. **Its text is the editor's to say** (`render_post_body` opts
+        // it in), as structure under this node; the value stands in only while
+        // the post has no editor. Text that mutates every token is neither: it
+        // would be re-read in full on every change, which is less usable than
+        // silence. A post being revised keeps the node and its name — the row
+        // is already on screen and may hold the keyboard.
         .when_some(streaming_leaf, |d, (seq, label)| {
             d.probe_delegating(format!("space/streaming/{seq}"), gpui::Role::Group, label)
         })
@@ -404,7 +408,15 @@ impl SpaceView {
             let body = MarkdownEditor::new(editor)
                 .style(prose_style(cx))
                 .disabled(!editing)
-                .hide_frontmatter(true);
+                .hide_frontmatter(true)
+                .accessible(crate::editor_words::accessibility(
+                    if editing {
+                        msg::editor_post_edit(cx)
+                    } else {
+                        msg::editor_post_body(cx)
+                    },
+                    cx,
+                ));
             let body = if editing {
                 body
             } else {

@@ -223,6 +223,7 @@ pub(crate) const SELECTION_AUTOSCROLL_MAX_SPEED: f32 = 32.0;
 /// ([`eidola_theme::prose::prose_style`]) at this app's type scale.
 pub fn prose_style(cx: &gpui::App) -> MarkdownStyle {
     let mut style = eidola_theme::prose::prose_style(cx, theme::font_scale(cx));
+    style.alert_titles = crate::editor_words::alert_titles(cx);
     if let Some(family) = theme::prose_monospace(cx) {
         style.mono_font_family = family.clone();
         style.inline_code_font_family = family;
@@ -710,17 +711,6 @@ pub struct SpaceView {
     /// an entity update; only ever set for the active draft, so an off-screen /
     /// inline edit never triggers a composer scroll.
     pub(crate) composer_caret_scroll_pending: Cell<bool>,
-    /// The composer's accessible **value** — `(draft id, text)`, the draft as
-    /// assistive technology last read it.
-    ///
-    /// It is refreshed at two settled moments and at no other: when a
-    /// *different* draft becomes the active one (so re-opening a saved draft
-    /// reads its real text), and on any frame where the composer does **not**
-    /// hold keyboard focus. It therefore never tracks keystrokes: AT re-reads a
-    /// focused control's whole value on every change, which would turn typing
-    /// into a stutter of the entire draft (audit §4; Zed's own text field
-    /// freezes for the same reason).
-    pub(crate) composer_aria_value: RefCell<(SharedString, SharedString)>,
 
     /// Vertical scroll of the whole page.
     pub(crate) page_scroll: ScrollHandle,
@@ -1265,7 +1255,6 @@ impl SpaceView {
             affordance_slots: Vec::new(),
             overlay_borrowed_focus: None,
             composer_caret_scroll_pending: Cell::new(false),
-            composer_aria_value: RefCell::new((SharedString::default(), SharedString::default())),
             page_scroll: ScrollHandle::new(),
             scroll_min_y: Cell::new(0.0),
             follow_anchor: Cell::new(0.0),

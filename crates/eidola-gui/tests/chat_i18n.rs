@@ -791,3 +791,69 @@ fn find_and_its_results_are_readable(cx: &mut TestAppContext) {
         &["1 sur 2", "Tous les résultats", "Vous : a kestrel"],
     );
 }
+
+/// A post reads as the document it shows, once, with the editor's own words in
+/// the reader's language; a reply still arriving is not described.
+#[gpui::test]
+fn a_posts_text_is_read_once_as_what_it_shows(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, _, _) = open(
+        cx,
+        vec![post(
+            "a1",
+            None,
+            None,
+            "## A *plan*\n\nSee [the docs](https://example.com).\n\n\
+             > [!NOTE]\n> careful\n\n```rust\nlet x = 1;\n```",
+        )],
+    );
+    for (locale, body, title, code) in [
+        ("en", "Message text", "NOTE", "Code, rust"),
+        ("fr", "Texte du message", "REMARQUE", "Code, rust"),
+        ("zh-Hans", "消息正文", "注意", "rust 代码"),
+    ] {
+        speak(cx, locale);
+        let tree = a11y::tree(cx, window);
+        let article = tree.probed("space/post/0");
+        assert!(article.is(Role::Article));
+        assert_eq!(article.value, None, "{locale}: the body says the text");
+        let document = tree.named(Role::Document, body);
+        assert!(article.walk().iter().any(|node| node.id == document.id));
+        tree.named(Role::Link, "the docs");
+        tree.named(Role::Code, code);
+        let said: Vec<&str> = document
+            .walk()
+            .into_iter()
+            .flat_map(|node| [node.label.as_deref(), node.value.as_deref()])
+            .flatten()
+            .collect();
+        for text in ["A plan", title, "careful", "let x = 1;"] {
+            let times = said.iter().filter(|said| **said == text).count();
+            assert_eq!(times, 1, "{locale}: {text:?} in {said:?}");
+        }
+    }
+    probe::set_probes_enabled(false);
+}
+
+/// The composer is one text field, holding the keyboard and the draft as it
+/// is now.
+#[gpui::test]
+fn the_composer_is_a_text_field_holding_the_draft(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "question")]);
+    press(cx, window, "h");
+    let editor = view
+        .read_with(cx, |v, _| v.composer_state_for_test())
+        .expect("typing opens the draft");
+    cx.update(|cx| editor.update(cx, |e, cx| e.set_value("hello **you**", cx)));
+    for (locale, name) in [("en", "Message composer"), ("es", "Redactor de mensajes")] {
+        speak(cx, locale);
+        let tree = a11y::tree(cx, window);
+        let field = tree.named(Role::MultilineTextInput, name);
+        assert_eq!(tree.focused().map(|node| node.id), Some(field.id));
+        let value = field.value.as_deref().unwrap();
+        assert!(value.starts_with("hello "), "{value:?}");
+        assert!(value.contains("you"), "{value:?}");
+    }
+    probe::set_probes_enabled(false);
+}
