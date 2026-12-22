@@ -14,6 +14,7 @@ use eidola_engine_chat::deepseek::output::{
 };
 use eidola_engine_chat::deepseek::{self, EncodeOptions};
 use eidola_engine_chat::json::{self, Json};
+use eidola_engine_chat::reasoning::ReasoningExtent;
 use eidola_engine_chat::tool_call::ParsedToolCalls;
 use eidola_engine_chat::{
     ChatDelta, ChatError, ChatFormat, ChatInput, FinishReason, OutputConfig, OutputParser,
@@ -132,6 +133,12 @@ fn stream_reasoning(text: &str, cuts: &[usize], thinking: bool) -> (String, Stri
     let delta = splitter.finish();
     reasoning.push_str(&delta.reasoning);
     content.push_str(&delta.content);
+    // The extent is where the content starts in the text, the blank line before
+    // a calls block included: all of it when the reasoning never ended.
+    match splitter.extent() {
+        ReasoningExtent::Ended(b) => assert_eq!(&text[b..], content),
+        ReasoningExtent::AtLeast(n) => assert!(n == text.len() && content.is_empty()),
+    }
     (reasoning, content)
 }
 

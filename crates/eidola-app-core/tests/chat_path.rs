@@ -10479,6 +10479,11 @@ fn an_answer_longer_than_its_ceiling_is_continued_to_its_end_and_written_once() 
                 Some(8_192 + 8_192 + 16_384 + 5),
                 "the answer's output is every request's"
             );
+            assert_eq!(
+                result.reasoning_tokens,
+                Some(8_192 / 2),
+                "and so is its reasoning: the first request's, the others reporting none"
+            );
 
             let written = inferences(&core, &result.space_id);
             assert_eq!(written.len(), 1, "one generation");
@@ -10509,6 +10514,44 @@ fn an_answer_longer_than_its_ceiling_is_continued_to_its_end_and_written_once() 
                 "the generation carries every request's hold"
             );
             assert!(spending_credentials(&core).is_empty());
+        });
+    }
+}
+
+/// **A turn reports the output its upstream says was spent reasoning**
+/// (`usage.completion_tokens_details.reasoning_tokens`), on either transport,
+/// beside the output it is part of; an upstream that reports no breakdown
+/// leaves it unknown rather than zero.
+#[test]
+fn a_turn_reports_the_reasoning_its_upstream_counted() {
+    for streaming in [false, true] {
+        run(move || {
+            let (_mock, core, _dir) = ladder_setup(
+                ChatBehavior::LongAnswer {
+                    requests: 1,
+                    fail_at: None,
+                },
+                131_072,
+            );
+            let (result, _, _) = ladder_turn(&core, "Think first.", streaming);
+            let result = result.expect("the turn");
+            assert_eq!(
+                (result.output_tokens, result.reasoning_tokens),
+                (Some(5), Some(2)),
+                "streaming: {streaming}"
+            );
+        });
+        run(move || {
+            let plain = if streaming {
+                ChatBehavior::OkStreaming
+            } else {
+                ChatBehavior::OkBlocking
+            };
+            let (_mock, core, _dir) = ladder_setup(plain, 131_072);
+            let (result, _, _) = ladder_turn(&core, "No breakdown.", streaming);
+            let result = result.expect("the turn");
+            assert!(result.output_tokens.is_some());
+            assert_eq!(result.reasoning_tokens, None, "streaming: {streaming}");
         });
     }
 }

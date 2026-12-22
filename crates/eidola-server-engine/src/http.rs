@@ -661,14 +661,18 @@ struct Run {
     cached_prompt_tokens: u32,
 }
 
-/// `usage` with `prompt_tokens_details.cached_tokens`: informational only (nothing here
-/// prices; the gateway's charge never depends on it).
-fn usage(prompt_tokens: u32, completion_tokens: u32, cached: u32) -> Value {
+/// The decoder's `usage`, with `prompt_tokens_details.cached_tokens` and
+/// `completion_tokens_details.reasoning_tokens` (`Decoder::reasoning_tokens`):
+/// both informational only (nothing here prices; the gateway's charge never depends on
+/// either).
+fn usage(prompt_tokens: u32, decoder: &Decoder, cached: u32) -> Value {
+    let completion_tokens = decoder.completion_tokens();
     json!({
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
         "total_tokens": prompt_tokens + completion_tokens,
         "prompt_tokens_details": {"cached_tokens": cached},
+        "completion_tokens_details": {"reasoning_tokens": decoder.reasoning_tokens()},
     })
 }
 
@@ -820,7 +824,7 @@ impl Events {
         self.reported = self.decoder.completion_tokens();
         usage(
             self.run.response.prompt_tokens,
-            self.decoder.completion_tokens(),
+            &self.decoder,
             self.run.cached_prompt_tokens,
         )
     }
@@ -857,7 +861,7 @@ impl Events {
                         json!([]),
                         Some(usage(
                             r.prompt_tokens,
-                            self.decoder.completion_tokens(),
+                            &self.decoder,
                             self.run.cached_prompt_tokens,
                         )),
                     ));

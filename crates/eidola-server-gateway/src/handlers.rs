@@ -357,7 +357,10 @@ pub(crate) fn early_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u128
 ///
 /// Only `prompt_tokens` and `completion_tokens` are read: what the engine
 /// reports about its prefix cache (`prompt_tokens_details.cached_tokens`) is
-/// never an input. A declared prompt is priced by its declaration.
+/// never an input, nor its reasoning breakdown
+/// (`completion_tokens_details.reasoning_tokens`, part of `completion_tokens`
+/// and forwarded to the client as reported). A declared prompt is priced by
+/// its declaration.
 pub(crate) fn settled_cost(usage: Option<&Usage>, price: &RequestPrice, hold: u128) -> u128 {
     usage
         .and_then(|u| price.charge(u64::from(u.prompt_tokens), u64::from(u.completion_tokens)))
@@ -3312,6 +3315,7 @@ pub(crate) mod tests {
             prompt_tokens: prompt,
             completion_tokens: completion,
             total_tokens: prompt + completion,
+            completion_tokens_details: None,
         };
         // 1,100 reported: 76 computed past the declared prefix.
         assert_eq!(charge(&usage(1_100, 40), &req, &model), FEE + 256 + 76 + 80);
@@ -3381,6 +3385,7 @@ pub(crate) mod tests {
             prompt_tokens: prompt,
             completion_tokens: completion,
             total_tokens: prompt + completion,
+            completion_tokens_details: None,
         };
         // The test model charges one credit a prompt token, two a completion
         // token.
@@ -3798,6 +3803,46 @@ pub(crate) mod tests {
             assert!(text.contains("\"completion_tokens\":5"));
             assert!(!text.contains("\"completion_tokens\":3"));
         }
+
+        /// The final usage chunk reaches the client with the engine's
+        /// reasoning breakdown, as the engine reported it.
+        #[tokio::test]
+        async fn the_final_usage_carries_the_reasoning_breakdown() {
+            use futures_util::StreamExt;
+            let (up_tx, up_rx) = mpsc::channel(8);
+            let (tx, padded) = padding::channel(CADENCE);
+            let final_usage = serde_json::json!({
+                "id": "c", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                "choices": [],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 5, "total_tokens": 35,
+                    "completion_tokens_details": {"reasoning_tokens": 4}},
+            });
+            up_tx
+                .send(Ok(BackendStreamEvent::Chunk(
+                    serde_json::from_value(final_usage).unwrap(),
+                    Instant::now(),
+                )))
+                .await
+                .unwrap();
+            drop(up_tx);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            let mut timing = timing();
+            let limit = RequestLimit::at(deadline);
+            let (_, usage) = forward_stream(up_rx, &tx, &limit, "m", &mut timing).await;
+            assert_eq!(
+                usage.and_then(|u| u.completion_tokens_details),
+                Some(crate::types::CompletionTokensDetails {
+                    reasoning_tokens: 4
+                })
+            );
+            drop(tx);
+            let bytes: Vec<u8> = padded.map(|frame| frame.unwrap().to_vec()).concat().await;
+            let text = String::from_utf8(bytes).unwrap();
+            assert!(
+                text.contains(r#""completion_tokens_details":{"reasoning_tokens":4}"#),
+                "{text}"
+            );
+        }
     }
 
     #[test]
@@ -3870,6 +3915,7 @@ pub(crate) mod tests {
             prompt_tokens: 1000,
             completion_tokens: 50,
             total_tokens: 1050,
+            completion_tokens_details: None,
         };
         let cost = charge(&usage, &req, &model);
         assert_eq!(
@@ -3893,6 +3939,7 @@ pub(crate) mod tests {
             prompt_tokens: 10,
             completion_tokens: 500,
             total_tokens: 510,
+            completion_tokens_details: None,
         };
         assert_eq!(charge(&usage, &req, &model), FEE + 10 + 100 * 2);
     }
@@ -3910,6 +3957,7 @@ pub(crate) mod tests {
             prompt_tokens: 1_000_000,
             completion_tokens: 1_000_000,
             total_tokens: 2_000_000,
+            completion_tokens_details: None,
         };
         assert_eq!(charge(&usage, &req, &model), FEE + 5);
         assert_eq!(
@@ -4285,6 +4333,54 @@ pub(crate) mod tests {
         );
     }
 
+    /// **The reasoning breakdown is forwarded, never priced.** Usage reports
+    /// alike but for `completion_tokens_details.reasoning_tokens` (none of the
+    /// output, all of it, or absent) settle, and cut early, to one charge:
+    /// reasoning tokens are completion tokens, charged once as such.
+    #[test]
+    fn the_charge_ignores_the_reasoning_breakdown() {
+        let engine_usage = |reasoning: Option<u32>| -> Usage {
+            let mut usage = serde_json::json!({
+                "prompt_tokens": 900,
+                "completion_tokens": 250,
+                "total_tokens": 1_150,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            });
+            if let Some(r) = reasoning {
+                usage["completion_tokens_details"] = serde_json::json!({"reasoning_tokens": r});
+            }
+            serde_json::from_value(usage).expect("the engine's usage shape parses")
+        };
+        let reports = [
+            engine_usage(None),
+            engine_usage(Some(0)),
+            engine_usage(Some(250)),
+        ];
+        assert_eq!(
+            reports[2].completion_tokens_details,
+            Some(crate::types::CompletionTokensDetails {
+                reasoning_tokens: 250
+            })
+        );
+        let price = RequestPrice {
+            prompt: Prompt::Counted {
+                chargeable_tokens: 2_000,
+            },
+            max_completion: 4_096,
+            ..RequestPrice::of(&request(&["hi"], 1), &test_model())
+        };
+        for usage in &reports {
+            assert_eq!(
+                settled_cost(Some(usage), &price, 99_999),
+                FEE + 900 + 2 * 250
+            );
+            assert_eq!(
+                early_cost(Some(usage), &price, 99_999),
+                settled_cost(Some(&reports[0]), &price, 99_999)
+            );
+        }
+    }
+
     /// Tripwire against client/server drift: the client sizes its hold from
     /// the (role, content) string pairs it sends (summing `content.len()`
     /// and counting messages — see `prepare_turn` in eidola-app-core); the
@@ -4500,6 +4596,7 @@ pub(crate) mod tests {
             prompt_tokens: 150,
             completion_tokens: 10,
             total_tokens: 160,
+            completion_tokens_details: None,
         };
         assert_eq!(charge(&usage, &req, &model), FEE + 150 + 10 * 2);
     }

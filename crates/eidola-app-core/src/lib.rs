@@ -1117,6 +1117,11 @@ pub struct ChatResult {
     pub model: String,
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    /// Of `output_tokens`, those the model spent reasoning, where the upstream
+    /// reported them (`usage.completion_tokens_details.reasoning_tokens`),
+    /// summed like `output_tokens` over the requests an answer took.
+    #[serde(default)]
+    pub reasoning_tokens: Option<i64>,
     pub credits_charged: i64,
     /// The **post** this turn produced: the persisted `inference` action. Lets
     /// a caller continue an auto-notify cascade by re-planning on it
@@ -10503,6 +10508,7 @@ impl Inner {
             model: prep.model.clone(),
             input_tokens: None,
             output_tokens: None,
+            reasoning_tokens: None,
             credits_charged: prep.total_credits as i64,
             // No post was written: the decision travels in `declined` so no
             // caller can mistake it for one and cascade off it.
@@ -11051,6 +11057,7 @@ impl Inner {
         prep.messages.pop();
         let input_tokens = prep.answer.input_tokens;
         let output_tokens = prep.answer.output_tokens;
+        let reasoning_tokens = prep.answer.reasoning_tokens;
         let response_action_id = prep
             .persist_turn(
                 "complete",
@@ -11076,6 +11083,7 @@ impl Inner {
             model: prep.model.clone(),
             input_tokens,
             output_tokens,
+            reasoning_tokens,
             credits_charged: prep.total_credits as i64,
             response_action_id,
             declined: None,
@@ -11260,6 +11268,7 @@ impl Inner {
         let output_tokens = usage
             .and_then(|u| u.get("completion_tokens"))
             .and_then(|v| v.as_i64());
+        let reasoning_tokens = usage.and_then(reported_reasoning_tokens);
 
         let message = body
             .get("choices")
@@ -11435,8 +11444,11 @@ impl Inner {
                     Exchange {
                         record_id: record_id.clone(),
                     },
-                    input_tokens,
-                    output_tokens,
+                    RoundTokens {
+                        input: input_tokens,
+                        output: output_tokens,
+                        reasoning: reasoning_tokens,
+                    },
                     response_reasoning,
                     response_content,
                 )
@@ -11448,6 +11460,7 @@ impl Inner {
         // The answer's tokens are every request it took.
         let input_tokens = sum_tokens(prep.answer.input_tokens, input_tokens);
         let output_tokens = sum_tokens(prep.answer.output_tokens, output_tokens);
+        let reasoning_tokens = sum_tokens(prep.answer.reasoning_tokens, reasoning_tokens);
 
         #[cfg(feature = "test-support")]
         if prep.mechanical {
@@ -11482,6 +11495,7 @@ impl Inner {
                 model: prep.model.clone(),
                 input_tokens,
                 output_tokens,
+                reasoning_tokens,
                 credits_charged: prep.total_credits as i64,
                 response_action_id: None,
                 declined: None,
@@ -11523,6 +11537,7 @@ impl Inner {
             model: prep.model.clone(),
             input_tokens,
             output_tokens,
+            reasoning_tokens,
             credits_charged: prep.total_credits as i64,
             response_action_id,
             declined: None,
@@ -12098,6 +12113,7 @@ impl Inner {
         let mut tool_call_shape_error: Option<AppError> = None;
         let mut input_tokens: Option<i64> = None;
         let mut output_tokens: Option<i64> = None;
+        let mut reasoning_tokens: Option<i64> = None;
         // Why the stream ended, as the upstream reported it. It rides a chunk
         // rather than a body, and providers put it on the last content-bearing
         // chunk or on a trailing one with an empty delta — so it is read off
@@ -12129,6 +12145,9 @@ impl Inner {
                     }
                     if let Some(v) = usage.get("completion_tokens").and_then(|v| v.as_i64()) {
                         output_tokens = Some(v);
+                    }
+                    if let Some(v) = reported_reasoning_tokens(usage) {
+                        reasoning_tokens = Some(v);
                     }
                 }
 
@@ -12391,8 +12410,11 @@ impl Inner {
                 Exchange {
                     record_id: record_id.clone(),
                 },
-                input_tokens,
-                output_tokens,
+                RoundTokens {
+                    input: input_tokens,
+                    output: output_tokens,
+                    reasoning: reasoning_tokens,
+                },
                 full_reasoning,
                 full_content,
             )
@@ -12402,6 +12424,7 @@ impl Inner {
         }
         let input_tokens = sum_tokens(prep.answer.input_tokens, input_tokens);
         let output_tokens = sum_tokens(prep.answer.output_tokens, output_tokens);
+        let reasoning_tokens = sum_tokens(prep.answer.reasoning_tokens, reasoning_tokens);
 
         #[cfg(feature = "test-support")]
         if prep.mechanical {
@@ -12429,6 +12452,7 @@ impl Inner {
                 model: prep.model.clone(),
                 input_tokens,
                 output_tokens,
+                reasoning_tokens,
                 credits_charged: prep.total_credits as i64,
                 response_action_id: None,
                 declined: None,
@@ -12452,6 +12476,7 @@ impl Inner {
             model: prep.model.clone(),
             input_tokens,
             output_tokens,
+            reasoning_tokens,
             credits_charged: prep.total_credits as i64,
             response_action_id,
             declined: None,
@@ -18416,15 +18441,31 @@ impl Continuation {
 struct AnswerSoFar {
     /// Their request rows, attached to the action the answer is written as.
     request_ids: Vec<String>,
-    /// The prompt and completion tokens they reported, summed.
+    /// The prompt, completion and reasoning tokens they reported, summed.
     input_tokens: Option<i64>,
     output_tokens: Option<i64>,
+    reasoning_tokens: Option<i64>,
     /// Their holds, summed.
     credits: u128,
     /// The output counted against the model's declared limit: for each
     /// request, the ceiling it stopped at or the completion it reported,
     /// whichever is larger.
     generated: u64,
+}
+
+/// The tokens one request reported (`usage`).
+struct RoundTokens {
+    input: Option<i64>,
+    output: Option<i64>,
+    reasoning: Option<i64>,
+}
+
+/// `usage.completion_tokens_details.reasoning_tokens`, where reported.
+fn reported_reasoning_tokens(usage: &serde_json::Value) -> Option<i64> {
+    usage
+        .get("completion_tokens_details")?
+        .get("reasoning_tokens")?
+        .as_i64()
 }
 
 /// Two optional token counts summed: `None` only when neither is known.
@@ -19438,15 +19479,15 @@ impl TurnPrep {
     async fn carry_answer(
         &mut self,
         exchange: Exchange,
-        input_tokens: Option<i64>,
-        output_tokens: Option<i64>,
+        tokens: RoundTokens,
         reasoning: String,
         content: String,
     ) -> Result<(), AppError> {
-        let generated = self.request_generated(output_tokens);
+        let generated = self.request_generated(tokens.output);
         self.answer.request_ids.extend(exchange.record_id);
-        self.answer.input_tokens = sum_tokens(self.answer.input_tokens, input_tokens);
-        self.answer.output_tokens = sum_tokens(self.answer.output_tokens, output_tokens);
+        self.answer.input_tokens = sum_tokens(self.answer.input_tokens, tokens.input);
+        self.answer.output_tokens = sum_tokens(self.answer.output_tokens, tokens.output);
+        self.answer.reasoning_tokens = sum_tokens(self.answer.reasoning_tokens, tokens.reasoning);
         self.answer.credits += self.charge_credits;
         self.answer.generated = self.answer.generated.saturating_add(generated);
         let field = if content.is_empty() {

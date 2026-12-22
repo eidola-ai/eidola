@@ -62,7 +62,7 @@ use super::{
 use crate::args::ToolSchemas;
 use crate::json;
 use crate::pysem::{is_py_space, py_strip};
-use crate::reasoning::ReasoningDelta;
+use crate::reasoning::{ReasoningDelta, ReasoningExtent};
 use crate::tool_call::{CallIdSource, ParsedToolCalls, ToolCall, ToolCallDelta, partial_suffix};
 
 /// The longest suffix of `text` that may yet become the opening of a calls
@@ -88,6 +88,10 @@ pub struct ReasoningSplitter {
     in_reasoning: bool,
     held: String,
     tools_enabled: bool,
+    /// Bytes fed in.
+    fed: usize,
+    /// Past the reasoning, where in the text fed it ended.
+    ended: usize,
 }
 
 impl ReasoningSplitter {
@@ -97,11 +101,23 @@ impl ReasoningSplitter {
             in_reasoning: thinking,
             held: String::new(),
             tools_enabled: true,
+            fed: 0,
+            ended: 0,
         }
     }
 
     pub fn in_reasoning(&self) -> bool {
         self.in_reasoning
+    }
+
+    /// How far into the text fed the reasoning reaches (a calls block that
+    /// ends it, with the blank line before it, is not reasoning).
+    pub fn extent(&self) -> ReasoningExtent {
+        if self.in_reasoning {
+            ReasoningExtent::AtLeast(self.fed - self.held.len())
+        } else {
+            ReasoningExtent::Ended(self.ended)
+        }
     }
 
     /// Allow a tool opening to recover a missing think end only when the
@@ -113,6 +129,7 @@ impl ReasoningSplitter {
 
     pub fn push(&mut self, text: &str) -> ReasoningDelta {
         let mut out = ReasoningDelta::default();
+        self.fed += text.len();
         if !self.in_reasoning {
             out.content.push_str(text);
             return out;
@@ -122,6 +139,7 @@ impl ReasoningSplitter {
             Some((reasoning_end, content_start)) => {
                 out.reasoning.push_str(&self.held[..reasoning_end]);
                 out.content.push_str(&self.held[content_start..]);
+                self.ended = self.fed - self.held.len() + content_start;
                 self.held.clear();
                 self.in_reasoning = false;
             }
