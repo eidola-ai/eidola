@@ -4369,6 +4369,7 @@ mod tests {
             source_url: None,
             status,
             last_error: None,
+            failure: None,
             on_disk: true,
             spec: Some(eidola_app_core::LocalModelSpec {
                 source: eidola_app_core::LocalModelSource::Store,
@@ -4388,6 +4389,7 @@ mod tests {
         LocalModelInfo {
             size_bytes: None,
             last_error: last_error.map(str::to_string),
+            failure: None,
             on_disk: false,
             spec: None,
             path: None,

@@ -374,6 +374,13 @@ impl BackendsSettingsView {
             .clone()
     }
 
+    /// [`Self::row_focus`] for a key that a verb itself tracks. gpui takes a
+    /// tracked handle's own word on whether Tab stops at it, whatever the
+    /// element it is on asks for.
+    fn verb_focus(&self, key: &str, cx: &App) -> FocusHandle {
+        self.row_focus(key, cx).tab_index(0).tab_stop(true)
+    }
+
     /// Test seam: the handle a model row tracks, once it has painted.
     #[doc(hidden)]
     pub fn model_row_focus_for_test(&self, id: &str) -> Option<FocusHandle> {
@@ -842,7 +849,7 @@ impl BackendsSettingsView {
                 out.push(
                     div()
                         .w_full()
-                        .track_focus(&self.row_focus(REGISTRY_RETRY_KEY, cx))
+                        .track_focus(&self.row_focus(REGISTRY_RETRY_KEY, cx).tab_stop(false))
                         .child(crate::participants::load_error_panel(
                             "settings/backends/retry",
                             msg::backends_load_failed(cx),
@@ -893,7 +900,7 @@ impl BackendsSettingsView {
             out.push(
                 div()
                     .id("backends-stale")
-                    .track_focus(&self.row_focus(REGISTRY_RETRY_KEY, cx))
+                    .track_focus(&self.verb_focus(REGISTRY_RETRY_KEY, cx))
                     .probe(
                         "settings/backends/stale",
                         gpui::Role::Button,
@@ -912,7 +919,7 @@ impl BackendsSettingsView {
         out.push(
             div()
                 .id("backends-add")
-                .track_focus(&self.row_focus(ADD_VERB_KEY, cx))
+                .track_focus(&self.verb_focus(ADD_VERB_KEY, cx))
                 .probe(
                     "settings/backends/add",
                     gpui::Role::Button,
@@ -950,7 +957,7 @@ impl BackendsSettingsView {
         let id = backend.id.clone();
         h_flex()
             .id(SharedString::from(format!("backend-row-{}", backend.id)))
-            .track_focus(&self.row_focus(&list_row_key(&backend.id), cx))
+            .track_focus(&self.verb_focus(&list_row_key(&backend.id), cx))
             .probe_value(
                 format!("settings/backends/row/{}", backend.id),
                 gpui::Role::Button,

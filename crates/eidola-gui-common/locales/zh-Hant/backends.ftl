@@ -163,6 +163,20 @@ backends-local-refused-changed = 檔案現在是 { $found }，而不是已接受
 backends-local-refused-missing = { $path } 處已經沒有檔案了。
 backends-local-refused-not-added = { $model } 不是這裡已加入的模型。
 
+backends-local-failure-download = 無法下載模型。
+backends-local-failure-status = 無法下載模型：伺服器回應了 HTTP { $code }。
+backends-local-failure-interrupted = 下載中途中斷了。
+backends-local-failure-stalled = 下載已停止：{ $seconds } 秒內沒有收到任何資料。
+backends-local-failure-save = 無法儲存下載的檔案。
+backends-local-failure-name-taken = 下載期間，模型資料夾中出現了另一個名為 { $file } 的檔案。該檔案保持原樣，下載已放棄。
+backends-local-failure-not-added = 模型已下載，但無法加入。
+backends-local-failure-start = 無法啟動引擎。
+backends-local-failure-exited-loading = 引擎在載入模型時停止了。
+backends-local-failure-timeout = 引擎在 { $seconds } 秒後仍未就緒，因此已被停止。
+backends-local-failure-exited = 引擎意外停止了。
+backends-local-failure-unguarded = 引擎沒有要求金鑰就作出了回應，這台電腦上的其他帳戶可能會使用它，因此已被停止。
+backends-local-failure-key = 引擎拒絕了啟動時使用的金鑰，因此已被停止。
+
 ## 偵測
 
 backends-local-detected = 在這台電腦上

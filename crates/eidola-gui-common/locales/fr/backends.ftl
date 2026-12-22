@@ -171,6 +171,28 @@ backends-local-refused-changed = Le fichier contient désormais { $found }, et n
 backends-local-refused-missing = Il n'y a plus rien à l'emplacement { $path }.
 backends-local-refused-not-added = { $model } ne fait pas partie des modèles ajoutés ici.
 
+backends-local-failure-download = Impossible de télécharger le modèle.
+backends-local-failure-status = Impossible de télécharger le modèle : le serveur a répondu HTTP { $code }.
+backends-local-failure-interrupted = Le téléchargement a été coupé en cours de route.
+backends-local-failure-stalled =
+    Le téléchargement a été arrêté : rien n'est arrivé pendant { $seconds ->
+        [one] { $seconds } seconde
+       *[other] { $seconds } secondes
+    }.
+backends-local-failure-save = Impossible d'enregistrer le téléchargement.
+backends-local-failure-name-taken = Un autre fichier nommé { $file } est apparu dans le dossier des modèles pendant le téléchargement. Il a été laissé tel quel et le téléchargement a été abandonné.
+backends-local-failure-not-added = Le modèle a été téléchargé, mais n'a pas pu être ajouté.
+backends-local-failure-start = Impossible de démarrer le moteur.
+backends-local-failure-exited-loading = Le moteur s'est arrêté pendant le chargement du modèle.
+backends-local-failure-timeout =
+    Le moteur n'était toujours pas prêt après { $seconds ->
+        [one] { $seconds } seconde
+       *[other] { $seconds } secondes
+    } : il a été arrêté.
+backends-local-failure-exited = Le moteur s'est arrêté de façon inattendue.
+backends-local-failure-unguarded = Le moteur a répondu sans demander sa clé : d'autres comptes de cet ordinateur auraient pu l'utiliser. Il a été arrêté.
+backends-local-failure-key = Le moteur a refusé la clé avec laquelle il a été démarré : il a été arrêté.
+
 ## Détection
 
 backends-local-detected = Sur cet ordinateur

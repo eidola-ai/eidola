@@ -479,6 +479,7 @@ mod tests {
             source_url: None,
             status,
             last_error: None,
+            failure: None,
             on_disk: true,
             spec: None,
             origin: eidola_app_core::LocalModelOrigin::Managed,

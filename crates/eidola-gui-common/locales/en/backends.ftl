@@ -226,6 +226,33 @@ backends-local-refused-missing = Nothing is at { $path } any more.
 # TRANSLATORS: $model is the model's id. Leave it as is.
 backends-local-refused-not-added = { $model } isn't one of the models added here.
 
+# A model's last download or load failed, on its row. What the system, the
+# server or the engine said follows in quotation marks (error-with-detail).
+# TRANSLATORS: $code is an HTTP status, such as 404. $seconds is a count.
+# $file is a file name: leave it as is. The "engine" is the program that runs
+# models on this computer.
+backends-local-failure-download = The model couldn't be downloaded.
+backends-local-failure-status = The model couldn't be downloaded: the server answered HTTP { $code }.
+backends-local-failure-interrupted = The download was cut off partway.
+backends-local-failure-stalled =
+    The download was stopped: nothing arrived for { $seconds ->
+        [one] 1 second
+       *[other] { $seconds } seconds
+    }.
+backends-local-failure-save = The download couldn't be saved.
+backends-local-failure-name-taken = Another file named { $file } appeared in the models folder during the download. It was left as it is, and the download was dropped.
+backends-local-failure-not-added = The model was downloaded but couldn't be added.
+backends-local-failure-start = The engine couldn't start.
+backends-local-failure-exited-loading = The engine stopped while loading the model.
+backends-local-failure-timeout =
+    The engine still wasn't ready after { $seconds ->
+        [one] 1 second
+       *[other] { $seconds } seconds
+    }, so it was stopped.
+backends-local-failure-exited = The engine stopped unexpectedly.
+backends-local-failure-unguarded = The engine answered without asking for its key, so other accounts on this computer could have used it. It was stopped.
+backends-local-failure-key = The engine refused the key it was started with, so it was stopped.
+
 ## Detection
 
 backends-local-detected = On this computer
