@@ -5,7 +5,7 @@
 //!   `tests/bus.rs` was asserted-by-inspection only. Each typed-failure test
 //!   here asserts BOTH the returned error AND the emitted `Change`s, turning a
 //!   table row into an executed test.
-//! * **Auto-provisioning** — `ensure_spend_inputs` had only a
+//! * **Auto-provisioning** — `look_for_inputs` had only a
 //!   pure-decision unit test; `auto_provisioning_*` here drives the empty-wallet
 //!   + funded-account path all the way through a successful chat.
 //!
@@ -15234,9 +15234,8 @@ fn a_stalled_issuance_gives_up_at_its_deadline() {
 }
 
 /// Waiting for the issuance gate is bounded: a turn that needs a just-in-time
-/// conversion while another issuance holds the gate — and it waits with
-/// `spend_gate` held, so every later paid turn would wait behind it — gives up
-/// with a typed timeout instead of waiting for that issuance's server.
+/// conversion while another issuance holds the gate gives up with a typed
+/// timeout instead of waiting for that issuance's server.
 #[test]
 fn a_turn_waiting_on_a_stalled_issuance_times_out() {
     run(|| {
@@ -15732,6 +15731,541 @@ fn a_pending_issuance_does_not_stop_a_request_waiting_for_a_refund() {
         assert_eq!(mock.chat_hits(), 2);
         assert_eq!(mock.issuance_requests(), requests, "nothing was converted");
     });
+}
+
+/// How many requests are waiting outside the spend gate now.
+fn waiting_now(core: &AppCore) -> u64 {
+    core.runtime()
+        .block_on(core.wallet_funding_timings("eidola"))
+        .expect("funding timings")
+        .waiting_now
+}
+
+/// Poll `done` until it holds, failing the test after 20 s.
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Which of `prompts` each completion request carried, in arrival order.
+fn upstream_order(mock: &MockServer, prompts: &[&str]) -> Vec<String> {
+    mock.chat_bodies()
+        .iter()
+        .map(|body| {
+            let text = body.to_string();
+            prompts
+                .iter()
+                .find(|p| text.contains(*p))
+                .map_or_else(|| "?".to_string(), |p| (*p).to_string())
+        })
+        .collect()
+}
+
+fn assert_no_input_presented_twice(mock: &MockServer) {
+    let nullifiers: Vec<String> = mock.chat_nullifiers().into_iter().flatten().collect();
+    let distinct: std::collections::HashSet<&String> = nullifiers.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        nullifiers.len(),
+        "an input was presented twice"
+    );
+}
+
+/// **A request the wallet can pay is not queued behind one waiting for a
+/// refund.** The wallet's one large credential is in flight, and a long
+/// request no other credential can pay waits for its refund (nothing can be
+/// converted: the account is empty). A short request arriving meanwhile is
+/// paid at once by a small credential the long one cannot use: the waiting
+/// request does not hold the spend gate while it waits.
+#[test]
+fn a_request_the_wallet_can_pay_is_not_queued_behind_one_waiting_for_a_refund() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            balance: 0,
+            chat_delay_ms: 1_500,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let allocate = |credits: i64| {
+            core.runtime()
+                .block_on(core.account_allocate("eidola", credits))
+                .expect("an allocation");
+        };
+        allocate(DEFAULT_ALLOCATION_CREDITS);
+        let long_prompt = format!("zq-long {}", "lorem ipsum ".repeat(4_000));
+        let first_done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let result =
+                    core.runtime()
+                        .block_on(core.chat("zq-short".into(), MODEL.into(), None));
+                first_done.store(true, std::sync::atomic::Ordering::SeqCst);
+                result
+            });
+            until("the first turn reaches the upstream", || {
+                mock.chat_hits() == 1
+            });
+            // A credential that pays exactly a short turn's hold.
+            let short_hold = mock.chat_charges()[0].expect("a hold") as i64;
+            allocate(short_hold);
+            let long = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat(long_prompt.clone(), MODEL.into(), None))
+            });
+            until("the long turn waits", || waiting_now(&core) == 1);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            let short = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat("zq-short".into(), MODEL.into(), None))
+            });
+            until("a second request reaches the upstream", || {
+                mock.chat_hits() == 2
+            });
+            assert!(
+                !first_done.load(std::sync::atomic::Ordering::SeqCst),
+                "the short turn waited for the refund the long one waits for"
+            );
+            assert_eq!(
+                upstream_order(&mock, &["zq-short", "zq-long"]),
+                ["zq-short", "zq-short"]
+            );
+            short.join().unwrap().expect("the short turn");
+            first.join().unwrap().expect("the first turn");
+            long.join()
+                .unwrap()
+                .expect("the long turn, paid by the refund");
+        });
+        let holds: Vec<i64> = mock
+            .chat_charges()
+            .into_iter()
+            .map(|c| c.expect("a hold") as i64)
+            .collect();
+        assert!(holds[2] > holds[1], "the long turn's hold is the larger");
+        assert_no_input_presented_twice(&mock);
+        assert!(spending_credentials(&core).is_empty());
+    });
+}
+
+/// **A wallet change pays the waiter it can pay, while an older one still
+/// waits.** The wallet's one large credential is in flight and nothing can be
+/// converted. A long request waits for its refund, and behind it a short
+/// one. A small credential landing meanwhile cannot pay the long request,
+/// which looks first, but wakes the short one, which it pays at once —
+/// before the refund either was waiting for.
+#[test]
+fn a_wallet_change_pays_the_waiter_it_can_while_an_older_one_waits() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            balance: 0,
+            chat_delay_ms: 2_000,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let allocate = |credits: i64| {
+            core.runtime()
+                .block_on(core.account_allocate("eidola", credits))
+                .expect("an allocation");
+        };
+        allocate(DEFAULT_ALLOCATION_CREDITS);
+        let long_prompt = format!("zq-long {}", "lorem ipsum ".repeat(4_000));
+        let first_done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let result =
+                    core.runtime()
+                        .block_on(core.chat("zq-short".into(), MODEL.into(), None));
+                first_done.store(true, std::sync::atomic::Ordering::SeqCst);
+                result
+            });
+            until("the first turn reaches the upstream", || {
+                mock.chat_hits() == 1
+            });
+            let short_hold = mock.chat_charges()[0].expect("a hold") as i64;
+            let long = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat(long_prompt.clone(), MODEL.into(), None))
+            });
+            until("the long turn waits", || waiting_now(&core) == 1);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let short = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat("zq-short".into(), MODEL.into(), None))
+            });
+            until("both wait", || waiting_now(&core) == 2);
+            allocate(short_hold);
+            until("a second request reaches the upstream", || {
+                mock.chat_hits() == 2
+            });
+            assert!(
+                !first_done.load(std::sync::atomic::Ordering::SeqCst),
+                "the short turn was paid only once the refund came back"
+            );
+            assert_eq!(
+                upstream_order(&mock, &["zq-short", "zq-long"]),
+                ["zq-short", "zq-short"]
+            );
+            short.join().unwrap().expect("the short turn");
+            first.join().unwrap().expect("the first turn");
+            long.join()
+                .unwrap()
+                .expect("the long turn, paid by the refund");
+        });
+        assert_no_input_presented_twice(&mock);
+        assert!(spending_credentials(&core).is_empty());
+    });
+}
+
+/// **Two requests waiting for one refund: the older is paid by it.** The
+/// wallet's one credential is in flight and nothing can be converted. Two
+/// requests wait, one after the other; the refund's successor pays the one
+/// that arrived first, and the other then waits for that one's refund.
+#[test]
+fn two_requests_waiting_for_one_refund_are_paid_in_arrival_order() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            balance: 0,
+            chat_delay_ms: 1_200,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.runtime()
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect("the wallet's one credential");
+        let chat = |prompt: &str| {
+            core.runtime()
+                .block_on(core.chat(prompt.into(), MODEL.into(), None))
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| chat("zq-turn-one"));
+            until("the first turn reaches the upstream", || {
+                mock.chat_hits() == 1
+            });
+            let second = scope.spawn(|| chat("zq-turn-two"));
+            until("the second turn waits", || waiting_now(&core) == 1);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let third = scope.spawn(|| chat("zq-turn-three"));
+            until("both wait", || waiting_now(&core) == 2);
+            first.join().unwrap().expect("the first turn");
+            second.join().unwrap().expect("the second turn");
+            third.join().unwrap().expect("the third turn");
+        });
+        assert_eq!(
+            upstream_order(&mock, &["zq-turn-one", "zq-turn-two", "zq-turn-three"]),
+            ["zq-turn-one", "zq-turn-two", "zq-turn-three"]
+        );
+        assert_no_input_presented_twice(&mock);
+        assert_eq!(mock.issuance_requests(), 1, "nothing was converted");
+        assert!(spending_credentials(&core).is_empty());
+    });
+}
+
+/// **A request given up while it waits leaves nothing behind**: no place in
+/// line, no input taken, nobody held back. It waits behind an older request
+/// for a refund, is given up, and the older one and the next request are
+/// paid by the refunds it was waiting for. Its wait still counts in the
+/// timings, though it never came back in.
+#[test]
+fn a_request_given_up_while_waiting_leaves_nothing_behind() {
+    run(|| {
+        let (mock, core, _dir) = setup(MockConfig {
+            balance: 0,
+            chat_delay_ms: 1_200,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        core.runtime()
+            .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+            .expect("the wallet's one credential");
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat("zq-turn-one".into(), MODEL.into(), None))
+            });
+            until("the first turn reaches the upstream", || {
+                mock.chat_hits() == 1
+            });
+            let hold = mock.chat_charges()[0].expect("a hold");
+            let older = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat("zq-turn-older".into(), MODEL.into(), None))
+            });
+            until("the older turn waits", || waiting_now(&core) == 1);
+            let given_up = core.runtime().block_on(core.test_hold_within(
+                "eidola",
+                hold,
+                std::time::Duration::from_millis(400),
+            ));
+            assert!(
+                given_up.is_none(),
+                "it waited, and was given up: {given_up:?}"
+            );
+            assert_eq!(waiting_now(&core), 1, "only the older one waits");
+            let waited = core
+                .runtime()
+                .block_on(core.wallet_funding_timings("eidola"))
+                .expect("funding timings")
+                .waiting;
+            assert_eq!(waited.count, 1, "{waited:?}");
+            assert!(waited.max_ms >= 300, "{waited:?}");
+            older
+                .join()
+                .unwrap()
+                .expect("the older turn, paid by the first's refund");
+            let next = core.runtime().block_on(async {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(15),
+                    core.chat("zq-turn-next".into(), MODEL.into(), None),
+                )
+                .await
+            });
+            next.expect("nothing held the next request back")
+                .expect("the next turn, paid by the refund");
+            first.join().unwrap().expect("the first turn");
+        });
+        // Nor is anyone held back on the account side: a hold just past what
+        // the wallet holds reaches the account, and is told it cannot be paid.
+        let over = active_balances(&core)
+            .into_iter()
+            .max()
+            .expect("a credential") as u128
+            + 1;
+        let verdict = core.runtime().block_on(core.test_hold_within(
+            "eidola",
+            over,
+            std::time::Duration::from_secs(10),
+        ));
+        assert!(
+            matches!(verdict, Some(Err(AppError::InsufficientBalance { .. }))),
+            "got {verdict:?}"
+        );
+        assert_eq!(mock.chat_hits(), 3);
+        assert_no_input_presented_twice(&mock);
+        assert!(spending_credentials(&core).is_empty());
+    });
+}
+
+/// **A conversion pending across a restart still converts nothing**, and a
+/// request that a refund in flight can pay still waits for it. The new
+/// process knows the pending conversion's age from the profile alone.
+#[test]
+fn after_a_restart_a_pending_conversion_still_blocks_conversion_not_payment() {
+    run(|| {
+        // The upstream runs on a runtime of its own so it outlives the core.
+        let mock_rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("mock runtime");
+        let config = MockConfig {
+            chat_delay_ms: 1_000,
+            ..MockConfig::default()
+        };
+        let mock = mock_rt.block_on(chat_harness::start(config.clone()));
+        let (_unused, core, dir) = setup(config);
+        core.runtime()
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
+            .expect("point at the lasting upstream");
+        with_account(&core);
+        let allocate = |core: &AppCore| {
+            core.runtime()
+                .block_on(core.account_allocate("eidola", DEFAULT_ALLOCATION_CREDITS))
+        };
+        allocate(&core).expect("the wallet's one credential");
+        mock.issuance_knobs().lose_next(1);
+        allocate(&core).expect_err("lost");
+        drop(core);
+
+        let core = chat_harness::reopen_core(&dir, &mock.base_url);
+        let timings = core
+            .runtime()
+            .block_on(core.wallet_funding_timings("eidola"))
+            .expect("timings");
+        assert!(
+            timings.oldest_pending_issuance_ms.is_some(),
+            "the pending conversion is seen after the restart: {timings:?}"
+        );
+        assert_eq!(timings.waiting_now, 0);
+        let requests = mock.issuance_requests();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat("zq-turn-one".into(), MODEL.into(), None))
+            });
+            until("the first turn reaches the upstream", || {
+                mock.chat_hits() == 1
+            });
+            core.runtime()
+                .block_on(core.chat("zq-turn-two".into(), MODEL.into(), None))
+                .expect("paid by the first turn's refund");
+            first.join().unwrap().expect("the first turn");
+        });
+        assert_eq!(mock.chat_hits(), 2);
+        assert_eq!(
+            mock.issuance_requests(),
+            requests,
+            "nothing was converted or asked for again"
+        );
+        let timings = core
+            .runtime()
+            .block_on(core.wallet_funding_timings("eidola"))
+            .expect("timings");
+        assert_eq!(timings.waiting.count, 1, "{timings:?}");
+        assert_eq!(timings.queued.count, 2, "{timings:?}");
+        assert_eq!(timings.proof.count, 2, "{timings:?}");
+    });
+}
+
+/// **A wallet change never moves the account side of a wait.** A request
+/// waiting for a refund, with nothing convertible, reads the account balance
+/// one poll interval after each of its looks ends, as it did when it held the
+/// gate throughout its wait. Wallet changes during the wait (credentials
+/// landing, many while each slow read is out) wake it, and bring no balance
+/// read forward; nor does a younger request waiting behind it read the
+/// balance until it is paid. Each read starts a whole read and a poll
+/// interval after the one before, but for the one where the younger request
+/// takes the account side over from the older as it is paid: that follows at
+/// once, as it followed the older one's release of the gate.
+#[test]
+fn wallet_changes_never_move_the_account_reads_of_a_wait() {
+    run(|| {
+        let read_takes = std::time::Duration::from_millis(300);
+        let (mock, core, _dir) = setup(MockConfig {
+            balance: 1,
+            balances_delay: read_takes,
+            chat_delay_ms: 3_000,
+            ..MockConfig::default()
+        });
+        with_account(&core);
+        let allocate = |credits: i64| {
+            core.runtime()
+                .block_on(core.account_allocate("eidola", credits))
+                .expect("an allocation")
+        };
+        allocate(DEFAULT_ALLOCATION_CREDITS);
+        let reads_before = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat("zq-turn-one".into(), MODEL.into(), None))
+            });
+            until("the first turn reaches the upstream", || {
+                mock.chat_hits() == 1
+            });
+            let reads_before = mock.balance_reads().len();
+            let second = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat("zq-turn-two".into(), MODEL.into(), None))
+            });
+            until("the second turn waits", || waiting_now(&core) == 1);
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let third = scope.spawn(|| {
+                core.runtime()
+                    .block_on(core.chat("zq-turn-three".into(), MODEL.into(), None))
+            });
+            until("both wait", || waiting_now(&core) == 2);
+            // Credentials too small to pay either land while they wait.
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                allocate(1);
+            }
+            first.join().unwrap().expect("the first turn");
+            second
+                .join()
+                .unwrap()
+                .expect("paid by the first turn's refund");
+            third
+                .join()
+                .unwrap()
+                .expect("paid by the second turn's refund");
+            reads_before
+        });
+        let reads = &mock.balance_reads()[reads_before..];
+        assert!(
+            reads.len() >= 3,
+            "the wait read the balance {} times",
+            reads.len()
+        );
+        let floor = read_takes + std::time::Duration::from_millis(90);
+        let gaps: Vec<std::time::Duration> = reads.windows(2).map(|r| r[1] - r[0]).collect();
+        assert!(
+            gaps.iter()
+                .all(|gap| *gap >= read_takes - std::time::Duration::from_millis(20)),
+            "two balance reads at once: {gaps:?}"
+        );
+        assert!(
+            gaps.iter().filter(|gap| **gap < floor).count() <= 1,
+            "a wallet change brought a balance read forward: {gaps:?}"
+        );
+    });
+}
+
+/// **No input is ever chosen twice**, however many requests contend for a
+/// wallet at once: requests paid at once, requests waiting outside the gate
+/// for refunds and coming back, and requests converting. Across several
+/// wallets and accounts, every request presented inputs no other request
+/// presented, each either paid or refused with a funding error, and nothing
+/// is left in flight.
+#[test]
+fn concurrent_requests_never_choose_one_input_twice() {
+    for (seed, balance) in [(1u64, 0), (2, 0), (3, 5_000_000), (4, 0)] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                balance,
+                chat_delay_ms: 120,
+                ..MockConfig::default()
+            });
+            with_account(&core);
+            // A small deterministic generator: the wallet's credentials,
+            // in a different mix each run.
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let sizes = [1_000, 30_000, 120_000, 400_000, DEFAULT_ALLOCATION_CREDITS];
+            for _ in 0..4 {
+                let credits = sizes[(next() % sizes.len() as u64) as usize];
+                core.runtime()
+                    .block_on(core.account_allocate("eidola", credits))
+                    .expect("an allocation");
+            }
+            let prompts: Vec<String> = (0..10)
+                .map(|i| format!("request {i} {}", "word ".repeat((next() % 400) as usize)))
+                .collect();
+            let results: Vec<Result<_, AppError>> = std::thread::scope(|scope| {
+                let turns: Vec<_> = prompts
+                    .iter()
+                    .map(|prompt| {
+                        let core = &core;
+                        scope.spawn(move || {
+                            core.runtime()
+                                .block_on(core.chat(prompt.clone(), MODEL.into(), None))
+                        })
+                    })
+                    .collect();
+                turns.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            for result in &results {
+                match result {
+                    Ok(_)
+                    | Err(AppError::InsufficientBalance { .. })
+                    | Err(AppError::ProvisioningTimeout { .. }) => {}
+                    Err(e) => panic!("seed {seed}: {e:?}"),
+                }
+            }
+            assert!(
+                results.iter().any(Result::is_ok),
+                "seed {seed}: nothing was paid"
+            );
+            assert_no_input_presented_twice(&mock);
+            assert_eq!(mock.hold_mismatches(), 0);
+            assert!(spending_credentials(&core).is_empty(), "seed {seed}");
+            assert_eq!(waiting_now(&core), 0);
+        });
+    }
 }
 
 /// The explicit door follows the same rule: repeated after a lost answer, it

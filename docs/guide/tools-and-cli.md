@@ -134,6 +134,7 @@ eidola account prices                 # List available plans and top-ups
 eidola account checkout <price-id>    # Open Stripe checkout to add credits
 eidola wallet credentials list        # Inspect buffered anonymous tokens
 eidola wallet credentials recover     # Recover any stranded refunds
+eidola wallet timings                 # How long requests waited for tokens (kept in memory since the app started)
 ```
 
 **Manage backends (including offline mode):**

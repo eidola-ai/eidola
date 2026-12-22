@@ -1518,6 +1518,11 @@ impl MockServer {
         self.issuer.signature_requests.load(Ordering::SeqCst)
     }
     /// `GET /v1/accounts` requests the gateway received.
+    /// When each account balance read arrived, in order.
+    pub fn balance_reads(&self) -> Vec<std::time::Instant> {
+        self.issuer.balance_reads.lock().unwrap().clone()
+    }
+
     pub fn account_service_lookups(&self) -> u64 {
         self.issuer.account_service_lookups.load(Ordering::SeqCst)
     }
@@ -2031,6 +2036,8 @@ struct Issuer {
     signature_requests: AtomicU64,
     /// Every `GET /v1/accounts` received.
     account_service_lookups: AtomicU64,
+    /// When each `GET /v1/account/balances` arrived.
+    balance_reads: std::sync::Mutex<Vec<std::time::Instant>>,
     /// Answer `GET /v1/accounts` `503`, as a gateway with no account service.
     account_service_down: std::sync::atomic::AtomicBool,
     /// The account service `GET /v1/accounts` names.
@@ -2126,6 +2133,7 @@ impl Issuer {
             authorizations: std::sync::Mutex::new(std::collections::HashMap::new()),
             signature_requests: AtomicU64::new(0),
             account_service_lookups: AtomicU64::new(0),
+            balance_reads: std::sync::Mutex::default(),
             account_service_down: std::sync::atomic::AtomicBool::new(false),
             advertised_account_service: std::sync::Mutex::new(String::new()),
             account_service_requests: AtomicU64::new(0),
@@ -2721,6 +2729,11 @@ async fn handle_conn(
             write_json(&mut stream, 200, &keys_body(&issuer, &config)).await?;
         }
         ("GET", "/v1/account/balances") => {
+            issuer
+                .balance_reads
+                .lock()
+                .unwrap()
+                .push(std::time::Instant::now());
             tokio::time::sleep(config.balances_delay).await;
             if config.balances_refused {
                 return write_json(&mut stream, 401, &error_body("unknown account")).await;

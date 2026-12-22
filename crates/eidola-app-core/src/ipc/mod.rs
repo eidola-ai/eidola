@@ -305,6 +305,10 @@ pub enum Call {
     WalletRecover {
         backend: Option<String>,
     },
+    /// `AppCore::wallet_funding_timings`.
+    WalletTimings {
+        backend: Option<String>,
+    },
     /// `AppCore::list_backends`.
     BackendList,
     /// `AppCore::set_backend_enabled`.
@@ -465,6 +469,7 @@ pub const VERBS: &[&str] = &[
     "wallet.spending",
     "wallet.lifecycle",
     "wallet.recover",
+    "wallet.timings",
     "backend.list",
     "backend.set_enabled",
     "backend.set_transport",
@@ -665,6 +670,7 @@ impl Call {
             Call::WalletSpending { .. } => "wallet.spending",
             Call::WalletLifecycle { .. } => "wallet.lifecycle",
             Call::WalletRecover { .. } => "wallet.recover",
+            Call::WalletTimings { .. } => "wallet.timings",
             Call::BackendList => "backend.list",
             Call::BackendSetEnabled { .. } => "backend.set_enabled",
             Call::BackendSetTransport { .. } => "backend.set_transport",
@@ -710,7 +716,8 @@ impl Call {
             | Call::WalletCredentials { backend }
             | Call::WalletSpending { backend }
             | Call::WalletLifecycle { backend }
-            | Call::WalletRecover { backend } => serde_json::to_value(AccountBackendParams {
+            | Call::WalletRecover { backend }
+            | Call::WalletTimings { backend } => serde_json::to_value(AccountBackendParams {
                 backend: backend.clone(),
             })
             .unwrap_or_else(|_| serde_json::json!({})),
@@ -870,7 +877,8 @@ impl Call {
             | "wallet.credentials"
             | "wallet.spending"
             | "wallet.lifecycle"
-            | "wallet.recover" => {
+            | "wallet.recover"
+            | "wallet.timings" => {
                 // An object or nothing, as for a verb with no parameters;
                 // then the one field these verbs read.
                 none(verb, params)?;
@@ -883,6 +891,7 @@ impl Call {
                     "wallet.credentials" => Call::WalletCredentials { backend },
                     "wallet.spending" => Call::WalletSpending { backend },
                     "wallet.lifecycle" => Call::WalletLifecycle { backend },
+                    "wallet.timings" => Call::WalletTimings { backend },
                     _ => Call::WalletRecover { backend },
                 })
             }
@@ -1185,6 +1194,12 @@ pub struct WalletSpendingResult {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WalletLifecycleResult {
     pub credentials: Vec<crate::CredentialLifecycleInfo>,
+}
+
+/// The `end` payload of `wallet.timings`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WalletTimingsResult {
+    pub timings: crate::FundingTimings,
 }
 
 /// The `end` payload of `wallet.recover`.
@@ -2340,6 +2355,7 @@ mod tests {
             "wallet.spending",
             "wallet.lifecycle",
             "wallet.recover",
+            "wallet.timings",
         ] {
             assert!(
                 Call::parse(verb, &serde_json::json!({ "backend": "b", "account": "a" })).is_err(),
@@ -2385,6 +2401,9 @@ mod tests {
             },
             Call::WalletLifecycle { backend: None },
             Call::WalletRecover { backend: None },
+            Call::WalletTimings {
+                backend: Some("gateway-2".into()),
+            },
             Call::BackendList,
             Call::BackendSetEnabled {
                 id: "eidola".into(),

@@ -28,6 +28,7 @@ pub mod router;
 mod rt;
 pub mod search;
 pub mod socks;
+pub mod spend_queue;
 pub mod storage;
 pub mod subspace_driver;
 pub mod subspaces;
@@ -85,6 +86,7 @@ pub use socks::{
     SocksCredentials, SocksEndpoint, SocksFailure, SocksPoolInfo, SocksPreset, SocksProvider,
     SocksProxyInfo,
 };
+pub use spend_queue::{FundingTimings, TimingSummary};
 pub use subspace_driver::{
     ANCHOR_WAIT_GRACE, DelegationEnd, DelegationFailure, MAX_ATTEMPTS_PER_TAIL,
     MAX_CONCURRENT_WALKS, MAX_DELEGATION_TURNS,
@@ -2731,29 +2733,32 @@ struct Inner {
     /// llama.cpp engines). `Arc` so core-owned transfer/supervisor tasks
     /// can hold it beyond the initiating call.
     local: Arc<local_models::LocalRuntime>,
-    /// The wallet-level ACT provisioning queue. Serializes the spend
-    /// credential-acquisition + spend-proof + pending-refund step across
-    /// concurrent turns, so two turns fired at once (multi-participant
-    /// fan-out) can never both grab the same active credential — the first
-    /// flips it to `spending` inside the lock, so the second either finds
-    /// another active credential, auto-allocates fresh from balance (the
-    /// pool), or waits bounded for an in-flight refund. Held only around the
-    /// provisioning step in `prepare_turn`; the HTTP request runs outside it.
-    /// **One per Eidola backend** ([`BackendGates`]): a backend's inputs are
-    /// its own by the schema, so turns at two backends never contend for one,
-    /// and neither waits on the other.
-    spend_gate: BackendGates,
+    /// The wallet-level ACT provisioning queue ([`spend_queue::SpendGate`]).
+    /// Serializes the spend credential-acquisition + spend-proof +
+    /// pending-refund step across concurrent turns, so two turns fired at
+    /// once (multi-participant fan-out) can never both grab the same active
+    /// credential — the first flips it to `spending` inside the gate, so the
+    /// second either finds another active credential, auto-allocates fresh
+    /// from balance (the pool), or leaves the gate to wait, bounded, for an
+    /// in-flight refund. Held only around each look and, for the look that
+    /// pays, the proofs and the flip ([`Inner::acquire_spend`]); waits and
+    /// the HTTP request run outside it. **One per Eidola backend**: a
+    /// backend's inputs are its own by the schema, so turns at two backends
+    /// never contend for one, and neither waits on the other.
+    spend_gate: spend_queue::SpendGates,
     /// Serializes every issuance this process makes — the explicit
     /// `account_allocate`, the just-in-time path inside the provisioning queue,
     /// the ahead-of-need provisioner, and the recovery of lost issuance
     /// responses — so two of them never convert credit for the same need, and
     /// a pending issuance is never retried while this process still has it in
     /// flight. Never held across a spend; the just-in-time path takes it under
-    /// `spend_gate`, nothing takes them in the other order. **One per Eidola
+    /// `spend_gate` only when it is free (never waiting for it there), and
+    /// nothing takes them in the other order. Each release is announced
+    /// ([`spend_queue::IssuanceGates::releases`]). **One per Eidola
     /// backend**: an issuance, its pending record and the account it debits
     /// are one backend's, so two backends' issuances never convert for one
     /// need, and one gateway's slow issuance never holds up another's.
-    issuance_gate: BackendGates,
+    issuance_gate: spend_queue::IssuanceGates,
     /// Serializes recovery of stranded holds
     /// ([`Inner::recover_stranded_spends`]), so two callers never ask for,
     /// and settle, the same hold at once. One per Eidola backend: a hold is
@@ -2771,6 +2776,9 @@ struct Inner {
     /// [`PROVISION_WAIT_TIMEOUT`] in milliseconds — how long anything waits
     /// for [`Inner::issuance_gate`] or an in-flight refund; only a test moves it.
     provision_wait_ms: std::sync::atomic::AtomicU64,
+    /// How requests have been paid at each backend since start
+    /// ([`AppCore::wallet_funding_timings`]); in memory only.
+    funding_diagnostics: spend_queue::FundingDiagnostics,
     /// The holds this process has a request in flight for — see
     /// [`LiveSpends`]. Recovery consults it so it never refunds a credential
     /// that is `spending` because it is *being spent right now*.
@@ -5494,17 +5502,15 @@ impl Inner {
     /// Take [`Inner::issuance_gate`], waiting no later than `deadline`. Every
     /// holder's network requests are bounded ([`ISSUANCE_REQUEST_TIMEOUT`]), so
     /// a wait this long means something is wrong, and the caller is told so
-    /// rather than left waiting — a turn waits here holding `spend_gate`.
+    /// rather than left waiting.
     async fn lock_issuance_gate(
         &self,
         backend: &str,
         deadline: rt::Instant,
-    ) -> Result<tokio::sync::OwnedMutexGuard<()>, AppError> {
+    ) -> Result<spend_queue::IssuanceHold, AppError> {
         rt::timeout_at(deadline, self.issuance_gate.lock(backend))
             .await
-            .map_err(|_| AppError::ProvisioningTimeout {
-                message: "timed out waiting for another credential issuance to finish".into(),
-            })
+            .map_err(|_| issuance_gate_timeout())
     }
 
     /// `backend`'s account balance, read under the issuance deadline.
@@ -5727,6 +5733,7 @@ impl Inner {
             public_key: &key.public_key,
             params: &key.params,
         };
+        let sending = rt::Instant::now();
         let answer = send_issuance(
             client,
             base_url,
@@ -5737,7 +5744,11 @@ impl Inner {
             IssuanceAttempt::First,
         )
         .await;
-        Box::pin(self.settle_issuance(&db_conn, pending, answer, now)).await
+        let settled = Box::pin(self.settle_issuance(&db_conn, pending, answer, now)).await;
+        let took = sending.elapsed();
+        self.funding_diagnostics
+            .record(backend, |t| t.conversion.record(took));
+        settled
     }
 
     /// Act on the server's answer to an issuance request: build and store the
@@ -6015,6 +6026,20 @@ impl Inner {
             .collect())
     }
 
+    async fn wallet_funding_timings(&self, backend: &str) -> Result<FundingTimings, AppError> {
+        let mut timings = self.funding_diagnostics.snapshot(backend);
+        timings.waiting_now = self.spend_gate.waiting(backend);
+        let db_conn = self.db_conn().await?;
+        let now = now_ms();
+        timings.oldest_pending_issuance_ms = db::list_pending_issuances(&db_conn, backend, now)
+            .await?
+            .iter()
+            .map(|row| now.saturating_sub(row.created_at))
+            .max()
+            .map(|age| u64::try_from(age).unwrap_or(0));
+        Ok(timings)
+    }
+
     async fn wallet_spending_credentials(
         &self,
         backend: &str,
@@ -6173,7 +6198,7 @@ impl Inner {
     ///
     /// Who asks, and when: a turn for its own hold as it ends
     /// ([`TurnPrep::try_refund_recovery`]); a request the wallet cannot pay,
-    /// before it converts or fails ([`Inner::ensure_spend_inputs`]); the
+    /// before it converts or fails ([`Inner::look_for_inputs`]); the
     /// long-lived process at random times
     /// ([`AppCore::start_credential_provisioner`]); and the reader, through
     /// [`AppCore::recover_spending_credentials`].
@@ -8943,21 +8968,22 @@ impl Inner {
         })
     }
 
-    /// Choose the credentials that pay for a request whose worst case is
-    /// `charge_credits`, by the input rule ([`choose_inputs`]), provisioning
-    /// one from the account balance when the wallet cannot cover it — the
-    /// pooled body of the **ACT provisioning queue**. Returns each input and
-    /// its share, in presentation order: one credential with the whole hold,
-    /// or a drain (its whole balance) and a fill (the rest).
+    /// One look at the wallet for a request whose worst case is
+    /// `charge_credits`, made holding [`Inner::spend_gate`] — the body of the
+    /// **ACT provisioning queue**. Either it finds the inputs that pay it, in
+    /// presentation order (one credential with the whole hold, or a drain
+    /// with its whole balance and a fill with the rest; [`choose_inputs`]),
+    /// converts account credit to pay it, refuses it, or says what to wait
+    /// for outside the gate before looking again ([`Look`]).
     ///
-    /// **The caller must hold [`Inner::spend_gate`]** across this call *and* the
-    /// spend proofs + `insert_spend_inputs` that follow, so the whole
-    /// acquire→spend→flip-to-`spending` step is atomic per wallet. Two
-    /// concurrent turns therefore never both grab the same active credential:
-    /// the first flips its inputs to `spending` inside the lock; the second,
-    /// entering next, no longer sees them as spendable.
+    /// **The caller holds [`Inner::spend_gate`]** across this look *and*,
+    /// when it pays, the spend proofs and `insert_spend_inputs` that follow,
+    /// so choosing inputs and marking them `spending` is one step: a request
+    /// looking after it no longer sees them as spendable. Nothing waits here:
+    /// every wait happens outside the gate ([`Inner::acquire_spend`]), and a
+    /// request back from one chooses afresh.
     ///
-    /// Resolution order (retried in a bounded loop):
+    /// Resolution order:
     /// 1. The wallet covers the hold, alone or as a drain and a fill → use it.
     /// 2. The hold is past [`largest_payable_hold`] — more than any two of the
     ///    wallet's credentials, held or in flight, or the largest of them
@@ -8965,58 +8991,58 @@ impl Inner {
     ///    [`AppError::HoldExceedsDenomination`] before anything else: no
     ///    recovery, no balance read, no issuance, no credential touched.
     ///    Nothing is ever issued sized to the request.
-    /// 3. Otherwise `need` is what is missing: the whole hold, or the hold
-    ///    less the largest credential's balance, which a new credential
-    ///    filling beside its drain must cover. A stranded hold is asked for
-    ///    first
-    ///    ([`Inner::recover_stranded_spends`], unlinked), and once more
-    ///    during any wait below. No account configured →
+    /// 3. Under [`Funding::MayConvert`], only the oldest request at the
+    ///    backend that has reached this step may act on the account side
+    ///    ([`spend_queue::Place::account_turn`]); a younger one waits for it
+    ///    to finish, or for the wallet to change. The request's deadline
+    ///    ([`Inner::provision_wait`]) starts at its first look past this step
+    ///    (under [`Funding::HeldOnly`], at its first look).
+    /// 4. `need` is what is missing: the whole hold, or the hold less the
+    ///    largest credential's balance, which a new credential filling beside
+    ///    its drain must cover. A stranded hold is asked for first
+    ///    ([`Inner::recover_stranded_spends`], unlinked), and once more in
+    ///    the last quarter of the wait. No account configured →
     ///    [`AppError::NoAccount`] (the UI routes to account creation).
-    /// 4. An issuance of the account's is pending → nothing is converted, and
+    /// 5. An issuance of the account's is pending → nothing is converted, and
     ///    nothing is sent to the account surface: the pending issuance is
     ///    never asked for again from here (that is the provisioner's pass and
-    ///    the explicit doors'), and the request waits as in 5 with nothing
+    ///    the explicit doors'), and the request waits as in 6 with nothing
     ///    convertible; when the wait cannot help,
     ///    [`AppError::ProvisioningTimeout`]. Otherwise, when the amount a
     ///    just-in-time issuance converts ([`auto_allocation_amount`]: the
     ///    denomination, or the whole available balance when less) covers
     ///    `need` → issue exactly that amount and choose again: the new
     ///    credential is the fill, or the whole.
-    /// 5. No issuance covers it but a mid-spend credential could pay, alone
+    /// 6. No issuance covers it but a mid-spend credential could pay, alone
     ///    or as one of two inputs ([`settlement_could_cover`]; a concurrent
-    ///    turn holds usable coverage) → wait bounded for its refund to write
-    ///    a successor, then retry. A mid-spend credential that could not is
-    ///    ignored — a successor is worth at most the original face value, and
-    ///    refunds don't top up balance, so waiting on it is futile.
-    /// 6. Bounded wait elapses with a covering credential still in flight →
+    ///    turn holds usable coverage) → wait for its refund to write a
+    ///    successor, and look in full again [`PROVISION_POLL_INTERVAL`] after
+    ///    this look ends. A mid-spend credential that could not is ignored —
+    ///    a successor is worth at most the original face value, and refunds
+    ///    don't top up balance, so waiting on it is futile.
+    /// 7. The deadline passes with a covering credential still in flight →
     ///    [`AppError::ProvisioningTimeout`]; no covering credential in flight
     ///    (true shortfall) → [`AppError::InsufficientBalance`] *immediately*.
     ///
     /// Under [`Funding::HeldOnly`] (the resend of a refused cached-prefix
-    /// declaration) nothing past the stranded-hold ask of step 3 runs: the
+    /// declaration) nothing past the stranded-hold ask of step 4 runs: the
     /// request waits only for a settlement in flight that could pay it, and
     /// otherwise fails with [`AppError::UncachedRetryUnfunded`] — nothing is
     /// converted and nothing is sent to the account surface. Step 2 applies
     /// to it as to any request, so a hold no later attempt could pay is told
     /// apart from one an attempt that may convert would.
-    async fn ensure_spend_inputs(
+    async fn look_for_inputs(
         &self,
         backend: &str,
         db_conn: &turso::Connection,
         charge_credits: i64,
         funding: Funding,
-    ) -> Result<Vec<(db::SpendableCredential, i64)>, AppError> {
-        let wait = self.provision_wait();
-        let deadline = rt::Instant::now() + wait;
-        // A hold no turn in this process is flying with settles only when
-        // somebody asks for it: once before anything is converted for this
-        // request, and once more while it waits, with the last quarter of
-        // the wait kept for that ask's answer.
-        let last_ask_at = deadline - wait / 4;
-        let mut stranded_asks = 2;
+        place: &spend_queue::Place,
+        wait: &mut FundingWait,
+    ) -> Result<Look, AppError> {
         loop {
             if let Ok(inputs) = chosen_inputs(db_conn, backend, charge_credits).await? {
-                return Ok(inputs);
+                return Ok(Look::Paid(inputs));
             }
 
             // Past what the wallet and one fresh denomination could ever pay:
@@ -9047,11 +9073,19 @@ impl Inner {
                 });
             }
 
-            if stranded_asks == 2 {
-                stranded_asks = 1;
-                if self.recover_stranded_spends_by(backend, deadline).await {
-                    continue;
-                }
+            // Only the oldest request that may convert acts on the account
+            // side, as it would if it held the gate throughout its wait.
+            if funding == Funding::MayConvert && !place.account_turn(&mut wait.account) {
+                return Ok(Look::Wait {
+                    full_at: None,
+                    behind: true,
+                });
+            }
+            let deadline = wait.start(self.provision_wait());
+
+            if wait.stranded_asks == 2 {
+                wait.stranded_asks = 1;
+                return Ok(Look::Recover);
             }
 
             if funding == Funding::HeldOnly {
@@ -9070,11 +9104,13 @@ impl Inner {
                 if settlement_could_cover(&in_flight, &held, charge_credits)
                     && rt::Instant::now() < deadline
                 {
-                    rt::sleep(PROVISION_POLL_INTERVAL).await;
-                    continue;
+                    return Ok(Look::Wait {
+                        full_at: Some(deadline),
+                        behind: false,
+                    });
                 }
                 return match chosen_inputs(db_conn, backend, charge_credits).await? {
-                    Ok(inputs) => Ok(inputs),
+                    Ok(inputs) => Ok(Look::Paid(inputs)),
                     Err(_) => Err(AppError::UncachedRetryUnfunded),
                 };
             }
@@ -9088,12 +9124,16 @@ impl Inner {
             // again once it has it: a background issuance that landed while it
             // waited covers this turn without a second conversion.
             let (convertible, need) = {
-                // Bounded by the queue's own deadline: this wait happens with
-                // `spend_gate` held, so an unbounded one would stall every
-                // paid turn behind it.
-                let _issuing = self.lock_issuance_gate(backend, deadline).await?;
+                // Never waited for under `spend_gate`: a busy gate is waited
+                // for outside, and the request looks again once it is free.
+                let Some(_issuing) = self.issuance_gate.try_lock(backend) else {
+                    if rt::Instant::now() < deadline {
+                        return Ok(Look::IssuanceBusy);
+                    }
+                    return Err(issuance_gate_timeout());
+                };
                 let need = match chosen_inputs(db_conn, backend, charge_credits).await? {
-                    Ok(inputs) => return Ok(inputs),
+                    Ok(inputs) => return Ok(Look::Paid(inputs)),
                     Err(need) => need,
                 };
                 // An issuance still pending may already have been paid for,
@@ -9147,15 +9187,19 @@ impl Inner {
                 ))
                 .collect();
             let recoverable = settlement_could_cover(&in_flight, &held, charge_credits);
-            if recoverable && rt::Instant::now() < deadline {
-                if stranded_asks == 1 && rt::Instant::now() >= last_ask_at {
-                    stranded_asks = 0;
-                    if self.recover_stranded_spends_by(backend, deadline).await {
-                        continue;
-                    }
+            let now = rt::Instant::now();
+            if recoverable && now < deadline {
+                if wait.stranded_asks == 1 && now >= wait.last_ask_at(self.provision_wait()) {
+                    wait.stranded_asks = 0;
+                    return Ok(Look::Recover);
                 }
-                rt::sleep(PROVISION_POLL_INTERVAL).await;
-                continue;
+                // The account side keeps its schedule: the next full look,
+                // and with it any balance read, comes one poll interval after
+                // this one, whatever the wallet does meanwhile.
+                return Ok(Look::Wait {
+                    full_at: Some(now + PROVISION_POLL_INTERVAL),
+                    behind: false,
+                });
             }
 
             // Before any terminal verdict, choose once more. This closes the
@@ -9169,7 +9213,7 @@ impl Inner {
             // though funding just landed. The re-read observes the successor.
             //
             // This makes the terminal verdict *instant-consistent*. We hold
-            // `spend_gate` across this whole function, and the only active →
+            // `spend_gate` across this whole look, and the only active →
             // `spending` flip (`insert_spend_inputs`) is under that same gate,
             // so no credential can enter `spending` while we run: the
             // covering-`spending` set only shrinks (via settlement) from the
@@ -9188,7 +9232,7 @@ impl Inner {
             // the balance read above covers it: then the allocation decision
             // is taken again rather than refused on the stale amount.
             match chosen_inputs(db_conn, backend, charge_credits).await? {
-                Ok(inputs) => return Ok(inputs),
+                Ok(inputs) => return Ok(Look::Paid(inputs)),
                 Err(missing)
                     if missing < need && auto_allocation_amount(available, missing).is_some() =>
                 {
@@ -9216,6 +9260,65 @@ impl Inner {
                 available,
                 required: need,
             });
+        }
+    }
+
+    /// Wait outside [`Inner::spend_gate`] for what a [`Look::Wait`] named:
+    /// until `full_at`, for the account line to move when the request is
+    /// `behind`, or for a wallet change that could help. `seen` is the wallet
+    /// as the request last looked at it, `changes` subscribed before that
+    /// look, so nothing written after it goes unannounced.
+    ///
+    /// A wallet change is one that adds a spendable credential or takes one
+    /// out of flight (a settlement, a recovery, an issuance landing, a hold
+    /// released); a spend starting elsewhere cannot help and is not one.
+    /// Reading whether it helps is a read of the local wallet only.
+    async fn await_funding(
+        &self,
+        backend: &str,
+        db_conn: &turso::Connection,
+        seen: &mut WalletSeen,
+        changes: &mut tokio::sync::broadcast::Receiver<changes::ChangeEvent>,
+        mut line: Option<&mut tokio::sync::watch::Receiver<u64>>,
+        full_at: Option<rt::Instant>,
+    ) -> Result<Woke, AppError> {
+        let ours = Change::Wallet(backend.to_string());
+        let woke = async {
+            loop {
+                let line_moved = async {
+                    match line.as_mut() {
+                        // A closed line is a gate gone; look again.
+                        Some(line) => {
+                            let _ = line.changed().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = line_moved => return Ok(Woke::Line),
+                    event = changes.recv() => match event {
+                        Ok(event) if event.change == ours => {
+                            if seen.changed_to_help(db_conn, backend).await? {
+                                return Ok(Woke::Wallet(rt::Instant::now()));
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            return Ok(Woke::Wallet(rt::Instant::now()));
+                        }
+                        // The core is closing: look once more, and the look
+                        // decides.
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            return Ok(Woke::Timer);
+                        }
+                    },
+                }
+            }
+        };
+        match full_at {
+            Some(at) => rt::timeout_at(at, woke).await.unwrap_or(Ok(Woke::Timer)),
+            None => woke.await,
         }
     }
 
@@ -10555,6 +10658,25 @@ impl Inner {
     /// cannot leave one input marked and another not, and a concurrent turn
     /// can pick neither.
     ///
+    /// **A request the wallet cannot pay yet waits outside the gate.** Each
+    /// look ([`Inner::look_for_inputs`]) holds the gate; one that finds
+    /// nothing to pay with leaves it, waits for what it named ([`Look`]), and
+    /// enters again, keeping its place in line ([`spend_queue::Place`]), to
+    /// choose afresh. So uniqueness rests on the gate alone, as it always
+    /// did, and a request the wallet can pay is never queued behind one
+    /// waiting for a refund. A waiting request looks again:
+    ///
+    /// - after a wallet change that could help ([`Inner::await_funding`]),
+    ///   no sooner than [`PROVISION_POLL_INTERVAL`] after it, ahead of every
+    ///   request younger than it ([`look_after_change`]);
+    /// - on its own schedule, one poll interval after its last look ended,
+    ///   when it may act on the account side: the balance reads and the
+    ///   conversion decision of a wait keep the timing they had when the
+    ///   request held the gate throughout it, and a wallet change never
+    ///   brings them forward;
+    /// - when the request ahead of it in the account line finishes;
+    /// - at once after a stranded-hold ask or the issuance gate's release.
+    ///
     /// Emits `Change::Wallet` after `insert_spend_inputs` — the inputs are in
     /// `spending` state from that instant regardless of whether the rest of
     /// the round succeeds.
@@ -10568,9 +10690,9 @@ impl Inner {
     ) -> Result<SpendPrep, AppError> {
         // ACT provisioning queue: serialize acquire → spend-proof →
         // flip-to-`spending` across concurrent turns so two turns fired at
-        // once can never both spend the same credential. The gate is held only
-        // through `insert_spend_inputs` below (the point the inputs become
-        // `spending`); the HTTP request runs outside it.
+        // once can never both spend the same credential. The gate the paying
+        // look took is held through `insert_spend_inputs` below (the point
+        // the inputs become `spending`); the HTTP request runs outside it.
         // A hold too large for the wallet's arithmetic is far past anything one
         // denomination pays, and is refused as that, before anything is read.
         let hold =
@@ -10578,12 +10700,59 @@ impl Inner {
                 hold: i64::MAX,
                 denomination: DEFAULT_ALLOCATION_CREDITS,
             })?;
-        let _spend_guard = self.spend_gate.lock(backend).await;
-        // Boxed: the provisioning queue's own future (with an issuance inside
-        // it) is large, and it sits inside every turn's.
-        let chosen = Box::pin(self.ensure_spend_inputs(backend, db_conn, hold, funding)).await?;
+        let place = self.spend_gate.join(backend);
+        let mut clock = FundingClock::new(&self.funding_diagnostics, backend);
+        let mut wait = FundingWait::new();
+        let mut not_before = rt::Instant::now();
+        let (chosen, _held) = loop {
+            clock.asking();
+            let held = place.enter(not_before).await;
+            clock.entered();
+            // Subscribed before the look reads anything: a write committed
+            // after the look announces itself after these.
+            let mut changes = self.bus.subscribe();
+            let mut issuances = self.issuance_gate.releases(backend);
+            let mut line = place.line_moves();
+            let mut seen = WalletSeen::read(db_conn, backend).await?;
+            // Boxed: the provisioning queue's own future (with an issuance
+            // inside it) is large, and it sits inside every turn's.
+            let look =
+                Box::pin(self.look_for_inputs(backend, db_conn, hold, funding, &place, &mut wait))
+                    .await?;
+            let waiting_for = match look {
+                Look::Paid(chosen) => break (chosen, held),
+                other => other,
+            };
+            drop(held);
+            clock.left();
+            let _waiting = place.waiting();
+            not_before = match waiting_for {
+                Look::Recover => {
+                    self.recover_stranded_spends_by(backend, wait.deadline())
+                        .await;
+                    rt::Instant::now()
+                }
+                Look::IssuanceBusy => {
+                    let _ = rt::timeout_at(wait.deadline(), issuances.changed()).await;
+                    rt::Instant::now()
+                }
+                Look::Wait { full_at, behind } => {
+                    let line = behind.then_some(&mut line);
+                    match self
+                        .await_funding(backend, db_conn, &mut seen, &mut changes, line, full_at)
+                        .await?
+                    {
+                        Woke::Timer | Woke::Line => rt::Instant::now(),
+                        Woke::Wallet(at) => look_after_change(at, full_at),
+                    }
+                }
+                Look::Paid(_) => unreachable!("a paid look ends the loop"),
+            };
+            clock.waited();
+        };
 
         let params = params_from_domain_separator(&self.domain_separator(backend).await?)?;
+        let proving = rt::Instant::now();
         let mut inputs = Vec::with_capacity(chosen.len());
         let mut proofs = Vec::with_capacity(chosen.len());
         for (cred, share) in chosen {
@@ -10643,6 +10812,9 @@ impl Inner {
                 _live: live,
             });
         }
+        let proved = proving.elapsed();
+        self.funding_diagnostics
+            .record(backend, |t| t.proof.record(proved));
         let records: Vec<db::SpendInputRecord<'_>> = inputs
             .iter()
             .zip(&proofs)
@@ -13973,8 +14145,9 @@ impl AppCore {
                     desktop_update_op: tokio::sync::Mutex::new(()),
                     bus: bus.clone(),
                     local: Arc::new(local_models::LocalRuntime::default()),
-                    spend_gate: BackendGates::default(),
-                    issuance_gate: BackendGates::default(),
+                    spend_gate: spend_queue::SpendGates::default(),
+                    issuance_gate: spend_queue::IssuanceGates::default(),
+                    funding_diagnostics: spend_queue::FundingDiagnostics::default(),
                     spend_recovery_gate: BackendGates::default(),
                     provisioner_started: std::sync::atomic::AtomicBool::new(false),
                     provision_check_ms: Mutex::new((
@@ -15083,6 +15256,50 @@ impl AppCore {
         );
     }
 
+    /// **Test-only seam.** Take a hold of `hold` credits at `backend` as a
+    /// request would, giving up after `within` — dropped wherever it is, as a
+    /// cancelled request is. A hold that was taken is released unsent.
+    /// `None` when it was given up.
+    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
+    pub async fn test_hold_within(
+        &self,
+        backend: &str,
+        hold: u128,
+        within: std::time::Duration,
+    ) -> Option<Result<(), AppError>> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move {
+                let db_conn = match inner.db_conn().await {
+                    Ok(conn) => conn,
+                    Err(e) => return Some(Err(e)),
+                };
+                let taken = rt::timeout(
+                    within,
+                    Box::pin(inner.acquire_spend(
+                        &backend,
+                        &db_conn,
+                        hold,
+                        now_ms(),
+                        Funding::MayConvert,
+                    )),
+                )
+                .await
+                .ok()?;
+                Some(match taken {
+                    Ok(prep) => prep
+                        .release_unsent(&db_conn, &inner.bus)
+                        .await
+                        .map_err(|(_, e)| e),
+                    Err(e) => Err(e),
+                })
+            })
+            .await
+            .expect("the hold's task")
+    }
+
     /// **Test-only seam.** The bounds the provisioner draws its look interval
     /// from, so a test can watch the loop act inside a short window.
     #[cfg(feature = "test-support")]
@@ -15262,6 +15479,20 @@ impl AppCore {
         let backend = backend.to_string();
         self.runtime
             .spawn(async move { inner.wallet_spending_credentials(&backend).await })
+            .await
+            .map_err(join_err)?
+    }
+
+    /// How requests at `backend` have been paid since this process started:
+    /// time asking for, holding and waiting outside the spend gate, proving,
+    /// each conversion's request, how many requests wait now, and the age of
+    /// the oldest conversion still unanswered. Kept in memory only; nothing
+    /// of it is written down or sent.
+    pub async fn wallet_funding_timings(&self, backend: &str) -> Result<FundingTimings, AppError> {
+        let inner = self.inner.clone();
+        let backend = backend.to_string();
+        self.runtime
+            .spawn(async move { inner.wallet_funding_timings(&backend).await })
             .await
             .map_err(join_err)?
     }
@@ -18690,11 +18921,223 @@ struct TurnPrep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Funding {
     /// The wallet, and when it cannot pay, account credit converted for it
-    /// ([`Inner::ensure_spend_inputs`]).
+    /// ([`Inner::look_for_inputs`]).
     MayConvert,
     /// The wallet alone: what it holds, or what a settlement in flight returns
     /// to it. Never a conversion, and never a request to the account surface.
     HeldOnly,
+}
+
+/// What one look at the wallet decided ([`Inner::look_for_inputs`]).
+enum Look {
+    /// These inputs pay, each with its share, in presentation order.
+    Paid(Vec<(db::SpendableCredential, i64)>),
+    /// Ask for stranded holds outside the gate, then look again at once.
+    Recover,
+    /// The issuance gate is held: wait outside for its release, then look
+    /// again at once.
+    IssuanceBusy,
+    /// Wait outside: until `full_at`, when the request looks again (its next
+    /// account-side look, or its deadline); for the account line to move when
+    /// it is `behind` an older request that may convert; and for a wallet
+    /// change that could help ([`look_after_change`]).
+    Wait {
+        full_at: Option<rt::Instant>,
+        behind: bool,
+    },
+}
+
+/// Why a request waiting outside the gate looks again
+/// ([`Inner::await_funding`]).
+enum Woke {
+    /// Its `full_at` came.
+    Timer,
+    /// The account line moved.
+    Line,
+    /// The wallet changed in a way that could help, at this instant.
+    Wallet(rt::Instant),
+}
+
+/// Where a request waiting to be paid stands between its looks.
+struct FundingWait {
+    /// When it stops waiting: [`Inner::provision_wait`] after its first look
+    /// that may act on the account side (under [`Funding::HeldOnly`], its
+    /// first look) — for a request nobody is ahead of, its first hold of the
+    /// gate.
+    deadline: Option<rt::Instant>,
+    /// Stranded-hold asks still owed: one before anything is converted, and
+    /// one in the last quarter of the wait.
+    stranded_asks: u8,
+    /// The request's place in the account line, once it has reached it.
+    account: Option<spend_queue::AccountTurn>,
+}
+
+impl FundingWait {
+    fn new() -> Self {
+        Self {
+            deadline: None,
+            stranded_asks: 2,
+            account: None,
+        }
+    }
+
+    /// The deadline, started now if it has not been.
+    fn start(&mut self, wait: std::time::Duration) -> rt::Instant {
+        *self
+            .deadline
+            .get_or_insert_with(|| rt::Instant::now() + wait)
+    }
+
+    /// The deadline, or now when none has started (nothing that needs one
+    /// waits before it starts).
+    fn deadline(&self) -> rt::Instant {
+        self.deadline.unwrap_or_else(rt::Instant::now)
+    }
+
+    /// When the last stranded-hold ask is made: with a quarter of the wait
+    /// left for its answer.
+    fn last_ask_at(&self, wait: std::time::Duration) -> rt::Instant {
+        self.deadline() - wait / 4
+    }
+}
+
+/// The wallet as a waiting request last saw it: which credentials it could
+/// spend, and which were in flight.
+struct WalletSeen {
+    active: std::collections::HashSet<String>,
+    spending: std::collections::HashSet<String>,
+}
+
+impl WalletSeen {
+    async fn read(db_conn: &turso::Connection, backend: &str) -> Result<Self, AppError> {
+        // In flight first, as everywhere a settlement can land between reads:
+        // a credential then shows in flight and its successor as spendable.
+        let spending = db::list_spending_credentials(db_conn, backend)
+            .await?
+            .into_iter()
+            .map(|c| c.nonce)
+            .collect();
+        let active = db::spendable_credentials(db_conn, backend)
+            .await?
+            .into_iter()
+            .map(|c| c.nonce)
+            .collect();
+        Ok(Self { active, spending })
+    }
+
+    /// Whether the wallet now holds a credential it did not, or has one out
+    /// of flight that was in it — the only changes that can make it pay
+    /// more. Remembers what it read.
+    async fn changed_to_help(
+        &mut self,
+        db_conn: &turso::Connection,
+        backend: &str,
+    ) -> Result<bool, AppError> {
+        let now = Self::read(db_conn, backend).await?;
+        let helps = now.active.iter().any(|n| !self.active.contains(n))
+            || self.spending.iter().any(|n| !now.spending.contains(n));
+        *self = now;
+        Ok(helps)
+    }
+}
+
+/// One request's time asking for, holding and waiting outside the spend
+/// gate, recorded into [`Inner::funding_diagnostics`] however the request
+/// ends (paid, refused or dropped), counting whatever stretch it was in when
+/// it ended.
+struct FundingClock<'a> {
+    diagnostics: &'a spend_queue::FundingDiagnostics,
+    backend: &'a str,
+    queued: std::time::Duration,
+    in_gate: std::time::Duration,
+    waiting: Option<std::time::Duration>,
+    asked: Option<rt::Instant>,
+    entered: Option<rt::Instant>,
+    left: Option<rt::Instant>,
+}
+
+impl<'a> FundingClock<'a> {
+    fn new(diagnostics: &'a spend_queue::FundingDiagnostics, backend: &'a str) -> Self {
+        Self {
+            diagnostics,
+            backend,
+            queued: std::time::Duration::ZERO,
+            in_gate: std::time::Duration::ZERO,
+            waiting: None,
+            asked: None,
+            entered: None,
+            left: None,
+        }
+    }
+
+    fn asking(&mut self) {
+        self.asked = Some(rt::Instant::now());
+    }
+
+    fn entered(&mut self) {
+        if let Some(asked) = self.asked.take() {
+            self.queued += asked.elapsed();
+        }
+        self.entered = Some(rt::Instant::now());
+    }
+
+    fn left(&mut self) {
+        if let Some(entered) = self.entered.take() {
+            self.in_gate += entered.elapsed();
+            self.left = Some(rt::Instant::now());
+        }
+    }
+
+    fn waited(&mut self) {
+        if let Some(left) = self.left.take() {
+            *self.waiting.get_or_insert(std::time::Duration::ZERO) += left.elapsed();
+        }
+    }
+}
+
+impl Drop for FundingClock<'_> {
+    fn drop(&mut self) {
+        // Exactly one stretch is open: asking, inside, or waiting outside.
+        if let Some(asked) = self.asked.take() {
+            self.queued += asked.elapsed();
+        }
+        if let Some(entered) = self.entered.take() {
+            self.in_gate += entered.elapsed();
+        }
+        self.waited();
+        let (queued, in_gate, waiting) = (self.queued, self.in_gate, self.waiting);
+        self.diagnostics.record(self.backend, |t| {
+            t.queued.record(queued);
+            t.in_gate.record(in_gate);
+            if let Some(waiting) = waiting {
+                t.waiting.record(waiting);
+            }
+        });
+    }
+}
+
+/// When a request woken by a wallet change at `at` looks again: one poll
+/// interval after the change, or at its own next look (`full_at`) when that
+/// is sooner.
+///
+/// **Never sooner than [`PROVISION_POLL_INTERVAL`] after the change**, which
+/// is never sooner than looking every interval would have noticed it, so
+/// whatever the request then converts or spends happens no closer to that
+/// change than it would have. And never sooner than its own schedule: a
+/// request that may act on the account side looks next one poll interval
+/// after its last look ended, which the change came after, so a change
+/// never brings an account-side read or conversion forward. It only puts the
+/// request first in line when that look comes.
+fn look_after_change(at: rt::Instant, full_at: Option<rt::Instant>) -> rt::Instant {
+    let after = at + PROVISION_POLL_INTERVAL;
+    full_at.map_or(after, |full| full.min(after))
+}
+
+/// A request gave up waiting for [`Inner::issuance_gate`].
+fn issuance_gate_timeout() -> AppError {
+    AppError::ProvisioningTimeout {
+        message: "timed out waiting for another credential issuance to finish".into(),
+    }
 }
 
 /// The pre-credential ids this process is spending **right now**.
@@ -25699,10 +26142,22 @@ async fn fetch_models_on(
 mod tests {
     use super::*;
 
-    /// **A model offers the reasoning levels its prompt format renders apart,
-    /// each named for what it renders**, and a level it does not offer by name
-    /// reads as the one it renders at; a model whose format is unknown offers
-    /// none.
+    /// **A wallet change is looked at no sooner than one poll interval after
+    /// it**, and never sooner than the request's own next look: a request
+    /// with a schedule looks at its next scheduled look, never before.
+    #[test]
+    fn a_wallet_change_is_looked_at_no_sooner_than_a_poll_interval_after_it() {
+        let at = rt::Instant::now();
+        let after = at + PROVISION_POLL_INTERVAL;
+        assert_eq!(look_after_change(at, None), after);
+        let scheduled = at + PROVISION_POLL_INTERVAL / 2;
+        assert_eq!(look_after_change(at, Some(scheduled)), scheduled);
+        assert_eq!(
+            look_after_change(at, Some(at + PROVISION_POLL_INTERVAL * 2)),
+            after
+        );
+    }
+
     #[test]
     fn a_model_offers_the_reasoning_its_prompt_format_renders() {
         let model = |architecture: Option<&str>| ModelInfo {
