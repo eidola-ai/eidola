@@ -20,11 +20,10 @@
 //! separators.
 
 use gpui::{
-    AnyElement, App, AppContext, Bounds, BoxShadow, Context, Element, Entity, Focusable,
-    GlobalElementId, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId,
-    ParentElement, Pixels, ScrollEvent, SharedString, StatefulInteractiveElement, Styled,
-    TouchPhase, Window, div, hsla, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext, Bounds, BoxShadow, Context, Element, Focusable, GlobalElementId,
+    InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent, LayoutId, ParentElement,
+    Pixels, ScrollEvent, SharedString, StatefulInteractiveElement, Styled, TouchPhase, Window, div,
+    hsla, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{ActiveTheme, h_flex, v_flex};
 use gpui_markdown_editor::{MarkdownEditor, MarkdownEditorEvent, MarkdownEditorState};
@@ -330,32 +329,11 @@ impl SpaceView {
         // recovered it.
         self.reader_takes_the_page();
         self.tail_pin = super::TailPin::Inactive;
-        // An editing session is beginning: seed the accessible value from the
-        // draft as it stands. This is the seam every session passes through —
-        // the band's Reply, a click on an inactive draft, the editor's own
-        // `Focus` event, the quote paths — which is why it is *here* and not at
-        // retirement. Without it a draft retired and re-opened (Escape, then
-        // clicking back in) reports its pre-typing text forever: retirement
-        // clears `active_draft` before any frame renders the composer
-        // unfocused, and re-opening focuses the *same* draft, so neither of
-        // `composer_aria_value`'s render-time conditions can ever fire.
-        self.seed_composer_aria_value(&id, cx);
         self.active_draft = Some(id);
         self.composer_scroll.set_offset(point(px(0.), px(0.)));
         self.composer_prev_off_y = 0.0;
         self.composer_dock_runway = None;
         cx.notify();
-    }
-
-    /// Write the draft's current buffer into the accessible-value snapshot.
-    /// A no-op when the id names no live draft (the caller's own guard clauses
-    /// already cover that; this just refuses to invent a value).
-    pub(crate) fn seed_composer_aria_value(&self, id: &gpui::SharedString, cx: &Context<Self>) {
-        let Some(draft) = self.drafts.iter().find(|d| d.id == *id) else {
-            return;
-        };
-        let text = SharedString::from(draft.editor.read(cx).value().to_string());
-        *self.composer_aria_value.borrow_mut() = (id.clone(), text);
     }
 
     /// Re-activate a persisted (inactive) draft by index — the same call the
@@ -1052,48 +1030,6 @@ impl SpaceView {
         self.composer_resize = None;
     }
 
-    /// The composer's accessible value, **frozen while it holds keyboard
-    /// focus**.
-    ///
-    /// The composer is the one place in the app whose text changes on every
-    /// keystroke, and assistive technology re-reads a focused control's entire
-    /// value whenever it changes — so a value wired straight to the buffer
-    /// would re-speak the whole draft per character. Zed's own text field
-    /// freezes for exactly this reason, and the audit (§4) makes it the rule
-    /// for us.
-    ///
-    /// So it refreshes at settled moments only. Two are decided here: a frame
-    /// where the composer does **not** hold focus — precisely when a
-    /// screen-reader user is reviewing the draft rather than writing it — and
-    /// (as a backstop) a frame whose draft is not the one the snapshot names,
-    /// for any path that makes a draft active without going through
-    /// [`Self::activate_draft`]. The third and most important is decided
-    /// *there*: **activation seeds the snapshot**, which is what makes a
-    /// retired-and-re-opened draft report the text it actually holds.
-    fn composer_aria_value(
-        &self,
-        draft_id: &SharedString,
-        editor: &Entity<MarkdownEditorState>,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> SharedString {
-        let state = editor.read(cx);
-        let mut snapshot = self.composer_aria_value.borrow_mut();
-        if snapshot.0 != *draft_id || !state.focus_handle(cx).is_focused(window) {
-            snapshot.0 = draft_id.clone();
-            snapshot.1 = SharedString::from(state.value().to_string());
-        }
-        snapshot.1.clone()
-    }
-
-    /// The composer's current accessible value — the frozen snapshot
-    /// [`Self::composer_aria_value`] maintains. Tests of the freeze
-    /// read it here, where no accessibility tree has to be active.
-    #[doc(hidden)]
-    pub fn composer_aria_value_for_test(&self) -> SharedString {
-        self.composer_aria_value.borrow().1.clone()
-    }
-
     // -- The floating composer ---------------------------------------------
 
     /// The active draft's editor, pinned over the bottom and styled like a post.
@@ -1373,6 +1309,10 @@ impl SpaceView {
                     // (`clipped_tail`), so the rail lands on the *visible*
                     // edge instead of below it.
                     .style(prose_style(cx))
+                    .accessible(crate::editor_words::accessibility(
+                        msg::chat_composer(cx),
+                        cx,
+                    ))
                     .min_height(px((editor_body_h
                         - draft_rail_h
                         - bottom_breath()
@@ -1457,11 +1397,11 @@ impl SpaceView {
                 crate::chrome::round_top_client_corners(d, window)
             })
             .id("space-composer")
-            .probe_value(
+            // The editor inside is the text field a screen reader finds.
+            .probe_bounds(
                 "space/composer",
-                gpui::Role::TextInput,
+                gpui::Role::MultilineTextInput,
                 msg::chat_composer(cx),
-                self.composer_aria_value(&draft_id, &editor, window, cx),
             )
             .absolute()
             .left_0()

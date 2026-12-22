@@ -823,13 +823,6 @@ impl SpaceView {
             let handle = editor.read(cx).focus_handle.clone();
             editor.update(cx, |e, cx| e.append_at_end(ch, cx));
             handle.focus(window, cx);
-            // `activate_draft` seeds the accessible value from the draft *as it
-            // stood* — which here is before the character that started the
-            // session. Re-seed after the append, or the composer reports its
-            // pre-keystroke text until focus leaves it (the §4 freeze rule
-            // means nothing else refreshes a focused composer's value, which is
-            // exactly what makes a stale seed stick).
-            self.seed_composer_aria_value(&draft_id, cx);
         }
         cx.notify();
         true

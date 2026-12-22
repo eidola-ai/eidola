@@ -9,6 +9,7 @@
 pub mod actions;
 pub mod bridge;
 pub mod chrome;
+pub mod editor_words;
 pub mod error_copy;
 pub mod focus;
 pub mod host;
