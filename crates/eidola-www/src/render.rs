@@ -174,27 +174,32 @@ pub fn layout(
     // the hash links to the exact bytes it identifies at `source.md`).
     let (legal_meta, version_line) = match (&page.version, &page.source_sha256) {
         (Some(version), Some(hash)) => {
-            let effective_meta = page
-                .effective
+            let required_from_meta = page
+                .required_from
                 .as_deref()
                 .map(|d| {
                     format!(
-                        "<meta name=\"eidola:effective\" content=\"{}\">\n",
+                        "<meta name=\"eidola:required-from\" content=\"{}\">\n",
                         escape_html(d)
                     )
                 })
                 .unwrap_or_default();
-            let effective_text = page
-                .effective
+            let required_from_text = page
+                .required_from
                 .as_deref()
-                .map(|d| format!(" · effective {}", escape_html(&human_date(d))))
+                .map(|d| {
+                    format!(
+                        " · existing accounts must accept it from {}",
+                        escape_html(&human_date(d))
+                    )
+                })
                 .unwrap_or_default();
             (
                 format!(
-                    "<meta name=\"eidola:version\" content=\"{version}\">\n<meta name=\"eidola:source-sha256\" content=\"{hash}\">\n{effective_meta}"
+                    "<meta name=\"eidola:version\" content=\"{version}\">\n<meta name=\"eidola:source-sha256\" content=\"{hash}\">\n{required_from_meta}"
                 ),
                 format!(
-                    "<p class=\"byline doc-version\">Version {version}{effective_text} · <a href=\"source.md\">source</a> · sha256 <code>{hash}</code></p>\n"
+                    "<p class=\"byline doc-version\">Version {version}{required_from_text} · <a href=\"source.md\">source</a> · sha256 <code>{hash}</code></p>\n"
                 ),
             )
         }
@@ -371,7 +376,7 @@ mod tests {
             headings: Vec::new(),
             source_path: Some("docs/client.md".into()),
             version: None,
-            effective: None,
+            required_from: None,
             source_sha256: None,
             source_raw: None,
             markdown_path: None,
@@ -390,7 +395,7 @@ mod tests {
         page.kind = PageKind::Page;
         page.route = "/terms/".into();
         page.version = Some(3);
-        page.effective = Some("2026-08-01".into());
+        page.required_from = Some("2026-08-01".into());
         page.source_sha256 = Some("ab".repeat(32));
         let html = page_html(&page, None);
         assert!(html.contains("<meta name=\"eidola:version\" content=\"3\">"));
@@ -398,10 +403,10 @@ mod tests {
             "<meta name=\"eidola:source-sha256\" content=\"{}\">",
             "ab".repeat(32)
         )));
-        assert!(html.contains("<meta name=\"eidola:effective\" content=\"2026-08-01\">"));
+        assert!(html.contains("<meta name=\"eidola:required-from\" content=\"2026-08-01\">"));
         assert!(
             html.contains(
-                "Version 3 · effective August 1, 2026 · <a href=\"source.md\">source</a>"
+                "Version 3 · existing accounts must accept it from August 1, 2026 · <a href=\"source.md\">source</a>"
             )
         );
 
