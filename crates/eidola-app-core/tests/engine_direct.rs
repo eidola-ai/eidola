@@ -229,9 +229,11 @@ fn real_node(core: &AppCore) -> RealNode {
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let router = node.router;
     let stopped = node.engine_stopped;
+    let drain = node.drain;
     let task = core.runtime().spawn(async move {
         let _ =
-            eidola_server_engine::serve(listener, router, stopped, std::future::pending()).await;
+            eidola_server_engine::serve(listener, router, stopped, drain, std::future::pending())
+                .await;
     });
     RealNode {
         base_url,

@@ -561,6 +561,13 @@ impl Decoder {
         self
     }
 
+    /// The response is to end early, short of the engine's limit (the node's drain): a
+    /// `length` ending there leaves the window's room, so the window does not decide
+    /// whether it is continuable.
+    pub fn cut_short(&mut self) {
+        self.window_bound = false;
+    }
+
     /// Completion tokens consumed so far (through the token that completed a stop
     /// sequence, if one did).
     pub fn completion_tokens(&self) -> u32 {

@@ -50,7 +50,7 @@
 //! standard output may be full or held by a stuck thread.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
@@ -214,33 +214,80 @@ enum Command {
 }
 
 /// A counting bound with non-blocking acquisition: admission (requests being read,
-/// prepared, queued or running in the engine).
+/// prepared, queued or running in the engine). Closed for good when the node begins to
+/// drain ([`Admission::close`]): from then on it grants nothing, so the count only falls.
 #[derive(Debug)]
 pub struct Admission {
-    in_flight: AtomicU32,
+    /// Permits held, with [`CLOSED`] set once closed: one word, so a permit is never
+    /// granted after the close that a drain reads the count from.
+    state: AtomicU64,
     limit: u32,
+    /// Woken when the last permit is given back.
+    emptied: tokio::sync::Notify,
+}
+
+/// [`Admission::state`]'s closed flag.
+const CLOSED: u64 = 1 << 63;
+
+/// Why [`Admission::try_acquire`] granted nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// Every permit is taken.
+    Full,
+    /// The node is draining ([`Admission::close`]).
+    Closed,
 }
 
 impl Admission {
     pub fn new(limit: u32) -> Arc<Self> {
         Arc::new(Admission {
-            in_flight: AtomicU32::new(0),
+            state: AtomicU64::new(0),
             limit,
+            emptied: tokio::sync::Notify::new(),
         })
     }
 
-    /// A permit, or `None` when every one is taken.
-    pub fn try_acquire(self: &Arc<Self>) -> Option<Permit> {
-        self.in_flight
+    /// A permit, or why there is none: closed before full.
+    pub fn try_acquire(self: &Arc<Self>) -> Result<Permit, Refused> {
+        let mut refused = Refused::Full;
+        self.state
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < self.limit).then_some(n + 1)
+                if n & CLOSED != 0 {
+                    refused = Refused::Closed;
+                    None
+                } else {
+                    (n < u64::from(self.limit)).then_some(n + 1)
+                }
             })
-            .ok()
             .map(|_| Permit(self.clone()))
+            .map_err(|_| refused)
+    }
+
+    /// Grants nothing from now on. Returns the permits held at the close: no more are
+    /// granted after it.
+    pub fn close(&self) -> u32 {
+        (self.state.fetch_or(CLOSED, Ordering::AcqRel) & !CLOSED) as u32
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.state.load(Ordering::Acquire) & CLOSED != 0
     }
 
     pub fn in_flight(&self) -> u32 {
-        self.in_flight.load(Ordering::Acquire)
+        (self.state.load(Ordering::Acquire) & !CLOSED) as u32
+    }
+
+    /// Resolves once no permit is held. Closed, it stays resolved.
+    pub async fn emptied(&self) {
+        loop {
+            let emptied = self.emptied.notified();
+            let mut emptied = std::pin::pin!(emptied);
+            emptied.as_mut().enable();
+            if self.in_flight() == 0 {
+                return;
+            }
+            emptied.await;
+        }
     }
 }
 
@@ -250,7 +297,9 @@ pub struct Permit(Arc<Admission>);
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if self.0.state.fetch_sub(1, Ordering::AcqRel) & !CLOSED == 1 {
+            self.0.emptied.notify_waiters();
+        }
     }
 }
 

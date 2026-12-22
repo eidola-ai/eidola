@@ -1,7 +1,7 @@
 //! The wire contract between Eidola's clients, its gateway, and its inference
 //! nodes (`eidola-server-engine`) that every side must spell identically.
 //!
-//! Eight things live here:
+//! Nine things live here:
 //!
 //! - **The prefix-cache key** a client may send as the request body's
 //!   `cache_key` member: [`CACHE_KEY_BYTES`] bytes, encoded as unpadded
@@ -43,6 +43,9 @@
 //!   is written as frames of one size on a fixed tick, through
 //!   `stream_shape`'s framer, and read back by its reader; every other one
 //!   is padded to `stream_shape::body_bucket`.
+//! - **How a draining node says so** ([`HEALTH_DRAINING`],
+//!   [`INFO_DRAINING`]) and how soon a gateway's probes see it
+//!   ([`PROBE_INTERVAL`], [`PROBE_TIMEOUT`]).
 //!
 //! The key is secret material on every side: a holder never logs it, prints
 //! it redacted, and scrubs it when done. Nothing here holds one; this module
@@ -567,6 +570,8 @@ pub mod error_type {
     pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
     pub const REQUEST_TOO_LARGE: &str = "request_too_large";
     pub const OVERLOADED: &str = "overloaded";
+    /// The node is shutting down and takes no new request.
+    pub const DRAINING: &str = "draining";
     pub const ENGINE_UNAVAILABLE: &str = "engine_unavailable";
     pub const INTERNAL_ERROR: &str = "internal_error";
     /// A declared cached prefix the engine's cache does not hold.
@@ -584,6 +589,10 @@ pub enum PreAdmission {
     Misconfigured,
     /// Every admission permit is taken.
     Overloaded,
+    /// The node is shutting down: it takes no new request for the rest of
+    /// its life, and finishes the ones it took. A gateway places nothing more
+    /// on it.
+    Draining,
 }
 
 /// Whether a node's refusal, by its status and `error.type` exactly, was made
@@ -600,9 +609,27 @@ pub fn refused_before_admission(status: u16, kind: &str) -> Option<PreAdmission>
         | (412, t::WEIGHTS_HASH_MISMATCH)
         | (404, t::MODEL_NOT_FOUND) => Some(PreAdmission::Misconfigured),
         (503, t::OVERLOADED) => Some(PreAdmission::Overloaded),
+        (503, t::DRAINING) => Some(PreAdmission::Draining),
         _ => None,
     }
 }
+
+/// The body of a draining node's `/healthz` (and `/health/ready`) answer,
+/// with status 503: alive, finishing what it took, and taking nothing new.
+/// Any other 503 is a node that is not well.
+pub const HEALTH_DRAINING: &str = "draining";
+
+/// The `/v1/engine/info` member that says, as a boolean, whether the node is
+/// draining ([`HEALTH_DRAINING`]).
+pub const INFO_DRAINING: &str = "draining";
+
+/// How often a gateway probes each node it routes to (`/healthz`, then
+/// `/v1/engine/info`), and the longest one probe may take. Every gateway's
+/// probes see a node's drain within their sum; a gateway that sends the node
+/// a request first learns of it at once, from the `draining` refusal
+/// ([`PreAdmission::Draining`]), and sends the request elsewhere.
+pub const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+pub const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// The request body member a declared cached prefix travels in.
 pub const CACHED_PREFIX_MEMBER: &str = "cached_prefix";
@@ -1146,6 +1173,10 @@ mod tests {
             refused_before_admission(503, t::OVERLOADED),
             Some(PreAdmission::Overloaded)
         );
+        assert_eq!(
+            refused_before_admission(503, t::DRAINING),
+            Some(PreAdmission::Draining)
+        );
         for (status, ty) in [
             (401, t::AUTHENTICATION_ERROR),
             (428, t::WEIGHTS_HASH_REQUIRED),
@@ -1164,6 +1195,7 @@ mod tests {
             (400, t::INVALID_REQUEST),
             (404, "not_found"),
             (429, t::OVERLOADED),
+            (500, t::DRAINING),
         ] {
             assert_eq!(refused_before_admission(status, ty), None, "{status} {ty}");
         }

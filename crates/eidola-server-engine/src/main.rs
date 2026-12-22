@@ -69,6 +69,7 @@ fn run(otel: Option<&telemetry::OtelGuard>) -> Result<(), Box<dyn std::error::Er
         engine_stopped,
         admission: _,
         preparing: _,
+        drain,
         weights_hash: _,
         telemetry: _,
     } = node;
@@ -77,6 +78,7 @@ fn run(otel: Option<&telemetry::OtelGuard>) -> Result<(), Box<dyn std::error::Er
         bind,
         router,
         engine_stopped,
+        drain,
         eidola_server_engine::os_shutdown_signal(),
         |addr| tracing::info!(%addr, "listening"),
     )?;

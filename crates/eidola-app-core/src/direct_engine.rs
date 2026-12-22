@@ -289,7 +289,8 @@ pub enum EngineRefusal {
     /// The node refused the request before admitting it because it does not
     /// serve what it was asked for: the token, the weights or the model.
     Misconfigured { status: u16, error_type: String },
-    /// Every one of the node's admission slots is taken: worth trying again.
+    /// The node takes no new request now: every one of its admission slots is
+    /// taken, or it is shutting down. Worth trying again.
     Overloaded,
     /// The node's stream failed partway (`event: error`).
     Failed { error_type: String },
@@ -326,7 +327,7 @@ impl std::fmt::Display for EngineRefusal {
                 "the engine refused the request ({status} {error_type}): its token, weights or \
                  model is not what this client asked for"
             ),
-            EngineRefusal::Overloaded => f.write_str("the engine is at capacity"),
+            EngineRefusal::Overloaded => f.write_str("the engine takes no new requests now"),
             EngineRefusal::Failed { error_type } => {
                 write!(f, "the engine's stream failed ({error_type})")
             }
@@ -568,7 +569,7 @@ pub(crate) fn refusal_of(status: u16, body: &str) -> Option<EngineRefusal> {
         .to_string();
     match refused_before_admission(status, &error_type)? {
         PreAdmission::Misconfigured => Some(EngineRefusal::Misconfigured { status, error_type }),
-        PreAdmission::Overloaded => Some(EngineRefusal::Overloaded),
+        PreAdmission::Overloaded | PreAdmission::Draining => Some(EngineRefusal::Overloaded),
     }
 }
 
@@ -635,6 +636,10 @@ mod tests {
         let body = |t: &str| format!(r#"{{"error":{{"message":"m","type":"{t}","code":null}}}}"#);
         assert_eq!(
             refusal_of(503, &body("overloaded")),
+            Some(EngineRefusal::Overloaded)
+        );
+        assert_eq!(
+            refusal_of(503, &body("draining")),
             Some(EngineRefusal::Overloaded)
         );
         assert!(matches!(

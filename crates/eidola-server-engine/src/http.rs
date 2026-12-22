@@ -5,12 +5,13 @@
 //! | `POST /v1/chat/completions` | gateway token + weights hash | the strict chat subset, answered as a stream |
 //! | `GET /v1/engine/info` | gateway token | model id, weights hash, build, executor, device, instance id |
 //! | `GET /health/live` | none | engine thread health |
-//! | `GET /health/ready` | none | model loaded and engine healthy |
-//! | `GET /healthz` | none | gateway probe with storage mode |
+//! | `GET /health/ready` | none | model loaded, engine healthy, not draining |
+//! | `GET /healthz` | none | gateway probe with storage mode; `503 draining` while draining |
 //!
 //! A chat request is refused, in this order and before anything is computed: a missing
 //! or wrong gateway token; a missing or different `X-Eidola-Weights-Sha256` (checked
-//! before the body is read); a full admission bound (checked before the body is read); a
+//! before the body is read); a draining node or a full admission bound (checked before
+//! the body is read, `crate::drain`); a
 //! body that is too large, malformed, outside the subset, or for another model. Only then
 //! is the prompt rendered, tokenized and submitted. A request
 //! that declares a cached prefix (`cached_prefix`) is refused with `409` after that, and
@@ -77,10 +78,11 @@ use tokio::time::{Interval, MissedTickBehavior};
 use crate::api::{self, ValidRequest};
 use crate::auth::CallerTokens;
 use crate::config::WeightsStorage;
+use crate::drain::Drain;
 use crate::error::ApiError;
 use crate::model::LoadedModel;
 use crate::pipeline::{self, Decoder, Prepared};
-use crate::worker::{Admission, EngineHandle, Output, RequestGuard};
+use crate::worker::{Admission, EngineHandle, Output, Refused, RequestGuard};
 
 /// The request header carrying the weights hash the gateway expects.
 pub const WEIGHTS_HEADER: &str = eidola_common::engine_protocol::WEIGHTS_HEADER;
@@ -117,6 +119,8 @@ pub struct AppState {
     /// The preparation slots: requests whose body is being read or parsed, or whose
     /// prompt is being rendered and tokenized (module docs).
     pub preparing: Arc<tokio::sync::Semaphore>,
+    /// The graceful shutdown's state, over `admission`.
+    pub drain: Arc<Drain>,
     /// How long a body may take to arrive once its preparation slot is held.
     pub body_read_deadline: std::time::Duration,
     /// Requests refused `overloaded` (no admission permit free), since boot.
@@ -298,8 +302,8 @@ pub fn router(state: Arc<AppState>) -> Router {
             require_gateway,
         ));
     Router::new()
-        .route("/health/live", get(health))
-        .route("/health/ready", get(health))
+        .route("/health/live", get(health_live))
+        .route("/health/ready", get(health_ready))
         .route("/healthz", get(healthz))
         .merge(authenticated)
         .with_state(state)
@@ -363,9 +367,14 @@ async fn require_gateway(
 }
 
 // The listener opens only after the verified model and executor have loaded.
-// Both probes then track the engine watchdog. A busy node remains healthy.
-async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    probe(&state, "ok")
+// Every probe then tracks the engine watchdog, and all but liveness the drain. A busy
+// node remains healthy.
+async fn health_live(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    probe(&state, "ok", false)
+}
+
+async fn health_ready(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    probe(&state, "ok", true)
 }
 
 // The gateway checks this exact response against the deployment's storage mode.
@@ -374,14 +383,22 @@ async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         WeightsStorage::VerifiedReadonly => "ok",
         WeightsStorage::DevWritable => "ok; weights-storage=dev-writable",
     };
-    probe(&state, ok)
+    probe(&state, ok, true)
 }
 
-fn probe(state: &AppState, ok: &'static str) -> Response {
-    let (status, body) = if state.engine.is_healthy() {
-        (StatusCode::OK, ok)
-    } else {
+/// `ok`, or 503: `unavailable` for an engine that stopped, and, where `takes_work`
+/// asks whether the node takes new requests, `draining` for a draining node
+/// (`eidola_common::engine_protocol::HEALTH_DRAINING`).
+fn probe(state: &AppState, ok: &'static str, takes_work: bool) -> Response {
+    let (status, body) = if !state.engine.is_healthy() {
         (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+    } else if takes_work && state.drain.draining() {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            eidola_common::engine_protocol::HEALTH_DRAINING,
+        )
+    } else {
+        (StatusCode::OK, ok)
     };
     (status, [(header::CACHE_CONTROL, "no-store")], body).into_response()
 }
@@ -411,6 +428,7 @@ async fn engine_info(State(state): State<Arc<AppState>>) -> Response {
             "memory_bytes": d.memory_bytes,
         })),
         "instance_id": crate::telemetry::instance_id(),
+        (eidola_common::engine_protocol::INFO_DRAINING): state.drain.draining(),
     }));
     answer.into_response()
 }
@@ -445,13 +463,16 @@ async fn chat_completions(State(state): State<Arc<AppState>>, request: Request) 
 async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiError> {
     check_weights_header(&state, request.headers())?;
     // Held from before the first body byte until the request's last token, so it bounds
-    // the requests waiting for a preparation slot too. `Overloaded` only where nothing
-    // has been read or computed: a gateway sends it to another node
+    // the requests waiting for a preparation slot too. `Draining` and `Overloaded` only
+    // where nothing has been read or computed: a gateway sends either to another node
     // (`eidola_common::engine_protocol::refused_before_admission`).
     let permit = state
         .admission
         .try_acquire()
-        .ok_or_else(|| state.refuse_overloaded())?;
+        .map_err(|refused| match refused {
+            Refused::Closed => state.drain.refuse(),
+            Refused::Full => state.refuse_overloaded(),
+        })?;
     // Held while the body is read and parsed and the prompt prepared, and no longer.
     let preparing = state
         .preparing
@@ -510,11 +531,17 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
         declared,
     } = prepared;
 
+    // Past the drain's deadline nothing new reaches the engine: refused as before
+    // admission, since nothing of it is computed.
+    if state.drain.cutting() {
+        return Err(state.drain.refuse());
+    }
     let (guard, events) = state
         .engine
         .submit(request, permit)
         .map_err(|_| ApiError::Unavailable)?;
-    let (guard, events) = await_admission(guard, events, prompt_tokens, declared).await?;
+    let (guard, events) =
+        await_admission(guard, events, prompt_tokens, declared, &state.drain).await?;
 
     let response = ResponseMeta {
         id: pipeline::random_id("chatcmpl-"),
@@ -538,12 +565,15 @@ async fn chat(state: Arc<AppState>, request: Request) -> Result<Response, ApiErr
 /// Waits for the engine to accept a submitted request and, when the request declares a
 /// cached prefix, to admit it. Terminal refusals and engine failure mark `guard` finished
 /// so dropping it sends no redundant cancel; dropping this future before the engine
-/// answers leaves `guard` armed so the engine cancels the request.
+/// answers leaves `guard` armed so the engine cancels the request. A declared request
+/// the drain's deadline finds still waiting for admission, nothing of it computed, is
+/// refused `draining` and cancelled.
 async fn await_admission(
     mut guard: RequestGuard,
     mut events: mpsc::Receiver<Output>,
     prompt_tokens: u32,
     declared: bool,
+    drain: &Drain,
 ) -> Result<(RequestGuard, mpsc::Receiver<Output>), ApiError> {
     match events.recv().await {
         Some(Output::Accepted) => {}
@@ -561,7 +591,12 @@ async fn await_admission(
     // submission was accepted: the response opens only once the engine has admitted the
     // request, so that refusal is a plain HTTP error too.
     if declared {
-        match events.recv().await {
+        let admitted = tokio::select! {
+            biased;
+            admitted = events.recv() => admitted,
+            () = drain.cut() => return Err(drain.refuse()),
+        };
+        match admitted {
             Some(Output::Admitted) => {}
             Some(Output::Tokens {
                 finish: Some(FinishReason::CachedPrefixMissing),
@@ -874,6 +909,23 @@ impl Events {
             }
         }
     }
+
+    /// Ends the stream at the drain's deadline (`crate::drain`): the request is cancelled
+    /// in the engine, and the stream ends as one that reached its output limit there, a
+    /// `length` ending with the final usage of what it gave out, continuable where an
+    /// ending at that token would be. Output the engine made that was not yet read is
+    /// neither given out nor counted.
+    fn cut(&mut self, framer: &mut Framer) {
+        self.run.guard.cancel();
+        self.run.state.drain.count_cut();
+        self.decoder.cut_short();
+        let ending = Output::Tokens {
+            tokens: Vec::new(),
+            cached_prompt_tokens: None,
+            finish: Some(FinishReason::Length),
+        };
+        self.on_output(Some(ending), framer);
+    }
 }
 
 /// The body of a streamed response: one frame per tick.
@@ -884,7 +936,9 @@ impl Events {
 /// the frame carrying `[DONE]` or the error is out. A reader that stops reading stops
 /// the ticks, and so the reading of the engine's output: the engine cuts the request off
 /// once its buffer is full, and the connection fails once its writes have stalled for
-/// [`WRITE_STALL_DEADLINE`], which drops this stream.
+/// [`WRITE_STALL_DEADLINE`], which drops this stream. Past the drain's deadline the
+/// next tick ends the stream ([`Events::cut`]), and sooner when it holds as much as it
+/// can still deliver before serving stops (`Drain::stream_budget`).
 struct Shaped {
     events: Events,
     framer: Framer,
@@ -902,13 +956,26 @@ impl Stream for Shaped {
         if this.interval.poll_tick(cx).is_pending() {
             return Poll::Pending;
         }
-        while !this.framer.done() && this.framer.backlog() < STREAM_BACKLOG_BYTES {
+        // Draining, a stream takes no more than it can still deliver, its ending
+        // included, before serving stops; once it holds that much it ends.
+        let budget = this
+            .events
+            .run
+            .state
+            .drain
+            .stream_budget(tokio::time::Instant::now());
+        let limit = budget.map_or(STREAM_BACKLOG_BYTES, |b| b.min(STREAM_BACKLOG_BYTES));
+        while !this.framer.done() && this.framer.backlog() < limit {
             let output = match this.events.run.events.try_recv() {
                 Ok(output) => Some(output),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => None,
             };
             this.events.on_output(output, &mut this.framer);
+        }
+        let full = budget.is_some_and(|b| this.framer.backlog() >= b);
+        if !this.framer.done() && (full || this.events.run.state.drain.cutting()) {
+            this.events.cut(&mut this.framer);
         }
         Poll::Ready(Some(Ok(this.framer.frame())))
     }
@@ -919,6 +986,12 @@ mod tests {
     use std::future::Future;
 
     use super::*;
+    use crate::drain::DrainConfig;
+
+    /// A drain that has not begun.
+    fn undrained() -> Arc<Drain> {
+        Drain::new(Admission::new(1), DrainConfig::DEFAULT)
+    }
 
     #[tokio::test]
     async fn abandoned_parse_holds_permit_and_slot_until_the_work_finishes() {
@@ -945,7 +1018,7 @@ mod tests {
             handler.abort();
             assert!(handler.await.unwrap_err().is_cancelled());
             let held = (admission.in_flight(), slots.available_permits());
-            let unavailable = admission.try_acquire().is_none();
+            let unavailable = admission.try_acquire().is_err();
             release.send(()).unwrap();
             assert_eq!(held, (1, 0));
             assert!(unavailable);
@@ -956,7 +1029,7 @@ mod tests {
             })
             .await
             .unwrap();
-            assert!(admission.try_acquire().is_some());
+            assert!(admission.try_acquire().is_ok());
         }
     }
 
@@ -1019,7 +1092,7 @@ mod tests {
             handler.abort();
             assert!(handler.await.unwrap_err().is_cancelled());
             let held = (admission.in_flight(), slots.available_permits());
-            let unavailable = admission.try_acquire().is_none();
+            let unavailable = admission.try_acquire().is_err();
             release.send(()).unwrap();
             assert_eq!(held, (1, 0));
             assert!(unavailable);
@@ -1030,7 +1103,7 @@ mod tests {
             })
             .await
             .unwrap();
-            assert!(admission.try_acquire().is_some());
+            assert!(admission.try_acquire().is_ok());
         }
     }
 
@@ -1101,7 +1174,9 @@ mod tests {
                 tx.send(out).await.unwrap();
             }
             drop(tx);
-            let err = await_admission(guard, rx, 16, declared).await.unwrap_err();
+            let err = await_admission(guard, rx, 16, declared, &undrained())
+                .await
+                .unwrap_err();
             assert_eq!(err.status(), expected_status);
             assert!(
                 cancelled().is_empty(),
@@ -1125,7 +1200,8 @@ mod tests {
             let permit = admission.try_acquire().unwrap();
             let (guard, cancelled) = RequestGuard::for_test(41, permit);
             let (_tx, rx) = mpsc::channel(4);
-            let mut fut = Box::pin(await_admission(guard, rx, 16, false));
+            let drain = undrained();
+            let mut fut = Box::pin(await_admission(guard, rx, 16, false, &drain));
             assert!(fut.as_mut().poll(&mut cx).is_pending());
             drop(fut);
             assert_eq!(cancelled(), vec![41]);
@@ -1139,7 +1215,8 @@ mod tests {
             let (guard, cancelled) = RequestGuard::for_test(42, permit);
             let (tx, rx) = mpsc::channel(4);
             tx.send(Output::Accepted).await.unwrap();
-            let mut fut = Box::pin(await_admission(guard, rx, 16, true));
+            let drain = undrained();
+            let mut fut = Box::pin(await_admission(guard, rx, 16, true, &drain));
             assert!(fut.as_mut().poll(&mut cx).is_pending());
             drop(fut);
             assert_eq!(cancelled(), vec![42]);
@@ -1156,7 +1233,9 @@ mod tests {
             if declared {
                 tx.send(Output::Admitted).await.unwrap();
             }
-            let (guard, _rx) = await_admission(guard, rx, 16, declared).await.unwrap();
+            let (guard, _rx) = await_admission(guard, rx, 16, declared, &undrained())
+                .await
+                .unwrap();
             assert!(cancelled().is_empty());
             assert_eq!(admission.in_flight(), 1);
             drop(guard);

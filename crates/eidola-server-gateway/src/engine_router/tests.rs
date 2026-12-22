@@ -122,6 +122,10 @@ fn cert_dir() -> std::path::PathBuf {
 enum Mode {
     Serve,
     Overloaded,
+    /// Shutting down, as the node says it: every chat request refused
+    /// `503 draining`, `/healthz` answering `503 draining`, and the info
+    /// answer's `draining` true.
+    Draining,
     Fail500,
     /// Refuse every chat request as the node does a wrong weights header.
     WeightsMismatch,
@@ -332,6 +336,15 @@ fn error(status: StatusCode, error_type: &str) -> Response {
 
 async fn healthz(State(state): State<Arc<EngineState>>) -> Response {
     state.health_checks.fetch_add(1, Ordering::Relaxed);
+    if *state.mode.lock().unwrap() == Mode::Draining {
+        return padded(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain",
+            eidola_common::engine_protocol::HEALTH_DRAINING
+                .as_bytes()
+                .to_vec(),
+        );
+    }
     if state.healthy.load(Ordering::Relaxed) {
         padded(
             StatusCode::OK,
@@ -417,6 +430,7 @@ async fn chat(
     }
     match mode {
         Mode::Overloaded => return error(StatusCode::SERVICE_UNAVAILABLE, kind::OVERLOADED),
+        Mode::Draining => return error(StatusCode::SERVICE_UNAVAILABLE, kind::DRAINING),
         Mode::Fail500 => return error(StatusCode::INTERNAL_SERVER_ERROR, kind::INTERNAL_ERROR),
         Mode::WeightsMismatch => {
             return error(StatusCode::PRECONDITION_FAILED, kind::WEIGHTS_HASH_MISMATCH);
@@ -1405,6 +1419,92 @@ async fn an_overloaded_or_vanished_engine_passes_the_request_on() {
         .await
         .unwrap();
     assert_eq!(engines[other].chats().len(), before_other + 1);
+}
+
+/// A node that is shutting down is withdrawn from placement as soon as this
+/// gateway hears of it, by a refusal or by its probe: the request it refused
+/// goes to the next engine in the same dispatch, and nothing more is sent to
+/// it. It is not opened, so a request waiting on it is not told to give up.
+/// The process that replaces it at its address takes traffic once a probe
+/// passes.
+#[tokio::test]
+async fn a_draining_engine_is_withdrawn_from_placement() {
+    let engines = [
+        engine(Identity::of(MODEL_A)).await,
+        engine(Identity::of(MODEL_A)).await,
+    ];
+    let refs: Vec<&Engine> = engines.iter().collect();
+    let router = router_for(&refs, models());
+    let rows: Vec<EnginePlacementRow> = engines
+        .iter()
+        .map(|e| e.row(MODEL_A, DEPLOYMENT_A))
+        .collect();
+    router.apply_placement(&rows).await;
+    router.probe_due().await;
+
+    let key = key_text(11);
+    let before = counts(&refs);
+    router
+        .send(&request(MODEL_A, Some(&key), true))
+        .await
+        .unwrap();
+    let home = served_by(&refs, &before);
+    let other = 1 - home;
+    let home_up = upstream(&router, MODEL_A, &engines[home].base_url);
+    let opened = home_up.breaker().opened();
+
+    // Told by a refusal: that request goes on to the other engine at once.
+    engines[home].set_mode(Mode::Draining);
+    let before = counts(&refs);
+    router
+        .send(&request(MODEL_A, Some(&key), true))
+        .await
+        .unwrap();
+    assert_eq!(counts(&refs)[home], before[home] + 1, "it was asked once");
+    assert_eq!(counts(&refs)[other], before[other] + 1, "and passed on");
+    assert!(!home_up.routable() && home_up.breaker().draining());
+    assert_eq!(home_up.breaker().opened(), opened, "not opened");
+    // Nothing more reaches it, its key's requests included.
+    for _ in 0..3 {
+        let before = counts(&refs);
+        router
+            .send(&request(MODEL_A, Some(&key), true))
+            .await
+            .unwrap();
+        assert_eq!(served_by(&refs, &before), other);
+    }
+    // Its probes keep it withdrawn while it drains.
+    router.probe_due().await;
+    assert!(home_up.breaker().draining() && !home_up.routable());
+
+    // Replaced: the next probe puts its address back into service.
+    engines[home].set_mode(Mode::Serve);
+    router.probe_due().await;
+    assert!(home_up.routable());
+    let before = counts(&refs);
+    router
+        .send(&request(MODEL_A, Some(&key), true))
+        .await
+        .unwrap();
+    assert_eq!(served_by(&refs, &before), home);
+
+    // Told by its probe alone, before any request: no request is sent to it.
+    engines[other].set_mode(Mode::Draining);
+    router.probe_due().await;
+    let other_up = upstream(&router, MODEL_A, &engines[other].base_url);
+    assert!(other_up.breaker().draining() && !other_up.routable());
+    let other_key = key_text(key_ranking_first(
+        &router,
+        MODEL_A,
+        &engines[other].base_url,
+        &[&engines[home].base_url],
+    ));
+    let before = counts(&refs);
+    router
+        .send(&request(MODEL_A, Some(&other_key), true))
+        .await
+        .unwrap();
+    assert_eq!(served_by(&refs, &before), home, "its key's request too");
 }
 
 /// A request a node would refuse is refused here, and no engine sees it,
@@ -2984,8 +3084,9 @@ async fn a_half_open_engine_takes_one_request_however_many_arrive() {
     {
         let up = upstream(&router, MODEL_A, &recovering.base_url);
         up.breaker().trip(Instant::now(), &config);
-        let begun = up.breaker().opened();
-        up.breaker().on_probe(true, begun, Instant::now(), &config);
+        let begun = up.breaker().probe_begun();
+        up.breaker()
+            .on_probe(breaker::Probed::Serving, begun, Instant::now(), &config);
         assert!(up.routable(), "half-open, its slot free");
     }
     recovering.set_mode(Mode::Hold);

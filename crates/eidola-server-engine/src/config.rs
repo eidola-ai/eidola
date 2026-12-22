@@ -106,6 +106,9 @@ pub struct Config {
     /// How long a request's body may take to arrive once its preparation slot is held
     /// ([`crate::http::BODY_READ_DEADLINE`]; not read from the environment).
     pub body_read_deadline: std::time::Duration,
+    /// The graceful shutdown's timing ([`crate::drain::DrainConfig::DEFAULT`]; not read
+    /// from the environment).
+    pub drain: crate::drain::DrainConfig,
 }
 
 /// A refused configuration. Names the variable and the problem, never its value (one of
@@ -185,6 +188,7 @@ impl Config {
             cache: measured.cache,
             kv_host_bytes: measured.kv_host_bytes,
             body_read_deadline: crate::http::BODY_READ_DEADLINE,
+            drain: crate::drain::DrainConfig::DEFAULT,
         })
     }
 }

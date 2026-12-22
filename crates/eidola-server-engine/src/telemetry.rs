@@ -209,6 +209,10 @@ counts! {
     /// Streams that ended with an error event after they opened: the engine stopped or
     /// failed under them.
     streams_failed / 1,
+    /// Requests the node refused because it was draining (`crate::drain`).
+    requests_draining / 1,
+    /// Streams the drain ended at its deadline, with their usage.
+    streams_drain_cut / 1,
     /// Engine steps that ran at least one sequence.
     steps / STEP_QUANTUM,
     /// Wall time of those steps, in microseconds.
@@ -246,6 +250,11 @@ counts! {
 /// Levels now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Levels {
+    /// 1 while the node drains, 0 otherwise.
+    pub draining: u64,
+    /// Requests holding an admission permit: being prepared, waiting in the engine, or
+    /// streaming.
+    pub admitted: u64,
     /// Requests the engine holds that are waiting for a seat.
     pub sequences_waiting: u64,
     /// Requests it is running.
@@ -265,6 +274,8 @@ fn counts_from_stats(state: &AppState, s: &crate::worker::Stats) -> Counts {
         requests_overloaded: state.overloaded.load(Ordering::Relaxed),
         requests_failed: state.failed.load(Ordering::Relaxed),
         streams_failed: state.streams_failed.load(Ordering::Relaxed),
+        requests_draining: state.drain.refused(),
+        streams_drain_cut: state.drain.streams_cut(),
         steps: s.forward_steps,
         step_micros: s.step_micros,
         step_rows: s.step_rows,
@@ -282,6 +293,14 @@ fn counts_from_stats(state: &AppState, s: &crate::worker::Stats) -> Counts {
         cache_promoted_blocks: s.promoted_blocks,
     }
     .coarsened()
+}
+
+/// Whether the node drains (1 or 0), and the requests holding an admission permit.
+fn drain_levels(state: &AppState) -> (u64, u64) {
+    (
+        u64::from(state.drain.draining()),
+        u64::from(state.drain.in_flight()),
+    )
 }
 
 fn read_counts(state: &AppState) -> Counts {
@@ -303,7 +322,10 @@ fn read_pools(state: &AppState) -> Vec<PoolOccupancy> {
 pub fn read(state: &AppState) -> (Counts, Levels) {
     let s = state.engine.stats();
     let counts = counts_from_stats(state, &s);
+    let (draining, admitted) = drain_levels(state);
     let levels = Levels {
+        draining,
+        admitted,
         sequences_waiting: s.waiting,
         sequences_running: s.running,
         pools: read_pools(state),
@@ -368,6 +390,16 @@ const COUNT_EXPORTS: &[CountExport] = &[
         "streams_failed",
         "engine.node.requests",
         Some(("outcome", "stream_failed")),
+    ),
+    (
+        "requests_draining",
+        "engine.node.requests",
+        Some(("outcome", "draining")),
+    ),
+    (
+        "streams_drain_cut",
+        "engine.node.requests",
+        Some(("outcome", "drain_cut")),
     ),
     ("steps", "engine.node.steps", None),
     ("step_micros", "engine.node.step.time", None),
@@ -480,6 +512,14 @@ const COUNTER_INSTRUMENTS: &[(&str, &str)] = &[
 /// Each gauge instrument with its description.
 const GAUGE_INSTRUMENTS: &[(&str, &str)] = &[
     (
+        "engine.node.draining",
+        "1 while the node drains for shutdown, taking no new requests; 0 otherwise",
+    ),
+    (
+        "engine.node.admitted",
+        "Requests holding an admission permit: being prepared, waiting or running",
+    ),
+    (
         "engine.node.sequences",
         "Requests in the engine, waiting for a seat or running",
     ),
@@ -534,6 +574,27 @@ fn emit_counter_observations(
         match label {
             Some((k, v)) => emit(instrument, value, &[model.clone(), KeyValue::new(k, v)]),
             None => emit(instrument, value, std::slice::from_ref(&model)),
+        }
+    }
+}
+
+fn emit_drain_observations(
+    instrument_filter: Option<&'static str>,
+    model: &str,
+    (draining, admitted): (u64, u64),
+    mut emit: impl FnMut(&'static str, Value, &[KeyValue]),
+) {
+    let model = KeyValue::new("model", model.to_string());
+    for (instrument, value) in [
+        ("engine.node.draining", draining),
+        ("engine.node.admitted", admitted),
+    ] {
+        if instrument_filter.is_none_or(|name| name == instrument) {
+            emit(
+                instrument,
+                Value::Count(value),
+                std::slice::from_ref(&model),
+            );
         }
     }
 }
@@ -613,6 +674,7 @@ pub fn observations(model: &str, counts: &Counts, levels: &Levels) -> Vec<Observ
         });
     };
     emit_counter_observations(None, model, counts, &mut push);
+    emit_drain_observations(None, model, (levels.draining, levels.admitted), &mut push);
     emit_sequence_observations(
         model,
         levels.sequences_waiting,
@@ -697,6 +759,27 @@ impl Source {
         for &(name, description) in GAUGE_INSTRUMENTS {
             let source = self.clone();
             match name {
+                "engine.node.draining" | "engine.node.admitted" => {
+                    meter
+                        .u64_observable_gauge(name)
+                        .with_description(description)
+                        .with_callback(move |gauge| {
+                            let Some(state) = source.0.upgrade() else {
+                                return;
+                            };
+                            emit_drain_observations(
+                                Some(name),
+                                state.model.weights_hash(),
+                                drain_levels(&state),
+                                |_, value, attrs| {
+                                    if let Value::Count(v) = value {
+                                        gauge.observe(v, attrs);
+                                    }
+                                },
+                            );
+                        })
+                        .build();
+                }
                 "engine.node.sequences" => {
                     meter
                         .u64_observable_gauge(name)
@@ -994,6 +1077,8 @@ mod tests {
                 ..Counts::default()
             },
             &Levels {
+                draining: 1,
+                admitted: 5,
                 sequences_waiting: 2,
                 sequences_running: 3,
                 pools: pools(600),
@@ -1063,6 +1148,8 @@ mod tests {
             requests_overloaded: 4,
             requests_failed: 1,
             streams_failed: 2,
+            requests_draining: 3,
+            streams_drain_cut: 1,
             steps: 2 * STEP_QUANTUM,
             step_micros: 3 * STEP_MICROS_QUANTUM,
             step_rows: 4 * STEP_QUANTUM,
@@ -1080,6 +1167,8 @@ mod tests {
             cache_promoted_blocks: 4 * BLOCK_QUANTUM,
         };
         let levels = Levels {
+            draining: 1,
+            admitted: 6,
             sequences_waiting: 2,
             sequences_running: 3,
             pools: vec![
@@ -1102,6 +1191,12 @@ mod tests {
         }
         for &(name, _) in GAUGE_INSTRUMENTS {
             match name {
+                "engine.node.draining" | "engine.node.admitted" => emit_drain_observations(
+                    Some(name),
+                    "weights-hash",
+                    (levels.draining, levels.admitted),
+                    &mut push,
+                ),
                 "engine.node.sequences" => emit_sequence_observations(
                     "weights-hash",
                     levels.sequences_waiting,
