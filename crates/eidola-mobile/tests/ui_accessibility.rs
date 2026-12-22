@@ -15,6 +15,7 @@ use eidola_mobile::protocol::Hello;
 use eidola_mobile::ui::app::{AppView, Booted};
 use eidola_mobile::ui::host::{Page, ShellHost};
 use eidola_mobile::ui::i18n::msg;
+use eidola_mobile::ui::theme;
 use eidola_mobile::ui::widgets::screen_focus;
 use gpui::{
     App, AppContext as _, Modifiers, Role, SharedString, TestAppContext, VisualTestContext, px,
@@ -537,4 +538,90 @@ fn an_opened_conversation_says_which_it_is(cx: &mut TestAppContext) {
     for name in ["conversation/title", "space/view"] {
         assert_eq!(tree.probed(name).label.as_deref(), Some(untitled.as_ref()));
     }
+}
+
+/// A narrow phone.
+const WIDTH: f32 = 360.;
+
+/// Everything named on the screen is within its width, and has room.
+fn fits(phone: &mut Phone, screen: &str) {
+    phone.wait_for(&format!("{screen}/title"));
+    for (name, entry) in phone.entries() {
+        let bounds = entry.bounds;
+        assert!(
+            bounds.left() >= px(0.) && bounds.right() <= px(WIDTH + 0.5),
+            "{name} on {screen} leaves the screen: {bounds:?}"
+        );
+        assert!(
+            bounds.size.width > px(0.) && bounds.size.height > px(0.),
+            "{name} on {screen} has no room: {bounds:?}"
+        );
+        if entry.role == Role::Button {
+            let least = bounds.size.width.min(bounds.size.height);
+            assert!(least >= px(48.), "{name} on {screen} shrank: {bounds:?}");
+        }
+    }
+}
+
+/// The largest text either setting gives, on a narrow phone, in the language
+/// with the longest words: everything named stays on the screen's width, and
+/// what the device adds is not written to the profile.
+#[gpui::test]
+fn every_screen_lays_out_at_the_devices_largest_text(cx: &mut TestAppContext) {
+    let enlarge = |phone: &mut Phone| {
+        phone.cx.simulate_resize(size(px(WIDTH), px(1600.)));
+        phone
+            .cx
+            .update(|_, cx| theme::set_system_text_size(53., cx));
+        let scale = phone.cx.update(|_, cx| theme::font_scale(cx));
+        assert_eq!(scale, eidola_app_core::config::FONT_SCALE_MAX);
+    };
+
+    let mut phone = Phone::start(cx, &["fr"], Profile::Account);
+    let small = phone.wait_for("library/line").bounds.size.height;
+    enlarge(&mut phone);
+    let large = phone.wait_for("library/line").bounds.size.height;
+    assert!(large >= small * 1.9, "{small:?} grew only to {large:?}");
+    fits(&mut phone, "library");
+    phone.tap("library/settings");
+    fits(&mut phone, "settings");
+    phone.tap("settings/appearance");
+    fits(&mut phone, "appearance");
+    // The app's own setting is still the reader's.
+    assert_eq!(
+        phone.wait_for("appearance/text-size").label.as_ref(),
+        "100\u{a0}%"
+    );
+    phone.tap("appearance/back");
+    for screen in ["updates", "wallet", "about"] {
+        phone.tap(&format!("settings/{screen}"));
+        fits(&mut phone, screen);
+        phone.tap(&format!("{screen}/back"));
+    }
+    phone.tap("settings/account");
+    fits(&mut phone, "account");
+    phone.tap("account/purchase");
+    fits(&mut phone, "purchase");
+}
+
+#[gpui::test]
+fn the_first_run_lays_out_at_the_devices_largest_text(cx: &mut TestAppContext) {
+    let mut phone = Phone::start(cx, &["fr"], Profile::New);
+    phone.cx.simulate_resize(size(px(WIDTH), px(1600.)));
+    phone
+        .cx
+        .update(|_, cx| theme::set_system_text_size(53., cx));
+    for page in ["about", "responsibility"] {
+        phone.wait_for(&format!("onboarding/page/{page}"));
+        fits(&mut phone, "onboarding");
+        phone.tap("onboarding/cta/understood");
+    }
+    phone.wait_for("onboarding/page/get-started");
+    fits(&mut phone, "onboarding");
+    // A line longer than the screen wraps rather than running off it.
+    let link = phone.wait_for("onboarding/link/unlinkability").bounds;
+    assert!(link.size.height > px(60.), "{link:?}");
+    phone.tap("onboarding/cta/existing-account");
+    phone.wait_for("onboarding/page/existing-account");
+    fits(&mut phone, "onboarding");
 }

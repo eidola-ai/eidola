@@ -29,7 +29,8 @@ appearance-text-smaller = Smaller text, currently { $percent }
 appearance-text-larger = Larger text, currently { $percent }
 appearance-text-reset = Reset
 appearance-text-reset-name = Reset text size to 100%
-appearance-text-size-note = Scales all text.
+# The app's setting multiplies the one in the phone's own settings.
+appearance-text-size-note = Scales all text, on top of your phone’s own text size.
 appearance-language = Language
 appearance-language-note = Follow the system uses the first of your phone’s languages that Eidola speaks, and English when it speaks none of them.
 appearance-failed = Couldn’t save that. { $reason }
