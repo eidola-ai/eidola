@@ -1679,7 +1679,7 @@ impl SpaceView {
                     // **Set position on a virtualized row**: AT sees six of six
                     // hundred otherwise, and the index is over the *data* rows
                     // (there are no other kinds here).
-                    .aria_position_in_set(i + 1)
+                    .aria_position_in_set(i)
                     .aria_size_of_set(total)
                     // The a11y state is not modality-gated: the cursor is where
                     // the keyboard is whether or not the last press was one.

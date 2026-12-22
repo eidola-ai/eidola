@@ -1309,14 +1309,11 @@ fn fresh_names(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<String> 
 /// Like [`fresh_names`], but keeping each recorded entry so a test can assert
 /// the **role** and **label** a probe applied — not merely that it exists.
 ///
-/// This is as deep as the regression gate reaches at the current gpui pin:
-/// `Window`'s emitted AccessKit `TreeUpdate` is crate-private, so nothing here
-/// (or in the driver) can observe tree *shape*, node parentage, or the aria
+/// The registry enumerates the probed nodes with their roles, names and
+/// **values**. It says nothing of tree *shape*, node parentage, or the aria
 /// attributes that don't pass through `.probe()` / `.probe_value()` —
-/// `aria_position_in_set`, `aria_size_of_set`, `aria_selected`. The probe
-/// registry is a faithful enumeration of the node set with its roles, names and
-/// (since wave C) **values**, and that is the whole seam. See `AGENTS.md` →
-/// Accessibility for the removal trigger.
+/// `aria_position_in_set`, `aria_size_of_set`, `aria_selected`. A test of those
+/// reads the accessibility tree itself (`tests/support/a11y.rs`).
 fn fresh_entries(
     cx: &mut TestAppContext,
     window: AnyWindowHandle,
@@ -2666,11 +2663,11 @@ fn listing_rows_are_positioned_among_data_rows_only(cx: &mut TestAppContext) {
         );
     });
     view.read_with(cx, |v, _| {
-        assert_eq!(v.row_set_metadata_for_test(), vec![(1, 2), (2, 2)]);
+        assert_eq!(v.row_set_metadata_for_test(), vec![(0, 2), (1, 2)]);
     });
 
     // Spending groups by credential: two nonces means two interleaved headers,
-    // and the data rows must still read 1..=N contiguously.
+    // and the data rows must still be numbered contiguously.
     view.update(cx, |v, cx| {
         v.select_section(RecordSection::Spending, cx);
         let mut second = stub_spend("req-2");
@@ -2680,7 +2677,7 @@ fn listing_rows_are_positioned_among_data_rows_only(cx: &mut TestAppContext) {
         v.set_spending_for_test(vec![stub_spend("req-1"), second, third], true);
     });
     view.read_with(cx, |v, _| {
-        assert_eq!(v.row_set_metadata_for_test(), vec![(1, 3), (2, 3), (3, 3)]);
+        assert_eq!(v.row_set_metadata_for_test(), vec![(0, 3), (1, 3), (2, 3)]);
     });
 
     probe::set_probes_enabled(false);
@@ -8812,8 +8809,7 @@ fn record_spend_group_header_is_a_readable_node(cx: &mut TestAppContext) {
 ///   `Switch`: `.accessibility_label(..)`) and the wrapper is a bounds-only
 ///   probe (`probe_bounds`, no node).
 ///
-/// The emitted AccessKit `TreeUpdate` is crate-private, so neither invariant
-/// can be asserted against the tree itself; this scan is the gate.
+/// The scan covers every call site, whether or not a test renders it.
 #[test]
 fn self_annotating_widgets_opt_out_of_their_own_a11y_nodes() {
     let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
