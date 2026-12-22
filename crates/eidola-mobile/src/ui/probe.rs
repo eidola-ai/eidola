@@ -13,9 +13,11 @@
 //! same tree a screen reader uses, and tap their centres. A release bundle
 //! carries no names.
 
+use eidola_gui_common::probe::liveness;
 use gpui::{Role, SharedString, StatefulInteractiveElement};
 
-/// A probed element's role and label. Bounded on
+/// A probed element's role and label, and whether it is announced (an `Alert`
+/// or a `Status` is). Bounded on
 /// [`StatefulInteractiveElement`], so an element must carry an id first.
 pub trait Probe: StatefulInteractiveElement + Sized {
     fn probe(
@@ -24,7 +26,10 @@ pub trait Probe: StatefulInteractiveElement + Sized {
         role: Role,
         label: impl Into<SharedString>,
     ) -> Self {
-        let element = self.role(role).aria_label(label.into());
+        let mut element = self.role(role).aria_label(label.into());
+        if let Some(live) = liveness(role) {
+            element = element.aria_live(live);
+        }
         #[cfg(feature = "dev")]
         let element = element.accessibility_id(name.into());
         #[cfg(not(feature = "dev"))]

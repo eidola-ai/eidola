@@ -106,9 +106,8 @@ fn library_listing_is_a_named_list(cx: &mut TestAppContext) {
 }
 
 /// The Library's one op-error banner: a refused create / rename / archive is an
-/// `Alert` whose label is the sentence itself (there is no `aria_live` at this
-/// pin, so an Alert is perceivable but silent — the message must therefore be
-/// what a reader lands on), beside a real Dismiss button.
+/// `Alert` whose label is the sentence itself, which is what is announced and
+/// what a reader lands on, beside a real Dismiss button.
 #[gpui::test]
 fn library_op_error_banner_is_an_alert_with_a_dismiss(cx: &mut TestAppContext) {
     let _guard = probes_on();
@@ -814,8 +813,8 @@ fn a_streaming_reply_is_not_an_article(cx: &mut TestAppContext) {
 #[gpui::test]
 fn space_failure_and_cascade_notices_are_alerts(cx: &mut TestAppContext) {
     // Both notices used to be three unexplained buttons — the message itself
-    // was a node-less div. The message is the **value** (the channel the macOS
-    // adapter announces from once `aria_live` exists upstream).
+    // was a node-less div. The message is the **value**, which an alert
+    // announces along with its label.
     let _guard = probes_on();
 
     let stores = ready_stores(cx);
@@ -10848,8 +10847,7 @@ fn a_post_being_regenerated_keeps_its_node_and_loses_only_its_value(cx: &mut Tes
 /// two-regime rule — the `Input` owns the focus handle, so the *widget* is the
 /// node and the wrapper is bounds-only), its verbs say what their click does,
 /// and the index readout is a `Label` whose **label and value are the same
-/// short sentence** — the notices' shape, so it starts speaking the day gpui
-/// gains `aria_live` and is perceivable by review today.
+/// short sentence**, read when a screen reader moves to it.
 #[gpui::test]
 fn space_find_bar_probes_its_field_verbs_and_readout(cx: &mut TestAppContext) {
     let _guard = probes_on();

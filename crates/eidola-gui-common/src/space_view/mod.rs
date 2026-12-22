@@ -4276,12 +4276,9 @@ impl SpaceView {
                     .contain_mouse(Overlay::Popover)
                     // The notice was three unexplained buttons to a screen
                     // reader — "Dismiss", "Copy", "Retry" — because the message
-                    // itself was a node-less `div`. The message rides as the
-                    // **value**, not the label: the macOS adapter announces a
-                    // live region from a node's value and re-announces only when
-                    // that value changes, so this is the shape that starts
-                    // speaking the day `aria_live` exists upstream (audit §7,
-                    // U1). Until then it is at least perceivable.
+                    // itself was a node-less `div`. The label names the state
+                    // and the message is the **value**; the probe announces both
+                    // when the notice appears and when either changes.
                     .probe_value("space/error", Role::Alert, "Request failed", msg.clone())
                     .max_w(rems(34.))
                     .gap_2()
@@ -4480,8 +4477,8 @@ impl SpaceView {
                     .id("space-reference-notice")
                     .track_focus(&self.band_focus[Self::BAND_REFERENCE])
                     .contain_mouse(Overlay::Popover)
-                    // The sentence rides as the **value** — the announcement
-                    // channel, the shape the other two notices already use.
+                    // The sentence rides as the **value**, the shape the other
+                    // two notices use.
                     .probe_value(
                         "space/reference-notice",
                         Role::Alert,
@@ -4614,8 +4611,7 @@ impl SpaceView {
                     // the failure notice above and `crate::overlay`).
                     .contain_mouse(Overlay::Popover)
                     // Same shape as the failure notice: the sentence is the
-                    // value (the announcement channel), the label names the
-                    // state. Muted, not danger — nothing failed.
+                    // value, the label names the state. Muted, not danger — nothing failed.
                     .probe_value(
                         "space/cascade",
                         Role::Alert,

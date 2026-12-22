@@ -3003,8 +3003,8 @@ impl SpaceView {
         };
 
         // The readout is a `Label` whose **label and value are the same short
-        // sentence** — the notices' shape, so it starts speaking the day gpui
-        // gains `aria_live` and is perceivable by review today.
+        // sentence**. It is not a live region: a screen reader speaks it when
+        // the reader moves to it, not as it changes.
         //
         // **The empty case is qualified by what the rest of the space holds.**
         // "No results" standing beside "3 total" is a contradiction on its
