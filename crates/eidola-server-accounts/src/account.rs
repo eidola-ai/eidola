@@ -180,6 +180,11 @@ pub struct BalancesResponse {
     pub pools: Vec<BalancePool>,
     /// Unrecovered chargeback value, valued in the original payment currency.
     pub debts: Vec<CashDebt>,
+    /// The required documents (`terms_of_service`, `privacy_policy`) this
+    /// account has not accepted at their current versions. While any is
+    /// listed, purchases and credential issuance answer `428`; accept them
+    /// through `GET /v1/terms` and `POST /v1/account/terms`.
+    pub terms_outstanding: Vec<String>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -363,6 +368,24 @@ pub(crate) fn missing_documents<'a>(
         .collect()
 }
 
+/// The required documents `account_id` has not accepted at their required
+/// versions: what [`ensure_terms_accepted`] refuses on, and what the balance
+/// read reports so an owner learns of it before a conversion is refused.
+pub(crate) async fn outstanding_documents(
+    client: &deadpool_postgres::Object,
+    account_id: Uuid,
+) -> Result<Vec<String>, ServerError> {
+    let required = db::get_required_documents(client).await?;
+    if required.is_empty() {
+        return Ok(Vec::new());
+    }
+    let accepted = db::get_accepted_versions(client, account_id).await?;
+    Ok(missing_documents(&required, &accepted)
+        .into_iter()
+        .map(str::to_owned)
+        .collect())
+}
+
 /// Gate for purchases and credential issuance: the account must have
 /// accepted every required document at (or above) the cluster-wide
 /// required version (the `required_document_version` table, advanced by the
@@ -372,12 +395,7 @@ pub(crate) async fn ensure_terms_accepted(
     client: &deadpool_postgres::Object,
     account_id: Uuid,
 ) -> Result<(), ServerError> {
-    let required = db::get_required_documents(client).await?;
-    if required.is_empty() {
-        return Ok(());
-    }
-    let accepted = db::get_accepted_versions(client, account_id).await?;
-    let missing = missing_documents(&required, &accepted);
+    let missing = outstanding_documents(client, account_id).await?;
     if missing.is_empty() {
         Ok(())
     } else {
@@ -949,6 +967,8 @@ pub async fn get_balances(
     State(state): State<AppState>,
 ) -> Result<Json<BalancesResponse>, ServerError> {
     let (total, pools) = db::get_balance_pools(&state.db_pool, account_id).await?;
+    let terms_outstanding =
+        outstanding_documents(&db::checkout(&state.db_pool).await?, account_id).await?;
 
     let pools = pools
         .into_iter()
@@ -978,6 +998,7 @@ pub async fn get_balances(
                 amount_minor: debt.amount_minor,
             })
             .collect(),
+        terms_outstanding,
     }))
 }
 

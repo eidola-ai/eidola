@@ -814,7 +814,8 @@
         "required": [
           "available",
           "pools",
-          "debts"
+          "debts",
+          "terms_outstanding"
         ],
         "properties": {
           "available": {
@@ -835,6 +836,13 @@
               "$ref": "#/components/schemas/BalancePool"
             },
             "description": "Per-pool breakdown, earliest expiry first."
+          },
+          "terms_outstanding": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The required documents (`terms_of_service`, `privacy_policy`) this\naccount has not accepted at their current versions. While any is\nlisted, purchases and credential issuance answer `428`; accept them\nthrough `GET /v1/terms` and `POST /v1/account/terms`."
           }
         }
       },
