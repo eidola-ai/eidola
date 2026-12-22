@@ -82,6 +82,7 @@ chat-menu-select-all = 全選
 chat-menu-quote = 引用
 chat-menu-quote-reply = 在回覆中引用
 chat-menu-quote-elsewhere = 引用到別處…
+chat-menu-quoted-by = 檢視引用者…
 
 # --- The map along the window’s edge (src/space_view/minimap.rs) ---
 
