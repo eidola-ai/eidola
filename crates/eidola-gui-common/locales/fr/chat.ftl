@@ -20,9 +20,9 @@ chat-copy = Copier
 chat-copy-error-label = Copier le message d’erreur
 chat-error-name = Échec de la requête
 chat-quote-elsewhere-name = La citation mène ailleurs
-chat-quote-elsewhere = Ce passage est cité d’une conversation à laquelle vous ne participez pas : il n’y a donc nulle part où aller d’ici.
+chat-quote-elsewhere = Ce passage est cité d’une conversation à laquelle vous ne participez pas : il n’y a donc nulle part où aller d’ici.
 chat-paused-name = Réponses en pause
-chat-paused = Réponses en pause : la conversation a atteint sa limite de réponses en chaîne ({ $limit }). Demandez une réponse pour continuer.
+chat-paused = Réponses en pause : la conversation a atteint sa limite de réponses en chaîne ({ $limit }). Demandez une réponse pour continuer.
 chat-ask = Demander à { $name }
 chat-ask-continue-label = Demander à { $name } de continuer
 
@@ -42,7 +42,7 @@ chat-post-edit = Modifier
 chat-post-edit-label = Modifier ce message
 chat-post-regenerate = Régénérer
 chat-post-regenerate-label = Régénérer cette réponse
-chat-draft-open = Brouillon : ouvrir pour modifier
+chat-draft-open = Brouillon : ouvrir pour modifier
 chat-loading-model = Chargement du modèle…
 chat-thinking = Raisonnement…
 chat-thinking-show = Afficher le raisonnement
@@ -67,7 +67,7 @@ chat-composer = Zone de rédaction
 chat-composer-resize = Redimensionner la zone de rédaction
 chat-composer-post = Publier
 chat-composer-post-quiet = Publier en silence
-chat-composer-post-quiet-label = Publier en silence : n’avertir personne
+chat-composer-post-quiet-label = Publier en silence : n’avertir personne
 chat-composer-home = Voir en contexte
 
 # --- The menu a right-click opens (src/space_view/context_menu.rs) ---
@@ -88,7 +88,7 @@ chat-map = Carte de la conversation
 chat-map-responding = { $name }, en train de répondre
 chat-map-draft = Brouillon
 chat-map-post = Message
-chat-map-node = { $name } : { $snippet }
+chat-map-node = { $name } : { $snippet }
 chat-map-node-matches = { $node }. { $matches }
 
 # --- Quoting into another conversation (src/space_view/references.rs) ---
@@ -96,7 +96,7 @@ chat-map-node-matches = { $node }. { $matches }
 chat-quote-into-name = Citer dans une autre conversation
 chat-quote-into-heading = Citer dans
 chat-quote-into-meaning-name = Ce qu’implique cette citation
-chat-quote-into-meaning = Ce passage sera visible par tous les participants de { $title }. Le citer le copie : les modifications ultérieures faites ici ne le changeront pas là-bas.
+chat-quote-into-meaning = Ce passage sera visible par tous les participants de { $title }. Le citer le copie : les modifications ultérieures faites ici ne le changeront pas là-bas.
 chat-quote-into-confirm = Citer là-bas
 chat-quote-into-confirm-label = Citer dans { $title }
 chat-quote-into-cancel = Annuler
@@ -110,12 +110,12 @@ chat-space-untitled = Espace sans titre
 
 # --- The quoted passages listed under a post (src/space_view/references.rs) ---
 
-chat-reference = Référence { $index } : { $name } — { $passage }
-chat-reference-ended = Référence { $index } : { $name } — { $ending } — { $passage }
+chat-reference = Référence { $index } : { $name } — { $passage }
+chat-reference-ended = Référence { $index } : { $name } — { $ending } — { $passage }
 chat-reference-earlier = a cité une version antérieure
 chat-reference-whole = mentionné
 chat-reference-remove = Retirer cette référence
-chat-reference-keep = Conserver cette référence
+chat-reference-keep = Garder cette référence
 chat-reference-undo = rétablir
 chat-reference-embed = insérer
 chat-reference-embed-label = Insérer cette citation dans le brouillon
@@ -144,8 +144,8 @@ chat-trace-unanswered-calls =
     }
 chat-trace-unanswered = aucune réponse
 chat-trace-activity = activité
-chat-trace-round = Étape { $n } : { $name } — { $detail }
-chat-trace-round-bare = Étape { $n } : { $name }
+chat-trace-round = Étape { $n } : { $name } — { $detail }
+chat-trace-round-bare = Étape { $n } : { $name }
 chat-trace-unnamed = (outil sans nom)
 chat-trace-round-declined = refus
 chat-trace-no-reason = aucune raison donnée

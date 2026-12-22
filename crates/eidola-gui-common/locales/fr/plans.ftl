@@ -26,8 +26,8 @@ plans-price-cadence =
 
 plans-credits-one-time =
     { $count ->
-        [one] { $credits } crédit, expire un an après l'achat
-       *[other] { $credits } crédits, expirent un an après l'achat
+        [one] { $credits } crédit, expire un an après l’achat
+       *[other] { $credits } crédits, expirent un an après l’achat
     }
 plans-credits-recurring =
     { $count ->
