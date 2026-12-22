@@ -58,6 +58,7 @@ use super::layout::{GutterPlacement, compact_gutter_occupancy, page_layout};
 use super::model::{NodeSrc, TreeNode};
 use super::{POST_PAD_Y, SpaceView};
 use crate::focus::TabRegion;
+use crate::i18n::fmt;
 use crate::overlay::{Contain, Overlay};
 use crate::probe::Probe;
 
@@ -2996,15 +2997,17 @@ impl SpaceView {
             None
         } else {
             match space_total {
-                Some(n) if n > 0 => Some(crate::i18n::msg::find_total(cx, n)),
+                Some(n) if n > 0 => {
+                    Some(crate::i18n::msg::find_total(cx, fmt::number(cx, n as i64)))
+                }
                 Some(_) => None,
                 None => Some(crate::i18n::msg::find_total_counting(cx)),
             }
         };
 
-        // The readout is a `Label` whose **label and value are the same short
-        // sentence** — the notices' shape, so it starts speaking the day gpui
-        // gains `aria_live` and is perceivable by review today.
+        // The readout is a live `Label` whose **label and value are the same
+        // short sentence**: it is found by review, and spoken as the query and
+        // the arrows change it while the keyboard stays in the field.
         //
         // **The empty case is qualified by what the rest of the space holds.**
         // "No results" standing beside "3 total" is a contradiction on its
@@ -3017,7 +3020,11 @@ impl SpaceView {
         // not made yet.
         let readout: SharedString = match (has_query, index) {
             (false, _) => SharedString::default(),
-            (true, Some(i)) => crate::i18n::msg::find_count(cx, i, total),
+            (true, Some(i)) => crate::i18n::msg::find_count(
+                cx,
+                fmt::number(cx, i as i64),
+                fmt::number(cx, total as i64),
+            ),
             (true, None) if settled_total.is_some() => {
                 crate::i18n::msg::find_no_results_in_branch(cx)
             }
@@ -3105,6 +3112,7 @@ impl SpaceView {
                         readout.clone(),
                         readout.clone(),
                     )
+                    .aria_live(gpui::Live::Polite)
                     .flex_none()
                     .min_w(px(64.))
                     .text_sm()
@@ -3203,23 +3211,14 @@ impl SpaceView {
         )
     }
 
-    /// One of the two step arrows. **One predicate decides the role, the
-    /// tab-stopness and the activation**, so a bar that is focused when the
-    /// last match disappears cannot keep a live `on_click` for a step that
-    /// does nothing — nor a node claiming to be a button for one.
+    /// One of the two step arrows. **One predicate decides the
+    /// disabled state, the tab-stopness and the activation**, so a bar that is
+    /// focused when the last match disappears cannot keep a live `on_click` for
+    /// a step that does nothing.
     ///
     /// The arrows deliberately keep painting with no results (a bar losing
-    /// controls under the reader's hand is worse than dimmed ones), and that
-    /// is exactly why the *role* has to move with the handler: this gpui rev
-    /// exposes no `aria_disabled`, and `Window::handle_a11y_action` answers
-    /// `Action::Click` by synthesizing a press at the node's centre — so a
-    /// `Role::Button` left standing with no listener is a control VoiceOver
-    /// offers, activates, and silently does nothing with. `Role::Label` keeps
-    /// the glyph and its name readable while claiming nothing about pressing
-    /// it, and derives neither focusability nor a tab stop (`focus::is_tab_stop`).
-    /// It is `references::footnote_row`'s rule — the role tracks whether a
-    /// handler attaches — reaching the one control in this bar that outlives
-    /// its own verb.
+    /// controls under the reader's hand is worse than dimmed ones), and are
+    /// disabled while they do.
     #[allow(clippy::too_many_arguments)]
     fn find_step_button(
         &self,
@@ -3232,14 +3231,10 @@ impl SpaceView {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let theme = cx.theme();
-        let role = if enabled {
-            gpui::Role::Button
-        } else {
-            gpui::Role::Label
-        };
         let el = div()
             .id(id)
-            .probe(probe, role, aria)
+            .probe(probe, gpui::Role::Button, aria)
+            .probe_disabled(!enabled)
             .flex_none()
             .px_2()
             .py_1()
@@ -3258,7 +3253,6 @@ impl SpaceView {
                 }))
         } else {
             el.text_color(theme.muted_foreground.opacity(0.4))
-                .tab_stop(false)
                 .child(glyph)
         }
     }

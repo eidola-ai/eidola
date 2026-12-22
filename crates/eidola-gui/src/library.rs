@@ -28,7 +28,9 @@ use gpui_component::{
 };
 
 use crate::actions::CloseWindow;
+use crate::error_copy;
 use crate::focus::TabRegion as _;
+use crate::i18n::fmt::{self, Grain};
 use crate::i18n::msg;
 use crate::participants::load_error_panel;
 use crate::probe::Probe as _;
@@ -122,7 +124,21 @@ pub struct LibraryView {
 impl LibraryView {
     pub fn new(stores: Stores, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let spaces = stores.spaces.clone();
-        let _subscriptions = vec![cx.observe(&spaces, |_, _, cx| cx.notify())];
+        let _subscriptions = vec![
+            cx.observe(&spaces, |_, _, cx| cx.notify()),
+            // A control that went away under the keyboard (a message dismissed,
+            // a retry that worked, the listing itself once its last row is
+            // archived) hands it to the listing, or to the window when there is
+            // no listing to stand on.
+            cx.on_focus_lost(window, |this, window, cx| {
+                let home = if this.cursor(cx).is_some() {
+                    this.list_focus.clone()
+                } else {
+                    this.focus_handle.clone()
+                };
+                window.focus(&home, cx);
+            }),
+        ];
         spaces.update(cx, |s, cx| s.refresh(cx));
 
         let focus_handle = cx.focus_handle();
@@ -480,8 +496,14 @@ impl LibraryView {
             .title
             .clone()
             .or_else(|| space.snippet.clone())
-            .unwrap_or_else(|| "Untitled space".to_string())
-            .into();
+            .map(SharedString::from)
+            .unwrap_or_else(|| msg::library_row_untitled(cx));
+        let date = SharedString::from(fmt::relative_past(
+            cx,
+            space.last_activity_at,
+            eidola_app_core::now_ms(),
+            Grain::Day,
+        ));
 
         // Title content: when this row is being renamed, show the inline
         // input; otherwise show the static title or snippet.
@@ -498,13 +520,13 @@ impl LibraryView {
                     .probe_bounds(
                         "library/rename-input",
                         gpui::Role::TextInput,
-                        "Rename space",
+                        msg::library_rename_field(cx),
                     )
                     .flex_1()
                     .flex()
                     .child(
                         Input::new(input_state)
-                            .aria_label("Rename space")
+                            .aria_label(msg::library_rename_field(cx))
                             .py(crate::theme::INPUT_PY)
                             .flex_1(),
                     )
@@ -513,13 +535,8 @@ impl LibraryView {
                 div().flex_1().into_any_element()
             }
         } else {
-            let (line, is_fallback) = match (&space.title, &space.snippet) {
-                (Some(t), _) => (t.clone(), false),
-                (None, Some(s)) => (s.clone(), true),
-                (None, None) => ("Untitled space".to_string(), true),
-            };
-            let mut title_el = div().flex_1().truncate().child(SharedString::from(line));
-            if is_fallback {
+            let mut title_el = div().flex_1().truncate().child(row_label.clone());
+            if space.title.is_none() {
                 title_el = title_el.text_color(theme.muted_foreground);
             }
             title_el.into_any_element()
@@ -529,6 +546,8 @@ impl LibraryView {
         // their hover appearance doesn't shift the date column. Two quiet ghost
         // buttons: the pencil starts the inline rename, the × archives. Both are
         // revealed on hover and hidden while this row is itself being renamed.
+        let rename_label = msg::library_row_rename(cx, row_label.to_string());
+        let archive_label = msg::library_row_archive(cx, row_label.to_string());
         let mut reveal_slot = h_flex().w_12().gap_1().justify_end();
         if hovered && !is_renaming {
             // **Both-phase propagation block.** Each affordance is wrapped in a
@@ -553,7 +572,7 @@ impl LibraryView {
                         .probe(
                             format!("library/row/{idx}/rename"),
                             gpui::Role::Button,
-                            format!("Rename {row_label}"),
+                            rename_label.clone(),
                         )
                         .on_click(cx.listener(move |_, _, window, cx| {
                             cx.stop_propagation();
@@ -582,6 +601,7 @@ impl LibraryView {
                                 // ("Aa") is the quiet text-edit affordance that
                                 // reads as "rename this title".
                                 .icon(IconName::CaseSensitive)
+                                .tooltip(rename_label)
                                 .tab_stop(false),
                         ),
                 )
@@ -591,10 +611,16 @@ impl LibraryView {
                         .probe(
                             format!("library/row/{idx}/archive"),
                             gpui::Role::Button,
-                            format!("Archive {row_label}"),
+                            archive_label.clone(),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
+                            // The row below takes this one's place, and its
+                            // verbs this one's focus — so the keyboard goes
+                            // back to the listing, on that row, rather than
+                            // onto a second Archive.
+                            this.focused_row = idx;
+                            window.focus(&this.list_focus, cx);
                             this.archive(archive_id.clone(), cx);
                         }))
                         .debug_selector(move || format!("archive-x-{idx}"))
@@ -612,6 +638,7 @@ impl LibraryView {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Close)
+                                .tooltip(archive_label)
                                 .tab_stop(false),
                         ),
                 );
@@ -620,12 +647,15 @@ impl LibraryView {
         let mut row = h_flex()
             .id(("space-row", idx))
             // The list holds the keyboard and moves a cursor over its rows, so
-            // a row is a *managed descendant*, never a tab stop — see
-            // `probe_delegating` and [`Self::list_focus`].
-            .probe_delegating(
+            // a row is a *managed descendant*, never a tab stop: the probe of
+            // `probe_delegating` (see [`Self::list_focus`]), with when the
+            // space was last active as its value.
+            .probe_inner(
                 format!("library/row/{idx}"),
                 gpui::Role::ListItem,
                 row_label,
+                Some(date.clone()),
+                false,
             )
             // `uniform_list` renders only the visible window, so without the
             // set metadata AT sees "6 spaces" in a library of six hundred.
@@ -678,10 +708,7 @@ impl LibraryView {
                     .text_sm()
                     .whitespace_nowrap()
                     .text_color(theme.muted_foreground)
-                    .child(SharedString::from(relative_date(
-                        space.last_activity_at,
-                        eidola_app_core::now_ms(),
-                    ))),
+                    .child(date),
             )
             .child(reveal_slot);
 
@@ -792,15 +819,13 @@ impl Render for LibraryView {
             .spaces
             .read(cx)
             .op_error()
-            .map(|e| crate::error_copy::space_refusal(e, cx).to_string());
+            .map(|e| error_copy::space_refusal(e, cx));
         // The *read's* error is a different question from a write's refusal
         // (STATE.md), so it gets its own two answers below rather than sharing
         // the banner: "we couldn't load your spaces" and "we couldn't refresh
         // them" are the reader's cue to retry, not to acknowledge.
         let index = self.spaces.read(cx).index();
-        let load_error = index
-            .error()
-            .map(|e| crate::error_copy::text(e, cx).to_string());
+        let load_error = index.error().map(|e| error_copy::text(e, cx));
         let has_listing = index.has_value();
 
         let mut root = crate::chrome::round_client_corners(v_flex(), window)
@@ -829,12 +854,11 @@ impl Render for LibraryView {
                 .child(
                     div()
                         .id("library-title")
-                        .probe("library/title", gpui::Role::Heading, "Library")
-                        .aria_level(1)
+                        .probe("library/title", gpui::Role::Label, msg::library_title(cx))
                         .text_sm()
                         .italic()
                         .text_color(theme.muted_foreground)
-                        .child("Library"),
+                        .child(msg::library_title(cx)),
                 )
                 .child(div().h(px(1.)).flex_1().bg(theme.border)),
         );
@@ -845,7 +869,12 @@ impl Render for LibraryView {
             root = root.child(
                 h_flex()
                     .id("library-op-error")
-                    .probe("library/op-error", gpui::Role::Alert, err.clone())
+                    .probe_value(
+                        "library/op-error",
+                        gpui::Role::Alert,
+                        err.clone(),
+                        err.clone(),
+                    )
                     .mx_10()
                     .mb_2()
                     .px_3()
@@ -861,12 +890,16 @@ impl Render for LibraryView {
                             .min_w_0()
                             .text_sm()
                             .text_color(theme.danger)
-                            .child(SharedString::from(err.clone())),
+                            .child(err),
                     )
                     .child(
                         div()
                             .id("library-op-error-dismiss")
-                            .probe("library/op-error/dismiss", gpui::Role::Button, "Dismiss")
+                            .probe(
+                                "library/op-error/dismiss",
+                                gpui::Role::Button,
+                                msg::library_error_dismiss(cx),
+                            )
                             .cursor_pointer()
                             .text_color(theme.muted_foreground)
                             .hover(|s| s.text_color(theme.foreground))
@@ -896,9 +929,9 @@ impl Render for LibraryView {
                     .items_center()
                     .child(load_error_panel(
                         "library/retry",
-                        "Couldn't load your spaces.",
+                        msg::library_failed(cx),
                         err,
-                        "Retry",
+                        msg::library_retry(cx),
                         cx,
                         cx.listener(|this, _, _, cx| {
                             this.spaces.update(cx, |s, cx| s.refresh(cx));
@@ -912,35 +945,60 @@ impl Render for LibraryView {
         // beside it. (Also the shape of an empty-but-stale Library: the rows
         // are honest as of the last read, and the strip says the last read is
         // no longer the last word.)
-        if load_error.is_some() {
+        if let Some(err) = load_error {
             root = root.child(
-                h_flex().w_full().px_10().pb_2().justify_center().child(
-                    div()
-                        .id("library-refresh-retry")
-                        .probe("library/retry", gpui::Role::Button, "Retry")
-                        .cursor_pointer()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .hover(|s| s.text_color(theme.foreground))
-                        .child("Couldn't refresh — retry")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.spaces.update(cx, |s, cx| s.refresh(cx));
-                        })),
-                ),
+                h_flex()
+                    .id("library-refresh-error")
+                    .probe_value(
+                        "library/refresh-error",
+                        gpui::Role::Alert,
+                        msg::library_refresh_failed(cx, err.to_string()),
+                        msg::library_refresh_failed(cx, err.to_string()),
+                    )
+                    .w_full()
+                    .px_10()
+                    .pb_2()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("library-refresh-retry")
+                            .probe(
+                                "library/retry",
+                                gpui::Role::Button,
+                                msg::library_stale_retry(cx),
+                            )
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.text_color(theme.foreground))
+                            .child(msg::library_stale_retry(cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.spaces.update(cx, |s, cx| s.refresh(cx));
+                            })),
+                    ),
             );
         }
 
         if count == 0 {
+            // Empty is an answer too, so it waits for one.
+            let words = if has_listing {
+                msg::library_empty(cx, crate::actions::primary_chord("N"))
+            } else {
+                msg::library_loading(cx)
+            };
             return root.child(
                 h_flex()
                     .flex_1()
                     .w_full()
                     .justify_center()
                     .items_center()
-                    .child(div().text_color(theme.muted_foreground).child(format!(
-                        "Nothing here yet — {} starts a new space.",
-                        crate::actions::primary_chord("N")
-                    ))),
+                    .child(
+                        div()
+                            .id("library-empty")
+                            .probe("library/empty", gpui::Role::Label, words.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(words),
+                    ),
             );
         }
 
@@ -979,7 +1037,7 @@ impl Render for LibraryView {
                     // `StatefulInteractiveElement`, where gpui's aria builders
                     // live), so the wrapper that already spans the viewport is
                     // where the `List` parent goes.
-                    .probe("library/list", gpui::Role::List, "Spaces")
+                    .probe("library/list", gpui::Role::List, msg::library_list(cx))
                     .tab_region(crate::focus::region::MAIN)
                     // **The listing's single tab stop lives on the element that
                     // carries the role.** `uniform_list` cannot take one
@@ -1011,29 +1069,5 @@ impl Render for LibraryView {
                     )),
             ),
         )
-    }
-}
-
-/// Quiet relative date for the listing: "today", "yesterday", "3d ago",
-/// "2w ago", "4mo ago", "1y ago". Coarse on purpose — a table of contents
-/// wants a sense of recency, not a timestamp.
-fn relative_date(then_ms: i64, now_ms: i64) -> String {
-    const MINUTE: i64 = 60_000;
-    const HOUR: i64 = 60 * MINUTE;
-    const DAY: i64 = 24 * HOUR;
-
-    let delta = (now_ms - then_ms).max(0);
-    if delta < DAY {
-        "today".to_string()
-    } else if delta < 2 * DAY {
-        "yesterday".to_string()
-    } else if delta < 7 * DAY {
-        format!("{}d ago", delta / DAY)
-    } else if delta < 30 * DAY {
-        format!("{}w ago", delta / (7 * DAY))
-    } else if delta < 365 * DAY {
-        format!("{}mo ago", delta / (30 * DAY))
-    } else {
-        format!("{}y ago", delta / (365 * DAY))
     }
 }

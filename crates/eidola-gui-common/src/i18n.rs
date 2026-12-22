@@ -53,6 +53,7 @@ use crate::stores::ConfigStore;
 
 include!(concat!(env!("OUT_DIR"), "/i18n_generated.rs"));
 
+mod component;
 pub mod fmt;
 
 /// One argument of a localized message. Aliased so call sites and the generated
@@ -138,11 +139,8 @@ thread_local! {
 /// The bundle for a shipped tag, built once per thread.
 ///
 /// **Building one is not cheap**: it re-parses the whole embedded FTL for the
-/// source locale *and* the requested one. That was affordable while the only
-/// caller was the startup alert — a handful of strings on a path about to end
-/// the process — and stopped being affordable the moment a *rendered* surface
-/// named its locale explicitly (`plans::PlanLabels`, once per label per row per
-/// frame, with the onboarding snap animation drawing every mounted slide).
+/// source locale *and* the requested one. A rendered surface that names its
+/// locale explicitly (`network_copy`) asks once per message per frame.
 fn cached(tag: &'static str) -> Rc<Localization> {
     BUNDLES.with(|bundles| {
         Rc::clone(
@@ -159,9 +157,9 @@ fn cached(tag: &'static str) -> Rc<Localization> {
 ///
 /// Two kinds of caller name their locale rather than asking for the active one:
 /// the surfaces that run before gpui does (the startup-failure alert, raised
-/// before `Application::run`, which has no `cx`), and a **shared component
-/// rendered by a host that is still English around it** (`plans::plan_rows`
-/// under Settings ▸ Account). Resolving the tag is pure — [`resolve`] over
+/// before `Application::run`, which has no `cx`), and shared copy that read the
+/// active tag once and formats several messages in it (`network_copy`).
+/// Resolving the tag is pure — [`resolve`] over
 /// [`system_preferred`] and the stored preference — so the whole path is
 /// available that early either way.
 ///
@@ -278,7 +276,7 @@ pub fn system_preferred() -> Vec<String> {
 /// global installed answers from the source locale too.
 pub fn install(cx: &mut App) {
     if !cx.has_global::<Localization>() {
-        cx.set_global(Localization::for_locale(SOURCE_LOCALE));
+        activate(SOURCE_LOCALE, cx);
     }
 }
 
@@ -308,6 +306,13 @@ pub fn preference_of(state: &ConfigState) -> LanguagePreference {
     preference(state.language.as_deref())
 }
 
+/// Make `tag` the active locale, for our messages and for the component
+/// library's own.
+fn activate(tag: &'static str, cx: &mut App) {
+    cx.set_global(Localization::for_locale(tag));
+    component::follow(tag);
+}
+
 /// Switch the active locale and repaint. The one path a locale ever changes
 /// through; also the QA seam the driver's `locale` command uses, mirroring
 /// `theme::apply_fixed`.
@@ -318,7 +323,7 @@ pub fn apply(tag: &str, cx: &mut App) {
     if active_locale(cx) == tag && cx.has_global::<Localization>() {
         return;
     }
-    cx.set_global(Localization::for_locale(tag));
+    activate(tag, cx);
     for handle in cx.windows() {
         handle.update(cx, |_, window, _| window.refresh()).ok();
     }

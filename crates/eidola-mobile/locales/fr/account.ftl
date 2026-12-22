@@ -93,3 +93,5 @@ wallet-expired = expiré
 wallet-failed = Impossible de lire le portefeuille. { $reason }
 account-id = Identifiant du compte
 account-secret = Secret du compte
+account-secret-hidden = masqué
+wallet-other = signalé comme « { $state } »

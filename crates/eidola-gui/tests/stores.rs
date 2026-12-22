@@ -1931,7 +1931,11 @@ fn a_participants_change_re_reads_a_live_transcript(cx: &mut TestAppContext) {
         .update(cx, |s, cx| s.open(posted.space_id.clone(), cx));
 
     let byline = |cx: &mut TestAppContext| {
-        space.read_with(cx, |s, _| s.messages().first().map(|m| m.byline.clone()))
+        space.read_with(cx, |s, cx| {
+            s.messages()
+                .first()
+                .map(|m| m.author.byline(cx).to_string())
+        })
     };
     wait_until(cx, "the transcript loads", |cx| byline(cx).is_some());
     assert_eq!(
@@ -1984,7 +1988,11 @@ fn a_lagged_bus_re_reads_a_live_transcript(cx: &mut TestAppContext) {
         .update(cx, |s, cx| s.open(posted.space_id.clone(), cx));
 
     let byline = |cx: &mut TestAppContext| {
-        space.read_with(cx, |s, _| s.messages().first().map(|m| m.byline.clone()))
+        space.read_with(cx, |s, cx| {
+            s.messages()
+                .first()
+                .map(|m| m.author.byline(cx).to_string())
+        })
     };
     wait_until(cx, "the transcript loads", |cx| byline(cx).is_some());
     assert_eq!(byline(cx).as_deref(), Some("You"));
@@ -2032,7 +2040,11 @@ fn a_participants_change_arriving_mid_operation_is_replayed(cx: &mut TestAppCont
         .update(cx, |s, cx| s.open(posted.space_id.clone(), cx));
 
     let byline = |cx: &mut TestAppContext| {
-        space.read_with(cx, |s, _| s.messages().first().map(|m| m.byline.clone()))
+        space.read_with(cx, |s, cx| {
+            s.messages()
+                .first()
+                .map(|m| m.author.byline(cx).to_string())
+        })
     };
     wait_until(cx, "the transcript loads", |cx| byline(cx).is_some());
     assert_eq!(byline(cx).as_deref(), Some("You"));
@@ -2465,7 +2477,11 @@ fn a_participants_change_reaches_a_brand_new_space_mid_save(cx: &mut TestAppCont
         s.arm_post_runner_for_test(cx);
     });
     let byline = |cx: &mut TestAppContext| {
-        space.read_with(cx, |s, _| s.messages().first().map(|m| m.byline.clone()))
+        space.read_with(cx, |s, cx| {
+            s.messages()
+                .first()
+                .map(|m| m.author.byline(cx).to_string())
+        })
     };
     assert_eq!(
         byline(cx).as_deref(),

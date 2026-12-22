@@ -946,7 +946,7 @@ impl SpaceView {
         // them is the mirror of withholding the quote verbs, and settles the
         // class from the other end. The **inspector's** dropdowns are left
         // alone: that panel is a column beside the pane and stays visible.
-        self.close_context_menu(cx);
+        self.close_context_menu(window, cx);
         self.close_quote_destination(window, cx);
         self.band_menu = None;
         self.highlight_picker = None;

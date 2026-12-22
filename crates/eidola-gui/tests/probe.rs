@@ -10,6 +10,8 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+#[path = "support/a11y.rs"]
+mod a11y;
 #[path = "support/backing.rs"]
 mod backing;
 use backing::Backing;
@@ -106,9 +108,8 @@ fn library_listing_is_a_named_list(cx: &mut TestAppContext) {
 }
 
 /// The Library's one op-error banner: a refused create / rename / archive is an
-/// `Alert` whose label is the sentence itself (there is no `aria_live` at this
-/// pin, so an Alert is perceivable but silent — the message must therefore be
-/// what a reader lands on), beside a real Dismiss button.
+/// `Alert` whose label is the sentence itself, which is what is announced and
+/// what a reader lands on, beside a real Dismiss button.
 #[gpui::test]
 fn library_op_error_banner_is_an_alert_with_a_dismiss(cx: &mut TestAppContext) {
     let _guard = probes_on();
@@ -210,7 +211,12 @@ fn library_failed_refresh_keeps_its_rows_and_offers_a_retry(cx: &mut TestAppCont
         gpui::Role::ListItem,
         "Tides and the moon",
     );
-    assert_probe(&entries, "library/retry", gpui::Role::Button, "Retry");
+    assert_probe(
+        &entries,
+        "library/retry",
+        gpui::Role::Button,
+        "Couldn't refresh — retry",
+    );
 
     probe::set_probes_enabled(false);
 }
@@ -770,8 +776,8 @@ fn a_stale_read_strip_stands_clear_of_the_find_bar(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_streaming_reply_is_not_an_article(cx: &mut TestAppContext) {
     // The §4 trap: a value bound to streaming text makes assistive technology
-    // restart the whole reply on every token. A stream therefore contributes
-    // no node at all until it finalizes into a settled post.
+    // restart the whole reply on every token. A stream is therefore a
+    // group named for its author, with no value, until it settles into a post.
     let _guard = probes_on();
 
     let stores = ready_stores(cx);
@@ -807,6 +813,15 @@ fn a_streaming_reply_is_not_an_article(cx: &mut TestAppContext) {
         vec!["space/post/0"],
         "only the settled post is an article while a reply streams"
     );
+    let (_, stream) = entries
+        .iter()
+        .find(|(n, _)| n == "space/streaming/1")
+        .expect("the reply in progress is in the tree");
+    assert_eq!(stream.role, gpui::Role::Group);
+    assert!(
+        stream.value.is_none(),
+        "and its text is not re-read per token"
+    );
 
     probe::set_probes_enabled(false);
 }
@@ -814,8 +829,8 @@ fn a_streaming_reply_is_not_an_article(cx: &mut TestAppContext) {
 #[gpui::test]
 fn space_failure_and_cascade_notices_are_alerts(cx: &mut TestAppContext) {
     // Both notices used to be three unexplained buttons — the message itself
-    // was a node-less div. The message is the **value** (the channel the macOS
-    // adapter announces from once `aria_live` exists upstream).
+    // was a node-less div. The message is the **value**, which an alert
+    // announces along with its label.
     let _guard = probes_on();
 
     let stores = ready_stores(cx);
@@ -989,7 +1004,7 @@ fn outstanding_terms_are_announced_with_the_documents_to_accept(cx: &mut TestApp
     assert_probe(
         &entries,
         "settings/account/terms",
-        gpui::Role::Alert,
+        gpui::Role::Status,
         "The Terms of Service or Privacy Policy changed. Credits you already hold keep \
          working, but no more can be converted or bought until you review and accept the \
          current version.",
@@ -1685,14 +1700,14 @@ fn space_context_menu_probes_its_rows(cx: &mut TestAppContext) {
 
     // Open the menu over the post with its whole body selected, so it offers
     // the read-only set in full.
-    cx.update_window(window, |_, _, cx| {
+    cx.update_window(window, |_, window, cx| {
         view.update(cx, |v, cx| {
             let len = v
                 .post_body_editor_for_test("a1")
                 .map(|e| e.read(cx).value().len())
                 .unwrap_or(0);
             v.select_in_post_for_test("a1", 0..len, cx);
-            v.open_context_menu_for_test("a1", cx);
+            v.open_context_menu_for_test("a1", window, cx);
         });
     })
     .unwrap();
@@ -2451,43 +2466,6 @@ fn a_single_credit_reads_as_one_and_a_pending_plan_says_it_is_opening(cx: &mut T
         "Many — $5",
         "2 crédits, expirent un an après l'achat",
     );
-}
-
-/// **The Account pane's rows stay English while its page does.**
-///
-/// The other half of the caller-supplied rule: a shared component that
-/// localized unconditionally would put translated plan rows inside an
-/// otherwise-English Settings page — the failure the wholesale-menu rule names.
-/// `PlanLabels::english()` pins them, and this is what an accidental
-/// `localized(cx)` there would fail.
-#[gpui::test]
-fn the_account_panes_plans_stay_english_with_its_page(cx: &mut TestAppContext) {
-    use eidola_gui::account::AccountView;
-
-    let _guard = probes_on();
-
-    let stores = ready_stores(cx);
-    let (window, _view) = open_view(cx, |window, cx| {
-        cx.new(|cx| AccountView::new(stores, window, cx))
-    });
-
-    for tag in ["en", "fr", "zh-Hans"] {
-        cx.update(|cx| eidola_gui::i18n::apply(tag, cx));
-        let entries = fresh_entries(cx, window);
-        assert_probe(
-            &entries,
-            "settings/account/plans",
-            gpui::Role::ListBox,
-            "Available plans",
-        );
-        assert_probe_value(
-            &entries,
-            "settings/account/plan/1",
-            gpui::Role::ListBoxOption,
-            "One-time — $5",
-            "5,000,000 credits, expire one year after purchase",
-        );
-    }
 }
 
 /// **A probe name is a selector, so it does not move with the reader.**
@@ -5425,8 +5403,8 @@ fn space_inspector_a_participants_model_notices_are_on_its_row(cx: &mut TestAppC
     for (i, label) in [
         "Model updated: gemma4-31b now names newer weights.",
         "Newer weights are available as gemma4-31b. This agent stays on the ones it is pinned to.",
-        "These weights retire after 2027-06-01.",
-        "These weights were due to retire on 2026-01-01. Choose another model.",
+        "These weights retire after Jun 1, 2027.",
+        "These weights were due to retire on Jan 1, 2026. Choose another model.",
         "These weights are retired. Choose another model.",
     ]
     .into_iter()
@@ -6305,6 +6283,14 @@ fn agents_pane_failed_load_shows_retry_not_an_empty_library(cx: &mut TestAppCont
         !names.contains(&"settings/agents/empty".to_string()),
         "a failed load must not read as an empty library: {names:?}"
     );
+    let entries = fresh_entries(cx, window);
+    let (_, said) = entries
+        .iter()
+        .find(|(n, _)| n == "settings/agents/retry/message")
+        .expect("the failure is said, not only drawn");
+    assert_eq!(said.role, gpui::Role::Alert);
+    assert_eq!(said.label.as_ref(), "Couldn't load your shared agents.");
+    assert!(said.value.is_some(), "with what went wrong");
 
     probe::set_probes_enabled(false);
 }
@@ -6367,7 +6353,7 @@ fn templates_pane_router_probes_and_remote_cost_note(cx: &mut TestAppContext) {
     assert_probe(
         &entries,
         "settings/templates/editor/router/option/off",
-        gpui::Role::Button,
+        gpui::Role::ListBoxOption,
         "Off",
     );
 
@@ -6378,7 +6364,8 @@ fn templates_pane_router_probes_and_remote_cost_note(cx: &mut TestAppContext) {
         &entries,
         "settings/templates/editor/router/cost",
         gpui::Role::Label,
-        eidola_gui::templates_settings::ROUTER_REMOTE_COST_NOTE,
+        "Every post in spaces from this template is routed through this model, billed per call. \
+         Local models route free.",
     );
 
     // A local reference routes free — no note.
@@ -6894,13 +6881,13 @@ fn model_picker_options_name_their_backend(cx: &mut TestAppContext) {
     assert_probe(
         &entries,
         "settings/templates/editor/router/option/0/0",
-        gpui::Role::Button,
+        gpui::Role::ListBoxOption,
         "gemma4-31b · Local",
     );
     assert_probe(
         &entries,
         "settings/templates/editor/router/option/1/0",
-        gpui::Role::Button,
+        gpui::Role::ListBoxOption,
         "gemma4-31b · Via Eidola",
     );
 
@@ -6917,13 +6904,13 @@ fn model_picker_options_name_their_backend(cx: &mut TestAppContext) {
     assert_probe(
         &entries,
         "space/inspector/participants/add/model/option/0/0",
-        gpui::Role::Button,
+        gpui::Role::ListBoxOption,
         "gemma4-31b · Local",
     );
     assert_probe(
         &entries,
         "space/inspector/participants/add/model/option/1/0",
-        gpui::Role::Button,
+        gpui::Role::ListBoxOption,
         "gemma4-31b · Via Eidola",
     );
 
@@ -7300,7 +7287,7 @@ fn space_footnote_rail_names_a_cross_space_author(cx: &mut TestAppContext) {
 /// fallback renders the carried identity through the gutter's **whole**
 /// rendering, not only its first pass.
 ///
-/// The gutter is two passes — `byline_for_participant` resolves the identity
+/// The gutter is two passes — `space::Author` resolves the identity
 /// pair, then an assistant row's byline is resolved *again* through
 /// `SpaceView::model_display` — and both the post gutter and the **draft** rail
 /// read the same `PostData::byline`, so both already show the second pass. A
@@ -9036,7 +9023,8 @@ fn space_inspector_router_cost_note_is_exactly_remote_conditional(cx: &mut TestA
         &entries,
         "space/inspector/router/cost",
         gpui::Role::Label,
-        eidola_gui::space_view::inspector::ROUTER_REMOTE_COST_NOTE,
+        "Every post in this space is routed through this model, billed per call. Local models \
+         route free.",
     );
 
     probe::set_probes_enabled(false);
@@ -10504,7 +10492,7 @@ fn a_conversations_turn_states_speak_the_readers_language(cx: &mut TestAppContex
 /// way the footnote rail names an outgoing quote's author: this window's own
 /// gutter byline where it has the post, otherwise the edge's carried identity
 /// — `(author_kind, author_label)`, as the *referring* space names them — read
-/// through `space::byline_for_participant`. Every arm on one passage:
+/// through `space::Author::of`. Every arm on one passage:
 ///
 /// 1. a referrer this window holds: its gutter byline plus what it says, which
 ///    is **not** the edge's raw label (a human labelled `user` reads "You");
@@ -10838,8 +10826,7 @@ fn a_post_being_regenerated_keeps_its_node_and_loses_only_its_value(cx: &mut Tes
 /// two-regime rule — the `Input` owns the focus handle, so the *widget* is the
 /// node and the wrapper is bounds-only), its verbs say what their click does,
 /// and the index readout is a `Label` whose **label and value are the same
-/// short sentence** — the notices' shape, so it starts speaking the day gpui
-/// gains `aria_live` and is perceivable by review today.
+/// short sentence** — found by review, and spoken when it changes.
 #[gpui::test]
 fn space_find_bar_probes_its_field_verbs_and_readout(cx: &mut TestAppContext) {
     let _guard = probes_on();
@@ -11049,7 +11036,7 @@ fn the_find_overlay_probes_its_map_and_its_results(cx: &mut TestAppContext) {
         &entries,
         "space/find/result/0",
         gpui::Role::ListItem,
-        "You：a kestrel hovers",
+        "你：a kestrel hovers",
     );
     cx.update(|cx| eidola_gui::i18n::apply("en", cx));
 
@@ -11378,18 +11365,20 @@ fn space_find_with_no_results_says_so_and_offers_no_steps(cx: &mut TestAppContex
         "No results",
     );
     // The arrows still paint (a bar losing controls under the reader's hand is
-    // worse than inert ones) — but they stop being *buttons*. This rev has no
-    // `aria_disabled`, and AccessKit answers a click action by synthesizing a
-    // press, so a `Role::Button` with no listener is a control VoiceOver
-    // offers and activates to no effect. `Role::Label` keeps the name
-    // readable and claims nothing about pressing it.
-    assert_probe(
-        &entries,
-        "space/find/previous",
-        gpui::Role::Label,
-        "Previous match",
-    );
-    assert_probe(&entries, "space/find/next", gpui::Role::Label, "Next match");
+    // worse than inert ones), and say that they are disabled.
+    let steps = |cx: &mut TestAppContext, disabled| {
+        let tree = a11y::tree(cx, window);
+        for (name, label) in [
+            ("space/find/previous", "Previous match"),
+            ("space/find/next", "Next match"),
+        ] {
+            let step = tree.probed(name);
+            assert!(step.is(gpui::Role::Button), "{name}");
+            assert_eq!(step.label.as_deref(), Some(label));
+            assert_eq!(step.disabled, disabled, "{name}");
+        }
+    };
+    steps(cx, true);
 
     // And a query that matches gives the buttons back.
     cx.update_window(window, |_, window, cx| {
@@ -11402,19 +11391,7 @@ fn space_find_with_no_results_says_so_and_offers_no_steps(cx: &mut TestAppContex
     })
     .unwrap();
     cx.run_until_parked();
-    let entries = fresh_entries(cx, window);
-    assert_probe(
-        &entries,
-        "space/find/previous",
-        gpui::Role::Button,
-        "Previous match",
-    );
-    assert_probe(
-        &entries,
-        "space/find/next",
-        gpui::Role::Button,
-        "Next match",
-    );
+    steps(cx, false);
 
     probe::set_probes_enabled(false);
 }

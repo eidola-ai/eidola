@@ -27,10 +27,10 @@ use eidola_app_core::{
     AttestationDetail, AttestationInfo, RequestDetail, RequestInfo, SpendTrailEntry,
 };
 use gpui::{
-    AsyncApp, ClipboardItem, Context, Div, FocusHandle, InteractiveElement, IntoElement,
+    App, AsyncApp, ClipboardItem, Context, Div, FocusHandle, InteractiveElement, IntoElement,
     ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, StyleRefinement,
     Styled, Subscription, Task, UniformListScrollHandle, WeakEntity, Window, div,
-    prelude::FluentBuilder as _, px, uniform_list,
+    prelude::FluentBuilder as _, px, text, uniform_list,
 };
 use gpui_component::{
     ActiveTheme, StyledExt, h_flex,
@@ -41,7 +41,11 @@ use gpui_component::{
 
 use crate::actions::CloseWindow;
 use crate::bridge;
+use crate::copied::{Copied, copied_line};
+use crate::error_copy;
 use crate::focus::TabRegion as _;
+use crate::i18n::fmt::{self, ByteUnits};
+use crate::i18n::msg;
 use crate::probe::Probe as _;
 use crate::stores::Stores;
 
@@ -77,12 +81,49 @@ pub enum RecordSection {
 }
 
 impl RecordSection {
-    fn label(self) -> &'static str {
+    /// Every section, in the order the strip shows them.
+    const ALL: [RecordSection; 3] = [
+        RecordSection::Attestations,
+        RecordSection::Requests,
+        RecordSection::Spending,
+    ];
+
+    /// The section's stable name, for element ids and probe names.
+    fn key(self) -> &'static str {
         match self {
-            RecordSection::Attestations => "Attestations",
-            RecordSection::Requests => "Requests",
-            RecordSection::Spending => "Spending",
+            RecordSection::Attestations => "attestations",
+            RecordSection::Requests => "requests",
+            RecordSection::Spending => "spending",
         }
+    }
+
+    fn label(self, cx: &App) -> SharedString {
+        match self {
+            RecordSection::Attestations => msg::record_section_attestations(cx),
+            RecordSection::Requests => msg::record_section_requests(cx),
+            RecordSection::Spending => msg::record_section_spending(cx),
+        }
+    }
+}
+
+/// Why the Record could not show what was asked of it. Held as what happened
+/// and worded at render ([`record_error_copy`]).
+#[derive(Clone, Debug)]
+pub enum RecordError {
+    /// A read failed.
+    Failed(AppError),
+    /// No attestation document has this hash.
+    NoAttestation { hash: String },
+    /// No request has this id.
+    NoRequest { id: String },
+}
+
+/// The words for a [`RecordError`], in the reader's language.
+pub fn record_error_copy(error: &RecordError, cx: &App) -> SharedString {
+    match error {
+        RecordError::Failed(error) => error_copy::text(error, cx),
+        RecordError::NoAttestation { hash } => msg::error_record_no_attestation(cx, hash.clone()),
+        RecordError::NoRequest { id } => msg::error_record_no_request(cx, id.clone()),
     }
 }
 
@@ -93,25 +134,66 @@ pub enum RecordDetail {
     Request(Box<RequestDetail>),
 }
 
-/// A raw payload projected for inline display **once**, when the detail is
-/// opened — not on every frame. `fenced` is the markdown-code-fenced string
-/// handed to `TextView::markdown` (stable across frames, so TextView's keyed
-/// `TextViewState` parses it exactly once — see the parse-caching note in
-/// `AGENTS.md`). `full` is the complete, uncapped payload for Copy. `note`
-/// is the honest "showing the first 64 KiB" line when the inline view was
-/// capped.
+/// Which raw part of an entry a payload is: what it is called, and the stable
+/// `TextView` element id that lets the keyed `TextViewState` survive and skip
+/// re-parsing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PayloadKind {
+    Document,
+    RequestHeaders,
+    RequestBody,
+    ResponseHeaders,
+    ResponseBody,
+}
+
+impl PayloadKind {
+    fn id(self) -> &'static str {
+        match self {
+            PayloadKind::Document => "attestation-doc",
+            PayloadKind::RequestHeaders => "req-headers",
+            PayloadKind::RequestBody => "req-body",
+            PayloadKind::ResponseHeaders => "resp-headers",
+            PayloadKind::ResponseBody => "resp-body",
+        }
+    }
+
+    /// What the messages about a payload select on. Never shown.
+    fn token(self) -> &'static str {
+        match self {
+            PayloadKind::Document => "document",
+            PayloadKind::RequestHeaders => "request-headers",
+            PayloadKind::RequestBody => "request-body",
+            PayloadKind::ResponseHeaders => "response-headers",
+            PayloadKind::ResponseBody => "response-body",
+        }
+    }
+}
+
+/// One raw payload of an open detail.
 struct CachedPayload {
-    /// Section heading ("Document", "Request headers", …).
-    title: &'static str,
-    /// Stable `TextView` element id; keeping it constant lets the keyed
-    /// `TextViewState` survive and skip re-parsing.
-    id: &'static str,
-    /// The fenced, capped markdown string rendered inline (computed once).
-    fenced: String,
-    /// The full uncapped payload — what Copy writes to the clipboard.
-    full: String,
-    /// Set when the inline view was truncated to [`INLINE_CAP`].
-    note: Option<String>,
+    kind: PayloadKind,
+    text: PayloadText,
+}
+
+/// What a payload has to show.
+enum PayloadText {
+    /// The database recorded none.
+    NotRecorded,
+    /// It was recorded, and has no bytes.
+    Empty,
+    /// It has bytes, projected for inline display **once**, when the detail is
+    /// opened — not on every frame.
+    Shown {
+        /// The capped text in a markdown code fence, handed to
+        /// `TextView::markdown` (stable across frames, so TextView's keyed
+        /// `TextViewState` parses it exactly once — see the parse-caching note
+        /// in `AGENTS.md`).
+        fenced: String,
+        /// The complete, uncapped payload — what Copy writes to the clipboard.
+        full: String,
+        /// Whether `fenced` stops short of `full`, at [`INLINE_CAP`].
+        capped: bool,
+    },
 }
 
 /// Everything about an open detail that is expensive to recompute: the
@@ -126,50 +208,41 @@ struct DetailCache {
 impl DetailCache {
     fn build(detail: RecordDetail) -> Self {
         let payloads = match &detail {
-            RecordDetail::Attestation(d) => {
-                vec![cached_payload(
-                    "Document",
-                    "attestation-doc",
-                    render_payload_text(&d.doc),
-                )]
-            }
+            RecordDetail::Attestation(d) => vec![CachedPayload {
+                kind: PayloadKind::Document,
+                text: body_text(Some(&d.doc)),
+            }],
             RecordDetail::Request(d) => vec![
-                cached_payload(
-                    "Request headers",
-                    "req-headers",
-                    header_text(d.request_headers.as_deref()),
-                ),
-                cached_payload(
-                    "Request body",
-                    "req-body",
-                    body_text(d.request_body.as_deref()),
-                ),
-                cached_payload(
-                    "Response headers",
-                    "resp-headers",
-                    header_text(d.response_headers.as_deref()),
-                ),
-                cached_payload(
-                    "Response body",
-                    "resp-body",
-                    body_text(d.response_body.as_deref()),
-                ),
+                CachedPayload {
+                    kind: PayloadKind::RequestHeaders,
+                    text: header_text(d.request_headers.as_deref()),
+                },
+                CachedPayload {
+                    kind: PayloadKind::RequestBody,
+                    text: body_text(d.request_body.as_deref()),
+                },
+                CachedPayload {
+                    kind: PayloadKind::ResponseHeaders,
+                    text: header_text(d.response_headers.as_deref()),
+                },
+                CachedPayload {
+                    kind: PayloadKind::ResponseBody,
+                    text: body_text(d.response_body.as_deref()),
+                },
             ],
         };
         Self { detail, payloads }
     }
 }
 
-/// Project a raw payload string into a [`CachedPayload`] — done once when a
-/// detail opens, never per frame.
-fn cached_payload(title: &'static str, id: &'static str, full: String) -> CachedPayload {
-    let (shown, note) = cap_inline(&full);
-    CachedPayload {
-        title,
-        id,
-        fenced: fenced(&shown),
+/// Project a raw payload string for display — done once when a detail opens,
+/// never per frame.
+fn payload_text(full: String) -> PayloadText {
+    let shown = cap_inline(&full);
+    PayloadText::Shown {
+        fenced: fenced(shown),
+        capped: shown.len() < full.len(),
         full,
-        note,
     }
 }
 
@@ -241,6 +314,15 @@ impl<T> Default for Listing<T> {
 }
 
 impl<T> Listing<T> {
+    /// This listing before its first read, under the same focus handle: the
+    /// keyboard finds the rows again when they return.
+    fn emptied(&mut self) -> Self {
+        Self {
+            list_focus: self.list_focus.take(),
+            ..Self::default()
+        }
+    }
+
     /// The **effective** cursor: clamped into the current display model, and
     /// `None` when there is nothing to point at. Deriving it on read is what
     /// keeps a shrinking listing honest without a clamp at every mutation
@@ -273,29 +355,6 @@ impl<T> Listing<T> {
     }
 }
 
-/// Why the Record could not show what was asked of it. Held as what happened
-/// and worded at render ([`record_error_copy`]).
-#[derive(Clone, Debug)]
-pub enum RecordError {
-    /// A read failed.
-    Failed(AppError),
-    /// No attestation document has this hash.
-    NoAttestation { hash: String },
-    /// No request has this id.
-    NoRequest { id: String },
-}
-
-/// The words for a [`RecordError`], in the reader's language.
-pub fn record_error_copy(error: &RecordError, cx: &gpui::App) -> SharedString {
-    match error {
-        RecordError::Failed(error) => crate::error_copy::text(error, cx),
-        RecordError::NoAttestation { hash } => {
-            crate::i18n::msg::error_record_no_attestation(cx, hash.clone())
-        }
-        RecordError::NoRequest { id } => crate::i18n::msg::error_record_no_request(cx, id.clone()),
-    }
-}
-
 pub struct RecordView {
     stores: Stores,
     section: RecordSection,
@@ -319,6 +378,16 @@ pub struct RecordView {
     /// Keeps the `RecordStore` observation alive for the window's lifetime.
     _record_observer: Subscription,
     error: Option<RecordError>,
+    /// The copy button that just copied.
+    copied: Copied,
+    /// The section tabs' handles, in [`RecordSection::ALL`]'s order: the arrow
+    /// keys move between them.
+    tab_focus: [FocusHandle; 3],
+    /// The body's handle while it is not a listing (an entry, a load, an empty
+    /// section) — where the keyboard goes when the listing it stood on gives way
+    /// to one of those.
+    page_focus: FocusHandle,
+    _focus_lost: Subscription,
     /// Tracks the non-virtualized body scroll (detail / pending / empty), so
     /// the right-edge overlay indicator has a handle to bind to. The
     /// virtualized listings each carry their own [`UniformListScrollHandle`].
@@ -342,6 +411,18 @@ impl RecordView {
             }
         });
 
+        // Opening an entry, backing out of one and re-reading a section each
+        // replace the body under the keyboard. It stays on whatever the body
+        // became, which names itself.
+        let focus_lost = cx.on_focus_lost(window, |this, window, cx| {
+            let body = if this.shows_listing() {
+                this.list_focus(cx)
+            } else {
+                this.page_focus.clone()
+            };
+            window.focus(&body, cx);
+        });
+
         let mut this = Self {
             stores,
             section: RecordSection::Attestations,
@@ -355,6 +436,10 @@ impl RecordView {
             seen_epoch,
             _record_observer: record_observer,
             error: None,
+            copied: Copied::default(),
+            tab_focus: std::array::from_fn(|_| cx.focus_handle().tab_index(0).tab_stop(true)),
+            page_focus: cx.focus_handle().tab_index(crate::focus::region::MAIN),
+            _focus_lost: focus_lost,
             detail_scroll: ScrollHandle::new(),
             focus_handle,
         };
@@ -421,9 +506,8 @@ impl RecordView {
         self.detail = None;
         self.detail_pending = None;
         self.detail_task = None;
-        if self.section != section {
-            self.section = section;
-        }
+        self.error = None;
+        self.section = section;
         let loaded = match section {
             RecordSection::Attestations => self.attestations.loaded || self.attestations.loading,
             RecordSection::Requests => self.requests.loaded || self.requests.loading,
@@ -441,9 +525,10 @@ impl RecordView {
     /// visit). Replacing each `Listing` drops its in-flight fetch task, so a
     /// superseded fetch can never land late and append duplicate rows.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.attestations = Listing::default();
-        self.requests = Listing::default();
-        self.spending = Listing::default();
+        self.attestations = self.attestations.emptied();
+        self.requests = self.requests.emptied();
+        self.spending = self.spending.emptied();
+        self.error = None;
         self.stale = false;
         self.seen_epoch = self.stores.record.read(cx).epoch();
         self.fetch_page(self.section, cx);
@@ -615,6 +700,7 @@ impl RecordView {
                     return;
                 }
                 self.$listing.loading = true;
+                self.error = None;
                 // Rebuild now so a fetch over existing rows shows its honest
                 // in-flight load-more row (a real task is in flight).
                 self.rebuild_display($section);
@@ -770,6 +856,15 @@ impl RecordView {
         cx.notify();
     }
 
+    /// Test seam: the handle of `section`'s tab, and the body's own.
+    #[doc(hidden)]
+    pub fn focus_for_test(&self, section: RecordSection) -> (FocusHandle, FocusHandle) {
+        (
+            self.tab_focus[section as usize].clone(),
+            self.page_focus.clone(),
+        )
+    }
+
     #[doc(hidden)]
     pub fn set_attestations_for_test(&mut self, rows: Vec<AttestationInfo>, has_more: bool) {
         self.attestations.rows = rows;
@@ -872,18 +967,25 @@ impl Render for RecordView {
         // gpui's aria builders live), otherwise a plain named region for the
         // detail / empty / loading shapes.
         let (body_role, body_label) = if self.detail.is_some() {
-            (gpui::Role::Region, "Entry detail")
+            (gpui::Role::Region, msg::record_detail(cx))
         } else if self.detail_pending.is_some() {
-            (gpui::Role::Region, "Loading entry")
+            (gpui::Role::Region, msg::record_detail_loading(cx))
         } else if self.current_listing_is_empty() {
-            (gpui::Role::Region, self.section.label())
+            (gpui::Role::Region, self.section.label(cx))
         } else {
-            (gpui::Role::List, self.section.label())
+            (gpui::Role::List, self.section.label(cx))
         };
 
         // Only a real listing gets the roving handle: a detail / loading /
-        // empty body is a `Region`, not a list, and has nothing to rove.
-        let listing_focus = matches!(body_role, gpui::Role::List).then(|| self.list_focus(cx));
+        // empty body is a `Region`, not a list, and has nothing to rove. It
+        // tracks a handle that is no tab stop, for the keyboard to stand on when
+        // a listing gives way to it.
+        let roves = self.shows_listing();
+        let body_focus = if roves {
+            self.list_focus(cx)
+        } else {
+            self.page_focus.clone()
+        };
 
         let (body, scrollbar): (gpui::AnyElement, gpui::AnyElement) = if self.detail.is_some() {
             (
@@ -899,7 +1001,7 @@ impl Render for RecordView {
                         .py_4()
                         .italic()
                         .text_color(muted_fg)
-                        .child("Loading…"),
+                        .child(msg::record_loading(cx)),
                     &self.detail_scroll,
                 )
                 .into_any_element(),
@@ -942,18 +1044,19 @@ impl Render for RecordView {
                     .id("record-body")
                     .probe("record/body", body_role, body_label)
                     .tab_region(crate::focus::region::MAIN)
-                    .when(listing_focus.is_some(), |d| {
+                    .when(roves, |d| {
                         d.on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
                             if this.handle_list_key(ev, window, cx) {
                                 cx.stop_propagation();
                             }
                         }))
                     })
-                    .when_some(listing_focus, |d, h| d.track_focus(&h))
+                    .track_focus(&body_focus)
                     .relative()
                     .flex_1()
                     .w_full()
                     .min_h_0()
+                    .children(self.error_line(cx))
                     .child(body)
                     .child(scrollbar),
             )
@@ -973,6 +1076,40 @@ fn scroll_wrap(content: impl IntoElement, handle: &ScrollHandle) -> gpui::Statef
 }
 
 impl RecordView {
+    /// Whether the body is a listing with rows, rather than an entry, a load or
+    /// an empty section.
+    fn shows_listing(&self) -> bool {
+        self.detail.is_none() && self.detail_pending.is_none() && !self.current_listing_is_empty()
+    }
+
+    /// The tab list's keys: ←/→ choose the neighbouring section, Home/End the
+    /// first and last, and the keyboard goes with the choice. Returns `true`
+    /// when it consumed the press.
+    fn handle_tab_key(
+        &mut self,
+        ev: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if ev.keystroke.modifiers.modified() {
+            return false;
+        }
+        let Some(at) = self.tab_focus.iter().position(|h| h.is_focused(window)) else {
+            return false;
+        };
+        let last = RecordSection::ALL.len() - 1;
+        let target = match ev.keystroke.key.as_str() {
+            "left" => at.checked_sub(1).unwrap_or(last),
+            "right" => (at + 1) % RecordSection::ALL.len(),
+            "home" => 0,
+            "end" => last,
+            _ => return false,
+        };
+        self.select_section(RecordSection::ALL[target], cx);
+        window.focus(&self.tab_focus[target], cx);
+        true
+    }
+
     /// The section strip doubles as the title bar — traffic lights to its
     /// left (macOS) or the CSD window controls at its right (Linux), quiet
     /// text sections, an italic wordmark on the right.
@@ -989,24 +1126,26 @@ impl RecordView {
             .border_b_1()
             .border_color(theme.border);
 
-        for section in [
-            RecordSection::Attestations,
-            RecordSection::Requests,
-            RecordSection::Spending,
-        ] {
-            let active = self.section == section && self.detail.is_none();
+        for (idx, section) in RecordSection::ALL.into_iter().enumerate() {
+            let selected = self.section == section;
+            // An open entry covers its section, so the strip quiets it: pressing
+            // it is the way back. It is still the section one is in.
+            let active = selected && self.detail.is_none();
             let mut label = div()
-                .id(section.label())
+                .id(section.key())
+                .track_focus(&self.tab_focus[idx])
                 .probe(
-                    format!("record/section/{}", section.label().to_lowercase()),
+                    format!("record/section/{}", section.key()),
                     gpui::Role::Tab,
-                    section.label(),
+                    section.label(cx),
                 )
-                .aria_selected(active)
+                .aria_selected(selected)
+                .aria_position_in_set(idx)
+                .aria_size_of_set(RecordSection::ALL.len())
                 .text_sm()
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| this.select_section(section, cx)))
-                .child(section.label());
+                .child(section.label(cx));
             if active {
                 label = label.text_color(theme.foreground);
             } else {
@@ -1022,16 +1161,20 @@ impl RecordView {
         // listing under the user's scroll position (the doctrine's "new
         // entries — refresh" affordance).
         let (refresh_label, refresh_color, refresh_hover) = if self.stale {
-            ("New entries — refresh", theme.link, theme.link_hover)
+            (msg::record_refresh_new(cx), theme.link, theme.link_hover)
         } else {
-            ("Refresh", theme.muted_foreground, theme.foreground)
+            (
+                msg::record_refresh(cx),
+                theme.muted_foreground,
+                theme.foreground,
+            )
         };
         let strip = strip
             .child(div().flex_1())
             .child(
                 div()
                     .id("record-refresh")
-                    .probe("record/refresh", gpui::Role::Button, refresh_label)
+                    .probe("record/refresh", gpui::Role::Button, refresh_label.clone())
                     .text_xs()
                     .cursor_pointer()
                     .text_color(refresh_color)
@@ -1044,7 +1187,7 @@ impl RecordView {
                     .text_sm()
                     .italic()
                     .text_color(theme.muted_foreground)
-                    .child("The Record"),
+                    .child(text!(msg::record_title(cx))),
             );
 
         // The strip *is* the titlebar: make its empty areas (and gaps between
@@ -1053,7 +1196,16 @@ impl RecordView {
         crate::titlebar::make_draggable(
             strip
                 .id("record-strip")
-                .probe("record/sections", gpui::Role::TabList, "Record sections")
+                .probe(
+                    "record/sections",
+                    gpui::Role::TabList,
+                    msg::record_sections(cx),
+                )
+                .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                    if this.handle_tab_key(ev, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
                 .tab_region(crate::focus::region::NAV),
             "record-strip",
             window,
@@ -1065,22 +1217,35 @@ impl RecordView {
         v_flex().w_full().px_6().pt_2().pb_8()
     }
 
-    fn empty_line(&self, text: &'static str, cx: &Context<Self>) -> Div {
+    /// What stands where the rows would: that none are recorded, or that they
+    /// are being read.
+    fn empty_line(&self, text: SharedString, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         div()
+            .id("record-empty")
+            .probe("record/empty", gpui::Role::Label, text.clone())
             .py_8()
             .w_full()
             .text_color(theme.muted_foreground)
             .child(text)
     }
 
+    /// What went wrong, above whatever the body still shows: a page that would
+    /// not load leaves the rows before it standing.
     fn error_line(&self, cx: &Context<Self>) -> Option<gpui::Stateful<Div>> {
         let theme = cx.theme();
         self.error.as_ref().map(|error| {
             let words = record_error_copy(error, cx);
             div()
                 .id("record-error")
-                .probe("record/error", gpui::Role::Alert, words.clone())
+                .probe_value(
+                    "record/error",
+                    gpui::Role::Alert,
+                    words.clone(),
+                    words.clone(),
+                )
+                .flex_none()
+                .px_6()
                 .pt_3()
                 .text_sm()
                 .text_color(theme.danger)
@@ -1103,22 +1268,24 @@ impl RecordView {
     /// The empty/loading column for the current section (rendered when there
     /// are no rows yet — the populated path is the virtualized list).
     fn render_empty(&self, cx: &Context<Self>) -> Div {
-        let (loading, empty_text) = match self.section {
-            RecordSection::Attestations => {
-                (self.attestations.loading, "No attestations recorded yet.")
-            }
-            RecordSection::Requests => (self.requests.loading, "No requests recorded yet."),
-            RecordSection::Spending => (self.spending.loading, "Nothing spent yet."),
+        let (loading, empty) = match self.section {
+            RecordSection::Attestations => (
+                self.attestations.loading,
+                msg::record_empty_attestations(cx),
+            ),
+            RecordSection::Requests => (self.requests.loading, msg::record_empty_requests(cx)),
+            RecordSection::Spending => (self.spending.loading, msg::record_empty_spending(cx)),
         };
-        let mut col = self.list_frame();
+        let col = self.list_frame();
         if loading {
-            return col.child(self.empty_line("Loading…", cx));
+            return col.child(self.empty_line(msg::record_loading(cx), cx));
         }
-        col = col.child(self.empty_line(empty_text, cx));
-        if let Some(err) = self.error_line(cx) {
-            col = col.child(err);
+        // "None recorded" is an answer; a read that failed gave none, and the
+        // line above this one says so.
+        if self.error.is_some() {
+            return col;
         }
-        col
+        col.child(self.empty_line(empty, cx))
     }
 
     /// Build the virtualized listing for the current section. The
@@ -1263,7 +1430,7 @@ impl RecordView {
     }
 
     /// The `(position, size)` a listing row reports to assistive technology:
-    /// its 1-based index among the section's **loaded data rows**, and how
+    /// its index among the section's **loaded data rows**, and how
     /// many of those there are.
     ///
     /// Deliberately *not* the display index or `display.len()`. The display
@@ -1349,21 +1516,31 @@ impl RecordView {
             RecordSection::Spending => self.spending.loading,
         };
         if loading {
-            return div()
-                .w_full()
-                .h(ROW_H)
-                .flex()
-                .items_center()
-                .text_sm()
-                .italic()
-                .text_color(theme.muted_foreground)
-                .child("Loading more…")
-                .into_any_element();
+            return Self::cursor_row(
+                div().id("loading-more").probe(
+                    "record/loading-more",
+                    gpui::Role::Label,
+                    msg::record_loading_more(cx),
+                ),
+                cursor,
+                window,
+            )
+            .w_full()
+            .h(ROW_H)
+            .flex()
+            .items_center()
+            .text_sm()
+            .italic()
+            .text_color(theme.muted_foreground)
+            .child(msg::record_loading_more(cx))
+            .into_any_element();
         }
         Self::cursor_row(
-            div()
-                .id("load-more")
-                .probe("record/load-more", gpui::Role::Button, "Load more"),
+            div().id("load-more").probe(
+                "record/load-more",
+                gpui::Role::Button,
+                msg::record_load_more(cx),
+            ),
             cursor,
             window,
         )
@@ -1375,7 +1552,7 @@ impl RecordView {
         .cursor_pointer()
         .text_color(theme.muted_foreground)
         .hover(|s| s.text_color(theme.foreground))
-        .child("Load more…")
+        .child(msg::record_load_more(cx))
         .on_click(cx.listener(|this, _, _, cx| this.load_more(cx)))
         .into_any_element()
     }
@@ -1393,15 +1570,15 @@ impl RecordView {
         let theme = cx.theme();
         let a = &self.attestations.rows[i];
         let hash = a.hash.clone();
-        let sub = format!(
-            "{} · {} · {}",
+        let sub = facts(&[
             match a.pcr_digest.as_deref() {
-                Some(d) => format!("pcr {}", truncate_middle(d, 18)),
-                None => "no pcr digest".to_string(),
+                Some(d) => msg::record_pcr(cx, truncate_middle(d, 18)),
+                None => msg::record_no_pcr(cx),
             },
-            plural(a.connection_count, "connection"),
-            format_bytes(a.doc_bytes),
-        );
+            msg::record_connections(cx, a.connection_count, fmt::number(cx, a.connection_count)),
+            bytes(cx, a.doc_bytes as u64),
+            fmt_utc(a.created_at, false).into(),
+        ]);
         let (pos, size) = self.row_set_metadata(RecordSection::Attestations, i);
         Self::cursor_row(
             self.row_shell(("attestation", dix), dix, cx)
@@ -1410,7 +1587,7 @@ impl RecordView {
                 .probe(
                     format!("record/attestation/{dix}"),
                     gpui::Role::ListItem,
-                    format!("Attestation {}", spoken_hash(&a.hash)),
+                    msg::record_attestation_name(cx, spoken_hash(&a.hash)),
                 ),
             cursor,
             window,
@@ -1418,6 +1595,7 @@ impl RecordView {
         // The whole hash is still reachable — as the node's value, which
         // AT reads on request rather than as part of the row's name.
         .aria_value(a.hash.clone())
+        .aria_description(sub.clone())
         .on_click(cx.listener(move |this, _, _, cx| this.open_attestation(hash.clone(), cx)))
         .child(
             h_flex()
@@ -1438,7 +1616,7 @@ impl RecordView {
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(SharedString::from(sub)),
+                .child(sub),
         )
         .into_any_element()
     }
@@ -1446,31 +1624,36 @@ impl RecordView {
     fn render_attestation_detail(&self, d: &AttestationDetail, cx: &Context<Self>) -> Div {
         let col = self
             .list_frame()
-            .child(self.back_row("Attestations", cx))
+            .child(self.back_row(cx))
             .child(kv_row(
-                "Hash",
-                mono(12.).child(SharedString::from(d.hash.clone())),
+                "hash",
+                msg::record_field_hash(cx),
+                d.hash.clone(),
+                mono(12.),
                 cx,
             ))
             .child(kv_row(
-                "PCR digest",
-                mono(12.).child(SharedString::from(
-                    d.pcr_digest.clone().unwrap_or_else(|| "—".into()),
-                )),
+                "pcr",
+                msg::record_field_pcr(cx),
+                d.pcr_digest
+                    .clone()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| msg::record_no_pcr(cx)),
+                mono(12.),
                 cx,
             ))
             .child(kv_row(
-                "Recorded",
-                div()
-                    .text_sm()
-                    .child(SharedString::from(fmt_utc(d.created_at, true))),
+                "recorded",
+                msg::record_field_recorded(cx),
+                fmt_utc(d.created_at, true),
+                div().text_sm(),
                 cx,
             ))
             .child(kv_row(
-                "Size",
-                div()
-                    .text_sm()
-                    .child(SharedString::from(format_bytes(d.doc.len() as i64))),
+                "size",
+                msg::record_field_size(cx),
+                bytes(cx, d.doc.len() as u64),
+                div().text_sm(),
                 cx,
             ));
         // The payloads are projected + fenced once in `DetailCache::build`;
@@ -1495,42 +1678,50 @@ impl RecordView {
         // Status: the honest outcome — HTTP status, or the recorded error,
         // or "no response".
         let (status_text, status_color) = match (r.response_status, r.error.as_deref()) {
-            (Some(s), _) if (200..400).contains(&s) => (s.to_string(), theme.muted_foreground),
-            (Some(s), _) => (s.to_string(), theme.danger),
-            (None, Some(_)) => ("failed".to_string(), theme.danger),
-            (None, None) => ("no response".to_string(), theme.muted_foreground),
+            (Some(s), _) if (200..400).contains(&s) => {
+                (SharedString::from(s.to_string()), theme.muted_foreground)
+            }
+            (Some(s), _) => (SharedString::from(s.to_string()), theme.danger),
+            (None, Some(_)) => (msg::record_failed(cx), theme.danger),
+            (None, None) => (msg::record_no_response(cx), theme.muted_foreground),
         };
 
-        let mut sub_parts: Vec<String> = Vec::new();
+        let mut sub_parts: Vec<SharedString> = Vec::new();
         if let Some(t) = r.transport.as_deref() {
-            sub_parts.push(t.to_string());
+            sub_parts.push(t.to_string().into());
         }
         if let Some(d) = r.duration_ms {
-            sub_parts.push(format!("{d} ms"));
+            sub_parts.push(msg::record_duration(cx, fmt::number(cx, d)));
         }
         if r.attempt_number > 1 {
-            sub_parts.push(format!("attempt {}", r.attempt_number));
+            sub_parts.push(msg::record_attempt(cx, fmt::number(cx, r.attempt_number)));
         }
         if let Some(n) = r.credential_nonce.as_deref() {
-            sub_parts.push(format!("credential {}", truncate_middle(n, 14)));
+            sub_parts.push(msg::record_credential(cx, truncate_middle(n, 14)));
         }
         if r.attestation_hash.is_some() {
-            sub_parts.push("attested".to_string());
+            sub_parts.push(msg::record_attested(cx));
         }
         if let Some(e) = r.error.as_deref() {
-            sub_parts.push(e.to_string());
+            sub_parts.push(e.to_string().into());
         }
-        sub_parts.push(fmt_utc(r.request_at, false));
+        sub_parts.push(fmt_utc(r.request_at, false).into());
+        let sub = facts(&sub_parts);
 
         let (pos, size) = self.row_set_metadata(RecordSection::Requests, i);
         Self::cursor_row(
             self.row_shell(("request", dix), dix, cx)
                 .aria_position_in_set(pos)
                 .aria_size_of_set(size)
-                .probe(
+                .probe_value(
                     format!("record/request/{dix}"),
                     gpui::Role::ListItem,
-                    format!("{} {} — {}", r.method, r.path, status_text),
+                    msg::record_request_name(
+                        cx,
+                        format!("{} {}", r.method, r.path),
+                        status_text.to_string(),
+                    ),
+                    sub.clone(),
                 ),
             cursor,
             window,
@@ -1548,49 +1739,52 @@ impl RecordView {
                         .text_xs()
                         .whitespace_nowrap()
                         .text_color(status_color)
-                        .child(SharedString::from(status_text)),
+                        .child(status_text),
                 ),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(SharedString::from(sub_parts.join(" · "))),
+                .child(sub),
         )
         .into_any_element()
     }
 
     fn render_request_detail(&self, d: &RequestDetail, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let mut col = self
-            .list_frame()
-            .child(self.back_row(self.section.label(), cx))
-            .child(kv_row(
-                "Request",
-                mono(12.).child(SharedString::from(format!("{} {}", d.method, d.path))),
-                cx,
-            ));
+        let mut col = self.list_frame().child(self.back_row(cx)).child(kv_row(
+            "request",
+            msg::record_field_request(cx),
+            format!("{} {}", d.method, d.path),
+            mono(12.),
+            cx,
+        ));
 
         if let Some(base) = d.base_url.as_deref() {
             col = col.child(kv_row(
-                "Endpoint",
-                mono(12.).child(SharedString::from(base.to_string())),
+                "endpoint",
+                msg::record_field_endpoint(cx),
+                base.to_string(),
+                mono(12.),
                 cx,
             ));
         }
         if let Some(t) = d.transport.as_deref() {
             col = col.child(kv_row(
-                "Transport",
-                div().text_sm().child(SharedString::from(t.to_string())),
+                "transport",
+                msg::record_field_transport(cx),
+                t.to_string(),
+                div().text_sm(),
                 cx,
             ));
         }
 
-        let status_line = match (d.response_status, d.error.as_deref()) {
-            (Some(s), None) => s.to_string(),
-            (Some(s), Some(e)) => format!("{s} — {e}"),
-            (None, Some(e)) => format!("no response — {e}"),
-            (None, None) => "no response recorded".to_string(),
+        let status_line: SharedString = match (d.response_status, d.error.as_deref()) {
+            (Some(s), None) => s.to_string().into(),
+            (Some(s), Some(e)) => msg::record_status_error(cx, s.to_string(), e.to_string()),
+            (None, Some(e)) => msg::record_status_no_response_error(cx, e.to_string()),
+            (None, None) => msg::record_status_no_response(cx),
         };
         let status_color = match (d.response_status, d.error.as_deref()) {
             (Some(s), None) if (200..400).contains(&s) => theme.foreground,
@@ -1598,34 +1792,35 @@ impl RecordView {
             _ => theme.danger,
         };
         col = col.child(kv_row(
-            "Status",
-            div()
-                .text_sm()
-                .text_color(status_color)
-                .child(SharedString::from(status_line)),
+            "status",
+            msg::record_field_status(cx),
+            status_line,
+            div().text_sm().text_color(status_color),
             cx,
         ));
 
-        let mut timing = fmt_utc(d.request_at, true);
+        let mut timing = vec![SharedString::from(fmt_utc(d.request_at, true))];
         if let Some(ms) = d.duration_ms {
-            timing = format!("{timing} · {ms} ms");
+            timing.push(msg::record_duration(cx, fmt::number(cx, ms)));
         }
         col = col.child(kv_row(
-            "Sent",
-            div().text_sm().child(SharedString::from(timing)),
+            "sent",
+            msg::record_field_sent(cx),
+            facts(&timing),
+            div().text_sm(),
             cx,
         ));
 
         if let Some(hash) = d.attestation_hash.clone() {
             let hash_for_click = hash.clone();
-            col = col.child(kv_row(
-                "Attestation",
+            col = col.child(field_row(
+                text!(msg::record_field_attestation(cx)),
                 mono(12.)
                     .id("open-attestation")
                     .probe(
                         "record/detail/attestation-link",
                         gpui::Role::Link,
-                        format!("Open attestation {}", truncate_middle(&hash, 44)),
+                        msg::record_open_attestation(cx, truncate_middle(&hash, 44)),
                     )
                     .cursor_pointer()
                     .text_color(theme.link)
@@ -1639,19 +1834,23 @@ impl RecordView {
         }
         if let Some(n) = d.credential_nonce.as_deref() {
             col = col.child(kv_row(
-                "Credential",
-                mono(12.).child(SharedString::from(n.to_string())),
+                "credential",
+                msg::record_field_credential(cx),
+                n.to_string(),
+                mono(12.),
                 cx,
             ));
         }
         if d.attempt_number > 1 || d.retry_of_id.is_some() {
-            let mut s = format!("attempt {}", d.attempt_number);
-            if let Some(prev) = d.retry_of_id.as_deref() {
-                s = format!("{s} — retry of {prev}");
-            }
+            let number = fmt::number(cx, d.attempt_number);
             col = col.child(kv_row(
-                "Retry",
-                div().text_sm().child(SharedString::from(s)),
+                "retry",
+                msg::record_field_retry(cx),
+                match d.retry_of_id.as_deref() {
+                    Some(prev) => msg::record_attempt_retry(cx, number, prev.to_string()),
+                    None => msg::record_attempt(cx, number),
+                },
+                div().text_sm(),
                 cx,
             ));
         }
@@ -1667,14 +1866,14 @@ impl RecordView {
                 .unwrap_or_else(|| d.space_id.clone().unwrap_or_default()),
         ) {
             let stores = self.stores.clone();
-            col = col.child(kv_row(
-                "Space",
+            col = col.child(field_row(
+                text!(msg::record_field_space(cx)),
                 div()
                     .id("open-space")
                     .probe(
                         "record/detail/space-link",
                         gpui::Role::Link,
-                        format!("Open space {}", space_label),
+                        msg::record_open_space(cx, space_label.clone()),
                     )
                     .text_sm()
                     .cursor_pointer()
@@ -1713,18 +1912,33 @@ impl RecordView {
     ) -> gpui::AnyElement {
         let theme = cx.theme();
         let e = &self.spending.rows[i];
-        let mut head_line = format!("credential {}", truncate_middle(&e.credential_nonce, 24));
-        head_line = format!("{head_line} · {}", e.credential_state);
+        let head_line = msg::record_credential_state(
+            cx,
+            e.credential_state.clone(),
+            truncate_middle(&e.credential_nonce, 24),
+        );
+        let amount = e.spend_amount.map(|amount| {
+            let credits = crate::plans::format_credits(cx, amount);
+            if e.credential_state == "spending" {
+                msg::record_credits_held(cx, amount, credits)
+            } else {
+                msg::record_credits_charged(cx, amount, credits)
+            }
+        });
         // The caption carries a `Label` node so the roving cursor has something
         // to point `aria_active_descendant` at when it rests here (the cursor
         // walks display rows, and a header is navigable — just not activatable).
         // `Label` is a readout, so it stays out of the tab order.
+        let name = format!("record/spend/header/{i}");
         let mut header = Self::cursor_row(
-            h_flex().id(("spend-header", i)).probe(
-                format!("record/spend/header/{i}"),
-                gpui::Role::Label,
-                SharedString::from(head_line.clone()),
-            ),
+            h_flex()
+                .id(("spend-header", i))
+                .map(|el| match amount.clone() {
+                    Some(amount) => {
+                        el.probe_value(name, gpui::Role::Label, head_line.clone(), amount)
+                    }
+                    None => el.probe(name, gpui::Role::Label, head_line.clone()),
+                }),
             cursor,
             window,
         )
@@ -1738,23 +1952,15 @@ impl RecordView {
         .child(
             mono(12.)
                 .text_color(theme.muted_foreground)
-                .child(SharedString::from(head_line)),
+                .child(head_line),
         );
-        if let Some(amount) = e.spend_amount {
+        if let Some(amount) = amount {
             header = header.child(
                 div()
                     .text_xs()
                     .whitespace_nowrap()
                     .text_color(theme.muted_foreground)
-                    .child(SharedString::from(format!(
-                        "{} credits {}",
-                        crate::plans::format_credits(cx, amount),
-                        if e.credential_state == "spending" {
-                            "held"
-                        } else {
-                            "charged"
-                        }
-                    ))),
+                    .child(amount),
             );
         }
         header.into_any_element()
@@ -1772,37 +1978,40 @@ impl RecordView {
         let (pos, size) = self.row_set_metadata(RecordSection::Spending, i);
         let e = &self.spending.rows[i];
         let id = e.request_id.clone();
-        let mut sub_parts: Vec<String> = Vec::new();
+        let mut sub_parts: Vec<SharedString> = Vec::new();
         if let Some(m) = e.model.as_deref() {
-            sub_parts.push(m.to_string());
+            sub_parts.push(m.to_string().into());
         }
         if let Some(t) = e.action_type.as_deref() {
-            sub_parts.push(t.to_string());
+            sub_parts.push(t.to_string().into());
         }
         match (e.space_title.as_deref(), e.space_id.as_deref()) {
-            (Some(t), _) => sub_parts.push(format!("in “{t}”")),
-            (None, Some(_)) => sub_parts.push("in untitled space".to_string()),
+            (Some(t), _) => sub_parts.push(msg::record_in_space(cx, t.to_string())),
+            (None, Some(_)) => sub_parts.push(msg::record_in_untitled_space(cx)),
             (None, None) => {}
         }
-        sub_parts.push(fmt_utc(e.request_at, false));
+        sub_parts.push(fmt_utc(e.request_at, false).into());
+        let sub = facts(&sub_parts);
+
+        let charged = match e.credits_consumed {
+            Some(c) => msg::record_credits(cx, c, crate::plans::format_credits(cx, c)),
+            None => SharedString::from("—"),
+        };
 
         Self::cursor_row(
             v_flex()
                 .id(("spend", i))
                 .aria_position_in_set(pos)
                 .aria_size_of_set(size)
-                .probe(
+                .probe_value(
                     format!("record/spend/{i}"),
                     gpui::Role::ListItem,
-                    format!(
-                        "{} {} — {}",
-                        e.method,
-                        e.path,
-                        match e.credits_consumed {
-                            Some(c) => format!("{} credits", crate::plans::format_credits(cx, c)),
-                            None => "—".to_string(),
-                        }
+                    msg::record_request_name(
+                        cx,
+                        format!("{} {}", e.method, e.path),
+                        charged.to_string(),
                     ),
+                    sub.clone(),
                 ),
             cursor,
             window,
@@ -1826,19 +2035,14 @@ impl RecordView {
                         .text_xs()
                         .whitespace_nowrap()
                         .text_color(theme.muted_foreground)
-                        .child(SharedString::from(match e.credits_consumed {
-                            Some(c) => {
-                                format!("{} credits", crate::plans::format_credits(cx, c))
-                            }
-                            None => "—".to_string(),
-                        })),
+                        .child(charged),
                 ),
         )
         .child(
             div()
                 .text_xs()
                 .text_color(theme.muted_foreground)
-                .child(SharedString::from(sub_parts.join(" · "))),
+                .child(sub),
         )
         .into_any_element()
     }
@@ -1869,12 +2073,17 @@ impl RecordView {
         let Some(cache) = self.detail.as_ref() else {
             return Vec::new();
         };
-        cache.payloads.iter().map(|p| raw_section(p, cx)).collect()
+        cache
+            .payloads
+            .iter()
+            .map(|p| raw_section(p, self.copied.latest(p.kind.id()), cx))
+            .collect()
     }
 
     // --- Shared chrome ------------------------------------------------------
 
-    fn back_row(&self, label: &'static str, cx: &Context<Self>) -> impl IntoElement {
+    fn back_row(&self, cx: &Context<Self>) -> impl IntoElement {
+        let section = self.section.label(cx).to_string();
         let theme = cx.theme();
         h_flex().pb_2().child(
             div()
@@ -1882,13 +2091,13 @@ impl RecordView {
                 .probe(
                     "record/detail/back",
                     gpui::Role::Button,
-                    format!("Back to {label}"),
+                    msg::record_back_name(cx, section.clone()),
                 )
                 .text_sm()
                 .cursor_pointer()
                 .text_color(theme.muted_foreground)
                 .hover(|s| s.text_color(theme.foreground))
-                .child(SharedString::from(format!("‹ {label}")))
+                .child(msg::record_back(cx, section))
                 .on_click(cx.listener(|this, _, window, cx| this.close_detail(window, cx))),
         )
     }
@@ -1899,7 +2108,29 @@ fn mono(size: f32) -> Div {
     div().font_family("Menlo").text_size(px(size))
 }
 
-fn kv_row<C: IntoElement>(label: &'static str, value: C, cx: &Context<RecordView>) -> Div {
+/// One recorded fact: its label, and its value in `style`. The pair is one node
+/// to assistive technology, under the probe name `key` ends.
+fn kv_row(
+    key: &'static str,
+    label: SharedString,
+    value: impl Into<SharedString>,
+    style: Div,
+    cx: &Context<RecordView>,
+) -> impl IntoElement {
+    let value = value.into();
+    field_row(label.clone(), style.child(value.clone()), cx)
+        .id(key)
+        .probe_value(
+            format!("record/detail/field/{key}"),
+            gpui::Role::Label,
+            label,
+            value,
+        )
+}
+
+/// A labelled row. Where the value is a control with a name of its own, the
+/// label is `text!`, readable beside it; where the row is one node, plain.
+fn field_row(label: impl IntoElement, value: impl IntoElement, cx: &Context<RecordView>) -> Div {
     let theme = cx.theme();
     h_flex()
         .w_full()
@@ -1917,45 +2148,97 @@ fn kv_row<C: IntoElement>(label: &'static str, value: C, cx: &Context<RecordView
         .child(div().flex_1().min_w_0().child(value))
 }
 
+/// Independent facts about one row, on one line.
+fn facts(parts: &[SharedString]) -> SharedString {
+    parts.join(" · ").into()
+}
+
+/// A recorded payload's exact size.
+fn bytes(cx: &App, n: u64) -> SharedString {
+    fmt::bytes(cx, n, ByteUnits::Binary).into()
+}
+
 /// A raw payload section: small header with a Copy affordance, then the
 /// content in a selectable mono block. The fenced (capped) string and the
 /// full payload are precomputed in [`DetailCache::build`] — this only reads
 /// `CachedPayload`, never re-projects. The `TextView` element id is the
 /// payload's stable `id`, so its keyed `TextViewState` survives across frames
 /// and the markdown is parsed exactly once (see the parse-caching note in
-/// `AGENTS.md`).
-fn raw_section(payload: &CachedPayload, cx: &Context<RecordView>) -> Div {
+/// `AGENTS.md`). A payload with nothing in it says which nothing, and offers no
+/// copy of it.
+fn raw_section(payload: &CachedPayload, copied: Option<usize>, cx: &Context<RecordView>) -> Div {
     let theme = cx.theme();
-    let full = payload.full.clone();
+    let (id, token) = (payload.kind.id(), payload.kind.token());
+    let title = msg::record_payload(cx, token);
+    let heading = || {
+        div()
+            .text_sm()
+            .font_medium()
+            .text_color(theme.muted_foreground)
+            .child(title.clone())
+    };
+    let content = || {
+        div()
+            .id(SharedString::from(format!("payload-{id}")))
+            .w_full()
+            .text_size(px(12.))
+    };
+    let name = format!("record/detail/payload/{id}");
+    let absent = |name: String, words: SharedString| {
+        v_flex().w_full().pt_4().gap_1().child(heading()).child(
+            content()
+                .probe_value(name, gpui::Role::Label, title.clone(), words.clone())
+                .text_color(theme.muted_foreground)
+                .child(words),
+        )
+    };
+    let (fenced, full, capped) = match &payload.text {
+        PayloadText::NotRecorded => return absent(name, msg::record_payload_none(cx)),
+        PayloadText::Empty => return absent(name, msg::record_payload_empty(cx)),
+        PayloadText::Shown {
+            fenced,
+            full,
+            capped,
+        } => (fenced, full.clone(), *capped),
+    };
+    let size = bytes(cx, full.len() as u64);
 
     let mut section = v_flex().w_full().pt_4().gap_1().child(
         h_flex()
             .w_full()
             .justify_between()
             .items_baseline()
+            .child(heading())
             .child(
-                div()
-                    .text_sm()
-                    .font_medium()
-                    .text_color(theme.muted_foreground)
-                    .child(payload.title),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("copy-{}", payload.id)))
-                    .probe(
-                        format!("record/detail/copy/{}", payload.id),
-                        gpui::Role::Button,
-                        format!("Copy {}", payload.title),
-                    )
-                    .text_xs()
-                    .cursor_pointer()
-                    .text_color(theme.muted_foreground)
-                    .hover(|s| s.text_color(theme.foreground))
-                    .child("Copy")
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(full.clone()));
-                    }),
+                h_flex()
+                    .gap_2()
+                    .items_baseline()
+                    .children(copied.map(|copy| {
+                        copied_line(
+                            copy,
+                            format!("record/detail/copied/{id}"),
+                            msg::record_payload_copied(cx, token),
+                            cx,
+                        )
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("copy-{id}")))
+                            .probe(
+                                format!("record/detail/copy/{id}"),
+                                gpui::Role::Button,
+                                msg::record_payload_copy_name(cx, token),
+                            )
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(theme.muted_foreground)
+                            .hover(|s| s.text_color(theme.foreground))
+                            .child(msg::record_payload_copy(cx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(full.clone()));
+                                this.copied.mark(id, cx, |v| &mut v.copied);
+                            })),
+                    ),
             ),
     );
 
@@ -1980,20 +2263,31 @@ fn raw_section(payload: &CachedPayload, cx: &Context<RecordView>) -> Div {
         ..TextViewStyle::default()
     };
     section = section.child(
-        div().w_full().text_size(px(12.)).child(
-            TextView::markdown(payload.id, payload.fenced.clone())
-                .style(style)
-                .selectable(true),
-        ),
+        // The view inside is a document that carries its own text, so this only
+        // names it.
+        content()
+            .probe(name, gpui::Role::Group, title.clone())
+            .child(
+                TextView::markdown(id, fenced.clone())
+                    .style(style)
+                    .selectable(true),
+            ),
     );
 
-    if let Some(note) = &payload.note {
+    if capped {
+        let note = msg::record_payload_capped(cx, size.to_string());
         section = section.child(
             div()
+                .id(SharedString::from(format!("capped-{id}")))
+                .probe(
+                    format!("record/detail/capped/{id}"),
+                    gpui::Role::Label,
+                    note.clone(),
+                )
                 .text_xs()
                 .italic()
                 .text_color(theme.muted_foreground)
-                .child(SharedString::from(note.clone())),
+                .child(note),
         );
     }
     section
@@ -2022,44 +2316,35 @@ fn fenced(text: &str) -> String {
     format!("{fence}\n{text}\n{fence}")
 }
 
-/// Cap text for inline rendering. Returns the (possibly truncated) text and
-/// an explanatory note when truncation happened.
-fn cap_inline(text: &str) -> (String, Option<String>) {
+/// The part of `text` rendered inline: all of it, or its first [`INLINE_CAP`].
+fn cap_inline(text: &str) -> &str {
     if text.len() <= INLINE_CAP {
-        return (text.to_string(), None);
+        return text;
     }
     let mut end = INLINE_CAP;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
-    (
-        text[..end].to_string(),
-        Some(format!(
-            "Showing the first 64 KiB of {} — Copy carries the full data.",
-            format_bytes(text.len() as i64)
-        )),
-    )
+    &text[..end]
 }
 
-fn header_text(headers: Option<&str>) -> String {
+fn header_text(headers: Option<&str>) -> PayloadText {
     match headers {
-        Some(h) if !h.trim().is_empty() => h.to_string(),
-        _ => "(none recorded)".to_string(),
+        Some(h) if !h.trim().is_empty() => payload_text(h.to_string()),
+        _ => PayloadText::NotRecorded,
+    }
+}
+
+fn body_text(body: Option<&[u8]>) -> PayloadText {
+    match body {
+        None => PayloadText::NotRecorded,
+        Some([]) => PayloadText::Empty,
+        Some(bytes) => payload_text(render_payload_text(bytes)),
     }
 }
 
 /// Render a raw body for display: pretty-printed JSON when it parses,
 /// the UTF-8 text when it decodes, a hex dump otherwise.
-fn body_text(body: Option<&[u8]>) -> String {
-    let Some(bytes) = body else {
-        return "(none recorded)".to_string();
-    };
-    if bytes.is_empty() {
-        return "(empty)".to_string();
-    }
-    render_payload_text(bytes)
-}
-
 fn render_payload_text(bytes: &[u8]) -> String {
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes)
         && let Ok(pretty) = serde_json::to_string_pretty(&v)
@@ -2113,25 +2398,8 @@ fn truncate_middle(s: &str, max: usize) -> String {
     out
 }
 
-fn plural(n: i64, noun: &str) -> String {
-    if n == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{n} {noun}s")
-    }
-}
-
-fn format_bytes(n: i64) -> String {
-    if n < 1024 {
-        format!("{n} B")
-    } else if n < 1024 * 1024 {
-        format!("{:.1} KiB", n as f64 / 1024.0)
-    } else {
-        format!("{:.1} MiB", n as f64 / (1024.0 * 1024.0))
-    }
-}
-
-/// UTC timestamp for the engine room: precise, honest about its timezone.
+/// UTC timestamp for the engine room: precise, honest about its timezone, and
+/// the same in every language — it is matched against logs and documents.
 /// `seconds` includes `:ss` (detail views); the listing keeps minutes.
 fn fmt_utc(ms: i64, seconds: bool) -> String {
     let secs = ms.div_euclid(1000);
@@ -2202,12 +2470,16 @@ mod tests {
 
     #[test]
     fn cap_inline_notes_truncation() {
-        let (s, note) = cap_inline("short");
-        assert_eq!(s, "short");
-        assert!(note.is_none());
+        assert_eq!(cap_inline("short"), "short");
+        assert!(matches!(
+            payload_text("short".into()),
+            PayloadText::Shown { capped: false, .. }
+        ));
         let big = "x".repeat(INLINE_CAP + 10);
-        let (s, note) = cap_inline(&big);
-        assert_eq!(s.len(), INLINE_CAP);
-        assert!(note.unwrap().contains("64 KiB"));
+        assert_eq!(cap_inline(&big).len(), INLINE_CAP);
+        assert!(matches!(
+            payload_text(big),
+            PayloadText::Shown { capped: true, .. }
+        ));
     }
 }

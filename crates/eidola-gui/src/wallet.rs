@@ -15,19 +15,23 @@
 //! the gateway just left lands in that gateway's cell, never on this page.
 
 use eidola_app_core::CredentialLifecycleInfo;
+use eidola_app_core::error::AppError;
 use gpui::{
-    Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    App, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder as _,
+    text,
 };
 use gpui_component::RoleOverride;
 use gpui_component::{
     ActiveTheme, Disableable, Sizable, StyledExt, WindowExt,
     button::{Button, ButtonVariants},
     h_flex,
-    notification::Notification,
+    notification::{Notification, NotificationType},
     v_flex,
 };
 
+use crate::error_copy;
+use crate::i18n::{fmt, msg};
 use crate::plans::format_credits;
 use crate::probe::Probe as _;
 use crate::stores::{BackendsStore, WalletStore};
@@ -38,8 +42,8 @@ pub struct WalletView {
     /// Which gateway the page shows, and which read that starts
     /// (`gateway_switch::Selection`).
     selection: crate::gateway_switch::Selection,
-    /// The pane's own handle: where the keyboard goes when the switcher
-    /// choice it stood on goes away.
+    /// The pane's own handle: where the keyboard goes when the control it stood
+    /// on goes away.
     root_focus: gpui::FocusHandle,
     chips: crate::gateway_switch::ChipFocus,
     _subscriptions: Vec<Subscription>,
@@ -59,6 +63,13 @@ impl WalletView {
                 let step = this.selection.registry_changed(backends.read(cx));
                 this.take_step(step, cx);
                 cx.notify();
+            }),
+            // Recovering the last credential in flight takes its own button
+            // away; the keyboard stays on the pane.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if this.selection.is_active() {
+                    window.focus(&this.root_focus, cx);
+                }
             }),
         ];
         // Nothing is read here: Settings builds every pane when its window
@@ -115,13 +126,9 @@ impl WalletView {
         let backend = self.backend(cx);
         self.wallet.update(cx, |s, cx| {
             s.recover(&backend, cx, move |_, recovered, cx| {
-                let message = if recovered.is_empty() {
-                    "No credentials could be recovered.".to_string()
-                } else {
-                    format!("Recovered {} credential(s).", recovered.len())
-                };
+                let notice = recovery_notice(&recovered, cx);
                 let _ = weak_window.update(cx, |_, window, cx| {
-                    window.push_notification(Notification::info(SharedString::from(message)), cx);
+                    window.push_notification(notice, cx);
                 });
             });
         });
@@ -130,6 +137,7 @@ impl WalletView {
     fn render_row(
         &self,
         idx: usize,
+        count: usize,
         cred: &CredentialLifecycleInfo,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -137,54 +145,61 @@ impl WalletView {
         let settled = matches!(cred.state.as_str(), "spent" | "expired");
         let nonce_short: String = cred.nonce.chars().take(16).collect();
 
+        let amount = cred.spend_amount.unwrap_or(0);
         let (state_line, state_color) = match cred.state.as_str() {
             "active" => (
-                format!("active · generation {}", cred.generation),
+                msg::wallet_pane_active(cx, fmt::number(cx, cred.generation)),
                 theme.muted_foreground,
             ),
             "spending" => (
-                format!(
-                    "in flight — {} credits held",
-                    format_credits(cx, cred.spend_amount.unwrap_or(0))
-                ),
+                msg::wallet_pane_spending(cx, amount, format_credits(cx, amount)),
                 theme.warning,
             ),
             "spent" => (
-                format!(
-                    "spent — {} credits charged",
-                    format_credits(cx, cred.spend_amount.unwrap_or(0))
-                ),
+                msg::wallet_pane_spent(cx, amount, format_credits(cx, amount)),
                 theme.muted_foreground,
             ),
-            "expired" => ("expired".to_string(), theme.muted_foreground),
-            other => (other.to_string(), theme.muted_foreground),
+            "expired" => (msg::wallet_pane_expired(cx), theme.muted_foreground),
+            other => (
+                SharedString::from(other.to_string()),
+                theme.muted_foreground,
+            ),
         };
+        let nonce_label = SharedString::from(format!("{nonce_short}…"));
+        let credits = msg::wallet_pane_credits(cx, cred.credits, format_credits(cx, cred.credits));
 
         let mut nonce_el = div()
             .text_sm()
             .font_family("Menlo")
-            .child(SharedString::from(format!("{nonce_short}…")));
-        let mut credits_el = div().child(SharedString::from(format!(
-            "{} credits",
-            format_credits(cx, cred.credits)
-        )));
+            .child(nonce_label.clone());
+        let mut credits_el = div().child(credits.clone());
         if settled {
             nonce_el = nonce_el.text_color(theme.muted_foreground);
             credits_el = credits_el.text_color(theme.muted_foreground);
         }
 
         let mut row = h_flex()
+            .id(("credential", idx))
+            // What it is worth and what became of it are the row's value: a
+            // credential's name is only the start of its identifier.
+            .probe_value(
+                format!("settings/wallet/credential/{idx}"),
+                gpui::Role::ListItem,
+                msg::wallet_pane_credential(cx, nonce_label.to_string()),
+                msg::wallet_pane_row_value(cx, credits.to_string(), state_line.to_string()),
+            )
+            .aria_position_in_set(idx)
+            .aria_size_of_set(count)
             .w_full()
             .py_2()
             .gap_3()
             .items_center()
             .child(
-                v_flex().flex_1().gap_0p5().child(nonce_el).child(
-                    div()
-                        .text_xs()
-                        .text_color(state_color)
-                        .child(SharedString::from(state_line)),
-                ),
+                v_flex()
+                    .flex_1()
+                    .gap_0p5()
+                    .child(nonce_el)
+                    .child(div().text_xs().text_color(state_color).child(state_line)),
             )
             .child(credits_el);
         if idx > 0 {
@@ -192,6 +207,37 @@ impl WalletView {
         }
         row
     }
+}
+
+/// What a recovery came to. The notification's own card has no words to a
+/// screen reader, so the sentence in it is a node: a result is a status, and a failure an alert.
+#[doc(hidden)]
+pub fn recovery_notice(recovered: &Result<Vec<String>, AppError>, cx: &App) -> Notification {
+    let (kind, role, words) = match recovered {
+        Ok(recovered) => (
+            NotificationType::Info,
+            gpui::Role::Status,
+            msg::wallet_pane_recovered(cx, recovered.len() as i64),
+        ),
+        Err(e) => (
+            NotificationType::Error,
+            gpui::Role::Alert,
+            msg::wallet_pane_recover_failed(cx, error_copy::text(e, cx).to_string()),
+        ),
+    };
+    Notification::new().with_type(kind).content(move |_, _, _| {
+        div()
+            .id("wallet-recovery")
+            .probe_value(
+                "settings/wallet/recovery",
+                role,
+                words.clone(),
+                words.clone(),
+            )
+            .text_sm()
+            .child(words.clone())
+            .into_any_element()
+    })
 }
 
 impl Render for WalletView {
@@ -209,16 +255,22 @@ impl Render for WalletView {
         );
         let store = self.wallet.read(cx);
         let busy = store.is_loading(&backend);
-        // The page is English, so the error's words are pinned to English with
-        // it.
-        let error = store.lifecycle(&backend).error().map(|e| {
-            crate::error_copy::text_as(e, crate::network_copy::Voice::english(), cx).to_string()
-        });
+        let error = store
+            .lifecycle(&backend)
+            .error()
+            .map(|e| error_copy::text(e, cx));
+        let answered = store.lifecycle(&backend).has_value();
         let rows = store.lifecycle_rows(&backend).to_vec();
         let any_spending = rows.iter().any(|r| r.state == "spending");
 
         let mut col = v_flex()
+            .id("wallet-pane")
             .track_focus(&self.root_focus)
+            .probe(
+                "settings/wallet/pane",
+                gpui::Role::Region,
+                msg::wallet_pane_name(cx),
+            )
             .px_6()
             .py_5()
             .gap_3()
@@ -232,7 +284,7 @@ impl Render for WalletView {
                 .text_sm()
                 .font_medium()
                 .text_color(theme.muted_foreground)
-                .child("Credentials"),
+                .child(text!(msg::wallet_pane_heading(cx))),
         );
         let mut actions = h_flex().gap_2();
         if any_spending {
@@ -244,7 +296,7 @@ impl Render for WalletView {
                     .probe(
                         "settings/wallet/recover",
                         gpui::Role::Button,
-                        "Recover in-flight",
+                        msg::wallet_pane_recover(cx),
                     )
                     // One predicate decides both the tab stop and the
                     // activation — see `updates.rs`'s check affordance for why
@@ -252,7 +304,7 @@ impl Render for WalletView {
                     // re-invoke an in-flight recovery on a second Enter.
                     .map(|d| {
                         if busy {
-                            d.tab_stop(false)
+                            d.probe_disabled(true)
                         } else {
                             d.on_click(cx.listener(|this, _, window, cx| {
                                 this.recover_all(window, cx);
@@ -263,7 +315,7 @@ impl Render for WalletView {
                         Button::new("recover-all")
                             .role(RoleOverride::Presentational)
                             .small()
-                            .label("Recover in-flight")
+                            .label(msg::wallet_pane_recover(cx))
                             .disabled(busy)
                             .tab_stop(false),
                     ),
@@ -277,7 +329,7 @@ impl Render for WalletView {
                 .probe(
                     "settings/wallet/refresh",
                     gpui::Role::Button,
-                    "Refresh credentials",
+                    msg::wallet_pane_refresh_name(cx),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     let backend = this.backend(cx);
@@ -288,30 +340,56 @@ impl Render for WalletView {
                         .role(RoleOverride::Presentational)
                         .ghost()
                         .small()
-                        .label("Refresh")
+                        .label(msg::wallet_pane_refresh(cx))
                         .tab_stop(false),
                 ),
         );
         header = header.child(actions);
         col = col.child(header);
 
-        col = col.child(div().text_xs().text_color(theme.muted_foreground).child(
-            "Anonymous spend credentials provision themselves from your balance — \
-                     the server cannot link them back to your account.",
-        ));
+        col = col.child(
+            div()
+                .id("wallet-note")
+                .probe(
+                    "settings/wallet/note",
+                    gpui::Role::Label,
+                    msg::wallet_pane_note(cx),
+                )
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(msg::wallet_pane_note(cx)),
+        );
 
         if rows.is_empty() {
-            col = col.child(
+            // "No credentials" is an answer, so it waits for one: before the
+            // first read lands this says it is reading, and a read that failed
+            // says only that, below.
+            let words = if answered {
+                Some(msg::wallet_pane_empty(cx))
+            } else {
+                error.is_none().then(|| msg::wallet_pane_loading(cx))
+            };
+            col = col.children(words.map(|words| {
                 div()
+                    .id("wallet-empty")
+                    .probe("settings/wallet/empty", gpui::Role::Label, words.clone())
                     .py_8()
                     .w_full()
                     .text_color(theme.muted_foreground)
-                    .child("No credentials yet — they appear when you start chatting."),
-            );
+                    .child(words)
+            }));
         } else {
-            let mut list = v_flex().w_full().pt_1();
+            let mut list = v_flex()
+                .id("wallet-credentials")
+                .probe(
+                    "settings/wallet/credentials",
+                    gpui::Role::List,
+                    msg::wallet_pane_heading(cx),
+                )
+                .w_full()
+                .pt_1();
             for (idx, cred) in rows.iter().enumerate() {
-                list = list.child(self.render_row(idx, cred, cx));
+                list = list.child(self.render_row(idx, rows.len(), cred, cx));
             }
             col = col.child(list);
         }
@@ -319,9 +397,16 @@ impl Render for WalletView {
         if let Some(err) = error {
             col = col.child(
                 div()
+                    .id("wallet-error")
+                    .probe_value(
+                        "settings/wallet/error",
+                        gpui::Role::Alert,
+                        err.clone(),
+                        err.clone(),
+                    )
                     .text_sm()
                     .text_color(theme.danger)
-                    .child(SharedString::from(err)),
+                    .child(err),
             );
         }
 

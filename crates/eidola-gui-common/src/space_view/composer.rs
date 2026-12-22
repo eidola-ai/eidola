@@ -31,6 +31,7 @@ use gpui_markdown_editor::{MarkdownEditor, MarkdownEditorEvent, MarkdownEditorSt
 
 use std::collections::HashSet;
 
+use crate::i18n::msg;
 use crate::overlay::{Contain as _, Overlay};
 
 use super::context_menu::ContextTarget;
@@ -632,9 +633,16 @@ impl SpaceView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Whichever surface asked is about to go.
+        let held = self.band_menu_focus.contains_focused(window, cx)
+            || self
+                .band_focus
+                .iter()
+                .any(|f| f.contains_focused(window, cx));
         self.band_menu = None;
         self.cascade_notice = None;
         self.error = None;
+        self.hand_back_focus(held, window, cx);
 
         // The tail-draft rule: discard an *empty* draft on the ask's target.
         let empty_draft = self
@@ -1270,7 +1278,7 @@ impl SpaceView {
         // overlay below.
         let byline = super::post::byline_gutter(
             page_layout,
-            "You",
+            msg::chat_author_you(cx),
             theme.info,
             Some(super::post::DRAFT_BYLINE_OPACITY),
         )
@@ -1372,11 +1380,12 @@ impl SpaceView {
                         .max(0.0)))
                     // The editable context menu (Cut / Copy / Paste / Select All).
                     .on_context_menu(cx.listener(
-                        move |this, at: &gpui::Point<gpui::Pixels>, _, cx| {
+                        move |this, at: &gpui::Point<gpui::Pixels>, window, cx| {
                             this.open_context_menu(
                                 *at,
                                 menu_editor.clone(),
                                 ContextTarget::Editable,
+                                window,
                                 cx,
                             );
                         },
@@ -1451,7 +1460,7 @@ impl SpaceView {
             .probe_value(
                 "space/composer",
                 gpui::Role::TextInput,
-                "Message composer",
+                msg::chat_composer(cx),
                 self.composer_aria_value(&draft_id, &editor, window, cx),
             )
             .absolute()
@@ -1568,11 +1577,11 @@ impl SpaceView {
                                         .probe_bounds(
                                             "space/composer/byline",
                                             gpui::Role::Label,
-                                            "Draft byline",
+                                            msg::chat_author_you(cx),
                                         )
                                         .child(super::post::byline_gutter(
                                             page_layout,
-                                            "You",
+                                            msg::chat_author_you(cx),
                                             theme.info,
                                             Some(super::post::DRAFT_BYLINE_OPACITY),
                                         )),
@@ -1645,7 +1654,7 @@ impl SpaceView {
                     .probe(
                         "space/composer/resize",
                         gpui::Role::Slider,
-                        "Resize composer",
+                        msg::chat_composer_resize(cx),
                     )
                     // The slider's own values, so AT can read where the handle
                     // sits rather than only that it exists.
@@ -1865,7 +1874,11 @@ impl SpaceView {
         let hint_fg = theme.muted_foreground.opacity(0.7);
         h_flex()
             .id("space-post")
-            .probe("space/composer/post", gpui::Role::Button, "Post")
+            .probe(
+                "space/composer/post",
+                gpui::Role::Button,
+                msg::chat_composer_post(cx),
+            )
             .when(self.mobile, |d| {
                 d.min_w(px(44.)).min_h(px(40.)).justify_center()
             })
@@ -1879,7 +1892,7 @@ impl SpaceView {
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(fg)
             .hover(move |s| s.text_color(fg_hover).bg(bg_hover))
-            .child("Post")
+            .child(msg::chat_composer_post(cx))
             .when(hint && !self.mobile, |d| d.child(kbd_hint("⌘↩", hint_fg)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(id) = activate.clone() {
@@ -1913,7 +1926,7 @@ impl SpaceView {
             .probe(
                 "space/composer/post-quiet",
                 gpui::Role::Button,
-                "Post quietly — notify no one",
+                msg::chat_composer_post_quiet_label(cx),
             )
             .px_1()
             .ml_neg_1()
@@ -1924,7 +1937,7 @@ impl SpaceView {
             .text_sm()
             .text_color(fg)
             .hover(move |s| s.text_color(fg_hover).bg(bg_hover))
-            .child("Post quietly")
+            .child(msg::chat_composer_post_quiet(cx))
             .when(hint && !self.mobile, |d| d.child(kbd_hint("⇧⌘↩", hint_fg)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(id) = activate.clone() {
@@ -1946,7 +1959,11 @@ impl SpaceView {
         };
         div()
             .id("space-draft-home")
-            .probe("space/composer/home", gpui::Role::Button, "See in context")
+            .probe(
+                "space/composer/home",
+                gpui::Role::Button,
+                msg::chat_composer_home(cx),
+            )
             .px_1()
             .ml_neg_1()
             .rounded_md()
@@ -1956,7 +1973,7 @@ impl SpaceView {
             .hover(move |s| s.text_color(home_fg_hover).bg(home_bg_hover))
             .overflow_hidden()
             .text_ellipsis()
-            .child("See in context")
+            .child(msg::chat_composer_home(cx))
             .on_click(cx.listener(|this, _, window, cx| this.go_home(window, cx)))
     }
 

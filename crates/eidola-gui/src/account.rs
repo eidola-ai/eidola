@@ -21,7 +21,7 @@ use eidola_app_core::{CheckoutMint, PortalMint, SubscriptionState};
 use gpui::{
     App, AppContext, AsyncApp, ClipboardItem, Context, Entity, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription,
-    WeakEntity, Window, div, prelude::FluentBuilder,
+    WeakEntity, Window, div, prelude::FluentBuilder, text,
 };
 use gpui_component::RoleOverride;
 use gpui_component::{
@@ -33,10 +33,19 @@ use gpui_component::{
     v_flex,
 };
 
+use crate::copied::{Copied, copied_line};
+use crate::error_copy;
+use crate::i18n::fmt::{self, Future};
+use crate::i18n::msg;
 use crate::onboarding::{CheckoutFailure, checkout_error_copy};
 use crate::plans::{self, format_credits};
 use crate::probe::Probe as _;
 use crate::stores::{AccountStore, BackendsStore, ConfigStore};
+
+/// The probe names of the two credential fields, which also name their copy
+/// buttons to [`Copied`].
+const ACCOUNT_ID: &str = "settings/account/id";
+const ACCOUNT_SECRET: &str = "settings/account/secret";
 
 pub struct AccountView {
     config: Entity<ConfigStore>,
@@ -47,8 +56,8 @@ pub struct AccountView {
     /// starts showing another gateway; a view-owned task captures it as it
     /// leaves and lands only if it still matches.
     selection: crate::gateway_switch::Selection,
-    /// The pane's own handle: where the keyboard goes when the switcher
-    /// choice it stood on goes away.
+    /// The pane's own handle: where the keyboard goes when the control it stood
+    /// on goes away.
     root_focus: gpui::FocusHandle,
     chips: crate::gateway_switch::ChipFocus,
     /// Two-step reset: the first click arms this; the second actually
@@ -71,6 +80,12 @@ pub struct AccountView {
     account_id_seed: Option<SharedString>,
     account_secret_seed: Option<SharedString>,
     account_secret_revealed: bool,
+    /// The copy button that just copied.
+    copied: Copied,
+    /// The door to a reset and the way out of its confirmation. Each unmounts
+    /// as the other appears, so the keyboard is handed across.
+    reset_focus: gpui::FocusHandle,
+    keep_focus: gpui::FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -114,6 +129,14 @@ impl AccountView {
                     }
                 },
             ),
+            // A control that went away under the keyboard (a confirmation
+            // answered, a notice accepted, a retry that worked) leaves it on
+            // the pane rather than nowhere.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if this.selection.is_active() {
+                    window.focus(&this.root_focus, cx);
+                }
+            }),
         ];
 
         // Nothing is fetched here. `SettingsView` builds every pane when the
@@ -139,6 +162,9 @@ impl AccountView {
             account_id_seed: None,
             account_secret_seed: None,
             account_secret_revealed: false,
+            copied: Copied::default(),
+            reset_focus: cx.focus_handle(),
+            keep_focus: cx.focus_handle(),
             _subscriptions,
         }
     }
@@ -511,26 +537,15 @@ impl Render for AccountView {
             .unwrap_or_default();
         let busy = account.is_loading(&backend);
         let subscription = account.subscription(&backend).value().cloned();
-        // Every error this pane shows is worded by the shared copy, pinned to
-        // English with the rest of the page.
-        let english = crate::network_copy::Voice::english();
-        let subscription_error = account
-            .subscription(&backend)
-            .error()
-            .map(|e| crate::error_copy::text_as(e, english, cx).to_string());
+        let words = |e: &AppError| error_copy::text(e, cx);
+        let subscription_error = account.subscription(&backend).error().map(words);
         let subscription_loading = account.subscription(&backend).is_loading();
         // The documents a terms notice shows and then submits, and the
         // acceptance in flight or refused.
         let terms_documents = account.terms(&backend).value().cloned();
-        let terms_error = account
-            .terms(&backend)
-            .error()
-            .map(|e| crate::error_copy::text_as(e, english, cx).to_string());
+        let terms_error = account.terms(&backend).error().map(words);
         let accepting = account.acceptance(&backend).is_loading();
-        let acceptance_error = account
-            .acceptance(&backend)
-            .error()
-            .map(|e| crate::error_copy::text_as(e, english, cx).to_string());
+        let acceptance_error = account.acceptance(&backend).error().map(words);
         // Only an answered *and* affirmative read filters the plans. An
         // unanswered or failed one leaves every plan offered: the server is
         // the authority on whether a second subscription is allowed, and it
@@ -543,15 +558,19 @@ impl Render for AccountView {
             .balances(&backend)
             .error()
             .or_else(|| account.prices(&backend).error())
-            .map(|e| crate::error_copy::text_as(e, english, cx).to_string());
+            .map(words);
         // The last account create/reset failure, if any — surfaced so the
         // Settings button never silently does nothing (honest-states rule).
-        let account_op_error = account
-            .account_op_error(&backend)
-            .map(|e| crate::error_copy::text_as(e, english, cx).to_string());
+        let account_op_error = account.account_op_error(&backend).map(words);
 
         let mut col = v_flex()
+            .id("account-pane")
             .track_focus(&self.root_focus)
+            .probe(
+                "settings/account/pane",
+                gpui::Role::Region,
+                msg::account_heading(cx),
+            )
             .px_6()
             .py_5()
             .gap_4()
@@ -570,33 +589,41 @@ impl Render for AccountView {
         }
 
         // --- Account ----------------------------------------------------
-        col = col.child(section_header("Account", cx));
+        col = col.child(section_header(msg::account_heading(cx), cx));
         if has_account {
             let (account_id, account_secret) = self.account_credentials(cx);
             let mut account_block = v_flex().gap_3();
             if let Some(account_id) = account_id {
                 account_block = account_block.child(account_credential_input(
-                    "Account ID",
-                    "settings/account/id",
-                    &self.account_id_input,
-                    account_id,
-                    false,
-                    self.account_secret_revealed,
-                    |_, _, _| {},
+                    CredentialField {
+                        id_prefix: ACCOUNT_ID,
+                        label: msg::account_id_label(cx),
+                        copy: msg::account_id_copy(cx),
+                        copied: self
+                            .copied
+                            .latest(ACCOUNT_ID)
+                            .map(|copy| (copy, msg::account_id_copied(cx))),
+                        state: &self.account_id_input,
+                        value: account_id,
+                        reveal: None,
+                    },
                     cx,
                 ));
             }
             if let Some(account_secret) = account_secret {
                 account_block = account_block.child(account_credential_input(
-                    "Account Secret",
-                    "settings/account/secret",
-                    &self.account_secret_input,
-                    account_secret,
-                    true,
-                    self.account_secret_revealed,
-                    cx.listener(|this, _, window, cx| {
-                        this.toggle_account_secret_revealed(window, cx)
-                    }),
+                    CredentialField {
+                        id_prefix: ACCOUNT_SECRET,
+                        label: msg::account_secret_label(cx),
+                        copy: msg::account_secret_copy(cx),
+                        copied: self
+                            .copied
+                            .latest(ACCOUNT_SECRET)
+                            .map(|copy| (copy, msg::account_secret_copied(cx))),
+                        state: &self.account_secret_input,
+                        value: account_secret,
+                        reveal: Some(self.account_secret_revealed),
+                    },
                     cx,
                 ));
             }
@@ -606,11 +633,19 @@ impl Render for AccountView {
                     v_flex()
                         .pt_2()
                         .gap_2()
-                        .child(div().text_sm().text_color(theme.danger).child(
-                            "This forgets the account keys on this device. Remaining \
-                                     balance becomes unreachable; the local record of what was \
-                                     spent stays in the Record.",
-                        ))
+                        .child(
+                            div()
+                                .id("reset-warning")
+                                .probe_value(
+                                    "settings/account/reset-warning",
+                                    gpui::Role::Alert,
+                                    msg::account_reset_warning(cx),
+                                    msg::account_reset_warning(cx),
+                                )
+                                .text_sm()
+                                .text_color(theme.danger)
+                                .child(msg::account_reset_warning(cx)),
+                        )
                         .child(
                             h_flex()
                                 .gap_2()
@@ -623,7 +658,7 @@ impl Render for AccountView {
                                         .probe(
                                             "settings/account/reset-confirm",
                                             gpui::Role::Button,
-                                            "Reset account",
+                                            msg::account_reset_confirm(cx),
                                         )
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.confirm_reset(cx)),
@@ -633,27 +668,29 @@ impl Render for AccountView {
                                                 .role(RoleOverride::Presentational)
                                                 .danger()
                                                 .small()
-                                                .label("Reset account")
+                                                .label(msg::account_reset_confirm(cx))
                                                 .tab_stop(false),
                                         ),
                                 )
                                 .child(
                                     div()
                                         .id("cancel-reset-wrap")
+                                        .track_focus(&tab_stop(&self.keep_focus))
                                         .probe(
                                             "settings/account/reset-cancel",
                                             gpui::Role::Button,
-                                            "Keep account",
+                                            msg::account_reset_keep(cx),
                                         )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.cancel_reset(cx)),
-                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.cancel_reset(cx);
+                                            window.focus(&this.reset_focus, cx);
+                                        }))
                                         .child(
                                             Button::new("cancel-reset")
                                                 .role(RoleOverride::Presentational)
                                                 .ghost()
                                                 .small()
-                                                .label("Keep account")
+                                                .label(msg::account_reset_keep(cx))
                                                 .tab_stop(false),
                                         ),
                                 ),
@@ -664,16 +701,21 @@ impl Render for AccountView {
                     h_flex().pt_1().text_xs().child(
                         div()
                             .id("request-reset")
+                            .track_focus(&tab_stop(&self.reset_focus))
                             .probe(
                                 "settings/account/reset",
                                 gpui::Role::Button,
-                                "Reset account…",
+                                msg::account_reset(cx),
                             )
                             .cursor_pointer()
                             .text_color(theme.muted_foreground)
                             .hover(|s| s.text_color(theme.danger))
-                            .child("Reset account…")
-                            .on_click(cx.listener(|this, _, _, cx| this.request_reset(cx))),
+                            .child(msg::account_reset(cx))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.request_reset(cx);
+                                // Onto the answer that changes nothing.
+                                window.focus(&this.keep_focus, cx);
+                            })),
                     ),
                 );
             }
@@ -689,20 +731,26 @@ impl Render for AccountView {
                     .probe(
                         "settings/account/gateway-none",
                         gpui::Role::Label,
-                        crate::gateway_switch::no_account_text(self.backends.read(cx), &backend),
+                        crate::gateway_switch::no_account_text(
+                            self.backends.read(cx),
+                            &backend,
+                            cx,
+                        ),
                     )
                     .text_color(theme.muted_foreground)
                     .child(crate::gateway_switch::no_account_text(
                         self.backends.read(cx),
                         &backend,
+                        cx,
                     )),
             );
         } else {
             col = col
-                .child(div().text_color(theme.muted_foreground).child(format!(
-                    "No account yet — a new space ({}) walks you through it.",
-                    crate::actions::primary_chord("N")
-                )))
+                .child(note(
+                    "settings/account/none",
+                    msg::account_none(cx, crate::actions::primary_chord("N")),
+                    cx,
+                ))
                 .child(
                     h_flex().child(
                         // This opens the Get Started flow rather than creating
@@ -721,7 +769,7 @@ impl Render for AccountView {
                             .probe(
                                 "settings/account/create",
                                 gpui::Role::Button,
-                                "Set up an account…",
+                                msg::account_set_up(cx),
                             )
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(crate::actions::GetStarted), cx);
@@ -731,7 +779,7 @@ impl Render for AccountView {
                                     .role(RoleOverride::Presentational)
                                     .primary()
                                     .small()
-                                    .label("Set up an account…")
+                                    .label(msg::account_set_up(cx))
                                     .tab_stop(false),
                             ),
                     ),
@@ -740,18 +788,27 @@ impl Render for AccountView {
 
         // Account-lifecycle failure — rendered right under the Account
         // controls so a failed button click is never silent.
-        if let Some(err) = account_op_error.as_deref() {
+        if let Some(err) = account_op_error {
             col = col.child(
                 div()
                     .id("account-error")
-                    .probe("settings/account/error", gpui::Role::Alert, err.to_string())
+                    .probe_value(
+                        "settings/account/error",
+                        gpui::Role::Alert,
+                        err.clone(),
+                        err.clone(),
+                    )
                     .child(error_banner(err, cx)),
             );
         }
 
         // --- Balance ------------------------------------------------------
         if has_account {
-            col = col.child(div().pt_2().child(section_header("Balance", cx)));
+            col = col.child(
+                div()
+                    .pt_2()
+                    .child(section_header(msg::account_balance_heading(cx), cx)),
+            );
             if let Some(b) = balances.as_ref() {
                 col = col.child(
                     h_flex()
@@ -763,11 +820,12 @@ impl Render for AccountView {
                         .probe_value(
                             "settings/account/balance",
                             gpui::Role::Label,
-                            "Balance",
-                            SharedString::from(format!(
-                                "{} credits available",
-                                format_credits(cx, b.available)
-                            )),
+                            msg::account_balance_heading(cx),
+                            msg::account_balance_amount(
+                                cx,
+                                b.available,
+                                format_credits(cx, b.available),
+                            ),
                         )
                         .items_baseline()
                         .gap_2()
@@ -779,18 +837,23 @@ impl Render for AccountView {
                         .child(
                             div()
                                 .text_color(theme.muted_foreground)
-                                .child("credits available"),
+                                .child(msg::account_balance_unit(cx, b.available)),
                         ),
                 );
                 let now = eidola_app_core::now_ms();
                 for (idx, pool) in b.pools.iter().enumerate() {
-                    let mut line = format!(
-                        "{} — {} credits",
-                        pool.source,
-                        format_credits(cx, pool.amount)
+                    let mut line = msg::account_pool(
+                        cx,
+                        pool.source.clone(),
+                        pool.amount,
+                        format_credits(cx, pool.amount),
                     );
                     if let Some(exp) = pool.expires_at {
-                        line = format!("{line} · {}", humanize_expiry(exp, now));
+                        line = msg::account_pool_expiring(
+                            cx,
+                            line.to_string(),
+                            expiry_copy(exp, now, cx).to_string(),
+                        );
                     }
                     let mut row = h_flex()
                         .id(("account-pool", idx))
@@ -800,14 +863,14 @@ impl Render for AccountView {
                         .probe_value(
                             format!("settings/account/pool/{idx}"),
                             gpui::Role::Label,
-                            format!("Credit pool {}", idx + 1),
-                            SharedString::from(line.clone()),
+                            msg::account_pool_name(cx, fmt::number(cx, idx as i64 + 1)),
+                            line.clone(),
                         )
                         .w_full()
                         .py_1p5()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child(SharedString::from(line));
+                        .child(line);
                     if idx > 0 {
                         row = row.border_t_1().border_color(theme.border);
                     }
@@ -824,11 +887,15 @@ impl Render for AccountView {
                     ));
                 }
             } else {
-                col = col.child(div().text_color(theme.muted_foreground).child(if busy {
-                    "Loading…"
-                } else {
-                    "Not loaded."
-                }));
+                col = col.child(note(
+                    "settings/account/balance-empty",
+                    if busy {
+                        msg::account_loading(cx)
+                    } else {
+                        msg::account_not_loaded(cx)
+                    },
+                    cx,
+                ));
             }
             col = col.child(
                 h_flex().text_xs().child(
@@ -837,12 +904,12 @@ impl Render for AccountView {
                         .probe(
                             "settings/account/refresh-balances",
                             gpui::Role::Button,
-                            "Refresh balances",
+                            msg::account_refresh_name(cx),
                         )
                         .cursor_pointer()
                         .text_color(theme.muted_foreground)
                         .hover(|s| s.text_color(theme.foreground))
-                        .child("Refresh")
+                        .child(msg::account_refresh(cx))
                         .on_click(cx.listener(|this, _, _, cx| {
                             let backend = this.backend(cx);
                             this.account
@@ -873,13 +940,18 @@ impl Render for AccountView {
             let answered = subscription.is_some();
 
             if failed_cold {
-                let err = subscription_error.as_deref().unwrap_or_default();
-                col = col.child(div().pt_2().child(section_header("Subscription", cx)));
+                let err = subscription_error.clone().unwrap_or_default();
+                let headline = msg::account_subscription_failed(cx);
+                col = col.child(
+                    div()
+                        .pt_2()
+                        .child(section_header(msg::account_subscription_heading(cx), cx)),
+                );
                 col = col.child(crate::participants::load_error_panel(
                     "settings/account/subscription-retry",
-                    "Couldn't check your subscription",
-                    err,
-                    "Retry",
+                    headline,
+                    &err,
+                    msg::account_subscription_retry(cx),
                     cx,
                     cx.listener(|this, _, _, cx| {
                         let backend = this.backend(cx);
@@ -889,18 +961,22 @@ impl Render for AccountView {
                 ));
             } else if subscription_loading {
                 col = col
-                    .child(div().pt_2().child(section_header("Subscription", cx)))
+                    .child(
+                        div()
+                            .pt_2()
+                            .child(section_header(msg::account_subscription_heading(cx), cx)),
+                    )
                     .child(
                         div()
                             .id("subscription-loading")
                             .probe_value(
                                 "settings/account/subscription",
                                 gpui::Role::Label,
-                                "Subscription",
-                                SharedString::from("Checking your subscription…"),
+                                msg::account_subscription_heading(cx),
+                                msg::account_subscription_checking(cx),
                             )
                             .text_color(theme.muted_foreground)
-                            .child("Checking your subscription…"),
+                            .child(msg::account_subscription_checking(cx)),
                     );
             } else if answered {
                 let info = subscription.as_ref().expect("answered implies a value");
@@ -916,40 +992,41 @@ impl Render for AccountView {
                             info.status.as_deref(),
                             info.current_period_end,
                             eidola_app_core::now_ms(),
+                            cx,
                         ),
                         Some((
-                            "Manage subscription",
+                            msg::account_manage(cx),
                             "settings/account/manage-subscription",
-                            "Opens our payment processor's billing portal in your browser.",
+                            msg::account_manage_note(cx),
                         )),
                     ),
                     SubscriptionState::Inactive => (
-                        "You don't have a subscription right now.".to_string(),
+                        msg::account_subscription_inactive(cx),
                         Some((
-                            "Billing and receipts",
+                            msg::account_billing(cx),
                             "settings/account/billing-portal",
-                            "Opens our payment processor's billing portal in your browser, \
-                             where your payment methods, invoices and past receipts live.",
+                            msg::account_billing_note(cx),
                         )),
                     ),
-                    SubscriptionState::NoCustomer => (
-                        "You don't have a subscription on this account.".to_string(),
-                        None,
-                    ),
+                    SubscriptionState::NoCustomer => (msg::account_subscription_none(cx), None),
                 };
 
                 col = col
-                    .child(div().pt_2().child(section_header("Subscription", cx)))
+                    .child(
+                        div()
+                            .pt_2()
+                            .child(section_header(msg::account_subscription_heading(cx), cx)),
+                    )
                     .child(
                         div()
                             .id("subscription-summary")
                             .probe_value(
                                 "settings/account/subscription",
                                 gpui::Role::Label,
-                                "Subscription",
-                                SharedString::from(summary.clone()),
+                                msg::account_subscription_heading(cx),
+                                summary.clone(),
                             )
-                            .child(SharedString::from(summary)),
+                            .child(summary),
                     );
 
                 // The door is offered on the **standing**, and the standing is
@@ -958,6 +1035,11 @@ impl Render for AccountView {
                 // when the pane opened would vanish for a paying customer
                 // over a blip in a call they never needed.
                 if let Some((portal_label, portal_probe, portal_note)) = door {
+                    let portal_label = if self.manage_pending {
+                        msg::account_opening(cx)
+                    } else {
+                        portal_label
+                    };
                     col = col
                         .child(
                             h_flex().pt_1().child(
@@ -966,7 +1048,8 @@ impl Render for AccountView {
                                 // honest click target.
                                 div()
                                     .id("billing-portal-wrap")
-                                    .probe(portal_probe, gpui::Role::Button, portal_label)
+                                    .probe(portal_probe, gpui::Role::Button, portal_label.clone())
+                                    .aria_description(portal_note.clone())
                                     .on_click(cx.listener(|this, _, _, cx| this.begin_manage(cx)))
                                     .child({
                                         // Solid while a subscription stands —
@@ -980,13 +1063,7 @@ impl Render for AccountView {
                                             .role(RoleOverride::Presentational)
                                             .primary();
                                         let door = if subscribed { door } else { door.outline() };
-                                        door.small()
-                                            .label(if self.manage_pending {
-                                                "Opening…"
-                                            } else {
-                                                portal_label
-                                            })
-                                            .tab_stop(false)
+                                        door.small().label(portal_label).tab_stop(false)
                                     }),
                             ),
                         )
@@ -1001,19 +1078,20 @@ impl Render for AccountView {
                 if let Some(err) = self
                     .manage_error
                     .as_ref()
-                    .map(|f| checkout_error_copy(f, english, cx))
+                    .map(|f| checkout_error_copy(f, cx))
                 {
                     col = col.child(
                         div()
                             .id("manage-subscription-error")
-                            .probe(
+                            .probe_value(
                                 "settings/account/manage-error",
                                 gpui::Role::Alert,
-                                err.to_string(),
+                                err.clone(),
+                                err.clone(),
                             )
                             .text_sm()
                             .text_color(theme.danger)
-                            .child(SharedString::from(err.to_string())),
+                            .child(err),
                     );
                 }
 
@@ -1023,12 +1101,17 @@ impl Render for AccountView {
                 if subscription_error.is_some() {
                     col = col.child(
                         div()
+                            .id("subscription-stale")
+                            .probe_value(
+                                "settings/account/subscription-stale",
+                                gpui::Role::Alert,
+                                msg::account_subscription_stale(cx),
+                                msg::account_subscription_stale(cx),
+                            )
                             .pt_1()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(
-                                "Couldn't re-check your subscription — showing the last answer.",
-                            ),
+                            .child(msg::account_subscription_stale(cx)),
                     );
                 }
 
@@ -1048,12 +1131,12 @@ impl Render for AccountView {
                             .probe(
                                 "settings/account/subscription-retry",
                                 gpui::Role::Button,
-                                "Check again",
+                                msg::account_subscription_check_again(cx),
                             )
                             .cursor_pointer()
                             .text_color(theme.muted_foreground)
                             .hover(|s| s.text_color(theme.foreground))
-                            .child("Check again")
+                            .child(msg::account_subscription_check_again(cx))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let backend = this.backend(cx);
                                 this.account
@@ -1069,13 +1152,17 @@ impl Render for AccountView {
         // the recurring plans come out and the one-time top-ups stay.
         let offered = plans::offered_plans(&prices, subscribed);
         if offered.is_empty() {
-            col = col.child(div().text_color(theme.muted_foreground).child(if busy {
-                "Loading plans…"
-            } else if subscribed {
-                "No one-time top-ups are available right now."
-            } else {
-                "No plans loaded."
-            }));
+            col = col.child(note(
+                "settings/account/plans-empty",
+                if busy {
+                    msg::account_plans_loading(cx)
+                } else if subscribed {
+                    msg::account_plans_none_topups(cx)
+                } else {
+                    msg::account_plans_none(cx)
+                },
+                cx,
+            ));
         } else {
             let weak = cx.entity().downgrade();
             let on_select: plans::PlanSelectHandler =
@@ -1087,74 +1174,65 @@ impl Render for AccountView {
                 self.checkout_pending.as_deref(),
                 on_select,
                 "settings/account",
-                // English until this pane's own extraction, which swaps this
-                // one expression for `PlanLabels::localized(cx)`: localized
-                // rows inside an English page read worse than consistent ones.
-                plans::PlanLabels::english(),
                 cx,
             ));
         }
         if let Some(err) = self
             .checkout_error
             .as_ref()
-            .map(|f| checkout_error_copy(f, english, cx))
+            .map(|f| checkout_error_copy(f, cx))
         {
             col = col.child(
                 div()
                     .id("account-checkout-error")
-                    .probe(
+                    .probe_value(
                         "settings/account/checkout-error",
                         gpui::Role::Alert,
-                        err.to_string(),
+                        err.clone(),
+                        err.clone(),
                     )
                     .text_sm()
                     .text_color(theme.danger)
-                    .child(SharedString::from(err.to_string())),
+                    .child(err),
             );
         }
 
-        if let Some(err) = core_error.as_deref() {
-            col = col.child(error_banner(err, cx));
+        if let Some(err) = core_error {
+            col = col.child(
+                div()
+                    .id("account-read-error")
+                    .probe_value(
+                        "settings/account/read-error",
+                        gpui::Role::Alert,
+                        err.clone(),
+                        err.clone(),
+                    )
+                    .child(error_banner(err, cx)),
+            );
         }
 
         col
     }
 }
 
-/// Coarse relative phrasing for a *future* instant: "today", "tomorrow",
-/// "in 5d", "in 3w", … `None` once the instant is past, because the
-/// sentences that follow differ (credits *expire*, a billing period
-/// *ends*) and only the caller knows which it is writing. Coarse on
-/// purpose — these surfaces want a sense of when, not a deadline clock.
-fn relative_future(then_ms: i64, now_ms: i64) -> Option<String> {
-    const MINUTE: i64 = 60_000;
-    const HOUR: i64 = 60 * MINUTE;
-    const DAY: i64 = 24 * HOUR;
-
-    let delta = then_ms - now_ms;
-    Some(if delta < 0 {
-        return None;
-    } else if delta < DAY {
-        "today".to_string()
-    } else if delta < 2 * DAY {
-        "tomorrow".to_string()
-    } else if delta < 14 * DAY {
-        format!("in {}d", delta / DAY)
-    } else if delta < 60 * DAY {
-        format!("in {}w", delta / (7 * DAY))
-    } else if delta < 365 * DAY {
-        format!("in {}mo", delta / (30 * DAY))
-    } else {
-        format!("in {}y", delta / (365 * DAY))
-    })
+/// A [`Future`] as the messages about a deadline select on it: the unit, and
+/// how many of it.
+fn future_token(until: Option<Future>) -> (&'static str, i64) {
+    match until {
+        Some(Future::Today) => ("today", 0),
+        Some(Future::Tomorrow) => ("tomorrow", 0),
+        Some(Future::Days(n)) => ("days", n),
+        Some(Future::Weeks(n)) => ("weeks", n),
+        Some(Future::Months(n)) => ("months", n),
+        Some(Future::Years(n)) => ("years", n),
+        None => ("past", 0),
+    }
 }
 
-/// Humanize a credit pool's expiry: "expires today", "expires in 5d", …
-fn humanize_expiry(expires_ms: i64, now_ms: i64) -> String {
-    match relative_future(expires_ms, now_ms) {
-        Some(when) => format!("expires {when}"),
-        None => "expired".to_string(),
-    }
+/// When a credit pool expires: "expires today", "expires in 5d", …
+fn expiry_copy(expires_ms: i64, now_ms: i64, cx: &App) -> SharedString {
+    let (when, amount) = future_token(Future::until(expires_ms, now_ms));
+    msg::account_expiry(cx, when, amount)
 }
 
 /// The one-line reading of an in-force subscription: what its status means
@@ -1162,25 +1240,41 @@ fn humanize_expiry(expires_ms: i64, now_ms: i64) -> String {
 /// processor's own word for it; anything outside the three in-force
 /// statuses is reported plainly rather than dressed up, because being
 /// wrong about someone's billing is worse than being terse.
-fn subscription_summary(status: Option<&str>, period_end_ms: Option<i64>, now_ms: i64) -> String {
+fn subscription_summary(
+    status: Option<&str>,
+    period_end_ms: Option<i64>,
+    now_ms: i64,
+    cx: &App,
+) -> SharedString {
     let standing = match status {
-        Some("active") => "Your subscription is active.".to_string(),
-        Some("trialing") => "Your subscription is in its trial period.".to_string(),
-        Some("past_due") => {
-            "Your subscription is active, but a payment did not go through. Update your \
-             payment method to keep it."
-                .to_string()
-        }
-        Some(other) => format!("Your subscription is in force, reported as “{other}”."),
-        None => "Your subscription is in force.".to_string(),
+        Some(status) => msg::account_subscription_status(cx, status.to_string()),
+        None => msg::account_subscription_in_force(cx),
     };
     let Some(end) = period_end_ms else {
         return standing;
     };
-    match relative_future(end, now_ms) {
-        Some(when) => format!("{standing} The current billing period ends {when}."),
-        None => format!("{standing} The current billing period has ended."),
-    }
+    let (when, amount) = future_token(Future::until(end, now_ms));
+    let period = msg::account_subscription_period(cx, when, amount);
+    msg::account_subscription_summary(cx, standing.to_string(), period.to_string())
+}
+
+/// The settings a tracked handle needs to be the tab stop its probe makes of an
+/// element that has none (`gateway_switch::ChipFocus`).
+fn tab_stop(handle: &gpui::FocusHandle) -> gpui::FocusHandle {
+    handle
+        .clone()
+        .tab_stop(!crate::focus::tab_stops_suppressed())
+        .tab_index(0)
+}
+
+/// A quiet line of the page that stands where something else would: nothing
+/// here yet, or not read yet.
+fn note(name: &'static str, words: SharedString, cx: &App) -> impl IntoElement {
+    div()
+        .id(name)
+        .probe(name, gpui::Role::Label, words.clone())
+        .text_color(cx.theme().muted_foreground)
+        .child(words)
 }
 
 /// Push `value` into a read-only field, returning whether the credential it
@@ -1208,40 +1302,57 @@ fn sync_readonly_input(
     false
 }
 
-// The field is described by its label, its prefix, its value, and the two
-// controls it may carry — all of them independent, and none of them state
-// worth a struct for a single call site per credential.
-#[allow(clippy::too_many_arguments)]
-fn account_credential_input(
-    label: &'static str,
+/// One credential on the page: a read-only field with a copy button and, for
+/// the secret, a reveal.
+struct CredentialField<'a> {
+    /// The probe name of the field; its controls hang under it, and the element
+    /// ids derive from it, since this paints once per credential.
     id_prefix: &'static str,
-    state: &Entity<InputState>,
+    label: SharedString,
+    copy: SharedString,
+    /// While this field's copy button has just copied: which copy it was, and
+    /// what to say.
+    copied: Option<(usize, SharedString)>,
+    state: &'a Entity<InputState>,
     value: SharedString,
-    show_secret_button: bool,
-    secret_revealed: bool,
-    on_toggle_secret: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
+    /// Whether the value is shown in the clear, for a field that can hide it.
+    reveal: Option<bool>,
+}
+
+fn account_credential_input(
+    field: CredentialField<'_>,
+    cx: &Context<AccountView>,
 ) -> impl IntoElement {
+    let CredentialField {
+        id_prefix,
+        label,
+        copy,
+        copied,
+        state,
+        value,
+        reveal,
+    } = field;
     let theme = cx.theme();
-    let copy_value = value.clone();
-    let reveal_label = if secret_revealed {
-        "Hide account secret"
-    } else {
-        "Show account secret"
-    };
-    let copy_label = SharedString::from(format!("Copy {label}"));
     v_flex()
         .gap_1()
         .child(
-            div()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(label),
+            h_flex()
+                .gap_2()
+                .items_baseline()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(label.clone()),
+                )
+                .children(copied.map(|(copy, words)| {
+                    copied_line(copy, format!("{id_prefix}/copied"), words, cx)
+                })),
         )
         .child(
             div()
                 .id(SharedString::from(format!("{id_prefix}-input")))
-                .probe_bounds(id_prefix, gpui::Role::TextInput, label)
+                .probe_bounds(id_prefix, gpui::Role::TextInput, label.clone())
                 .w_full()
                 .child(
                     Input::new(state)
@@ -1250,7 +1361,12 @@ fn account_credential_input(
                         .suffix(
                             h_flex()
                                 .gap_0p5()
-                                .when(show_secret_button, |el| {
+                                .when_some(reveal, |el, revealed| {
+                                    let reveal_label = if revealed {
+                                        msg::account_secret_hide(cx)
+                                    } else {
+                                        msg::account_secret_show(cx)
+                                    };
                                     el.child(
                                         // Probed wrapper for the a11y role/label —
                                         // shrink-wraps the button so its bounds are
@@ -1264,9 +1380,11 @@ fn account_credential_input(
                                             .probe(
                                                 SharedString::from(format!("{id_prefix}/reveal")),
                                                 gpui::Role::Button,
-                                                reveal_label,
+                                                reveal_label.clone(),
                                             )
-                                            .on_click(on_toggle_secret)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_account_secret_revealed(window, cx)
+                                            }))
                                             .child(
                                                 Button::new(SharedString::from(format!(
                                                     "{id_prefix}-reveal"
@@ -1274,7 +1392,7 @@ fn account_credential_input(
                                                 .role(RoleOverride::Presentational)
                                                 .ghost()
                                                 .xsmall()
-                                                .icon(if secret_revealed {
+                                                .icon(if revealed {
                                                     IconName::EyeOff
                                                 } else {
                                                     IconName::Eye
@@ -1290,13 +1408,14 @@ fn account_credential_input(
                                         .probe(
                                             SharedString::from(format!("{id_prefix}/copy")),
                                             gpui::Role::Button,
-                                            copy_label.clone(),
+                                            copy.clone(),
                                         )
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_value.to_string(),
+                                                value.to_string(),
                                             ));
-                                        })
+                                            this.copied.mark(id_prefix, cx, |v| &mut v.copied);
+                                        }))
                                         .child(
                                             Button::new(SharedString::from(format!(
                                                 "{id_prefix}-copy"
@@ -1305,7 +1424,7 @@ fn account_credential_input(
                                             .ghost()
                                             .xsmall()
                                             .icon(IconName::Copy)
-                                            .tooltip(copy_label)
+                                            .tooltip(copy)
                                             .tab_stop(false),
                                         ),
                                 ),
@@ -1314,47 +1433,51 @@ fn account_credential_input(
         )
 }
 
-fn section_header(label: &str, cx: &gpui::App) -> impl IntoElement {
+fn section_header(label: SharedString, cx: &gpui::App) -> impl IntoElement {
     let theme = cx.theme();
     div()
         .text_color(theme.muted_foreground)
         .text_sm()
         .font_medium()
-        .child(SharedString::from(label.to_string()))
+        .child(text!(id = label.clone(), label))
 }
 
 /// The notice under the balance when the account has not accepted the
 /// current version of a required document: what it means, the documents
 /// (read for this notice, shown before anything is agreed), and the control
-/// that records acceptance of exactly those. Pinned to English with the rest
-/// of the pane until its extraction.
+/// that records acceptance of exactly those.
 fn terms_notice(
     backend: &str,
     documents: Option<Vec<eidola_app_core::TermsDocument>>,
-    documents_error: Option<String>,
+    documents_error: Option<SharedString>,
     accepting: bool,
-    acceptance_error: Option<String>,
+    acceptance_error: Option<SharedString>,
     cx: &Context<AccountView>,
 ) -> impl IntoElement {
-    use crate::i18n::msg_in;
-    let tag = crate::i18n::SOURCE_LOCALE;
     let theme = cx.theme();
-    let notice = msg_in::account_terms_outstanding(tag);
+    let notice = msg::account_terms_outstanding(cx);
     let mut col = v_flex().id("account-terms").pt_2().gap_2().child(
         div()
             .id("account-terms-notice")
-            .probe("settings/account/terms", gpui::Role::Alert, notice.clone())
+            // A standing notice: it is there for as long as the terms are owed,
+            // so it is said without interrupting.
+            .probe_value(
+                "settings/account/terms",
+                gpui::Role::Status,
+                notice.clone(),
+                notice.clone(),
+            )
             .child(notice),
     );
     match documents.as_deref() {
         Some(docs) => {
             for doc in docs {
                 let name = match doc.document.as_str() {
-                    "terms_of_service" => msg_in::onboarding_link_terms_of_service(tag),
-                    "privacy_policy" => msg_in::onboarding_link_privacy_policy(tag),
+                    "terms_of_service" => msg::onboarding_link_terms_of_service(cx),
+                    "privacy_policy" => msg::onboarding_link_privacy_policy(cx),
                     other => SharedString::from(other.replace('_', " ")),
                 };
-                let label = msg_in::onboarding_document_version(tag, name.to_string(), doc.version);
+                let label = msg::onboarding_document_version(cx, name.to_string(), doc.version);
                 let slug: String = doc
                     .document
                     .chars()
@@ -1372,13 +1495,13 @@ fn terms_notice(
                         .cursor_pointer()
                         .text_color(theme.link)
                         .hover(|s| s.underline())
-                        .child(msg_in::onboarding_link_external(tag, label.to_string()))
+                        .child(msg::onboarding_link_external(cx, label.to_string()))
                         .on_click(move |_, _, cx| cx.open_url(url.as_ref())),
                 );
             }
         }
         None => {
-            let loading = msg_in::account_terms_loading(tag);
+            let loading = msg::account_terms_loading(cx);
             col = col.child(
                 div()
                     .id("account-terms-loading")
@@ -1393,12 +1516,27 @@ fn terms_notice(
         }
     }
     if let Some(err) = documents_error {
-        col = col.child(error_banner(&err, cx));
+        col = col.child(
+            div()
+                .id("account-terms-read-error")
+                .probe_value(
+                    "settings/account/terms/read-error",
+                    gpui::Role::Alert,
+                    err.clone(),
+                    err.clone(),
+                )
+                .child(error_banner(err, cx)),
+        );
     }
     // The sentence affirmed is the control's label and accessible name, and
     // the control exists only once the documents it agrees to are on screen.
     if let Some(presented) = documents.filter(|d| !d.is_empty()) {
-        let consent = msg_in::onboarding_consent_agree(tag);
+        // While the acceptance is on its way the control says so instead.
+        let consent = if accepting {
+            msg::account_terms_accepting(cx)
+        } else {
+            msg::onboarding_consent_agree(cx)
+        };
         let backend = backend.to_owned();
         col = col.child(
             h_flex().child(
@@ -1409,6 +1547,7 @@ fn terms_notice(
                         gpui::Role::Button,
                         consent.clone(),
                     )
+                    .probe_disabled(accepting)
                     .when(!accepting, |el| {
                         el.on_click(cx.listener(move |this, _, _, cx| {
                             let presented = presented.clone();
@@ -1422,11 +1561,7 @@ fn terms_notice(
                             .role(RoleOverride::Presentational)
                             .primary()
                             .small()
-                            .label(if accepting {
-                                msg_in::account_terms_accepting(tag)
-                            } else {
-                                consent
-                            })
+                            .label(consent)
                             .tab_stop(false),
                     ),
             ),
@@ -1436,18 +1571,19 @@ fn terms_notice(
         col = col.child(
             div()
                 .id("account-terms-error")
-                .probe(
+                .probe_value(
                     "settings/account/terms/error",
                     gpui::Role::Alert,
                     err.clone(),
+                    err.clone(),
                 )
-                .child(error_banner(&err, cx)),
+                .child(error_banner(err, cx)),
         );
     }
     col
 }
 
-fn error_banner(message: &str, cx: &gpui::App) -> impl IntoElement {
+fn error_banner(message: SharedString, cx: &gpui::App) -> impl IntoElement {
     let theme = cx.theme();
     h_flex()
         .gap_2()
@@ -1456,61 +1592,5 @@ fn error_banner(message: &str, cx: &gpui::App) -> impl IntoElement {
         .rounded_md()
         .bg(theme.danger.opacity(0.08))
         .text_color(theme.danger)
-        .child(Label::new(SharedString::from(message.to_string())))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{humanize_expiry, subscription_summary};
-
-    const DAY: i64 = 24 * 60 * 60 * 1000;
-
-    #[test]
-    fn subscription_summary_reads_each_in_force_status() {
-        let now = 1_900_000_000_000;
-        assert_eq!(
-            subscription_summary(Some("active"), None, now),
-            "Your subscription is active."
-        );
-        assert!(
-            subscription_summary(Some("trialing"), None, now).contains("trial"),
-            "a trial should say so"
-        );
-        assert!(
-            subscription_summary(Some("past_due"), None, now).contains("payment method"),
-            "a past-due subscription should point at the fix"
-        );
-    }
-
-    #[test]
-    fn subscription_summary_adds_the_period_end_only_when_there_is_one() {
-        let now = 1_900_000_000_000;
-        assert_eq!(
-            subscription_summary(Some("active"), Some(now + 12 * DAY), now),
-            "Your subscription is active. The current billing period ends in 12d."
-        );
-        assert_eq!(
-            subscription_summary(Some("active"), Some(now - DAY), now),
-            "Your subscription is active. The current billing period has ended."
-        );
-    }
-
-    #[test]
-    fn an_unfamiliar_status_is_reported_rather_than_dressed_up() {
-        let now = 1_900_000_000_000;
-        let line = subscription_summary(Some("grace"), None, now);
-        assert!(line.contains("grace"), "{line}");
-    }
-
-    #[test]
-    fn humanize_expiry_buckets() {
-        let now = 1_900_000_000_000;
-        assert_eq!(humanize_expiry(now - 1, now), "expired");
-        assert_eq!(humanize_expiry(now + DAY / 2, now), "expires today");
-        assert_eq!(humanize_expiry(now + DAY + 1, now), "expires tomorrow");
-        assert_eq!(humanize_expiry(now + 5 * DAY, now), "expires in 5d");
-        assert_eq!(humanize_expiry(now + 21 * DAY, now), "expires in 3w");
-        assert_eq!(humanize_expiry(now + 90 * DAY, now), "expires in 3mo");
-        assert_eq!(humanize_expiry(now + 400 * DAY, now), "expires in 1y");
-    }
+        .child(Label::new(message))
 }
