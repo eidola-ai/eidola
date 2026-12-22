@@ -39,27 +39,7 @@ use syn::spanned::Spanned as _;
 use syn::visit::{self, Visit};
 
 /// The files not converted yet, relative to `crates/`, one per line, sorted.
-const PENDING: &[&str] = &[
-    "eidola-gui-common/src/actions.rs",
-    "eidola-gui-common/src/participants.rs",
-    "eidola-gui-common/src/space.rs",
-    "eidola-gui-common/src/space_view/composer.rs",
-    "eidola-gui-common/src/space_view/context_menu.rs",
-    "eidola-gui-common/src/space_view/inspector.rs",
-    "eidola-gui-common/src/space_view/inspector_participants.rs",
-    "eidola-gui-common/src/space_view/minimap.rs",
-    "eidola-gui-common/src/space_view/mod.rs",
-    "eidola-gui-common/src/space_view/post.rs",
-    "eidola-gui-common/src/space_view/references.rs",
-    "eidola-gui-common/src/space_view/traces.rs",
-    "eidola-gui-common/src/stores/spaces.rs",
-    "eidola-gui/src/account.rs",
-    "eidola-gui/src/agents_settings.rs",
-    "eidola-gui/src/library.rs",
-    "eidola-gui/src/record.rs",
-    "eidola-gui/src/templates_settings.rs",
-    "eidola-gui/src/wallet.rs",
-];
+const PENDING: &[&str] = &[];
 
 /// What is scanned, relative to `crates/`.
 const TREES: &[&str] = &[

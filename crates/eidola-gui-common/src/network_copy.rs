@@ -10,13 +10,9 @@
 //! surface holding any `AppError` asks [`crate::error_copy`], which uses these
 //! sentences for the four.
 //!
-//! **The caller names the voice**, as `plans::PlanLabels` does: a fully
-//! localized surface (Settings ▸ Network, the conversation window, onboarding)
-//! asks for the reader's language, and one still English around these words
-//! (Settings ▸ Backends, Account, Wallet) pins the source locale — a translated
-//! row inside an English page is the failure the wholesale-menu rule names.
-//! There is still exactly one definition of each sentence; a pane's extraction
-//! swaps its [`Voice`] and nothing else.
+//! **The caller names the voice**: every surface asks for the reader's language
+//! ([`Voice::Active`]), read at render. There is exactly one definition of each
+//! sentence.
 
 use eidola_app_core::EngineRefusal;
 use eidola_app_core::error::AppError;
@@ -34,16 +30,11 @@ use crate::stores::network::{InputRefusal, NetworkError};
 pub enum Voice {
     /// The reader's active locale, asked for at render.
     Active,
-    /// One locale, named — for a host still English around these words.
+    /// One locale, named.
     Fixed(&'static str),
 }
 
 impl Voice {
-    /// The source locale, for a host whose page is still English.
-    pub fn english() -> Self {
-        Voice::Fixed(crate::i18n::SOURCE_LOCALE)
-    }
-
     /// The locale to format in, **read at render** — never captured, so a
     /// locale change repaints everything said in the active voice.
     pub fn tag(self, cx: &App) -> &'static str {

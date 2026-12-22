@@ -54,6 +54,7 @@ use crate::stores::Stores;
 /// Why a window reopened onto a space that was being disposed of has nothing to
 /// show: the whole message of [`SpacesStore::discarded_error`], which
 /// [`is_discarded`] recognizes so it can be said in the reader's language.
+// not localized: recognized by `is_discarded` and worded in `error_copy`
 const DISCARDED: &str = "This conversation was empty and untouched, so it was discarded when its \
                          last window closed.";
 

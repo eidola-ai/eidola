@@ -35,3 +35,4 @@ plans-credits-recurring =
        *[other] { $credits } créditos, caducan al final de cada periodo de facturación
     }
 plans-credits-described = { $line } — { $description }
+plans-option-name = { $name } — { $price }

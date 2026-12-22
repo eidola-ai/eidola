@@ -101,3 +101,67 @@ participants-seed-invalid = A seed is a whole number from 0 to { $max }.
 # A participant shared across spaces has one seed for all of them: this space
 # cannot override it.
 participants-seed-shared = Every space this agent is in shares its seed: change it by editing the shared participant.
+
+# ---- Words every participant editor shares: the space inspector, Settings ▸
+# Agents and Settings ▸ Space Templates.
+
+# The heading over the models an Eidola gateway offers, in the model picker:
+# the models are reached through it. $gateway is the gateway's own name.
+participants-model-via = Via { $gateway }
+# The name of the backend that runs models on this computer, used until the
+# list of backends has loaded.
+participants-backend-local = Local
+# What the router picker's model does, under the picker. A "post" is one
+# message in the space; "waking" a participant means giving it the chance to
+# answer. The notify setting is the "Responds" row of a participant.
+participants-router-help = A small model that decides which participants a post is worth waking. When off, notifications simply follow each participant's notify setting.
+
+# When a participant answers. The field's label, then its three choices, which
+# stand alone on small buttons after it ("Responds: to people"):
+# - explicit: only when a message addresses it
+# - human: to every message a person writes
+# - all: to every message, other agents' included
+participants-responds = Responds
+participants-notify-explicit = when asked
+participants-notify-human = to people
+participants-notify-all = to everything
+
+# The editor's text fields. The system prompt is the standing instruction a
+# model reads before the conversation; the placeholder shows while it is empty.
+participants-name = Name
+participants-prompt = System prompt
+participants-prompt-placeholder = A short instruction for how this participant behaves.
+# Save was pressed with the name left empty.
+participants-name-required = Enter a name.
+# A text field's accessible name while its value is refused: the field's label,
+# then the sentence shown beneath it saying what is wrong.
+participants-field-refused = { $label }: { $problem }
+
+# The cascade limit: how many agent replies may follow one another before the
+# space pauses and waits for a person. A number with − and + buttons; the two
+# "at" sentences are spoken when a button can go no further.
+participants-cascade = Cascade limit
+participants-cascade-decrease = Decrease cascade limit
+participants-cascade-increase = Increase cascade limit
+participants-cascade-lowest = This is the lowest limit.
+participants-cascade-highest = This is the highest limit.
+
+# A small tag beside a participant that belongs to several spaces at once.
+participants-shared-tag = shared
+# In place of a model's name, for an agent that has none.
+participants-no-model = no model set
+
+# Repeated actions. The -name forms are what a screen reader hears, so that a
+# button repeated on every row says which row it acts on.
+participants-cancel = Cancel
+participants-save = Save
+participants-remove = Remove
+participants-remove-name = Remove { $name }
+participants-edit = Edit
+participants-edit-name = Edit { $name }
+participants-dismiss = Dismiss
+participants-not-now = Not now
+participants-loading = Loading…
+participants-retry = Retry
+# A link under a list that is still shown but could not be read again.
+participants-refresh-failed = Couldn't refresh — retry

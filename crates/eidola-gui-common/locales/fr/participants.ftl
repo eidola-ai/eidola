@@ -40,3 +40,39 @@ participants-seed-placeholder = Aléatoire
 participants-seed-help = Avec une graine, cet agent donne la même réponse à la même conversation avec le même modèle : régénérer la répète. Laissez le champ vide pour une nouvelle réponse à chaque fois.
 participants-seed-invalid = Une graine est un nombre entier de 0 à { $max }.
 participants-seed-shared = Tous les espaces où se trouve cet agent partagent sa graine : modifiez-la en modifiant le participant partagé.
+
+participants-model-via = Via { $gateway }
+participants-backend-local = Local
+participants-router-help = Un petit modèle qui décide quels participants méritent d'être sollicités par un message. Sans lui, les notifications suivent simplement le réglage de réponse de chaque participant.
+
+participants-responds = Répond
+participants-notify-explicit = quand on le sollicite
+participants-notify-human = aux personnes
+participants-notify-all = à tout
+
+participants-name = Nom
+participants-prompt = Prompt système
+participants-prompt-placeholder = Une courte instruction sur le comportement de ce participant.
+participants-name-required = Saisissez un nom.
+participants-field-refused = { $label } : { $problem }
+
+participants-cascade = Limite de réponses en chaîne
+participants-cascade-decrease = Diminuer la limite de réponses en chaîne
+participants-cascade-increase = Augmenter la limite de réponses en chaîne
+participants-cascade-lowest = C'est la limite la plus basse.
+participants-cascade-highest = C'est la limite la plus haute.
+
+participants-shared-tag = partagé
+participants-no-model = aucun modèle
+
+participants-cancel = Annuler
+participants-save = Enregistrer
+participants-remove = Retirer
+participants-remove-name = Retirer { $name }
+participants-edit = Modifier
+participants-edit-name = Modifier { $name }
+participants-dismiss = Ignorer
+participants-not-now = Pas maintenant
+participants-loading = Chargement…
+participants-retry = Réessayer
+participants-refresh-failed = Actualisation impossible — réessayer

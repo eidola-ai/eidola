@@ -68,7 +68,6 @@ use gpui_component::{
 use gpui_markdown_editor::MarkdownEditorState;
 
 use crate::actions::CloseWindow;
-use crate::network_copy::Voice;
 use crate::plans;
 use crate::probe::Probe as _;
 use crate::space_view::TITLE_BAR_RESERVE;
@@ -403,11 +402,7 @@ impl OnboardingView {
     /// locale.
     #[doc(hidden)]
     pub fn checkout_message_for_test(&self, cx: &App) -> Option<SharedString> {
-        Some(checkout_error_copy(
-            self.checkout_error.as_ref()?,
-            Voice::Active,
-            cx,
-        ))
+        Some(checkout_error_copy(self.checkout_error.as_ref()?, cx))
     }
 
     /// What the reader is told about a refused account creation, in the active
@@ -1320,15 +1315,9 @@ pub(super) fn create_recovery_file_copy(error: &AppError, cx: &App) -> Option<Sh
 /// Turn a refused checkout, or a refused billing portal, into the sentence a
 /// reader sees. The stale mint has words of its own: it is a decision the
 /// surface made rather than a failure app-core reported.
-pub(crate) fn checkout_error_copy(
-    failure: &CheckoutFailure,
-    voice: Voice,
-    cx: &App,
-) -> SharedString {
+pub(crate) fn checkout_error_copy(failure: &CheckoutFailure, cx: &App) -> SharedString {
     match failure {
-        CheckoutFailure::StaleMint => {
-            crate::i18n::msg_in::onboarding_checkout_stale_mint(voice.tag(cx))
-        }
-        CheckoutFailure::Refused(e) => crate::error_copy::text_as(e, voice, cx),
+        CheckoutFailure::StaleMint => crate::i18n::msg::onboarding_checkout_stale_mint(cx),
+        CheckoutFailure::Refused(e) => crate::error_copy::text(e, cx),
     }
 }
