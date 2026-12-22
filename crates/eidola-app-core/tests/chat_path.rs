@@ -10345,7 +10345,7 @@ fn the_ceiling_is_the_models_declared_output_limit() {
 // ===========================================================================
 // The ceiling ladder and automatic continuation
 //
-// An Eidola turn asks for a rung of a public ladder (8,192 doubling up to the
+// A paid turn that can continue uses a public ladder (8,192 doubling up to the
 // model's declared limit), chosen from the request and the model's published
 // prices; an answer that stops at its ceiling, exactly continuable, is
 // continued at once with the request that began it plus the answer so far,
@@ -11084,6 +11084,275 @@ fn a_turn_on_another_backend_is_neither_laddered_nor_continued() {
             "the fallback ceiling, as before"
         );
     });
+}
+
+// ---------------------------------------------------------------------------
+// A model whose prompt format cannot continue a message
+//
+// Only MiMo-V2.6's format continues a message
+// (`eidola_common::prompt_rules::PromptFormat::continues_messages`): every
+// other format's node refuses a continuation and never reports an answer
+// continuable. A turn on such a model asks for the whole declared limit at
+// once, fitted under one denomination by the ladder's own rule, and is never
+// continued by itself; a row naming MiMo's format, or none this build knows,
+// keeps the ladder.
+// ---------------------------------------------------------------------------
+
+const QWEN_MODELS: [&str; 2] = ["qwen3.8-27b", "qwen4-35b-a3b"];
+const SHIPPED_OUTPUT_LIMIT: u64 = 65_536;
+
+/// Serve the gateway's actual architecture, limits and complete pricing
+/// schedule under the harness model ID. Keep the mock's independent hold
+/// check and prefix accounting.
+fn shipped_config(tag: &str, chat: ChatBehavior) -> MockConfig {
+    let row = eidola_server_gateway::backend::Catalog::new(None)
+        .unwrap()
+        .resolve(tag)
+        .unwrap()
+        .model;
+    let architecture = eidola_common::architecture::Architecture::from_name(&row.architecture)
+        .expect("known catalog architecture");
+    let pricing = row.pricing;
+    let cached = pricing.per_cached_prompt_token.unwrap();
+    assert_eq!(row.max_output_tokens, Some(SHIPPED_OUTPUT_LIMIT));
+    for rate in [
+        &pricing.per_prompt_token,
+        &pricing.per_completion_token,
+        &cached,
+    ] {
+        assert_eq!(rate.scale_factor, 1_000_000);
+    }
+    MockConfig {
+        chat,
+        declared_architecture: Some(architecture.name()),
+        declared_max_output: row.max_output_tokens,
+        context_length: Some(row.context_length),
+        token_rates: Some((
+            pricing.per_prompt_token.value,
+            pricing.per_completion_token.value,
+        )),
+        cached_prompt_price: Some((cached.value, cached.scale_factor)),
+        prompt_tiers: pricing
+            .prompt_tiers
+            .into_iter()
+            .map(|tier| serde_json::to_value(tier).unwrap())
+            .collect(),
+        declared_prompt_cache: Some(chat_harness::supported_prompt_cache()),
+        engine_prompt_tokens: Some(0),
+        ..MockConfig::default()
+    }
+}
+
+/// `tokens` at `per_million` credits per million tokens, rounded up.
+fn rate_term(tokens: u64, per_million: u64) -> u128 {
+    (u128::from(tokens) * u128::from(per_million)).div_ceil(1_000_000)
+}
+
+/// Independently price the short prompts used below, including separate
+/// rounding for cached tokens, new tokens and output.
+fn base_rate_hold(config: &MockConfig, body: &serde_json::Value) -> u128 {
+    let (prompt, completion) = config.token_rates.unwrap();
+    let (cached, new) = declared_prefix(body).unwrap_or_else(|| (0, contract_prompt_tokens(body)));
+    for tier in &config.prompt_tiers {
+        assert!(cached + new < tier["prompt_tokens_gte"].as_u64().unwrap());
+    }
+    chat_harness::REQUEST_FEE
+        + rate_term(cached, config.cached_prompt_price.unwrap().0)
+        + rate_term(new, prompt)
+        + rate_term(body["max_completion_tokens"].as_u64().unwrap(), completion)
+}
+
+/// **A model whose format cannot continue a message is asked for
+/// its whole declared limit, and an answer that reaches it is never
+/// continued**, on both transports and both shipped formats. The engine's
+/// own verdict is `continuable: false` ([`Cut::Dropped`]); an ending that
+/// says otherwise ([`ChatBehavior::LongAnswer`]) is not continued either,
+/// since its node would refuse the continuation. One request at 65,536, held
+/// at exactly the row's price for it, and one generation, truncated.
+#[test]
+fn a_format_that_cannot_continue_asks_for_its_whole_limit_and_is_never_continued() {
+    for tag in QWEN_MODELS {
+        for chat in [
+            ChatBehavior::ContinueAfterLength {
+                cut: Cut::Dropped,
+                again: false,
+            },
+            ChatBehavior::LongAnswer {
+                requests: 2,
+                fail_at: None,
+            },
+        ] {
+            for streaming in [false, true] {
+                run(move || {
+                    let case = format!("{tag} {chat:?} streaming={streaming}");
+                    let config = shipped_config(tag, chat);
+                    let (mock, core, _dir) = setup(config.clone());
+                    with_account(&core);
+                    let (result, content, _) = ladder_turn(&core, "Tell me everything.", streaming);
+                    let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                    let answer = match chat {
+                        ChatBehavior::LongAnswer { .. } => long_answer(1),
+                        _ => STREAM_CONTENT.to_string(),
+                    };
+                    assert_eq!(result.content, answer, "{case}");
+                    assert!(result.truncated, "{case}: the answer reached its ceiling");
+                    assert!(!result.continuable, "{case}: no manual continuation");
+                    if streaming {
+                        assert_eq!(content, answer, "{case}");
+                    }
+
+                    let bodies = mock.chat_bodies();
+                    assert_eq!(
+                        ceilings(&bodies),
+                        [SHIPPED_OUTPUT_LIMIT],
+                        "{case}: one request for the whole declared limit"
+                    );
+                    assert!(bodies[0].get("continue_final_message").is_none(), "{case}");
+                    assert_eq!(
+                        mock.chat_charges(),
+                        vec![Some(base_rate_hold(&config, &bodies[0]))],
+                        "{case}: held at the row's price for the whole limit"
+                    );
+                    assert_eq!(mock.hold_mismatches(), 0, "{case}");
+                    assert_eq!(
+                        mock.issued_amounts(),
+                        vec![DEFAULT_ALLOCATION_CREDITS],
+                        "{case}: one denomination pays it"
+                    );
+                    let written = inferences(&core, &result.space_id);
+                    assert_eq!(written.len(), 1, "{case}: one generation");
+                    assert!(written[0].truncated, "{case}");
+                    assert!(!written[0].continuable, "{case}: no persisted offer");
+                    assert_eq!(block_text(&written[0]), answer, "{case}");
+                    assert_eq!(completion_rows(&core).len(), 1, "{case}");
+                    assert!(spending_credentials(&core).is_empty(), "{case}");
+                });
+            }
+        }
+    }
+}
+
+/// **A row naming MiMo's format, or none this build knows, keeps the
+/// ladder**: the same shipped row and the same answer, its format the only
+/// difference, starts on the first rung and is continued at once.
+#[test]
+fn a_format_that_can_continue_or_is_unknown_keeps_the_ladder() {
+    for architecture in [Some("MimoV26Flash"), None] {
+        run(move || {
+            let (mock, core, _dir) = setup(MockConfig {
+                declared_architecture: architecture,
+                ..shipped_config(
+                    QWEN_MODELS[0],
+                    ChatBehavior::LongAnswer {
+                        requests: 2,
+                        fail_at: None,
+                    },
+                )
+            });
+            with_account(&core);
+            let (result, _, _) = ladder_turn(&core, "Tell me everything.", false);
+            let result = result.expect("the turn");
+            assert_eq!(result.content, long_answer(2), "{architecture:?}");
+            assert!(!result.truncated, "{architecture:?}");
+            let bodies = mock.chat_bodies();
+            assert_eq!(ceilings(&bodies), [8_192, 8_192], "{architecture:?}");
+            assert_eq!(
+                bodies[1]["continue_final_message"], true,
+                "{architecture:?}"
+            );
+            assert_eq!(mock.hold_mismatches(), 0, "{architecture:?}");
+        });
+    }
+}
+
+/// **A turn that declares a cached prefix asks for the whole limit too**, on
+/// both transports and both shipped formats: a later turn of the lineage
+/// declares what the first left, and is held by the declaration at the
+/// row's cached and prompt rates and the whole limit, exactly.
+#[test]
+fn a_noncontinuable_turn_is_held_at_its_whole_limit_with_or_without_a_declared_prefix() {
+    for tag in QWEN_MODELS {
+        for streaming in [false, true] {
+            run(move || {
+                let case = format!("{tag} streaming={streaming}");
+                let config = shipped_config(tag, ChatBehavior::OkEitherTransport);
+                let (mock, core, _dir) = setup(config.clone());
+                with_account(&core);
+                let first = turn(&core, &long_prompt("one"), None, None);
+                let space = Some(first.space_id.clone());
+                if streaming {
+                    turn(&core, "And why twice?", space, None);
+                } else {
+                    core.runtime()
+                        .block_on(core.chat("And why twice?".into(), MODEL.into(), space))
+                        .expect("a blocking turn");
+                }
+
+                let bodies = mock.chat_bodies();
+                assert_eq!(bodies.len(), 2, "{case}");
+                assert_eq!(declared_prefix(&bodies[0]), None, "{case}");
+                assert!(
+                    declared_prefix(&bodies[1]).is_some(),
+                    "{case}: a declaration"
+                );
+                assert_eq!(
+                    ceilings(&bodies),
+                    [SHIPPED_OUTPUT_LIMIT, SHIPPED_OUTPUT_LIMIT],
+                    "{case}"
+                );
+                let expected: Vec<Option<u128>> = bodies
+                    .iter()
+                    .map(|body| Some(base_rate_hold(&config, body)))
+                    .collect();
+                assert_eq!(mock.chat_charges(), expected, "{case}");
+                assert_declarations_exact(&mock);
+                assert!(spending_credentials(&core).is_empty(), "{case}");
+            });
+        }
+    }
+}
+
+/// At a hypothetical twenty credits per output token the full hold exceeds
+/// one denomination. The top rung that fits is 32,768. Even here, with
+/// output budget left and an inconsistent positive engine verdict, Qwen
+/// must stop with a single truncated generation.
+#[test]
+fn a_noncontinuable_limit_past_one_denomination_steps_down_instead_of_refusing() {
+    const DEAR_COMPLETION: u64 = 20_000_000;
+    for tag in QWEN_MODELS {
+        for streaming in [false, true] {
+            run(move || {
+                let case = format!("{tag} streaming={streaming}");
+                let mut config = shipped_config(
+                    tag,
+                    ChatBehavior::LongAnswer {
+                        requests: 2,
+                        fail_at: None,
+                    },
+                );
+                config.token_rates.as_mut().unwrap().1 = DEAR_COMPLETION;
+                let (mock, core, _dir) = setup(config.clone());
+                with_account(&core);
+                let (result, _, _) = ladder_turn(&core, "Tell me everything.", streaming);
+                let result = result.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                assert!(result.truncated && !result.continuable, "{case}");
+                assert_eq!(result.content, long_answer(1), "{case}");
+                let bodies = mock.chat_bodies();
+                assert_eq!(ceilings(&bodies), [32_768], "{case}");
+                let hold = base_rate_hold(&config, &bodies[0]);
+                assert_eq!(mock.chat_charges(), vec![Some(hold)], "{case}");
+                assert!(hold <= DEFAULT_ALLOCATION_CREDITS as u128, "{case}: {hold}");
+                let at_the_limit = hold - rate_term(32_768, DEAR_COMPLETION)
+                    + rate_term(SHIPPED_OUTPUT_LIMIT, DEAR_COMPLETION);
+                assert!(
+                    at_the_limit > DEFAULT_ALLOCATION_CREDITS as u128,
+                    "{case}: the whole limit would pass one denomination: {at_the_limit}"
+                );
+                assert_eq!(mock.issued_amounts(), vec![DEFAULT_ALLOCATION_CREDITS]);
+                assert_eq!(mock.hold_mismatches(), 0, "{case}");
+            });
+        }
+    }
 }
 
 // ===========================================================================
@@ -20347,21 +20616,18 @@ fn a_tool_round_refused_by_a_known_prompt_format_takes_no_second_hold_and_cleans
     });
 }
 
-/// Continuing an answer on a known non-MiMo prompt format refuses before any
-/// spend hold: manual continuations (blocking and streaming) release their
-/// regeneration claim without streaming deltas or spending, and
-/// auto-continuation preserves round 1's carried answer cleanly.
+/// A historical answer can carry a continuation offer from a catalog that
+/// lacked architecture metadata. Once the gateway identifies its format,
+/// both manual entry points must refuse before spending or sending deltas
+/// and release the regeneration claim.
 #[test]
-fn a_continuation_on_a_non_mimo_prompt_format_is_refused_before_spending_and_preserves_carried_answers()
- {
-    // Manual continuation (blocking then streaming) on Qwen3.8.
+fn manual_continuation_is_refused_before_spending_when_the_catalog_now_identifies_qwen() {
     run(|| {
-        let (mock, core, _dir) = setup(MockConfig {
+        let (_old_mock, core, _dir) = setup(MockConfig {
             chat: ChatBehavior::ContinueAfterLength {
                 cut: Cut::Answer,
                 again: false,
             },
-            declared_architecture: Some("Qwen38Dense27B"),
             ..MockConfig::default()
         });
         with_account(&core);
@@ -20369,6 +20635,14 @@ fn a_continuation_on_a_non_mimo_prompt_format_is_refused_before_spending_and_pre
             .runtime()
             .block_on(core.chat("Write a lot.".into(), MODEL.into(), None))
             .expect("first turn succeeds");
+        assert!(first.continuable, "legacy row trusts the engine verdict");
+        let mock = core.runtime().block_on(chat_harness::start(MockConfig {
+            declared_architecture: Some("Qwen38Dense27B"),
+            ..MockConfig::default()
+        }));
+        core.runtime()
+            .block_on(core.set_base_url("eidola", mock.base_url.clone()))
+            .unwrap();
         let cut_id = first.response_action_id.expect("truncated answer");
         let hits_before = mock.chat_hits();
         let issuances_before = mock.issuance_requests();
@@ -20399,34 +20673,6 @@ fn a_continuation_on_a_non_mimo_prompt_format_is_refused_before_spending_and_pre
         assert_eq!(mock.chat_hits(), hits_before);
         assert!(spending_credentials(&core).is_empty());
         assert_eq!(active_balances(&core), balances_before);
-    });
-
-    // Auto-continuation on Qwen3.8 refuses round 2 pre-spend and writes the
-    // carried round-1 answer cleanly instead of losing it or taking a hold.
-    run(|| {
-        let (mock, core, _dir) = setup(MockConfig {
-            declared_architecture: Some("Qwen38Dense27B"),
-            ..ladder_config(
-                ChatBehavior::LongAnswer {
-                    requests: 3,
-                    fail_at: None,
-                },
-                131_072,
-            )
-        });
-        with_account(&core);
-        let result = core
-            .runtime()
-            .block_on(core.chat("Tell me everything.".into(), MODEL.into(), None))
-            .expect("carried answer is written cleanly");
-        assert!(result.truncated);
-        assert!(!result.content.is_empty());
-        assert_eq!(
-            mock.chat_hits(),
-            1,
-            "continuation round refused before spend"
-        );
-        assert!(spending_credentials(&core).is_empty());
     });
 }
 
