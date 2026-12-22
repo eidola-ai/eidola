@@ -62,9 +62,11 @@ use gpui_markdown_editor::{MarkdownEditorState, MarkdownStyle};
 
 use crate::actions::CloseWindow;
 use crate::focus::TabRegion as _;
+use crate::i18n::{self, fmt, msg};
+use crate::live::{LiveRegion as _, Urgency};
 use crate::overlay::{Contain as _, Overlay};
 use crate::probe::Probe as _;
-use crate::space::{ChatMessageView, Space, SpaceEvent, is_retryable};
+use crate::space::{Author, ChatMessageView, Space, SpaceEvent, is_retryable};
 use crate::stores::Stores;
 use crate::theme;
 use crate::window_input::WindowInput;
@@ -229,22 +231,28 @@ pub fn prose_style(cx: &gpui::App) -> MarkdownStyle {
     style
 }
 
-/// Format a unix-millis timestamp to a clock time ("10:03 AM") for the gutter
-/// byline. Empty for a missing/zero timestamp (synthetic rows). Uses the UTC
-/// time-of-day (no timezone dependency); the value only needs to read as a time.
-pub(crate) fn fmt_clock(ms: i64) -> String {
+/// A unix-millis timestamp as a clock time in the reader's convention ("10:03
+/// AM") for the gutter byline. Empty for a missing/zero timestamp (synthetic
+/// rows). Uses the UTC time-of-day (no timezone dependency); the value only
+/// needs to read as a time.
+pub(crate) fn fmt_clock(ms: i64, cx: &gpui::App) -> String {
     if ms <= 0 {
         return String::new();
     }
-    let tod = ms.div_euclid(1000).rem_euclid(86_400);
-    let (mut h, m) = (tod / 3600, (tod % 3600) / 60);
-    let am = h < 12;
-    if h == 0 {
-        h = 12;
-    } else if h > 12 {
-        h -= 12;
-    }
-    format!("{h}:{m:02} {}", if am { "AM" } else { "PM" })
+    fmt::time(cx, fmt::DateTime::utc(ms), fmt::Clock::Minutes)
+}
+
+/// How many ended replies stay in the tree. Replies asked for together can end
+/// in one frame, and each has to be there to be spoken.
+const MAX_ANNOUNCEMENTS: usize = 4;
+
+/// How a turn ended, as [`SpaceView::announce_ending`] tells a screen reader.
+enum ReplyEnding {
+    Replied(SharedString),
+    /// It stopped at its length allowance.
+    CutOff(SharedString),
+    /// The participant chose not to post.
+    NoReply,
 }
 
 /// An unsent draft reply — a local UI node with its own editor. It renders
@@ -650,6 +658,11 @@ pub struct SpaceView {
     /// The separator band whose Reply-or-Ask menu is open (by node id), if
     /// any. Window-local; dismissed by click-out, a choice, or Escape.
     pub(crate) band_menu: Option<SharedString>,
+    /// The band the menu was last opened on. That band's "+" and its menu take
+    /// turns on screen and share [`Self::band_menu_focus`], so the keyboard
+    /// stays put when either replaces the other.
+    pub(crate) band_menu_home: Option<SharedString>,
+    pub(crate) band_menu_focus: FocusHandle,
     /// The window-local cascade-paused notice, if showing.
     pub(crate) cascade_notice: Option<CascadeNotice>,
     /// The post whose action gutter currently reveals its hover affordances
@@ -836,7 +849,12 @@ pub struct SpaceView {
     /// in. Its own field rather than `error`'s, because a refusal is not a
     /// failure — nothing broke, there is nothing to retry, and the band it
     /// renders in is the muted one.
-    pub(crate) reference_notice: Option<SharedString>,
+    pub(crate) reference_notice: bool,
+    /// How the latest replies ended, for a screen reader: each is spoken once,
+    /// when it is mounted under a number no earlier one had. Newest last, and
+    /// only the last few, so replies that end together are all heard.
+    announcements: Vec<(u64, ReplyEnding)>,
+    announced: u64,
     /// The posts this window watched stop at their **length allowance**.
     ///
     /// Not the marker's whole state — the durable one is `PostData::truncated`,
@@ -1127,6 +1145,13 @@ impl SpaceView {
                 this.sync_window_title(window, cx);
                 cx.notify();
             }),
+            // The bylines and times live in the rebuilt snapshot and the title
+            // on the window, so a change of language has to reword both.
+            cx.observe_global_in::<i18n::Localization>(window, |this, window, cx| {
+                this.rebuild(cx);
+                this.sync_window_title(window, cx);
+                cx.notify();
+            }),
             // The space's participants feed the separator Ask menus, the
             // streaming bylines, and the cascade notice's ask affordances —
             // and the roster is the first half of the acting gate, so its
@@ -1226,6 +1251,8 @@ impl SpaceView {
             slot_bounds: Rc::new(RefCell::new(HashMap::new())),
             scroll_owner: None,
             band_menu: None,
+            band_menu_home: None,
+            band_menu_focus: cx.focus_handle(),
             cascade_notice: None,
             hovered_post: None,
             editing: None,
@@ -1262,7 +1289,9 @@ impl SpaceView {
             minimap_bounds: Rc::new(Cell::new(None)),
             minimap_drag: None,
             error: None,
-            reference_notice: None,
+            reference_notice: false,
+            announcements: Vec::new(),
+            announced: 0,
             truncated_posts: HashSet::new(),
             continue_focus: std::cell::RefCell::new(HashMap::new()),
             regenerating_elsewhere: HashSet::new(),
@@ -2307,7 +2336,7 @@ impl SpaceView {
                 // Assistant rows carry the raw model selection id as their
                 // participant label; split it into the human display pair
                 // (model name over backend name) for the gutter. Everything
-                // else ("You", "Error") passes through with no sub-line.
+                // else (the reader, an error) passes through with no sub-line.
                 //
                 // **A recorded model is what earns that chrome**, not the
                 // column. An agent-authored `brief` renders as an assistant
@@ -2318,14 +2347,15 @@ impl SpaceView {
                 // author's own label for one). It keeps the column and its
                 // author's plain byline. The accessible label and the backend
                 // chip both derive from `byline_backend`, so both follow.
+                let author = m.author.byline(cx);
                 let (byline, byline_backend) = if m.message.role == "assistant" && m.model.is_some()
                 {
-                    let (name, backend) = self.model_display(&m.byline, cx);
+                    let (name, backend) = self.model_display(&author, cx);
                     (name, Some(backend))
                 } else {
-                    (SharedString::from(m.byline.clone()), None)
+                    (author, None)
                 };
-                post_data_from(m, byline, byline_backend)
+                post_data_from(m, byline, byline_backend, cx)
             })
             .collect();
         self.ensure_viewer_gate(cx);
@@ -2498,8 +2528,9 @@ impl SpaceView {
             .unwrap_or_else(|| match mref.backend_id.as_str() {
                 // The singletons' seeded names, for scenes where the
                 // registry snapshot hasn't loaded (or stub fixtures).
+                // not localized: the product's name
                 eidola_app_core::EIDOLA_BACKEND_ID => "Eidola".to_string(),
-                eidola_app_core::LOCAL_BACKEND_ID => "Local".to_string(),
+                eidola_app_core::LOCAL_BACKEND_ID => msg::chat_backend_local(cx).to_string(),
                 other => other.to_string(),
             });
         let local = self.stores.local_models.read(cx);
@@ -2567,13 +2598,13 @@ impl SpaceView {
         cx: &gpui::App,
     ) -> SharedString {
         let Some(pid) = participant_id else {
-            return "Eidola".into();
+            return Author::Eidola.byline(cx);
         };
         self.space_agents(cx)
             .into_iter()
             .find(|(id, _)| id == pid)
             .map(|(_, label)| SharedString::from(label))
-            .unwrap_or_else(|| "Eidola".into())
+            .unwrap_or_else(|| Author::Eidola.byline(cx))
     }
 
     /// Whether a streaming turn is waiting on its **engine**, not on the model:
@@ -2673,6 +2704,7 @@ impl SpaceView {
                 // onto the post it wrote; the leaf is already gone (see
                 // `follow_completed_turn`).
                 self.follow_completed_turn(*seq, response_action_id.as_deref());
+                self.announce_ending(response_action_id.as_deref(), *truncated);
             }
             SpaceEvent::Failed(e) => {
                 self.error = Some(e.clone());
@@ -2713,6 +2745,62 @@ impl SpaceView {
             }
         }
         cx.notify();
+    }
+
+    /// Say that a turn ended: who replied, or that nobody did. A reply whose
+    /// post is not here is one whose reload failed, which the failure notice
+    /// says for itself.
+    fn announce_ending(&mut self, response_action_id: Option<&str>, truncated: bool) {
+        let ending = match response_action_id {
+            None => ReplyEnding::NoReply,
+            Some(id) => {
+                let Some(post) = self
+                    .posts
+                    .iter()
+                    .find(|p| p.action_id.as_deref() == Some(id))
+                else {
+                    return;
+                };
+                let name = post.byline.clone();
+                if truncated || post.truncated {
+                    ReplyEnding::CutOff(name)
+                } else {
+                    ReplyEnding::Replied(name)
+                }
+            }
+        };
+        self.announced += 1;
+        self.announcements.push((self.announced, ending));
+        let stale = self.announcements.len().saturating_sub(MAX_ANNOUNCEMENTS);
+        self.announcements.drain(..stale);
+    }
+
+    /// The endings [`Self::announce_ending`] recorded, one node each. Nothing is
+    /// painted: a sighted reader sees the reply itself.
+    fn render_announcements(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        self.announcements
+            .iter()
+            .enumerate()
+            .map(|(i, (n, ending))| {
+                let sentence = match ending {
+                    ReplyEnding::Replied(name) => msg::chat_announce_replied(cx, name.to_string()),
+                    ReplyEnding::CutOff(name) => msg::chat_announce_cut_off(cx, name.to_string()),
+                    ReplyEnding::NoReply => msg::chat_announce_no_reply(cx),
+                };
+                div()
+                    .id(("space-announcement", *n))
+                    .absolute()
+                    .size_0()
+                    .probe_value(
+                        format!("space/announcement/{i}"),
+                        Role::Status,
+                        sentence.clone(),
+                        sentence,
+                    )
+                    .live(Urgency::Polite)
+                    .into_any_element()
+            })
+            .collect()
     }
 
     // -- Editor & scroller bookkeeping (run in render, has `window`) -------
@@ -2934,6 +3022,7 @@ fn post_data_from(
     m: &ChatMessageView,
     byline: SharedString,
     byline_backend: Option<SharedString>,
+    cx: &gpui::App,
 ) -> PostData {
     PostData {
         action_id: m.action_id.clone().map(SharedString::from),
@@ -2942,7 +3031,7 @@ fn post_data_from(
         role: m.message.role.clone().into(),
         byline,
         byline_backend,
-        time: fmt_clock(m.created_at).into(),
+        time: fmt_clock(m.created_at, cx).into(),
         content: m.message.content.clone().into(),
         model: m.model.clone().map(SharedString::from),
         generation_count: m.generation_count,
@@ -3421,7 +3510,11 @@ impl Render for SpaceView {
                             // absolute canvas can't reach into the scrollable
                             // extent. What it *contains* is Wave C's job —
                             // today it is the branch dots, bands and asks.
-                            .probe("space/conversation", gpui::Role::Main, "Conversation")
+                            .probe(
+                                "space/conversation",
+                                gpui::Role::Main,
+                                msg::chat_conversation(cx),
+                            )
                             .tab_region(crate::focus::region::MAIN)
                             .w_full()
                             .pt(px(doc_reserve))
@@ -3475,6 +3568,7 @@ impl Render for SpaceView {
             // The quote destination picker + its visibility statement: the
             // same layer as the highlight picker — a choice, not a state.
             .children(self.render_quote_destination(cx))
+            .children(self.render_announcements(cx))
             .child(self.render_reference_notice(cx))
             .child(self.render_cascade_band(cx))
             .child(self.render_error_band(cx))
@@ -3594,7 +3688,11 @@ impl Render for SpaceView {
                     let covered = this.inspector_covers_pane(window);
                     // Rung 1 of the Escape chain (see `keyboard`): the menu
                     // wins, and consumes the press.
-                    if !covered && this.close_context_menu(cx) {
+                    if !covered && this.close_context_menu(window, cx) {
+                        return;
+                    }
+                    if !covered && this.band_menu.take().is_some() {
+                        cx.notify();
                         return;
                     }
                     // Then the inspector's own dropdown — the same
@@ -4283,16 +4381,16 @@ impl SpaceView {
         // Formatted here, every frame, from the typed value — so a locale
         // change repaints this band in the new language without anything
         // having to invalidate a cache.
-        let msg = error_copy(err, &self.stores, cx);
+        let text = error_copy(err, &self.stores, cx);
         let theme = cx.theme();
         let can_retry = self.space.read(cx).can_retry();
-        let to_copy = msg.clone();
+        let to_copy = text.clone();
 
         // A quiet text action chip (Retry / Copy), matching the app's calm
         // hover-reveal verbs (cf. post.rs's action gutter).
         let chip = |id: SharedString,
                     probe: SharedString,
-                    label: &'static str,
+                    label: SharedString,
                     aria: SharedString,
                     accent: bool| {
             let base = if accent {
@@ -4321,8 +4419,8 @@ impl SpaceView {
                 chip(
                     "space-error-retry".into(),
                     "space/error/retry".into(),
-                    "Retry",
-                    "Re-request a response".into(),
+                    msg::chat_retry(cx),
+                    msg::chat_retry_label(cx),
                     true,
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.retry_failed(window, cx))),
@@ -4332,8 +4430,8 @@ impl SpaceView {
             chip(
                 "space-error-copy".into(),
                 "space/error/copy".into(),
-                "Copy",
-                "Copy the error message".into(),
+                msg::chat_copy(cx),
+                msg::chat_copy_error_label(cx),
                 false,
             )
             .on_click(move |_, _, cx| {
@@ -4360,15 +4458,15 @@ impl SpaceView {
                     // would swallow clicks nowhere near the notice) — see
                     // `crate::overlay`.
                     .contain_mouse(Overlay::Popover)
-                    // The notice was three unexplained buttons to a screen
-                    // reader — "Dismiss", "Copy", "Retry" — because the message
-                    // itself was a node-less `div`. The message rides as the
-                    // **value**, not the label: the macOS adapter announces a
-                    // live region from a node's value and re-announces only when
-                    // that value changes, so this is the shape that starts
-                    // speaking the day `aria_live` exists upstream (audit §7,
-                    // U1). Until then it is at least perceivable.
-                    .probe_value("space/error", Role::Alert, "Request failed", msg.clone())
+                    // The message rides as the **value**, not the label: a live
+                    // region is spoken from its node's value, and again only
+                    // when that value changes (see `crate::live`).
+                    .probe_value(
+                        "space/error",
+                        Role::Alert,
+                        msg::chat_error_name(cx),
+                        text.clone(),
+                    )
                     .max_w(rems(34.))
                     .gap_2()
                     .px_4()
@@ -4388,12 +4486,16 @@ impl SpaceView {
                                     .min_w_0()
                                     .text_sm()
                                     .text_color(theme.danger)
-                                    .child(msg),
+                                    .child(text),
                             )
                             .child(
                                 div()
                                     .id("space-error-dismiss")
-                                    .probe("space/error/dismiss", Role::Button, "Dismiss")
+                                    .probe(
+                                        "space/error/dismiss",
+                                        Role::Button,
+                                        msg::chat_dismiss(cx),
+                                    )
                                     .flex_none()
                                     .size_5()
                                     .flex()
@@ -4411,7 +4513,8 @@ impl SpaceView {
                                     })),
                             ),
                     )
-                    .child(actions),
+                    .child(actions)
+                    .live(Urgency::Assertive),
             )
             .into_any_element()
     }
@@ -4494,9 +4597,11 @@ impl SpaceView {
         // out gone. `can_retry` makes the refusal unreachable from the button,
         // but an affordance that *can* be refused must not spend the state its
         // refusal depends on.
+        let held = self.band_holds_focus(Self::BAND_ERROR, window, cx);
         let seq = self.space.update(cx, |s, cx| s.retry(cx));
         if seq.is_some() {
             self.error = None;
+            self.hand_back_focus(held, window, cx);
         }
         // Select the branch the retried turn's streaming node lands on — not
         // whatever branch the user navigated to after the failure (PR #218
@@ -4512,7 +4617,7 @@ impl SpaceView {
     /// Dismiss the "that quote leads somewhere you're not" notice.
     pub fn dismiss_reference_notice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let held = self.band_holds_focus(Self::BAND_REFERENCE, window, cx);
-        self.reference_notice = None;
+        self.reference_notice = false;
         self.hand_back_focus(held, window, cx);
         cx.notify();
     }
@@ -4528,8 +4633,8 @@ impl SpaceView {
     /// What the reference notice says right now (behavior tests read it here
     /// rather than through the painted band).
     #[doc(hidden)]
-    pub fn reference_notice_for_test(&self) -> Option<SharedString> {
-        self.reference_notice.clone()
+    pub fn reference_notice_for_test(&self, cx: &gpui::App) -> Option<SharedString> {
+        self.reference_notice.then(|| msg::chat_quote_elsewhere(cx))
     }
 
     /// Slots in [`SpaceView::band_focus`] — the failure notice, the denied-follow
@@ -4544,9 +4649,15 @@ impl SpaceView {
     /// membership the reader would have to be given. It carries no Copy either:
     /// the sentence is ours, fixed, and says all there is to say.
     fn render_reference_notice(&self, cx: &Context<Self>) -> AnyElement {
-        let Some(notice) = self.reference_notice.clone() else {
+        if !self.reference_notice {
             return div().into_any_element();
-        };
+        }
+        // It may confirm that the passage came from somewhere — existence is
+        // public **within this conversation**, which is the one the reader is
+        // in — and names nothing else: no title, no participants, not a byte of
+        // what is there. The wording is ours rather than the refusal's, so no
+        // change to a typed error's `Display` can widen what this says.
+        let notice = msg::chat_quote_elsewhere(cx);
         // The failure band still wins: an error is the more urgent state, and
         // both bottom-anchor.
         if self.error.is_some() {
@@ -4571,7 +4682,7 @@ impl SpaceView {
                     .probe_value(
                         "space/reference-notice",
                         Role::Alert,
-                        "Quote leads elsewhere",
+                        msg::chat_quote_elsewhere_name(cx),
                         notice.clone(),
                     )
                     .max_w(rems(34.))
@@ -4601,7 +4712,7 @@ impl SpaceView {
                                     .probe(
                                         "space/reference-notice/dismiss",
                                         Role::Button,
-                                        "Dismiss",
+                                        msg::chat_dismiss(cx),
                                     )
                                     .flex_none()
                                     .size_5()
@@ -4619,7 +4730,8 @@ impl SpaceView {
                                         this.dismiss_reference_notice(window, cx)
                                     })),
                             ),
-                    ),
+                    )
+                    .live(Urgency::Polite),
             )
             .into_any_element()
     }
@@ -4644,16 +4756,12 @@ impl SpaceView {
         // The failure notice takes precedence over the pause notice — both
         // bottom-anchor, and an error is the more urgent state. So does the
         // reference notice, which answers a click the reader **just made**.
-        if self.error.is_some() || self.reference_notice.is_some() {
+        if self.error.is_some() || self.reference_notice {
             return div().into_any_element();
         }
         let theme = cx.theme();
         let agents = self.askable_agents(cx);
-        let notice_text = SharedString::from(format!(
-            "Replies paused — the conversation reached its cascade limit ({}). \
-             Ask to continue.",
-            notice.limit
-        ));
+        let notice_text = msg::chat_paused(cx, fmt::number(cx, notice.limit));
 
         let mut actions = h_flex().items_center().gap_1().flex_wrap();
         for (i, (pid, label)) in agents.iter().enumerate() {
@@ -4668,7 +4776,7 @@ impl SpaceView {
                     .probe(
                         format!("space/cascade/ask/{i}"),
                         Role::Button,
-                        SharedString::from(format!("Ask {label} to continue")),
+                        msg::chat_ask_continue_label(cx, label.clone()),
                     )
                     .px_2()
                     .py_0p5()
@@ -4677,7 +4785,7 @@ impl SpaceView {
                     .text_sm()
                     .text_color(fg)
                     .hover(move |s| s.text_color(hover_fg).bg(hover_bg))
-                    .child(SharedString::from(format!("Ask {label}")))
+                    .child(msg::chat_ask(cx, label.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.ask_participant(pid.clone(), target.clone(), window, cx);
                     })),
@@ -4705,7 +4813,7 @@ impl SpaceView {
                     .probe_value(
                         "space/cascade",
                         Role::Alert,
-                        "Replies paused",
+                        msg::chat_paused_name(cx),
                         notice_text.clone(),
                     )
                     .max_w(rems(34.))
@@ -4732,7 +4840,11 @@ impl SpaceView {
                             .child(
                                 div()
                                     .id("space-cascade-dismiss")
-                                    .probe("space/cascade/dismiss", Role::Button, "Dismiss")
+                                    .probe(
+                                        "space/cascade/dismiss",
+                                        Role::Button,
+                                        msg::chat_dismiss(cx),
+                                    )
                                     .flex_none()
                                     .size_5()
                                     .flex()
@@ -4750,7 +4862,8 @@ impl SpaceView {
                                     })),
                             ),
                     )
-                    .child(actions),
+                    .child(actions)
+                    .live(Urgency::Polite),
             )
             .into_any_element()
     }
@@ -4788,7 +4901,7 @@ impl SpaceView {
     fn sync_window_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let title = self
             .space_title(cx)
-            .unwrap_or_else(|| SharedString::from("New Space"));
+            .unwrap_or_else(|| msg::chat_window_untitled(cx));
         if self.window_title.as_ref() == Some(&title) {
             return;
         }

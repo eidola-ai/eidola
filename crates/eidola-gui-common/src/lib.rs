@@ -12,6 +12,7 @@ pub mod chrome;
 pub mod focus;
 pub mod host;
 pub mod i18n;
+pub mod live;
 pub mod loadable;
 pub mod network_copy;
 pub mod overlay;

@@ -137,6 +137,7 @@ actions!(
 /// Platform-aware chord labels for user-visible copy (empty states, hints,
 /// menu items). macOS uses the symbol register (⌘N, ⇧⌘L, ⌥); Linux spells
 /// the chords out (Ctrl+N, Ctrl+Shift+L, Alt) — the desktop convention.
+// not localized: key names as keyboards print them
 pub fn primary_chord(key: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("⌘{key}")
@@ -146,6 +147,7 @@ pub fn primary_chord(key: &str) -> String {
 }
 
 /// The primary+alt chord label: ⌥⌘I on macOS, Ctrl+Alt+I elsewhere.
+// not localized: key names as keyboards print them
 pub fn primary_alt_chord(key: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("⌥⌘{key}")
@@ -155,6 +157,7 @@ pub fn primary_alt_chord(key: &str) -> String {
 }
 
 /// The primary+shift chord label: ⇧⌘L on macOS, Ctrl+Shift+L elsewhere.
+// not localized: key names as keyboards print them
 pub fn primary_shift_chord(key: &str) -> String {
     if cfg!(target_os = "macos") {
         format!("⇧⌘{key}")

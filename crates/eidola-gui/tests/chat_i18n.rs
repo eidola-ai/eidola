@@ -1,0 +1,514 @@
+//! The conversation in the reader's language, and what a screen reader is told
+//! that the page shows by colour, position or arrival alone.
+
+use std::sync::{Mutex, MutexGuard};
+
+use eidola_app_core::{
+    ParticipantInfo, PostBlock, PostNode, PostParticipant, PostTrace, TraceEntry,
+};
+use eidola_gui::probe::{self, ProbeEntry};
+use eidola_gui::space::StreamingResponse;
+use eidola_gui::space_view::SpaceView;
+use eidola_gui::stores::{Stores, StoresStub};
+use eidola_gui::window_input::WindowInput;
+use gpui::{AnyWindowHandle, AppContext, Entity, Role, TestAppContext, WindowOptions};
+use gpui_component::Root;
+
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// The probe registry is process-global, so these run one at a time.
+fn probes_on() -> MutexGuard<'static, ()> {
+    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    probe::set_probes_enabled(true);
+    guard
+}
+
+fn agent(id: &str, label: &str) -> ParticipantInfo {
+    ParticipantInfo {
+        id: id.into(),
+        kind: "agent".into(),
+        label: label.into(),
+        ..human()
+    }
+}
+
+fn human() -> ParticipantInfo {
+    ParticipantInfo {
+        id: eidola_app_core::HUMAN_PARTICIPANT_ID.into(),
+        scope: "global".into(),
+        source: "added".into(),
+        kind: "human".into(),
+        label: "user".into(),
+        model_ref: None,
+        model_notices: Vec::new(),
+        system_prompt: None,
+        notify_policy: "explicit".into(),
+        reasoning_effort: None,
+        role: "member".into(),
+        seed: None,
+        reference: None,
+    }
+}
+
+/// A post by the reader, or by an agent when `agent` names one.
+fn post(id: &str, parent: Option<&str>, agent: Option<&str>, text: &str) -> PostNode {
+    PostNode {
+        action_id: id.into(),
+        item_id: format!("item-{id}"),
+        parent_action_id: parent.map(Into::into),
+        participant: PostParticipant {
+            kind: if agent.is_some() { "agent" } else { "human" }.into(),
+            label: agent.unwrap_or("user").into(),
+        },
+        action_type: if agent.is_some() {
+            "inference"
+        } else {
+            "user_input"
+        }
+        .into(),
+        generation: 0,
+        generation_count: 1,
+        is_current: true,
+        model: None,
+        credits_consumed: None,
+        relation: None,
+        depth: 0,
+        is_branch: false,
+        blocks: vec![PostBlock {
+            id: format!("block-{id}"),
+            block_type: "text".into(),
+            text: Some(text.into()),
+            tool_name: None,
+            tool_call_id: None,
+            data: None,
+        }],
+        references: Vec::new(),
+        // 21:05 UTC, which the gutter shows without a time zone.
+        created_at: 21 * 3_600_000 + 5 * 60_000,
+        truncated: false,
+        continuable: false,
+    }
+}
+
+fn open(
+    cx: &mut TestAppContext,
+    posts: Vec<PostNode>,
+) -> (AnyWindowHandle, Entity<SpaceView>, Stores) {
+    let (window, view, stores) = cx.update(|cx| {
+        gpui_component::init(cx);
+        eidola_gui::theme::install(cx);
+        eidola_gui::install_host_services(cx);
+        let stores = Stores::stub_with(
+            StoresStub {
+                participants: Some((
+                    "s".to_string(),
+                    vec![human(), agent("gemma", "Gemma"), agent("kimi", "Kimi")],
+                )),
+                ..Default::default()
+            },
+            cx,
+        );
+        let held = stores.clone();
+        let mut inner = None;
+        let window: AnyWindowHandle = cx
+            .open_window(WindowOptions::default(), |window, cx| {
+                let view = cx.new(|cx| {
+                    SpaceView::new(stores, Some("s".into()), WindowInput::new(cx), window, cx)
+                });
+                inner = Some(view.clone());
+                cx.new(|cx| Root::new(view, window, cx))
+            })
+            .expect("open test window")
+            .into();
+        (window, inner.unwrap(), held)
+    });
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    cx.update(|cx| space.update(cx, |s, cx| s.set_post_tree_for_test(posts, cx)));
+    draw(cx, window);
+    (window, view, stores)
+}
+
+fn draw(cx: &mut TestAppContext, window: AnyWindowHandle) {
+    cx.update_window(window, |_, window, _| window.refresh())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn entries(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<(String, ProbeEntry)> {
+    probe::clear_window(window.window_id().as_u64());
+    draw(cx, window);
+    probe::window_entries(window.window_id().as_u64())
+}
+
+#[track_caller]
+fn entry<'a>(entries: &'a [(String, ProbeEntry)], name: &str) -> &'a ProbeEntry {
+    entries
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, e)| e)
+        .unwrap_or_else(|| {
+            panic!(
+                "{name} missing from {:?}",
+                entries.iter().map(|(n, _)| n).collect::<Vec<_>>()
+            )
+        })
+}
+
+#[track_caller]
+fn assert_label(entries: &[(String, ProbeEntry)], name: &str, role: Role, label: &str) {
+    let entry = entry(entries, name);
+    assert_eq!(entry.role, role, "{name} role");
+    assert_eq!(entry.label.as_ref(), label, "{name} label");
+}
+
+fn speak(cx: &mut TestAppContext, tag: &str) {
+    cx.update(|cx| eidola_gui::i18n::apply(tag, cx));
+    cx.run_until_parked();
+}
+
+fn press(cx: &mut TestAppContext, window: AnyWindowHandle, key: &str) {
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Bylines and times are kept in a snapshot and the title on the window, so an
+/// open conversation is where a stale language would show.
+#[gpui::test]
+fn an_open_conversation_follows_a_change_of_language(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "bonjour")]);
+
+    assert_label(
+        &entries(cx, window),
+        "space/post/0",
+        Role::Article,
+        "You · 9:05 PM",
+    );
+
+    speak(cx, "fr");
+    let seen = entries(cx, window);
+    assert_label(&seen, "space/post/0", Role::Article, "Vous · 21:05");
+    assert_label(&seen, "space/conversation", Role::Main, "Conversation");
+    assert_label(
+        &seen,
+        "space/minimap",
+        Role::Navigation,
+        "Carte de la conversation",
+    );
+    assert_label(
+        &seen,
+        "space/minimap/cell/0/0",
+        Role::Button,
+        "Vous : bonjour",
+    );
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.window_title_for_test(), Some("Nouvel espace"))
+    });
+}
+
+#[gpui::test]
+fn a_posts_verbs_and_the_composer_speak_the_readers_language(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(
+        cx,
+        vec![
+            post("a1", None, None, "hola"),
+            post("a2", Some("a1"), Some("Gemma"), "qué tal"),
+        ],
+    );
+    speak(cx, "es");
+    cx.update(|cx| view.update(cx, |v, cx| v.reveal_post_affordances_for_test("a1", cx)));
+    let seen = entries(cx, window);
+    assert_label(
+        &seen,
+        "space/post/0/edit",
+        Role::Button,
+        "Editar este mensaje",
+    );
+    cx.update(|cx| view.update(cx, |v, cx| v.reveal_post_affordances_for_test("a2", cx)));
+    let seen = entries(cx, window);
+    assert_label(
+        &seen,
+        "space/post/1/regenerate",
+        Role::Button,
+        "Regenerar esta respuesta",
+    );
+    cx.update(|cx| view.update(cx, |v, cx| v.set_band_menu_for_test(Some("a1"), cx)));
+    let seen = entries(cx, window);
+    assert_label(
+        &seen,
+        "space/band/menu/ask/0",
+        Role::Button,
+        "Pedir a Gemma que responda aquí",
+    );
+}
+
+/// A turn's summary inflects with its count, and the figure is in the reader's
+/// grouping.
+#[gpui::test]
+fn a_turns_summary_is_one_message_in_every_language(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "hi")]);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    let call = |n: usize| TraceEntry::Tool {
+        action_id: format!("call-{n}"),
+        request_id: None,
+        call_id: format!("call-{n}"),
+        name: String::new(),
+        arguments: "{}".into(),
+        result: None,
+    };
+    cx.update(|cx| {
+        space.update(cx, |s, cx| {
+            s.seed_traces_for_test(vec![PostTrace {
+                id: "turn".into(),
+                anchor_action_id: "a1".into(),
+                participant_label: "Gemma".into(),
+                unanswered: true,
+                entries: vec![call(1), call(2)],
+            }]);
+            s.toggle_trace("turn", cx);
+        })
+    });
+    for (tag, summary, round) in [
+        (
+            "en",
+            "Gemma — 2 tool calls · no response",
+            "Round 1: (unnamed tool) — not run",
+        ),
+        (
+            "fr",
+            "Gemma — 2 appels d’outils · aucune réponse",
+            "Étape 1 : (outil sans nom) — non exécuté",
+        ),
+        (
+            "zh-Hant",
+            "Gemma——2 次工具呼叫 · 沒有回覆",
+            "第 1 輪：（未命名的工具）——未執行",
+        ),
+    ] {
+        speak(cx, tag);
+        let seen = entries(cx, window);
+        let line = entry(&seen, "space/post/0/trace/0");
+        assert_eq!(line.value.as_deref(), Some(summary), "{tag}");
+        assert_eq!(
+            entry(&seen, "space/post/0/trace/0/round/1").label.as_ref(),
+            round,
+            "{tag}"
+        );
+    }
+}
+
+/// The dots show which branch is open by strength and which is busy by colour,
+/// so each says its place, its count and what is happening on it.
+#[gpui::test]
+fn a_branch_dot_says_its_place_and_what_is_happening_on_it(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(
+        cx,
+        vec![
+            post("a1", None, None, "question"),
+            post("a2", Some("a1"), Some("Gemma"), "one answer"),
+        ],
+    );
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    cx.update(|cx| {
+        space.update(cx, |s, cx| {
+            s.push_streaming_turn_for_test(
+                Some("kimi".into()),
+                Some("a1".into()),
+                StreamingResponse::default(),
+                cx,
+            )
+        })
+    });
+    let seen = entries(cx, window);
+    assert_label(&seen, "space/band/dot/0", Role::Button, "Branch 1 of 2");
+    assert_label(
+        &seen,
+        "space/band/dot/1",
+        Role::Button,
+        "Branch 2 of 2, reply in progress",
+    );
+
+    speak(cx, "zh-Hans");
+    assert_label(
+        &entries(cx, window),
+        "space/band/dot/1",
+        Role::Button,
+        "第 2 个分支，共 2 个，正在回复",
+    );
+}
+
+fn spoken(entries: &[(String, ProbeEntry)]) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(name, _)| name.starts_with("space/announcement/"))
+        .map(|(_, e)| {
+            assert_eq!(e.role, Role::Status);
+            e.value
+                .clone()
+                .expect("a live region speaks its value")
+                .to_string()
+        })
+        .collect()
+}
+
+/// A reply is told once, when it ends: nothing while it streams, one sentence
+/// after, and a second one for the next reply even by the same participant.
+#[gpui::test]
+fn a_reply_is_announced_once_when_it_ends(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let question = post("a1", None, None, "question");
+    let first = post("a2", Some("a1"), Some("Gemma"), "one");
+    let second = post("a3", Some("a2"), Some("Gemma"), "two");
+    let (window, view, _) = open(cx, vec![question.clone()]);
+    let space = view.read_with(cx, |v, _| v.space().clone());
+    let start = |cx: &mut TestAppContext, target: &str| {
+        cx.update(|cx| {
+            space.update(cx, |s, cx| {
+                s.push_streaming_turn_for_test(
+                    Some("gemma".into()),
+                    Some(target.into()),
+                    StreamingResponse::default(),
+                    cx,
+                )
+            })
+        })
+    };
+
+    let seq = start(cx, "a1");
+    for delta in ["on", "e"] {
+        cx.update(|cx| space.update(cx, |s, cx| s.push_content_delta_for_test(seq, delta, cx)));
+        cx.run_until_parked();
+        assert!(spoken(&entries(cx, window)).is_empty());
+    }
+    let finish = |cx: &mut TestAppContext, seq, nodes: Vec<PostNode>, declined| {
+        cx.update(|cx| {
+            space.update(cx, |s, cx| {
+                s.apply_turn_success_for_test(seq, nodes, declined, cx)
+            })
+        });
+        cx.run_until_parked();
+    };
+    finish(cx, seq, vec![question.clone(), first.clone()], false);
+    assert_eq!(spoken(&entries(cx, window)), ["Gemma replied."]);
+
+    let seq = start(cx, "a2");
+    finish(
+        cx,
+        seq,
+        vec![question.clone(), first.clone(), second.clone()],
+        false,
+    );
+    assert_eq!(
+        spoken(&entries(cx, window)),
+        ["Gemma replied.", "Gemma replied."]
+    );
+
+    let seq = start(cx, "a3");
+    finish(cx, seq, vec![question, first, second], true);
+    speak(cx, "es");
+    assert_eq!(
+        spoken(&entries(cx, window)).last().map(String::as_str),
+        Some("No se escribió ninguna respuesta.")
+    );
+}
+
+/// The menu holds the keyboard while it stands, its arrows move over the rows,
+/// and closing it puts the reader back where they were.
+#[gpui::test]
+fn the_context_menu_takes_the_keyboard_and_gives_it_back(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(cx, vec![post("a1", None, None, "words to copy")]);
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| window.focused(cx))
+            .unwrap()
+    };
+    let before = focused(cx);
+    let menu = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| v.open_context_menu_for_test("a1", window, cx))
+        })
+        .unwrap();
+        draw(cx, window);
+    };
+
+    menu(cx);
+    assert_ne!(focused(cx), before, "the menu holds the keyboard");
+    speak(cx, "zh-Hant");
+    let seen = entries(cx, window);
+    assert_label(&seen, "space/context-menu", Role::Menu, "訊息選單");
+    assert_label(
+        &seen,
+        "space/context-menu/select-all",
+        Role::MenuItem,
+        "全選",
+    );
+    press(cx, window, "escape");
+    view.read_with(cx, |v, cx| {
+        assert!(v.context_menu_items_for_test(cx).is_none())
+    });
+    assert_eq!(focused(cx), before, "Escape gives the keyboard back");
+
+    menu(cx);
+    press(cx, window, "down");
+    press(cx, window, "enter");
+    view.read_with(cx, |v, cx| {
+        assert!(
+            v.context_menu_items_for_test(cx).is_none(),
+            "Enter runs the row and closes the menu"
+        );
+    });
+    assert_eq!(
+        view.read_with(cx, |v, cx| {
+            v.post_body_editor_for_test("a1")
+                .map(|e| e.read(cx).selection_range())
+        }),
+        Some(0.."words to copy".len()),
+        "Select All was the row under the cursor"
+    );
+}
+
+/// "+" and the menu it opens replace each other, so the keyboard has to survive
+/// both swaps.
+#[gpui::test]
+fn the_ask_menu_keeps_the_keyboard_through_opening_and_escape(cx: &mut TestAppContext) {
+    let _guard = probes_on();
+    let (window, view, _) = open(
+        cx,
+        vec![
+            post("a1", None, None, "question"),
+            post("a2", Some("a1"), Some("Gemma"), "answer"),
+        ],
+    );
+    let add = entry(&entries(cx, window), "space/band/add")
+        .bounds
+        .center();
+    let mut vcx = gpui::VisualTestContext::from_window(window, cx);
+    vcx.simulate_click(add, gpui::Modifiers::default());
+    vcx.run_until_parked();
+    let held = |vcx: &mut gpui::VisualTestContext| vcx.update(|window, cx| window.focused(cx));
+    assert!(
+        view.read_with(&vcx, |v, _| v.band_menu_for_test())
+            .is_some()
+    );
+    let menu = held(&mut vcx);
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(&vcx, |v, _| v.band_menu_for_test())
+            .is_none()
+    );
+    assert_eq!(held(&mut vcx), menu, "the \"+\" has the keyboard again");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    assert!(
+        view.read_with(&vcx, |v, _| v.band_menu_for_test())
+            .is_some(),
+        "and answers Enter"
+    );
+}

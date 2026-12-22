@@ -39,10 +39,11 @@ use eidola_app_core::{
     AppCore, ChatResult, ChatStreamEvent, IncomingReference, NotificationPlan, PostNode,
     PostReference, PostTrace, ReferenceSpec, SpaceMessage,
 };
-use gpui::{AnyWindowHandle, Context, EventEmitter, Task, WindowId};
+use gpui::{AnyWindowHandle, App, Context, EventEmitter, SharedString, Task, WindowId};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::bridge;
+use crate::i18n::msg;
 use crate::loadable::Loadable;
 
 /// One in-flight assistant response's buffers. `reasoning` and `content` grow
@@ -148,17 +149,16 @@ pub struct PostBlockSpan {
     pub range: std::ops::Range<usize>,
 }
 
-/// A single rendered chat row: the persisted post plus the byline identity
+/// A single rendered chat row: the persisted post plus the author identity
 /// shown in its gutter, and any reasoning captured for it during streaming.
 ///
 /// The post-tree redesign (wave 5.3) feeds this from [`PostNode`]
-/// (`AppCore::get_space_tree`): the `byline` is the post's gutter label (the
-/// responding participant's label for an agent turn, "You" for the human), and
+/// (`AppCore::get_space_tree`): the `author` is who the gutter names, and
 /// `action_id` / `item_id` carry the stable post identity the hover
 /// affordances (reply / edit / regenerate) wire to. `message` (role +
 /// concatenated text) is retained for the body render and the test API.
 /// Synthetic rows (the optimistic user turn, test fixtures) come through
-/// [`Self::new`], which derives the byline from the role and leaves the ids
+/// [`Self::new`], which derives the author from the role and leaves the ids
 /// `None`.
 ///
 /// Reasoning is **durable**: an inference's captured thinking is persisted as
@@ -171,8 +171,8 @@ pub struct PostBlockSpan {
 #[derive(Clone)]
 pub struct ChatMessageView {
     pub message: SpaceMessage,
-    /// The gutter byline ("You" / a participant label / "Eidola" / "Error").
-    pub byline: String,
+    /// Who the gutter attributes this row to.
+    pub author: Author,
     /// The post's current-generation action id, when this row came from the
     /// post tree (`None` for synthetic/optimistic/test rows). The hover
     /// affordances key off this.
@@ -229,13 +229,13 @@ pub struct ChatMessageView {
 
 impl ChatMessageView {
     /// A synthetic row from a role/content message (the optimistic user turn
-    /// and test fixtures). The byline is derived from the role; the post ids
+    /// and test fixtures). The author is derived from the role; the post ids
     /// are unknown until the row is reloaded from the tree.
     pub fn new(message: SpaceMessage) -> Self {
-        let byline = byline_for_role(&message.role).to_string();
+        let author = Author::of_role(&message.role);
         Self {
             message,
-            byline,
+            author,
             action_id: None,
             item_id: None,
             parent_action_id: None,
@@ -257,7 +257,7 @@ impl ChatMessageView {
     }
 
     /// A row from the persisted post tree: the body is the post's concatenated
-    /// **text** blocks, the byline is its participant identity, and the post
+    /// **text** blocks, the author is its participant identity, and the post
     /// ids are carried for hover wiring. A `thinking` block (the model's own
     /// reasoning, persisted by `TurnPrep::persist_turn`) is lifted out of the
     /// body into [`Self::reasoning`] — it is a disclosure, not prose: it must
@@ -302,12 +302,10 @@ impl ChatMessageView {
                 _ => {}
             }
         }
-        // The gutter's word for "this identity names nobody".
-        let byline = byline_for_participant(&node.participant.kind, &node.participant.label)
-            .unwrap_or_else(|| "—".to_string());
+        let author = Author::of(&node.participant.kind, &node.participant.label);
         Self {
             message: SpaceMessage { role, content },
-            byline,
+            author,
             action_id: Some(node.action_id),
             item_id: Some(node.item_id),
             parent_action_id: node.parent_action_id,
@@ -327,65 +325,95 @@ impl ChatMessageView {
     }
 }
 
-/// The gutter byline for a synthetic row, from its chat role.
-fn byline_for_role(role: &str) -> &'static str {
-    match role {
-        "user" => "You",
-        "assistant" => "Eidola",
-        "error" => "Error",
-        _ => "—",
-    }
-}
-
-/// How an author's identity — the `(kind, label)` pair every read carries
-/// together — becomes the name a reader sees. The *local* human (the generic
-/// "user" participant) reads as "You"; any other human reads by name
-/// (multi-party spaces); an agent's byline is its label, or "Eidola" where its
-/// space named none; the harness is "System".
+/// Who a row is attributed to: an identity, worded only when it is shown, so
+/// the name follows the reader's language.
 ///
-/// **The pair is the unit, and this is the only place it is read.** A label
-/// alone is not renderable: the schema's non-NULL "override to empty" makes a
-/// blank effective label a real state, and what to say instead depends entirely
-/// on the kind. So the post gutter and the footnote rail
+/// **The `(kind, label)` pair is the unit, and [`Author::of`] is the only place
+/// it is read.** The *local* human (the generic "user" participant) reads as
+/// "You"; any other human reads by name (multi-party spaces); an agent's byline
+/// is its label, or "Eidola" where its space named none; the harness is
+/// "System". A label alone is not renderable: the schema's non-NULL "override to
+/// empty" makes a blank effective label a real state, and what to say instead
+/// depends entirely on the kind. So the post gutter and the footnote rail
 /// ([`crate::space_view::references`], which sees only what a reference edge
-/// carries) both come through here — otherwise the rail invents a second rule
-/// and the same author is named twice inside one window, which is the defect
-/// task 68 is about.
-///
-/// `None` means *this identity names nobody* — a kind with no fallback of its
-/// own and no label to fall back on. Each caller has its own word for that (the
-/// gutter's dash, the rail's "another space"), so the rule declines to pick one.
-pub(crate) fn byline_for_participant(kind: &str, label: &str) -> Option<String> {
-    let label = label.trim();
-    match kind {
-        "human" if label.is_empty() || label.eq_ignore_ascii_case("user") => {
-            Some("You".to_string())
+/// carries) both come through here, and one author has one name in a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Author {
+    /// The reader.
+    You,
+    /// An agent its space gave no name.
+    Eidola,
+    /// The app itself.
+    System,
+    /// A row that stands for a failure rather than for anyone's words.
+    Error,
+    /// A participant by its own label, which is never translated.
+    Named(String),
+    /// An identity that names nobody: a kind with no fallback of its own and no
+    /// label to fall back on. Each surface has its own word for that (the
+    /// gutter's dash, the rail's "another space").
+    Nobody,
+}
+
+impl Author {
+    /// The author a participant's `(kind, label)` pair names.
+    pub fn of(kind: &str, label: &str) -> Self {
+        let label = label.trim();
+        match kind {
+            "human" if label.is_empty() || label.eq_ignore_ascii_case("user") => Self::You,
+            "agent" if label.is_empty() => Self::Eidola,
+            "system" => Self::System,
+            _ if !label.is_empty() => Self::Named(label.to_string()),
+            _ => Self::Nobody,
         }
-        "agent" if label.is_empty() => Some("Eidola".to_string()),
-        "system" => Some("System".to_string()),
-        _ if !label.is_empty() => Some(label.to_string()),
-        _ => None,
+    }
+
+    /// The author of a synthetic row, from its chat role.
+    fn of_role(role: &str) -> Self {
+        match role {
+            "user" => Self::You,
+            "assistant" => Self::Eidola,
+            "error" => Self::Error,
+            _ => Self::Nobody,
+        }
+    }
+
+    /// The name a reader sees, or `None` for [`Self::Nobody`].
+    pub fn name(&self, cx: &App) -> Option<SharedString> {
+        Some(match self {
+            Self::You => msg::chat_author_you(cx),
+            // not localized: the product's name
+            Self::Eidola => "Eidola".into(),
+            Self::System => msg::chat_author_system(cx),
+            Self::Error => msg::chat_author_error(cx),
+            Self::Named(label) => label.clone().into(),
+            Self::Nobody => return None,
+        })
+    }
+
+    /// The post gutter's byline: the name, or a dash where nobody is named.
+    pub fn byline(&self, cx: &App) -> SharedString {
+        self.name(cx).unwrap_or_else(|| "—".into())
     }
 }
 
-/// [`byline_for_participant`] for a surface that is *naming a participant row*
-/// rather than attributing a post — a roster entry, a verb's accessible name,
-/// a confirmation sentence, an error line.
+/// [`Author`] for a surface that is *naming a participant row* rather than
+/// attributing a post — a roster entry, a verb's accessible name, a
+/// confirmation sentence, an error line.
 ///
 /// Same rule, one fallback: a roster row always has a row to name, so an
-/// identity the rule declines to name falls back to its own label rather than
-/// to a caller-chosen word. **The rule, not the raw label**, because the label
-/// is the *wire* representation — task 64 renamed the seeded human's to `User`
-/// so a model is never told the other participant is "you", and every surface
-/// that printed `p.label` directly would have shown that rename to the reader,
-/// contradicting the contract that display is unchanged (Codex review,
-/// PR #294).
+/// identity the rule declines to name falls back to its own label. **The rule,
+/// not the raw label**, because the label is the *wire* representation: the
+/// seeded human's is `User`, so a model is never told the other participant is
+/// "you", and a surface printing `p.label` directly would show the reader that.
 ///
 /// **Not for an editor's field.** A Name input edits the stored label and its
 /// value is written back, so seeding it from the presentation rule would rename
 /// the participant to its own display name on the next Save.
-pub fn display_name_for_participant(kind: &str, label: &str) -> String {
-    byline_for_participant(kind, label).unwrap_or_else(|| label.trim().to_string())
+pub fn display_name_for_participant(kind: &str, label: &str, cx: &App) -> String {
+    Author::of(kind, label)
+        .name(cx)
+        .map_or_else(|| label.trim().to_string(), |name| name.to_string())
 }
 
 /// Map a freshly-loaded post tree into render rows.
