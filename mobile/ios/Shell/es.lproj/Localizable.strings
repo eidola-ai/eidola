@@ -1,0 +1,9 @@
+"Running bundle" = "Paquete en ejecución";
+"Version: %1$@ (confirmed)" = "Versión: %1$@ (confirmada)";
+"Version: %1$@ (on trial)" = "Versión: %1$@ (a prueba)";
+"SHA-256 digest:" = "Resumen SHA-256:";
+"(computing)" = "(calculando)";
+"Next launch: %1$@" = "Próximo inicio: %1$@";
+"Shell %1$@, contract %2$@" = "Shell %1$@, contrato %2$@";
+"Copy digest" = "Copiar resumen";
+"Done" = "Listo";

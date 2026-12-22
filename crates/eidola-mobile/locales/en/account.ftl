@@ -109,3 +109,9 @@ wallet-spent =
     }
 wallet-expired = expired
 wallet-failed = Couldn’t read the wallet. { $reason }
+
+# Read out in place of the masked secret.
+account-secret-hidden = hidden
+
+# A state this app has no words for. $state is the core's own word for it.
+wallet-other = reported as “{ $state }”

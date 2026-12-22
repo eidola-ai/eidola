@@ -35,3 +35,10 @@ export function watchVisibility(onVisible) {
     }
   });
 }
+
+/** Tells `onChange` whether the reader asks for less motion: now, and whenever it changes. */
+export function watchReducedMotion(onChange) {
+  const query = matchMedia("(prefers-reduced-motion: reduce)");
+  onChange(query.matches);
+  query.addEventListener("change", (e) => onChange(e.matches));
+}
